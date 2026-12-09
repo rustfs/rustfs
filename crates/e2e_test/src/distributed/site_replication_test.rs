@@ -171,6 +171,18 @@ async fn pair_sites(site_a: &DistCluster, site_b: &DistCluster) -> TestResult {
     );
     wait_for_site_replication_enabled(&site_a.cluster).await?;
     wait_for_site_replication_enabled(&site_b.cluster).await?;
+    // Every site, the one that received `add` included, carries the name the request gave it. The
+    // endpoints are loopback addresses, so a name inferred from the host could not pass for either.
+    for (cluster, own_name) in [(&site_a.cluster, "site-a"), (&site_b.cluster, "site-b")] {
+        let info = site_replication_info(cluster).await?;
+        let mut names: Vec<&str> = info.sites.iter().map(|site| site.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            (info.name.as_str(), names.as_slice()),
+            (own_name, ["site-a", "site-b"].as_slice()),
+            "site names differ from the add request on {own_name}"
+        );
+    }
     Ok(())
 }
 

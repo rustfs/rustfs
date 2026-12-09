@@ -1032,10 +1032,17 @@ fn validate_add_sites(sites: &[PeerSite], local_peer: &PeerInfo) -> S3Result<()>
     }
 
     let mut seen = HashSet::new();
+    let mut seen_names = HashSet::new();
     let mut remote_count = 0usize;
     for site in sites {
         if site.endpoint.trim().is_empty() {
             return Err(s3_error!(InvalidRequest, "site endpoint is required"));
+        }
+        // Removal addresses sites by name, and naming this site removes the whole configuration here,
+        // so two sites under one name would let a removal meant for a peer dissolve the topology.
+        let name = site.name.trim();
+        if !name.is_empty() && !seen_names.insert(name) {
+            return Err(s3_error!(InvalidRequest, "duplicate site name `{name}`"));
         }
         PeerConnection::try_from(site)?;
         let endpoint_key = site_identity_key(&site.endpoint);
@@ -1086,6 +1093,29 @@ fn ensure_local_site_present(sites: &mut Vec<PeerSite>, local_peer: &PeerInfo) {
             ca_cert_pem: local_peer.ca_cert_pem.clone(),
         },
     );
+}
+
+/// The local peer an `add` request works with, and the request completed with the local site.
+///
+/// The web console's "Set Up Site Replication" omits the local deployment from the payload, so it is
+/// injected for the add preflight (a no-op for `mc`, which lists every site).
+///
+/// The local site then takes the name the request states for it. Its record is otherwise named after
+/// the stored state or, on a first add, after its endpoint host, while every other site takes the
+/// requested name: the site receiving `add` would be the only one the operator's name does not reach,
+/// on itself and on every peer it sends the join to. A request that leaves the name empty keeps the
+/// current one.
+fn local_peer_for_add(local_endpoint: String, state: &SiteReplicationState, sites: &mut Vec<PeerSite>) -> PeerInfo {
+    let mut local_peer = local_peer_at_endpoint(local_endpoint, state);
+    ensure_local_site_present(sites, &local_peer);
+    if let Some(site) = sites
+        .iter()
+        .find(|site| same_identity_endpoint(&site.endpoint, &local_peer.endpoint))
+        && !site.name.is_empty()
+    {
+        local_peer.name = site.name.clone();
+    }
+    local_peer
 }
 
 fn idp_settings_value(settings: &IDPSettings) -> S3Result<serde_json::Value> {
@@ -7408,10 +7438,7 @@ impl Operation for SiteReplicationAddHandler {
             if pending_endpoint_refresh(&current_state).is_some() {
                     return Err(s3_error!(InvalidRequest, "endpoint target refresh is pending"));
                 }
-                let local_peer = local_peer_at_endpoint(local_endpoint, &current_state);
-                // The web console's "Set Up Site Replication" omits the local deployment from the payload;
-                // inject it so the add preflight (which requires the local deployment) succeeds. No-op for `mc`.
-                ensure_local_site_present(&mut sites, &local_peer);
+                let local_peer = local_peer_for_add(local_endpoint, &current_state, &mut sites);
                 validate_add_sites(&sites, &local_peer)?;
                 let preflight_infos = add_preflight_infos(&sites, &current_state, &local_peer).await?;
                 validate_add_preflight_topology(&preflight_infos, &local_peer)?;
