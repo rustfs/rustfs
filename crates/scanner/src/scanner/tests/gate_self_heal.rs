@@ -156,6 +156,155 @@ async fn usage_floor_load_failure_rebuilds_and_recovers_without_restart() {
     crate::runtime_config::refresh_scanner_runtime_config_for_tests();
 }
 
+/// Upgrading from pre-v2 releases such as 1.0.0-beta.11 leaves legacy
+/// `buckets/.usage.json` and `buckets/.usage.json.bkp` snapshots without
+/// `scanner_cycle`, `scanner_epoch`, or `usage_snapshot_complete`. Automatic
+/// rebuild must publish a fenced bootstrap marker at `buckets/.usage.v2.json`
+/// and clean up the legacy slots instead of deadlocking on backup conflicts.
+#[tokio::test]
+#[serial]
+async fn legacy_beta11_usage_floor_with_backup_rebuilds_and_recovers_without_restart() {
+    temp_env::async_with_vars(SUPERVISOR_ENV, async {
+        crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+        crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+        reset_recovery_status();
+        let (_dir, store) = setup_scanner_cycle_store_with_usage_baseline(false).await;
+
+        let legacy_usage = DataUsageInfo {
+            last_update: Some(std::time::SystemTime::UNIX_EPOCH),
+            objects_total_count: 1,
+            versions_total_count: 1,
+            objects_total_size: 16,
+            buckets_count: 1,
+            buckets_usage: HashMap::from([(
+                "legacy-bucket".to_string(),
+                rustfs_data_usage::BucketUsageInfo {
+                    size: 16,
+                    objects_count: 1,
+                    versions_count: 1,
+                    ..Default::default()
+                },
+            )]),
+            bucket_sizes: HashMap::from([("legacy-bucket".to_string(), 16)]),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_vec(&legacy_usage).expect("legacy usage should encode");
+        save_config(store.clone(), LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str(), encoded.clone())
+            .await
+            .expect("legacy primary usage should persist");
+        save_config(
+            store.clone(),
+            format!("{}.bkp", LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str()).as_str(),
+            encoded,
+        )
+        .await
+        .expect("legacy backup usage should persist");
+        assert!(
+            persisted_usage_floor_for_startup(store.clone(), true).await.is_err(),
+            "legacy beta.11 usage snapshot without scanner_cycle must trigger rebuild"
+        );
+
+        assert!(!crate::scanner_runtime_initialized(), "test must own the scanner runtime");
+        let ctx = CancellationToken::new();
+        let _cancel_on_drop = ctx.clone().drop_guard();
+        init_data_scanner_with_storage(ctx.clone(), store.clone(), ScannerRuntimeGuard::new()).await;
+
+        let healthy = wait_for_recovery_state("healthy").await;
+        assert!(!healthy.retryable, "rebuild must clear the retry budget: {healthy:?}");
+        assert_ne!(healthy.state, "paused", "rebuild must not report a terminal pause");
+        wait_for_persisted_cycle(&store, |cycle, _| cycle.next >= 1).await;
+        let v2_raw = read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
+            .await
+            .expect("v2 usage snapshot should be published after legacy rebuild");
+        let v2_usage: DataUsageInfo = serde_json::from_slice(&v2_raw).expect("v2 usage should decode");
+        assert!(v2_usage.usage_snapshot_complete, "rebuilt v2 usage must complete: {v2_usage:?}");
+        assert!(
+            v2_usage.scanner_epoch.is_some_and(|epoch| epoch >= 2),
+            "rebuilt v2 usage must carry a fenced epoch above the legacy rebuild floor: {v2_usage:?}"
+        );
+        if let Ok(legacy_raw) = read_config(store.clone(), LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str()).await {
+            let legacy_after: DataUsageInfo =
+                serde_json::from_slice(&legacy_raw).expect("re-mirrored legacy usage should decode");
+            assert!(
+                legacy_after.usage_snapshot_complete && legacy_after.scanner_epoch.is_some(),
+                "legacy slot must not retain the stale pre-v2 beta.11 snapshot: {legacy_after:?}"
+            );
+        }
+        stop_supervisor(ctx).await;
+        global_metrics().set_cycle(None).await;
+        crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+    })
+    .await;
+    crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+}
+
+#[tokio::test]
+async fn rebuild_unreadable_usage_floor_fences_epoch_above_backups_and_tolerates_legacy_peer_writes() {
+    let store = Arc::new(MemoryConfigStore::default());
+    let mut v2_backup = complete_usage_with_bucket_count(Some(std::time::SystemTime::UNIX_EPOCH), 0);
+    v2_backup.scanner_epoch = Some(4);
+    v2_backup.scanner_cycle = Some(7);
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&DataUsageInfo::default()).expect("identity-less usage should encode"),
+    )
+    .await
+    .expect("corrupt v2 primary should persist");
+    save_config(
+        store.clone(),
+        format!("{}.bkp", DATA_USAGE_OBJ_NAME_PATH.as_str()).as_str(),
+        serde_json::to_vec(&v2_backup).expect("v2 backup should encode"),
+    )
+    .await
+    .expect("v2 backup should persist");
+    let legacy_usage = DataUsageInfo {
+        last_update: Some(std::time::SystemTime::UNIX_EPOCH),
+        ..Default::default()
+    };
+    let legacy_bytes = serde_json::to_vec(&legacy_usage).expect("legacy usage should encode");
+    save_config(store.clone(), LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str(), legacy_bytes.clone())
+        .await
+        .expect("legacy primary should persist");
+    save_config(
+        store.clone(),
+        format!("{}.bkp", LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str()).as_str(),
+        legacy_bytes.clone(),
+    )
+    .await
+    .expect("legacy backup should persist");
+
+    rebuild_unreadable_usage_floor(store.clone(), 3, || true)
+        .await
+        .expect("rebuild should publish a fenced bootstrap marker and clear companion slots");
+
+    let (floor, startup) = persisted_usage_floor_for_startup(store.clone(), true)
+        .await
+        .expect("rebuilt floor must load cleanly");
+    assert_eq!(startup, PersistedUsageFloorStartup::BootstrapPending);
+    assert_eq!(floor.leader_epoch, 5);
+
+    // During a rolling upgrade from 1.0.0-beta.11, an unupgraded peer may still
+    // rewrite legacy `.usage.json` / `.usage.json.bkp` with epoch 0. Because the
+    // rebuilt bootstrap marker is fenced at epoch 5, startup must still accept it.
+    save_config(store.clone(), LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str(), legacy_bytes.clone())
+        .await
+        .expect("legacy peer primary rewrite should persist");
+    save_config(
+        store.clone(),
+        format!("{}.bkp", LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str()).as_str(),
+        legacy_bytes,
+    )
+    .await
+    .expect("legacy peer backup rewrite should persist");
+
+    let (floor_after_legacy_write, startup_after_legacy_write) = persisted_usage_floor_for_startup(store, true)
+        .await
+        .expect("fenced bootstrap must stay valid if an older peer rewrites legacy usage files");
+    assert_eq!(startup_after_legacy_write, PersistedUsageFloorStartup::BootstrapPending);
+    assert_eq!(floor_after_legacy_write.leader_epoch, 5);
+}
+
 async fn seed_transient_cycle_read_failure() -> ScannerCycleRecoveryStatus {
     let store = Arc::new(MemoryConfigStore::default());
     store.read_errors.lock().await.insert(
@@ -1482,4 +1631,209 @@ async fn cycle_state_save_reports_exhausted_retries_as_unconfirmed() {
         persist_scanner_cycle_state_for_epoch(&ctx, fenced_store.clone(), &mut cycle, &mut stale_revision, 7, None).await,
         ScannerCycleStatePersistOutcome::Fenced
     );
+}
+
+#[tokio::test]
+async fn rebuild_unreadable_usage_floor_retry_before_claim_resets_stale_coverage_and_preserves_post_claim_progress() {
+    let store = Arc::new(MemoryConfigStore::default());
+    let cycle_key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_BLOOM_NAME_PATH.as_str());
+    let stale_ts = Timestamp::from_second(1_700_000_000).expect("valid stale timestamp");
+    let stale_cycle = CurrentCycle {
+        current: 9,
+        next: 10,
+        cycle_completed: vec![stale_ts],
+        started: stale_ts,
+    };
+    store.objects.lock().await.insert(
+        cycle_key.clone(),
+        encode_scanner_cycle_state(&stale_cycle, 3).expect("stale cycle state should encode"),
+    );
+    store.revisions.lock().await.insert(cycle_key.clone(), 7);
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&DataUsageInfo::default()).expect("identity-less usage should encode"),
+    )
+    .await
+    .expect("unreadable usage floor should persist");
+
+    // First iteration: rebuild publishes a fenced BootstrapPending marker at epoch 4,
+    // then leadership claim fails before `cycle.bin` (still at epoch 3) is updated.
+    rebuild_unreadable_usage_floor(store.clone(), 3, || true)
+        .await
+        .expect("rebuild should publish a fenced bootstrap marker");
+    store.fail_puts_from.lock().await.insert(cycle_key.clone(), 1);
+    let ScannerCycleStateStartup::Ready {
+        cycle: mut cycle_info,
+        mut leader_epoch,
+        revision: mut cycle_revision,
+    } = load_scanner_cycle_state_for_startup(store.clone()).await
+    else {
+        panic!("seeded cycle state should load");
+    };
+    let (usage_floor, usage_floor_startup) = persisted_usage_floor_for_startup(store.clone(), true)
+        .await
+        .expect("rebuilt bootstrap marker should load");
+    assert_eq!(usage_floor_startup, PersistedUsageFloorStartup::BootstrapPending);
+    assert_eq!(usage_floor.leader_epoch, 4);
+    let (allow_bootstrap_pending, reset_policy) =
+        prepare_cycle_for_usage_floor_startup(&mut cycle_info, leader_epoch, usage_floor, usage_floor_startup, true);
+    assert!(allow_bootstrap_pending);
+    assert_eq!(reset_policy, ScannerCycleResetPolicy::ResetCoveragePreservingNext);
+    apply_persisted_usage_floor(&mut cycle_info, &mut leader_epoch, usage_floor);
+    assert!(
+        !claim_scanner_leadership(
+            &CancellationToken::new(),
+            store.clone(),
+            &mut cycle_info,
+            &mut cycle_revision,
+            &mut leader_epoch,
+            allow_bootstrap_pending,
+            reset_policy,
+        )
+        .await,
+        "injected put failure must leave cycle.bin at pre-rebuild epoch 3"
+    );
+
+    // Retry startup (`rebuilt_unreadable_usage_floor == false`): `cycle.bin` still
+    // lags behind the rebuilt bootstrap marker (`3 < 4`), so stale coverage must
+    // still be cleared while preserving `next`.
+    store.fail_puts_from.lock().await.remove(&cycle_key);
+    let ScannerCycleStateStartup::Ready {
+        cycle: mut retry_cycle,
+        leader_epoch: mut retry_epoch,
+        revision: mut retry_revision,
+    } = load_scanner_cycle_state_for_startup(store.clone()).await
+    else {
+        panic!("stale cycle state should still load on retry");
+    };
+    assert_eq!(retry_epoch, 3);
+    let (retry_floor, retry_startup) = persisted_usage_floor_for_startup(store.clone(), true)
+        .await
+        .expect("fenced bootstrap marker should load on retry");
+    assert_eq!(retry_startup, PersistedUsageFloorStartup::BootstrapPending);
+    assert_eq!(retry_floor.leader_epoch, 4);
+    let (allow_bootstrap_pending, reset_policy) =
+        prepare_cycle_for_usage_floor_startup(&mut retry_cycle, retry_epoch, retry_floor, retry_startup, false);
+    assert!(allow_bootstrap_pending);
+    assert_eq!(reset_policy, ScannerCycleResetPolicy::ResetCoveragePreservingNext);
+    assert_eq!(retry_cycle.next, 10);
+    assert_eq!(retry_cycle.current, 0);
+    assert_eq!(retry_cycle.started, Timestamp::default());
+    assert!(retry_cycle.cycle_completed.is_empty());
+
+    apply_persisted_usage_floor(&mut retry_cycle, &mut retry_epoch, retry_floor);
+    assert!(
+        claim_scanner_leadership(
+            &CancellationToken::new(),
+            store.clone(),
+            &mut retry_cycle,
+            &mut retry_revision,
+            &mut retry_epoch,
+            allow_bootstrap_pending,
+            reset_policy,
+        )
+        .await,
+        "retry leadership claim should persist reset cycle state at epoch 5"
+    );
+    let (claimed_cycle, claimed_epoch) = decode_scanner_cycle_state(
+        &read_config(store.clone(), &DATA_USAGE_BLOOM_NAME_PATH)
+            .await
+            .expect("claimed cycle state should persist"),
+    )
+    .expect("claimed cycle state should decode");
+    assert_eq!(claimed_epoch, 5);
+    assert_eq!(claimed_cycle.next, 10);
+    assert_eq!(claimed_cycle.current, 0);
+    assert!(claimed_cycle.cycle_completed.is_empty());
+
+    // Subsequent restart after `claim_scanner_leadership` already persisted epoch 5:
+    // partial-cycle progress recorded under epoch 5 must be preserved even while
+    // `usage_floor_startup` is still `BootstrapPending`.
+    let progress_ts = Timestamp::from_second(1_700_000_123).expect("valid progress timestamp");
+    let mut partial_cycle = CurrentCycle {
+        current: 10,
+        next: 11,
+        cycle_completed: vec![progress_ts],
+        started: progress_ts,
+    };
+    assert!(
+        persist_scanner_cycle_state(&CancellationToken::new(), store.clone(), &mut partial_cycle, &mut retry_revision, 5).await
+    );
+    let ScannerCycleStateStartup::Ready {
+        cycle: mut resumed_cycle,
+        leader_epoch: resumed_epoch,
+        revision: _,
+    } = load_scanner_cycle_state_for_startup(store.clone()).await
+    else {
+        panic!("post-claim cycle state should load");
+    };
+    assert_eq!(resumed_epoch, 5);
+    let (resumed_floor, resumed_startup) = persisted_usage_floor_for_startup(store.clone(), true)
+        .await
+        .expect("fenced bootstrap marker should still load");
+    assert_eq!(resumed_startup, PersistedUsageFloorStartup::BootstrapPending);
+    assert_eq!(resumed_floor.leader_epoch, 5);
+    let (allow_bootstrap_pending, reset_policy) =
+        prepare_cycle_for_usage_floor_startup(&mut resumed_cycle, resumed_epoch, resumed_floor, resumed_startup, false);
+    assert!(allow_bootstrap_pending);
+    assert_eq!(reset_policy, ScannerCycleResetPolicy::None);
+    assert_eq!(resumed_cycle.current, 10);
+    assert_eq!(resumed_cycle.next, 11);
+    assert_eq!(resumed_cycle.started, progress_ts);
+    assert_eq!(resumed_cycle.cycle_completed, vec![progress_ts]);
+}
+
+#[tokio::test]
+#[serial]
+async fn fenced_bootstrap_pending_above_cycle_epoch_resets_stale_coverage_on_supervisor_startup() {
+    temp_env::async_with_vars(SUPERVISOR_ENV, async {
+        crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+        crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+        reset_recovery_status();
+        let (_dir, store) = setup_scanner_cycle_store_with_usage_baseline(false).await;
+        let stale_ts = Timestamp::from_second(1_700_000_000).expect("valid stale timestamp");
+        let stale_cycle = CurrentCycle {
+            current: 9,
+            next: 10,
+            cycle_completed: vec![stale_ts],
+            started: stale_ts,
+        };
+        save_config(
+            store.clone(),
+            DATA_USAGE_BLOOM_NAME_PATH.as_str(),
+            encode_scanner_cycle_state(&stale_cycle, 3).expect("stale cycle state should encode"),
+        )
+        .await
+        .expect("stale cycle state should persist");
+        let pending = DataUsageInfo {
+            scanner_epoch: Some(4),
+            usage_snapshot_bootstrap_pending: true,
+            ..Default::default()
+        };
+        save_config(
+            store.clone(),
+            DATA_USAGE_OBJ_NAME_PATH.as_str(),
+            serde_json::to_vec(&pending).expect("bootstrap pending marker should encode"),
+        )
+        .await
+        .expect("bootstrap pending marker should persist");
+
+        let ctx = CancellationToken::new();
+        let _cancel_on_drop = ctx.clone().drop_guard();
+        init_data_scanner_with_storage(ctx.clone(), store.clone(), ScannerRuntimeGuard::new()).await;
+
+        let (cycle, epoch) = wait_for_persisted_cycle(&store, |cycle, epoch| epoch >= 5 && cycle.next >= 10).await;
+        assert!(epoch >= 5, "supervisor must advance epoch above bootstrap marker: {epoch}");
+        assert!(cycle.next >= 10, "supervisor must preserve cycle.next lower bound: {cycle:?}");
+        assert!(
+            !cycle.cycle_completed.contains(&stale_ts),
+            "supervisor retry must clear stale cycle_completed from pre-rebuild epoch: {cycle:?}"
+        );
+        stop_supervisor(ctx).await;
+        global_metrics().set_cycle(None).await;
+        crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+    })
+    .await;
+    crate::runtime_config::refresh_scanner_runtime_config_for_tests();
 }

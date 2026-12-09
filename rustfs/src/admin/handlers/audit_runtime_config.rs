@@ -20,6 +20,7 @@ use crate::admin::storage_api::config::{
     read_admin_server_config_snapshot, read_existing_admin_server_config_no_lock, save_admin_server_config_snapshot,
     with_admin_server_config_read_lock,
 };
+use futures::future::BoxFuture;
 use rustfs_audit::{audit_system, start_audit_system as start_global_audit_system, system::AuditSystemState};
 use rustfs_config::DEFAULT_DELIMITER;
 use rustfs_config::server_config::Config;
@@ -43,100 +44,105 @@ fn audit_config_convergence_error(persisted: bool, error: impl std::fmt::Display
     }
 }
 
-pub(crate) async fn apply_audit_runtime_config(specs: &[AdminTargetSpec], config: Config) -> S3Result<()> {
+pub(crate) fn apply_audit_runtime_config(specs: &[AdminTargetSpec], config: Config) -> BoxFuture<'static, S3Result<()>> {
     let has_targets = has_any_audit_targets(specs, &config);
-
-    if let Some(system) = audit_system() {
-        match system.get_state().await {
-            AuditSystemState::Running | AuditSystemState::Paused | AuditSystemState::Starting => {
-                if has_targets {
-                    system.reload_config(config).await.map_err(|_| {
-                        warn!(reason = "reload_failed", "Failed to reload local audit runtime");
-                        s3_error!(InternalError, "failed to reload audit config")
-                    })?;
-                } else {
-                    system.close().await.map_err(|_| {
-                        warn!(reason = "stop_failed", "Failed to stop local audit runtime");
-                        s3_error!(InternalError, "failed to stop audit system")
-                    })?;
+    Box::pin(async move {
+        if let Some(system) = audit_system() {
+            match system.get_state().await {
+                AuditSystemState::Running | AuditSystemState::Paused | AuditSystemState::Starting => {
+                    if has_targets {
+                        system.reload_config(config).await.map_err(|_| {
+                            warn!(reason = "reload_failed", "Failed to reload local audit runtime");
+                            s3_error!(InternalError, "failed to reload audit config")
+                        })?;
+                    } else {
+                        system.close().await.map_err(|_| {
+                            warn!(reason = "stop_failed", "Failed to stop local audit runtime");
+                            s3_error!(InternalError, "failed to stop audit system")
+                        })?;
+                    }
+                }
+                AuditSystemState::Stopped | AuditSystemState::Stopping => {
+                    if has_targets {
+                        system.start(config).await.map_err(|_| {
+                            warn!(reason = "start_failed", "Failed to start local audit runtime");
+                            s3_error!(InternalError, "failed to start audit system")
+                        })?;
+                    }
                 }
             }
-            AuditSystemState::Stopped | AuditSystemState::Stopping => {
-                if has_targets {
-                    system.start(config).await.map_err(|_| {
-                        warn!(reason = "start_failed", "Failed to start local audit runtime");
-                        s3_error!(InternalError, "failed to start audit system")
-                    })?;
-                }
-            }
+        } else if has_targets {
+            start_global_audit_system(config).await.map_err(|_| {
+                warn!(reason = "start_failed", "Failed to start global audit runtime");
+                s3_error!(InternalError, "failed to start audit system")
+            })?;
         }
-    } else if has_targets {
-        start_global_audit_system(config).await.map_err(|_| {
-            warn!(reason = "start_failed", "Failed to start global audit runtime");
-            s3_error!(InternalError, "failed to start audit system")
-        })?;
-    }
 
-    Ok(())
+        Ok(())
+    })
 }
 
-async fn update_audit_config_and_reload_for_context<F>(
+fn update_audit_config_and_reload_for_context<F>(
     context: Option<&AppContext>,
     specs: &[AdminTargetSpec],
-    mut modifier: F,
-) -> S3Result<()>
+    modifier: F,
+) -> BoxFuture<'static, S3Result<()>>
 where
     F: FnMut(&mut Config) -> bool + Send + 'static,
 {
     let Some(store) = current_object_store_handle_for_context(context) else {
-        return Err(s3_error!(InternalError, "server storage not initialized"));
+        return Box::pin(std::future::ready(Err(s3_error!(InternalError, "server storage not initialized"))));
     };
     let specs = specs.to_vec();
-    supervise_admin_mutation("audit config update", async move {
-        let snapshot = read_admin_server_config_snapshot(store.clone())
-            .await
-            .map_err(|e| s3_error!(InternalError, "failed to read server config: {}", e))?;
-        let mut config = snapshot.config.clone();
-
-        if !modifier(&mut config) {
-            return Ok(());
-        }
-
-        let persisted = save_admin_server_config_snapshot(store.clone(), &config, &snapshot)
-            .await
-            .map_err(|e| s3_error!(InternalError, "failed to save audit config: {}", e))?
-            .persisted();
-        drop(snapshot);
-
-        let read_store = store.clone();
-        with_runtime_config_reload_lock(async move {
-            let latest = with_admin_server_config_read_lock(store, move || read_existing_admin_server_config_no_lock(read_store))
+    Box::pin(async move {
+        let mut modifier = modifier;
+        supervise_admin_mutation("audit config update", async move {
+            let snapshot = read_admin_server_config_snapshot(store.clone())
                 .await
-                .map_err(|e| s3_error!(InternalError, "failed to lock server config for audit reload: {}", e))?
-                .map_err(|e| s3_error!(InternalError, "failed to read latest server config for audit reload: {}", e))?;
+                .map_err(|e| s3_error!(InternalError, "failed to read server config: {}", e))?;
+            let mut config = snapshot.config.clone();
 
-            apply_audit_runtime_config(&specs, latest).await
+            if !modifier(&mut config) {
+                return Ok(());
+            }
+
+            let persisted = save_admin_server_config_snapshot(store.clone(), &config, &snapshot)
+                .await
+                .map_err(|e| s3_error!(InternalError, "failed to save audit config: {}", e))?
+                .persisted();
+            drop(snapshot);
+
+            let read_store = store.clone();
+            with_runtime_config_reload_lock(async move {
+                let latest =
+                    with_admin_server_config_read_lock(store, move || read_existing_admin_server_config_no_lock(read_store))
+                        .await
+                        .map_err(|e| s3_error!(InternalError, "failed to lock server config for audit reload: {}", e))?
+                        .map_err(|e| s3_error!(InternalError, "failed to read latest server config for audit reload: {}", e))?;
+
+                apply_audit_runtime_config(&specs, latest).await
+            })
+            .await
+            .map_err(|e| audit_config_convergence_error(persisted, e))
         })
         .await
-        .map_err(|e| audit_config_convergence_error(persisted, e))
     })
-    .await
 }
 
-pub(crate) async fn update_audit_config_and_reload<F>(specs: &[AdminTargetSpec], modifier: F) -> S3Result<()>
+pub(crate) fn update_audit_config_and_reload<F>(specs: &[AdminTargetSpec], modifier: F) -> BoxFuture<'static, S3Result<()>>
 where
     F: FnMut(&mut Config) -> bool + Send + 'static,
 {
     let context = current_app_context();
-    update_audit_config_and_reload_for_context(context.as_deref(), specs, modifier).await
+    update_audit_config_and_reload_for_context(context.as_deref(), specs, modifier)
 }
 
-pub(crate) async fn set_audit_target_config(
+pub(crate) fn set_audit_target_config(
     specs: &[AdminTargetSpec],
     subsystem: &str,
     target_name: &str,
     kvs: rustfs_config::server_config::KVS,
-) -> S3Result<()> {
+) -> BoxFuture<'static, S3Result<()>> {
     let subsystem = subsystem.to_lowercase();
     let target_name = target_name.to_lowercase();
     update_audit_config_and_reload(specs, move |config| {
@@ -147,10 +153,13 @@ pub(crate) async fn set_audit_target_config(
             .insert(target_name.clone(), kvs.clone());
         true
     })
-    .await
 }
 
-pub(crate) async fn remove_audit_target_config(specs: &[AdminTargetSpec], subsystem: &str, target_name: &str) -> S3Result<()> {
+pub(crate) fn remove_audit_target_config(
+    specs: &[AdminTargetSpec],
+    subsystem: &str,
+    target_name: &str,
+) -> BoxFuture<'static, S3Result<()>> {
     let subsystem = subsystem.to_lowercase();
     let target_name = target_name.to_lowercase();
     update_audit_config_and_reload(specs, move |config| {
@@ -165,7 +174,6 @@ pub(crate) async fn remove_audit_target_config(specs: &[AdminTargetSpec], subsys
         }
         changed
     })
-    .await
 }
 
 #[cfg(test)]

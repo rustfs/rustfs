@@ -61,6 +61,7 @@ native_routes!(
     delete_v3_target_by_target_type_by_target_name::DeleteV3TargetByTargetTypeByTargetName,
     get_v3_bucket_etag_by_bucket::GetV3BucketEtagByBucket,
     get_v3_pools_maintenance_status::GetV3PoolsMaintenanceStatus,
+    get_v3_replication_legacy_metadata::GetV3ReplicationLegacyMetadata,
     get_v3_site_replication_remove_v2_capabilities::GetV3SiteReplicationRemoveV2Capabilities,
     get_v3_version_check::GetV3VersionCheck,
     get_v4_buckets_by_bucket_lifecycle_hourly::GetV4BucketsByBucketLifecycleHourly,
@@ -72,6 +73,9 @@ native_routes!(
     post_v3_pools_maintenance_exit::PostV3PoolsMaintenanceExit,
     post_v3_pools_preflight::PostV3PoolsPreflight,
     post_v3_pools_reload::PostV3PoolsReload,
+    post_v3_replication_legacy_metadata::PostV3ReplicationLegacyMetadata,
+    post_v3_replication_replica_metadata_by_bucket::PostV3ReplicationReplicaMetadataByBucket,
+    post_v3_replication_replica_tags_by_bucket::PostV3ReplicationReplicaTagsByBucket,
     post_v4_account_permissions::PostV4AccountPermissions,
     post_v4_heal_mrf_cluster_responsibilities_actions::PostV4HealMrfClusterResponsibilitiesActions,
     put_v3_bucket_etag_by_bucket::PutV3BucketEtagByBucket,
@@ -108,9 +112,9 @@ mod tests {
             .collect();
         let deferred: Vec<_> = added.iter().copied().filter(|record| !contains(record.operation)).collect();
 
-        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 8);
-        assert_eq!(added.iter().filter(|record| record.method != "GET").count(), 13);
-        assert_eq!(added.len(), 21);
+        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 9);
+        assert_eq!(added.iter().filter(|record| record.method != "GET").count(), 16);
+        assert_eq!(added.len(), 25);
         assert!(deferred.is_empty(), "deferred native routes remain: {deferred:?}");
         assert_eq!(ROWS.len(), added.len());
 

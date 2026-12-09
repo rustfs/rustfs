@@ -6,6 +6,7 @@ use super::*;
 use std::cmp::Ordering;
 
 type ResourceSnapshotCache = BTreeMap<(String, String, String), (VectorMaintenanceResourceSnapshot, VectorIndexDeleteIntent)>;
+type ClassifiedCatalogSource = (VectorCatalogRetirementTargetV1, Option<(VectorMaintenanceResourceSnapshot, Source)>);
 
 const PROOF_FACTS_PER_PAGE: usize = 256;
 const PROOF_PAGE_BODY_BUDGET: usize = VECTOR_BUCKET_RETIREMENT_PAGE_MAX_BYTES - 65_536;
@@ -194,83 +195,87 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         }
     }
 
-    async fn read_source_object_from_raw_or_backend(
-        &self,
-        path: &str,
+    fn read_source_object_from_raw_or_backend<'a>(
+        &'a self,
+        path: &'a str,
         max_bytes: usize,
-        raw_objects: Option<&BTreeMap<String, TableCatalogObject>>,
-    ) -> TableCatalogStoreResult<Option<TableCatalogObject>> {
-        if let Some(raw_objects) = raw_objects {
-            let Some(object) = raw_objects.get(path) else {
-                return Ok(None);
-            };
-            if object.data.len() > max_bytes {
-                return Err(maintenance_error("Catalog source exceeds its maximum record size"));
+        raw_objects: Option<&'a BTreeMap<String, TableCatalogObject>>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<TableCatalogObject>>> {
+        Box::pin(async move {
+            if let Some(raw_objects) = raw_objects {
+                let Some(object) = raw_objects.get(path) else {
+                    return Ok(None);
+                };
+                if object.data.len() > max_bytes {
+                    return Err(maintenance_error("Catalog source exceeds its maximum record size"));
+                }
+                return Ok(Some(object.clone()));
             }
-            return Ok(Some(object.clone()));
-        }
-        self.backend.read_object_limited(self.catalog_bucket(), path, max_bytes).await
+            self.backend.read_object_limited(self.catalog_bucket(), path, max_bytes).await
+        })
     }
 
-    async fn bucket_source_resource_with_raw(
-        &self,
-        bucket: &BucketHandle,
-        source: &Source,
-        raw_objects: Option<&BTreeMap<String, TableCatalogObject>>,
-    ) -> TableCatalogStoreResult<VectorMaintenanceResourceV1> {
-        let owned = match source {
-            Source::Job(value) => value.resource.clone(),
-            Source::Result(value) => value.resource.clone(),
-            Source::Evidence(value) => value.resource.clone(),
-            Source::Plan(value) => value.resource.clone(),
-            Source::Authorization(value) => value.resource.clone(),
-            Source::Progress(value) => value.resource.clone(),
-            Source::Head(value) => VectorMaintenanceResourceV1::try_new(
-                CatalogHead::from_vector_entry(value)?.resource_identity(),
-                &Namespace::parse(&value.namespace).map_err(|e| maintenance_error(&e.to_string()))?,
-                &CatalogName::parse(&value.table).map_err(|e| maintenance_error(&e.to_string()))?,
-            )?,
-            Source::Create(value) => VectorMaintenanceResourceV1::try_new(
-                &value.resource_identity()?,
-                &Namespace::parse(&value.namespace).map_err(|e| maintenance_error(&e.to_string()))?,
-                &CatalogName::parse(&value.name).map_err(|e| maintenance_error(&e.to_string()))?,
-            )?,
-            Source::Delete(value) => VectorMaintenanceResourceV1::try_new(
-                CatalogHead::from_vector_entry(&value.deleted_entry)?.resource_identity(),
-                &Namespace::parse(&value.namespace).map_err(|e| maintenance_error(&e.to_string()))?,
-                &CatalogName::parse(&value.name).map_err(|e| maintenance_error(&e.to_string()))?,
-            )?,
-            Source::Commit(value) => {
-                self.paths
-                    .validate_commit_entry(value, bucket.storage_bucket_id().as_str(), &value.table_id)?;
-                let binding = value
-                    .vector_commit_binding
-                    .as_ref()
-                    .ok_or_else(|| evidence_error("commit source lacks complete Vector binding"))?;
-                if binding.bucket.to_handle()? != *bucket || binding.table_id != value.table_id {
-                    return Err(evidence_error("commit source belongs to another complete bucket identity"));
+    fn bucket_source_resource_with_raw<'a>(
+        &'a self,
+        bucket: &'a BucketHandle,
+        source: &'a Source,
+        raw_objects: Option<&'a BTreeMap<String, TableCatalogObject>>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<VectorMaintenanceResourceV1>> {
+        Box::pin(async move {
+            let owned = match source {
+                Source::Job(value) => value.resource.clone(),
+                Source::Result(value) => value.resource.clone(),
+                Source::Evidence(value) => value.resource.clone(),
+                Source::Plan(value) => value.resource.clone(),
+                Source::Authorization(value) => value.resource.clone(),
+                Source::Progress(value) => value.resource.clone(),
+                Source::Head(value) => VectorMaintenanceResourceV1::try_new(
+                    CatalogHead::from_vector_entry(value)?.resource_identity(),
+                    &Namespace::parse(&value.namespace).map_err(|e| maintenance_error(&e.to_string()))?,
+                    &CatalogName::parse(&value.table).map_err(|e| maintenance_error(&e.to_string()))?,
+                )?,
+                Source::Create(value) => VectorMaintenanceResourceV1::try_new(
+                    &value.resource_identity()?,
+                    &Namespace::parse(&value.namespace).map_err(|e| maintenance_error(&e.to_string()))?,
+                    &CatalogName::parse(&value.name).map_err(|e| maintenance_error(&e.to_string()))?,
+                )?,
+                Source::Delete(value) => VectorMaintenanceResourceV1::try_new(
+                    CatalogHead::from_vector_entry(&value.deleted_entry)?.resource_identity(),
+                    &Namespace::parse(&value.namespace).map_err(|e| maintenance_error(&e.to_string()))?,
+                    &CatalogName::parse(&value.name).map_err(|e| maintenance_error(&e.to_string()))?,
+                )?,
+                Source::Commit(value) => {
+                    self.paths
+                        .validate_commit_entry(value, bucket.storage_bucket_id().as_str(), &value.table_id)?;
+                    let binding = value
+                        .vector_commit_binding
+                        .as_ref()
+                        .ok_or_else(|| evidence_error("commit source lacks complete Vector binding"))?;
+                    if binding.bucket.to_handle()? != *bucket || binding.table_id != value.table_id {
+                        return Err(evidence_error("commit source belongs to another complete bucket identity"));
+                    }
+                    let path = self
+                        .paths
+                        .vector_delete_intent_path(bucket.storage_bucket_id().as_str(), &value.table_id);
+                    let object = self
+                        .read_source_object_from_raw_or_backend(&path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES, raw_objects)
+                        .await?
+                        .ok_or_else(|| evidence_error("commit resource has no exact deletion intent"))?;
+                    let intent: VectorIndexDeleteIntent = decode_source(&object)?;
+                    intent.validate()?;
+                    VectorMaintenanceResourceV1::try_new(
+                        CatalogHead::from_vector_entry(&intent.deleted_entry)?.resource_identity(),
+                        &Namespace::parse(&intent.namespace).map_err(|e| maintenance_error(&e.to_string()))?,
+                        &CatalogName::parse(&intent.name).map_err(|e| maintenance_error(&e.to_string()))?,
+                    )?
                 }
-                let path = self
-                    .paths
-                    .vector_delete_intent_path(bucket.storage_bucket_id().as_str(), &value.table_id);
-                let object = self
-                    .read_source_object_from_raw_or_backend(&path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES, raw_objects)
-                    .await?
-                    .ok_or_else(|| evidence_error("commit resource has no exact deletion intent"))?;
-                let intent: VectorIndexDeleteIntent = decode_source(&object)?;
-                intent.validate()?;
-                VectorMaintenanceResourceV1::try_new(
-                    CatalogHead::from_vector_entry(&intent.deleted_entry)?.resource_identity(),
-                    &Namespace::parse(&intent.namespace).map_err(|e| maintenance_error(&e.to_string()))?,
-                    &CatalogName::parse(&intent.name).map_err(|e| maintenance_error(&e.to_string()))?,
-                )?
+            };
+            owned.validate()?;
+            if owned.bucket.to_handle()? != *bucket {
+                return Err(evidence_error("Catalog source belongs to another complete bucket identity"));
             }
-        };
-        owned.validate()?;
-        if owned.bucket.to_handle()? != *bucket {
-            return Err(evidence_error("Catalog source belongs to another complete bucket identity"));
-        }
-        Ok(owned)
+            Ok(owned)
+        })
     }
 
     fn deleted_snapshot_from_raw_objects(
@@ -382,220 +387,228 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Ok(current)
     }
 
-    async fn classify_catalog_source_with_raw(
-        &self,
-        bucket: &BucketHandle,
-        key: &str,
-        object: &TableCatalogObject,
-        raw_objects: Option<&BTreeMap<String, TableCatalogObject>>,
-        snapshot_cache: Option<&mut ResourceSnapshotCache>,
-        fence: &TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<(VectorCatalogRetirementTargetV1, Option<(VectorMaintenanceResourceSnapshot, Source)>)> {
-        self.require_bucket_retirement_identity(bucket)?;
-        fence.ensure_held()?;
-        if object.data.len() > VECTOR_BUCKET_RETIREMENT_PAGE_MAX_BYTES {
-            return Err(maintenance_error("Catalog source exceeds its original record limit"));
-        }
-        let reference = exact_source(key, object)?;
-        let storage = bucket.storage_bucket_id().as_str();
-        let namespace = Namespace::parse("indexes").map_err(|e| maintenance_error(&e.to_string()))?;
-        let (kind, resource, details) = if key == self.paths.table_bucket_entry_path(storage) {
-            let parent: TableBucketEntry = decode_source(object)?;
-            let expected = TableBucketEntry {
-                vector_bucket_binding: Some(VectorBucketBindingV1::from_handle(bucket)?),
-                version: 2,
-                table_bucket: storage.into(),
-                catalog_type: "s3vectors".into(),
-                warehouse_root: format!("s3://{storage}/"),
-                state: TableCatalogEntryState::Active,
-                properties: BTreeMap::new(),
-                active_rename_id: None,
-                created_at: None,
-                updated_at: None,
-            };
-            if parent != expected {
-                return Err(evidence_error("Catalog parent differs from its exact canonical Vector binding"));
+    fn classify_catalog_source_with_raw<'a>(
+        &'a self,
+        bucket: &'a BucketHandle,
+        key: &'a str,
+        object: &'a TableCatalogObject,
+        raw_objects: Option<&'a BTreeMap<String, TableCatalogObject>>,
+        snapshot_cache: Option<&'a mut ResourceSnapshotCache>,
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<ClassifiedCatalogSource>> {
+        Box::pin(async move {
+            self.require_bucket_retirement_identity(bucket)?;
+            fence.ensure_held()?;
+            if object.data.len() > VECTOR_BUCKET_RETIREMENT_PAGE_MAX_BYTES {
+                return Err(maintenance_error("Catalog source exceeds its original record limit"));
             }
-            (Kind::BucketEntry, None, None)
-        } else if key == self.paths.namespace_entry_path(storage, &namespace) {
-            let entry: NamespaceEntry = decode_source(object)?;
-            let expected = NamespaceEntry {
-                version: 1,
-                table_bucket: storage.into(),
-                namespace: namespace.public_name(),
-                namespace_id: namespace.storage_id(),
-                state: TableCatalogEntryState::Active,
-                properties: BTreeMap::new(),
-                created_at: None,
-                updated_at: None,
-            };
-            if entry != expected {
-                return Err(evidence_error("Catalog namespace differs from its canonical Vector registration"));
-            }
-            (Kind::NamespaceEntry, None, None)
-        } else {
-            if !self.bucket_retirement_source_path_known(bucket, key)? {
-                return Err(evidence_error("unrecognized Vector Catalog source path"));
-            }
-            let source = decode_resource_source(object)?;
-            let resource = self.bucket_source_resource_with_raw(bucket, &source, raw_objects).await?;
-            let (current, delete_intent) = match (raw_objects, snapshot_cache) {
-                (Some(raw_objects), Some(cache)) => {
-                    let rkey = resource_key(&resource);
-                    if let Some(cached) = cache.get(&rkey) {
-                        cached.clone()
-                    } else {
-                        let resolved = self.deleted_snapshot_from_raw_objects(bucket, &resource, raw_objects)?;
-                        cache.insert(rkey, resolved.clone());
-                        resolved
-                    }
+            let reference = exact_source(key, object)?;
+            let storage = bucket.storage_bucket_id().as_str();
+            let namespace = Namespace::parse("indexes").map_err(|e| maintenance_error(&e.to_string()))?;
+            let (kind, resource, details) = if key == self.paths.table_bucket_entry_path(storage) {
+                let parent: TableBucketEntry = decode_source(object)?;
+                let expected = TableBucketEntry {
+                    vector_bucket_binding: Some(VectorBucketBindingV1::from_handle(bucket)?),
+                    version: 2,
+                    table_bucket: storage.into(),
+                    catalog_type: "s3vectors".into(),
+                    warehouse_root: format!("s3://{storage}/"),
+                    state: TableCatalogEntryState::Active,
+                    properties: BTreeMap::new(),
+                    active_rename_id: None,
+                    created_at: None,
+                    updated_at: None,
+                };
+                if parent != expected {
+                    return Err(evidence_error("Catalog parent differs from its exact canonical Vector binding"));
                 }
-                (Some(raw_objects), None) => self.deleted_snapshot_from_raw_objects(bucket, &resource, raw_objects)?,
-                (None, _) => {
-                    #[cfg(test)]
-                    {
-                        let snapshot = self.bucket_deleted_snapshot(&resource).await?;
-                        let intent: VectorIndexDeleteIntent =
-                            decode_source(&self.maintenance_read_ref(&snapshot.observed_object).await?)?;
-                        (snapshot, intent)
-                    }
-                    #[cfg(not(test))]
-                    {
-                        return Err(maintenance_error("unindexed Catalog source classification is unavailable"));
-                    }
+                (Kind::BucketEntry, None, None)
+            } else if key == self.paths.namespace_entry_path(storage, &namespace) {
+                let entry: NamespaceEntry = decode_source(object)?;
+                let expected = NamespaceEntry {
+                    version: 1,
+                    table_bucket: storage.into(),
+                    namespace: namespace.public_name(),
+                    namespace_id: namespace.storage_id(),
+                    state: TableCatalogEntryState::Active,
+                    properties: BTreeMap::new(),
+                    created_at: None,
+                    updated_at: None,
+                };
+                if entry != expected {
+                    return Err(evidence_error("Catalog namespace differs from its canonical Vector registration"));
                 }
-            };
-            let identity = resource.identity()?;
-            let prefix = self.paths.vector_maintenance_prefix(&identity)?;
-            let copied = key == format!("{prefix}sources/{}.json", reference.content_sha256);
-            let kind = if copied {
-                if !matches!(
-                    source,
-                    Source::Create(_)
-                        | Source::Delete(_)
-                        | Source::Commit(_)
-                        | Source::Job(_)
-                        | Source::Authorization(_)
-                        | Source::Progress(_)
-                ) {
-                    return Err(maintenance_error("unsupported maintenance source-copy schema"));
-                }
-                Kind::MaintenanceSource
+                (Kind::NamespaceEntry, None, None)
             } else {
-                match &source {
-                    Source::Head(entry) => {
-                        if entry.as_ref() != &delete_intent.deleted_entry {
-                            return Err(evidence_error("retained resource head differs from its deletion intent"));
-                        }
-                        Kind::TableEntry
-                    }
-                    Source::Create(intent) => {
-                        if intent.phase != VectorIndexCreatePhase::Published {
-                            return Err(evidence_error("create reservation is unfinished"));
-                        }
-                        Kind::CreateIntent
-                    }
-                    Source::Delete(intent) => {
-                        if !matches!(intent.phase, VectorIndexDeletePhase::LogicallyDeleted | VectorIndexDeletePhase::Complete)
-                            || !covers_reference(&reference, &(&current.observed_object).into())
-                        {
-                            return Err(evidence_error("delete intent is incomplete or differs from current resource"));
-                        }
-                        Kind::DeleteIntent
-                    }
-                    Source::Commit(log) => {
-                        if log.status != CommitLogStatus::Committed {
-                            return Err(evidence_error("Catalog commit has no complete committed result"));
-                        }
-                        if key == self.paths.commit_log_entry_path(storage, &resource.table_id, &log.commit_id) {
-                            Kind::CommitLog
-                        } else if log
-                            .idempotency_key
-                            .as_ref()
-                            .is_some_and(|id| key == self.paths.commit_idempotency_entry_path(storage, &resource.table_id, id))
-                        {
-                            let canonical = self.paths.commit_log_entry_path(storage, &resource.table_id, &log.commit_id);
-                            let original = self
-                                .read_source_object_from_raw_or_backend(
-                                    &canonical,
-                                    VECTOR_MAINTENANCE_RECORD_MAX_BYTES,
-                                    raw_objects,
-                                )
-                                .await?
-                                .ok_or_else(|| evidence_error("idempotency copy has no canonical commit"))?;
-                            if decode_source::<CommitLogEntry>(&original)? != **log {
-                                return Err(evidence_error("idempotency copy differs from original commit"));
-                            }
-                            Kind::CommitIdempotency
-                        } else {
-                            return Err(maintenance_error("commit source path differs from its original identity"));
-                        }
-                    }
-                    Source::Job(job) => {
-                        if key != self.paths.vector_maintenance_job_path(&identity, job.job_id)? {
-                            return Err(maintenance_error("maintenance job path differs from original identity"));
-                        }
-                        if !(job.state == VectorMaintenanceJobState::Queued && job.attempt == 0)
-                            && !matches!(
-                                job.state,
-                                VectorMaintenanceJobState::Succeeded | VectorMaintenanceJobState::PartialRecovered
-                            )
-                        {
-                            return Err(evidence_error("maintenance job remains unfinished or unresolved"));
-                        }
-                        Kind::MaintenanceJob
-                    }
-                    Source::Result(result) => {
-                        let expected = format!(
-                            "{prefix}results/{}/attempt-{}/{}.json",
-                            table_catalog_path_hash(&result.job_id.to_string()),
-                            result.attempt,
-                            reference.content_sha256
-                        );
-                        if key != expected {
-                            return Err(maintenance_error("maintenance result path differs from original job"));
-                        }
-                        Kind::MaintenanceResult
-                    }
-                    Source::Evidence(_) => Kind::RetirementEvidence,
-                    Source::Plan(_) => Kind::RetirementPlan,
-                    Source::Authorization(auth) => {
-                        if key
-                            != format!("{prefix}authorizations/{}.json", table_catalog_path_hash(&auth.retirement_id.to_string()))
-                        {
-                            return Err(maintenance_error("retirement authorization path mismatch"));
-                        }
-                        Kind::RetirementAuthorization
-                    }
-                    Source::Progress(progress) => {
-                        if key
-                            != format!("{prefix}progress/{}.json", table_catalog_path_hash(&progress.retirement_id.to_string()))
-                        {
-                            return Err(maintenance_error("retirement progress path mismatch"));
-                        }
-                        if progress.state != VectorRetirementProgressState::Completed {
-                            return Err(evidence_error("data retirement still has unresolved targets"));
-                        }
-                        Kind::RetirementProgress
-                    }
+                if !self.bucket_retirement_source_path_known(bucket, key)? {
+                    return Err(evidence_error("unrecognized Vector Catalog source path"));
                 }
+                let source = decode_resource_source(object)?;
+                let resource = self.bucket_source_resource_with_raw(bucket, &source, raw_objects).await?;
+                let (current, delete_intent) = match (raw_objects, snapshot_cache) {
+                    (Some(raw_objects), Some(cache)) => {
+                        let rkey = resource_key(&resource);
+                        if let Some(cached) = cache.get(&rkey) {
+                            cached.clone()
+                        } else {
+                            let resolved = self.deleted_snapshot_from_raw_objects(bucket, &resource, raw_objects)?;
+                            cache.insert(rkey, resolved.clone());
+                            resolved
+                        }
+                    }
+                    (Some(raw_objects), None) => self.deleted_snapshot_from_raw_objects(bucket, &resource, raw_objects)?,
+                    (None, _) => {
+                        #[cfg(test)]
+                        {
+                            let snapshot = self.bucket_deleted_snapshot(&resource).await?;
+                            let intent: VectorIndexDeleteIntent =
+                                decode_source(&self.maintenance_read_ref(&snapshot.observed_object).await?)?;
+                            (snapshot, intent)
+                        }
+                        #[cfg(not(test))]
+                        {
+                            return Err(maintenance_error("unindexed Catalog source classification is unavailable"));
+                        }
+                    }
+                };
+                let identity = resource.identity()?;
+                let prefix = self.paths.vector_maintenance_prefix(&identity)?;
+                let copied = key == format!("{prefix}sources/{}.json", reference.content_sha256);
+                let kind = if copied {
+                    if !matches!(
+                        source,
+                        Source::Create(_)
+                            | Source::Delete(_)
+                            | Source::Commit(_)
+                            | Source::Job(_)
+                            | Source::Authorization(_)
+                            | Source::Progress(_)
+                    ) {
+                        return Err(maintenance_error("unsupported maintenance source-copy schema"));
+                    }
+                    Kind::MaintenanceSource
+                } else {
+                    match &source {
+                        Source::Head(entry) => {
+                            if entry.as_ref() != &delete_intent.deleted_entry {
+                                return Err(evidence_error("retained resource head differs from its deletion intent"));
+                            }
+                            Kind::TableEntry
+                        }
+                        Source::Create(intent) => {
+                            if intent.phase != VectorIndexCreatePhase::Published {
+                                return Err(evidence_error("create reservation is unfinished"));
+                            }
+                            Kind::CreateIntent
+                        }
+                        Source::Delete(intent) => {
+                            if !matches!(
+                                intent.phase,
+                                VectorIndexDeletePhase::LogicallyDeleted | VectorIndexDeletePhase::Complete
+                            ) || !covers_reference(&reference, &(&current.observed_object).into())
+                            {
+                                return Err(evidence_error("delete intent is incomplete or differs from current resource"));
+                            }
+                            Kind::DeleteIntent
+                        }
+                        Source::Commit(log) => {
+                            if log.status != CommitLogStatus::Committed {
+                                return Err(evidence_error("Catalog commit has no complete committed result"));
+                            }
+                            if key == self.paths.commit_log_entry_path(storage, &resource.table_id, &log.commit_id) {
+                                Kind::CommitLog
+                            } else if log.idempotency_key.as_ref().is_some_and(|id| {
+                                key == self.paths.commit_idempotency_entry_path(storage, &resource.table_id, id)
+                            }) {
+                                let canonical = self.paths.commit_log_entry_path(storage, &resource.table_id, &log.commit_id);
+                                let original = self
+                                    .read_source_object_from_raw_or_backend(
+                                        &canonical,
+                                        VECTOR_MAINTENANCE_RECORD_MAX_BYTES,
+                                        raw_objects,
+                                    )
+                                    .await?
+                                    .ok_or_else(|| evidence_error("idempotency copy has no canonical commit"))?;
+                                if decode_source::<CommitLogEntry>(&original)? != **log {
+                                    return Err(evidence_error("idempotency copy differs from original commit"));
+                                }
+                                Kind::CommitIdempotency
+                            } else {
+                                return Err(maintenance_error("commit source path differs from its original identity"));
+                            }
+                        }
+                        Source::Job(job) => {
+                            if key != self.paths.vector_maintenance_job_path(&identity, job.job_id)? {
+                                return Err(maintenance_error("maintenance job path differs from original identity"));
+                            }
+                            if !(job.state == VectorMaintenanceJobState::Queued && job.attempt == 0)
+                                && !matches!(
+                                    job.state,
+                                    VectorMaintenanceJobState::Succeeded | VectorMaintenanceJobState::PartialRecovered
+                                )
+                            {
+                                return Err(evidence_error("maintenance job remains unfinished or unresolved"));
+                            }
+                            Kind::MaintenanceJob
+                        }
+                        Source::Result(result) => {
+                            let expected = format!(
+                                "{prefix}results/{}/attempt-{}/{}.json",
+                                table_catalog_path_hash(&result.job_id.to_string()),
+                                result.attempt,
+                                reference.content_sha256
+                            );
+                            if key != expected {
+                                return Err(maintenance_error("maintenance result path differs from original job"));
+                            }
+                            Kind::MaintenanceResult
+                        }
+                        Source::Evidence(_) => Kind::RetirementEvidence,
+                        Source::Plan(_) => Kind::RetirementPlan,
+                        Source::Authorization(auth) => {
+                            if key
+                                != format!(
+                                    "{prefix}authorizations/{}.json",
+                                    table_catalog_path_hash(&auth.retirement_id.to_string())
+                                )
+                            {
+                                return Err(maintenance_error("retirement authorization path mismatch"));
+                            }
+                            Kind::RetirementAuthorization
+                        }
+                        Source::Progress(progress) => {
+                            if key
+                                != format!(
+                                    "{prefix}progress/{}.json",
+                                    table_catalog_path_hash(&progress.retirement_id.to_string())
+                                )
+                            {
+                                return Err(maintenance_error("retirement progress path mismatch"));
+                            }
+                            if progress.state != VectorRetirementProgressState::Completed {
+                                return Err(evidence_error("data retirement still has unresolved targets"));
+                            }
+                            Kind::RetirementProgress
+                        }
+                    }
+                };
+                (kind, Some(resource), Some((current, source)))
             };
-            (kind, Some(resource), Some((current, source)))
-        };
-        let target = VectorCatalogRetirementTargetV1 {
-            kind,
-            resource,
-            object_key: reference.object_key,
-            etag: reference
-                .etag
-                .ok_or_else(|| maintenance_error("Catalog target ETag is absent"))?,
-            body_revision: reference.body_revision,
-            content_sha256: reference.content_sha256,
-            content_length: reference.content_length,
-        };
-        self.validate_bucket_retirement_target_path(&VectorBucketBindingV1::from_handle(bucket)?, &target)?;
-        fence.ensure_held()?;
-        Ok((target, details))
+            let target = VectorCatalogRetirementTargetV1 {
+                kind,
+                resource,
+                object_key: reference.object_key,
+                etag: reference
+                    .etag
+                    .ok_or_else(|| maintenance_error("Catalog target ETag is absent"))?,
+                body_revision: reference.body_revision,
+                content_sha256: reference.content_sha256,
+                content_length: reference.content_length,
+            };
+            self.validate_bucket_retirement_target_path(&VectorBucketBindingV1::from_handle(bucket)?, &target)?;
+            fence.ensure_held()?;
+            Ok((target, details))
+        })
     }
 
     #[cfg(test)]
@@ -612,60 +625,62 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             .0)
     }
 
-    pub(super) async fn index_bucket_catalog_sources(
-        &self,
-        bucket: &BucketHandle,
-        fence: &TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<IndexedBucketCatalog> {
-        self.require_bucket_retirement_identity(bucket)?;
-        fence.ensure_held()?;
-        self.backend.revalidate_bucket_handle(bucket).await?;
-        let collected = self.collect_bucket_catalog_sources(bucket, fence).await?;
-        let mut raw_objects = BTreeMap::new();
-        for (key, object) in collected {
-            if object.data.len() > VECTOR_BUCKET_RETIREMENT_PAGE_MAX_BYTES {
-                return Err(maintenance_error("Catalog source exceeds its original record limit"));
+    pub(super) fn index_bucket_catalog_sources<'a>(
+        &'a self,
+        bucket: &'a BucketHandle,
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<IndexedBucketCatalog>> {
+        Box::pin(async move {
+            self.require_bucket_retirement_identity(bucket)?;
+            fence.ensure_held()?;
+            self.backend.revalidate_bucket_handle(bucket).await?;
+            let collected = self.collect_bucket_catalog_sources(bucket, fence).await?;
+            let mut raw_objects = BTreeMap::new();
+            for (key, object) in collected {
+                if object.data.len() > VECTOR_BUCKET_RETIREMENT_PAGE_MAX_BYTES {
+                    return Err(maintenance_error("Catalog source exceeds its original record limit"));
+                }
+                raw_objects.insert(key, object);
             }
-            raw_objects.insert(key, object);
-        }
-        let mut targets_in_order = Vec::with_capacity(raw_objects.len());
-        let mut classified_by_key = BTreeMap::new();
-        let mut by_resource: BTreeMap<(String, String, String), IndexedRetiredResource> = BTreeMap::new();
-        let mut snapshot_cache = BTreeMap::new();
-        for (key, object) in &raw_objects {
-            let (target, details) = self
-                .classify_catalog_source_with_raw(bucket, key, object, Some(&raw_objects), Some(&mut snapshot_cache), fence)
-                .await?;
-            if let (Some(owner), Some((snapshot, source))) = (target.resource.as_ref(), details) {
-                let entry = by_resource
-                    .entry(resource_key(owner))
-                    .or_insert_with(|| IndexedRetiredResource {
-                        snapshot,
-                        items: Vec::new(),
-                        dependencies_by_key: BTreeMap::new(),
-                    });
-                visit_source_dependencies(&source, |dependency| {
-                    if dependency.object_key != *key {
-                        entry
-                            .dependencies_by_key
-                            .entry(dependency.object_key.clone())
-                            .or_default()
-                            .push(dependency.clone());
-                    }
-                    Ok(())
-                })?;
-                entry.items.push((target.clone(), source));
+            let mut targets_in_order = Vec::with_capacity(raw_objects.len());
+            let mut classified_by_key = BTreeMap::new();
+            let mut by_resource: BTreeMap<(String, String, String), IndexedRetiredResource> = BTreeMap::new();
+            let mut snapshot_cache = BTreeMap::new();
+            for (key, object) in &raw_objects {
+                let (target, details) = self
+                    .classify_catalog_source_with_raw(bucket, key, object, Some(&raw_objects), Some(&mut snapshot_cache), fence)
+                    .await?;
+                if let (Some(owner), Some((snapshot, source))) = (target.resource.as_ref(), details) {
+                    let entry = by_resource
+                        .entry(resource_key(owner))
+                        .or_insert_with(|| IndexedRetiredResource {
+                            snapshot,
+                            items: Vec::new(),
+                            dependencies_by_key: BTreeMap::new(),
+                        });
+                    visit_source_dependencies(&source, |dependency| {
+                        if dependency.object_key != *key {
+                            entry
+                                .dependencies_by_key
+                                .entry(dependency.object_key.clone())
+                                .or_default()
+                                .push(dependency.clone());
+                        }
+                        Ok(())
+                    })?;
+                    entry.items.push((target.clone(), source));
+                }
+                classified_by_key.insert(key.clone(), target.clone());
+                targets_in_order.push(target);
             }
-            classified_by_key.insert(key.clone(), target.clone());
-            targets_in_order.push(target);
-        }
-        self.backend.revalidate_bucket_handle(bucket).await?;
-        fence.ensure_held()?;
-        Ok(IndexedBucketCatalog {
-            raw_objects,
-            targets_in_order,
-            classified_by_key,
-            by_resource,
+            self.backend.revalidate_bucket_handle(bucket).await?;
+            fence.ensure_held()?;
+            Ok(IndexedBucketCatalog {
+                raw_objects,
+                targets_in_order,
+                classified_by_key,
+                by_resource,
+            })
         })
     }
 }
@@ -1493,98 +1508,100 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Ok(facts)
     }
 
-    pub(super) async fn prepare_bucket_retirement_resource_proof_indexed(
-        &self,
-        bucket: &BucketHandle,
-        resource: &VectorMaintenanceResourceV1,
+    pub(super) fn prepare_bucket_retirement_resource_proof_indexed<'a>(
+        &'a self,
+        bucket: &'a BucketHandle,
+        resource: &'a VectorMaintenanceResourceV1,
         retirement_id: Uuid,
-        index: &IndexedBucketCatalog,
-        fence: &TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<VectorCatalogRetiredResourceProofV1> {
-        self.require_bucket_retirement_identity(bucket)?;
-        resource.validate()?;
-        if resource.bucket.to_handle()? != *bucket || retirement_id.is_nil() {
-            return Err(maintenance_error("proof complete bucket identity mismatch"));
-        }
-        let resource_index = index
-            .by_resource
-            .get(&resource_key(resource))
-            .ok_or_else(|| evidence_error("resource lacks its complete logical deletion record"))?;
-        let completed_retirements = self.bucket_verify_deleted_data_indexed(resource_index, index, fence)?;
-        let published_by_id: BTreeMap<Uuid, VectorRetirementAuthorizationV1> = completed_retirements
-            .iter()
-            .map(|(id, (_, auth, _, _))| (*id, auth.clone()))
-            .collect();
-        let mut facts =
-            self.collect_resource_facts_indexed(resource_index, &completed_retirements, &published_by_id, index, fence)?;
-        let mut lengths = Vec::with_capacity(facts.len());
-        for fact in &facts {
-            fact.validate()?;
-            let length = fact_bytes(fact)?;
-            if length > PROOF_PAGE_BODY_BUDGET {
-                return Err(maintenance_error("single proof fact exceeds its bounded page budget"));
+        index: &'a IndexedBucketCatalog,
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<VectorCatalogRetiredResourceProofV1>> {
+        Box::pin(async move {
+            self.require_bucket_retirement_identity(bucket)?;
+            resource.validate()?;
+            if resource.bucket.to_handle()? != *bucket || retirement_id.is_nil() {
+                return Err(maintenance_error("proof complete bucket identity mismatch"));
             }
-            lengths.push((fact.order(), length));
-        }
-        let mut indices: Vec<usize> = (0..facts.len()).collect();
-        indices.sort_by(|&left, &right| lengths[left].0.cmp(&lengths[right].0));
-        for pair in indices.windows(2) {
-            if lengths[pair[0]].0 == lengths[pair[1]].0 {
-                return Err(evidence_error("duplicate proof fact identity"));
+            let resource_index = index
+                .by_resource
+                .get(&resource_key(resource))
+                .ok_or_else(|| evidence_error("resource lacks its complete logical deletion record"))?;
+            let completed_retirements = self.bucket_verify_deleted_data_indexed(resource_index, index, fence)?;
+            let published_by_id: BTreeMap<Uuid, VectorRetirementAuthorizationV1> = completed_retirements
+                .iter()
+                .map(|(id, (_, auth, _, _))| (*id, auth.clone()))
+                .collect();
+            let mut facts =
+                self.collect_resource_facts_indexed(resource_index, &completed_retirements, &published_by_id, index, fence)?;
+            let mut lengths = Vec::with_capacity(facts.len());
+            for fact in &facts {
+                fact.validate()?;
+                let length = fact_bytes(fact)?;
+                if length > PROOF_PAGE_BODY_BUDGET {
+                    return Err(maintenance_error("single proof fact exceeds its bounded page budget"));
+                }
+                lengths.push((fact.order(), length));
             }
-        }
-        let mut sorted_facts = Vec::with_capacity(facts.len());
-        let mut sorted_lengths = Vec::with_capacity(facts.len());
-        let mut raw_slots: Vec<Option<Fact>> = facts.drain(..).map(Some).collect();
-        for idx in indices {
-            let fact = raw_slots[idx]
-                .take()
-                .ok_or_else(|| maintenance_error("proof fact permutation failed"))?;
-            sorted_facts.push(fact);
-            sorted_lengths.push(lengths[idx].1);
-        }
-        let count = u64::try_from(sorted_facts.len()).map_err(|_| maintenance_error("proof count overflow"))?;
-        let proof_id = Uuid::new_v4();
-        let binding = VectorBucketBindingV1::from_handle(bucket)?;
-        let mut digest = CatalogRetirementProofDigest::new(&binding, resource, retirement_id, proof_id, count)?;
-        for fact in &sorted_facts {
-            digest.push(fact)?;
-        }
-        let proof_sha256 = digest.finish()?;
-        let page_chunks = paginate_sorted_proof_facts(sorted_facts, &sorted_lengths)?;
-        let pages = u32::try_from(page_chunks.len()).map_err(|_| maintenance_error("proof page count overflow"))?;
-        let mut next_page = None;
-        for (ordinal, (first_fact_ordinal, page_facts)) in page_chunks.into_iter().enumerate().rev() {
-            let page_id = Uuid::new_v4();
-            let page_ordinal = u32::try_from(ordinal).map_err(|_| maintenance_error("proof page ordinal overflow"))?;
-            let page = VectorCatalogRetiredResourceProofPageV1 {
-                version: 1,
-                bucket: binding.clone(),
-                retirement_id,
+            let mut indices: Vec<usize> = (0..facts.len()).collect();
+            indices.sort_by(|&left, &right| lengths[left].0.cmp(&lengths[right].0));
+            for pair in indices.windows(2) {
+                if lengths[pair[0]].0 == lengths[pair[1]].0 {
+                    return Err(evidence_error("duplicate proof fact identity"));
+                }
+            }
+            let mut sorted_facts = Vec::with_capacity(facts.len());
+            let mut sorted_lengths = Vec::with_capacity(facts.len());
+            let mut raw_slots: Vec<Option<Fact>> = facts.drain(..).map(Some).collect();
+            for idx in indices {
+                let fact = raw_slots[idx]
+                    .take()
+                    .ok_or_else(|| maintenance_error("proof fact permutation failed"))?;
+                sorted_facts.push(fact);
+                sorted_lengths.push(lengths[idx].1);
+            }
+            let count = u64::try_from(sorted_facts.len()).map_err(|_| maintenance_error("proof count overflow"))?;
+            let proof_id = Uuid::new_v4();
+            let binding = VectorBucketBindingV1::from_handle(bucket)?;
+            let mut digest = CatalogRetirementProofDigest::new(&binding, resource, retirement_id, proof_id, count)?;
+            for fact in &sorted_facts {
+                digest.push(fact)?;
+            }
+            let proof_sha256 = digest.finish()?;
+            let page_chunks = paginate_sorted_proof_facts(sorted_facts, &sorted_lengths)?;
+            let pages = u32::try_from(page_chunks.len()).map_err(|_| maintenance_error("proof page count overflow"))?;
+            let mut next_page = None;
+            for (ordinal, (first_fact_ordinal, page_facts)) in page_chunks.into_iter().enumerate().rev() {
+                let page_id = Uuid::new_v4();
+                let page_ordinal = u32::try_from(ordinal).map_err(|_| maintenance_error("proof page ordinal overflow"))?;
+                let page = VectorCatalogRetiredResourceProofPageV1 {
+                    version: 1,
+                    bucket: binding.clone(),
+                    retirement_id,
+                    resource: resource.clone(),
+                    proof_id,
+                    page_id,
+                    page_ordinal,
+                    page_count: pages,
+                    first_fact_ordinal,
+                    total_fact_count: count,
+                    proof_sha256: proof_sha256.clone(),
+                    next_page: next_page.take(),
+                    facts: page_facts,
+                };
+                let path = self
+                    .paths
+                    .vector_bucket_retirement_proof_path(bucket, retirement_id, proof_id, page_id)?;
+                next_page = Some((&self.write_bucket_retirement_record(&path, None, &page, fence).await?).into());
+            }
+            fence.ensure_held()?;
+            Ok(VectorCatalogRetiredResourceProofV1 {
                 resource: resource.clone(),
                 proof_id,
-                page_id,
-                page_ordinal,
-                page_count: pages,
-                first_fact_ordinal,
-                total_fact_count: count,
-                proof_sha256: proof_sha256.clone(),
-                next_page: next_page.take(),
-                facts: page_facts,
-            };
-            let path = self
-                .paths
-                .vector_bucket_retirement_proof_path(bucket, retirement_id, proof_id, page_id)?;
-            next_page = Some((&self.write_bucket_retirement_record(&path, None, &page, fence).await?).into());
-        }
-        fence.ensure_held()?;
-        Ok(VectorCatalogRetiredResourceProofV1 {
-            resource: resource.clone(),
-            proof_id,
-            proof_root: next_page.ok_or_else(|| evidence_error("empty resource proof"))?,
-            proof_page_count: pages,
-            fact_count: count,
-            proof_sha256,
+                proof_root: next_page.ok_or_else(|| evidence_error("empty resource proof"))?,
+                proof_page_count: pages,
+                fact_count: count,
+                proof_sha256,
+            })
         })
     }
 

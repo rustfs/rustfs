@@ -773,6 +773,9 @@ impl AuthorizationRequest for RequestEnvelope {
     fn audit_denial(&self, auditor: &DenialAuditor, action: &Action, reason: &'static str) {
         auditor.audit_owned(&self.audit_view(), action, reason, DenialScope::Request);
     }
+    fn as_dyn_mut(&mut self) -> &mut dyn AuthorizationRequest {
+        self
+    }
 }
 
 /// Authorizes an owned request through the same IAM, bucket and table policies as the legacy edge.

@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
+use futures::future::BoxFuture;
 
 fn vector_resource_successor_matches(table: &TableEntry, log: &CommitLogEntry) -> bool {
     match (
@@ -819,7 +820,7 @@ pub(in crate::table_catalog) enum CatalogCommitInput<'a> {
     },
 }
 
-impl CatalogCommitInput<'_> {
+impl<'a> CatalogCommitInput<'a> {
     pub(in crate::table_catalog) fn fields(&self) -> CatalogCommitFields {
         match self {
             Self::Prepared(prepared) => CatalogCommitFields::from_prepared(prepared),
@@ -855,31 +856,37 @@ impl CatalogCommitInput<'_> {
         }
     }
 
-    pub(in crate::table_catalog) async fn prepare(
+    pub(in crate::table_catalog) fn prepare<'b>(
         self,
-        current: &TableEntry,
-        reader: Option<&dyn CatalogObjectReader>,
-    ) -> TableCatalogStoreResult<PreparedCatalogCommit> {
-        match self {
-            Self::Prepared(prepared) => Ok(*prepared),
-            Self::Pending {
-                fields,
-                compatibility,
-                preparation,
-            } => {
-                let reader = reader
-                    .ok_or_else(|| TableCatalogStoreError::Unsupported("catalog preparation needs an object reader".into()))?;
-                let prepared = preparation.prepare(current, reader).await?;
-                if CatalogCommitFields::from_prepared(&prepared) != *fields
-                    || prepared.compatibility_json_array()? != compatibility
-                {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "catalog preparation changed its request identity".to_string(),
-                    ));
+        current: &'b TableEntry,
+        reader: Option<&'b dyn CatalogObjectReader>,
+    ) -> BoxFuture<'b, TableCatalogStoreResult<PreparedCatalogCommit>>
+    where
+        'a: 'b,
+    {
+        Box::pin(async move {
+            match self {
+                Self::Prepared(prepared) => Ok(*prepared),
+                Self::Pending {
+                    fields,
+                    compatibility,
+                    preparation,
+                } => {
+                    let reader = reader.ok_or_else(|| {
+                        TableCatalogStoreError::Unsupported("catalog preparation needs an object reader".into())
+                    })?;
+                    let prepared = preparation.prepare(current, reader).await?;
+                    if CatalogCommitFields::from_prepared(&prepared) != *fields
+                        || prepared.compatibility_json_array()? != compatibility
+                    {
+                        return Err(TableCatalogStoreError::Invalid(
+                            "catalog preparation changed its request identity".to_string(),
+                        ));
+                    }
+                    Ok(prepared)
                 }
-                Ok(prepared)
             }
-        }
+        })
     }
 }
 

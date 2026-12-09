@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -857,7 +858,10 @@ impl ECStore {
         }
         let mut changed = false;
         let mut indeterminate = false;
-        let result = Box::pin(self.apply_legacy_transition_state(&request, &mut changed, &mut indeterminate)).await;
+        let result = self
+            .apply_legacy_transition_state(&request, &mut changed, &mut indeterminate)
+            .boxed()
+            .await;
         let mut response = match result {
             Ok(response) => response,
             Err(err) => error_response(request.selector.clone(), err),

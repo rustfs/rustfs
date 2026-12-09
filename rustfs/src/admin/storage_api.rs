@@ -15,6 +15,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use rustfs_storage_api as storage_contracts;
 
 pub(crate) mod managed {
@@ -138,9 +139,9 @@ pub(crate) type TierCreds = ecstore_tier::tier_admin::TierCreds;
 pub(crate) type TierType = ecstore_tier::tier_config::TierType;
 pub(crate) type TierConfigUpdateError = crate::storage::storage_api::TierConfigUpdateError;
 
-pub(crate) async fn acquire_or_probe_cross_pool_fence_fleet_proof() -> Option<ecstore_notification::CrossPoolFenceFleetProofToken>
-{
-    ecstore_notification::acquire_or_probe_cross_pool_fence_fleet_proof().await
+pub(crate) fn acquire_or_probe_cross_pool_fence_fleet_proof()
+-> BoxFuture<'static, Option<ecstore_notification::CrossPoolFenceFleetProofToken>> {
+    Box::pin(async move { ecstore_notification::acquire_or_probe_cross_pool_fence_fleet_proof().await })
 }
 
 pub(crate) mod runtime_sources {
@@ -276,15 +277,17 @@ pub(crate) mod lifecycle {
         retry_transition_recovery_for_operator,
     };
 
-    pub(crate) async fn enqueue_transition_for_existing_objects_scoped(
+    pub(crate) fn enqueue_transition_for_existing_objects_scoped<'a>(
         api: std::sync::Arc<super::ECStore>,
-        bucket: &str,
+        bucket: &'a str,
         options: ManualTransitionRunOptions,
-    ) -> super::Result<ManualTransitionRunReport> {
-        super::ecstore_bucket::lifecycle::bucket_lifecycle_ops::enqueue_transition_for_existing_objects_scoped(
-            api, bucket, options,
-        )
-        .await
+    ) -> super::BoxFuture<'a, super::Result<ManualTransitionRunReport>> {
+        Box::pin(async move {
+            super::ecstore_bucket::lifecycle::bucket_lifecycle_ops::enqueue_transition_for_existing_objects_scoped(
+                api, bucket, options,
+            )
+            .await
+        })
     }
 
     pub(crate) fn manual_transition_queue_snapshot() -> ManualTransitionQueueSnapshot {
@@ -350,6 +353,7 @@ pub(crate) mod metadata_sys {
     use rustfs_policy::policy::BucketPolicy;
     use time::OffsetDateTime;
 
+    use super::BoxFuture;
     use super::Result;
     use super::metadata::BucketMetadata;
     use super::quota::BucketQuota;
@@ -357,198 +361,235 @@ pub(crate) mod metadata_sys {
 
     pub(crate) type BucketMetadataSys = super::ecstore_bucket::metadata_sys::BucketMetadataSys;
 
-    pub(crate) async fn get(bucket: &str) -> Result<Arc<BucketMetadata>> {
-        super::ecstore_bucket::metadata_sys::get(bucket).await
+    pub(crate) fn get<'a>(bucket: &'a str) -> BoxFuture<'a, Result<Arc<BucketMetadata>>> {
+        Box::pin(async move { super::ecstore_bucket::metadata_sys::get(bucket).await })
     }
 
     #[cfg(test)]
-    pub(crate) async fn update(bucket: &str, config_file: &str, data: Vec<u8>) -> Result<OffsetDateTime> {
-        crate::storage::storage_api::update_bucket_metadata_config(bucket, config_file, data).await
+    pub(crate) fn update<'a>(bucket: &'a str, config_file: &'a str, data: Vec<u8>) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move { crate::storage::storage_api::update_bucket_metadata_config(bucket, config_file, data).await })
     }
 
-    pub(crate) async fn update_config_with<F>(bucket: &str, config_file: &str, mutate: F) -> Result<OffsetDateTime>
+    pub(crate) fn update_config_with<'a, F>(
+        bucket: &'a str,
+        config_file: &'a str,
+        mutate: F,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>>
     where
-        F: FnOnce(&BucketMetadata) -> Result<Vec<u8>> + Send,
+        F: FnOnce(&BucketMetadata) -> Result<Vec<u8>> + Send + 'a,
     {
-        super::ecstore_bucket::metadata_sys::update_config_with(bucket, config_file, mutate).await
+        Box::pin(async move { super::ecstore_bucket::metadata_sys::update_config_with(bucket, config_file, mutate).await })
     }
 
-    pub(crate) async fn update_if_incarnation(
-        bucket: &str,
-        config_file: &str,
+    pub(crate) fn update_if_incarnation<'a>(
+        bucket: &'a str,
+        config_file: &'a str,
         data: Vec<u8>,
         expected_incarnation_id: uuid::Uuid,
-    ) -> Result<OffsetDateTime> {
-        super::ecstore_bucket::metadata_sys::update_if_incarnation(bucket, config_file, data, expected_incarnation_id).await
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            super::ecstore_bucket::metadata_sys::update_if_incarnation(bucket, config_file, data, expected_incarnation_id).await
+        })
     }
 
     /// [`update_if_incarnation`] stamping the config with a replicated edit's
     /// source `updated_at` instead of the local clock (backlog#2292).
-    pub(crate) async fn update_if_incarnation_at(
-        bucket: &str,
-        config_file: &str,
+    pub(crate) fn update_if_incarnation_at<'a>(
+        bucket: &'a str,
+        config_file: &'a str,
         data: Vec<u8>,
         expected_incarnation_id: uuid::Uuid,
         updated_at: OffsetDateTime,
-    ) -> Result<OffsetDateTime> {
-        super::ecstore_bucket::metadata_sys::update_if_incarnation_at(
-            bucket,
-            config_file,
-            data,
-            expected_incarnation_id,
-            updated_at,
-        )
-        .await
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            super::ecstore_bucket::metadata_sys::update_if_incarnation_at(
+                bucket,
+                config_file,
+                data,
+                expected_incarnation_id,
+                updated_at,
+            )
+            .await
+        })
     }
 
-    pub(crate) async fn update_quota_if_incarnation(
-        bucket: &str,
+    pub(crate) fn update_quota_if_incarnation<'a>(
+        bucket: &'a str,
         data: Vec<u8>,
         expected_incarnation_id: uuid::Uuid,
-        proof: &super::ecstore_notification::CrossPoolFenceFleetProofToken,
-    ) -> Result<OffsetDateTime> {
-        super::ecstore_bucket::metadata_sys::update_quota_if_incarnation(bucket, data, expected_incarnation_id, proof).await
+        proof: &'a super::ecstore_notification::CrossPoolFenceFleetProofToken,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            super::ecstore_bucket::metadata_sys::update_quota_if_incarnation(bucket, data, expected_incarnation_id, proof).await
+        })
     }
 
     /// [`update_quota_if_incarnation`] stamping the quota with a replicated
     /// edit's source `updated_at` instead of the local clock (backlog#2292).
-    pub(crate) async fn update_quota_if_incarnation_at(
-        bucket: &str,
+    pub(crate) fn update_quota_if_incarnation_at<'a>(
+        bucket: &'a str,
         data: Vec<u8>,
         expected_incarnation_id: uuid::Uuid,
-        proof: &super::ecstore_notification::CrossPoolFenceFleetProofToken,
+        proof: &'a super::ecstore_notification::CrossPoolFenceFleetProofToken,
         updated_at: OffsetDateTime,
-    ) -> Result<OffsetDateTime> {
-        super::ecstore_bucket::metadata_sys::update_quota_if_incarnation_at(
-            bucket,
-            data,
-            expected_incarnation_id,
-            proof,
-            updated_at,
-        )
-        .await
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            super::ecstore_bucket::metadata_sys::update_quota_if_incarnation_at(
+                bucket,
+                data,
+                expected_incarnation_id,
+                proof,
+                updated_at,
+            )
+            .await
+        })
     }
 
-    pub(crate) async fn capture_bucket_metadata_incarnation(bucket: &str) -> Result<uuid::Uuid> {
-        super::ecstore_bucket::metadata_sys::capture_bucket_metadata_incarnation(bucket).await
+    pub(crate) fn capture_bucket_metadata_incarnation<'a>(bucket: &'a str) -> BoxFuture<'a, Result<uuid::Uuid>> {
+        Box::pin(async move { super::ecstore_bucket::metadata_sys::capture_bucket_metadata_incarnation(bucket).await })
     }
 
-    pub(crate) async fn acquire_bucket_metadata_transaction_lock(
-        bucket: &str,
-    ) -> Result<super::ecstore_bucket::metadata_sys::BucketMetadataMutationGuard> {
-        crate::storage::storage_api::acquire_bucket_metadata_transaction_lock(bucket).await
+    pub(crate) fn acquire_bucket_metadata_transaction_lock<'a>(
+        bucket: &'a str,
+    ) -> BoxFuture<'a, Result<super::ecstore_bucket::metadata_sys::BucketMetadataMutationGuard>> {
+        Box::pin(async move { crate::storage::storage_api::acquire_bucket_metadata_transaction_lock(bucket).await })
     }
 
-    pub(crate) async fn acquire_bucket_metadata_transaction_lock_for_incarnation(
-        bucket: &str,
+    pub(crate) fn acquire_bucket_metadata_transaction_lock_for_incarnation<'a>(
+        bucket: &'a str,
         expected_incarnation_id: uuid::Uuid,
-    ) -> Result<super::ecstore_bucket::metadata_sys::BucketMetadataMutationGuard> {
-        super::ecstore_bucket::metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(
-            bucket,
-            expected_incarnation_id,
+    ) -> BoxFuture<'a, Result<super::ecstore_bucket::metadata_sys::BucketMetadataMutationGuard>> {
+        Box::pin(async move {
+            super::ecstore_bucket::metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(
+                bucket,
+                expected_incarnation_id,
+            )
+            .await
+        })
+    }
+
+    pub(crate) fn update_under_transaction_lock<'a>(
+        guard: &'a super::ecstore_bucket::metadata_sys::BucketMetadataMutationGuard,
+        bucket: &'a str,
+        config_file: &'a str,
+        data: Vec<u8>,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            super::ecstore_bucket::metadata_sys::update_under_transaction_lock(guard, bucket, config_file, data).await
+        })
+    }
+
+    pub(crate) fn delete_under_transaction_lock<'a>(
+        guard: &'a super::ecstore_bucket::metadata_sys::BucketMetadataMutationGuard,
+        bucket: &'a str,
+        config_file: &'a str,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(
+            async move { super::ecstore_bucket::metadata_sys::delete_under_transaction_lock(guard, bucket, config_file).await },
         )
-        .await
     }
 
-    pub(crate) async fn update_under_transaction_lock(
-        guard: &super::ecstore_bucket::metadata_sys::BucketMetadataMutationGuard,
-        bucket: &str,
-        config_file: &str,
+    pub(crate) fn update_bucket_targets_under_transaction_lock<'a>(
+        guard: &'a super::ecstore_bucket::metadata_sys::BucketMetadataMutationGuard,
+        bucket: &'a str,
         data: Vec<u8>,
-    ) -> Result<OffsetDateTime> {
-        super::ecstore_bucket::metadata_sys::update_under_transaction_lock(guard, bucket, config_file, data).await
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(
+            async move { crate::storage::storage_api::update_bucket_targets_under_transaction_lock(guard, bucket, data).await },
+        )
     }
 
-    pub(crate) async fn delete_under_transaction_lock(
-        guard: &super::ecstore_bucket::metadata_sys::BucketMetadataMutationGuard,
-        bucket: &str,
-        config_file: &str,
-    ) -> Result<OffsetDateTime> {
-        super::ecstore_bucket::metadata_sys::delete_under_transaction_lock(guard, bucket, config_file).await
-    }
-
-    pub(crate) async fn update_bucket_targets_under_transaction_lock(
-        guard: &super::ecstore_bucket::metadata_sys::BucketMetadataMutationGuard,
-        bucket: &str,
-        data: Vec<u8>,
-    ) -> Result<OffsetDateTime> {
-        crate::storage::storage_api::update_bucket_targets_under_transaction_lock(guard, bucket, data).await
-    }
-
-    pub(crate) async fn delete_if_incarnation(
-        bucket: &str,
-        config_file: &str,
+    pub(crate) fn delete_if_incarnation<'a>(
+        bucket: &'a str,
+        config_file: &'a str,
         expected_incarnation_id: uuid::Uuid,
-    ) -> Result<OffsetDateTime> {
-        super::ecstore_bucket::metadata_sys::delete_if_incarnation(bucket, config_file, expected_incarnation_id).await
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            super::ecstore_bucket::metadata_sys::delete_if_incarnation(bucket, config_file, expected_incarnation_id).await
+        })
     }
 
     /// [`delete_if_incarnation`] stamping the cleared config with a replicated
     /// deletion's source `updated_at` instead of the local clock (backlog#2292).
-    pub(crate) async fn delete_if_incarnation_at(
-        bucket: &str,
-        config_file: &str,
+    pub(crate) fn delete_if_incarnation_at<'a>(
+        bucket: &'a str,
+        config_file: &'a str,
         expected_incarnation_id: uuid::Uuid,
         updated_at: OffsetDateTime,
-    ) -> Result<OffsetDateTime> {
-        super::ecstore_bucket::metadata_sys::delete_if_incarnation_at(bucket, config_file, expected_incarnation_id, updated_at)
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            super::ecstore_bucket::metadata_sys::delete_if_incarnation_at(
+                bucket,
+                config_file,
+                expected_incarnation_id,
+                updated_at,
+            )
             .await
+        })
     }
 
-    pub(crate) async fn get_bucket_policy(bucket: &str) -> Result<(BucketPolicy, OffsetDateTime)> {
-        super::ecstore_bucket::metadata_sys::get_bucket_policy(bucket).await
+    pub(crate) fn get_bucket_policy<'a>(bucket: &'a str) -> BoxFuture<'a, Result<(BucketPolicy, OffsetDateTime)>> {
+        Box::pin(async move { super::ecstore_bucket::metadata_sys::get_bucket_policy(bucket).await })
     }
 
-    pub(crate) async fn get_bucket_targets_config(bucket: &str) -> Result<BucketTargets> {
-        super::ecstore_bucket::metadata_sys::get_bucket_targets_config(bucket).await
+    pub(crate) fn get_bucket_targets_config<'a>(bucket: &'a str) -> BoxFuture<'a, Result<BucketTargets>> {
+        Box::pin(async move { super::ecstore_bucket::metadata_sys::get_bucket_targets_config(bucket).await })
     }
 
-    pub(crate) async fn get_config_from_disk(bucket: &str) -> Result<BucketMetadata> {
-        super::ecstore_bucket::metadata_sys::get_config_from_disk(bucket).await
+    pub(crate) fn get_config_from_disk<'a>(bucket: &'a str) -> BoxFuture<'a, Result<BucketMetadata>> {
+        Box::pin(async move { super::ecstore_bucket::metadata_sys::get_config_from_disk(bucket).await })
     }
 
-    pub(crate) async fn list_bucket_targets_from_disk(bucket: &str) -> Result<BucketTargets> {
-        let metadata = get_config_from_disk(bucket).await?;
-        if metadata.bucket_targets_config_json.is_empty() {
-            return Ok(BucketTargets::default());
-        }
-        serde_json::from_slice(&metadata.bucket_targets_config_json).map_err(super::Error::other)
+    pub(crate) fn list_bucket_targets_from_disk<'a>(bucket: &'a str) -> BoxFuture<'a, Result<BucketTargets>> {
+        Box::pin(async move {
+            let metadata = get_config_from_disk(bucket).await?;
+            if metadata.bucket_targets_config_json.is_empty() {
+                return Ok(BucketTargets::default());
+            }
+            serde_json::from_slice(&metadata.bucket_targets_config_json).map_err(super::Error::other)
+        })
     }
 
-    pub(crate) async fn get_object_lock_config(bucket: &str) -> Result<(ObjectLockConfiguration, OffsetDateTime)> {
-        super::ecstore_bucket::metadata_sys::get_object_lock_config(bucket).await
+    pub(crate) fn get_object_lock_config<'a>(
+        bucket: &'a str,
+    ) -> BoxFuture<'a, Result<(ObjectLockConfiguration, OffsetDateTime)>> {
+        Box::pin(async move { super::ecstore_bucket::metadata_sys::get_object_lock_config(bucket).await })
     }
 
-    pub(crate) async fn get_durability_config(
-        bucket: &str,
-    ) -> Result<(Option<super::durability::BucketDurabilityConfig>, OffsetDateTime)> {
-        super::ecstore_bucket::metadata_sys::get_durability_config(bucket).await
+    pub(crate) fn get_durability_config<'a>(
+        bucket: &'a str,
+    ) -> BoxFuture<'a, Result<(Option<super::durability::BucketDurabilityConfig>, OffsetDateTime)>> {
+        Box::pin(async move { super::ecstore_bucket::metadata_sys::get_durability_config(bucket).await })
     }
 
-    pub(crate) async fn get_etag_config(bucket: &str) -> Result<(Option<super::etag::BucketEtagConfig>, OffsetDateTime)> {
-        super::ecstore_bucket::metadata_sys::get_etag_config(bucket).await
+    pub(crate) fn get_etag_config<'a>(
+        bucket: &'a str,
+    ) -> BoxFuture<'a, Result<(Option<super::etag::BucketEtagConfig>, OffsetDateTime)>> {
+        Box::pin(async move { super::ecstore_bucket::metadata_sys::get_etag_config(bucket).await })
     }
 
-    pub(crate) async fn get_quota_config(bucket: &str) -> Result<(BucketQuota, OffsetDateTime)> {
-        super::ecstore_bucket::metadata_sys::get_quota_config(bucket).await
+    pub(crate) fn get_quota_config<'a>(bucket: &'a str) -> BoxFuture<'a, Result<(BucketQuota, OffsetDateTime)>> {
+        Box::pin(async move { super::ecstore_bucket::metadata_sys::get_quota_config(bucket).await })
     }
 
-    pub(crate) async fn get_replication_config(
-        bucket: &str,
-    ) -> Result<(rustfs_gateway_types::persistence::PersistedReplicationConfiguration, OffsetDateTime)> {
-        super::ecstore_bucket::metadata_sys::get_replication_config(bucket).await
+    pub(crate) fn get_replication_config<'a>(
+        bucket: &'a str,
+    ) -> BoxFuture<'a, Result<(rustfs_gateway_types::persistence::PersistedReplicationConfiguration, OffsetDateTime)>> {
+        Box::pin(async move { super::ecstore_bucket::metadata_sys::get_replication_config(bucket).await })
     }
 
-    pub(crate) async fn get_sse_config(bucket: &str) -> Result<(ServerSideEncryptionConfiguration, OffsetDateTime)> {
-        super::ecstore_bucket::metadata_sys::get_sse_config(bucket).await
+    pub(crate) fn get_sse_config<'a>(
+        bucket: &'a str,
+    ) -> BoxFuture<'a, Result<(ServerSideEncryptionConfiguration, OffsetDateTime)>> {
+        Box::pin(async move { super::ecstore_bucket::metadata_sys::get_sse_config(bucket).await })
     }
 
-    pub(crate) async fn get_versioning_config(bucket: &str) -> Result<(VersioningConfiguration, OffsetDateTime)> {
-        super::ecstore_bucket::metadata_sys::get_versioning_config(bucket).await
+    pub(crate) fn get_versioning_config<'a>(bucket: &'a str) -> BoxFuture<'a, Result<(VersioningConfiguration, OffsetDateTime)>> {
+        Box::pin(async move { super::ecstore_bucket::metadata_sys::get_versioning_config(bucket).await })
     }
 
-    pub(crate) async fn list_bucket_targets(bucket: &str) -> Result<BucketTargets> {
-        super::ecstore_bucket::metadata_sys::list_bucket_targets(bucket).await
+    pub(crate) fn list_bucket_targets<'a>(bucket: &'a str) -> BoxFuture<'a, Result<BucketTargets>> {
+        Box::pin(async move { super::ecstore_bucket::metadata_sys::list_bucket_targets(bucket).await })
     }
 }
 
@@ -594,8 +635,8 @@ pub(crate) mod replication {
     #[cfg(test)]
     pub(crate) type MrfOpKind = super::ecstore_bucket::replication::MrfOpKind;
 
-    pub(crate) async fn read_durable_mrf_backlog(api: std::sync::Arc<super::ECStore>) -> DurableMrfBacklog {
-        super::ecstore_bucket::replication::read_durable_mrf_backlog(api).await
+    pub(crate) fn read_durable_mrf_backlog(api: std::sync::Arc<super::ECStore>) -> super::BoxFuture<'static, DurableMrfBacklog> {
+        Box::pin(async move { super::ecstore_bucket::replication::read_durable_mrf_backlog(api).await })
     }
 
     pub(crate) fn resync_opts(
@@ -616,34 +657,36 @@ pub(crate) mod replication {
         super::ecstore_bucket::replication::resync_start_conflict_id(error)
     }
 
-    pub(crate) async fn commit_resync_target<Admit, AdmitFuture, Persist, PersistFuture, Activate, ActivateFuture>(
+    pub(crate) fn commit_resync_target<'a, Admit, AdmitFuture, Persist, PersistFuture, Activate, ActivateFuture>(
         mut targets: super::target::BucketTargets,
         opts: ResyncOpts,
         admit: Admit,
         persist: Persist,
         activate: Activate,
-    ) -> super::Result<super::target::BucketTargets>
+    ) -> super::BoxFuture<'a, super::Result<super::target::BucketTargets>>
     where
-        Admit: FnOnce(ResyncOpts) -> AdmitFuture,
-        AdmitFuture: std::future::Future<Output = super::Result<bool>>,
-        Persist: FnOnce(Vec<u8>) -> PersistFuture,
-        PersistFuture: std::future::Future<Output = super::Result<()>>,
-        Activate: FnOnce(ResyncOpts, bool) -> ActivateFuture,
-        ActivateFuture: std::future::Future<Output = super::Result<()>>,
+        Admit: FnOnce(ResyncOpts) -> AdmitFuture + Send + 'a,
+        AdmitFuture: std::future::Future<Output = super::Result<bool>> + Send + 'a,
+        Persist: FnOnce(Vec<u8>) -> PersistFuture + Send + 'a,
+        PersistFuture: std::future::Future<Output = super::Result<()>> + Send + 'a,
+        Activate: FnOnce(ResyncOpts, bool) -> ActivateFuture + Send + 'a,
+        ActivateFuture: std::future::Future<Output = super::Result<()>> + Send + 'a,
     {
-        let target = targets
-            .targets
-            .iter_mut()
-            .find(|target| target.arn == opts.arn)
-            .ok_or_else(|| super::Error::other("replication resync target is not configured"))?;
-        target.reset_id = opts.resync_id.clone();
-        target.reset_before_date = opts.resync_before;
-        let encoded = serde_json::to_vec(&targets).map_err(super::Error::other)?;
+        Box::pin(async move {
+            let target = targets
+                .targets
+                .iter_mut()
+                .find(|target| target.arn == opts.arn)
+                .ok_or_else(|| super::Error::other("replication resync target is not configured"))?;
+            target.reset_id = opts.resync_id.clone();
+            target.reset_before_date = opts.resync_before;
+            let encoded = serde_json::to_vec(&targets).map_err(super::Error::other)?;
 
-        let new_run = admit(opts.clone()).await?;
-        persist(encoded).await?;
-        activate(opts, !new_run).await?;
-        Ok(targets)
+            let new_run = admit(opts.clone()).await?;
+            persist(encoded).await?;
+            activate(opts, !new_run).await?;
+            Ok(targets)
+        })
     }
 
     #[cfg(test)]
@@ -847,97 +890,104 @@ pub(crate) fn is_reserved_or_invalid_bucket(bucket_entry: &str, strict: bool) ->
     ecstore_capacity::is_reserved_or_invalid_bucket(bucket_entry, strict)
 }
 
-pub(crate) async fn read_admin_config(api: Arc<ECStore>, file: &str) -> Result<Vec<u8>> {
-    ecstore_config::com::read_config(api, file).await
+pub(crate) fn read_admin_config<'a>(api: Arc<ECStore>, file: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+    Box::pin(async move { ecstore_config::com::read_config(api, file).await })
 }
 
-pub(crate) async fn read_admin_config_without_migrate(api: Arc<ECStore>) -> Result<rustfs_config::server_config::Config> {
-    ecstore_config::com::read_config_without_migrate(api).await
-}
-
-pub(crate) async fn read_admin_server_config_with_generation(
+pub(crate) fn read_admin_config_without_migrate(
     api: Arc<ECStore>,
-) -> Result<(rustfs_config::server_config::Config, Option<uuid::Uuid>)> {
-    crate::storage::storage_api::read_server_config_with_generation(api).await
+) -> BoxFuture<'static, Result<rustfs_config::server_config::Config>> {
+    Box::pin(async move { ecstore_config::com::read_config_without_migrate(api).await })
 }
 
-pub(crate) async fn read_existing_admin_server_config_no_lock(api: Arc<ECStore>) -> Result<rustfs_config::server_config::Config> {
-    ecstore_config::com::read_existing_server_config_no_lock(api).await
+pub(crate) fn read_admin_server_config_with_generation(
+    api: Arc<ECStore>,
+) -> BoxFuture<'static, Result<(rustfs_config::server_config::Config, Option<uuid::Uuid>)>> {
+    Box::pin(async move { crate::storage::storage_api::read_server_config_with_generation(api).await })
+}
+
+pub(crate) fn read_existing_admin_server_config_no_lock(
+    api: Arc<ECStore>,
+) -> BoxFuture<'static, Result<rustfs_config::server_config::Config>> {
+    Box::pin(async move { ecstore_config::com::read_existing_server_config_no_lock(api).await })
 }
 
 #[cfg(test)]
-pub(crate) async fn read_admin_config_without_migrate_no_lock(
+pub(crate) fn read_admin_config_without_migrate_no_lock<'a>(
     api: Arc<ECStore>,
-    guard: &crate::storage::storage_api::ecstore_object::WriteCommitGuard,
-) -> Result<rustfs_config::server_config::Config> {
-    ecstore_config::com::read_config_without_migrate_no_lock(api, guard).await
+    guard: &'a crate::storage::storage_api::ecstore_object::WriteCommitGuard,
+) -> BoxFuture<'a, Result<rustfs_config::server_config::Config>> {
+    Box::pin(async move { ecstore_config::com::read_config_without_migrate_no_lock(api, guard).await })
 }
 
 pub(crate) type AdminServerConfigSnapshot = ecstore_config::com::ServerConfigSnapshot;
 pub(crate) type AdminServerConfigSaveResult = ecstore_config::com::ServerConfigSaveResult;
 
-pub(crate) async fn save_admin_config(api: Arc<ECStore>, file: &str, data: Vec<u8>) -> Result<()> {
-    ecstore_config::com::save_config(api, file, data).await
+pub(crate) fn save_admin_config<'a>(api: Arc<ECStore>, file: &'a str, data: Vec<u8>) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move { ecstore_config::com::save_config(api, file, data).await })
 }
 
-pub(crate) async fn delete_admin_config(api: Arc<ECStore>, file: &str) -> Result<()> {
-    ecstore_config::com::delete_config(api, file).await
-}
-
-#[cfg(test)]
-pub(crate) async fn save_admin_server_config(api: Arc<ECStore>, cfg: &rustfs_config::server_config::Config) -> Result<()> {
-    ecstore_config::com::save_server_config(api, cfg).await
+pub(crate) fn delete_admin_config<'a>(api: Arc<ECStore>, file: &'a str) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move { ecstore_config::com::delete_config(api, file).await })
 }
 
 #[cfg(test)]
-pub(crate) async fn save_admin_server_config_no_lock(
+pub(crate) fn save_admin_server_config<'a>(
     api: Arc<ECStore>,
-    cfg: &rustfs_config::server_config::Config,
-    guard: &crate::storage::storage_api::ecstore_object::WriteCommitGuard,
-) -> Result<()> {
-    ecstore_config::com::save_server_config_no_lock(api, cfg, guard).await
+    cfg: &'a rustfs_config::server_config::Config,
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move { ecstore_config::com::save_server_config(api, cfg).await })
 }
 
 #[cfg(test)]
-pub(crate) async fn with_admin_server_config_write_lock<F, Fut, T>(api: Arc<ECStore>, operation: F) -> Result<T>
+pub(crate) fn save_admin_server_config_no_lock<'a>(
+    api: Arc<ECStore>,
+    cfg: &'a rustfs_config::server_config::Config,
+    guard: &'a crate::storage::storage_api::ecstore_object::WriteCommitGuard,
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move { ecstore_config::com::save_server_config_no_lock(api, cfg, guard).await })
+}
+
+#[cfg(test)]
+pub(crate) fn with_admin_server_config_write_lock<F, Fut, T>(api: Arc<ECStore>, operation: F) -> BoxFuture<'static, Result<T>>
 where
     F: FnOnce(crate::storage::storage_api::ecstore_object::WriteCommitGuard) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    ecstore_config::com::with_server_config_write_lock(api, operation).await
+    Box::pin(async move { ecstore_config::com::with_server_config_write_lock(api, operation).await })
 }
 
-pub(crate) async fn read_admin_server_config_snapshot(api: Arc<ECStore>) -> Result<AdminServerConfigSnapshot> {
-    ecstore_config::com::read_server_config_snapshot(api).await
+pub(crate) fn read_admin_server_config_snapshot(api: Arc<ECStore>) -> BoxFuture<'static, Result<AdminServerConfigSnapshot>> {
+    Box::pin(async move { ecstore_config::com::read_server_config_snapshot(api).await })
 }
 
-pub(crate) async fn save_admin_server_config_snapshot(
+pub(crate) fn save_admin_server_config_snapshot<'a>(
     api: Arc<ECStore>,
-    cfg: &rustfs_config::server_config::Config,
-    snapshot: &AdminServerConfigSnapshot,
-) -> Result<AdminServerConfigSaveResult> {
-    ecstore_config::com::save_server_config_snapshot_with_generation(api, cfg, snapshot).await
+    cfg: &'a rustfs_config::server_config::Config,
+    snapshot: &'a AdminServerConfigSnapshot,
+) -> BoxFuture<'a, Result<AdminServerConfigSaveResult>> {
+    Box::pin(async move { ecstore_config::com::save_server_config_snapshot_with_generation(api, cfg, snapshot).await })
 }
 
-pub(crate) async fn with_admin_server_config_read_lock<F, Fut, T>(api: Arc<ECStore>, operation: F) -> Result<T>
+pub(crate) fn with_admin_server_config_read_lock<F, Fut, T>(api: Arc<ECStore>, operation: F) -> BoxFuture<'static, Result<T>>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    ecstore_config::com::with_server_config_read_lock(api, operation).await
+    Box::pin(async move { ecstore_config::com::with_server_config_read_lock(api, operation).await })
 }
 
 pub(crate) fn init_admin_config_defaults() {
     ecstore_config::init();
 }
 
-pub(crate) async fn collect_local_metrics(
+pub(crate) fn collect_local_metrics<'a>(
     types: MetricType,
-    opts: &CollectMetricsOpts,
-) -> rustfs_madmin::metrics::RealtimeMetrics {
-    ecstore_metrics::collect_local_metrics(types, opts).await
+    opts: &'a CollectMetricsOpts,
+) -> BoxFuture<'a, rustfs_madmin::metrics::RealtimeMetrics> {
+    Box::pin(async move { ecstore_metrics::collect_local_metrics(types, opts).await })
 }
 
 pub(crate) struct AdminErrorRef(fn() -> &'static AdminError);
@@ -969,30 +1019,36 @@ pub(crate) mod data_usage {
     pub(crate) use crate::storage::storage_api::ecstore_data_usage::{load_admin_usage_snapshot, verified_account_bucket_usage};
     use std::sync::Arc;
 
-    pub(crate) async fn load_bucket_scan_progress_for_admin(
+    pub(crate) fn load_bucket_scan_progress_for_admin<'a>(
         store: Arc<crate::storage::storage_api::ECStore>,
-        buckets: &[String],
-        baseline: &rustfs_data_usage::DataUsageInfo,
-    ) -> std::collections::HashMap<String, rustfs_data_usage::BucketScanProgress> {
-        crate::storage::storage_api::ecstore_data_usage::load_bucket_scan_progress_for_admin(store, buckets, baseline).await
+        buckets: &'a [String],
+        baseline: &'a rustfs_data_usage::DataUsageInfo,
+    ) -> super::BoxFuture<'a, std::collections::HashMap<String, rustfs_data_usage::BucketScanProgress>> {
+        Box::pin(async move {
+            crate::storage::storage_api::ecstore_data_usage::load_bucket_scan_progress_for_admin(store, buckets, baseline).await
+        })
     }
 
-    pub(crate) async fn load_data_usage_from_backend(
+    pub(crate) fn load_data_usage_from_backend(
         store: Arc<crate::storage::storage_api::ECStore>,
-    ) -> Result<rustfs_data_usage::DataUsageInfo, crate::storage::storage_api::StorageError> {
-        crate::storage::storage_api::ecstore_data_usage::load_data_usage_from_backend(store).await
+    ) -> super::BoxFuture<'static, Result<rustfs_data_usage::DataUsageInfo, crate::storage::storage_api::StorageError>> {
+        Box::pin(async move { crate::storage::storage_api::ecstore_data_usage::load_data_usage_from_backend(store).await })
     }
 
-    pub(crate) async fn load_admin_data_usage_from_backend_cached(
+    pub(crate) fn load_admin_data_usage_from_backend_cached(
         store: Arc<crate::storage::storage_api::ECStore>,
-    ) -> Result<rustfs_data_usage::DataUsageInfo, crate::storage::storage_api::StorageError> {
-        crate::storage::storage_api::ecstore_data_usage::load_admin_data_usage_from_backend_cached(store).await
+    ) -> super::BoxFuture<'static, Result<rustfs_data_usage::DataUsageInfo, crate::storage::storage_api::StorageError>> {
+        Box::pin(async move {
+            crate::storage::storage_api::ecstore_data_usage::load_admin_data_usage_from_backend_cached(store).await
+        })
     }
 
-    pub(crate) async fn load_admin_data_usage_with_memory_overlay(
+    pub(crate) fn load_admin_data_usage_with_memory_overlay(
         store: Arc<crate::storage::storage_api::ECStore>,
-    ) -> Result<rustfs_data_usage::DataUsageInfo, crate::storage::storage_api::StorageError> {
-        crate::storage::storage_api::ecstore_data_usage::load_admin_data_usage_with_memory_overlay(store).await
+    ) -> super::BoxFuture<'static, Result<rustfs_data_usage::DataUsageInfo, crate::storage::storage_api::StorageError>> {
+        Box::pin(async move {
+            crate::storage::storage_api::ecstore_data_usage::load_admin_data_usage_with_memory_overlay(store).await
+        })
     }
 }
 

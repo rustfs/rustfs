@@ -38,7 +38,7 @@ use crate::storage::storage_api::{
     verify_tonic_mutation_body_digest_reject_unsigned,
 };
 use bytes::Bytes;
-use futures::Stream;
+use futures::{Stream, future::BoxFuture};
 use futures_util::future::join_all;
 use rmp_serde::Deserializer;
 use rustfs_config::audit::{AUDIT_MQTT_SUB_SYS, AUDIT_WEBHOOK_SUB_SYS};
@@ -115,18 +115,20 @@ fn signal_service_response(success: bool, error_info: Option<String>) -> Respons
 /// the cluster-persisted configuration first, and still answers with the
 /// fingerprint of whatever it ends up running so a failed reload is visible as
 /// divergence rather than only as an error string.
-async fn kms_dynamic_config_signal_response(dry_run: bool) -> Response<SignalServiceResponse> {
-    let outcome = if dry_run {
-        Ok(())
-    } else {
-        reload_persisted_kms_config().await
-    };
-    let fingerprint = current_kms_config_fingerprint().await;
-    Response::new(SignalServiceResponse {
-        success: outcome.is_ok(),
-        error_info: outcome.err(),
-        protocol_version: rustfs_protos::DYNAMIC_CONFIG_PROTOCOL_VERSION,
-        config_fingerprint: fingerprint,
+fn kms_dynamic_config_signal_response(dry_run: bool) -> BoxFuture<'static, Response<SignalServiceResponse>> {
+    Box::pin(async move {
+        let outcome = if dry_run {
+            Ok(())
+        } else {
+            reload_persisted_kms_config().await
+        };
+        let fingerprint = current_kms_config_fingerprint().await;
+        Response::new(SignalServiceResponse {
+            success: outcome.is_ok(),
+            error_info: outcome.err(),
+            protocol_version: rustfs_protos::DYNAMIC_CONFIG_PROTOCOL_VERSION,
+            config_fingerprint: fingerprint,
+        })
     })
 }
 
@@ -340,37 +342,39 @@ fn scanner_activity_response(
     }
 }
 
-async fn scanner_dirty_usage_snapshot_response(
-    store: &ECStore,
+fn scanner_dirty_usage_snapshot_response<'a>(
+    store: &'a ECStore,
     snapshot: rustfs_scanner::ScannerDirtyUsageSnapshot,
-) -> Result<ScannerDirtyUsageSnapshotResponse, Status> {
-    if store.id.is_nil() {
-        return Err(Status::failed_precondition("scanner dirty usage snapshot owner is unavailable"));
-    }
-    let mut buckets = Vec::with_capacity(snapshot.buckets.len());
-    for bucket in snapshot.buckets {
-        let bucket_incarnation = store
-            .bucket_incarnation_id_from_disk(&bucket.bucket)
-            .await
-            .map_err(|_| Status::failed_precondition("scanner dirty usage bucket incarnation is unavailable"))?;
-        if bucket_incarnation.is_nil() {
-            return Err(Status::failed_precondition("scanner dirty usage bucket incarnation is unavailable"));
+) -> BoxFuture<'a, Result<ScannerDirtyUsageSnapshotResponse, Status>> {
+    Box::pin(async move {
+        if store.id.is_nil() {
+            return Err(Status::failed_precondition("scanner dirty usage snapshot owner is unavailable"));
         }
-        buckets.push(ScannerDirtyUsageBucket {
-            bucket: bucket.bucket,
-            generation: bucket.generation,
-            bucket_incarnation: bucket_incarnation.as_bytes().to_vec().into(),
-        });
-    }
-    Ok(ScannerDirtyUsageSnapshotResponse {
-        instance_id: rustfs_scanner::scanner_activity_epoch().to_string(),
-        generation: snapshot.generation,
-        pending_bucket_count: snapshot.pending_bucket_count,
-        protocol_version: rustfs_scanner::SCANNER_DIRTY_USAGE_SNAPSHOT_PROTOCOL_VERSION,
-        complete: snapshot.complete,
-        buckets,
-        response_proof: Bytes::new(),
-        owner_id: store.id.to_string(),
+        let mut buckets = Vec::with_capacity(snapshot.buckets.len());
+        for bucket in snapshot.buckets {
+            let bucket_incarnation = store
+                .bucket_incarnation_id_from_disk(&bucket.bucket)
+                .await
+                .map_err(|_| Status::failed_precondition("scanner dirty usage bucket incarnation is unavailable"))?;
+            if bucket_incarnation.is_nil() {
+                return Err(Status::failed_precondition("scanner dirty usage bucket incarnation is unavailable"));
+            }
+            buckets.push(ScannerDirtyUsageBucket {
+                bucket: bucket.bucket,
+                generation: bucket.generation,
+                bucket_incarnation: bucket_incarnation.as_bytes().to_vec().into(),
+            });
+        }
+        Ok(ScannerDirtyUsageSnapshotResponse {
+            instance_id: rustfs_scanner::scanner_activity_epoch().to_string(),
+            generation: snapshot.generation,
+            pending_bucket_count: snapshot.pending_bucket_count,
+            protocol_version: rustfs_scanner::SCANNER_DIRTY_USAGE_SNAPSHOT_PROTOCOL_VERSION,
+            complete: snapshot.complete,
+            buckets,
+            response_proof: Bytes::new(),
+            owner_id: store.id.to_string(),
+        })
     })
 }
 
@@ -545,41 +549,43 @@ fn is_rebalance_start_fleet_proof_retryable(err: &Error) -> bool {
         && err.to_string().contains(REBALANCE_START_FLEET_PROOF_MARKER)
 }
 
-async fn retry_rebalance_start_fleet_proof<F, Fut>(mut operation: F) -> StorageResult<()>
+fn retry_rebalance_start_fleet_proof<'a, F, Fut>(mut operation: F) -> BoxFuture<'a, StorageResult<()>>
 where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = StorageResult<()>>,
+    F: FnMut() -> Fut + Send + 'a,
+    Fut: Future<Output = StorageResult<()>> + Send + 'a,
 {
-    let deadline = Instant::now() + REBALANCE_START_FLEET_PROOF_RETRY_BUDGET;
-    let mut attempt = 1_u32;
+    Box::pin(async move {
+        let deadline = Instant::now() + REBALANCE_START_FLEET_PROOF_RETRY_BUDGET;
+        let mut attempt = 1_u32;
 
-    loop {
-        match operation().await {
-            Ok(()) => return Ok(()),
-            Err(err) if is_rebalance_start_fleet_proof_retryable(&err) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(err);
+        loop {
+            match operation().await {
+                Ok(()) => return Ok(()),
+                Err(err) if is_rebalance_start_fleet_proof_retryable(&err) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(err);
+                    }
+                    let delay = REBALANCE_START_FLEET_PROOF_RETRY_DELAY.min(deadline.saturating_duration_since(now));
+                    warn!(
+                        event = EVENT_RPC_BACKGROUND_TASK_FAILED,
+                        component = LOG_COMPONENT_STORAGE,
+                        subsystem = LOG_SUBSYSTEM_REBALANCE,
+                        operation = "start_rebalance",
+                        state = "fleet_proof_retry_scheduled",
+                        result = "retrying",
+                        attempt,
+                        retry_delay_ms = delay.as_millis(),
+                        error = %err,
+                        "node rpc background task retry"
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt = attempt.saturating_add(1);
                 }
-                let delay = REBALANCE_START_FLEET_PROOF_RETRY_DELAY.min(deadline.saturating_duration_since(now));
-                warn!(
-                    event = EVENT_RPC_BACKGROUND_TASK_FAILED,
-                    component = LOG_COMPONENT_STORAGE,
-                    subsystem = LOG_SUBSYSTEM_REBALANCE,
-                    operation = "start_rebalance",
-                    state = "fleet_proof_retry_scheduled",
-                    result = "retrying",
-                    attempt,
-                    retry_delay_ms = delay.as_millis(),
-                    error = %err,
-                    "node rpc background task retry"
-                );
-                tokio::time::sleep(delay).await;
-                attempt = attempt.saturating_add(1);
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         }
-    }
+    })
 }
 
 fn stop_rebalance_response(result: StorageResult<()>) -> StopRebalanceResponse {
@@ -671,10 +677,12 @@ pub(crate) mod rename_target_capture_test_hook {
     }
 
     impl RenameTargetCapturePause {
-        pub async fn wait_until_captured(&mut self) -> bool {
-            (&mut self.captured)
-                .await
-                .expect("matching rename must report its actual captured target")
+        pub fn wait_until_captured<'a>(&'a mut self) -> super::BoxFuture<'a, bool> {
+            Box::pin(async move {
+                (&mut self.captured)
+                    .await
+                    .expect("matching rename must report its actual captured target")
+            })
         }
     }
 
@@ -715,15 +723,19 @@ pub(crate) mod rename_target_capture_test_hook {
         }
     }
 
-    pub(super) async fn wait(target: &LocalMutationTarget, request: &RenameDataRequest) {
-        let hook = {
-            let mut active = HOOK.lock().expect("rename capture hook lock");
-            active.take_if(|hook| hook.disk == request.disk && hook.volume == request.dst_volume && hook.path == request.dst_path)
-        };
-        if let Some(hook) = hook {
-            let _ = hook.captured.send(matches!(target, LocalMutationTarget::Bootstrap(_)));
-            let _ = hook.release.await;
-        }
+    pub(super) fn wait<'a>(target: &'a LocalMutationTarget, request: &'a RenameDataRequest) -> super::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let hook = {
+                let mut active = HOOK.lock().expect("rename capture hook lock");
+                active.take_if(|hook| {
+                    hook.disk == request.disk && hook.volume == request.dst_volume && hook.path == request.dst_path
+                })
+            };
+            if let Some(hook) = hook {
+                let _ = hook.captured.send(matches!(target, LocalMutationTarget::Bootstrap(_)));
+                let _ = hook.release.await;
+            }
+        })
     }
 }
 
@@ -819,192 +831,205 @@ pub(crate) fn make_heal_control_server_for_source()
 }
 
 impl HealControlRpcService {
-    async fn capability_fingerprint(&self) -> Result<String, Status> {
-        if let Some(fingerprint) = self.topology_fingerprint.get() {
-            return Ok(fingerprint);
-        }
+    fn capability_fingerprint<'a>(&'a self) -> BoxFuture<'a, Result<String, Status>> {
+        Box::pin(async move {
+            if let Some(fingerprint) = self.topology_fingerprint.get() {
+                return Ok(fingerprint);
+            }
 
-        #[cfg(test)]
-        {
-            let endpoint_pools = self
-                .endpoint_pools()
-                .await
-                .ok_or_else(|| Status::failed_precondition("heal control topology is not initialized"))?;
-            let fingerprint = tokio::task::spawn_blocking(move || heal::heal_topology_fingerprint(&endpoint_pools))
-                .await
-                .map_err(|_| Status::internal("heal control topology calculation failed"))?
-                .map_err(|_| Status::failed_precondition("heal control topology is invalid"))?;
-            let _ = self.topology_fingerprint.set(fingerprint.clone());
-            Ok(self.topology_fingerprint.get().unwrap_or(fingerprint))
-        }
+            #[cfg(test)]
+            {
+                let endpoint_pools = self
+                    .endpoint_pools()
+                    .await
+                    .ok_or_else(|| Status::failed_precondition("heal control topology is not initialized"))?;
+                let fingerprint = tokio::task::spawn_blocking(move || heal::heal_topology_fingerprint(&endpoint_pools))
+                    .await
+                    .map_err(|_| Status::internal("heal control topology calculation failed"))?
+                    .map_err(|_| Status::failed_precondition("heal control topology is invalid"))?;
+                let _ = self.topology_fingerprint.set(fingerprint.clone());
+                Ok(self.topology_fingerprint.get().unwrap_or(fingerprint))
+            }
 
-        #[cfg(not(test))]
-        Err(Status::failed_precondition("heal control topology is not initialized"))
+            #[cfg(not(test))]
+            Err(Status::failed_precondition("heal control topology is not initialized"))
+        })
     }
 
-    async fn endpoint_pools(&self) -> Option<EndpointServerPools> {
-        #[cfg(test)]
-        if let Some(source) = self.endpoint_pools_source.as_ref() {
-            return source.read().await.clone();
-        }
-        #[cfg(test)]
-        if self.endpoint_pools.is_some() {
-            return self.endpoint_pools.clone();
-        }
-        let context = runtime_sources::current_app_context()?;
-        context.endpoints().handle()
+    fn endpoint_pools<'a>(&'a self) -> BoxFuture<'a, Option<EndpointServerPools>> {
+        Box::pin(async move {
+            #[cfg(test)]
+            if let Some(source) = self.endpoint_pools_source.as_ref() {
+                return source.read().await.clone();
+            }
+            #[cfg(test)]
+            if self.endpoint_pools.is_some() {
+                return self.endpoint_pools.clone();
+            }
+            let context = runtime_sources::current_app_context()?;
+            context.endpoints().handle()
+        })
     }
 }
 
-pub(crate) async fn initialize_heal_topology_fingerprint(
+pub(crate) fn initialize_heal_topology_fingerprint(
     cache: Arc<HealTopologyFingerprintCache>,
     endpoint_pools: EndpointServerPools,
-) -> Result<(), String> {
+) -> BoxFuture<'static, Result<(), String>> {
     initialize_heal_topology_fingerprint_with_probe(
         cache,
         endpoint_pools,
         crate::storage::storage_api::start_remote_version_state_fleet_probe,
     )
-    .await
 }
 
 /// Compute the heal-control topology fingerprint without mutating live caches,
 /// allowing staged topology hot-reloads to swap caches atomically at cutover.
-pub(crate) async fn compute_heal_topology_fingerprint(endpoint_pools: EndpointServerPools) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || heal::heal_topology_fingerprint(&endpoint_pools))
-        .await
-        .map_err(|_| "heal control topology calculation task failed".to_string())?
+pub(crate) fn compute_heal_topology_fingerprint(
+    endpoint_pools: EndpointServerPools,
+) -> BoxFuture<'static, Result<String, String>> {
+    Box::pin(async move {
+        tokio::task::spawn_blocking(move || heal::heal_topology_fingerprint(&endpoint_pools))
+            .await
+            .map_err(|_| "heal control topology calculation task failed".to_string())?
+    })
 }
 
 /// Recompute and atomically replace the server's cached heal-control topology
 /// fingerprint during a live zero-downtime topology reload.
 #[allow(dead_code)]
-pub(crate) async fn refresh_heal_topology_fingerprint(
+pub(crate) fn refresh_heal_topology_fingerprint(
     cache: Arc<HealTopologyFingerprintCache>,
     endpoint_pools: EndpointServerPools,
-) -> Result<String, String> {
-    let fingerprint = compute_heal_topology_fingerprint(endpoint_pools).await?;
-    cache.replace(fingerprint.clone());
-    Ok(fingerprint)
+) -> BoxFuture<'static, Result<String, String>> {
+    Box::pin(async move {
+        let fingerprint = compute_heal_topology_fingerprint(endpoint_pools).await?;
+        cache.replace(fingerprint.clone());
+        Ok(fingerprint)
+    })
 }
 
-async fn initialize_heal_topology_fingerprint_with_probe(
+fn initialize_heal_topology_fingerprint_with_probe(
     cache: Arc<HealTopologyFingerprintCache>,
     endpoint_pools: EndpointServerPools,
-    start_probe: impl FnOnce(String),
-) -> Result<(), String> {
-    if cache.is_initialized() {
-        return Ok(());
-    }
-    let fingerprint = tokio::task::spawn_blocking(move || heal::heal_topology_fingerprint(&endpoint_pools))
-        .await
-        .map_err(|_| "heal control topology calculation task failed".to_string())??;
-    let _ = cache.set(fingerprint.clone());
-    start_probe(fingerprint);
-    Ok(())
+    start_probe: impl FnOnce(String) + Send + 'static,
+) -> BoxFuture<'static, Result<(), String>> {
+    Box::pin(async move {
+        if cache.is_initialized() {
+            return Ok(());
+        }
+        let fingerprint = tokio::task::spawn_blocking(move || heal::heal_topology_fingerprint(&endpoint_pools))
+            .await
+            .map_err(|_| "heal control topology calculation task failed".to_string())??;
+        let _ = cache.set(fingerprint.clone());
+        start_probe(fingerprint);
+        Ok(())
+    })
 }
 
-pub(crate) async fn execute_heal_control_envelope(
+pub(crate) fn execute_heal_control_envelope<'a>(
     envelope: rustfs_protos::heal_control::Envelope,
     expected_coordinator_epoch: u64,
-    endpoints: &EndpointServerPools,
-) -> Result<Vec<u8>, Status> {
-    execute_heal_control_envelope_with_manager(envelope, expected_coordinator_epoch, None, endpoints).await
+    endpoints: &'a EndpointServerPools,
+) -> BoxFuture<'a, Result<Vec<u8>, Status>> {
+    execute_heal_control_envelope_with_manager(envelope, expected_coordinator_epoch, None, endpoints)
 }
 
-async fn execute_heal_control_envelope_with_manager(
+fn execute_heal_control_envelope_with_manager<'a>(
     envelope: rustfs_protos::heal_control::Envelope,
     expected_coordinator_epoch: u64,
     manager: Option<Arc<rustfs_heal::HealManager>>,
-    endpoints: &EndpointServerPools,
-) -> Result<Vec<u8>, Status> {
-    let now = heal_control_now_unix_ms()?;
-    envelope
-        .validate_execution(now, expected_coordinator_epoch)
-        .map_err(Status::failed_precondition)?;
-    let expires_at_unix_ms = envelope.expires_at_unix_ms();
-    let canonical_envelope = rustfs_protos::heal_control::encode_envelope(&envelope).map_err(Status::invalid_argument)?;
-    let command_digest = Sha256::digest(&canonical_envelope).into();
-    let (request_id, coordinator_epoch, command) = envelope.into_execution().map_err(Status::invalid_argument)?;
+    endpoints: &'a EndpointServerPools,
+) -> BoxFuture<'a, Result<Vec<u8>, Status>> {
+    Box::pin(async move {
+        let now = heal_control_now_unix_ms()?;
+        envelope
+            .validate_execution(now, expected_coordinator_epoch)
+            .map_err(Status::failed_precondition)?;
+        let expires_at_unix_ms = envelope.expires_at_unix_ms();
+        let canonical_envelope = rustfs_protos::heal_control::encode_envelope(&envelope).map_err(Status::invalid_argument)?;
+        let command_digest = Sha256::digest(&canonical_envelope).into();
+        let (request_id, coordinator_epoch, command) = envelope.into_execution().map_err(Status::invalid_argument)?;
 
-    // Reject invalid targets before replay admission or forceStart can mutate
-    // task ownership. Both local and forwarded starts use this boundary.
-    if let rustfs_protos::heal_control::ExecutableCommand::Start { request } = &command {
-        validate_admin_heal_control_start(request, endpoints)?;
-    }
+        // Reject invalid targets before replay admission or forceStart can mutate
+        // task ownership. Both local and forwarded starts use this boundary.
+        if let rustfs_protos::heal_control::ExecutableCommand::Start { request } = &command {
+            validate_admin_heal_control_start(request, endpoints)?;
+        }
 
-    let replay_cache = HEAL_CONTROL_REPLAY_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
-    let replay_entry = {
-        let mut replay_cache = timeout(heal_control_remaining(expires_at_unix_ms, now)?, replay_cache.lock())
+        let replay_cache = HEAL_CONTROL_REPLAY_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+        let replay_entry = {
+            let mut replay_cache = timeout(heal_control_remaining(expires_at_unix_ms, now)?, replay_cache.lock())
+                .await
+                .map_err(|_| Status::deadline_exceeded("heal control request expired while awaiting replay admission"))?;
+            admit_heal_control_replay(&mut replay_cache, &request_id, &command_digest, expires_at_unix_ms, now)?
+        };
+        let mut replay_result = timeout(heal_control_remaining(expires_at_unix_ms, now)?, replay_entry.result.lock())
             .await
-            .map_err(|_| Status::deadline_exceeded("heal control request expired while awaiting replay admission"))?;
-        admit_heal_control_replay(&mut replay_cache, &request_id, &command_digest, expires_at_unix_ms, now)?
-    };
-    let mut replay_result = timeout(heal_control_remaining(expires_at_unix_ms, now)?, replay_entry.result.lock())
-        .await
-        .map_err(|_| Status::deadline_exceeded("heal control request expired while awaiting matching execution"))?;
-    let now = heal_control_now_unix_ms()?;
-    if expires_at_unix_ms <= now {
-        return Err(Status::deadline_exceeded("heal control request expired before execution"));
-    }
-    if let Some(cached) = replay_result.as_ref() {
-        return Ok(cached.clone());
-    }
+            .map_err(|_| Status::deadline_exceeded("heal control request expired while awaiting matching execution"))?;
+        let now = heal_control_now_unix_ms()?;
+        if expires_at_unix_ms <= now {
+            return Err(Status::deadline_exceeded("heal control request expired before execution"));
+        }
+        if let Some(cached) = replay_result.as_ref() {
+            return Ok(cached.clone());
+        }
 
-    let retain_completed_result = !matches!(&command, rustfs_protos::heal_control::ExecutableCommand::Query { .. });
+        let retain_completed_result = !matches!(&command, rustfs_protos::heal_control::ExecutableCommand::Query { .. });
 
-    let manager = manager
-        .or_else(|| rustfs_heal::get_heal_manager().cloned())
-        .ok_or_else(|| Status::failed_precondition("heal manager is not initialized"))?;
-    let processor = rustfs_heal::HealChannelProcessor::new(manager.clone());
-    let remaining = heal_control_remaining(expires_at_unix_ms, now)?;
-    let outcome = match command {
-        rustfs_protos::heal_control::ExecutableCommand::Start { request } => {
-            let receipt = timeout(remaining, processor.execute_start_request(request))
-                .await
-                .map_err(|_| Status::deadline_exceeded("heal control start expired before admission"))?
-                .map_err(|_| Status::internal("heal control start admission failed"))?;
-            rustfs_protos::heal_control::Outcome::Start {
-                task_id: receipt.task_id,
-                admission: receipt.result.into(),
+        let manager = manager
+            .or_else(|| rustfs_heal::get_heal_manager().cloned())
+            .ok_or_else(|| Status::failed_precondition("heal manager is not initialized"))?;
+        let processor = rustfs_heal::HealChannelProcessor::new(manager.clone());
+        let remaining = heal_control_remaining(expires_at_unix_ms, now)?;
+        let outcome = match command {
+            rustfs_protos::heal_control::ExecutableCommand::Start { request } => {
+                let receipt = timeout(remaining, processor.execute_start_request(request))
+                    .await
+                    .map_err(|_| Status::deadline_exceeded("heal control start expired before admission"))?
+                    .map_err(|_| Status::internal("heal control start admission failed"))?;
+                rustfs_protos::heal_control::Outcome::Start {
+                    task_id: receipt.task_id,
+                    admission: receipt.result.into(),
+                }
             }
-        }
-        rustfs_protos::heal_control::ExecutableCommand::Query {
-            heal_path,
-            client_token,
-            since_seq,
-        } => {
-            let response = timeout(remaining, processor.execute_query_request_since(heal_path, client_token, since_seq))
-                .await
-                .map_err(|_| Status::deadline_exceeded("heal control query expired before execution"))?
-                .map_err(|_| Status::internal("heal control query failed"))?;
-            rustfs_protos::heal_control::Outcome::Channel {
-                success: response.success,
-                data: response.data,
-                error: response.error,
+            rustfs_protos::heal_control::ExecutableCommand::Query {
+                heal_path,
+                client_token,
+                since_seq,
+            } => {
+                let response = timeout(remaining, processor.execute_query_request_since(heal_path, client_token, since_seq))
+                    .await
+                    .map_err(|_| Status::deadline_exceeded("heal control query expired before execution"))?
+                    .map_err(|_| Status::internal("heal control query failed"))?;
+                rustfs_protos::heal_control::Outcome::Channel {
+                    success: response.success,
+                    data: response.data,
+                    error: response.error,
+                }
             }
-        }
-        rustfs_protos::heal_control::ExecutableCommand::Cancel { heal_path, client_token } => {
-            let response = timeout(remaining, processor.execute_cancel_request(heal_path, client_token))
-                .await
-                .map_err(|_| Status::deadline_exceeded("heal control cancel expired before execution"))?
-                .map_err(|_| Status::internal("heal control cancel failed"))?;
-            rustfs_protos::heal_control::Outcome::Channel {
-                success: response.success,
-                data: response.data,
-                error: response.error,
+            rustfs_protos::heal_control::ExecutableCommand::Cancel { heal_path, client_token } => {
+                let response = timeout(remaining, processor.execute_cancel_request(heal_path, client_token))
+                    .await
+                    .map_err(|_| Status::deadline_exceeded("heal control cancel expired before execution"))?
+                    .map_err(|_| Status::internal("heal control cancel failed"))?;
+                rustfs_protos::heal_control::Outcome::Channel {
+                    success: response.success,
+                    data: response.data,
+                    error: response.error,
+                }
             }
+        };
+        let result = rustfs_protos::heal_control::ResultEnvelope::new(request_id.clone(), coordinator_epoch, outcome)
+            .and_then(|result| rustfs_protos::heal_control::encode_result(&result))
+            .map_err(Status::internal)?;
+        *replay_result = Some(result.clone());
+        if !retain_completed_result {
+            let mut replay_cache = replay_cache.lock().await;
+            remove_heal_control_replay(&mut replay_cache, &request_id, &replay_entry);
         }
-    };
-    let result = rustfs_protos::heal_control::ResultEnvelope::new(request_id.clone(), coordinator_epoch, outcome)
-        .and_then(|result| rustfs_protos::heal_control::encode_result(&result))
-        .map_err(Status::internal)?;
-    *replay_result = Some(result.clone());
-    if !retain_completed_result {
-        let mut replay_cache = replay_cache.lock().await;
-        remove_heal_control_replay(&mut replay_cache, &request_id, &replay_entry);
-    }
-    Ok(result)
+        Ok(result)
+    })
 }
 
 #[derive(Clone, Default)]
@@ -1061,29 +1086,59 @@ impl TierMutationControlRpcService {
         runtime_sources::current_object_store_handle_for_context(context.as_deref())
     }
 
-    async fn execute_tier_mutation(
-        &self,
-        request: &Request<()>,
+    fn execute_tier_mutation<'a>(
+        &'a self,
+        request: &'a Request<()>,
         version: u32,
         phase: rustfs_protos::TierMutationRpcPhase,
-        mutation_id: &str,
-        canonical_payload: &Bytes,
-    ) -> Result<Response<TierMutationControlResponse>, Status> {
-        validate_tier_mutation_payload_size(phase, canonical_payload.len())?;
-        let mutation_id = parse_tier_mutation_id(mutation_id)?;
-        let body = rustfs_protos::canonical_tier_mutation_rpc_body(version, phase, mutation_id, canonical_payload)
-            .map_err(|_| Status::invalid_argument("tier mutation request length cannot be represented"))?;
-        verify_tonic_canonical_body_digest(request, &body)
-            .map_err(|err| Status::permission_denied(format!("tier mutation authentication failed: {err}")))?;
-        if !tier_mutation_protocol_version_is_supported(version) {
-            return Err(Status::failed_precondition(format!(
-                "unsupported tier mutation peer protocol version: {version}"
-            )));
-        }
-        let store = match self.resolve_object_store() {
-            Some(store) => store,
-            None if version == rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION => {
-                return tier_mutation_control_response(TierMutationControlResponseInput {
+        mutation_id: &'a str,
+        canonical_payload: &'a Bytes,
+    ) -> BoxFuture<'a, Result<Response<TierMutationControlResponse>, Status>> {
+        Box::pin(async move {
+            validate_tier_mutation_payload_size(phase, canonical_payload.len())?;
+            let mutation_id = parse_tier_mutation_id(mutation_id)?;
+            let body = rustfs_protos::canonical_tier_mutation_rpc_body(version, phase, mutation_id, canonical_payload)
+                .map_err(|_| Status::invalid_argument("tier mutation request length cannot be represented"))?;
+            verify_tonic_canonical_body_digest(request, &body)
+                .map_err(|err| Status::permission_denied(format!("tier mutation authentication failed: {err}")))?;
+            if !tier_mutation_protocol_version_is_supported(version) {
+                return Err(Status::failed_precondition(format!(
+                    "unsupported tier mutation peer protocol version: {version}"
+                )));
+            }
+            let store = match self.resolve_object_store() {
+                Some(store) => store,
+                None if version == rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION => {
+                    return tier_mutation_control_response(TierMutationControlResponseInput {
+                        version,
+                        phase,
+                        mutation_id,
+                        canonical_payload,
+                        success: false,
+                        state: TIER_MUTATION_PEER_STATE_UNSPECIFIED_WIRE,
+                        applied: false,
+                        error_info: Some("tier mutation object store is not initialized".to_string()),
+                        failure_class: TIER_MUTATION_FAILURE_CLASS_PRE_DISPATCH_REJECTED_WIRE,
+                    });
+                }
+                None => return Err(Status::failed_precondition("tier mutation object store is not initialized")),
+            };
+
+            match tier_mutation_peer::handle_tier_mutation_peer_request(store, version, phase, mutation_id, canonical_payload)
+                .await
+            {
+                Ok(outcome) => tier_mutation_control_response(TierMutationControlResponseInput {
+                    version,
+                    phase,
+                    mutation_id,
+                    canonical_payload,
+                    success: true,
+                    state: tier_mutation_peer_state_to_proto_wire(outcome.state),
+                    applied: outcome.applied,
+                    error_info: None,
+                    failure_class: TIER_MUTATION_FAILURE_CLASS_UNSPECIFIED_WIRE,
+                }),
+                Err(err) => tier_mutation_control_response(TierMutationControlResponseInput {
                     version,
                     phase,
                     mutation_id,
@@ -1091,41 +1146,15 @@ impl TierMutationControlRpcService {
                     success: false,
                     state: TIER_MUTATION_PEER_STATE_UNSPECIFIED_WIRE,
                     applied: false,
-                    error_info: Some("tier mutation object store is not initialized".to_string()),
-                    failure_class: TIER_MUTATION_FAILURE_CLASS_PRE_DISPATCH_REJECTED_WIRE,
-                });
+                    error_info: Some(bounded_tier_mutation_error_info(err.to_string())),
+                    failure_class: if version == rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION {
+                        TIER_MUTATION_FAILURE_CLASS_AMBIGUOUS_WIRE
+                    } else {
+                        TIER_MUTATION_FAILURE_CLASS_UNSPECIFIED_WIRE
+                    },
+                }),
             }
-            None => return Err(Status::failed_precondition("tier mutation object store is not initialized")),
-        };
-
-        match tier_mutation_peer::handle_tier_mutation_peer_request(store, version, phase, mutation_id, canonical_payload).await {
-            Ok(outcome) => tier_mutation_control_response(TierMutationControlResponseInput {
-                version,
-                phase,
-                mutation_id,
-                canonical_payload,
-                success: true,
-                state: tier_mutation_peer_state_to_proto_wire(outcome.state),
-                applied: outcome.applied,
-                error_info: None,
-                failure_class: TIER_MUTATION_FAILURE_CLASS_UNSPECIFIED_WIRE,
-            }),
-            Err(err) => tier_mutation_control_response(TierMutationControlResponseInput {
-                version,
-                phase,
-                mutation_id,
-                canonical_payload,
-                success: false,
-                state: TIER_MUTATION_PEER_STATE_UNSPECIFIED_WIRE,
-                applied: false,
-                error_info: Some(bounded_tier_mutation_error_info(err.to_string())),
-                failure_class: if version == rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION {
-                    TIER_MUTATION_FAILURE_CLASS_AMBIGUOUS_WIRE
-                } else {
-                    TIER_MUTATION_FAILURE_CLASS_UNSPECIFIED_WIRE
-                },
-            }),
-        }
+        })
     }
 }
 
@@ -1436,14 +1465,16 @@ impl NodeService {
         runtime_sources::current_object_store_handle_for_context(context.as_deref())
     }
 
-    async fn find_disk(&self, disk_path: &str) -> Result<Option<DiskStore>, Status> {
-        find_local_disk_by_ref_for_rpc(disk_path)
-            .await
-            .map_err(|_| Status::resource_exhausted("background storage admission deferred"))
+    fn find_disk<'a>(&'a self, disk_path: &'a str) -> BoxFuture<'a, Result<Option<DiskStore>, Status>> {
+        Box::pin(async move {
+            find_local_disk_by_ref_for_rpc(disk_path)
+                .await
+                .map_err(|_| Status::resource_exhausted("background storage admission deferred"))
+        })
     }
 
-    async fn all_disk(&self) -> Vec<String> {
-        all_local_disk_path().await
+    fn all_disk<'a>(&'a self) -> BoxFuture<'a, Vec<String>> {
+        Box::pin(async move { all_local_disk_path().await })
     }
 
     /// Get the lock client, returning an error if not initialized
@@ -1456,22 +1487,24 @@ impl NodeService {
 /// Bound both queued and active watch work. A brief burst may wait for one of
 /// four workers, but cannot create an unbounded semaphore waiter list or gain
 /// a new operation budget after admission.
-async fn acquire_scanner_usage_watch_admission<'a>(
+fn acquire_scanner_usage_watch_admission<'a>(
     admission: &'a tokio::sync::Semaphore,
     workers: &'a tokio::sync::Semaphore,
     deadline: tokio::time::Instant,
-) -> Result<(tokio::sync::SemaphorePermit<'a>, tokio::sync::SemaphorePermit<'a>), Status> {
-    let admitted = admission
-        .try_acquire()
-        .map_err(|_| Status::resource_exhausted("usage watch receiver is busy"))?;
-    let worker = tokio::time::timeout_at(deadline, workers.acquire())
-        .await
-        .map_err(|_| Status::deadline_exceeded("usage watch admission timed out"))?
-        .map_err(|_| Status::unavailable("usage watch receiver stopped"))?;
-    if tokio::time::Instant::now() >= deadline {
-        return Err(Status::deadline_exceeded("usage watch admission timed out"));
-    }
-    Ok((admitted, worker))
+) -> BoxFuture<'a, Result<(tokio::sync::SemaphorePermit<'a>, tokio::sync::SemaphorePermit<'a>), Status>> {
+    Box::pin(async move {
+        let admitted = admission
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("usage watch receiver is busy"))?;
+        let worker = tokio::time::timeout_at(deadline, workers.acquire())
+            .await
+            .map_err(|_| Status::deadline_exceeded("usage watch admission timed out"))?
+            .map_err(|_| Status::unavailable("usage watch receiver stopped"))?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Status::deadline_exceeded("usage watch admission timed out"));
+        }
+        Ok((admitted, worker))
+    })
 }
 
 #[tonic::async_trait]
@@ -1660,39 +1693,42 @@ impl scanner_control_service_server::ScannerControlService for NodeService {
 /// Capture the real compare-and-remove boundary while the production
 /// incarnation fences are still held. Capability probes never pause here.
 #[cfg(feature = "e2e-test-hooks")]
-async fn observe_scoped_dirty_usage_ack(
-    stage: &str,
-    request: &ScannerScopedDirtyUsageAckRequest,
+fn observe_scoped_dirty_usage_ack<'a>(
+    stage: &'a str,
+    request: &'a ScannerScopedDirtyUsageAckRequest,
     cleared: Option<u64>,
-) -> Result<(), Status> {
-    if request.probe_only {
-        return Ok(());
-    }
-    let dirty =
-        rustfs_scanner::scanner_dirty_usage_snapshot(rustfs_protos::scoped_dirty_usage::SCOPED_DIRTY_USAGE_MAX_ENTRIES as usize);
-    let detail = serde_json::json!({
-        "owner_id": request.owner_id,
-        "instance_id": request.instance_id,
-        "probe_only": request.probe_only,
-        "entries": request.entries.iter().map(|entry| serde_json::json!({
-            "bucket": entry.bucket,
-            "bucket_incarnation": Uuid::from_slice(entry.bucket_incarnation.as_ref()).ok().map(|value| value.to_string()),
-            "generation": entry.generation,
-        })).collect::<Vec<_>>(),
-        "cleared": cleared,
-        "dirty_snapshot": {
-            "generation": dirty.generation,
-            "pending_bucket_count": dirty.pending_bucket_count,
-            "complete": dirty.complete,
-            "buckets": dirty.buckets.iter().map(|bucket| serde_json::json!({
-                "bucket": bucket.bucket,
-                "generation": bucket.generation,
+) -> BoxFuture<'a, Result<(), Status>> {
+    Box::pin(async move {
+        if request.probe_only {
+            return Ok(());
+        }
+        let dirty = rustfs_scanner::scanner_dirty_usage_snapshot(
+            rustfs_protos::scoped_dirty_usage::SCOPED_DIRTY_USAGE_MAX_ENTRIES as usize,
+        );
+        let detail = serde_json::json!({
+            "owner_id": request.owner_id,
+            "instance_id": request.instance_id,
+            "probe_only": request.probe_only,
+            "entries": request.entries.iter().map(|entry| serde_json::json!({
+                "bucket": entry.bucket,
+                "bucket_incarnation": Uuid::from_slice(entry.bucket_incarnation.as_ref()).ok().map(|value| value.to_string()),
+                "generation": entry.generation,
             })).collect::<Vec<_>>(),
-        },
-    });
-    rustfs_scanner::e2e_barrier::checkpoint(stage, detail)
-        .await
-        .map_err(|error| Status::internal(format!("scoped dirty usage test barrier failed: {error}")))
+            "cleared": cleared,
+            "dirty_snapshot": {
+                "generation": dirty.generation,
+                "pending_bucket_count": dirty.pending_bucket_count,
+                "complete": dirty.complete,
+                "buckets": dirty.buckets.iter().map(|bucket| serde_json::json!({
+                    "bucket": bucket.bucket,
+                    "generation": bucket.generation,
+                })).collect::<Vec<_>>(),
+            },
+        });
+        rustfs_scanner::e2e_barrier::checkpoint(stage, detail)
+            .await
+            .map_err(|error| Status::internal(format!("scoped dirty usage test barrier failed: {error}")))
+    })
 }
 
 #[tonic::async_trait]

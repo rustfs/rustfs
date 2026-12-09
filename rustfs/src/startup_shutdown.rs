@@ -23,6 +23,7 @@ use crate::{
     },
     startup_runtime_sources,
 };
+use futures::FutureExt as _;
 use rustfs_heal::shutdown_ahm_services;
 use rustfs_notify::NotificationLifecycleTransition;
 use rustfs_object_capacity::capacity_manager::CapacityBackgroundTasks;
@@ -736,247 +737,255 @@ pub(crate) struct StartupShutdownServices {
 pub(crate) async fn run_startup_shutdown_sequence(
     state_manager: &ServiceStateManager,
     shutdown_signal: ShutdownSignal,
-    mut s3_shutdown_handle: Option<ShutdownHandle>,
-    mut console_shutdown_handle: Option<ShutdownHandle>,
+    s3_shutdown_handle: Option<ShutdownHandle>,
+    console_shutdown_handle: Option<ShutdownHandle>,
     optional_runtimes: OptionalRuntimeServices,
     background_tasks: StartupShutdownServices,
     ctx: CancellationToken,
 ) -> (CapacityShutdownReport, std::io::Result<()>, FrontShutdownReport) {
-    let StartupShutdownServices {
-        vector_maintenance,
+    async move {
+        let mut s3_shutdown_handle = s3_shutdown_handle;
+        let mut console_shutdown_handle = console_shutdown_handle;
+        let StartupShutdownServices {
+            vector_maintenance,
+            #[cfg(feature = "internode-transport")]
+            peer_control,
+            capacity: capacity_tasks,
+            table_maintenance,
+            scanner_cleanup,
+            store,
+            readiness,
+            table_rename_recovery,
+        } = background_tasks;
+        ctx.cancel();
+
+        // Stop long-lived peer/disk background monitors while the runtime and tracing
+        // subscriber are still alive, so the `tracing::Span` each monitor holds is
+        // dropped here instead of during worker-thread TLS destruction at runtime
+        // teardown (which can panic in the fmt layer's `on_close`; see issue #4264).
+        crate::storage_api::startup::shutdown::shutdown_background_monitors();
+
+        info!(
+            target: "rustfs::main::handle_shutdown",
+            event = EVENT_SHUTDOWN_SIGNAL_RECEIVED,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            signal = shutdown_signal.log_label(),
+            "Shutdown signal received"
+        );
+        state_manager.update(ServiceState::Stopping);
+        readiness.disarm_startup_hold();
+
+        if let Some(handle) = &s3_shutdown_handle {
+            handle.signal();
+        }
+        if let Some(handle) = &console_shutdown_handle {
+            handle.signal();
+        }
+
+        let mut optional_runtime_shutdowns = prepare_optional_runtime_shutdowns(optional_runtimes);
+        for handle in &optional_runtime_shutdowns {
+            handle.signal();
+        }
+
+        // Engines stop their workers after the listeners stop accepting requests
+        // and before background services and the runtime go away.
+        crate::bucket_engine::shutdown(BUCKET_ENGINE_SHUTDOWN_TIMEOUT).await;
+
+        // HTTP listeners have been signalled. A detached data worker may still own
+        // a disk writer, so collect its shutdown result before stopping audit and
+        // notification services or certifying a clean shutdown.
         #[cfg(feature = "internode-transport")]
-        peer_control,
-        capacity: capacity_tasks,
-        table_maintenance,
-        scanner_cleanup,
-        store,
-        readiness,
-        table_rename_recovery,
-    } = background_tasks;
-    ctx.cancel();
+        let peer_error = if let Some(control) = peer_control {
+            control
+                .shutdown(std::time::Instant::now() + std::time::Duration::from_secs(10))
+                .await
+                .err()
+        } else {
+            None
+        };
 
-    // Stop long-lived peer/disk background monitors while the runtime and tracing
-    // subscriber are still alive, so the `tracing::Span` each monitor holds is
-    // dropped here instead of during worker-thread TLS destruction at runtime
-    // teardown (which can panic in the fmt layer's `on_close`; see issue #4264).
-    crate::storage_api::startup::shutdown::shutdown_background_monitors();
+        let mut capacity_report = CapacityShutdownReport {
+            configured: capacity_tasks.is_some(),
+            timed_out: false,
+            result: None,
+            pending: capacity_tasks.map(|tasks| Box::pin(tasks.shutdown()) as _),
+        };
+        capacity_report.observe_deadline().await;
 
-    info!(
-        target: "rustfs::main::handle_shutdown",
-        event = EVENT_SHUTDOWN_SIGNAL_RECEIVED,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STARTUP,
-        signal = shutdown_signal.log_label(),
-        "Shutdown signal received"
-    );
-    state_manager.update(ServiceState::Stopping);
-    readiness.disarm_startup_hold();
+        let enable_scanner = get_env_bool_with_aliases(ENV_SCANNER_ENABLED, &[ENV_SCANNER_ENABLED_DEPRECATED], true);
+        let enable_heal = get_env_bool_with_aliases(ENV_HEAL_ENABLED, &[ENV_HEAL_ENABLED_DEPRECATED], true);
 
-    if let Some(handle) = &s3_shutdown_handle {
-        handle.signal();
-    }
-    if let Some(handle) = &console_shutdown_handle {
-        handle.signal();
-    }
+        let background_steps = background_shutdown_steps(enable_scanner, enable_heal);
+        let BackgroundShutdownOutcome {
+            scanner_stopped,
+            heal_handoff_complete,
+        } = run_background_shutdown_steps(
+            &background_steps,
+            scanner_cleanup,
+            shutdown_background_services,
+            crate::startup_lifecycle::wait_for_scanner_cleanup,
+            shutdown_ahm_services,
+        )
+        .await;
 
-    let mut optional_runtime_shutdowns = prepare_optional_runtime_shutdowns(optional_runtimes);
-    for handle in &optional_runtime_shutdowns {
-        handle.signal();
-    }
+        // Persist in-memory compression totals to backend before subsystems shut down.
+        info!(
+            target: "rustfs::main::handle_shutdown",
+            event = "compression_total_persist",
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            state = "persisting",
+            "Compression total persist started"
+        );
+        crate::storage_api::startup::shutdown::store_compression_total_in_backend().await;
 
-    // Engines stop their workers after the listeners stop accepting requests
-    // and before background services and the runtime go away.
-    crate::bucket_engine::shutdown(BUCKET_ENGINE_SHUTDOWN_TIMEOUT).await;
-
-    // HTTP listeners have been signalled. A detached data worker may still own
-    // a disk writer, so collect its shutdown result before stopping audit and
-    // notification services or certifying a clean shutdown.
-    #[cfg(feature = "internode-transport")]
-    let peer_error = if let Some(control) = peer_control {
-        control
-            .shutdown(std::time::Instant::now() + std::time::Duration::from_secs(10))
-            .await
-            .err()
-    } else {
-        None
-    };
-
-    let mut capacity_report = CapacityShutdownReport {
-        configured: capacity_tasks.is_some(),
-        timed_out: false,
-        result: None,
-        pending: capacity_tasks.map(|tasks| Box::pin(tasks.shutdown()) as _),
-    };
-    capacity_report.observe_deadline().await;
-
-    let enable_scanner = get_env_bool_with_aliases(ENV_SCANNER_ENABLED, &[ENV_SCANNER_ENABLED_DEPRECATED], true);
-    let enable_heal = get_env_bool_with_aliases(ENV_HEAL_ENABLED, &[ENV_HEAL_ENABLED_DEPRECATED], true);
-
-    let background_steps = background_shutdown_steps(enable_scanner, enable_heal);
-    let BackgroundShutdownOutcome {
-        scanner_stopped,
-        heal_handoff_complete,
-    } = run_background_shutdown_steps(
-        &background_steps,
-        scanner_cleanup,
-        shutdown_background_services,
-        crate::startup_lifecycle::wait_for_scanner_cleanup,
-        shutdown_ahm_services,
-    )
-    .await;
-
-    // Persist in-memory compression totals to backend before subsystems shut down.
-    info!(
-        target: "rustfs::main::handle_shutdown",
-        event = "compression_total_persist",
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STARTUP,
-        state = "persisting",
-        "Compression total persist started"
-    );
-    crate::storage_api::startup::shutdown::store_compression_total_in_backend().await;
-
-    info!(
-        target: "rustfs::main::handle_shutdown",
-        event = EVENT_EVENT_NOTIFIER_SHUTDOWN,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STARTUP,
-        state = "stopping",
-        "Event notifier shutdown started"
-    );
-    if let Err(err) = shutdown_event_notifier().await {
-        error!(
+        info!(
             target: "rustfs::main::handle_shutdown",
             event = EVENT_EVENT_NOTIFIER_SHUTDOWN,
             component = LOG_COMPONENT_MAIN,
             subsystem = LOG_SUBSYSTEM_STARTUP,
-            state = "stop_failed",
-            error = %err,
-            "Event notifier shutdown failed"
+            state = "stopping",
+            "Event notifier shutdown started"
         );
-    }
+        if let Err(err) = shutdown_event_notifier().await {
+            error!(
+                target: "rustfs::main::handle_shutdown",
+                event = EVENT_EVENT_NOTIFIER_SHUTDOWN,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                state = "stop_failed",
+                error = %err,
+                "Event notifier shutdown failed"
+            );
+        }
 
-    info!(
-        target: "rustfs::main::handle_shutdown",
-        event = EVENT_AUDIT_SYSTEM_STATE,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STARTUP,
-        state = "stopping",
-        "Audit runtime stopping"
-    );
-    match stop_audit_system().await {
-        Ok(_) => info!(
+        info!(
             target: "rustfs::main::handle_shutdown",
             event = EVENT_AUDIT_SYSTEM_STATE,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            state = "stopping",
+            "Audit runtime stopping"
+        );
+        match stop_audit_system().await {
+            Ok(_) => info!(
+                target: "rustfs::main::handle_shutdown",
+                event = EVENT_AUDIT_SYSTEM_STATE,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                state = "stopped",
+                "Audit runtime stopped"
+            ),
+            Err(e) => error!(
+                target: "rustfs::main::handle_shutdown",
+                event = EVENT_AUDIT_SYSTEM_STATE,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                state = "stop_failed",
+                error = %e,
+                "Audit runtime failed to stop"
+            ),
+        }
+
+        info!(
+            target: "rustfs::main::handle_shutdown",
+            event = EVENT_PROFILING_SHUTDOWN,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            state = "stopping",
+            "Profiling shutdown started"
+        );
+        crate::startup_runtime_hooks::shutdown_profiling_runtime();
+
+        info!(
+            target: "rustfs::main::handle_shutdown",
+            event = EVENT_SERVER_SHUTDOWN_STATE,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            state = "stopping",
+            "RustFS server stopping"
+        );
+        let mut front_failures = FrontShutdownReport {
+            #[cfg(feature = "internode-transport")]
+            peer_error,
+            ..Default::default()
+        };
+        join_startup_fronts(
+            &mut s3_shutdown_handle,
+            &mut console_shutdown_handle,
+            &mut optional_runtime_shutdowns,
+            &mut front_failures,
+        )
+        .await;
+        let front_result = front_failures;
+        let (maintenance_result, recovery_result, vector_result) = tokio::join!(
+            stop_catalog_background_task(table_maintenance),
+            stop_catalog_background_task(table_rename_recovery),
+            stop_catalog_background_task(vector_maintenance),
+        );
+        let maintenance_result = maintenance_result.and(recovery_result).and(vector_result);
+        // Unknown front leaves cannot authorize the downstream fence. A retired HTTP
+        // scope may finish cleanup after a late/failed receipt, while its marker stays dirty.
+        finish_detached_mutations_and_clear_unclean_shutdown_markers(
+            heal_handoff_complete && scanner_stopped && capacity_report.allows_marker_clear(),
+            &maintenance_result,
+            &front_result,
+            DETACHED_MUTATION_SHUTDOWN_TIMEOUT,
+            wait_for_detached_mutations,
+            async {
+                if rustfs_utils::get_env_bool(rustfs_config::ENV_SCANNER_READ_ONLY_HANDOFF, false)
+                    && store.current().scanner_namespace_mutation_generation() == 0
+                    && rustfs_scanner::scanner_process_was_read_only()
+                {
+                    let owner = rustfs_common::get_global_local_node_name().await;
+                    if let Err(error) = rustfs_heal::heal::save_read_only_scanner_handoff(
+                        &owner,
+                        rustfs_scanner::scanner_checkpoint_instance_id(),
+                    )
+                    .await
+                    {
+                        warn!(
+                            event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
+                            component = LOG_COMPONENT_MAIN,
+                            subsystem = LOG_SUBSYSTEM_STARTUP,
+                            state = "scanner_handoff_failed",
+                            error = %error,
+                            "Scanner shutdown receipt was not saved"
+                        );
+                    }
+                } else {
+                    rustfs_heal::heal::clear_unclean_shutdown_markers().await;
+                }
+            },
+        )
+        .await;
+        let remaining_lock_releases = rustfs_lock::wait_for_pending_lock_releases(std::time::Duration::from_millis(2500)).await;
+        if remaining_lock_releases > 0 {
+            warn!(
+                target: "rustfs::main::handle_shutdown",
+                event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
+                component = LOG_COMPONENT_MAIN,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                service = "pending_lock_releases",
+                state = "drain_incomplete",
+                remaining = remaining_lock_releases,
+                "Timed out draining background distributed lock releases before shutdown"
+            );
+        }
+        state_manager.update(ServiceState::Stopped);
+        info!(
+            target: "rustfs::main::handle_shutdown",
+            event = EVENT_SERVER_SHUTDOWN_STATE,
             component = LOG_COMPONENT_MAIN,
             subsystem = LOG_SUBSYSTEM_STARTUP,
             state = "stopped",
-            "Audit runtime stopped"
-        ),
-        Err(e) => error!(
-            target: "rustfs::main::handle_shutdown",
-            event = EVENT_AUDIT_SYSTEM_STATE,
-            component = LOG_COMPONENT_MAIN,
-            subsystem = LOG_SUBSYSTEM_STARTUP,
-            state = "stop_failed",
-            error = %e,
-            "Audit runtime failed to stop"
-        ),
-    }
-
-    info!(
-        target: "rustfs::main::handle_shutdown",
-        event = EVENT_PROFILING_SHUTDOWN,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STARTUP,
-        state = "stopping",
-        "Profiling shutdown started"
-    );
-    crate::startup_runtime_hooks::shutdown_profiling_runtime();
-
-    info!(
-        target: "rustfs::main::handle_shutdown",
-        event = EVENT_SERVER_SHUTDOWN_STATE,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STARTUP,
-        state = "stopping",
-        "RustFS server stopping"
-    );
-    let mut front_failures = FrontShutdownReport {
-        #[cfg(feature = "internode-transport")]
-        peer_error,
-        ..Default::default()
-    };
-    join_startup_fronts(
-        &mut s3_shutdown_handle,
-        &mut console_shutdown_handle,
-        &mut optional_runtime_shutdowns,
-        &mut front_failures,
-    )
-    .await;
-    let front_result = front_failures;
-    let (maintenance_result, recovery_result, vector_result) = tokio::join!(
-        stop_catalog_background_task(table_maintenance),
-        stop_catalog_background_task(table_rename_recovery),
-        stop_catalog_background_task(vector_maintenance),
-    );
-    let maintenance_result = maintenance_result.and(recovery_result).and(vector_result);
-    // Unknown front leaves cannot authorize the downstream fence. A retired HTTP
-    // scope may finish cleanup after a late/failed receipt, while its marker stays dirty.
-    finish_detached_mutations_and_clear_unclean_shutdown_markers(
-        heal_handoff_complete && scanner_stopped && capacity_report.allows_marker_clear(),
-        &maintenance_result,
-        &front_result,
-        DETACHED_MUTATION_SHUTDOWN_TIMEOUT,
-        wait_for_detached_mutations,
-        async {
-            if rustfs_utils::get_env_bool(rustfs_config::ENV_SCANNER_READ_ONLY_HANDOFF, false)
-                && store.current().scanner_namespace_mutation_generation() == 0
-                && rustfs_scanner::scanner_process_was_read_only()
-            {
-                let owner = rustfs_common::get_global_local_node_name().await;
-                if let Err(error) =
-                    rustfs_heal::heal::save_read_only_scanner_handoff(&owner, rustfs_scanner::scanner_checkpoint_instance_id())
-                        .await
-                {
-                    warn!(
-                        event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
-                        component = LOG_COMPONENT_MAIN,
-                        subsystem = LOG_SUBSYSTEM_STARTUP,
-                        state = "scanner_handoff_failed",
-                        error = %error,
-                        "Scanner shutdown receipt was not saved"
-                    );
-                }
-            } else {
-                rustfs_heal::heal::clear_unclean_shutdown_markers().await;
-            }
-        },
-    )
-    .await;
-    let remaining_lock_releases = rustfs_lock::wait_for_pending_lock_releases(std::time::Duration::from_millis(2500)).await;
-    if remaining_lock_releases > 0 {
-        warn!(
-            target: "rustfs::main::handle_shutdown",
-            event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
-            component = LOG_COMPONENT_MAIN,
-            subsystem = LOG_SUBSYSTEM_STARTUP,
-            service = "pending_lock_releases",
-            state = "drain_incomplete",
-            remaining = remaining_lock_releases,
-            "Timed out draining background distributed lock releases before shutdown"
+            "RustFS server stopped"
         );
+        (capacity_report, maintenance_result, front_result)
     }
-    state_manager.update(ServiceState::Stopped);
-    info!(
-        target: "rustfs::main::handle_shutdown",
-        event = EVENT_SERVER_SHUTDOWN_STATE,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STARTUP,
-        state = "stopped",
-        "RustFS server stopped"
-    );
-    (capacity_report, maintenance_result, front_result)
+    .boxed()
+    .await
 }
 
 async fn run_embedded_runtime_cleanup(mut cleanup: EmbeddedRuntimeCleanup) {

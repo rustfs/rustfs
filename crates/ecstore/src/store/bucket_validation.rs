@@ -191,13 +191,27 @@ impl ECStore {
     /// # Errors
     /// Returns the original storage error to callers waiting on the same lookup.
     /// A later request can retry immediately after a failed lookup.
-    pub async fn validate_bucket_exists(&self, bucket: &str) -> std::result::Result<(), Arc<StorageError>> {
-        self.bucket_validation
-            .get_or_init(|| self.ctx.bucket_validation_caches.register())
-            .validate(bucket, || async {
-                self.get_bucket_info(bucket, &BucketOptions::default()).await.map(|_| ())
-            })
-            .await
+    #[allow(clippy::type_complexity)]
+    pub fn validate_bucket_exists<'a>(
+        &'a self,
+        bucket: &'a str,
+    ) -> futures::future::Either<
+        std::future::Ready<std::result::Result<(), Arc<StorageError>>>,
+        futures::future::BoxFuture<'a, std::result::Result<(), Arc<StorageError>>>,
+    > {
+        let cache = self
+            .bucket_validation
+            .get_or_init(|| self.ctx.bucket_validation_caches.register());
+        if cache.entries.read().get(bucket).is_some_and(Entry::is_fresh) {
+            return futures::future::Either::Left(std::future::ready(Ok(())));
+        }
+        futures::future::Either::Right(Box::pin(async move {
+            cache
+                .validate(bucket, || async {
+                    self.get_bucket_info(bucket, &BucketOptions::default()).await.map(|_| ())
+                })
+                .await
+        }))
     }
 }
 

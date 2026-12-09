@@ -4,6 +4,7 @@
 //! Authenticated MRF node control. Admin permission is checked before forwarding;
 //! the signed peer body preserves that actor and the exact target topology.
 
+use futures::future::BoxFuture;
 use rustfs_heal::heal::mrf_queue::management::{self, MrfLifecycleSummary, MrfResponsibilityObservation};
 use rustfs_heal::heal::mrf_queue::{self, MrfLegacyResponsibilitySnapshot, MrfLifecycleControlError};
 use serde::{Deserialize, Serialize};
@@ -160,26 +161,28 @@ pub(crate) fn node_id(grid_host: &str) -> String {
     hex_simd::encode_to_string(Sha256::digest(grid_host.as_bytes()), hex_simd::AsciiCase::Lower)
 }
 
-pub(crate) async fn execute(operation: MrfOperation) -> MrfReply {
-    let result = match operation {
-        MrfOperation::Summary {} => management::lifecycle_summary().map(|summary| MrfReply::Summary { summary }),
-        MrfOperation::List { cursor, limit } => {
-            mrf_queue::list_legacy_responsibilities(cursor, limit)
+pub(crate) fn execute(operation: MrfOperation) -> BoxFuture<'static, MrfReply> {
+    Box::pin(async move {
+        let result = match operation {
+            MrfOperation::Summary {} => management::lifecycle_summary().map(|summary| MrfReply::Summary { summary }),
+            MrfOperation::List { cursor, limit } => {
+                mrf_queue::list_legacy_responsibilities(cursor, limit)
+                    .await
+                    .map(|snapshot| MrfReply::List {
+                        snapshot,
+                        observed_at_ms: now_ms(),
+                    })
+            }
+            MrfOperation::Get { id } => management::responsibility(id).await.map(|observation| MrfReply::Get {
+                observation: Box::new(observation),
+            }),
+            MrfOperation::Action { actor, request } => execute_action(*request, actor)
                 .await
-                .map(|snapshot| MrfReply::List {
-                    snapshot,
-                    observed_at_ms: now_ms(),
-                })
-        }
-        MrfOperation::Get { id } => management::responsibility(id).await.map(|observation| MrfReply::Get {
-            observation: Box::new(observation),
-        }),
-        MrfOperation::Action { actor, request } => execute_action(*request, actor)
-            .await
-            .map(|action| MrfReply::Action { action }),
-    };
-    result.unwrap_or_else(|error| MrfReply::Error {
-        code: error_code(&error).into(),
+                .map(|action| MrfReply::Action { action }),
+        };
+        result.unwrap_or_else(|error| MrfReply::Error {
+            code: error_code(&error).into(),
+        })
     })
 }
 
@@ -206,61 +209,63 @@ fn error_code(error: &MrfLifecycleControlError) -> &'static str {
 
 const MAX_ACCEPTED_RISK_ACTOR_BYTES: usize = 256;
 
-pub(crate) async fn execute_action(
+pub(crate) fn execute_action(
     action: MrfLegacyResponsibilityActionRequest,
     actor: String,
-) -> Result<MrfActionResult, MrfLifecycleControlError> {
-    validate_mrf_legacy_responsibility_action(&action)
-        .map_err(|reason| MrfLifecycleControlError::InvalidAction(reason.into()))?;
-    if actor.trim().is_empty()
-        || (matches!(action.action, MrfLegacyResponsibilityAction::AcceptUnverifiedRisk)
-            && actor.len() > MAX_ACCEPTED_RISK_ACTOR_BYTES)
-    {
-        return Err(MrfLifecycleControlError::InvalidAction("invalid authenticated actor".into()));
-    }
-    let state = match action.action {
-        MrfLegacyResponsibilityAction::Refresh => {
-            mrf_queue::refresh_legacy_responsibility(action.responsibility_id, action.expected_bucket_incarnation_id).await?;
-            "refreshed"
+) -> BoxFuture<'static, Result<MrfActionResult, MrfLifecycleControlError>> {
+    Box::pin(async move {
+        validate_mrf_legacy_responsibility_action(&action)
+            .map_err(|reason| MrfLifecycleControlError::InvalidAction(reason.into()))?;
+        if actor.trim().is_empty()
+            || (matches!(action.action, MrfLegacyResponsibilityAction::AcceptUnverifiedRisk)
+                && actor.len() > MAX_ACCEPTED_RISK_ACTOR_BYTES)
+        {
+            return Err(MrfLifecycleControlError::InvalidAction("invalid authenticated actor".into()));
         }
-        MrfLegacyResponsibilityAction::Recheck => {
-            mrf_queue::recheck_legacy_responsibility(
-                action.responsibility_id,
-                action
-                    .expected_bucket_incarnation_id
-                    .ok_or_else(|| MrfLifecycleControlError::InvalidAction("missing bucket incarnation".into()))?,
-            )
-            .await?;
-            "active"
-        }
-        MrfLegacyResponsibilityAction::AcceptUnverifiedRisk => {
-            mrf_queue::accept_unverified_legacy_risk(mrf_queue::MrfLegacyRiskAcceptanceRequest {
-                responsibility_id: action.responsibility_id,
-                expected_bucket_incarnation_id: action
-                    .expected_bucket_incarnation_id
-                    .ok_or_else(|| MrfLifecycleControlError::InvalidAction("missing bucket incarnation".into()))?,
-                acknowledge_unknown_source_incarnation: action.acknowledge_unknown_source_incarnation == Some(true),
-                acknowledge_incarnation_mismatch: action.acknowledge_bucket_incarnation_mismatch == Some(true),
-                actor,
-                reason: action
-                    .reason
-                    .ok_or_else(|| MrfLifecycleControlError::InvalidAction("missing reason".into()))?,
-                reference: action
-                    .reference
-                    .ok_or_else(|| MrfLifecycleControlError::InvalidAction("missing reference".into()))?,
-                request_id: action
-                    .request_id
-                    .ok_or_else(|| MrfLifecycleControlError::InvalidAction("missing request ID".into()))?,
-            })
-            .await?;
-            "operatorAcceptedUnverified"
-        }
-    };
-    Ok(MrfActionResult {
-        responsibility_id: action.responsibility_id,
-        state: state.into(),
-        data_verified: false,
-        durable_responsibility_retained: true,
+        let state = match action.action {
+            MrfLegacyResponsibilityAction::Refresh => {
+                mrf_queue::refresh_legacy_responsibility(action.responsibility_id, action.expected_bucket_incarnation_id).await?;
+                "refreshed"
+            }
+            MrfLegacyResponsibilityAction::Recheck => {
+                mrf_queue::recheck_legacy_responsibility(
+                    action.responsibility_id,
+                    action
+                        .expected_bucket_incarnation_id
+                        .ok_or_else(|| MrfLifecycleControlError::InvalidAction("missing bucket incarnation".into()))?,
+                )
+                .await?;
+                "active"
+            }
+            MrfLegacyResponsibilityAction::AcceptUnverifiedRisk => {
+                mrf_queue::accept_unverified_legacy_risk(mrf_queue::MrfLegacyRiskAcceptanceRequest {
+                    responsibility_id: action.responsibility_id,
+                    expected_bucket_incarnation_id: action
+                        .expected_bucket_incarnation_id
+                        .ok_or_else(|| MrfLifecycleControlError::InvalidAction("missing bucket incarnation".into()))?,
+                    acknowledge_unknown_source_incarnation: action.acknowledge_unknown_source_incarnation == Some(true),
+                    acknowledge_incarnation_mismatch: action.acknowledge_bucket_incarnation_mismatch == Some(true),
+                    actor,
+                    reason: action
+                        .reason
+                        .ok_or_else(|| MrfLifecycleControlError::InvalidAction("missing reason".into()))?,
+                    reference: action
+                        .reference
+                        .ok_or_else(|| MrfLifecycleControlError::InvalidAction("missing reference".into()))?,
+                    request_id: action
+                        .request_id
+                        .ok_or_else(|| MrfLifecycleControlError::InvalidAction("missing request ID".into()))?,
+                })
+                .await?;
+                "operatorAcceptedUnverified"
+            }
+        };
+        Ok(MrfActionResult {
+            responsibility_id: action.responsibility_id,
+            state: state.into(),
+            data_verified: false,
+            durable_responsibility_retained: true,
+        })
     })
 }
 

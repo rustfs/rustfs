@@ -349,39 +349,46 @@ impl InventorySender {
         })
     }
 
-    pub(crate) async fn send(&self, inventory: &PendingInventory) -> Result<InventoryDelivery, InventoryError> {
-        inventory.snapshot.validate()?;
-        match self.transport.post("inventorySnapshots", inventory).await? {
-            TelemetryDelivery::Accepted { cluster_name, body } => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase")]
-                struct InventoryResponse {
-                    name: String,
-                    uid: String,
-                    content_hash: String,
-                    received_at: String,
-                }
+    pub(crate) fn send<'a>(
+        &'a self,
+        inventory: &'a PendingInventory,
+    ) -> futures::future::BoxFuture<'a, Result<InventoryDelivery, InventoryError>> {
+        Box::pin(async move {
+            inventory.snapshot.validate()?;
+            match self.transport.post("inventorySnapshots", inventory).await? {
+                TelemetryDelivery::Accepted { cluster_name, body } => {
+                    #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct InventoryResponse {
+                        name: String,
+                        uid: String,
+                        content_hash: String,
+                        received_at: String,
+                    }
 
-                let accepted: InventoryResponse = serde_json::from_slice(&body).map_err(|_| InventoryError::Response)?;
-                let uid = Uuid::parse_str(&accepted.uid).map_err(|_| InventoryError::Response)?;
-                let content_hash = inventory.content_hash()?;
-                if uid.get_version_num() != 7
-                    || uid.to_string() != accepted.uid
-                    || accepted.name != format!("{cluster_name}/inventorySnapshots/{}", accepted.uid)
-                    || accepted.content_hash != content_hash
-                    || !is_exact_utc_seconds(&accepted.received_at)
-                {
-                    return Err(InventoryError::Response);
+                    let accepted: InventoryResponse = serde_json::from_slice(&body).map_err(|_| InventoryError::Response)?;
+                    let uid = Uuid::parse_str(&accepted.uid).map_err(|_| InventoryError::Response)?;
+                    let content_hash = inventory.content_hash()?;
+                    if uid.get_version_num() != 7
+                        || uid.to_string() != accepted.uid
+                        || accepted.name != format!("{cluster_name}/inventorySnapshots/{}", accepted.uid)
+                        || accepted.content_hash != content_hash
+                        || !is_exact_utc_seconds(&accepted.received_at)
+                    {
+                        return Err(InventoryError::Response);
+                    }
+                    Ok(InventoryDelivery::Accepted {
+                        content_hash,
+                        received_at: accepted.received_at,
+                    })
                 }
-                Ok(InventoryDelivery::Accepted {
-                    content_hash,
-                    received_at: accepted.received_at,
-                })
+                TelemetryDelivery::Retry { retry_after } => Ok(InventoryDelivery::Retry { retry_after }),
+                TelemetryDelivery::AuthenticationStopped { status, .. } => {
+                    Ok(InventoryDelivery::AuthenticationStopped { status })
+                }
+                TelemetryDelivery::Rejected { status, .. } => Ok(InventoryDelivery::Rejected { status }),
             }
-            TelemetryDelivery::Retry { retry_after } => Ok(InventoryDelivery::Retry { retry_after }),
-            TelemetryDelivery::AuthenticationStopped { status, .. } => Ok(InventoryDelivery::AuthenticationStopped { status }),
-            TelemetryDelivery::Rejected { status, .. } => Ok(InventoryDelivery::Rejected { status }),
-        }
+        })
     }
 }
 
@@ -466,67 +473,83 @@ impl InventoryStateStore {
         }
     }
 
-    pub(crate) async fn pending(&self) -> Result<Option<(PendingInventory, String)>, InventoryError> {
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let (state, persisted_at) = store.read_with_persisted_at()?;
-            if state.pending.is_none() && state.next_sequence > MAX_SEQUENCE {
-                return Err(InventoryError::SequenceExhausted);
-            }
-            state
-                .pending
-                .map(|pending| {
-                    persisted_at
-                        .map(|persisted_at| (pending, persisted_at))
-                        .ok_or(InventoryError::StateCorrupt)
-                })
-                .transpose()
+    pub(crate) fn pending(&self) -> futures::future::BoxFuture<'_, Result<Option<(PendingInventory, String)>, InventoryError>> {
+        Box::pin(async move {
+            let store = self.clone();
+            tokio::task::spawn_blocking(move || {
+                let (state, persisted_at) = store.read_with_persisted_at()?;
+                if state.pending.is_none() && state.next_sequence > MAX_SEQUENCE {
+                    return Err(InventoryError::SequenceExhausted);
+                }
+                state
+                    .pending
+                    .map(|pending| {
+                        persisted_at
+                            .map(|persisted_at| (pending, persisted_at))
+                            .ok_or(InventoryError::StateCorrupt)
+                    })
+                    .transpose()
+            })
+            .await
+            .map_err(|_| InventoryError::StateIo)?
         })
-        .await
-        .map_err(|_| InventoryError::StateIo)?
     }
 
-    pub(crate) async fn prepare(&self, snapshot: InventorySnapshot) -> Result<Option<PendingInventory>, InventoryError> {
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || store.prepare_sync(snapshot))
-            .await
-            .map_err(|_| InventoryError::StateIo)?
+    pub(crate) fn prepare(
+        &self,
+        snapshot: InventorySnapshot,
+    ) -> futures::future::BoxFuture<'_, Result<Option<PendingInventory>, InventoryError>> {
+        Box::pin(async move {
+            let store = self.clone();
+            tokio::task::spawn_blocking(move || store.prepare_sync(snapshot))
+                .await
+                .map_err(|_| InventoryError::StateIo)?
+        })
     }
 
-    pub(crate) async fn mark_accepted(&self, accepted: &PendingInventory) -> Result<(), InventoryError> {
-        let store = self.clone();
-        let accepted = accepted.clone();
-        tokio::task::spawn_blocking(move || store.mark_accepted_sync(&accepted))
-            .await
-            .map_err(|_| InventoryError::StateIo)?
+    pub(crate) fn mark_accepted<'a>(
+        &'a self,
+        accepted: &'a PendingInventory,
+    ) -> futures::future::BoxFuture<'a, Result<(), InventoryError>> {
+        Box::pin(async move {
+            let store = self.clone();
+            let accepted = accepted.clone();
+            tokio::task::spawn_blocking(move || store.mark_accepted_sync(&accepted))
+                .await
+                .map_err(|_| InventoryError::StateIo)?
+        })
     }
 
-    pub(crate) async fn publish_latest(
+    pub(crate) fn publish_latest(
         &self,
         snapshot: InventorySnapshot,
         captured_at: String,
         shutdown: tokio_util::sync::CancellationToken,
-    ) -> Result<(), InventoryError> {
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || store.publish_latest_sync(snapshot, captured_at, &shutdown))
-            .await
-            .map_err(|_| InventoryError::StateIo)?
+    ) -> futures::future::BoxFuture<'_, Result<(), InventoryError>> {
+        Box::pin(async move {
+            let store = self.clone();
+            tokio::task::spawn_blocking(move || store.publish_latest_sync(snapshot, captured_at, &shutdown))
+                .await
+                .map_err(|_| InventoryError::StateIo)?
+        })
     }
 
-    pub(crate) async fn ensure_latest(
+    pub(crate) fn ensure_latest(
         &self,
         snapshot: InventorySnapshot,
         captured_at: String,
         shutdown: tokio_util::sync::CancellationToken,
-    ) -> Result<(), InventoryError> {
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || match store.read_latest(chrono::Utc::now()) {
-            Ok(_) => Ok(()),
-            Err(InventoryError::StateMissing) => store.publish_latest_sync(snapshot, captured_at, &shutdown),
-            Err(error) => Err(error),
+    ) -> futures::future::BoxFuture<'_, Result<(), InventoryError>> {
+        Box::pin(async move {
+            let store = self.clone();
+            tokio::task::spawn_blocking(move || match store.read_latest(chrono::Utc::now()) {
+                Ok(_) => Ok(()),
+                Err(InventoryError::StateMissing) => store.publish_latest_sync(snapshot, captured_at, &shutdown),
+                Err(error) => Err(error),
+            })
+            .await
+            .map_err(|_| InventoryError::StateIo)?
         })
-        .await
-        .map_err(|_| InventoryError::StateIo)?
     }
 
     #[allow(dead_code)] // R06 reads this after the server has stopped.

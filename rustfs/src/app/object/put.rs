@@ -1368,7 +1368,7 @@ impl DefaultObjectUsecase {
         envelope: RequestEnvelope,
         input: PutObjectWriteInput,
     ) -> rustfs_s3_types::S3Result<PutObjectWriteOutput> {
-        (Box::pin(self.execute_put_object_inner(envelope, input)) as futures::future::BoxFuture<'_, _>).await
+        self.execute_put_object_inner(envelope, input).boxed().await
     }
 
     async fn replication_put_may_bypass_governance(envelope: &mut RequestEnvelope) -> S3Result<bool> {
@@ -1460,7 +1460,7 @@ impl DefaultObjectUsecase {
         }
         reject_veeam_sosapi_mutation(|| self.object_store(), input.bucket.as_str(), input.key.as_str()).await?;
         if is_put_object_extract_requested(envelope.headers()) && !inbound_replication_put {
-            return Box::pin(self.execute_put_object_extract_owned(envelope, input)).await;
+            return self.execute_put_object_extract_owned(envelope, input).boxed().await;
         }
         // SSE-C ciphertext passthrough (authorized replication only): the body
         // is already ciphertext and must be stored verbatim — no compression,
@@ -2634,30 +2634,59 @@ impl DefaultObjectUsecase {
                         rustfs_io_metrics::record_put_object_stage_duration_from("app_store_put", store_put_stage_start);
                         if let Some(suppressed_errors) = PUT_FAILURE_LOGS.claim() {
                             let diagnostic = err.diagnostic();
-                            warn!(
-                                target: "rustfs::app::object_usecase",
-                                event = EVENT_PUT_OBJECT_STORE_RETURNED,
-                                component = LOG_COMPONENT_APP,
-                                subsystem = LOG_SUBSYSTEM_OBJECT,
-                                request_id = %request_id,
-                                bucket = %bucket,
-                                key = %key,
-                                put_path = %put_path,
-                                object_size = actual_size,
-                                duration_ms = start_time.elapsed().as_millis() as u64,
-                                result = "error",
-                                error_code = %err.code.as_str(),
-                                storage_error_code = ?diagnostic.storage_code,
-                                lock_failure_reason = diagnostic.lock_reason,
-                                io_error_kind = ?diagnostic.io_kind,
-                                rpc_error_code = ?diagnostic.rpc_code,
-                                pool_metadata_reason = diagnostic.pool_metadata.map(|context| context.reason),
-                                pool_metadata_phase = diagnostic.pool_metadata.map(|context| context.phase),
-                                pool_metadata_since_unix_secs = diagnostic.pool_metadata.map(|context| context.since_unix_secs),
-                                source_chain_truncated = diagnostic.truncated,
-                                suppressed_errors,
-                                "PutObject store write returned"
-                            );
+                            let duration_ms = start_time.elapsed().as_millis() as u64;
+                            let is_server_error = err.code.status_code().is_none_or(|status| status.is_server_error());
+                            if is_server_error {
+                                error!(
+                                    target: "rustfs::app::object_usecase",
+                                    event = EVENT_PUT_OBJECT_STORE_RETURNED,
+                                    component = LOG_COMPONENT_APP,
+                                    subsystem = LOG_SUBSYSTEM_OBJECT,
+                                    request_id = %request_id,
+                                    bucket = %bucket,
+                                    key = %key,
+                                    put_path = %put_path,
+                                    object_size = actual_size,
+                                    duration_ms,
+                                    result = "error",
+                                    error_code = %err.code.as_str(),
+                                    storage_error_code = ?diagnostic.storage_code,
+                                    lock_failure_reason = diagnostic.lock_reason,
+                                    io_error_kind = ?diagnostic.io_kind,
+                                    rpc_error_code = ?diagnostic.rpc_code,
+                                    pool_metadata_reason = diagnostic.pool_metadata.map(|context| context.reason),
+                                    pool_metadata_phase = diagnostic.pool_metadata.map(|context| context.phase),
+                                    pool_metadata_since_unix_secs = diagnostic.pool_metadata.map(|context| context.since_unix_secs),
+                                    source_chain_truncated = diagnostic.truncated,
+                                    suppressed_errors,
+                                    "PutObject store write returned"
+                                );
+                            } else {
+                                warn!(
+                                    target: "rustfs::app::object_usecase",
+                                    event = EVENT_PUT_OBJECT_STORE_RETURNED,
+                                    component = LOG_COMPONENT_APP,
+                                    subsystem = LOG_SUBSYSTEM_OBJECT,
+                                    request_id = %request_id,
+                                    bucket = %bucket,
+                                    key = %key,
+                                    put_path = %put_path,
+                                    object_size = actual_size,
+                                    duration_ms,
+                                    result = "error",
+                                    error_code = %err.code.as_str(),
+                                    storage_error_code = ?diagnostic.storage_code,
+                                    lock_failure_reason = diagnostic.lock_reason,
+                                    io_error_kind = ?diagnostic.io_kind,
+                                    rpc_error_code = ?diagnostic.rpc_code,
+                                    pool_metadata_reason = diagnostic.pool_metadata.map(|context| context.reason),
+                                    pool_metadata_phase = diagnostic.pool_metadata.map(|context| context.phase),
+                                    pool_metadata_since_unix_secs = diagnostic.pool_metadata.map(|context| context.since_unix_secs),
+                                    source_chain_truncated = diagnostic.truncated,
+                                    suppressed_errors,
+                                    "PutObject store write returned"
+                                );
+                            }
                         }
                         return Err(err.into());
                     }

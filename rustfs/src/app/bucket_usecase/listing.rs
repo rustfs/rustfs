@@ -374,98 +374,111 @@ fn metadata_count_to_i32(value: usize) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
 }
 
-async fn is_list_objects_metadata_action_allowed(
-    envelope: &RequestEnvelope,
-    bucket: &str,
-    object: &str,
-    version_id: Option<&str>,
+fn is_list_objects_metadata_action_allowed<'a>(
+    envelope: &'a RequestEnvelope,
+    bucket: &'a str,
+    object: &'a str,
+    version_id: Option<&'a str>,
     action: Action,
-) -> S3Result<bool> {
-    let mut auth_req = envelope.fork_for_authorization();
-    let mut req_info = req_info_ref(envelope)?.clone();
-    req_info.bucket = Some(bucket.to_string());
-    req_info.object = Some(object.to_string());
-    req_info.version_id = version_id.map(str::to_string);
-    // Denial here is an expected filter outcome, not an error (issue #5740).
-    req_info.suppress_denial_log = true;
-    auth_req.install_req_info(req_info);
+) -> BoxFuture<'a, S3Result<bool>> {
+    async move {
+        let mut auth_req = envelope.fork_for_authorization();
+        let mut req_info = req_info_ref(envelope)?.clone();
+        req_info.bucket = Some(bucket.to_string());
+        req_info.object = Some(object.to_string());
+        req_info.version_id = version_id.map(str::to_string);
+        // Denial here is an expected filter outcome, not an error (issue #5740).
+        req_info.suppress_denial_log = true;
+        auth_req.install_req_info(req_info);
 
-    match authorize_request(&mut auth_req, action).await {
-        Ok(()) => Ok(true),
-        Err(err) if err.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied => Ok(false),
-        Err(err) => Err(err),
+        match authorize_request(&mut auth_req, action).await {
+            Ok(()) => Ok(true),
+            Err(err) if err.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied => Ok(false),
+            Err(err) => Err(err),
+        }
     }
+    .boxed()
 }
 
 /// Authorizes metadata and tag disclosure for a single listing entry using the
 /// same read/tagging actions as a direct read of that object or version.
-async fn list_objects_metadata_permissions(
-    envelope: &RequestEnvelope,
-    bucket: &str,
-    object: &str,
-    version_id: Option<&str>,
-) -> S3Result<ObjectMetadataPermissions> {
-    let metadata_allowed =
-        is_list_objects_metadata_action_allowed(envelope, bucket, object, version_id, versioned_read_action(version_id)).await?;
-    let tags_allowed = is_list_objects_metadata_action_allowed(
-        envelope,
-        bucket,
-        object,
-        version_id,
-        versioned_tagging_action(S3Action::GetObjectTaggingAction, version_id),
-    )
-    .await?;
+fn list_objects_metadata_permissions<'a>(
+    envelope: &'a RequestEnvelope,
+    bucket: &'a str,
+    object: &'a str,
+    version_id: Option<&'a str>,
+) -> BoxFuture<'a, S3Result<ObjectMetadataPermissions>> {
+    async move {
+        let metadata_allowed =
+            is_list_objects_metadata_action_allowed(envelope, bucket, object, version_id, versioned_read_action(version_id))
+                .await?;
+        let tags_allowed = is_list_objects_metadata_action_allowed(
+            envelope,
+            bucket,
+            object,
+            version_id,
+            versioned_tagging_action(S3Action::GetObjectTaggingAction, version_id),
+        )
+        .await?;
 
-    Ok(ObjectMetadataPermissions {
-        metadata_allowed,
-        tags_allowed,
-    })
+        Ok(ObjectMetadataPermissions {
+            metadata_allowed,
+            tags_allowed,
+        })
+    }
+    .boxed()
 }
 
-async fn collect_list_objects_metadata_permissions(
-    envelope: &RequestEnvelope,
-    bucket: &str,
-    objects: &[ObjectInfo],
-) -> S3Result<HashMap<String, ObjectMetadataPermissions>> {
-    let mut permissions = HashMap::new();
+fn collect_list_objects_metadata_permissions<'a>(
+    envelope: &'a RequestEnvelope,
+    bucket: &'a str,
+    objects: &'a [ObjectInfo],
+) -> BoxFuture<'a, S3Result<HashMap<String, ObjectMetadataPermissions>>> {
+    async move {
+        let mut permissions = HashMap::new();
 
-    for object in objects {
-        if object.name.is_empty() || permissions.contains_key(&object.name) {
-            continue;
+        for object in objects {
+            if object.name.is_empty() || permissions.contains_key(&object.name) {
+                continue;
+            }
+
+            let permission = list_objects_metadata_permissions(envelope, bucket, &object.name, None).await?;
+            permissions.insert(object.name.clone(), permission);
         }
 
-        let permission = list_objects_metadata_permissions(envelope, bucket, &object.name, None).await?;
-        permissions.insert(object.name.clone(), permission);
+        Ok(permissions)
     }
-
-    Ok(permissions)
+    .boxed()
 }
 
-async fn collect_list_object_versions_metadata_permissions(
-    envelope: &RequestEnvelope,
-    bucket: &str,
-    objects: &[ObjectInfo],
-) -> S3Result<ObjectVersionMetadataPermissions> {
-    let mut permissions = HashMap::new();
+fn collect_list_object_versions_metadata_permissions<'a>(
+    envelope: &'a RequestEnvelope,
+    bucket: &'a str,
+    objects: &'a [ObjectInfo],
+) -> BoxFuture<'a, S3Result<ObjectVersionMetadataPermissions>> {
+    async move {
+        let mut permissions = HashMap::new();
 
-    for object in objects {
-        // Delete markers carry no user metadata, tags, or erasure layout, so
-        // skip per-entry metadata/tag authorization checks for them.
-        if object.name.is_empty() || object.delete_marker {
-            continue;
+        for object in objects {
+            // Delete markers carry no user metadata, tags, or erasure layout, so
+            // skip per-entry metadata/tag authorization checks for them.
+            if object.name.is_empty() || object.delete_marker {
+                continue;
+            }
+
+            let key = (object.name.clone(), object.version_id);
+            if permissions.contains_key(&key) {
+                continue;
+            }
+
+            let version_id = list_object_version_authorized_version(object);
+            let permission = list_objects_metadata_permissions(envelope, bucket, &object.name, version_id.as_deref()).await?;
+            permissions.insert(key, permission);
         }
 
-        let key = (object.name.clone(), object.version_id);
-        if permissions.contains_key(&key) {
-            continue;
-        }
-
-        let version_id = list_object_version_authorized_version(object);
-        let permission = list_objects_metadata_permissions(envelope, bucket, &object.name, version_id.as_deref()).await?;
-        permissions.insert(key, permission);
+        Ok(permissions)
     }
-
-    Ok(permissions)
+    .boxed()
 }
 
 fn build_list_object_versions_metadata_output(
@@ -692,137 +705,143 @@ fn build_list_objects_v2_metadata_output(
 impl DefaultBucketUsecase {
     /// One page of `GET /{bucket}?list-type=2&metadata=true`, for the caller the envelope's
     /// authorization installed: each entry's metadata and tags as far as that caller may read them.
-    pub(crate) async fn list_objects_v2_metadata(
-        &self,
-        envelope: &RequestEnvelope,
+    pub(crate) fn list_objects_v2_metadata<'a>(
+        &'a self,
+        envelope: &'a RequestEnvelope,
         input: ObjectsQuery,
-    ) -> S3Result<ListObjectsV2MetadataOutput> {
-        let ObjectsQuery {
-            listing:
-                MetadataListQuery {
-                    bucket,
-                    delimiter,
-                    encoding_type,
-                    max_keys,
-                    prefix,
-                },
-            continuation_token,
-            fetch_owner,
-            start_after,
-        } = input;
-
-        let params = parse_list_objects_v2_params(prefix, delimiter, max_keys, continuation_token, start_after)?;
-
-        validate_list_object_unordered_with_delimiter(params.delimiter.as_deref(), envelope.uri().query())?;
-
-        let store = get_validated_store(&bucket).await?;
-        let incl_deleted = get_header(envelope.headers(), rustfs_utils::http::SUFFIX_INCLUDE_DELETED)
-            .map(|value| value.as_ref() == "true")
-            .unwrap_or_default();
-
-        let object_infos = match envelope.table_list_access() {
-            Some(access) => {
-                table_list_isolation::list_objects_v2(
-                    store.clone(),
-                    access,
-                    table_list_isolation::ListObjectsV2Request {
-                        bucket: &bucket,
-                        prefix: &params.prefix,
-                        continuation_token: params.decoded_continuation_token.as_deref(),
-                        delimiter: params.delimiter.as_deref(),
-                        max_keys: params.max_keys,
-                        start_after: params.start_after_for_query.as_deref(),
-                        incl_deleted,
-                        opaque_cursor_supported: true,
+    ) -> BoxFuture<'a, S3Result<ListObjectsV2MetadataOutput>> {
+        async move {
+            let ObjectsQuery {
+                listing:
+                    MetadataListQuery {
+                        bucket,
+                        delimiter,
+                        encoding_type,
+                        max_keys,
+                        prefix,
                     },
-                )
-                .await?
-            }
-            None => store
-                .list_objects_v2(
-                    &bucket,
-                    &params.prefix,
-                    params.decoded_continuation_token.clone(),
-                    params.delimiter.clone(),
-                    params.max_keys,
-                    fetch_owner.unwrap_or_default(),
-                    params.start_after_for_query.clone(),
-                    incl_deleted,
-                )
-                .await
-                .map_err(ApiError::from)?,
-        };
+                continuation_token,
+                fetch_owner,
+                start_after,
+            } = input;
 
-        let permissions = collect_list_objects_metadata_permissions(envelope, &bucket, &object_infos.objects).await?;
-        Ok(build_list_objects_v2_metadata_output(
-            object_infos,
-            &bucket,
-            &params,
-            encoding_type.as_ref(),
-            fetch_owner.unwrap_or_default(),
-            &permissions,
-        ))
+            let params = parse_list_objects_v2_params(prefix, delimiter, max_keys, continuation_token, start_after)?;
+
+            validate_list_object_unordered_with_delimiter(params.delimiter.as_deref(), envelope.uri().query())?;
+
+            let store = get_validated_store(&bucket).await?;
+            let incl_deleted = get_header(envelope.headers(), rustfs_utils::http::SUFFIX_INCLUDE_DELETED)
+                .map(|value| value.as_ref() == "true")
+                .unwrap_or_default();
+
+            let object_infos = match envelope.table_list_access() {
+                Some(access) => {
+                    table_list_isolation::list_objects_v2(
+                        store.clone(),
+                        access,
+                        table_list_isolation::ListObjectsV2Request {
+                            bucket: &bucket,
+                            prefix: &params.prefix,
+                            continuation_token: params.decoded_continuation_token.as_deref(),
+                            delimiter: params.delimiter.as_deref(),
+                            max_keys: params.max_keys,
+                            start_after: params.start_after_for_query.as_deref(),
+                            incl_deleted,
+                            opaque_cursor_supported: true,
+                        },
+                    )
+                    .await?
+                }
+                None => store
+                    .list_objects_v2(
+                        &bucket,
+                        &params.prefix,
+                        params.decoded_continuation_token.clone(),
+                        params.delimiter.clone(),
+                        params.max_keys,
+                        fetch_owner.unwrap_or_default(),
+                        params.start_after_for_query.clone(),
+                        incl_deleted,
+                    )
+                    .await
+                    .map_err(ApiError::from)?,
+            };
+
+            let permissions = collect_list_objects_metadata_permissions(envelope, &bucket, &object_infos.objects).await?;
+            Ok(build_list_objects_v2_metadata_output(
+                object_infos,
+                &bucket,
+                &params,
+                encoding_type.as_ref(),
+                fetch_owner.unwrap_or_default(),
+                &permissions,
+            ))
+        }
+        .boxed()
     }
 
     /// One page of `GET /{bucket}?versions&metadata=true`, as [`Self::list_objects_v2_metadata`].
-    pub(crate) async fn list_object_versions_metadata(
-        &self,
-        envelope: &RequestEnvelope,
+    pub(crate) fn list_object_versions_metadata<'a>(
+        &'a self,
+        envelope: &'a RequestEnvelope,
         input: VersionsQuery,
-    ) -> S3Result<ListObjectVersionsMetadataOutput> {
-        let VersionsQuery {
-            listing:
-                MetadataListQuery {
-                    bucket,
-                    delimiter,
-                    encoding_type,
-                    max_keys,
-                    prefix,
-                },
-            key_marker,
-            version_id_marker,
-        } = input;
-
-        let params = parse_list_object_versions_params(prefix, delimiter, key_marker, version_id_marker, max_keys)?;
-
-        let store = get_validated_store(&bucket).await?;
-        let object_infos = match envelope.table_list_access() {
-            Some(access) => {
-                table_list_isolation::list_object_versions(
-                    store.clone(),
-                    access,
-                    table_list_isolation::ListObjectVersionsRequest {
-                        bucket: &bucket,
-                        prefix: &params.prefix,
-                        key_marker: params.key_marker.as_deref(),
-                        version_id_marker: params.version_id_marker.as_deref(),
-                        delimiter: params.delimiter.as_deref(),
-                        max_keys: params.max_keys,
+    ) -> BoxFuture<'a, S3Result<ListObjectVersionsMetadataOutput>> {
+        async move {
+            let VersionsQuery {
+                listing:
+                    MetadataListQuery {
+                        bucket,
+                        delimiter,
+                        encoding_type,
+                        max_keys,
+                        prefix,
                     },
-                )
-                .await?
-            }
-            None => store
-                .list_object_versions(
-                    &bucket,
-                    &params.prefix,
-                    params.key_marker.clone(),
-                    params.version_id_marker.clone(),
-                    params.delimiter.clone(),
-                    params.max_keys,
-                )
-                .await
-                .map_err(ApiError::from)?,
-        };
+                key_marker,
+                version_id_marker,
+            } = input;
 
-        let permissions = collect_list_object_versions_metadata_permissions(envelope, &bucket, &object_infos.objects).await?;
-        Ok(build_list_object_versions_metadata_output(
-            object_infos,
-            &bucket,
-            &params,
-            encoding_type.as_ref(),
-            &permissions,
-        ))
+            let params = parse_list_object_versions_params(prefix, delimiter, key_marker, version_id_marker, max_keys)?;
+
+            let store = get_validated_store(&bucket).await?;
+            let object_infos = match envelope.table_list_access() {
+                Some(access) => {
+                    table_list_isolation::list_object_versions(
+                        store.clone(),
+                        access,
+                        table_list_isolation::ListObjectVersionsRequest {
+                            bucket: &bucket,
+                            prefix: &params.prefix,
+                            key_marker: params.key_marker.as_deref(),
+                            version_id_marker: params.version_id_marker.as_deref(),
+                            delimiter: params.delimiter.as_deref(),
+                            max_keys: params.max_keys,
+                        },
+                    )
+                    .await?
+                }
+                None => store
+                    .list_object_versions(
+                        &bucket,
+                        &params.prefix,
+                        params.key_marker.clone(),
+                        params.version_id_marker.clone(),
+                        params.delimiter.clone(),
+                        params.max_keys,
+                    )
+                    .await
+                    .map_err(ApiError::from)?,
+            };
+
+            let permissions = collect_list_object_versions_metadata_permissions(envelope, &bucket, &object_infos.objects).await?;
+            Ok(build_list_object_versions_metadata_output(
+                object_infos,
+                &bucket,
+                &params,
+                encoding_type.as_ref(),
+                &permissions,
+            ))
+        }
+        .boxed()
     }
 }
 

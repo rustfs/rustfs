@@ -22,6 +22,7 @@ use std::io::{Error, ErrorKind};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::FutureExt as _;
 use google_cloud_auth::credentials::service_account::Builder;
 use google_cloud_storage as gcs;
 use google_cloud_storage::client::Storage;
@@ -158,43 +159,47 @@ pub struct WarmBackendGCS {
 
 impl WarmBackendGCS {
     pub async fn new(conf: &TierGCS, tier: &str) -> Result<Self, std::io::Error> {
-        if conf.creds.is_empty() {
-            return Err(std::io::Error::other("both access and secret keys are required"));
+        async move {
+            if conf.creds.is_empty() {
+                return Err(std::io::Error::other("both access and secret keys are required"));
+            }
+
+            if conf.bucket.is_empty() {
+                return Err(std::io::Error::other("no bucket name was provided"));
+            }
+
+            let endpoint = gcs_service_endpoint(&conf.endpoint)?;
+
+            let service_account = serde_json::from_str(&conf.creds)?;
+            let credentials = Builder::new(service_account)
+                //.with_retry_policy(AlwaysRetry.with_attempt_limit(3))
+                //.with_backoff_policy(backoff)
+                .build()
+                .map_err(|e| std::io::Error::other(format!("Invalid credentials JSON: {}", e)))?;
+
+            let data_builder = Storage::builder()
+                .with_credentials(credentials.clone())
+                .with_endpoint(endpoint);
+            let control_builder = StorageControl::builder()
+                .with_credentials(credentials)
+                .with_endpoint(endpoint);
+            let Ok(client) = data_builder.build().await else {
+                return Err(std::io::Error::other("Storage::builder error"));
+            };
+            let client = Arc::new(client);
+            let Ok(control) = control_builder.build().await else {
+                return Err(std::io::Error::other("StorageControl::builder error"));
+            };
+            let control = Arc::new(control);
+            Ok(Self {
+                client,
+                control,
+                bucket: conf.bucket.clone(),
+                prefix: conf.prefix.strip_suffix("/").unwrap_or(&conf.prefix).to_owned(),
+            })
         }
-
-        if conf.bucket.is_empty() {
-            return Err(std::io::Error::other("no bucket name was provided"));
-        }
-
-        let endpoint = gcs_service_endpoint(&conf.endpoint)?;
-
-        let service_account = serde_json::from_str(&conf.creds)?;
-        let credentials = Builder::new(service_account)
-            //.with_retry_policy(AlwaysRetry.with_attempt_limit(3))
-            //.with_backoff_policy(backoff)
-            .build()
-            .map_err(|e| std::io::Error::other(format!("Invalid credentials JSON: {}", e)))?;
-
-        let data_builder = Storage::builder()
-            .with_credentials(credentials.clone())
-            .with_endpoint(endpoint);
-        let control_builder = StorageControl::builder()
-            .with_credentials(credentials)
-            .with_endpoint(endpoint);
-        let Ok(client) = data_builder.build().await else {
-            return Err(std::io::Error::other("Storage::builder error"));
-        };
-        let client = Arc::new(client);
-        let Ok(control) = control_builder.build().await else {
-            return Err(std::io::Error::other("StorageControl::builder error"));
-        };
-        let control = Arc::new(control);
-        Ok(Self {
-            client,
-            control,
-            bucket: conf.bucket.clone(),
-            prefix: conf.prefix.strip_suffix("/").unwrap_or(&conf.prefix).to_owned(),
-        })
+        .boxed()
+        .await
     }
 
     pub fn get_dest(&self, object: &str) -> String {
@@ -224,12 +229,12 @@ impl WarmBackend for WarmBackendGCS {
             ReaderImpl::ObjectBody(mut content_body) => content_body.read_all().await?,
         };
         let bucket = gcs_bucket_resource_name(&self.bucket);
-        let Ok(res) = Box::pin(
-            self.client
-                .write_object(&bucket, self.get_dest(object), Bytes::from(d))
-                .send_buffered(),
-        )
-        .await
+        let Ok(res) = self
+            .client
+            .write_object(&bucket, self.get_dest(object), Bytes::from(d))
+            .send_buffered()
+            .boxed()
+            .await
         else {
             return Err(std::io::Error::other("write_object error"));
         };

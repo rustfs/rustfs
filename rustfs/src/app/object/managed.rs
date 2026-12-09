@@ -261,65 +261,71 @@ impl ManagedObjectContext {
         &self.encryption
     }
 
-    pub(super) async fn validate_object(
-        &self,
-        info: &ObjectInfo,
-        key: &str,
+    pub(super) fn validate_object<'a>(
+        &'a self,
+        info: &'a ObjectInfo,
+        key: &'a str,
         expected: Option<Uuid>,
-        principal: &SseKmsPrincipal,
-    ) -> Result<(), ManagedObjectError> {
-        if info.delete_marker {
-            return Err(ApiError::from(StorageError::ObjectNotFound(
-                self.access.bucket().storage_bucket_id().as_str().to_owned(),
-                key.to_owned(),
-            ))
-            .into());
+        principal: &'a SseKmsPrincipal,
+    ) -> futures::future::BoxFuture<'a, Result<(), ManagedObjectError>> {
+        async move {
+            if info.delete_marker {
+                return Err(ApiError::from(StorageError::ObjectNotFound(
+                    self.access.bucket().storage_bucket_id().as_str().to_owned(),
+                    key.to_owned(),
+                ))
+                .into());
+            }
+            let logical_revision = info.logical_body_revision().ok_or(ManagedObjectError::MissingBodyRevision)?;
+            let physical_revision = info.data_dir.filter(|id| !id.is_nil());
+            if expected.is_some_and(|expected| expected != logical_revision && Some(expected) != physical_revision) {
+                return Err(ManagedObjectError::BodyRevisionMismatch);
+            }
+            self.validate_encryption_metadata(key, &info.user_defined, principal).await
         }
-        let logical_revision = info.logical_body_revision().ok_or(ManagedObjectError::MissingBodyRevision)?;
-        let physical_revision = info.data_dir.filter(|id| !id.is_nil());
-        if expected.is_some_and(|expected| expected != logical_revision && Some(expected) != physical_revision) {
-            return Err(ManagedObjectError::BodyRevisionMismatch);
-        }
-        self.validate_encryption_metadata(key, &info.user_defined, principal).await
+        .boxed()
     }
 
-    pub(in crate::app) async fn validate_encryption_metadata(
-        &self,
-        key: &str,
-        metadata: &HashMap<String, String>,
-        principal: &SseKmsPrincipal,
-    ) -> Result<(), ManagedObjectError> {
-        if self.encryption == ManagedEncryption::Unencrypted {
-            return if metadata
-                .keys()
-                .any(|key| rustfs_utils::http::is_object_encryption_marker(key))
-            {
-                Err(ManagedObjectError::EncryptionMismatch)
-            } else {
-                Ok(())
-            };
-        }
-        let response = classify_sse_read_response(DecryptionRequest {
-            bucket: self.access.bucket().storage_bucket_id().as_str(),
-            key,
-            metadata,
-            sse_customer_key: None,
-            sse_customer_key_md5: None,
-            principal: Some(principal),
-        })
-        .await?
-        .ok_or(ManagedObjectError::EncryptionMismatch)?;
-        let matches = match &self.encryption {
-            ManagedEncryption::Unencrypted => false,
-            ManagedEncryption::Aes256 => response.server_side_encryption == "AES256",
-            ManagedEncryption::AwsKms { key_id } => {
-                response.server_side_encryption == "aws:kms" && response.ssekms_key_id.as_deref() == Some(key_id.as_str())
+    pub(in crate::app) fn validate_encryption_metadata<'a>(
+        &'a self,
+        key: &'a str,
+        metadata: &'a HashMap<String, String>,
+        principal: &'a SseKmsPrincipal,
+    ) -> futures::future::BoxFuture<'a, Result<(), ManagedObjectError>> {
+        async move {
+            if self.encryption == ManagedEncryption::Unencrypted {
+                return if metadata
+                    .keys()
+                    .any(|key| rustfs_utils::http::is_object_encryption_marker(key))
+                {
+                    Err(ManagedObjectError::EncryptionMismatch)
+                } else {
+                    Ok(())
+                };
             }
-        };
-        if !matches {
-            return Err(ManagedObjectError::EncryptionMismatch);
+            let response = classify_sse_read_response(DecryptionRequest {
+                bucket: self.access.bucket().storage_bucket_id().as_str(),
+                key,
+                metadata,
+                sse_customer_key: None,
+                sse_customer_key_md5: None,
+                principal: Some(principal),
+            })
+            .await?
+            .ok_or(ManagedObjectError::EncryptionMismatch)?;
+            let matches = match &self.encryption {
+                ManagedEncryption::Unencrypted => false,
+                ManagedEncryption::Aes256 => response.server_side_encryption == "AES256",
+                ManagedEncryption::AwsKms { key_id } => {
+                    response.server_side_encryption == "aws:kms" && response.ssekms_key_id.as_deref() == Some(key_id.as_str())
+                }
+            };
+            if !matches {
+                return Err(ManagedObjectError::EncryptionMismatch);
+            }
+            Ok(())
         }
-        Ok(())
+        .boxed()
     }
 }
 
@@ -357,44 +363,47 @@ struct ManagedGetInput<'a> {
 }
 
 impl DefaultObjectUsecase {
-    pub(crate) async fn managed_create_object_with_guard<B>(
-        &self,
-        context: &ManagedObjectContext,
-        key: &str,
+    pub(crate) fn managed_create_object_with_guard<'a, B>(
+        &'a self,
+        context: &'a ManagedObjectContext,
+        key: &'a str,
         size: u64,
         body: B,
         guard: Arc<BucketIncarnationFenceGuard>,
-    ) -> Result<ObjectInfo, ManagedObjectError>
+    ) -> futures::future::BoxFuture<'a, Result<ObjectInfo, ManagedObjectError>>
     where
         B: Stream<Item = io::Result<Bytes>> + Send + Sync + 'static,
     {
-        self.managed_create_object_inner(context, key, size, body, Some(guard)).await
+        self.managed_create_object_inner(context, key, size, body, Some(guard))
     }
 
-    pub(crate) async fn managed_head_object_with_guard(
-        &self,
-        context: &ManagedObjectContext,
-        key: &str,
+    pub(crate) fn managed_head_object_with_guard<'a>(
+        &'a self,
+        context: &'a ManagedObjectContext,
+        key: &'a str,
         expected_body_revision: Option<Uuid>,
-        guard: &BucketIncarnationFenceGuard,
-    ) -> Result<ObjectInfo, ManagedObjectError> {
-        let super::managed_maintenance::ManagedOperation { principal, helper, .. } = context
-            .admit(key, ManagedObjectOperation::Head, S3Operation::HeadObject)
-            .await?;
-        let result = self
-            .managed_head_object_under_guard(context, key, expected_body_revision, &principal, guard)
-            .await;
-        finish_managed_read(helper, &result);
-        result
+        guard: &'a BucketIncarnationFenceGuard,
+    ) -> futures::future::BoxFuture<'a, Result<ObjectInfo, ManagedObjectError>> {
+        async move {
+            let super::managed_maintenance::ManagedOperation { principal, helper, .. } = context
+                .admit(key, ManagedObjectOperation::Head, S3Operation::HeadObject)
+                .await?;
+            let result = self
+                .managed_head_object_under_guard(context, key, expected_body_revision, &principal, guard)
+                .await;
+            finish_managed_read(helper, &result);
+            result
+        }
+        .boxed()
     }
 
-    pub(crate) async fn managed_create_multipart_upload_with_guard(
-        &self,
-        context: &ManagedObjectContext,
-        key: &str,
+    pub(crate) fn managed_create_multipart_upload_with_guard<'a>(
+        &'a self,
+        context: &'a ManagedObjectContext,
+        key: &'a str,
         guard: Arc<BucketIncarnationFenceGuard>,
-    ) -> Result<Arc<ManagedMultipartUpload>, ManagedObjectError> {
-        self.managed_start_multipart_upload(context, key, guard).await
+    ) -> futures::future::BoxFuture<'a, Result<Arc<ManagedMultipartUpload>, ManagedObjectError>> {
+        self.managed_start_multipart_upload(context, key, guard)
     }
 
     #[cfg(test)]
@@ -410,81 +419,84 @@ impl DefaultObjectUsecase {
         self.managed_start_multipart_upload(context, key, Arc::new(guard)).await
     }
 
-    async fn managed_start_multipart_upload(
-        &self,
-        context: &ManagedObjectContext,
-        key: &str,
+    fn managed_start_multipart_upload<'a>(
+        &'a self,
+        context: &'a ManagedObjectContext,
+        key: &'a str,
         guard: Arc<BucketIncarnationFenceGuard>,
-    ) -> Result<Arc<ManagedMultipartUpload>, ManagedObjectError> {
-        context.access.check(key, ManagedObjectOperation::CreateOnly)?;
-        context.access.check(key, ManagedObjectOperation::CreateMultipart)?;
-        self.managed_store_under_guard(context, &guard).await?;
-        let (algorithm, key_id) = managed_encryption_input(&context.encryption);
-        let input = crate::app::multipart_usecase::CreateMultipartUploadFields {
-            bucket: context.access.bucket().storage_bucket_id().as_str().to_owned(),
-            key: key.to_owned(),
-            metadata: None,
-            tagging: None,
-            storage_class: None,
-            server_side_encryption: algorithm,
-            sse_customer_algorithm: None,
-            sse_customer_key: None,
-            sse_customer_key_md5: None,
-            ssekms_key_id: key_id,
-            object_lock_legal_hold_status: None,
-            object_lock_mode: None,
-            object_lock_retain_until_date: None,
-        };
-        let super::managed_maintenance::ManagedOperation {
-            request,
-            principal,
-            helper,
-        } = context
-            .admit(key, ManagedObjectOperation::CreateMultipart, S3Operation::CreateMultipartUpload)
-            .await?;
-        let request = request.fork_for_authorization();
-        let upload = Arc::new(ManagedMultipartUpload {
-            context: context.clone(),
-            key: key.to_owned(),
-            upload_id: String::new(),
-            lifecycle_guard: guard,
-        });
-        let owner = crate::app::multipart_usecase::DefaultMultipartUsecase::with_context(self.context.clone());
-        run_owned_mutation(async move {
-            let response = owner
-                .create_multipart_with_origin(request, input, None, upload.origin(principal, Some(helper)))
+    ) -> futures::future::BoxFuture<'a, Result<Arc<ManagedMultipartUpload>, ManagedObjectError>> {
+        async move {
+            context.access.check(key, ManagedObjectOperation::CreateOnly)?;
+            context.access.check(key, ManagedObjectOperation::CreateMultipart)?;
+            self.managed_store_under_guard(context, &guard).await?;
+            let (algorithm, key_id) = managed_encryption_input(&context.encryption);
+            let input = crate::app::multipart_usecase::CreateMultipartUploadFields {
+                bucket: context.access.bucket().storage_bucket_id().as_str().to_owned(),
+                key: key.to_owned(),
+                metadata: None,
+                tagging: None,
+                storage_class: None,
+                server_side_encryption: algorithm,
+                sse_customer_algorithm: None,
+                sse_customer_key: None,
+                sse_customer_key_md5: None,
+                ssekms_key_id: key_id,
+                object_lock_legal_hold_status: None,
+                object_lock_mode: None,
+                object_lock_retain_until_date: None,
+            };
+            let super::managed_maintenance::ManagedOperation {
+                request,
+                principal,
+                helper,
+            } = context
+                .admit(key, ManagedObjectOperation::CreateMultipart, S3Operation::CreateMultipartUpload)
                 .await?;
-            let upload_id = response.upload_id;
-            Ok::<_, rustfs_s3_types::S3Error>(Arc::new(ManagedMultipartUpload {
-                context: upload.context.clone(),
-                key: upload.key.clone(),
-                upload_id,
-                lifecycle_guard: upload.lifecycle_guard.clone(),
-            }))
-        })
-        .await
-        .map_err(ManagedObjectError::from)
+            let request = request.fork_for_authorization();
+            let upload = Arc::new(ManagedMultipartUpload {
+                context: context.clone(),
+                key: key.to_owned(),
+                upload_id: String::new(),
+                lifecycle_guard: guard,
+            });
+            let owner = crate::app::multipart_usecase::DefaultMultipartUsecase::with_context(self.context.clone());
+            run_owned_mutation(async move {
+                let response = owner
+                    .create_multipart_with_origin(request, input, None, upload.origin(principal, Some(helper)))
+                    .await?;
+                let upload_id = response.upload_id;
+                Ok::<_, rustfs_s3_types::S3Error>(Arc::new(ManagedMultipartUpload {
+                    context: upload.context.clone(),
+                    key: upload.key.clone(),
+                    upload_id,
+                    lifecycle_guard: upload.lifecycle_guard.clone(),
+                }))
+            })
+            .await
+            .map_err(ManagedObjectError::from)
+        }
+        .boxed()
     }
 
-    pub(crate) async fn managed_upload_part<B>(
-        &self,
-        upload: &Arc<ManagedMultipartUpload>,
+    pub(crate) fn managed_upload_part<'a, B>(
+        &'a self,
+        upload: &'a Arc<ManagedMultipartUpload>,
         part_number: u16,
         size: u64,
         body: B,
-    ) -> Result<CompletePart, ManagedObjectError>
+    ) -> futures::future::BoxFuture<'a, Result<CompletePart, ManagedObjectError>>
     where
         B: Stream<Item = io::Result<Bytes>> + Send + Sync + Unpin + 'static,
     {
-        let super::managed_maintenance::ManagedOperation {
-            request,
-            principal,
-            helper,
-        } = upload
-            .context
-            .admit(&upload.key, ManagedObjectOperation::UploadPart, S3Operation::UploadPart)
-            .await?;
-        async {
+        async move {
+            let super::managed_maintenance::ManagedOperation {
+                request,
+                principal,
+                helper,
+            } = upload
+                .context
+                .admit(&upload.key, ManagedObjectOperation::UploadPart, S3Operation::UploadPart)
+                .await?;
             self.managed_validate_upload(upload, ManagedObjectOperation::UploadPart)
                 .await?;
             let input = crate::app::multipart_usecase::UploadPartWriteInput {
@@ -515,599 +527,640 @@ impl DefaultObjectUsecase {
                 .await?;
             Ok(part)
         }
-        .await
+        .boxed()
     }
 
-    pub(crate) async fn managed_complete_multipart_upload(
-        &self,
-        upload: &Arc<ManagedMultipartUpload>,
+    pub(crate) fn managed_complete_multipart_upload<'a>(
+        &'a self,
+        upload: &'a Arc<ManagedMultipartUpload>,
         parts: Vec<CompletePart>,
-    ) -> Result<ObjectInfo, ManagedObjectError> {
-        let super::managed_maintenance::ManagedOperation {
-            request,
-            principal,
-            helper,
-        } = upload
-            .context
-            .admit(
-                &upload.key,
-                ManagedObjectOperation::CompleteMultipart,
-                S3Operation::CompleteMultipartUpload,
-            )
-            .await?;
-        self.managed_validate_upload(upload, ManagedObjectOperation::CompleteMultipart)
-            .await?;
-        upload.context.access.check(&upload.key, ManagedObjectOperation::CreateOnly)?;
-        if parts.is_empty() || parts.windows(2).any(|pair| pair[0].part_num >= pair[1].part_num) {
-            return Err(ApiError::invalid_request("managed multipart parts must be nonempty and strictly ordered").into());
-        }
-        let parts = parts
-            .into_iter()
-            .map(|part| {
-                Ok(rustfs_gateway_types::dto::CompletedPart {
-                    part_number: i32::try_from(part.part_num).map_err(|_| ManagedObjectError::SizeLimitExceeded)?,
-                    e_tag: part.etag.map(rustfs_gateway_types::ETag::from_stored),
-                    ..Default::default()
+    ) -> futures::future::BoxFuture<'a, Result<ObjectInfo, ManagedObjectError>> {
+        async move {
+            let super::managed_maintenance::ManagedOperation {
+                request,
+                principal,
+                helper,
+            } = upload
+                .context
+                .admit(
+                    &upload.key,
+                    ManagedObjectOperation::CompleteMultipart,
+                    S3Operation::CompleteMultipartUpload,
+                )
+                .await?;
+            self.managed_validate_upload(upload, ManagedObjectOperation::CompleteMultipart)
+                .await?;
+            upload.context.access.check(&upload.key, ManagedObjectOperation::CreateOnly)?;
+            if parts.is_empty() || parts.windows(2).any(|pair| pair[0].part_num >= pair[1].part_num) {
+                return Err(ApiError::invalid_request("managed multipart parts must be nonempty and strictly ordered").into());
+            }
+            let parts = parts
+                .into_iter()
+                .map(|part| {
+                    Ok(rustfs_gateway_types::dto::CompletedPart {
+                        part_number: i32::try_from(part.part_num).map_err(|_| ManagedObjectError::SizeLimitExceeded)?,
+                        e_tag: part.etag.map(rustfs_gateway_types::ETag::from_stored),
+                        ..Default::default()
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, ManagedObjectError>>()?;
-        let input = rustfs_gateway_types::dto::CompleteMultipartUploadInput {
-            bucket: rustfs_gateway_types::BucketName::new(upload.context.access.bucket().storage_bucket_id().as_str())
-                .map_err(ApiError::other)?,
-            key: rustfs_gateway_types::ObjectKey::new(upload.key.clone()).map_err(ApiError::other)?,
-            upload_id: rustfs_gateway_types::UploadIdClaim::from_wire(upload.upload_id.clone()),
-            if_none_match: Some("*".to_owned()),
-            ..Default::default()
-        };
-        let owner = crate::app::multipart_usecase::DefaultMultipartUsecase::with_context(self.context.clone());
-        let (_, info) = owner
-            .complete_multipart_with_origin(
-                request.fork_for_authorization(),
-                input,
-                Some(rustfs_gateway_types::dto::CompletedMultipartUpload { parts }),
-                upload.origin(principal, Some(helper)),
-            )
-            .await?;
-        info.logical_body_revision().ok_or(ManagedObjectError::MissingBodyRevision)?;
-        info.get_actual_size().map_err(ApiError::from)?;
-        Ok(info)
+                .collect::<Result<Vec<_>, ManagedObjectError>>()?;
+            let input = rustfs_gateway_types::dto::CompleteMultipartUploadInput {
+                bucket: rustfs_gateway_types::BucketName::new(upload.context.access.bucket().storage_bucket_id().as_str())
+                    .map_err(ApiError::other)?,
+                key: rustfs_gateway_types::ObjectKey::new(upload.key.clone()).map_err(ApiError::other)?,
+                upload_id: rustfs_gateway_types::UploadIdClaim::from_wire(upload.upload_id.clone()),
+                if_none_match: Some("*".to_owned()),
+                ..Default::default()
+            };
+            let owner = crate::app::multipart_usecase::DefaultMultipartUsecase::with_context(self.context.clone());
+            let (_, info) = owner
+                .complete_multipart_with_origin(
+                    request.fork_for_authorization(),
+                    input,
+                    Some(rustfs_gateway_types::dto::CompletedMultipartUpload { parts }),
+                    upload.origin(principal, Some(helper)),
+                )
+                .await?;
+            info.logical_body_revision().ok_or(ManagedObjectError::MissingBodyRevision)?;
+            info.get_actual_size().map_err(ApiError::from)?;
+            Ok(info)
+        }
+        .boxed()
     }
 
     /// Reauthorizes an object whose successful completion was already observed by this session.
-    pub(crate) async fn managed_confirm_completed_multipart_upload(
-        &self,
-        upload: &Arc<ManagedMultipartUpload>,
+    pub(crate) fn managed_confirm_completed_multipart_upload<'a>(
+        &'a self,
+        upload: &'a Arc<ManagedMultipartUpload>,
         expected_body_revision: Uuid,
-    ) -> Result<ObjectInfo, ManagedObjectError> {
-        let super::managed_maintenance::ManagedOperation { principal, helper, .. } = upload
-            .context
-            .admit(
-                &upload.key,
-                ManagedObjectOperation::CompleteMultipart,
-                S3Operation::CompleteMultipartUpload,
-            )
-            .await?;
-        let result = async {
-            if expected_body_revision.is_nil() {
-                return Err(ManagedObjectError::MissingBodyRevision);
-            }
-            upload
+    ) -> futures::future::BoxFuture<'a, Result<ObjectInfo, ManagedObjectError>> {
+        async move {
+            let super::managed_maintenance::ManagedOperation { principal, helper, .. } = upload
                 .context
-                .access
-                .check(&upload.key, ManagedObjectOperation::CompleteMultipart)?;
-            upload.context.access.check(&upload.key, ManagedObjectOperation::CreateOnly)?;
-            let info = self
-                .managed_head_object_under_guard(
-                    &upload.context,
+                .admit(
                     &upload.key,
-                    Some(expected_body_revision),
-                    &principal,
-                    &upload.lifecycle_guard,
+                    ManagedObjectOperation::CompleteMultipart,
+                    S3Operation::CompleteMultipartUpload,
                 )
                 .await?;
-            authorize_sse_kms_multipart_write(Some(&principal), &info.user_defined).await?;
-            if rustfs_utils::http::get_consistent_str(&info.user_defined, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID)
-                != Some(upload.upload_id.as_str())
-                || upload.lifecycle_guard.is_lock_lost()
-            {
+            let result = async {
+                if expected_body_revision.is_nil() {
+                    return Err(ManagedObjectError::MissingBodyRevision);
+                }
+                upload
+                    .context
+                    .access
+                    .check(&upload.key, ManagedObjectOperation::CompleteMultipart)?;
+                upload.context.access.check(&upload.key, ManagedObjectOperation::CreateOnly)?;
+                let info = self
+                    .managed_head_object_under_guard(
+                        &upload.context,
+                        &upload.key,
+                        Some(expected_body_revision),
+                        &principal,
+                        &upload.lifecycle_guard,
+                    )
+                    .await?;
+                authorize_sse_kms_multipart_write(Some(&principal), &info.user_defined).await?;
+                if rustfs_utils::http::get_consistent_str(&info.user_defined, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID)
+                    != Some(upload.upload_id.as_str())
+                    || upload.lifecycle_guard.is_lock_lost()
+                {
+                    return Err(ApiError::from(StorageError::PreconditionFailed).into());
+                }
+                Ok(info)
+            }
+            .await;
+            finish_managed_read(helper, &result);
+            result
+        }
+        .boxed()
+    }
+
+    pub(crate) fn managed_abort_multipart_upload<'a>(
+        &'a self,
+        upload: &'a Arc<ManagedMultipartUpload>,
+    ) -> futures::future::BoxFuture<'a, Result<(), ManagedObjectError>> {
+        async move {
+            let super::managed_maintenance::ManagedOperation { principal, helper, .. } = upload
+                .context
+                .admit(&upload.key, ManagedObjectOperation::AbortMultipart, S3Operation::AbortMultipartUpload)
+                .await?;
+            let result = async {
+                self.managed_validate_upload(upload, ManagedObjectOperation::AbortMultipart)
+                    .await?;
+                let bucket = rustfs_gateway_types::BucketName::new(upload.context.access.bucket().storage_bucket_id().as_str())
+                    .map_err(ApiError::other)?;
+                let key = rustfs_gateway_types::ObjectKey::new(upload.key.clone()).map_err(ApiError::other)?;
+                let upload_id = rustfs_gateway_types::UploadIdClaim::from_wire(upload.upload_id.clone());
+                let owner = crate::app::multipart_usecase::DefaultMultipartUsecase::with_context(self.context.clone());
+                let upload = Arc::clone(upload);
+                run_owned_mutation(async move {
+                    let _principal = principal;
+                    owner
+                        .abort_managed_multipart_upload(&bucket, &key, &upload_id, &upload.context, &upload.lifecycle_guard)
+                        .await?;
+                    Ok::<_, rustfs_s3_types::S3Error>(())
+                })
+                .await?;
+                Ok(())
+            }
+            .await;
+            finish_managed_read(helper, &result);
+            result
+        }
+        .boxed()
+    }
+
+    fn managed_validate_upload<'a>(
+        &'a self,
+        upload: &'a ManagedMultipartUpload,
+        operation: ManagedObjectOperation,
+    ) -> futures::future::BoxFuture<'a, Result<(), ManagedObjectError>> {
+        async move {
+            upload.context.access.check(&upload.key, operation)?;
+            self.managed_store_under_guard(&upload.context, &upload.lifecycle_guard)
+                .await?;
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn managed_bucket_guard<'a>(
+        &'a self,
+        context: &'a ManagedObjectContext,
+        key: &'a str,
+        operation: ManagedObjectOperation,
+    ) -> futures::future::BoxFuture<'a, Result<(Arc<ECStore>, BucketIncarnationFenceGuard), ManagedObjectError>> {
+        async move {
+            context.access.check(key, operation)?;
+            let identity = context.access.bucket();
+            let guard = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(self.context.clone())
+                .acquire_bucket_handle_guard(identity)
+                .await?;
+            let store = self.managed_store_under_guard(context, &guard).await?;
+            Ok((store, guard))
+        }
+        .boxed()
+    }
+
+    pub(super) fn managed_store_under_guard<'a>(
+        &'a self,
+        context: &'a ManagedObjectContext,
+        guard: &'a BucketIncarnationFenceGuard,
+    ) -> futures::future::BoxFuture<'a, Result<Arc<ECStore>, ManagedObjectError>> {
+        async move {
+            let identity = context.access.bucket();
+            let expected_storage = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(self.context.clone())
+                .checked_storage_bucket_id(
+                    identity.kind(),
+                    identity.account_namespace_id(),
+                    identity.region(),
+                    identity.public_name(),
+                )?;
+            if &expected_storage != identity.storage_bucket_id() {
+                return Err(BucketResolveError::IdentityMismatch.into());
+            }
+            let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
+            managed::validate_bucket_incarnation_fence(&store, guard, identity.storage_bucket_id().as_str())
+                .map_err(ApiError::from)?;
+            let metadata = managed::get_bucket_metadata(&store, identity.storage_bucket_id().as_str())
+                .await
+                .map_err(ApiError::from)?;
+            metadata.validate_bucket_handle(identity).map_err(ApiError::from)?;
+            if metadata.versioning() || !metadata.versioning_config_xml.is_empty() {
+                return Err(ApiError::invalid_request("managed object storage requires an unversioned bucket").into());
+            }
+            // The authorized context carries the effective Index configuration, including explicit overrides.
+            if context.encryption == ManagedEncryption::Unencrypted && !metadata.encryption_config_xml.is_empty() {
+                return Err(ManagedObjectError::EncryptionMismatch);
+            }
+            if guard.is_lock_lost() {
+                return Err(ApiError::from(StorageError::PreconditionFailed).into());
+            }
+            Ok(store)
+        }
+        .boxed()
+    }
+
+    pub(crate) fn managed_create_object<'a, B>(
+        &'a self,
+        context: &'a ManagedObjectContext,
+        key: &'a str,
+        size: u64,
+        body: B,
+    ) -> futures::future::BoxFuture<'a, Result<ObjectInfo, ManagedObjectError>>
+    where
+        B: Stream<Item = io::Result<Bytes>> + Send + Sync + 'static,
+    {
+        self.managed_create_object_inner(context, key, size, body, None)
+    }
+
+    fn managed_create_object_inner<'a, B>(
+        &'a self,
+        context: &'a ManagedObjectContext,
+        key: &'a str,
+        size: u64,
+        body: B,
+        guard: Option<Arc<BucketIncarnationFenceGuard>>,
+    ) -> futures::future::BoxFuture<'a, Result<ObjectInfo, ManagedObjectError>>
+    where
+        B: Stream<Item = io::Result<Bytes>> + Send + Sync + 'static,
+    {
+        async move {
+            let super::managed_maintenance::ManagedOperation {
+                request,
+                principal,
+                helper: completion,
+            } = context
+                .admit(key, ManagedObjectOperation::CreateOnly, S3Operation::PutObject)
+                .await?;
+            let guard = match guard {
+                Some(guard) => {
+                    context.access.check(key, ManagedObjectOperation::CreateOnly)?;
+                    self.managed_store_under_guard(context, &guard).await?;
+                    guard
+                }
+                None => Arc::new(
+                    self.managed_bucket_guard(context, key, ManagedObjectOperation::CreateOnly)
+                        .await?
+                        .1,
+                ),
+            };
+            let size = i64::try_from(size).map_err(|_| ManagedObjectError::SizeLimitExceeded)?;
+            validate_new_object_key(key, "PUT").map_err(|error| {
+                ManagedObjectError::Api(ApiError {
+                    code: error.code().clone(),
+                    message: error.message().unwrap_or_default().to_owned(),
+                    source: Some(Box::new(error)),
+                })
+            })?;
+            let mut headers = internal_put::internal_put_headers(&HashMap::new())?;
+            headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+            let (algorithm, key_id) = match &context.encryption {
+                ManagedEncryption::Unencrypted => (None, None),
+                ManagedEncryption::Aes256 => (Some("AES256".to_owned()), None),
+                ManagedEncryption::AwsKms { key_id } => (Some("aws:kms".to_owned()), Some(key_id.clone())),
+            };
+            let write = PutObjectWriteRequest {
+                bucket: context.access.bucket().storage_bucket_id().as_str().to_owned(),
+                key: key.to_owned(),
+                size,
+                quota_operation: QuotaOperation::PutObject,
+                ciphertext_passthrough: false,
+                inbound_replication_put: false,
+                headers: &headers,
+                metadata_headers: &headers,
+                checksum_headers: &headers,
+                query: None,
+                trailing_headers: None,
+                max_content_length: None,
+                version_id: None,
+                sse: PutObjectSseInput {
+                    server_side_encryption: algorithm,
+                    ssekms_key_id: key_id,
+                    sse_customer_algorithm: None,
+                    sse_customer_key: None,
+                    sse_customer_key_md5: None,
+                },
+                user_metadata: HashMap::new(),
+                ec_block_size_hint: None,
+                internal_metadata: HashMap::new(),
+                content: internal_put::internal_put_content_input(&headers, None),
+                object_lock: PutObjectLockInput {
+                    legal_hold_status: None,
+                    mode: None,
+                    retain_until_date: None,
+                },
+                content_md5: None,
+                preserve_etag: None,
+                origin: PutObjectOrigin::Managed {
+                    context,
+                    principal: Box::new(principal),
+                    request_context: request.request_context().cloned(),
+                    lifecycle_guard: Some(guard),
+                    completion: Some(completion),
+                },
+            };
+            let committed = self
+                .put_object_core(write, super::native_body::from_io_stream(body), None, Instant::now())
+                .await?;
+            let info = committed.obj_info.clone();
+            committed.finish(&Ok(()), StatusCode::OK, &HeaderMap::new());
+            info.logical_body_revision().ok_or(ManagedObjectError::MissingBodyRevision)?;
+            Ok(info)
+        }
+        .boxed()
+    }
+
+    pub(crate) fn managed_head_object<'a>(
+        &'a self,
+        context: &'a ManagedObjectContext,
+        key: &'a str,
+        expected_body_revision: Option<Uuid>,
+    ) -> futures::future::BoxFuture<'a, Result<ObjectInfo, ManagedObjectError>> {
+        async move {
+            let super::managed_maintenance::ManagedOperation { principal, helper, .. } = context
+                .admit(key, ManagedObjectOperation::Head, S3Operation::HeadObject)
+                .await?;
+            let result = self
+                .managed_head_object_inner(context, key, expected_body_revision, &principal)
+                .await;
+            finish_managed_read(helper, &result);
+            result
+        }
+        .boxed()
+    }
+
+    fn managed_head_object_inner<'a>(
+        &'a self,
+        context: &'a ManagedObjectContext,
+        key: &'a str,
+        expected_body_revision: Option<Uuid>,
+        principal: &'a SseKmsPrincipal,
+    ) -> futures::future::BoxFuture<'a, Result<ObjectInfo, ManagedObjectError>> {
+        async move {
+            let (_, guard) = self.managed_bucket_guard(context, key, ManagedObjectOperation::Head).await?;
+            self.managed_head_object_under_guard(context, key, expected_body_revision, principal, &guard)
+                .await
+        }
+        .boxed()
+    }
+
+    fn managed_head_object_under_guard<'a>(
+        &'a self,
+        context: &'a ManagedObjectContext,
+        key: &'a str,
+        expected_body_revision: Option<Uuid>,
+        principal: &'a SseKmsPrincipal,
+        guard: &'a BucketIncarnationFenceGuard,
+    ) -> futures::future::BoxFuture<'a, Result<ObjectInfo, ManagedObjectError>> {
+        async move {
+            context.access.check(key, ManagedObjectOperation::Head)?;
+            let store = self.managed_store_under_guard(context, guard).await?;
+            let bucket = context.access.bucket().storage_bucket_id().as_str();
+            let mut opts = ObjectOptions {
+                expected_bucket_incarnation_id: Some(context.access.bucket().incarnation().as_uuid()),
+                ..Default::default()
+            };
+            guard.attach_to_object_options(&mut opts);
+            let info = store.get_object_info(bucket, key, &opts).await.map_err(ApiError::from)?;
+            context.validate_object(&info, key, expected_body_revision, principal).await?;
+            info.get_actual_size().map_err(ApiError::from)?;
+            if guard.is_lock_lost() {
                 return Err(ApiError::from(StorageError::PreconditionFailed).into());
             }
             Ok(info)
         }
-        .await;
-        finish_managed_read(helper, &result);
-        result
+        .boxed()
     }
 
-    pub(crate) async fn managed_abort_multipart_upload(
-        &self,
-        upload: &Arc<ManagedMultipartUpload>,
-    ) -> Result<(), ManagedObjectError> {
-        let super::managed_maintenance::ManagedOperation { principal, helper, .. } = upload
-            .context
-            .admit(&upload.key, ManagedObjectOperation::AbortMultipart, S3Operation::AbortMultipartUpload)
-            .await?;
-        let result = async {
-            self.managed_validate_upload(upload, ManagedObjectOperation::AbortMultipart)
-                .await?;
-            let bucket = rustfs_gateway_types::BucketName::new(upload.context.access.bucket().storage_bucket_id().as_str())
-                .map_err(ApiError::other)?;
-            let key = rustfs_gateway_types::ObjectKey::new(upload.key.clone()).map_err(ApiError::other)?;
-            let upload_id = rustfs_gateway_types::UploadIdClaim::from_wire(upload.upload_id.clone());
-            let owner = crate::app::multipart_usecase::DefaultMultipartUsecase::with_context(self.context.clone());
-            let upload = Arc::clone(upload);
-            run_owned_mutation(async move {
-                let _principal = principal;
-                owner
-                    .abort_managed_multipart_upload(&bucket, &key, &upload_id, &upload.context, &upload.lifecycle_guard)
-                    .await?;
-                Ok::<_, rustfs_s3_types::S3Error>(())
-            })
-            .await?;
-            Ok(())
-        }
-        .await;
-        finish_managed_read(helper, &result);
-        result
-    }
-
-    async fn managed_validate_upload(
-        &self,
-        upload: &ManagedMultipartUpload,
-        operation: ManagedObjectOperation,
-    ) -> Result<(), ManagedObjectError> {
-        upload.context.access.check(&upload.key, operation)?;
-        self.managed_store_under_guard(&upload.context, &upload.lifecycle_guard)
-            .await?;
-        Ok(())
-    }
-
-    async fn managed_bucket_guard(
-        &self,
-        context: &ManagedObjectContext,
-        key: &str,
-        operation: ManagedObjectOperation,
-    ) -> Result<(Arc<ECStore>, BucketIncarnationFenceGuard), ManagedObjectError> {
-        context.access.check(key, operation)?;
-        let identity = context.access.bucket();
-        let guard = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(self.context.clone())
-            .acquire_bucket_handle_guard(identity)
-            .await?;
-        let store = self.managed_store_under_guard(context, &guard).await?;
-        Ok((store, guard))
-    }
-
-    pub(super) async fn managed_store_under_guard(
-        &self,
-        context: &ManagedObjectContext,
-        guard: &BucketIncarnationFenceGuard,
-    ) -> Result<Arc<ECStore>, ManagedObjectError> {
-        let identity = context.access.bucket();
-        let expected_storage = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(self.context.clone())
-            .checked_storage_bucket_id(
-                identity.kind(),
-                identity.account_namespace_id(),
-                identity.region(),
-                identity.public_name(),
-            )?;
-        if &expected_storage != identity.storage_bucket_id() {
-            return Err(BucketResolveError::IdentityMismatch.into());
-        }
-        let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
-        managed::validate_bucket_incarnation_fence(&store, guard, identity.storage_bucket_id().as_str())
-            .map_err(ApiError::from)?;
-        let metadata = managed::get_bucket_metadata(&store, identity.storage_bucket_id().as_str())
-            .await
-            .map_err(ApiError::from)?;
-        metadata.validate_bucket_handle(identity).map_err(ApiError::from)?;
-        if metadata.versioning() || !metadata.versioning_config_xml.is_empty() {
-            return Err(ApiError::invalid_request("managed object storage requires an unversioned bucket").into());
-        }
-        // The authorized context carries the effective Index configuration, including explicit overrides.
-        if context.encryption == ManagedEncryption::Unencrypted && !metadata.encryption_config_xml.is_empty() {
-            return Err(ManagedObjectError::EncryptionMismatch);
-        }
-        if guard.is_lock_lost() {
-            return Err(ApiError::from(StorageError::PreconditionFailed).into());
-        }
-        Ok(store)
-    }
-
-    pub(crate) async fn managed_create_object<B>(
-        &self,
-        context: &ManagedObjectContext,
-        key: &str,
-        size: u64,
-        body: B,
-    ) -> Result<ObjectInfo, ManagedObjectError>
-    where
-        B: Stream<Item = io::Result<Bytes>> + Send + Sync + 'static,
-    {
-        self.managed_create_object_inner(context, key, size, body, None).await
-    }
-
-    async fn managed_create_object_inner<B>(
-        &self,
-        context: &ManagedObjectContext,
-        key: &str,
-        size: u64,
-        body: B,
-        guard: Option<Arc<BucketIncarnationFenceGuard>>,
-    ) -> Result<ObjectInfo, ManagedObjectError>
-    where
-        B: Stream<Item = io::Result<Bytes>> + Send + Sync + 'static,
-    {
-        let super::managed_maintenance::ManagedOperation {
-            request,
-            principal,
-            helper: completion,
-        } = context
-            .admit(key, ManagedObjectOperation::CreateOnly, S3Operation::PutObject)
-            .await?;
-        let guard = match guard {
-            Some(guard) => {
-                context.access.check(key, ManagedObjectOperation::CreateOnly)?;
-                self.managed_store_under_guard(context, &guard).await?;
-                guard
-            }
-            None => Arc::new(
-                self.managed_bucket_guard(context, key, ManagedObjectOperation::CreateOnly)
-                    .await?
-                    .1,
-            ),
-        };
-        let size = i64::try_from(size).map_err(|_| ManagedObjectError::SizeLimitExceeded)?;
-        validate_new_object_key(key, "PUT").map_err(|error| {
-            ManagedObjectError::Api(ApiError {
-                code: error.code().clone(),
-                message: error.message().unwrap_or_default().to_owned(),
-                source: Some(Box::new(error)),
-            })
-        })?;
-        let mut headers = internal_put::internal_put_headers(&HashMap::new())?;
-        headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
-        let (algorithm, key_id) = match &context.encryption {
-            ManagedEncryption::Unencrypted => (None, None),
-            ManagedEncryption::Aes256 => (Some("AES256".to_owned()), None),
-            ManagedEncryption::AwsKms { key_id } => (Some("aws:kms".to_owned()), Some(key_id.clone())),
-        };
-        let write = PutObjectWriteRequest {
-            bucket: context.access.bucket().storage_bucket_id().as_str().to_owned(),
-            key: key.to_owned(),
-            size,
-            quota_operation: QuotaOperation::PutObject,
-            ciphertext_passthrough: false,
-            inbound_replication_put: false,
-            headers: &headers,
-            metadata_headers: &headers,
-            checksum_headers: &headers,
-            query: None,
-            trailing_headers: None,
-            max_content_length: None,
-            version_id: None,
-            sse: PutObjectSseInput {
-                server_side_encryption: algorithm,
-                ssekms_key_id: key_id,
-                sse_customer_algorithm: None,
-                sse_customer_key: None,
-                sse_customer_key_md5: None,
-            },
-            user_metadata: HashMap::new(),
-            ec_block_size_hint: None,
-            internal_metadata: HashMap::new(),
-            content: internal_put::internal_put_content_input(&headers, None),
-            object_lock: PutObjectLockInput {
-                legal_hold_status: None,
-                mode: None,
-                retain_until_date: None,
-            },
-            content_md5: None,
-            preserve_etag: None,
-            origin: PutObjectOrigin::Managed {
-                context,
-                principal: Box::new(principal),
-                request_context: request.request_context().cloned(),
-                lifecycle_guard: Some(guard),
-                completion: Some(completion),
-            },
-        };
-        let committed = self
-            .put_object_core(write, super::native_body::from_io_stream(body), None, Instant::now())
-            .await?;
-        let info = committed.obj_info.clone();
-        committed.finish(&Ok(()), StatusCode::OK, &HeaderMap::new());
-        info.logical_body_revision().ok_or(ManagedObjectError::MissingBodyRevision)?;
-        Ok(info)
-    }
-
-    pub(crate) async fn managed_head_object(
-        &self,
-        context: &ManagedObjectContext,
-        key: &str,
-        expected_body_revision: Option<Uuid>,
-    ) -> Result<ObjectInfo, ManagedObjectError> {
-        let super::managed_maintenance::ManagedOperation { principal, helper, .. } = context
-            .admit(key, ManagedObjectOperation::Head, S3Operation::HeadObject)
-            .await?;
-        let result = self
-            .managed_head_object_inner(context, key, expected_body_revision, &principal)
-            .await;
-        finish_managed_read(helper, &result);
-        result
-    }
-
-    async fn managed_head_object_inner(
-        &self,
-        context: &ManagedObjectContext,
-        key: &str,
-        expected_body_revision: Option<Uuid>,
-        principal: &SseKmsPrincipal,
-    ) -> Result<ObjectInfo, ManagedObjectError> {
-        let (_, guard) = self.managed_bucket_guard(context, key, ManagedObjectOperation::Head).await?;
-        self.managed_head_object_under_guard(context, key, expected_body_revision, principal, &guard)
-            .await
-    }
-
-    async fn managed_head_object_under_guard(
-        &self,
-        context: &ManagedObjectContext,
-        key: &str,
-        expected_body_revision: Option<Uuid>,
-        principal: &SseKmsPrincipal,
-        guard: &BucketIncarnationFenceGuard,
-    ) -> Result<ObjectInfo, ManagedObjectError> {
-        context.access.check(key, ManagedObjectOperation::Head)?;
-        let store = self.managed_store_under_guard(context, guard).await?;
-        let bucket = context.access.bucket().storage_bucket_id().as_str();
-        let mut opts = ObjectOptions {
-            expected_bucket_incarnation_id: Some(context.access.bucket().incarnation().as_uuid()),
-            ..Default::default()
-        };
-        guard.attach_to_object_options(&mut opts);
-        let info = store.get_object_info(bucket, key, &opts).await.map_err(ApiError::from)?;
-        context.validate_object(&info, key, expected_body_revision, principal).await?;
-        info.get_actual_size().map_err(ApiError::from)?;
-        if guard.is_lock_lost() {
-            return Err(ApiError::from(StorageError::PreconditionFailed).into());
-        }
-        Ok(info)
-    }
-
-    pub(crate) async fn managed_get_object(
-        &self,
-        context: &ManagedObjectContext,
-        key: &str,
+    pub(crate) fn managed_get_object<'a>(
+        &'a self,
+        context: &'a ManagedObjectContext,
+        key: &'a str,
         expected_body_revision: Option<Uuid>,
         range: Option<Range<u64>>,
         max_bytes: usize,
-    ) -> Result<(ObjectInfo, Bytes), ManagedObjectError> {
-        let super::managed_maintenance::ManagedOperation {
-            request,
-            principal,
-            helper,
-        } = context
-            .admit(
-                key,
-                if range.is_some() {
-                    ManagedObjectOperation::Range
-                } else {
-                    ManagedObjectOperation::Get
-                },
-                S3Operation::GetObject,
-            )
-            .await?;
-        let request_id = request
-            .request_context()
-            .ok_or(ManagedObjectError::MissingPrincipal)?
-            .request_id
-            .as_str();
-        let result = async {
-            context.access.check(
-                key,
-                if range.is_some() {
-                    ManagedObjectOperation::Range
-                } else {
-                    ManagedObjectOperation::Get
-                },
-            )?;
-            let guard = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(self.context.clone())
-                .acquire_bucket_handle_guard(context.access.bucket())
-                .await?;
-            self.managed_get_object_inner(
-                ManagedGetInput {
-                    context,
+    ) -> futures::future::BoxFuture<'a, Result<(ObjectInfo, Bytes), ManagedObjectError>> {
+        async move {
+            let super::managed_maintenance::ManagedOperation {
+                request,
+                principal,
+                helper,
+            } = context
+                .admit(
                     key,
-                    expected_body_revision,
-                    range,
-                    max_bytes,
-                    principal: &principal,
-                    request_id,
-                },
-                &guard,
-            )
-            .await
-        }
-        .await;
-        finish_managed_read(helper, &result);
-        result
-    }
-
-    pub(crate) async fn managed_get_object_with_guard(
-        &self,
-        context: &ManagedObjectContext,
-        key: &str,
-        expected_body_revision: Option<Uuid>,
-        range: Option<Range<u64>>,
-        max_bytes: usize,
-        guard: &BucketIncarnationFenceGuard,
-    ) -> Result<(ObjectInfo, Bytes), ManagedObjectError> {
-        let super::managed_maintenance::ManagedOperation {
-            request,
-            principal,
-            helper,
-        } = context
-            .admit(
-                key,
-                if range.is_some() {
-                    ManagedObjectOperation::Range
-                } else {
-                    ManagedObjectOperation::Get
-                },
-                S3Operation::GetObject,
-            )
-            .await?;
-        let request_id = request
-            .request_context()
-            .ok_or(ManagedObjectError::MissingPrincipal)?
-            .request_id
-            .as_str();
-        let result = self
-            .managed_get_object_inner(
-                ManagedGetInput {
-                    context,
-                    key,
-                    expected_body_revision,
-                    range,
-                    max_bytes,
-                    principal: &principal,
-                    request_id,
-                },
-                guard,
-            )
-            .await;
-        finish_managed_read(helper, &result);
-        result
-    }
-
-    async fn managed_get_object_inner(
-        &self,
-        input: ManagedGetInput<'_>,
-        guard: &BucketIncarnationFenceGuard,
-    ) -> Result<(ObjectInfo, Bytes), ManagedObjectError> {
-        let ManagedGetInput {
-            context,
-            key,
-            expected_body_revision,
-            range,
-            max_bytes,
-            principal,
-            request_id,
-        } = input;
-        let operation = if range.is_some() {
-            ManagedObjectOperation::Range
-        } else {
-            ManagedObjectOperation::Get
-        };
-        context.access.check(key, operation)?;
-        let store = self.managed_store_under_guard(context, guard).await?;
-        let bucket = context.access.bucket().storage_bucket_id().as_str();
-        let mut opts = ObjectOptions {
-            expected_bucket_incarnation_id: Some(context.access.bucket().incarnation().as_uuid()),
-            ..Default::default()
-        };
-        guard.attach_to_object_options(&mut opts);
-
-        let cached_read = expected_body_revision
-            .filter(|revision| !revision.is_nil())
-            .and_then(|revision| context.read_cache.lock().get(key, revision, principal.account()));
-
-        let info = if let Some(cached) = cached_read {
-            opts.read_encryption_resolver = cached.resolver;
-            cached.info
-        } else {
-            // Authorize the stored key before the reader can unwrap any encryption material.
-            let info = store.get_object_info(bucket, key, &opts).await.map_err(ApiError::from)?;
-            context.validate_object(&info, key, expected_body_revision, principal).await?;
-            let revision = info.logical_body_revision().ok_or(ManagedObjectError::MissingBodyRevision)?;
-            let resolver = if context.encryption != ManagedEncryption::Unencrypted && !principal.is_managed_maintenance() {
-                let normalized = rustfs_sse::normalize_encryption_metadata_case(&info.user_defined)
-                    .map_err(|_| ManagedObjectError::EncryptionMismatch)?
-                    .into_owned();
-                let material = sse_decryption(DecryptionRequest {
-                    bucket,
-                    key,
-                    metadata: &normalized,
-                    sse_customer_key: None,
-                    sse_customer_key_md5: None,
-                    principal: Some(principal),
-                })
-                .await
-                .map_err(|error| {
-                    let kind = match &error.code {
-                        rustfs_s3_types::S3ErrorCode::InvalidArgument | rustfs_s3_types::S3ErrorCode::InvalidRequest => {
-                            EncryptionResolutionErrorKind::InvalidRequest
-                        }
-                        rustfs_s3_types::S3ErrorCode::ServiceUnavailable => EncryptionResolutionErrorKind::ServiceUnavailable,
-                        rustfs_s3_types::S3ErrorCode::Custom(code) if &**code == crate::error::KMS_KEY_NOT_FOUND_ERROR_CODE => {
-                            EncryptionResolutionErrorKind::KeyNotFound
-                        }
-                        rustfs_s3_types::S3ErrorCode::AccessDenied => EncryptionResolutionErrorKind::AccessDenied,
-                        rustfs_s3_types::S3ErrorCode::NotImplemented => EncryptionResolutionErrorKind::NotImplemented,
-                        _ => EncryptionResolutionErrorKind::DecryptionFailed,
-                    };
-                    let resolution = EncryptionResolutionError::new(kind, error.message);
-                    ManagedObjectError::Api(map_get_object_reader_error(StorageError::Io(std::io::Error::other(resolution))))
-                })?
-                .ok_or(ManagedObjectError::EncryptionMismatch)?;
-                let mode = match material.key_kind {
-                    rustfs_sse::EncryptionKeyKind::Direct => ReadEncryptionMode::Direct {
-                        base_nonce: material.base_nonce,
+                    if range.is_some() {
+                        ManagedObjectOperation::Range
+                    } else {
+                        ManagedObjectOperation::Get
                     },
-                    rustfs_sse::EncryptionKeyKind::Object => ReadEncryptionMode::Object,
-                };
-                let resolver: Arc<dyn ObjectEncryptionResolver> = Arc::new(CachedManagedReadEncryptionResolver {
-                    bucket: bucket.to_owned(),
-                    key: key.to_owned(),
-                    expected_raw_metadata: info.user_defined.clone(),
-                    principal: principal.clone(),
-                    material: Some(CachedDekMaterial {
-                        key_bytes: Zeroizing::new(material.key_bytes),
-                        mode,
-                    }),
-                });
-                opts.read_encryption_resolver = Some(Arc::clone(&resolver));
-                Some(resolver)
-            } else {
-                None
-            };
-            context.read_cache.lock().insert(
-                key.to_owned(),
-                revision,
-                CachedManagedObjectRead {
-                    info: info.clone(),
-                    principal_account: principal.account().to_owned(),
-                    resolver,
-                },
-            );
-            info
-        };
-
-        let size =
-            u64::try_from(info.get_actual_size().map_err(ApiError::from)?).map_err(|_| ManagedObjectError::SizeLimitExceeded)?;
-        let (rs, selected_size) = managed_range(range, size)?;
-        let selected_size = usize::try_from(selected_size).map_err(|_| ManagedObjectError::SizeLimitExceeded)?;
-        if selected_size > max_bytes {
-            return Err(ManagedObjectError::SizeLimitExceeded);
+                    S3Operation::GetObject,
+                )
+                .await?;
+            let request_id = request
+                .request_context()
+                .ok_or(ManagedObjectError::MissingPrincipal)?
+                .request_id
+                .as_str();
+            let result = async {
+                context.access.check(
+                    key,
+                    if range.is_some() {
+                        ManagedObjectOperation::Range
+                    } else {
+                        ManagedObjectOperation::Get
+                    },
+                )?;
+                let guard = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(self.context.clone())
+                    .acquire_bucket_handle_guard(context.access.bucket())
+                    .await?;
+                self.managed_get_object_inner(
+                    ManagedGetInput {
+                        context,
+                        key,
+                        expected_body_revision,
+                        range,
+                        max_bytes,
+                        principal: &principal,
+                        request_id,
+                    },
+                    &guard,
+                )
+                .await
+            }
+            .await;
+            finish_managed_read(helper, &result);
+            result
         }
-        let result = self
-            .managed_read_bytes_core(super::get::ManagedReadInput {
+        .boxed()
+    }
+
+    pub(crate) fn managed_get_object_with_guard<'a>(
+        &'a self,
+        context: &'a ManagedObjectContext,
+        key: &'a str,
+        expected_body_revision: Option<Uuid>,
+        range: Option<Range<u64>>,
+        max_bytes: usize,
+        guard: &'a BucketIncarnationFenceGuard,
+    ) -> futures::future::BoxFuture<'a, Result<(ObjectInfo, Bytes), ManagedObjectError>> {
+        async move {
+            let super::managed_maintenance::ManagedOperation {
+                request,
+                principal,
+                helper,
+            } = context
+                .admit(
+                    key,
+                    if range.is_some() {
+                        ManagedObjectOperation::Range
+                    } else {
+                        ManagedObjectOperation::Get
+                    },
+                    S3Operation::GetObject,
+                )
+                .await?;
+            let request_id = request
+                .request_context()
+                .ok_or(ManagedObjectError::MissingPrincipal)?
+                .request_id
+                .as_str();
+            let result = self
+                .managed_get_object_inner(
+                    ManagedGetInput {
+                        context,
+                        key,
+                        expected_body_revision,
+                        range,
+                        max_bytes,
+                        principal: &principal,
+                        request_id,
+                    },
+                    guard,
+                )
+                .await;
+            finish_managed_read(helper, &result);
+            result
+        }
+        .boxed()
+    }
+
+    fn managed_get_object_inner<'a>(
+        &'a self,
+        input: ManagedGetInput<'a>,
+        guard: &'a BucketIncarnationFenceGuard,
+    ) -> futures::future::BoxFuture<'a, Result<(ObjectInfo, Bytes), ManagedObjectError>> {
+        async move {
+            let ManagedGetInput {
                 context,
                 key,
-                opts: &opts,
-                range: rs,
-                expected: &info,
+                expected_body_revision,
+                range,
                 max_bytes,
                 principal,
                 request_id,
-            })
-            .await?;
-        context
-            .validate_object(&result.0, key, info.logical_body_revision(), principal)
-            .await?;
-        if guard.is_lock_lost() {
-            return Err(ApiError::from(StorageError::PreconditionFailed).into());
+            } = input;
+            let operation = if range.is_some() {
+                ManagedObjectOperation::Range
+            } else {
+                ManagedObjectOperation::Get
+            };
+            context.access.check(key, operation)?;
+            let store = self.managed_store_under_guard(context, guard).await?;
+            let bucket = context.access.bucket().storage_bucket_id().as_str();
+            let mut opts = ObjectOptions {
+                expected_bucket_incarnation_id: Some(context.access.bucket().incarnation().as_uuid()),
+                ..Default::default()
+            };
+            guard.attach_to_object_options(&mut opts);
+
+            let cached_read = expected_body_revision
+                .filter(|revision| !revision.is_nil())
+                .and_then(|revision| context.read_cache.lock().get(key, revision, principal.account()));
+
+            let info = if let Some(cached) = cached_read {
+                opts.read_encryption_resolver = cached.resolver;
+                cached.info
+            } else {
+                // Authorize the stored key before the reader can unwrap any encryption material.
+                let info = store.get_object_info(bucket, key, &opts).await.map_err(ApiError::from)?;
+                context.validate_object(&info, key, expected_body_revision, principal).await?;
+                let revision = info.logical_body_revision().ok_or(ManagedObjectError::MissingBodyRevision)?;
+                let resolver = if context.encryption != ManagedEncryption::Unencrypted && !principal.is_managed_maintenance() {
+                    let normalized = rustfs_sse::normalize_encryption_metadata_case(&info.user_defined)
+                        .map_err(|_| ManagedObjectError::EncryptionMismatch)?
+                        .into_owned();
+                    let material = sse_decryption(DecryptionRequest {
+                        bucket,
+                        key,
+                        metadata: &normalized,
+                        sse_customer_key: None,
+                        sse_customer_key_md5: None,
+                        principal: Some(principal),
+                    })
+                    .await
+                    .map_err(|error| {
+                        let kind = match &error.code {
+                            rustfs_s3_types::S3ErrorCode::InvalidArgument | rustfs_s3_types::S3ErrorCode::InvalidRequest => {
+                                EncryptionResolutionErrorKind::InvalidRequest
+                            }
+                            rustfs_s3_types::S3ErrorCode::ServiceUnavailable => EncryptionResolutionErrorKind::ServiceUnavailable,
+                            rustfs_s3_types::S3ErrorCode::Custom(code)
+                                if &**code == crate::error::KMS_KEY_NOT_FOUND_ERROR_CODE =>
+                            {
+                                EncryptionResolutionErrorKind::KeyNotFound
+                            }
+                            rustfs_s3_types::S3ErrorCode::AccessDenied => EncryptionResolutionErrorKind::AccessDenied,
+                            rustfs_s3_types::S3ErrorCode::NotImplemented => EncryptionResolutionErrorKind::NotImplemented,
+                            _ => EncryptionResolutionErrorKind::DecryptionFailed,
+                        };
+                        let resolution = EncryptionResolutionError::new(kind, error.message);
+                        ManagedObjectError::Api(map_get_object_reader_error(StorageError::Io(std::io::Error::other(resolution))))
+                    })?
+                    .ok_or(ManagedObjectError::EncryptionMismatch)?;
+                    let mode = match material.key_kind {
+                        rustfs_sse::EncryptionKeyKind::Direct => ReadEncryptionMode::Direct {
+                            base_nonce: material.base_nonce,
+                        },
+                        rustfs_sse::EncryptionKeyKind::Object => ReadEncryptionMode::Object,
+                    };
+                    let resolver: Arc<dyn ObjectEncryptionResolver> = Arc::new(CachedManagedReadEncryptionResolver {
+                        bucket: bucket.to_owned(),
+                        key: key.to_owned(),
+                        expected_raw_metadata: info.user_defined.clone(),
+                        principal: principal.clone(),
+                        material: Some(CachedDekMaterial {
+                            key_bytes: Zeroizing::new(material.key_bytes),
+                            mode,
+                        }),
+                    });
+                    opts.read_encryption_resolver = Some(Arc::clone(&resolver));
+                    Some(resolver)
+                } else {
+                    None
+                };
+                context.read_cache.lock().insert(
+                    key.to_owned(),
+                    revision,
+                    CachedManagedObjectRead {
+                        info: info.clone(),
+                        principal_account: principal.account().to_owned(),
+                        resolver,
+                    },
+                );
+                info
+            };
+
+            let size = u64::try_from(info.get_actual_size().map_err(ApiError::from)?)
+                .map_err(|_| ManagedObjectError::SizeLimitExceeded)?;
+            let (rs, selected_size) = managed_range(range, size)?;
+            let selected_size = usize::try_from(selected_size).map_err(|_| ManagedObjectError::SizeLimitExceeded)?;
+            if selected_size > max_bytes {
+                return Err(ManagedObjectError::SizeLimitExceeded);
+            }
+            let result = self
+                .managed_read_bytes_core(super::get::ManagedReadInput {
+                    context,
+                    key,
+                    opts: &opts,
+                    range: rs,
+                    expected: &info,
+                    max_bytes,
+                    principal,
+                    request_id,
+                })
+                .await?;
+            context
+                .validate_object(&result.0, key, info.logical_body_revision(), principal)
+                .await?;
+            if guard.is_lock_lost() {
+                return Err(ApiError::from(StorageError::PreconditionFailed).into());
+            }
+            Ok(result)
         }
-        Ok(result)
+        .boxed()
     }
 }
 

@@ -54,6 +54,7 @@ use super::storage_api::remote_s3_client::{
     PathStyle as ClientPathStyle, RemoteCredentials, RemoteS3ClientError, RemoteS3RetryPolicy,
 };
 use super::storage_api::{BUCKET_ON_DEMAND_MIGRATION_CONFIG, register_bucket_config_subscriber};
+use futures::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -238,13 +239,15 @@ pub struct PullFollower {
 
 impl PullFollower {
     /// Resolves once the leader completes (or disappears).
-    pub async fn wait(mut self) -> PullResult {
-        match self.rx.wait_for(|result| result.is_some()).await {
-            Ok(result) => result
-                .clone()
-                .unwrap_or_else(|| Err(PullError::canceled("pull leader vanished"))),
-            Err(_) => Err(PullError::canceled("pull leader vanished")),
-        }
+    pub fn wait(mut self) -> BoxFuture<'static, PullResult> {
+        Box::pin(async move {
+            match self.rx.wait_for(|result| result.is_some()).await {
+                Ok(result) => result
+                    .clone()
+                    .unwrap_or_else(|| Err(PullError::canceled("pull leader vanished"))),
+                Err(_) => Err(PullError::canceled("pull leader vanished")),
+            }
+        })
     }
 }
 
@@ -305,41 +308,43 @@ impl fmt::Debug for BucketOdmState {
 }
 
 impl BucketOdmState {
-    async fn build(
-        bucket: &str,
-        config: &OnDemandMigrationConfig,
+    fn build<'a>(
+        bucket: &'a str,
+        config: &'a OnDemandMigrationConfig,
         incarnation_id: uuid::Uuid,
         stats: Arc<OdmStats>,
         write_back: Option<Arc<dyn OdmWriteBack>>,
-    ) -> Arc<Self> {
-        let spec = source_client_spec(config);
-        let client = if config.source.credentials.is_none() && !config.source.provider.is_native() {
-            Err(OdmStateError::AnonymousUnsupported)
-        } else {
-            SourceClient::new(&spec).await.map(Arc::new).map_err(|err| match err {
-                RemoteS3ClientError::MissingCredentials => OdmStateError::AnonymousUnsupported,
-                RemoteS3ClientError::BackendNotCompiled(provider) => OdmStateError::BackendNotCompiled(provider),
-                other => OdmStateError::ClientBuild(other.to_string()),
+    ) -> BoxFuture<'a, Arc<Self>> {
+        Box::pin(async move {
+            let spec = source_client_spec(config);
+            let client = if config.source.credentials.is_none() && !config.source.provider.is_native() {
+                Err(OdmStateError::AnonymousUnsupported)
+            } else {
+                SourceClient::new(&spec).await.map(Arc::new).map_err(|err| match err {
+                    RemoteS3ClientError::MissingCredentials => OdmStateError::AnonymousUnsupported,
+                    RemoteS3ClientError::BackendNotCompiled(provider) => OdmStateError::BackendNotCompiled(provider),
+                    other => OdmStateError::ClientBuild(other.to_string()),
+                })
+            };
+            let policy = &config.policy;
+            Arc::new(Self {
+                bucket: bucket.to_string(),
+                incarnation_id,
+                endpoint_host: endpoint_host(&config.source),
+                config: config.clone(),
+                applied_at: OffsetDateTime::now_utc(),
+                client,
+                breaker: Breaker::new(),
+                negative_cache: NegativeCache::new(Duration::from_secs(policy.negative_cache_ttl_secs)),
+                inflight: Mutex::new(HashMap::new()),
+                pull_permits: PriorityPullPermits::new(policy.max_concurrent_pulls.max(1) as usize),
+                stats,
+                cancel: CancellationToken::new(),
+                last_source_error_logged_at: Mutex::new(None),
+                write_back,
+                pull_queue: OnceLock::new(),
+                list_rate_limiter: SourceListRateLimiter::new(SOURCE_LIST_RATE_PER_SEC),
             })
-        };
-        let policy = &config.policy;
-        Arc::new(Self {
-            bucket: bucket.to_string(),
-            incarnation_id,
-            endpoint_host: endpoint_host(&config.source),
-            config: config.clone(),
-            applied_at: OffsetDateTime::now_utc(),
-            client,
-            breaker: Breaker::new(),
-            negative_cache: NegativeCache::new(Duration::from_secs(policy.negative_cache_ttl_secs)),
-            inflight: Mutex::new(HashMap::new()),
-            pull_permits: PriorityPullPermits::new(policy.max_concurrent_pulls.max(1) as usize),
-            stats,
-            cancel: CancellationToken::new(),
-            last_source_error_logged_at: Mutex::new(None),
-            write_back,
-            pull_queue: OnceLock::new(),
-            list_rate_limiter: SourceListRateLimiter::new(SOURCE_LIST_RATE_PER_SEC),
         })
     }
 
@@ -506,57 +511,59 @@ impl BucketOdmState {
     /// `max_concurrent_pulls` permits (`queue_depth` counts that wait);
     /// later callers for the same key become followers and never touch the
     /// semaphore. Fails with `Canceled` when the state is torn down.
-    pub async fn acquire_pull_slot(self: &Arc<Self>, key: &str) -> Result<PullSlot, PullError> {
-        self.acquire_pull_slot_with_priority(key, PullPriority::Online).await
+    pub fn acquire_pull_slot<'a>(self: &'a Arc<Self>, key: &'a str) -> BoxFuture<'a, Result<PullSlot, PullError>> {
+        self.acquire_pull_slot_with_priority(key, PullPriority::Online)
     }
 
     /// [`Self::acquire_pull_slot`] at the given permit priority; the pull
     /// queue passes `Backfill` for backfill jobs.
-    pub async fn acquire_pull_slot_with_priority(
-        self: &Arc<Self>,
-        key: &str,
+    pub fn acquire_pull_slot_with_priority<'a>(
+        self: &'a Arc<Self>,
+        key: &'a str,
         priority: PullPriority,
-    ) -> Result<PullSlot, PullError> {
-        if self.cancel.is_cancelled() {
-            return Err(PullError::canceled("bucket on-demand migration state was removed"));
-        }
-        let tx = {
-            let mut inflight = self.inflight.lock();
-            if let Some(rx) = inflight.get(key) {
-                return Ok(PullSlot::Follower(PullFollower { rx: rx.clone() }));
+    ) -> BoxFuture<'a, Result<PullSlot, PullError>> {
+        Box::pin(async move {
+            if self.cancel.is_cancelled() {
+                return Err(PullError::canceled("bucket on-demand migration state was removed"));
             }
-            let (tx, rx) = watch::channel(None);
-            inflight.insert(key.to_string(), rx);
-            tx
-        };
-
-        let mut entry_guard = InflightEntryGuard {
-            state: self,
-            key,
-            tx: &tx,
-            armed: true,
-        };
-        let permit = {
-            let _queued = self.stats.queue_guard();
-            tokio::select! {
-                permit = self.pull_permits.acquire(priority) => permit,
-                _ = self.cancel.cancelled() => {
-                    return Err(PullError::canceled("bucket on-demand migration state was removed"));
+            let tx = {
+                let mut inflight = self.inflight.lock();
+                if let Some(rx) = inflight.get(key) {
+                    return Ok(PullSlot::Follower(PullFollower { rx: rx.clone() }));
                 }
-            }
-        };
-        let permit = permit.map_err(|_| PullError::canceled("pull semaphore closed"))?;
-        entry_guard.armed = false;
-        drop(entry_guard);
+                let (tx, rx) = watch::channel(None);
+                inflight.insert(key.to_string(), rx);
+                tx
+            };
 
-        Ok(PullSlot::Leader(PullLeader {
-            state: Arc::clone(self),
-            key: key.to_string(),
-            tx,
-            _permit: permit,
-            _inflight: self.stats.inflight_guard(),
-            completed: false,
-        }))
+            let mut entry_guard = InflightEntryGuard {
+                state: self,
+                key,
+                tx: &tx,
+                armed: true,
+            };
+            let permit = {
+                let _queued = self.stats.queue_guard();
+                tokio::select! {
+                    permit = self.pull_permits.acquire(priority) => permit,
+                    _ = self.cancel.cancelled() => {
+                        return Err(PullError::canceled("bucket on-demand migration state was removed"));
+                    }
+                }
+            };
+            let permit = permit.map_err(|_| PullError::canceled("pull semaphore closed"))?;
+            entry_guard.armed = false;
+            drop(entry_guard);
+
+            Ok(PullSlot::Leader(PullLeader {
+                state: Arc::clone(self),
+                key: key.to_string(),
+                tx,
+                _permit: permit,
+                _inflight: self.stats.inflight_guard(),
+                completed: false,
+            }))
+        })
     }
 
     /// Keys currently being pulled (leader registered).
@@ -830,71 +837,75 @@ impl OnDemandMigrationSys {
         self.publish_for_incarnation(bucket, uuid::Uuid::from_u128(1), config);
     }
 
-    pub async fn apply_for_incarnation(
-        &self,
-        bucket: &str,
+    pub fn apply_for_incarnation<'a>(
+        &'a self,
+        bucket: &'a str,
         incarnation_id: uuid::Uuid,
-        config: Option<&OnDemandMigrationConfig>,
-    ) -> ApplyOutcome {
-        let config = self.desired(config).filter(|_| !incarnation_id.is_nil());
-        let generation = self.reserve_generation(bucket, config.is_some());
-        self.apply_with_generation(bucket, incarnation_id, config, generation).await
+        config: Option<&'a OnDemandMigrationConfig>,
+    ) -> BoxFuture<'a, ApplyOutcome> {
+        Box::pin(async move {
+            let config = self.desired(config).filter(|_| !incarnation_id.is_nil());
+            let generation = self.reserve_generation(bucket, config.is_some());
+            self.apply_with_generation(bucket, incarnation_id, config, generation).await
+        })
     }
 
-    async fn apply_with_generation(
-        &self,
-        bucket: &str,
+    fn apply_with_generation<'a>(
+        &'a self,
+        bucket: &'a str,
         incarnation_id: uuid::Uuid,
-        config: Option<&OnDemandMigrationConfig>,
+        config: Option<&'a OnDemandMigrationConfig>,
         generation: u64,
-    ) -> ApplyOutcome {
-        let Some(config) = self.desired(config) else {
-            return self.remove_with_generation(bucket, generation);
-        };
-        if self.is_unchanged(bucket, incarnation_id, config, generation) {
-            return ApplyOutcome::Unchanged;
-        }
-        let stats = self.state(bucket).map(|state| Arc::clone(&state.stats)).unwrap_or_default();
-        let state = BucketOdmState::build(bucket, config, incarnation_id, stats, self.write_back()).await;
+    ) -> BoxFuture<'a, ApplyOutcome> {
+        Box::pin(async move {
+            let Some(config) = self.desired(config) else {
+                return self.remove_with_generation(bucket, generation);
+            };
+            if self.is_unchanged(bucket, incarnation_id, config, generation) {
+                return ApplyOutcome::Unchanged;
+            }
+            let stats = self.state(bucket).map(|state| Arc::clone(&state.stats)).unwrap_or_default();
+            let state = BucketOdmState::build(bucket, config, incarnation_id, stats, self.write_back()).await;
 
-        let (outcome, previous) = {
-            let mut buckets = self.buckets.write();
-            let slot = buckets.entry(bucket.to_string()).or_default();
-            if slot.generation > generation {
-                (ApplyOutcome::Superseded, None)
-            } else {
-                slot.generation = generation;
-                let previous = slot.state.replace(Arc::clone(&state));
-                let outcome = if previous.is_some() {
-                    ApplyOutcome::Rebuilt
+            let (outcome, previous) = {
+                let mut buckets = self.buckets.write();
+                let slot = buckets.entry(bucket.to_string()).or_default();
+                if slot.generation > generation {
+                    (ApplyOutcome::Superseded, None)
                 } else {
-                    ApplyOutcome::Installed
-                };
-                (outcome, previous)
-            }
-        };
-        match outcome {
-            ApplyOutcome::Superseded => {
-                state.cancel.cancel();
-            }
-            _ => {
-                if let Some(previous) = previous {
-                    previous.cancel.cancel();
+                    slot.generation = generation;
+                    let previous = slot.state.replace(Arc::clone(&state));
+                    let outcome = if previous.is_some() {
+                        ApplyOutcome::Rebuilt
+                    } else {
+                        ApplyOutcome::Installed
+                    };
+                    (outcome, previous)
                 }
-                info!(
-                    event = EVENT_ODM_BUCKET_STATE_APPLIED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-                    result = if outcome == ApplyOutcome::Rebuilt { "rebuilt" } else { "installed" },
-                    bucket = %bucket,
-                    provider = %config.source.provider,
-                    endpoint_host = %state.endpoint_host,
-                    client_ready = state.client.is_ok(),
-                    "On-demand migration bucket state applied"
-                );
+            };
+            match outcome {
+                ApplyOutcome::Superseded => {
+                    state.cancel.cancel();
+                }
+                _ => {
+                    if let Some(previous) = previous {
+                        previous.cancel.cancel();
+                    }
+                    info!(
+                        event = EVENT_ODM_BUCKET_STATE_APPLIED,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
+                        result = if outcome == ApplyOutcome::Rebuilt { "rebuilt" } else { "installed" },
+                        bucket = %bucket,
+                        provider = %config.source.provider,
+                        endpoint_host = %state.endpoint_host,
+                        client_ready = state.client.is_ok(),
+                        "On-demand migration bucket state applied"
+                    );
+                }
             }
-        }
-        outcome
+            outcome
+        })
     }
 
     /// Removes a bucket's state (idempotent), cancelling its token.

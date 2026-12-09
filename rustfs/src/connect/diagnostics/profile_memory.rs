@@ -62,44 +62,46 @@ impl AllocationProfileSource for MimallocProfileSource {
     }
 }
 
-pub async fn export_memory_profile(
-    request: &ProfileCaptureRequest,
-    key: &DeviceIdentity,
-    cancel: &CancellationToken,
-) -> Result<SignedProfileExport, ProfileError> {
-    export_memory_profile_from(request, key, cancel, &MimallocProfileSource).await
+pub fn export_memory_profile<'a>(
+    request: &'a ProfileCaptureRequest,
+    key: &'a DeviceIdentity,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<SignedProfileExport, ProfileError>> {
+    export_memory_profile_from(request, key, cancel, &MimallocProfileSource)
 }
 
-pub(crate) async fn export_memory_profile_from(
-    request: &ProfileCaptureRequest,
-    key: &DeviceIdentity,
-    cancel: &CancellationToken,
-    source: &dyn AllocationProfileSource,
-) -> Result<SignedProfileExport, ProfileError> {
-    request.validate(ProfileTool::Memory, unix_now()?)?;
-    check_cancel(cancel)?;
-    let _lease = CollectorLease::acquire()?;
-    let started = Instant::now();
-    let result = collect_window(request.sample_period, cancel, source);
-    let (before, after) = tokio::time::timeout(request.duration, result)
-        .await
-        .map_err(|_| ProfileError::TimedOut)??;
-    check_cancel(cancel)?;
+pub(crate) fn export_memory_profile_from<'a>(
+    request: &'a ProfileCaptureRequest,
+    key: &'a DeviceIdentity,
+    cancel: &'a CancellationToken,
+    source: &'a dyn AllocationProfileSource,
+) -> futures::future::BoxFuture<'a, Result<SignedProfileExport, ProfileError>> {
+    Box::pin(async move {
+        request.validate(ProfileTool::Memory, unix_now()?)?;
+        check_cancel(cancel)?;
+        let _lease = CollectorLease::acquire()?;
+        let started = Instant::now();
+        let result = collect_window(request.sample_period, cancel, source);
+        let (before, after) = tokio::time::timeout(request.duration, result)
+            .await
+            .map_err(|_| ProfileError::TimedOut)??;
+        check_cancel(cancel)?;
 
-    let allocated_bytes = after
-        .total_allocated_bytes
-        .checked_sub(before.total_allocated_bytes)
-        .ok_or(ProfileError::CounterReset)?;
-    let allocation_count = after
-        .allocation_count
-        .checked_sub(before.allocation_count)
-        .ok_or(ProfileError::CounterReset)?;
-    let elapsed = started.elapsed();
-    let sample_period_micros = u64::try_from(elapsed.as_micros()).map_err(|_| ProfileError::LimitExceeded)?;
-    let data = MemoryProfileData::allocation_aggregates(allocated_bytes, allocation_count, sample_period_micros.max(1));
-    let result = ProfileResult::succeeded(request, ProfileTool::Memory, elapsed, ProfileData::Memory(data));
+        let allocated_bytes = after
+            .total_allocated_bytes
+            .checked_sub(before.total_allocated_bytes)
+            .ok_or(ProfileError::CounterReset)?;
+        let allocation_count = after
+            .allocation_count
+            .checked_sub(before.allocation_count)
+            .ok_or(ProfileError::CounterReset)?;
+        let elapsed = started.elapsed();
+        let sample_period_micros = u64::try_from(elapsed.as_micros()).map_err(|_| ProfileError::LimitExceeded)?;
+        let data = MemoryProfileData::allocation_aggregates(allocated_bytes, allocation_count, sample_period_micros.max(1));
+        let result = ProfileResult::succeeded(request, ProfileTool::Memory, elapsed, ProfileData::Memory(data));
 
-    encode_signed_profile_export(request, &result, key, cancel)
+        encode_signed_profile_export(request, &result, key, cancel)
+    })
 }
 
 fn collect_window<'a>(

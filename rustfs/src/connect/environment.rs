@@ -595,51 +595,55 @@ impl HostEnvironment {
     }
 }
 
-pub async fn collect_environment(
-    inventory: &InventorySnapshot,
+pub fn collect_environment<'a>(
+    inventory: &'a InventorySnapshot,
     request: EnvironmentCollectionRequest,
-    cancel: &CancellationToken,
-) -> Result<EnvironmentInventory, EnvironmentError> {
-    let host = collect_host_environment(request.timeout, cancel).await?;
-    Ok(EnvironmentInventory {
-        node_count: inventory.node_count(),
-        drive_count: inventory.drive_count(),
-        os_family: EnvironmentOsFamily::current(),
-        filesystem_types: host.filesystem_types,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<EnvironmentInventory, EnvironmentError>> {
+    Box::pin(async move {
+        let host = collect_host_environment(request.timeout, cancel).await?;
+        Ok(EnvironmentInventory {
+            node_count: inventory.node_count(),
+            drive_count: inventory.drive_count(),
+            os_family: EnvironmentOsFamily::current(),
+            filesystem_types: host.filesystem_types,
+        })
     })
 }
 
-pub(crate) async fn collect_host_environment(
+pub(crate) fn collect_host_environment(
     timeout: Duration,
     cancel: &CancellationToken,
-) -> Result<HostEnvironment, EnvironmentError> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let permit = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(EnvironmentError::Cancelled),
-        result = tokio::time::timeout_at(deadline, SYSTEM_SCAN_PERMIT.clone().acquire_owned()) => {
-            match result {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(_)) => return Err(EnvironmentError::TaskFailed),
-                Err(_) => return Err(EnvironmentError::TimedOut),
+) -> futures::future::BoxFuture<'_, Result<HostEnvironment, EnvironmentError>> {
+    Box::pin(async move {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(EnvironmentError::Cancelled),
+            result = tokio::time::timeout_at(deadline, SYSTEM_SCAN_PERMIT.clone().acquire_owned()) => {
+                match result {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => return Err(EnvironmentError::TaskFailed),
+                    Err(_) => return Err(EnvironmentError::TimedOut),
+                }
+            }
+        };
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            HostEnvironment::collect()
+        });
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(EnvironmentError::Cancelled),
+            result = tokio::time::timeout_at(deadline, task) => {
+                match result {
+                    Ok(Ok(environment)) => environment,
+                    Ok(Err(_)) => Err(EnvironmentError::TaskFailed),
+                    Err(_) => Err(EnvironmentError::TimedOut),
+                }
             }
         }
-    };
-    let task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        HostEnvironment::collect()
-    });
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(EnvironmentError::Cancelled),
-        result = tokio::time::timeout_at(deadline, task) => {
-            match result {
-                Ok(Ok(environment)) => environment,
-                Ok(Err(_)) => Err(EnvironmentError::TaskFailed),
-                Err(_) => Err(EnvironmentError::TimedOut),
-            }
-        }
-    }
+    })
 }
 
 #[cfg(test)]

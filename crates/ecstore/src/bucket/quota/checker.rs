@@ -21,6 +21,7 @@ use crate::bucket::metadata_sys::{
 };
 use crate::data_usage::{get_bucket_usage_for_statistics, get_bucket_usage_memory, reload_unknown_bucket_usage};
 use crate::error::StorageError;
+use futures::FutureExt as _;
 use rustfs_config::QUOTA_CONFIG_FILE;
 use rustfs_scanner_metrics::metrics::Metric;
 use std::collections::HashMap;
@@ -150,34 +151,38 @@ impl QuotaChecker {
     }
 
     pub async fn get_quota_config(&self, bucket: &str) -> Result<BucketQuota, QuotaError> {
-        // `get_config`, not the map-only `get()`: a bucket with no persisted
-        // metadata must resolve to the fabricated default (no quota
-        // configured) so the admission check passes and the request reaches
-        // the NoSuchBucket answer — a map-only miss would fail every such
-        // PUT closed with 503 before the 404 could be produced. Real read
-        // faults still surface as errors and keep the fail-closed behavior.
-        let (meta, _) = self
-            .metadata_sys
-            .read()
-            .await
-            .get_config(bucket)
-            .await
-            .map_err(QuotaError::StorageError)?;
+        async move {
+            // `get_config`, not the map-only `get()`: a bucket with no persisted
+            // metadata must resolve to the fabricated default (no quota
+            // configured) so the admission check passes and the request reaches
+            // the NoSuchBucket answer — a map-only miss would fail every such
+            // PUT closed with 503 before the 404 could be produced. Real read
+            // faults still surface as errors and keep the fail-closed behavior.
+            let (meta, _) = self
+                .metadata_sys
+                .read()
+                .await
+                .get_config(bucket)
+                .await
+                .map_err(QuotaError::StorageError)?;
 
-        if meta.quota_config_json.is_empty() {
-            debug!("No quota config found for bucket: {}, using default", bucket);
-            return Ok(BucketQuota::new(None));
+            if meta.quota_config_json.is_empty() {
+                debug!("No quota config found for bucket: {}, using default", bucket);
+                return Ok(BucketQuota::new(None));
+            }
+
+            let quota: BucketQuota = serde_json::from_slice(&meta.quota_config_json).map_err(|e| QuotaError::InvalidConfig {
+                reason: format!("Failed to parse quota config: {}", e),
+            })?;
+
+            if quota.needs_reservation_protocol_migration() {
+                self.schedule_reservation_protocol_migration(bucket).await;
+            }
+
+            Ok(quota)
         }
-
-        let quota: BucketQuota = serde_json::from_slice(&meta.quota_config_json).map_err(|e| QuotaError::InvalidConfig {
-            reason: format!("Failed to parse quota config: {}", e),
-        })?;
-
-        if quota.needs_reservation_protocol_migration() {
-            self.schedule_reservation_protocol_migration(bucket).await;
-        }
-
-        Ok(quota)
+        .boxed()
+        .await
     }
 
     pub async fn set_quota_config(&mut self, bucket: &str, quota: BucketQuota) -> Result<OffsetDateTime, QuotaError> {
@@ -201,17 +206,21 @@ impl QuotaChecker {
         expected_incarnation_id: uuid::Uuid,
         proof: &crate::services::notification_sys::CrossPoolFenceFleetProofToken,
     ) -> Result<OffsetDateTime, QuotaError> {
-        let json_data = serde_json::to_vec(&quota).map_err(|e| QuotaError::InvalidConfig {
-            reason: format!("Failed to serialize quota config: {}", e),
-        })?;
-        let start_time = Instant::now();
-        let updated_at =
-            crate::bucket::metadata_sys::update_quota_if_incarnation(bucket, json_data, expected_incarnation_id, proof)
-                .await
-                .map_err(QuotaError::StorageError)?;
+        async move {
+            let json_data = serde_json::to_vec(&quota).map_err(|e| QuotaError::InvalidConfig {
+                reason: format!("Failed to serialize quota config: {}", e),
+            })?;
+            let start_time = Instant::now();
+            let updated_at =
+                crate::bucket::metadata_sys::update_quota_if_incarnation(bucket, json_data, expected_incarnation_id, proof)
+                    .await
+                    .map_err(QuotaError::StorageError)?;
 
-        rustfs_scanner_metrics::metrics::Metrics::inc_time(Metric::QuotaSync, start_time.elapsed());
-        Ok(updated_at)
+            rustfs_scanner_metrics::metrics::Metrics::inc_time(Metric::QuotaSync, start_time.elapsed());
+            Ok(updated_at)
+        }
+        .boxed()
+        .await
     }
 
     async fn set_quota_config_for_incarnation(
@@ -220,19 +229,23 @@ impl QuotaChecker {
         quota: BucketQuota,
         expected_incarnation_id: Option<uuid::Uuid>,
     ) -> Result<OffsetDateTime, QuotaError> {
-        let json_data = serde_json::to_vec(&quota).map_err(|e| QuotaError::InvalidConfig {
-            reason: format!("Failed to serialize quota config: {}", e),
-        })?;
-        let start_time = Instant::now();
+        async move {
+            let json_data = serde_json::to_vec(&quota).map_err(|e| QuotaError::InvalidConfig {
+                reason: format!("Failed to serialize quota config: {}", e),
+            })?;
+            let start_time = Instant::now();
 
-        let updated_at = match expected_incarnation_id {
-            Some(incarnation_id) => update_if_incarnation(bucket, QUOTA_CONFIG_FILE, json_data, incarnation_id).await,
-            None => update(bucket, QUOTA_CONFIG_FILE, json_data).await,
+            let updated_at = match expected_incarnation_id {
+                Some(incarnation_id) => update_if_incarnation(bucket, QUOTA_CONFIG_FILE, json_data, incarnation_id).await,
+                None => update(bucket, QUOTA_CONFIG_FILE, json_data).await,
+            }
+            .map_err(QuotaError::StorageError)?;
+
+            rustfs_scanner_metrics::metrics::Metrics::inc_time(Metric::QuotaSync, start_time.elapsed());
+            Ok(updated_at)
         }
-        .map_err(QuotaError::StorageError)?;
-
-        rustfs_scanner_metrics::metrics::Metrics::inc_time(Metric::QuotaSync, start_time.elapsed());
-        Ok(updated_at)
+        .boxed()
+        .await
     }
 
     /// Return the configured limit and best-effort usage for read-only statistics.
@@ -242,40 +255,48 @@ impl QuotaChecker {
     /// # Errors
     /// Returns an error for a missing bucket or unreadable quota configuration.
     pub async fn get_quota_stats(&self, bucket: &str) -> Result<(BucketQuota, Option<u64>), QuotaError> {
-        // If bucket doesn't exist, return ConfigNotFound error
-        if !self.bucket_exists(bucket).await {
-            return Err(QuotaError::ConfigNotFound {
-                bucket: bucket.to_string(),
-            });
+        async move {
+            // If bucket doesn't exist, return ConfigNotFound error
+            if !self.bucket_exists(bucket).await {
+                return Err(QuotaError::ConfigNotFound {
+                    bucket: bucket.to_string(),
+                });
+            }
+
+            let quota = self.get_quota_config(bucket).await?;
+            let current_usage = Self::report_usage(bucket, get_bucket_usage_for_statistics(bucket).await);
+
+            Ok((quota, current_usage))
         }
-
-        let quota = self.get_quota_config(bucket).await?;
-        let current_usage = Self::report_usage(bucket, get_bucket_usage_for_statistics(bucket).await);
-
-        Ok((quota, current_usage))
+        .boxed()
+        .await
     }
 
     /// Best-effort fallback for admin quota handlers when no complete scanner
     /// snapshot has flushed yet: reads the durable accounted usage directly
     /// from the bucket's active reservation ledger (v1 or v2 sharded).
     pub async fn get_durable_accounted_usage(&self, bucket: &str) -> Option<u64> {
-        let (store, meta) = {
-            let sys = self.metadata_sys.read().await;
-            let store = sys.object_store_if_live()?;
-            let (meta, _) = sys.get_config(bucket).await.ok()?;
-            (store, meta)
-        };
-        if meta.quota_config_json.is_empty() {
-            return None;
+        async move {
+            let (store, meta) = {
+                let sys = self.metadata_sys.read().await;
+                let store = sys.object_store_if_live()?;
+                let (meta, _) = sys.get_config(bucket).await.ok()?;
+                (store, meta)
+            };
+            if meta.quota_config_json.is_empty() {
+                return None;
+            }
+            let quota: BucketQuota = serde_json::from_slice(&meta.quota_config_json).ok()?;
+            crate::bucket::quota::reservation::read_durable_accounted_usage(
+                store,
+                bucket,
+                meta.bucket_incarnation_id,
+                meta.quota_config_updated_at,
+                &quota,
+            )
+            .await
         }
-        let quota: BucketQuota = serde_json::from_slice(&meta.quota_config_json).ok()?;
-        crate::bucket::quota::reservation::read_durable_accounted_usage(
-            store,
-            bucket,
-            meta.bucket_incarnation_id,
-            meta.quota_config_updated_at,
-            &quota,
-        )
+        .boxed()
         .await
     }
 
@@ -406,7 +427,9 @@ impl QuotaChecker {
     }
 
     pub async fn bucket_exists(&self, bucket: &str) -> bool {
-        self.metadata_sys.read().await.get(bucket).await.is_ok()
+        async move { self.metadata_sys.read().await.get(bucket).await.is_ok() }
+            .boxed()
+            .await
     }
 
     /// Usage for a caller that fails closed without it. In a distributed
@@ -418,7 +441,7 @@ impl QuotaChecker {
             // Boxed like the degraded fallback below: the snapshot reload
             // would otherwise grow every write's state machine, and it only
             // runs for a bucket the cached snapshot does not cover.
-            None => Box::pin(reload_unknown_bucket_usage(bucket)).await,
+            None => reload_unknown_bucket_usage(bucket).boxed().await,
         };
         self.usage_or_degraded_baseline(bucket, usage).await
     }
@@ -446,7 +469,10 @@ impl QuotaChecker {
         // size — the debug-build 2MiB worker-stack overflow class fixed for
         // bucket-config writes in #5648. The allocation only happens on the
         // degraded path; the authoritative fast path returns above.
-        if let Some(baseline) = Box::pin(crate::data_usage::lookup_degraded_bucket_usage_baseline(store, bucket)).await {
+        if let Some(baseline) = crate::data_usage::lookup_degraded_bucket_usage_baseline(store, bucket)
+            .boxed()
+            .await
+        {
             debug!(bucket, baseline, "Bucket quota admission using degraded persisted usage baseline");
             return Ok(baseline);
         }

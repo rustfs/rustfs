@@ -77,59 +77,63 @@ pub enum RegistrationBootstrapError {
 }
 
 #[cfg(not(unix))]
-pub async fn register_from_protected_input(
-    endpoint: &str,
-    root_ca_file: &Path,
-    state_directory: &Path,
-    token_file: Option<&Path>,
-) -> Result<RegistrationBootstrapResult, RegistrationBootstrapError> {
-    let _ = (endpoint, root_ca_file, state_directory, token_file);
-    Err(RegistrationBootstrapError::PlatformSecurity)
+pub fn register_from_protected_input<'a>(
+    endpoint: &'a str,
+    root_ca_file: &'a Path,
+    state_directory: &'a Path,
+    token_file: Option<&'a Path>,
+) -> futures::future::BoxFuture<'a, Result<RegistrationBootstrapResult, RegistrationBootstrapError>> {
+    Box::pin(async move {
+        let _ = (endpoint, root_ca_file, state_directory, token_file);
+        Err(RegistrationBootstrapError::PlatformSecurity)
+    })
 }
 
 #[cfg(unix)]
-pub async fn register_from_protected_input(
-    endpoint: &str,
-    root_ca_file: &Path,
-    state_directory: &Path,
-    token_file: Option<&Path>,
-) -> Result<RegistrationBootstrapResult, RegistrationBootstrapError> {
-    let root_ca_pem = read_regular_file(root_ca_file, false)?;
-    let proxy = ProxyConfig::from_env().map_err(|_| RegistrationBootstrapError::ProxyConfiguration)?;
-    let client = ConnectClient::new(ConnectConfig {
-        endpoint,
-        root_ca_pem: &root_ca_pem,
-        timeout: REQUEST_TIMEOUT,
-        proxy: proxy.as_ref(),
-    })
-    .map_err(|_| RegistrationBootstrapError::Configuration)?;
+pub fn register_from_protected_input<'a>(
+    endpoint: &'a str,
+    root_ca_file: &'a Path,
+    state_directory: &'a Path,
+    token_file: Option<&'a Path>,
+) -> futures::future::BoxFuture<'a, Result<RegistrationBootstrapResult, RegistrationBootstrapError>> {
+    Box::pin(async move {
+        let root_ca_pem = read_regular_file(root_ca_file, false)?;
+        let proxy = ProxyConfig::from_env().map_err(|_| RegistrationBootstrapError::ProxyConfiguration)?;
+        let client = ConnectClient::new(ConnectConfig {
+            endpoint,
+            root_ca_pem: &root_ca_pem,
+            timeout: REQUEST_TIMEOUT,
+            proxy: proxy.as_ref(),
+        })
+        .map_err(|_| RegistrationBootstrapError::Configuration)?;
 
-    let state_directory = prepare_state_directory(state_directory)?;
-    let token = match token_file {
-        Some(path) => RegistrationToken::from_reader(open_regular_file(path, true)?),
-        None => RegistrationToken::from_reader(io::stdin().lock()),
-    }?;
-    let cluster_name = format!("organizations/{}/clusters/{}", token.organization_uid, token.cluster_uid);
-    let credential = client
-        .register(
-            &IdentityStore::new(state_directory.join("identity")),
-            &CredentialStore::new(state_directory.join("credential")),
-            &token,
-        )
-        .await
-        .map_err(|error| match error {
-            super::ClientError::ProxyAuthentication => RegistrationBootstrapError::ProxyAuthentication,
-            super::ClientError::ProxyRejected => RegistrationBootstrapError::ProxyRejected,
-            super::ClientError::TlsPeer => RegistrationBootstrapError::TlsPeer,
-            _ => RegistrationBootstrapError::Exchange,
-        })?;
-    if credential.name != format!("{cluster_name}/clusterDevices/{}", credential.uid) {
-        return Err(RegistrationBootstrapError::Exchange);
-    }
+        let state_directory = prepare_state_directory(state_directory)?;
+        let token = match token_file {
+            Some(path) => RegistrationToken::from_reader(open_regular_file(path, true)?),
+            None => RegistrationToken::from_reader(io::stdin().lock()),
+        }?;
+        let cluster_name = format!("organizations/{}/clusters/{}", token.organization_uid, token.cluster_uid);
+        let credential = client
+            .register(
+                &IdentityStore::new(state_directory.join("identity")),
+                &CredentialStore::new(state_directory.join("credential")),
+                &token,
+            )
+            .await
+            .map_err(|error| match error {
+                super::ClientError::ProxyAuthentication => RegistrationBootstrapError::ProxyAuthentication,
+                super::ClientError::ProxyRejected => RegistrationBootstrapError::ProxyRejected,
+                super::ClientError::TlsPeer => RegistrationBootstrapError::TlsPeer,
+                _ => RegistrationBootstrapError::Exchange,
+            })?;
+        if credential.name != format!("{cluster_name}/clusterDevices/{}", credential.uid) {
+            return Err(RegistrationBootstrapError::Exchange);
+        }
 
-    Ok(RegistrationBootstrapResult {
-        device_uid: credential.uid,
-        cluster_name,
+        Ok(RegistrationBootstrapResult {
+            device_uid: credential.uid,
+            cluster_name,
+        })
     })
 }
 

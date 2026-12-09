@@ -49,7 +49,7 @@ use super::storage_api::multipart_usecase::io::{
 use super::storage_api::multipart_usecase::options::{
     copy_src_opts, extract_metadata_from_mime, get_complete_multipart_upload_opts_with_replication_authorization,
     get_content_sha256_with_query, get_opts, has_replication_retention_update, namespace_reserved_user_metadata,
-    parse_copy_source_range, put_opts_with_replication_authorization, validate_archive_content_encoding,
+    put_opts_with_replication_authorization, validate_archive_content_encoding,
 };
 use super::storage_api::multipart_usecase::request_context::spawn_traced_join;
 use super::storage_api::multipart_usecase::s3_api::multipart::{
@@ -114,7 +114,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
-use tracing::{instrument, warn};
+use tracing::warn;
 use urlencoding::encode;
 use uuid::Uuid;
 

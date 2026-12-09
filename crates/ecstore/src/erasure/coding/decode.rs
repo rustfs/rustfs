@@ -98,11 +98,11 @@ pub(crate) fn decode_read_policy() -> DecodeReadPolicy {
     DECODE_READ_POLICY.try_with(|policy| *policy).unwrap_or_default()
 }
 
-pub(crate) async fn with_decode_read_policy<F>(policy: DecodeReadPolicy, future: F) -> F::Output
+pub(crate) fn with_decode_read_policy<F>(policy: DecodeReadPolicy, future: F) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
-    DECODE_READ_POLICY.scope(policy, future).await
+    DECODE_READ_POLICY.scope(policy, future)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

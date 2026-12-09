@@ -35,6 +35,7 @@ use crate::{
     layout::endpoints::{EndpointServerPools, Node},
 };
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use futures::future::join_all;
 use rustfs_heal_contracts::heal_channel::{DriveState, HealItemType, HealOpts, RUSTFS_RESERVED_BUCKET};
 use rustfs_madmin::heal_commands::{HealDriveInfo, HealResultItem};
@@ -60,6 +61,8 @@ use tokio_util::sync::CancellationToken;
 use tonic::Request;
 use tonic::service::interceptor::InterceptedService;
 use tracing::{debug, info, warn};
+
+pub type AuthenticatedNodeClient = NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>;
 
 type Client = Arc<Box<dyn PeerS3Client>>;
 
@@ -212,7 +215,9 @@ async fn pause_before_heal_bucket_volume_mutation() {
 }
 
 #[cfg(not(test))]
-async fn pause_before_heal_bucket_volume_mutation() {}
+fn pause_before_heal_bucket_volume_mutation() -> BoxFuture<'static, ()> {
+    Box::pin(async move {})
+}
 
 #[derive(Clone, Debug)]
 pub struct ScannerBucketListing {
@@ -432,253 +437,290 @@ impl S3PeerSys {
 }
 
 impl S3PeerSys {
-    pub async fn heal_bucket(&self, bucket: &str, opts: &HealOpts) -> Result<HealResultItem> {
-        self.heal_bucket_with_fence(bucket, opts, &[]).await
+    pub fn heal_bucket<'a>(&'a self, bucket: &'a str, opts: &'a HealOpts) -> BoxFuture<'a, Result<HealResultItem>> {
+        Box::pin(async move { self.heal_bucket_with_fence(bucket, opts, &[]).await })
     }
 
-    pub async fn heal_bucket_with_fence(&self, bucket: &str, opts: &HealOpts, fenced_pools: &[usize]) -> Result<HealResultItem> {
-        self.heal_bucket_with_fence_inner(bucket, opts, fenced_pools, false).await
+    pub fn heal_bucket_with_fence<'a>(
+        &'a self,
+        bucket: &'a str,
+        opts: &'a HealOpts,
+        fenced_pools: &'a [usize],
+    ) -> BoxFuture<'a, Result<HealResultItem>> {
+        Box::pin(async move { self.heal_bucket_with_fence_inner(bucket, opts, fenced_pools, false).await })
     }
 
-    pub async fn heal_bucket_with_fence_from_movement_guarded_coordinator(
-        &self,
-        bucket: &str,
-        opts: &HealOpts,
-        fenced_pools: &[usize],
-    ) -> Result<HealResultItem> {
-        self.heal_bucket_with_fence_inner(bucket, opts, fenced_pools, true).await
+    pub fn heal_bucket_with_fence_from_movement_guarded_coordinator<'a>(
+        &'a self,
+        bucket: &'a str,
+        opts: &'a HealOpts,
+        fenced_pools: &'a [usize],
+    ) -> BoxFuture<'a, Result<HealResultItem>> {
+        Box::pin(async move { self.heal_bucket_with_fence_inner(bucket, opts, fenced_pools, true).await })
     }
 
-    async fn heal_bucket_with_fence_inner(
-        &self,
-        bucket: &str,
-        opts: &HealOpts,
-        fenced_pools: &[usize],
+    fn heal_bucket_with_fence_inner<'a>(
+        &'a self,
+        bucket: &'a str,
+        opts: &'a HealOpts,
+        fenced_pools: &'a [usize],
         movement_guard_held: bool,
-    ) -> Result<HealResultItem> {
-        let mut opts = *opts;
-        let mut futures = Vec::with_capacity(self.clients.len());
-        for client in self.clients.iter() {
-            // client_clon
-            futures.push(async move { (client.get_bucket_info(bucket, &BucketOptions::default()).await).err() });
-        }
-        let errs = join_all(futures).await;
+    ) -> BoxFuture<'a, Result<HealResultItem>> {
+        Box::pin(async move {
+            let mut opts = *opts;
+            let mut futures = Vec::with_capacity(self.clients.len());
+            for client in self.clients.iter() {
+                // client_clon
+                futures.push(async move { (client.get_bucket_info(bucket, &BucketOptions::default()).await).err() });
+            }
+            let errs = join_all(futures).await;
 
-        let mut pool_errs = Vec::new();
-        let mut all_pools_have_participants = true;
-        for pool_idx in 0..self.pools_count {
-            let per_pool_errs = pool_participant_errors(&self.clients, &errs, pool_idx);
-            all_pools_have_participants &= !per_pool_errs.is_empty();
-            pool_errs.push(reduce_pool_write_quorum_errs(&per_pool_errs));
-        }
+            let mut pool_errs = Vec::new();
+            let mut all_pools_have_participants = true;
+            for pool_idx in 0..self.pools_count {
+                let per_pool_errs = pool_participant_errors(&self.clients, &errs, pool_idx);
+                all_pools_have_participants &= !per_pool_errs.is_empty();
+                pool_errs.push(reduce_pool_write_quorum_errs(&per_pool_errs));
+            }
 
-        resolve_heal_bucket_mode(&mut opts, &pool_errs)?;
+            resolve_heal_bucket_mode(&mut opts, &pool_errs)?;
 
-        let mut futures = Vec::new();
-        let heal_bucket_results = Arc::new(RwLock::new(vec![HealResultItem::default(); self.clients.len()]));
-        for (idx, client) in self.clients.iter().enumerate() {
-            let opts_clone = opts;
-            let heal_bucket_results_clone = heal_bucket_results.clone();
-            futures.push(async move {
-                let result = if movement_guard_held {
-                    client
-                        .heal_bucket_with_fence_from_movement_guarded_coordinator(bucket, &opts_clone, fenced_pools)
-                        .await
-                } else {
-                    client.heal_bucket_with_fence(bucket, &opts_clone, fenced_pools).await
-                };
+            let mut futures = Vec::new();
+            let heal_bucket_results = Arc::new(RwLock::new(vec![HealResultItem::default(); self.clients.len()]));
+            for (idx, client) in self.clients.iter().enumerate() {
+                let opts_clone = opts;
+                let heal_bucket_results_clone = heal_bucket_results.clone();
+                futures.push(async move {
+                    let result = if movement_guard_held {
+                        client
+                            .heal_bucket_with_fence_from_movement_guarded_coordinator(bucket, &opts_clone, fenced_pools)
+                            .await
+                    } else {
+                        client.heal_bucket_with_fence(bucket, &opts_clone, fenced_pools).await
+                    };
+                    match result {
+                        Ok(res) => {
+                            heal_bucket_results_clone.write().await[idx] = res;
+                            None
+                        }
+                        Err(err) => Some(err),
+                    }
+                });
+            }
+            let errs = join_all(futures).await;
+
+            for pool_idx in 0..self.pools_count {
+                let per_pool_errs = pool_participant_errors(&self.clients, &errs, pool_idx);
+                if let Some(pool_err) = reduce_pool_write_quorum_errs(&per_pool_errs) {
+                    // A success/busy split can miss quorum without a majority error.
+                    // Keep that refusal retryable without masking other peer failures.
+                    let pool_err = if pool_err == Error::ErasureWriteQuorum
+                        && all_pools_have_participants
+                        && per_pool_errs.iter().any(|err| err.as_ref() == Some(&Error::TooManyOpenFiles))
+                        && errs.iter().flatten().all(|err| *err == Error::TooManyOpenFiles)
+                    {
+                        Error::TooManyOpenFiles
+                    } else {
+                        pool_err
+                    };
+                    let startup_deferred = is_transient_startup_heal_bucket_pool_failure(
+                        &pool_err,
+                        &per_pool_errs,
+                        all_pools_have_participants,
+                        &errs,
+                    );
+                    let pool_err = if startup_deferred && pool_err == Error::ErasureWriteQuorum {
+                        per_pool_errs
+                            .iter()
+                            .flatten()
+                            .find(|err| is_transient_startup_heal_bucket_disk_err(err))
+                            .cloned()
+                            .unwrap_or(pool_err)
+                    } else {
+                        pool_err
+                    };
+                    if startup_deferred {
+                        tracing::warn!(
+                            pool_idx,
+                            error = %pool_err,
+                            "heal_bucket deferred: peer pool metadata is still initializing"
+                        );
+                        tracing::debug!("heal_bucket per_pool_errs: {per_pool_errs:?}");
+                    } else {
+                        tracing::error!("heal_bucket per_pool_errs: {per_pool_errs:?}");
+                        tracing::error!("heal_bucket reduce_write_quorum_errs: {pool_err}");
+                    }
+                    return Err(pool_err);
+                }
+            }
+
+            for (i, err) in errs.iter().enumerate() {
+                if err.is_none() {
+                    return Ok(heal_bucket_results.read().await[i].clone());
+                }
+            }
+            Err(Error::VolumeNotFound)
+        })
+    }
+
+    pub fn make_bucket<'a>(&'a self, bucket: &'a str, opts: &'a MakeBucketOptions) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.clients.len());
+            for cli in self.clients.iter() {
+                futures.push(cli.make_bucket(bucket, opts));
+            }
+
+            let mut errors = vec![None; self.clients.len()];
+
+            let results = join_all(futures).await;
+            for (i, result) in results.into_iter().enumerate() {
+                match result {
+                    Ok(_) => {
+                        errors[i] = None;
+                    }
+                    Err(e) => {
+                        errors[i] = Some(e);
+                    }
+                }
+            }
+
+            for i in 0..self.pools_count {
+                let per_pool_errs = pool_participant_errors(&self.clients, &errors, i);
+                if let Some(pool_err) = reduce_pool_write_quorum_errs(&per_pool_errs) {
+                    tracing::error!("make_bucket per_pool_errs: {per_pool_errs:?}");
+                    tracing::error!("make_bucket reduce_write_quorum_errs: {pool_err}");
+                    return Err(pool_err);
+                }
+            }
+
+            Ok(())
+        })
+    }
+    pub fn list_bucket<'a>(&'a self, opts: &'a BucketOptions) -> BoxFuture<'a, Result<Vec<BucketInfo>>> {
+        Box::pin(async move { Ok(self.list_bucket_for_scanner(opts).await?.buckets) })
+    }
+
+    pub fn list_bucket_for_scanner<'a>(&'a self, opts: &'a BucketOptions) -> BoxFuture<'a, Result<ScannerBucketListing>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.clients.len());
+            for cli in self.clients.iter() {
+                futures.push(cli.list_bucket(opts));
+            }
+
+            let mut errors = vec![None; self.clients.len()];
+            let mut node_buckets = vec![None; self.clients.len()];
+
+            let results = join_all(futures).await;
+            for (i, result) in results.into_iter().enumerate() {
                 match result {
                     Ok(res) => {
-                        heal_bucket_results_clone.write().await[idx] = res;
-                        None
+                        node_buckets[i] = Some(res);
+                        errors[i] = None;
                     }
-                    Err(err) => Some(err),
-                }
-            });
-        }
-        let errs = join_all(futures).await;
-
-        for pool_idx in 0..self.pools_count {
-            let per_pool_errs = pool_participant_errors(&self.clients, &errs, pool_idx);
-            if let Some(pool_err) = reduce_pool_write_quorum_errs(&per_pool_errs) {
-                // A success/busy split can miss quorum without a majority error.
-                // Keep that refusal retryable without masking other peer failures.
-                let pool_err = if pool_err == Error::ErasureWriteQuorum
-                    && all_pools_have_participants
-                    && per_pool_errs.iter().any(|err| err.as_ref() == Some(&Error::TooManyOpenFiles))
-                    && errs.iter().flatten().all(|err| *err == Error::TooManyOpenFiles)
-                {
-                    Error::TooManyOpenFiles
-                } else {
-                    pool_err
-                };
-                let startup_deferred =
-                    is_transient_startup_heal_bucket_pool_failure(&pool_err, &per_pool_errs, all_pools_have_participants, &errs);
-                let pool_err = if startup_deferred && pool_err == Error::ErasureWriteQuorum {
-                    per_pool_errs
-                        .iter()
-                        .flatten()
-                        .find(|err| is_transient_startup_heal_bucket_disk_err(err))
-                        .cloned()
-                        .unwrap_or(pool_err)
-                } else {
-                    pool_err
-                };
-                if startup_deferred {
-                    tracing::warn!(
-                        pool_idx,
-                        error = %pool_err,
-                        "heal_bucket deferred: peer pool metadata is still initializing"
-                    );
-                    tracing::debug!("heal_bucket per_pool_errs: {per_pool_errs:?}");
-                } else {
-                    tracing::error!("heal_bucket per_pool_errs: {per_pool_errs:?}");
-                    tracing::error!("heal_bucket reduce_write_quorum_errs: {pool_err}");
-                }
-                return Err(pool_err);
-            }
-        }
-
-        for (i, err) in errs.iter().enumerate() {
-            if err.is_none() {
-                return Ok(heal_bucket_results.read().await[i].clone());
-            }
-        }
-        Err(Error::VolumeNotFound)
-    }
-
-    pub async fn make_bucket(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
-        let mut futures = Vec::with_capacity(self.clients.len());
-        for cli in self.clients.iter() {
-            futures.push(cli.make_bucket(bucket, opts));
-        }
-
-        let mut errors = vec![None; self.clients.len()];
-
-        let results = join_all(futures).await;
-        for (i, result) in results.into_iter().enumerate() {
-            match result {
-                Ok(_) => {
-                    errors[i] = None;
-                }
-                Err(e) => {
-                    errors[i] = Some(e);
-                }
-            }
-        }
-
-        for i in 0..self.pools_count {
-            let per_pool_errs = pool_participant_errors(&self.clients, &errors, i);
-            if let Some(pool_err) = reduce_pool_write_quorum_errs(&per_pool_errs) {
-                tracing::error!("make_bucket per_pool_errs: {per_pool_errs:?}");
-                tracing::error!("make_bucket reduce_write_quorum_errs: {pool_err}");
-                return Err(pool_err);
-            }
-        }
-
-        Ok(())
-    }
-    pub async fn list_bucket(&self, opts: &BucketOptions) -> Result<Vec<BucketInfo>> {
-        Ok(self.list_bucket_for_scanner(opts).await?.buckets)
-    }
-
-    pub async fn list_bucket_for_scanner(&self, opts: &BucketOptions) -> Result<ScannerBucketListing> {
-        let mut futures = Vec::with_capacity(self.clients.len());
-        for cli in self.clients.iter() {
-            futures.push(cli.list_bucket(opts));
-        }
-
-        let mut errors = vec![None; self.clients.len()];
-        let mut node_buckets = vec![None; self.clients.len()];
-
-        let results = join_all(futures).await;
-        for (i, result) in results.into_iter().enumerate() {
-            match result {
-                Ok(res) => {
-                    node_buckets[i] = Some(res);
-                    errors[i] = None;
-                }
-                Err(e) => {
-                    node_buckets[i] = None;
-                    errors[i] = Some(e);
-                }
-            }
-        }
-
-        let mut result_map: HashMap<&String, BucketInfo> = HashMap::new();
-        let mut topology_complete = true;
-        for i in 0..self.pools_count {
-            let per_pool_errs = pool_participant_errors(&self.clients, &errors, i);
-            let quorum = pool_write_quorum(per_pool_errs.len());
-            topology_complete &=
-                !per_pool_errs.is_empty() && per_pool_errs.iter().all(|participant_error| participant_error.is_none());
-
-            if let Some(pool_err) = reduce_pool_write_quorum_errs(&per_pool_errs) {
-                tracing::error!("list_bucket per_pool_errs: {per_pool_errs:?}");
-                tracing::error!("list_bucket reduce_write_quorum_errs: {pool_err}");
-                return Err(pool_err);
-            }
-
-            let mut bucket_map: HashMap<&String, usize> = HashMap::new();
-            for (j, node_bucket) in node_buckets.iter().enumerate() {
-                if let Some(buckets) = node_bucket.as_ref() {
-                    if buckets.is_empty() {
-                        continue;
+                    Err(e) => {
+                        node_buckets[i] = None;
+                        errors[i] = Some(e);
                     }
+                }
+            }
 
-                    if !self.clients[j].get_pools().unwrap_or_default().contains(&i) {
-                        continue;
-                    }
+            let mut result_map: HashMap<&String, BucketInfo> = HashMap::new();
+            let mut topology_complete = true;
+            for i in 0..self.pools_count {
+                let per_pool_errs = pool_participant_errors(&self.clients, &errors, i);
+                let quorum = pool_write_quorum(per_pool_errs.len());
+                topology_complete &=
+                    !per_pool_errs.is_empty() && per_pool_errs.iter().all(|participant_error| participant_error.is_none());
 
-                    for bucket in buckets.iter() {
-                        // incr bucket_map count create if not exists
-                        let count = bucket_map.entry(&bucket.name).or_insert(0usize);
-                        *count += 1;
+                if let Some(pool_err) = reduce_pool_write_quorum_errs(&per_pool_errs) {
+                    tracing::error!("list_bucket per_pool_errs: {per_pool_errs:?}");
+                    tracing::error!("list_bucket reduce_write_quorum_errs: {pool_err}");
+                    return Err(pool_err);
+                }
 
-                        if *count >= quorum {
-                            result_map.entry(&bucket.name).or_insert_with(|| bucket.clone());
+                let mut bucket_map: HashMap<&String, usize> = HashMap::new();
+                for (j, node_bucket) in node_buckets.iter().enumerate() {
+                    if let Some(buckets) = node_bucket.as_ref() {
+                        if buckets.is_empty() {
+                            continue;
+                        }
+
+                        if !self.clients[j].get_pools().unwrap_or_default().contains(&i) {
+                            continue;
+                        }
+
+                        for bucket in buckets.iter() {
+                            // incr bucket_map count create if not exists
+                            let count = bucket_map.entry(&bucket.name).or_insert(0usize);
+                            *count += 1;
+
+                            if *count >= quorum {
+                                result_map.entry(&bucket.name).or_insert_with(|| bucket.clone());
+                            }
                         }
                     }
                 }
+                topology_complete &= bucket_map.values().all(|count| *count >= quorum);
+                // TODO(backlog): integrate MRF backlog stats into scanner bucket listing
             }
-            topology_complete &= bucket_map.values().all(|count| *count >= quorum);
-            // TODO(backlog): integrate MRF backlog stats into scanner bucket listing
-        }
 
-        let mut buckets: Vec<BucketInfo> = result_map.into_values().collect();
+            let mut buckets: Vec<BucketInfo> = result_map.into_values().collect();
 
-        buckets.sort_by_key(|b| b.name.clone());
+            buckets.sort_by_key(|b| b.name.clone());
 
-        Ok(ScannerBucketListing {
-            buckets,
-            set_buckets: Vec::new(),
-            topology_complete,
+            Ok(ScannerBucketListing {
+                buckets,
+                set_buckets: Vec::new(),
+                topology_complete,
+            })
         })
     }
-    pub async fn delete_bucket(&self, bucket: &str, opts: &DeleteBucketOptions) -> Result<()> {
-        let mut futures = Vec::with_capacity(self.clients.len());
-        for cli in self.clients.iter() {
-            futures.push(cli.delete_bucket(bucket, opts));
-        }
+    pub fn delete_bucket<'a>(&'a self, bucket: &'a str, opts: &'a DeleteBucketOptions) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.clients.len());
+            for cli in self.clients.iter() {
+                futures.push(cli.delete_bucket(bucket, opts));
+            }
 
-        let mut errors = vec![None; self.clients.len()];
+            let mut errors = vec![None; self.clients.len()];
 
-        let results = join_all(futures).await;
+            let results = join_all(futures).await;
 
-        for (i, result) in results.into_iter().enumerate() {
-            match result {
-                Ok(_) => {
-                    errors[i] = None;
-                }
-                Err(e) => {
-                    errors[i] = Some(e);
+            for (i, result) in results.into_iter().enumerate() {
+                match result {
+                    Ok(_) => {
+                        errors[i] = None;
+                    }
+                    Err(e) => {
+                        errors[i] = Some(e);
+                    }
                 }
             }
-        }
 
-        for i in 0..self.pools_count {
-            let per_pool_errs = pool_participant_errors(&self.clients, &errors, i);
-            if let Some(err) = reduce_pool_write_quorum_errs(&per_pool_errs) {
+            for i in 0..self.pools_count {
+                let per_pool_errs = pool_participant_errors(&self.clients, &errors, i);
+                if let Some(err) = reduce_pool_write_quorum_errs(&per_pool_errs) {
+                    if !Error::is_err_object_not_found(&err) && !opts.no_recreate {
+                        let make_bucket_opts = MakeBucketOptions::default();
+                        let mut rollback_futures = Vec::new();
+                        for (client, delete_err) in self.clients.iter().zip(errors.iter()) {
+                            if delete_err.is_none() {
+                                rollback_futures.push(client.make_bucket(bucket, &make_bucket_opts));
+                            }
+                        }
+                        for rollback_result in join_all(rollback_futures).await {
+                            if let Err(rollback_err) = rollback_result {
+                                warn!("delete_bucket rollback make_bucket failed: {rollback_err}");
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+
+            if self.pools_count == 0
+                && let Some(err) = reduce_write_quorum_errs(&errors, BUCKET_OP_IGNORED_ERRS, (errors.len() / 2) + 1)
+            {
                 if !Error::is_err_object_not_found(&err) && !opts.no_recreate {
                     let make_bucket_opts = MakeBucketOptions::default();
                     let mut rollback_futures = Vec::new();
@@ -695,64 +737,46 @@ impl S3PeerSys {
                 }
                 return Err(err);
             }
-        }
 
-        if self.pools_count == 0
-            && let Some(err) = reduce_write_quorum_errs(&errors, BUCKET_OP_IGNORED_ERRS, (errors.len() / 2) + 1)
-        {
-            if !Error::is_err_object_not_found(&err) && !opts.no_recreate {
-                let make_bucket_opts = MakeBucketOptions::default();
-                let mut rollback_futures = Vec::new();
-                for (client, delete_err) in self.clients.iter().zip(errors.iter()) {
-                    if delete_err.is_none() {
-                        rollback_futures.push(client.make_bucket(bucket, &make_bucket_opts));
-                    }
-                }
-                for rollback_result in join_all(rollback_futures).await {
-                    if let Err(rollback_err) = rollback_result {
-                        warn!("delete_bucket rollback make_bucket failed: {rollback_err}");
-                    }
-                }
-            }
-            return Err(err);
-        }
-
-        Ok(())
+            Ok(())
+        })
     }
-    pub async fn get_bucket_info(&self, bucket: &str, opts: &BucketOptions) -> Result<BucketInfo> {
-        let mut futures = Vec::with_capacity(self.clients.len());
-        for cli in self.clients.iter() {
-            futures.push(cli.get_bucket_info(bucket, opts));
-        }
+    pub fn get_bucket_info<'a>(&'a self, bucket: &'a str, opts: &'a BucketOptions) -> BoxFuture<'a, Result<BucketInfo>> {
+        Box::pin(async move {
+            let mut futures = Vec::with_capacity(self.clients.len());
+            for cli in self.clients.iter() {
+                futures.push(cli.get_bucket_info(bucket, opts));
+            }
 
-        let mut ress = vec![None; self.clients.len()];
-        let mut errors = vec![None; self.clients.len()];
+            let mut ress = vec![None; self.clients.len()];
+            let mut errors = vec![None; self.clients.len()];
 
-        let results = join_all(futures).await;
-        for (i, result) in results.into_iter().enumerate() {
-            match result {
-                Ok(res) => {
-                    ress[i] = Some(res);
-                    errors[i] = None;
-                }
-                Err(e) => {
-                    ress[i] = None;
-                    errors[i] = Some(e);
+            let results = join_all(futures).await;
+            for (i, result) in results.into_iter().enumerate() {
+                match result {
+                    Ok(res) => {
+                        ress[i] = Some(res);
+                        errors[i] = None;
+                    }
+                    Err(e) => {
+                        ress[i] = None;
+                        errors[i] = Some(e);
+                    }
                 }
             }
-        }
 
-        for i in 0..self.pools_count {
-            let per_pool_errs = pool_participant_errors(&self.clients, &errors, i);
-            if let Some(pool_err) = reduce_pool_write_quorum_errs(&per_pool_errs) {
-                return Err(pool_err);
+            for i in 0..self.pools_count {
+                let per_pool_errs = pool_participant_errors(&self.clients, &errors, i);
+                if let Some(pool_err) = reduce_pool_write_quorum_errs(&per_pool_errs) {
+                    return Err(pool_err);
+                }
             }
-        }
 
-        ress.into_iter()
-            .filter(|op| op.is_some())
-            .find_map(|op| op)
-            .ok_or(Error::VolumeNotFound)
+            ress.into_iter()
+                .filter(|op| op.is_some())
+                .find_map(|op| op)
+                .ok_or(Error::VolumeNotFound)
+        })
     }
 
     pub fn get_pools(&self) -> Option<Vec<usize>> {
@@ -796,55 +820,59 @@ impl LocalPeerS3Client {
         }
     }
 
-    async fn local_disks_for_pools(&self) -> Vec<DiskStore> {
-        #[cfg(test)]
-        let local_disks = if let Some(local_disks) = self.local_disks.as_ref() {
-            local_disks.clone()
-        } else {
-            runtime_sources::local_disks_in(&self.instance_ctx).await
-        };
-        #[cfg(not(test))]
-        let local_disks = runtime_sources::local_disks_in(&self.instance_ctx).await;
-        let Some(pools) = self.pools.as_ref() else {
-            return local_disks;
-        };
+    fn local_disks_for_pools(&self) -> BoxFuture<'_, Vec<DiskStore>> {
+        Box::pin(async move {
+            #[cfg(test)]
+            let local_disks = if let Some(local_disks) = self.local_disks.as_ref() {
+                local_disks.clone()
+            } else {
+                runtime_sources::local_disks_in(&self.instance_ctx).await
+            };
+            #[cfg(not(test))]
+            let local_disks = runtime_sources::local_disks_in(&self.instance_ctx).await;
+            let Some(pools) = self.pools.as_ref() else {
+                return local_disks;
+            };
 
-        local_disks
-            .into_iter()
-            .filter(|disk| usize::try_from(disk.endpoint().pool_idx).is_ok_and(|pool_idx| pools.contains(&pool_idx)))
-            .collect()
+            local_disks
+                .into_iter()
+                .filter(|disk| usize::try_from(disk.endpoint().pool_idx).is_ok_and(|pool_idx| pools.contains(&pool_idx)))
+                .collect()
+        })
     }
 
-    async fn heal_bucket_with_fence_inner(
-        &self,
-        bucket: &str,
-        opts: &HealOpts,
-        fenced_pools: &[usize],
+    fn heal_bucket_with_fence_inner<'a>(
+        &'a self,
+        bucket: &'a str,
+        opts: &'a HealOpts,
+        fenced_pools: &'a [usize],
         movement_guard_held: bool,
-    ) -> Result<HealResultItem> {
-        let disks = self.local_disks_for_pools().await.into_iter().map(Some).collect();
-        let store = crate::store::bucket_heal_scope(bucket)
-            .map(|scope| scope.store.clone())
-            .or_else(runtime_sources::object_store_handle)
-            .filter(|store| Arc::ptr_eq(&store.ctx, &self.instance_ctx));
-        #[cfg(not(test))]
-        if store.is_none() {
-            return Err(Error::other("bucket heal refused: pool metadata is unavailable for this instance"));
-        }
-        let movement_gate = store.as_ref().map(|store| store.ctx.data_movement_operation_gate());
-        let movement_guard = try_acquire_bucket_heal_movement_guard(movement_gate.as_ref(), movement_guard_held)?;
-        let save_guard = acquire_bucket_heal_write_guard(store.as_ref().map(|store| &store.pool_meta_save_gate)).await?;
-        let result = heal_bucket_local_on_disks_with_pool_meta(
-            bucket,
-            opts,
-            disks,
-            store.as_ref().map(|store| &store.pool_meta),
-            fenced_pools,
-        )
-        .await;
-        drop(save_guard);
-        drop(movement_guard);
-        result
+    ) -> BoxFuture<'a, Result<HealResultItem>> {
+        Box::pin(async move {
+            let disks = self.local_disks_for_pools().await.into_iter().map(Some).collect();
+            let store = crate::store::bucket_heal_scope(bucket)
+                .map(|scope| scope.store.clone())
+                .or_else(runtime_sources::object_store_handle)
+                .filter(|store| Arc::ptr_eq(&store.ctx, &self.instance_ctx));
+            #[cfg(not(test))]
+            if store.is_none() {
+                return Err(Error::other("bucket heal refused: pool metadata is unavailable for this instance"));
+            }
+            let movement_gate = store.as_ref().map(|store| store.ctx.data_movement_operation_gate());
+            let movement_guard = try_acquire_bucket_heal_movement_guard(movement_gate.as_ref(), movement_guard_held)?;
+            let save_guard = acquire_bucket_heal_write_guard(store.as_ref().map(|store| &store.pool_meta_save_gate)).await?;
+            let result = heal_bucket_local_on_disks_with_pool_meta(
+                bucket,
+                opts,
+                disks,
+                store.as_ref().map(|store| &store.pool_meta),
+                fenced_pools,
+            )
+            .await;
+            drop(save_guard);
+            drop(movement_guard);
+            result
+        })
     }
 }
 
@@ -866,17 +894,19 @@ fn try_acquire_bucket_heal_movement_guard<'a>(
     gate.try_read().map(Some).map_err(|_| Error::TooManyOpenFiles)
 }
 
-async fn acquire_bucket_heal_write_guard<'a>(
+fn acquire_bucket_heal_write_guard<'a>(
     gate: Option<&'a PoolMetaSaveGate>,
-) -> Result<Option<PoolMetaSaveGateWriteGuard<'a>>> {
-    let Some(gate) = gate else {
-        return Ok(None);
-    };
-    let guard = gate.write().await;
-    guard
-        .ensure_write_safe("bucket heal cannot run while pool metadata requires recovery")
-        .map_err(|e| e.narrow_to_disk().unwrap_or_else(Error::other))?;
-    Ok(Some(guard))
+) -> BoxFuture<'a, Result<Option<PoolMetaSaveGateWriteGuard<'a>>>> {
+    Box::pin(async move {
+        let Some(gate) = gate else {
+            return Ok(None);
+        };
+        let guard = gate.write().await;
+        guard
+            .ensure_write_safe("bucket heal cannot run while pool metadata requires recovery")
+            .map_err(|e| e.narrow_to_disk().unwrap_or_else(Error::other))?;
+        Ok(Some(guard))
+    })
 }
 
 #[async_trait]
@@ -1181,10 +1211,12 @@ impl RemotePeerS3Client {
         client
     }
 
-    pub async fn get_client(&self) -> Result<NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>> {
-        node_service_time_out_client(&self.addr, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
-            .await
-            .map_err(|err| Error::RemoteClientUnavailable(err.to_string()))
+    pub fn get_client(&self) -> BoxFuture<'_, Result<AuthenticatedNodeClient>> {
+        Box::pin(async move {
+            node_service_time_out_client(&self.addr, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
+                .await
+                .map_err(|err| Error::RemoteClientUnavailable(err.to_string()))
+        })
     }
 
     /// Start health monitoring for the remote peer
@@ -1199,147 +1231,166 @@ impl RemotePeerS3Client {
     }
 
     /// Monitor remote peer health periodically
-    async fn monitor_remote_peer_health(addr: String, health: Arc<DiskHealthTracker>, cancel_token: CancellationToken) {
-        let mut interval = time::interval(get_drive_active_check_interval());
+    fn monitor_remote_peer_health(
+        addr: String,
+        health: Arc<DiskHealthTracker>,
+        cancel_token: CancellationToken,
+    ) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            let mut interval = time::interval(get_drive_active_check_interval());
 
-        loop {
-            tokio::select! {
-                _ = cancel_token.cancelled() => {
-                    debug!("Health monitoring cancelled for remote peer: {}", addr);
-                    return;
-                }
-                _ = interval.tick() => {
-                    if cancel_token.is_cancelled() {
+            loop {
+                tokio::select! {
+                    _ = cancel_token.cancelled() => {
+                        debug!("Health monitoring cancelled for remote peer: {}", addr);
                         return;
                     }
+                    _ = interval.tick() => {
+                        if cancel_token.is_cancelled() {
+                            return;
+                        }
 
-                    // Skip health check if peer is already marked as faulty
-                    if health.is_faulty() {
-                        continue;
-                    }
+                        // Skip health check if peer is already marked as faulty
+                        if health.is_faulty() {
+                            continue;
+                        }
 
-                    // Perform basic connectivity check
-                    if Self::perform_connectivity_check(&addr).await.is_err() && health.swap_ok_to_faulty() {
-                        warn!("Remote peer health check failed for {}: marking as faulty", addr);
+                        // Perform basic connectivity check
+                        if Self::perform_connectivity_check(&addr).await.is_err() && health.swap_ok_to_faulty() {
+                            warn!("Remote peer health check failed for {}: marking as faulty", addr);
 
-                        // Start recovery monitoring
-                        let health_clone = Arc::clone(&health);
-                        let addr_clone = addr.clone();
-                        let cancel_clone = cancel_token.clone();
-                        let span = Self::recovery_monitor_span(&addr_clone);
+                            // Start recovery monitoring
+                            let health_clone = Arc::clone(&health);
+                            let addr_clone = addr.clone();
+                            let cancel_clone = cancel_token.clone();
+                            let span = Self::recovery_monitor_span(&addr_clone);
 
-                        super::spawn_background_monitor(span, async move {
-                            Self::monitor_remote_peer_recovery(addr_clone, health_clone, cancel_clone).await;
-                        });
+                            super::spawn_background_monitor(span, async move {
+                                Self::monitor_remote_peer_recovery(addr_clone, health_clone, cancel_clone).await;
+                            });
+                        }
                     }
                 }
             }
-        }
+        })
     }
 
     /// Monitor remote peer recovery and mark as healthy when recovered
-    async fn monitor_remote_peer_recovery(addr: String, health: Arc<DiskHealthTracker>, cancel_token: CancellationToken) {
-        let mut interval = time::interval(Duration::from_secs(5)); // Check every 5 seconds
+    fn monitor_remote_peer_recovery(
+        addr: String,
+        health: Arc<DiskHealthTracker>,
+        cancel_token: CancellationToken,
+    ) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            let mut interval = time::interval(Duration::from_secs(5)); // Check every 5 seconds
 
-        loop {
-            tokio::select! {
-                _ = cancel_token.cancelled() => {
-                    return;
-                }
-                _ = interval.tick() => {
-                    if Self::perform_connectivity_check(&addr).await.is_ok() {
-                        info!("Remote peer recovered: {}", addr);
-                        health.set_ok();
+            loop {
+                tokio::select! {
+                    _ = cancel_token.cancelled() => {
                         return;
+                    }
+                    _ = interval.tick() => {
+                        if Self::perform_connectivity_check(&addr).await.is_ok() {
+                            info!("Remote peer recovered: {}", addr);
+                            health.set_ok();
+                            return;
+                        }
                     }
                 }
             }
-        }
+        })
     }
 
     /// Perform basic connectivity check for remote peer
-    async fn perform_connectivity_check(addr: &str) -> Result<()> {
-        use tokio::time::timeout;
+    fn perform_connectivity_check(addr: &str) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            use tokio::time::timeout;
 
-        let url = url::Url::parse(addr).map_err(|e| Error::other(format!("Invalid URL: {e}")))?;
+            let url = url::Url::parse(addr).map_err(|e| Error::other(format!("Invalid URL: {e}")))?;
 
-        let Some(host) = url.host_str() else {
-            return Err(Error::other("No host in URL".to_string()));
-        };
+            let Some(host) = url.host_str() else {
+                return Err(Error::other("No host in URL".to_string()));
+            };
 
-        let port = url.port_or_known_default().unwrap_or(80);
-        // URL host strings retain IPv6 brackets; the tuple resolver expects the bare address.
-        let connect_host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
+            let port = url.port_or_known_default().unwrap_or(80);
+            // URL host strings retain IPv6 brackets; the tuple resolver expects the bare address.
+            let connect_host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
 
-        // Try to establish TCP connection
-        match timeout(get_drive_active_check_timeout(), TcpStream::connect((connect_host, port))).await {
-            Ok(Ok(_)) => Ok(()),
-            _ => Err(Error::other(format!("Cannot connect to {host}:{port}"))),
-        }
+            // Try to establish TCP connection
+            match timeout(get_drive_active_check_timeout(), TcpStream::connect((connect_host, port))).await {
+                Ok(Ok(_)) => Ok(()),
+                _ => Err(Error::other(format!("Cannot connect to {host}:{port}"))),
+            }
+        })
     }
 
     /// Execute operation with timeout and health tracking
-    async fn execute_with_timeout<T, F, Fut>(&self, operation: F, timeout_duration: Duration) -> Result<T>
+    fn execute_with_timeout<'a, T, F, Fut>(&'a self, operation: F, timeout_duration: Duration) -> BoxFuture<'a, Result<T>>
     where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<T>>,
+        T: Send + 'a,
+        F: FnOnce() -> Fut + Send + 'a,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'a,
     {
-        // Check if peer is faulty
-        if self.health.is_faulty() {
-            return Err(DiskError::FaultyDisk);
-        }
-
-        // Record operation start
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as i64;
-        self.health.last_started.store(now, std::sync::atomic::Ordering::Relaxed);
-        self.health.increment_waiting();
-
-        // Execute operation with timeout
-        let result = time::timeout(timeout_duration, operation()).await;
-
-        match result {
-            Ok(operation_result) => {
-                // Log success and decrement waiting counter
-                if operation_result.is_ok() {
-                    self.health.log_success();
-                }
-                self.health.decrement_waiting();
-                if let Err(err) = &operation_result
-                    && is_network_like_disk_error(err)
-                {
-                    self.mark_faulty_and_start_recovery("operation_network_error").await;
-                }
-                operation_result
+        Box::pin(async move {
+            // Check if peer is faulty
+            if self.health.is_faulty() {
+                return Err(DiskError::FaultyDisk);
             }
-            Err(_) => {
-                // Timeout occurred, mark peer as potentially faulty
-                self.health.decrement_waiting();
-                self.mark_faulty_and_start_recovery("operation_timeout").await;
-                warn!("Remote peer operation timeout after {:?}", timeout_duration);
-                Err(Error::other(format!("Remote peer operation timeout after {timeout_duration:?}")))
+
+            // Record operation start
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as i64;
+            self.health.last_started.store(now, std::sync::atomic::Ordering::Relaxed);
+            self.health.increment_waiting();
+
+            // Execute operation with timeout
+            let result = time::timeout(timeout_duration, operation()).await;
+
+            match result {
+                Ok(operation_result) => {
+                    // Log success and decrement waiting counter
+                    if operation_result.is_ok() {
+                        self.health.log_success();
+                    }
+                    self.health.decrement_waiting();
+                    if let Err(err) = &operation_result
+                        && is_network_like_disk_error(err)
+                    {
+                        self.mark_faulty_and_start_recovery("operation_network_error").await;
+                    }
+                    operation_result
+                }
+                Err(_) => {
+                    // Timeout occurred, mark peer as potentially faulty
+                    self.health.decrement_waiting();
+                    self.mark_faulty_and_start_recovery("operation_timeout").await;
+                    warn!("Remote peer operation timeout after {:?}", timeout_duration);
+                    Err(Error::other(format!("Remote peer operation timeout after {timeout_duration:?}")))
+                }
             }
-        }
+        })
     }
 
-    async fn mark_faulty_and_start_recovery(&self, reason: &'static str) {
-        if self.health.swap_ok_to_faulty() {
-            warn!(
-                addr = %self.addr,
-                reason,
-                "Remote peer marked faulty after network failure"
-            );
+    fn mark_faulty_and_start_recovery<'a>(&'a self, reason: &'static str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if self.health.swap_ok_to_faulty() {
+                warn!(
+                    addr = %self.addr,
+                    reason,
+                    "Remote peer marked faulty after network failure"
+                );
 
-            let health = Arc::clone(&self.health);
-            let cancel_token = self.cancel_token.clone();
-            let addr = self.addr.clone();
-            let span = Self::recovery_monitor_span(&addr);
-            super::spawn_background_monitor(span, async move {
-                Self::monitor_remote_peer_recovery(addr, health, cancel_token).await;
-            });
-        }
+                let health = Arc::clone(&self.health);
+                let cancel_token = self.cancel_token.clone();
+                let addr = self.addr.clone();
+                let span = Self::recovery_monitor_span(&addr);
+                super::spawn_background_monitor(span, async move {
+                    Self::monitor_remote_peer_recovery(addr, health, cancel_token).await;
+                });
+            }
+        })
     }
 }
 
@@ -1498,25 +1549,29 @@ impl PeerS3Client for RemotePeerS3Client {
     dead_code,
     reason = "local bucket-heal path reached only by this file's tests (backlog#1823)"
 )]
-pub async fn heal_bucket_local(bucket: &str, opts: &HealOpts) -> Result<HealResultItem> {
-    let disks = clone_drives().await;
-    heal_bucket_local_on_disks(bucket, opts, disks).await
+pub fn heal_bucket_local<'a>(bucket: &'a str, opts: &'a HealOpts) -> BoxFuture<'a, Result<HealResultItem>> {
+    Box::pin(async move {
+        let disks = clone_drives().await;
+        heal_bucket_local_on_disks(bucket, opts, disks).await
+    })
 }
 
-pub(crate) async fn heal_bucket_local_on_disks(
-    bucket: &str,
-    opts: &HealOpts,
+pub(crate) fn heal_bucket_local_on_disks<'a>(
+    bucket: &'a str,
+    opts: &'a HealOpts,
     disks: Vec<Option<DiskStore>>,
-) -> Result<HealResultItem> {
-    if let Some(store) = runtime_sources::object_store_handle() {
-        return heal_bucket_local_on_disks_with_pool_meta(bucket, opts, disks, Some(&store.pool_meta), &[]).await;
-    }
+) -> BoxFuture<'a, Result<HealResultItem>> {
+    Box::pin(async move {
+        if let Some(store) = runtime_sources::object_store_handle() {
+            return heal_bucket_local_on_disks_with_pool_meta(bucket, opts, disks, Some(&store.pool_meta), &[]).await;
+        }
 
-    #[cfg(test)]
-    return heal_bucket_local_on_disks_with_pool_meta(bucket, opts, disks, None, &[]).await;
+        #[cfg(test)]
+        return heal_bucket_local_on_disks_with_pool_meta(bucket, opts, disks, None, &[]).await;
 
-    #[cfg(not(test))]
-    Err(Error::other("bucket heal refused: pool metadata is unavailable"))
+        #[cfg(not(test))]
+        Err(Error::other("bucket heal refused: pool metadata is unavailable"))
+    })
 }
 
 fn disk_pool_index(disk: &DiskStore) -> Result<usize> {
@@ -1536,164 +1591,304 @@ fn heal_bucket_fence_detail(fenced_pools: &BTreeSet<usize>) -> Option<String> {
     Some(format!("skipped: bucket-volume heal fenced on decommission-suspended pool(s): {pools}"))
 }
 
-async fn snapshot_heal_bucket_fence(
-    disks: &[Option<DiskStore>],
-    pool_meta: Option<&RwLock<PoolMeta>>,
-    dispatch_fenced_pools: &[usize],
-) -> Result<(Vec<bool>, BTreeSet<usize>)> {
-    let mut fenced_disks = vec![false; disks.len()];
-    let mut fenced_pools = dispatch_fenced_pools.iter().copied().collect::<BTreeSet<_>>();
-    let pool_meta = match pool_meta {
-        Some(pool_meta) => Some(pool_meta.read().await),
-        None => None,
-    };
-    if let Some(pool_meta) = pool_meta.as_ref()
-        && let Some(pool_idx) = fenced_pools.iter().find(|pool_idx| **pool_idx >= pool_meta.pools.len())
-    {
-        return Err(Error::other(format!(
-            "bucket-heal dispatch fence pool index {pool_idx} is absent from {} pool metadata entries",
-            pool_meta.pools.len()
-        )));
-    }
+fn snapshot_heal_bucket_fence<'a>(
+    disks: &'a [Option<DiskStore>],
+    pool_meta: Option<&'a RwLock<PoolMeta>>,
+    dispatch_fenced_pools: &'a [usize],
+) -> BoxFuture<'a, Result<(Vec<bool>, BTreeSet<usize>)>> {
+    Box::pin(async move {
+        let mut fenced_disks = vec![false; disks.len()];
+        let mut fenced_pools = dispatch_fenced_pools.iter().copied().collect::<BTreeSet<_>>();
+        let pool_meta = match pool_meta {
+            Some(pool_meta) => Some(pool_meta.read().await),
+            None => None,
+        };
+        if let Some(pool_meta) = pool_meta.as_ref()
+            && let Some(pool_idx) = fenced_pools.iter().find(|pool_idx| **pool_idx >= pool_meta.pools.len())
+        {
+            return Err(Error::other(format!(
+                "bucket-heal dispatch fence pool index {pool_idx} is absent from {} pool metadata entries",
+                pool_meta.pools.len()
+            )));
+        }
 
-    for (disk_index, disk) in disks.iter().enumerate() {
-        let Some(disk) = disk else {
-            continue;
+        for (disk_index, disk) in disks.iter().enumerate() {
+            let Some(disk) = disk else {
+                continue;
+            };
+            let pool_idx = disk_pool_index(disk)?;
+            if let Some(pool_meta) = pool_meta.as_ref() {
+                if pool_idx >= pool_meta.pools.len() {
+                    return Err(Error::other(format!(
+                        "bucket-heal pool index {pool_idx} is absent from {} pool metadata entries",
+                        pool_meta.pools.len()
+                    )));
+                }
+                if pool_meta.is_suspended(pool_idx) {
+                    fenced_pools.insert(pool_idx);
+                }
+            }
+            if fenced_pools.contains(&pool_idx) {
+                fenced_disks[disk_index] = true;
+            }
+        }
+        Ok((fenced_disks, fenced_pools))
+    })
+}
+
+fn run_heal_bucket_volume_mutation<'a, F, Fut>(
+    disk: &'a DiskStore,
+    pool_meta: Option<&'a RwLock<PoolMeta>>,
+    operation: F,
+) -> BoxFuture<'a, Result<Option<usize>>>
+where
+    F: FnOnce() -> Fut + Send + 'a,
+    Fut: std::future::Future<Output = Result<()>> + Send + 'a,
+{
+    Box::pin(async move {
+        let Some(pool_meta) = pool_meta else {
+            operation().await?;
+            return Ok(None);
         };
         let pool_idx = disk_pool_index(disk)?;
-        if let Some(pool_meta) = pool_meta.as_ref() {
-            if pool_idx >= pool_meta.pools.len() {
-                return Err(Error::other(format!(
-                    "bucket-heal pool index {pool_idx} is absent from {} pool metadata entries",
-                    pool_meta.pools.len()
-                )));
-            }
-            if pool_meta.is_suspended(pool_idx) {
-                fenced_pools.insert(pool_idx);
-            }
+        let pool_meta = pool_meta.read().await;
+        if pool_idx >= pool_meta.pools.len() {
+            return Err(Error::other(format!(
+                "bucket-heal pool index {pool_idx} is absent from {} pool metadata entries",
+                pool_meta.pools.len()
+            )));
         }
-        if fenced_pools.contains(&pool_idx) {
-            fenced_disks[disk_index] = true;
+        if pool_meta.is_suspended(pool_idx) {
+            return Ok(Some(pool_idx));
         }
-    }
-    Ok((fenced_disks, fenced_pools))
-}
 
-async fn run_heal_bucket_volume_mutation<F, Fut>(
-    disk: &DiskStore,
-    pool_meta: Option<&RwLock<PoolMeta>>,
-    operation: F,
-) -> Result<Option<usize>>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<()>>,
-{
-    let Some(pool_meta) = pool_meta else {
+        // Keep the metadata read guard through the disk mutation so a decommission
+        // transition cannot pass between this state check and the destructive action.
         operation().await?;
-        return Ok(None);
-    };
-    let pool_idx = disk_pool_index(disk)?;
-    let pool_meta = pool_meta.read().await;
-    if pool_idx >= pool_meta.pools.len() {
-        return Err(Error::other(format!(
-            "bucket-heal pool index {pool_idx} is absent from {} pool metadata entries",
-            pool_meta.pools.len()
-        )));
-    }
-    if pool_meta.is_suspended(pool_idx) {
-        return Ok(Some(pool_idx));
-    }
-
-    // Keep the metadata read guard through the disk mutation so a decommission
-    // transition cannot pass between this state check and the destructive action.
-    operation().await?;
-    Ok(None)
+        Ok(None)
+    })
 }
 
-async fn heal_bucket_local_on_disks_with_pool_meta(
-    bucket: &str,
-    opts: &HealOpts,
+fn heal_bucket_local_on_disks_with_pool_meta<'a>(
+    bucket: &'a str,
+    opts: &'a HealOpts,
     disks: Vec<Option<DiskStore>>,
-    pool_meta: Option<&RwLock<PoolMeta>>,
-    dispatch_fenced_pools: &[usize],
-) -> Result<HealResultItem> {
-    if let Some(scope) = crate::store::bucket_heal_scope(bucket) {
-        scope.check()?;
-    }
-    let (fenced_disks, mut fenced_pool_idxs) = snapshot_heal_bucket_fence(&disks, pool_meta, dispatch_fenced_pools).await?;
-    let fenced_disks = Arc::new(fenced_disks);
-    let before_state = Arc::new(RwLock::new(vec![String::new(); disks.len()]));
-    let after_state = Arc::new(RwLock::new(vec![String::new(); disks.len()]));
+    pool_meta: Option<&'a RwLock<PoolMeta>>,
+    dispatch_fenced_pools: &'a [usize],
+) -> BoxFuture<'a, Result<HealResultItem>> {
+    Box::pin(async move {
+        if let Some(scope) = crate::store::bucket_heal_scope(bucket) {
+            scope.check()?;
+        }
+        let (fenced_disks, mut fenced_pool_idxs) = snapshot_heal_bucket_fence(&disks, pool_meta, dispatch_fenced_pools).await?;
+        let fenced_disks = Arc::new(fenced_disks);
+        let before_state = Arc::new(RwLock::new(vec![String::new(); disks.len()]));
+        let after_state = Arc::new(RwLock::new(vec![String::new(); disks.len()]));
 
-    let mut futures = Vec::new();
-    for (index, disk) in disks.iter().enumerate() {
-        let disk = disk.clone();
-        let bucket = bucket.to_string();
-        let bs_clone = before_state.clone();
-        let as_clone = after_state.clone();
-        let fenced_disks = fenced_disks.clone();
-        futures.push(async move {
-            if fenced_disks[index] {
-                let skipped = fenced_decommission_drive_state().to_string();
-                bs_clone.write().await[index] = skipped.clone();
-                as_clone.write().await[index] = skipped;
-                return None;
-            }
-            let disk = match disk {
-                Some(disk) => disk,
-                None => {
-                    bs_clone.write().await[index] = DriveState::Offline.to_string();
-                    as_clone.write().await[index] = DriveState::Offline.to_string();
-                    return Some(Error::DiskNotFound);
+        let mut futures = Vec::new();
+        for (index, disk) in disks.iter().enumerate() {
+            let disk = disk.clone();
+            let bucket = bucket.to_string();
+            let bs_clone = before_state.clone();
+            let as_clone = after_state.clone();
+            let fenced_disks = fenced_disks.clone();
+            futures.push(async move {
+                if fenced_disks[index] {
+                    let skipped = fenced_decommission_drive_state().to_string();
+                    bs_clone.write().await[index] = skipped.clone();
+                    as_clone.write().await[index] = skipped;
+                    return None;
                 }
-            };
-            bs_clone.write().await[index] = DriveState::Ok.to_string();
-            as_clone.write().await[index] = DriveState::Ok.to_string();
-
-            if bucket == RUSTFS_RESERVED_BUCKET {
-                return None;
-            }
-
-            match disk.stat_volume(&bucket).await {
-                Ok(_) => None,
-                Err(err) => match err {
-                    Error::DiskNotFound => {
+                let disk = match disk {
+                    Some(disk) => disk,
+                    None => {
                         bs_clone.write().await[index] = DriveState::Offline.to_string();
                         as_clone.write().await[index] = DriveState::Offline.to_string();
-                        Some(err)
+                        return Some(Error::DiskNotFound);
                     }
-                    Error::VolumeNotFound => {
-                        bs_clone.write().await[index] = DriveState::Missing.to_string();
-                        as_clone.write().await[index] = DriveState::Missing.to_string();
-                        Some(err)
-                    }
-                    _ => {
-                        bs_clone.write().await[index] = DriveState::Corrupt.to_string();
-                        as_clone.write().await[index] = DriveState::Corrupt.to_string();
-                        Some(err)
-                    }
-                },
+                };
+                bs_clone.write().await[index] = DriveState::Ok.to_string();
+                as_clone.write().await[index] = DriveState::Ok.to_string();
+
+                if bucket == RUSTFS_RESERVED_BUCKET {
+                    return None;
+                }
+
+                match disk.stat_volume(&bucket).await {
+                    Ok(_) => None,
+                    Err(err) => match err {
+                        Error::DiskNotFound => {
+                            bs_clone.write().await[index] = DriveState::Offline.to_string();
+                            as_clone.write().await[index] = DriveState::Offline.to_string();
+                            Some(err)
+                        }
+                        Error::VolumeNotFound => {
+                            bs_clone.write().await[index] = DriveState::Missing.to_string();
+                            as_clone.write().await[index] = DriveState::Missing.to_string();
+                            Some(err)
+                        }
+                        _ => {
+                            bs_clone.write().await[index] = DriveState::Corrupt.to_string();
+                            as_clone.write().await[index] = DriveState::Corrupt.to_string();
+                            Some(err)
+                        }
+                    },
+                }
+            });
+        }
+        let errs = join_all(futures).await;
+        let mut res = HealResultItem {
+            heal_item_type: HealItemType::Bucket.to_string(),
+            bucket: bucket.to_string(),
+            disk_count: disks.len(),
+            set_count: 0,
+            ..Default::default()
+        };
+
+        for (disk, state) in disks.iter().zip(before_state.read().await.iter()) {
+            res.before.drives.push(HealDriveInfo {
+                uuid: "".to_string(),
+                endpoint: disk.clone().map(|s| s.to_string()).unwrap_or_default(),
+                state: state.to_string(),
+            });
+        }
+
+        if opts.dry_run {
+            for (disk, state) in disks.iter().zip(after_state.read().await.iter()) {
+                res.after.drives.push(HealDriveInfo {
+                    uuid: "".to_string(),
+                    endpoint: disk.clone().map(|s| s.to_string()).unwrap_or_default(),
+                    state: state.to_string(),
+                });
             }
-        });
-    }
-    let errs = join_all(futures).await;
-    let mut res = HealResultItem {
-        heal_item_type: HealItemType::Bucket.to_string(),
-        bucket: bucket.to_string(),
-        disk_count: disks.len(),
-        set_count: 0,
-        ..Default::default()
-    };
+            if let Some(detail) = heal_bucket_fence_detail(&fenced_pool_idxs) {
+                res.detail = detail;
+            }
+            return Ok(res);
+        }
 
-    for (disk, state) in disks.iter().zip(before_state.read().await.iter()) {
-        res.before.drives.push(HealDriveInfo {
-            uuid: "".to_string(),
-            endpoint: disk.clone().map(|s| s.to_string()).unwrap_or_default(),
-            state: state.to_string(),
-        });
-    }
+        pause_before_heal_bucket_volume_mutation().await;
 
-    if opts.dry_run {
+        let mut operation_error = errs
+            .iter()
+            .filter_map(|err| match err {
+                Some(Error::VolumeNotFound) | None => None,
+                Some(err) => Some(err.clone()),
+            })
+            .next();
+
+        if opts.remove && !bucket.starts_with(disk::RUSTFS_META_BUCKET) && !is_all_buckets_not_found(&errs) {
+            let mut futures = Vec::new();
+            for (index, disk) in disks.iter().enumerate() {
+                if fenced_disks[index] || matches!(errs[index].as_ref(), Some(Error::DiskNotFound | Error::VolumeNotFound)) {
+                    continue;
+                }
+                let Some(disk) = disk.clone() else {
+                    continue;
+                };
+                let bucket = bucket.to_string();
+                let mutation_disk = disk.clone();
+                futures.push(async move {
+                    let result = run_heal_bucket_volume_mutation(&disk, pool_meta, || async move {
+                        if let Some(err) = injected_heal_bucket_operation_error(&bucket, index, HealBucketOperation::Delete) {
+                            return Err(err);
+                        }
+                        if let Some(scope) = crate::store::bucket_heal_scope(&bucket) {
+                            scope.check()?;
+                        }
+                        mutation_disk.delete_volume(&bucket, false).await
+                    })
+                    .await;
+                    (index, result)
+                });
+            }
+
+            for (index, result) in join_all(futures).await {
+                match result {
+                    Ok(None) | Err(Error::VolumeNotFound) => {
+                        after_state.write().await[index] = DriveState::Missing.to_string();
+                    }
+                    Ok(Some(pool_idx)) => {
+                        fenced_pool_idxs.insert(pool_idx);
+                        after_state.write().await[index] = fenced_decommission_drive_state().to_string();
+                    }
+                    Err(Error::VolumeNotEmpty) => {
+                        warn!(
+                            bucket,
+                            operation = "heal_bucket_delete_volume",
+                            result = "preserved_non_empty_bucket",
+                            "heal declined to remove non-empty bucket"
+                        );
+                        after_state.write().await[index] = DriveState::Ok.to_string();
+                    }
+                    Err(err) => {
+                        after_state.write().await[index] = match &err {
+                            Error::DiskNotFound => DriveState::Offline.to_string(),
+                            _ => DriveState::Corrupt.to_string(),
+                        };
+                        if operation_error.is_none() {
+                            operation_error = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !opts.remove {
+            let mut futures = Vec::new();
+            for (idx, disk) in disks.iter().enumerate() {
+                let disk = disk.clone();
+                let bucket = bucket.to_string();
+                let bs_clone = before_state.clone();
+                futures.push(async move {
+                    if bs_clone.read().await[idx] == DriveState::Missing.to_string() {
+                        let Some(disk) = disk else {
+                            return (idx, Err(Error::DiskNotFound));
+                        };
+                        let mutation_disk = disk.clone();
+                        let result = run_heal_bucket_volume_mutation(&disk, pool_meta, || async move {
+                            if let Some(err) = injected_heal_bucket_operation_error(&bucket, idx, HealBucketOperation::Make) {
+                                return Err(err);
+                            }
+                            if let Some(scope) = crate::store::bucket_heal_scope(&bucket) {
+                                scope.check()?;
+                            }
+                            match mutation_disk.make_volume(&bucket).await {
+                                Ok(()) | Err(Error::VolumeExists) => Ok(()),
+                                Err(err) => Err(err),
+                            }
+                        })
+                        .await;
+                        return (idx, result);
+                    }
+                    (idx, Ok(None))
+                });
+            }
+
+            for (index, result) in join_all(futures).await {
+                match result {
+                    Ok(None) => {
+                        if before_state.read().await[index] == DriveState::Missing.to_string() {
+                            after_state.write().await[index] = DriveState::Ok.to_string();
+                        }
+                    }
+                    Ok(Some(pool_idx)) => {
+                        fenced_pool_idxs.insert(pool_idx);
+                        after_state.write().await[index] = fenced_decommission_drive_state().to_string();
+                    }
+                    Err(err) => {
+                        after_state.write().await[index] = match &err {
+                            Error::DiskNotFound => DriveState::Offline.to_string(),
+                            _ => DriveState::Corrupt.to_string(),
+                        };
+                        if operation_error.is_none() {
+                            operation_error = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+
         for (disk, state) in disks.iter().zip(after_state.read().await.iter()) {
             res.after.drives.push(HealDriveInfo {
                 uuid: "".to_string(),
@@ -1701,158 +1896,24 @@ async fn heal_bucket_local_on_disks_with_pool_meta(
                 state: state.to_string(),
             });
         }
+
         if let Some(detail) = heal_bucket_fence_detail(&fenced_pool_idxs) {
             res.detail = detail;
         }
-        return Ok(res);
-    }
 
-    pause_before_heal_bucket_volume_mutation().await;
-
-    let mut operation_error = errs
-        .iter()
-        .filter_map(|err| match err {
-            Some(Error::VolumeNotFound) | None => None,
-            Some(err) => Some(err.clone()),
-        })
-        .next();
-
-    if opts.remove && !bucket.starts_with(disk::RUSTFS_META_BUCKET) && !is_all_buckets_not_found(&errs) {
-        let mut futures = Vec::new();
-        for (index, disk) in disks.iter().enumerate() {
-            if fenced_disks[index] || matches!(errs[index].as_ref(), Some(Error::DiskNotFound | Error::VolumeNotFound)) {
-                continue;
-            }
-            let Some(disk) = disk.clone() else {
-                continue;
-            };
-            let bucket = bucket.to_string();
-            let mutation_disk = disk.clone();
-            futures.push(async move {
-                let result = run_heal_bucket_volume_mutation(&disk, pool_meta, || async move {
-                    if let Some(err) = injected_heal_bucket_operation_error(&bucket, index, HealBucketOperation::Delete) {
-                        return Err(err);
-                    }
-                    if let Some(scope) = crate::store::bucket_heal_scope(&bucket) {
-                        scope.check()?;
-                    }
-                    mutation_disk.delete_volume(&bucket, false).await
-                })
-                .await;
-                (index, result)
-            });
+        match operation_error {
+            Some(err) => Err(err),
+            None => Ok(res),
         }
-
-        for (index, result) in join_all(futures).await {
-            match result {
-                Ok(None) | Err(Error::VolumeNotFound) => {
-                    after_state.write().await[index] = DriveState::Missing.to_string();
-                }
-                Ok(Some(pool_idx)) => {
-                    fenced_pool_idxs.insert(pool_idx);
-                    after_state.write().await[index] = fenced_decommission_drive_state().to_string();
-                }
-                Err(Error::VolumeNotEmpty) => {
-                    warn!(
-                        bucket,
-                        operation = "heal_bucket_delete_volume",
-                        result = "preserved_non_empty_bucket",
-                        "heal declined to remove non-empty bucket"
-                    );
-                    after_state.write().await[index] = DriveState::Ok.to_string();
-                }
-                Err(err) => {
-                    after_state.write().await[index] = match &err {
-                        Error::DiskNotFound => DriveState::Offline.to_string(),
-                        _ => DriveState::Corrupt.to_string(),
-                    };
-                    if operation_error.is_none() {
-                        operation_error = Some(err);
-                    }
-                }
-            }
-        }
-    }
-
-    if !opts.remove {
-        let mut futures = Vec::new();
-        for (idx, disk) in disks.iter().enumerate() {
-            let disk = disk.clone();
-            let bucket = bucket.to_string();
-            let bs_clone = before_state.clone();
-            futures.push(async move {
-                if bs_clone.read().await[idx] == DriveState::Missing.to_string() {
-                    let Some(disk) = disk else {
-                        return (idx, Err(Error::DiskNotFound));
-                    };
-                    let mutation_disk = disk.clone();
-                    let result = run_heal_bucket_volume_mutation(&disk, pool_meta, || async move {
-                        if let Some(err) = injected_heal_bucket_operation_error(&bucket, idx, HealBucketOperation::Make) {
-                            return Err(err);
-                        }
-                        if let Some(scope) = crate::store::bucket_heal_scope(&bucket) {
-                            scope.check()?;
-                        }
-                        match mutation_disk.make_volume(&bucket).await {
-                            Ok(()) | Err(Error::VolumeExists) => Ok(()),
-                            Err(err) => Err(err),
-                        }
-                    })
-                    .await;
-                    return (idx, result);
-                }
-                (idx, Ok(None))
-            });
-        }
-
-        for (index, result) in join_all(futures).await {
-            match result {
-                Ok(None) => {
-                    if before_state.read().await[index] == DriveState::Missing.to_string() {
-                        after_state.write().await[index] = DriveState::Ok.to_string();
-                    }
-                }
-                Ok(Some(pool_idx)) => {
-                    fenced_pool_idxs.insert(pool_idx);
-                    after_state.write().await[index] = fenced_decommission_drive_state().to_string();
-                }
-                Err(err) => {
-                    after_state.write().await[index] = match &err {
-                        Error::DiskNotFound => DriveState::Offline.to_string(),
-                        _ => DriveState::Corrupt.to_string(),
-                    };
-                    if operation_error.is_none() {
-                        operation_error = Some(err);
-                    }
-                }
-            }
-        }
-    }
-
-    for (disk, state) in disks.iter().zip(after_state.read().await.iter()) {
-        res.after.drives.push(HealDriveInfo {
-            uuid: "".to_string(),
-            endpoint: disk.clone().map(|s| s.to_string()).unwrap_or_default(),
-            state: state.to_string(),
-        });
-    }
-
-    if let Some(detail) = heal_bucket_fence_detail(&fenced_pool_idxs) {
-        res.detail = detail;
-    }
-
-    match operation_error {
-        Some(err) => Err(err),
-        None => Ok(res),
-    }
+    })
 }
 
 #[allow(
     dead_code,
     reason = "reached only through heal_bucket_local, which only tests call (backlog#1823)"
 )]
-async fn clone_drives() -> Vec<Option<DiskStore>> {
-    runtime_sources::local_disk_entries().await
+fn clone_drives() -> BoxFuture<'static, Vec<Option<DiskStore>>> {
+    Box::pin(async move { runtime_sources::local_disk_entries().await })
 }
 
 #[cfg(test)]

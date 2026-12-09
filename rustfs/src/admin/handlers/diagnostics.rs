@@ -32,7 +32,7 @@ use crate::admin::utils::owned_json_response;
 use crate::server::ADMIN_PREFIX;
 use crate::storage::storage_api::get_global_lock_clients;
 use bytes::Bytes;
-use futures::future::join_all;
+use futures::future::{BoxFuture, join_all};
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, Uri, header::CONTENT_LENGTH};
 use http_body_util::BodyExt;
@@ -146,22 +146,26 @@ pub fn register_diagnostics_route(r: &mut S3Router<AdminOperation>) -> std::io::
 
 /// The pre-check keeps these endpoints' historical `AccessDenied` missing-credentials
 /// response; the shared gate reports `InvalidRequest` "get cred failed".
-async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(AccessDenied, "Signature is required"));
-    }
+fn authorize(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(AccessDenied, "Signature is required"));
+        }
 
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
-    Ok(())
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+        Ok(())
+    })
 }
 
-async fn read_body(input: Body) -> S3Result<Vec<u8>> {
-    let mut input = input;
-    let body = input
-        .store_all_limited(rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE)
-        .await
-        .map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?;
-    Ok(body.to_vec())
+fn read_body(input: Body) -> BoxFuture<'static, S3Result<Vec<u8>>> {
+    Box::pin(async move {
+        let mut input = input;
+        let body = input
+            .store_all_limited(rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE)
+            .await
+            .map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?;
+        Ok(body.to_vec())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -375,45 +379,49 @@ fn build_top_locks_response(
     }
 }
 
-async fn collect_top_locks_with_clients(
+fn collect_top_locks_with_clients(
     limit: usize,
     manager: Arc<rustfs_lock::GlobalLockManager>,
     clients: Vec<Arc<dyn rustfs_lock::client::LockClient>>,
-) -> TopLocksResponse {
-    let Some(fast) = manager.as_fast_lock_manager() else {
-        return TopLocksResponse {
-            total: 0,
-            truncated: false,
-            locks: Vec::new(),
-            capability_note: Some(
-                "namespace lock subsystem is disabled (RUSTFS_LOCK_ENABLED=false); no locks are tracked".to_string(),
-            ),
+) -> BoxFuture<'static, TopLocksResponse> {
+    Box::pin(async move {
+        let Some(fast) = manager.as_fast_lock_manager() else {
+            return TopLocksResponse {
+                total: 0,
+                truncated: false,
+                locks: Vec::new(),
+                capability_note: Some(
+                    "namespace lock subsystem is disabled (RUSTFS_LOCK_ENABLED=false); no locks are tracked".to_string(),
+                ),
+            };
         };
-    };
 
-    let lease_infos = if clients.is_empty() {
-        Vec::new()
-    } else {
-        join_all(clients.iter().map(|client| client.list_lock_leases()))
-            .await
-            .into_iter()
-            .flatten()
-            .collect()
-    };
-    // Capture holders last so released or replaced lease guards fail the merge checks.
-    let fast_infos = fast.list_locks_with_holder_generations();
+        let lease_infos = if clients.is_empty() {
+            Vec::new()
+        } else {
+            join_all(clients.iter().map(|client| client.list_lock_leases()))
+                .await
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        // Capture holders last so released or replaced lease guards fail the merge checks.
+        let fast_infos = fast.list_locks_with_holder_generations();
 
-    build_top_locks_response(limit, SystemTime::now(), lease_infos, fast_infos)
+        build_top_locks_response(limit, SystemTime::now(), lease_infos, fast_infos)
+    })
 }
 
-async fn collect_top_locks(limit: usize) -> TopLocksResponse {
-    let _ = rustfs_lock::wait_for_pending_lock_releases(Duration::from_millis(250)).await;
-    let _ = rustfs_lock::client::local::reclaim_expired_local_guards().await;
-    let manager = get_global_lock_manager();
-    let clients = get_global_lock_clients()
-        .map(|clients| clients.values().cloned().collect())
-        .unwrap_or_default();
-    collect_top_locks_with_clients(limit, manager, clients).await
+fn collect_top_locks(limit: usize) -> BoxFuture<'static, TopLocksResponse> {
+    Box::pin(async move {
+        let _ = rustfs_lock::wait_for_pending_lock_releases(Duration::from_millis(250)).await;
+        let _ = rustfs_lock::client::local::reclaim_expired_local_guards().await;
+        let manager = get_global_lock_manager();
+        let clients = get_global_lock_clients()
+            .map(|clients| clients.values().cloned().collect())
+            .unwrap_or_default();
+        collect_top_locks_with_clients(limit, manager, clients).await
+    })
 }
 
 fn parse_top_locks_limit(uri: &Uri) -> usize {
@@ -602,101 +610,105 @@ struct HealthInfoResponse {
     unsupported_probes: Vec<&'static str>,
 }
 
-async fn collect_health_info() -> S3Result<HealthInfoResponse> {
-    use sysinfo::{Pid, System};
+fn collect_health_info() -> BoxFuture<'static, S3Result<HealthInfoResponse>> {
+    Box::pin(async move {
+        use sysinfo::{Pid, System};
 
-    let mut sys = System::new_all()
-        .map_err(|error| s3::error(S3ErrorCode::InternalError, format!("System information unavailable: {error}")))?;
-    sys.refresh_cpu_all();
-    // A second sample after a short interval yields meaningful CPU usage.
-    tokio::time::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL).await;
-    sys.refresh_cpu_all();
-    sys.refresh_memory();
+        let mut sys = System::new_all()
+            .map_err(|error| s3::error(S3ErrorCode::InternalError, format!("System information unavailable: {error}")))?;
+        sys.refresh_cpu_all();
+        // A second sample after a short interval yields meaningful CPU usage.
+        tokio::time::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL).await;
+        sys.refresh_cpu_all();
+        sys.refresh_memory();
 
-    let logical_cores = sys.cpus().len();
-    let cpu = HealthCpuInfo {
-        logical_cores,
-        brand: sys.cpus().first().map(|c| c.brand().to_string()).unwrap_or_default(),
-        frequency_mhz: sys.cpus().first().map(|c| c.frequency()).unwrap_or(0),
-        usage_percent: if logical_cores > 0 {
-            sys.cpus().iter().map(|c| c.usage() as f64).sum::<f64>() / logical_cores as f64
-        } else {
-            0.0
-        },
-    };
+        let logical_cores = sys.cpus().len();
+        let cpu = HealthCpuInfo {
+            logical_cores,
+            brand: sys.cpus().first().map(|c| c.brand().to_string()).unwrap_or_default(),
+            frequency_mhz: sys.cpus().first().map(|c| c.frequency()).unwrap_or(0),
+            usage_percent: if logical_cores > 0 {
+                sys.cpus().iter().map(|c| c.usage() as f64).sum::<f64>() / logical_cores as f64
+            } else {
+                0.0
+            },
+        };
 
-    let memory = HealthMemInfo {
-        total_bytes: sys.total_memory(),
-        used_bytes: sys.used_memory(),
-        available_bytes: sys.available_memory(),
-        total_swap_bytes: sys.total_swap(),
-        used_swap_bytes: sys.used_swap(),
-    };
+        let memory = HealthMemInfo {
+            total_bytes: sys.total_memory(),
+            used_bytes: sys.used_memory(),
+            available_bytes: sys.available_memory(),
+            total_swap_bytes: sys.total_swap(),
+            used_swap_bytes: sys.used_swap(),
+        };
 
-    let os = HealthOsInfo {
-        os: std::env::consts::OS.to_string(),
-        kernel_version: System::kernel_version().ok(),
-        os_version: System::long_os_version().ok(),
-        hostname: System::host_name().ok(),
-        arch: std::env::consts::ARCH.to_string(),
-        uptime_secs: System::uptime().unwrap_or_default(),
-    };
+        let os = HealthOsInfo {
+            os: std::env::consts::OS.to_string(),
+            kernel_version: System::kernel_version().ok(),
+            os_version: System::long_os_version().ok(),
+            hostname: System::host_name().ok(),
+            arch: std::env::consts::ARCH.to_string(),
+            uptime_secs: System::uptime().unwrap_or_default(),
+        };
 
-    let pid = std::process::id();
-    let process = sys
-        .process(Pid::from_u32(pid))
-        .map(|p| HealthProcInfo {
-            pid,
-            cpu_usage_percent: p.cpu_usage(),
-            memory_bytes: p.memory(),
+        let pid = std::process::id();
+        let process = sys
+            .process(Pid::from_u32(pid))
+            .map(|p| HealthProcInfo {
+                pid,
+                cpu_usage_percent: p.cpu_usage(),
+                memory_bytes: p.memory(),
+            })
+            .unwrap_or(HealthProcInfo {
+                pid,
+                cpu_usage_percent: 0.0,
+                memory_bytes: 0,
+            });
+
+        let drives = collect_drive_info().await;
+
+        Ok(HealthInfoResponse {
+            version: crate::version::get_version(),
+            deployment_id: crate::admin::runtime_sources::current_deployment_id(),
+            region: crate::admin::runtime_sources::current_region().map(|r| r.as_str().to_string()),
+            timestamp: system_time_to_rfc3339(SystemTime::now()),
+            cpu,
+            memory,
+            os,
+            process,
+            drives,
+            unsupported_probes: vec!["perf-net", "perf-drive-obd", "config-obd", "sys-services"],
         })
-        .unwrap_or(HealthProcInfo {
-            pid,
-            cpu_usage_percent: 0.0,
-            memory_bytes: 0,
-        });
-
-    let drives = collect_drive_info().await;
-
-    Ok(HealthInfoResponse {
-        version: crate::version::get_version(),
-        deployment_id: crate::admin::runtime_sources::current_deployment_id(),
-        region: crate::admin::runtime_sources::current_region().map(|r| r.as_str().to_string()),
-        timestamp: system_time_to_rfc3339(SystemTime::now()),
-        cpu,
-        memory,
-        os,
-        process,
-        drives,
-        unsupported_probes: vec!["perf-net", "perf-drive-obd", "config-obd", "sys-services"],
     })
 }
 
-async fn collect_drive_info() -> Vec<HealthDriveInfo> {
-    use crate::admin::runtime_sources::{DefaultAdminUsecase, default_admin_usecase};
-    let usecase: DefaultAdminUsecase = default_admin_usecase();
-    match usecase.execute_query_storage_info().await {
-        Ok(info) => info
-            .disks
-            .into_iter()
-            .map(|d| HealthDriveInfo {
-                endpoint: d.endpoint,
-                drive_path: d.drive_path,
-                state: d.state,
-                total_space: d.total_space,
-                used_space: d.used_space,
-                available_space: d.available_space,
-                read_throughput: d.read_throughput,
-                write_throughput: d.write_throughput,
-                read_latency: d.read_latency,
-                write_latency: d.write_latency,
-            })
-            .collect(),
-        Err(err) => {
-            warn!(error = %err, "healthinfo: storage info unavailable");
-            Vec::new()
+fn collect_drive_info() -> BoxFuture<'static, Vec<HealthDriveInfo>> {
+    Box::pin(async move {
+        use crate::admin::runtime_sources::{DefaultAdminUsecase, default_admin_usecase};
+        let usecase: DefaultAdminUsecase = default_admin_usecase();
+        match usecase.execute_query_storage_info().await {
+            Ok(info) => info
+                .disks
+                .into_iter()
+                .map(|d| HealthDriveInfo {
+                    endpoint: d.endpoint,
+                    drive_path: d.drive_path,
+                    state: d.state,
+                    total_space: d.total_space,
+                    used_space: d.used_space,
+                    available_space: d.available_space,
+                    read_throughput: d.read_throughput,
+                    write_throughput: d.write_throughput,
+                    read_latency: d.read_latency,
+                    write_latency: d.write_latency,
+                })
+                .collect(),
+            Err(err) => {
+                warn!(error = %err, "healthinfo: storage info unavailable");
+                Vec::new()
+            }
         }
-    }
+    })
 }
 
 pub struct HealthInfoHandler {}
@@ -857,42 +869,44 @@ struct SpeedtestResponse {
     duration_secs: Option<f64>,
 }
 
-async fn run_drive_speedtest() -> S3Result<SpeedtestResponse> {
-    use crate::admin::runtime_sources::default_admin_usecase;
-    let usecase = default_admin_usecase();
-    let info = usecase.execute_query_storage_info().await.map_err(S3Error::from)?;
+fn run_drive_speedtest() -> BoxFuture<'static, S3Result<SpeedtestResponse>> {
+    Box::pin(async move {
+        use crate::admin::runtime_sources::default_admin_usecase;
+        let usecase = default_admin_usecase();
+        let info = usecase.execute_query_storage_info().await.map_err(S3Error::from)?;
 
-    let mut drives = Vec::with_capacity(info.disks.len());
-    let mut agg_read = 0.0f64;
-    let mut agg_write = 0.0f64;
-    for d in info.disks {
-        agg_read += d.read_throughput;
-        agg_write += d.write_throughput;
-        drives.push(DriveSpeedtestEntry {
-            endpoint: d.endpoint,
-            drive_path: d.drive_path,
-            state: d.state,
-            read_throughput_bytes_per_sec: d.read_throughput,
-            write_throughput_bytes_per_sec: d.write_throughput,
-            read_latency_secs: d.read_latency,
-            write_latency_secs: d.write_latency,
-        });
-    }
+        let mut drives = Vec::with_capacity(info.disks.len());
+        let mut agg_read = 0.0f64;
+        let mut agg_write = 0.0f64;
+        for d in info.disks {
+            agg_read += d.read_throughput;
+            agg_write += d.write_throughput;
+            drives.push(DriveSpeedtestEntry {
+                endpoint: d.endpoint,
+                drive_path: d.drive_path,
+                state: d.state,
+                read_throughput_bytes_per_sec: d.read_throughput,
+                write_throughput_bytes_per_sec: d.write_throughput,
+                read_latency_secs: d.read_latency,
+                write_latency_secs: d.write_latency,
+            });
+        }
 
-    Ok(SpeedtestResponse {
-        kind: "drive",
-        measured: true,
-        capability_note: Some(
-            "drive throughput/latency is reported from live per-drive StorageInfo observations rather than a \
-             synthetic write/read benchmark"
-                .to_string(),
-        ),
-        aggregate_read_throughput_bytes_per_sec: Some(agg_read),
-        aggregate_write_throughput_bytes_per_sec: Some(agg_write),
-        drives,
-        peers: Vec::new(),
-        rx_bytes: None,
-        duration_secs: None,
+        Ok(SpeedtestResponse {
+            kind: "drive",
+            measured: true,
+            capability_note: Some(
+                "drive throughput/latency is reported from live per-drive StorageInfo observations rather than a \
+                 synthetic write/read benchmark"
+                    .to_string(),
+            ),
+            aggregate_read_throughput_bytes_per_sec: Some(agg_read),
+            aggregate_write_throughput_bytes_per_sec: Some(agg_write),
+            drives,
+            peers: Vec::new(),
+            rx_bytes: None,
+            duration_secs: None,
+        })
     })
 }
 
@@ -915,66 +929,68 @@ fn object_speedtest_unsupported() -> SpeedtestResponse {
     }
 }
 
-async fn run_network_speedtest() -> SpeedtestResponse {
-    use crate::storage::storage_api::ecstore_rpc::{NetworkPeerProbeClient, NetworkPeerProbeError};
+fn run_network_speedtest() -> BoxFuture<'static, SpeedtestResponse> {
+    Box::pin(async move {
+        use crate::storage::storage_api::ecstore_rpc::{NetworkPeerProbeClient, NetworkPeerProbeError};
 
-    let Some(endpoint_pools) = crate::runtime_sources::current_endpoints_handle() else {
-        return unavailable_network_speedtest("cluster topology is not initialized");
-    };
-    let client = NetworkPeerProbeClient::from_endpoint_pools(&endpoint_pools);
-    let targets = client.targets();
-    if targets.is_empty() {
-        return unavailable_network_speedtest("the current topology has no remote peers");
-    }
-    let peer_count = u64::try_from(targets.len()).unwrap_or(u64::MAX);
-    let traffic_bytes = NETWORK_PROBE_MAX_BYTES.checked_div(peer_count).unwrap_or(0);
-    if traffic_bytes == 0 {
-        return unavailable_network_speedtest("the current topology exceeds the probe traffic budget");
-    }
-    let Ok(_permit) = NETWORK_PROBE_ADMISSION.try_acquire() else {
-        return unavailable_network_speedtest("another inter-node network probe is already running");
-    };
-
-    let started = std::time::Instant::now();
-    let cancel = CancellationToken::new();
-    let mut peers = Vec::with_capacity(targets.len());
-    let mut transferred_bytes = 0_u64;
-    for target in targets {
-        let remaining = NETWORK_PROBE_MAX_DURATION.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            peers.push(network_speedtest_failure(target.alias, NetworkPeerProbeError::TimedOut, Duration::ZERO));
-            continue;
+        let Some(endpoint_pools) = crate::runtime_sources::current_endpoints_handle() else {
+            return unavailable_network_speedtest("cluster topology is not initialized");
+        };
+        let client = NetworkPeerProbeClient::from_endpoint_pools(&endpoint_pools);
+        let targets = client.targets();
+        if targets.is_empty() {
+            return unavailable_network_speedtest("the current topology has no remote peers");
         }
-        let peer_started = std::time::Instant::now();
-        match client.probe(&target.alias, traffic_bytes, remaining, &cancel).await {
-            Ok(measurement) => {
-                transferred_bytes = transferred_bytes.saturating_add(measurement.transferred_bytes);
-                peers.push(NetworkSpeedtestEntry {
-                    peer_alias: target.alias,
-                    outcome: "SUCCEEDED",
-                    reason: "COMPLETE",
-                    transferred_bytes: measurement.transferred_bytes,
-                    duration_secs: measurement.duration.as_secs_f64(),
-                    latency_micros: u64::try_from(measurement.latency.as_micros()).ok(),
-                });
+        let peer_count = u64::try_from(targets.len()).unwrap_or(u64::MAX);
+        let traffic_bytes = NETWORK_PROBE_MAX_BYTES.checked_div(peer_count).unwrap_or(0);
+        if traffic_bytes == 0 {
+            return unavailable_network_speedtest("the current topology exceeds the probe traffic budget");
+        }
+        let Ok(_permit) = NETWORK_PROBE_ADMISSION.try_acquire() else {
+            return unavailable_network_speedtest("another inter-node network probe is already running");
+        };
+
+        let started = std::time::Instant::now();
+        let cancel = CancellationToken::new();
+        let mut peers = Vec::with_capacity(targets.len());
+        let mut transferred_bytes = 0_u64;
+        for target in targets {
+            let remaining = NETWORK_PROBE_MAX_DURATION.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                peers.push(network_speedtest_failure(target.alias, NetworkPeerProbeError::TimedOut, Duration::ZERO));
+                continue;
             }
-            Err(error) => peers.push(network_speedtest_failure(target.alias, error, peer_started.elapsed())),
+            let peer_started = std::time::Instant::now();
+            match client.probe(&target.alias, traffic_bytes, remaining, &cancel).await {
+                Ok(measurement) => {
+                    transferred_bytes = transferred_bytes.saturating_add(measurement.transferred_bytes);
+                    peers.push(NetworkSpeedtestEntry {
+                        peer_alias: target.alias,
+                        outcome: "SUCCEEDED",
+                        reason: "COMPLETE",
+                        transferred_bytes: measurement.transferred_bytes,
+                        duration_secs: measurement.duration.as_secs_f64(),
+                        latency_micros: u64::try_from(measurement.latency.as_micros()).ok(),
+                    });
+                }
+                Err(error) => peers.push(network_speedtest_failure(target.alias, error, peer_started.elapsed())),
+            }
         }
-    }
-    let elapsed = started.elapsed().min(NETWORK_PROBE_MAX_DURATION);
-    let successful = peers.iter().filter(|peer| peer.outcome == "SUCCEEDED").count();
-    let throughput = (successful > 0 && !elapsed.is_zero()).then(|| transferred_bytes as f64 / elapsed.as_secs_f64());
-    SpeedtestResponse {
-        kind: "net",
-        measured: successful > 0,
-        capability_note: (successful != peers.len()).then(|| "one or more inter-node probes failed".to_string()),
-        aggregate_read_throughput_bytes_per_sec: None,
-        aggregate_write_throughput_bytes_per_sec: throughput,
-        drives: Vec::new(),
-        peers,
-        rx_bytes: None,
-        duration_secs: Some(elapsed.as_secs_f64()),
-    }
+        let elapsed = started.elapsed().min(NETWORK_PROBE_MAX_DURATION);
+        let successful = peers.iter().filter(|peer| peer.outcome == "SUCCEEDED").count();
+        let throughput = (successful > 0 && !elapsed.is_zero()).then(|| transferred_bytes as f64 / elapsed.as_secs_f64());
+        SpeedtestResponse {
+            kind: "net",
+            measured: successful > 0,
+            capability_note: (successful != peers.len()).then(|| "one or more inter-node probes failed".to_string()),
+            aggregate_read_throughput_bytes_per_sec: None,
+            aggregate_write_throughput_bytes_per_sec: throughput,
+            drives: Vec::new(),
+            peers,
+            rx_bytes: None,
+            duration_secs: Some(elapsed.as_secs_f64()),
+        }
+    })
 }
 
 fn unavailable_network_speedtest(reason: &str) -> SpeedtestResponse {
@@ -1101,38 +1117,40 @@ fn acquire_client_devnull_permit() -> S3Result<SemaphorePermit<'static>> {
     })
 }
 
-async fn drain_client_devnull(input: Body, max_bytes: u64, max_duration: Duration) -> S3Result<u64> {
-    tokio::time::timeout(max_duration, async move {
-        let mut input = input;
-        let mut total = 0u64;
-        while let Some(frame) = input.frame().await {
-            let frame = frame.map_err(|e| s3_error!(InvalidRequest, "failed to read devnull stream: {}", e))?;
-            let Ok(chunk) = frame.into_data() else {
-                continue;
-            };
-            let chunk_len = u64::try_from(chunk.len())
-                .map_err(|_| s3_error!(InternalError, "devnull stream chunk length exceeds supported range"))?;
-            total = total
-                .checked_add(chunk_len)
-                .ok_or_else(|| s3_error!(EntityTooLarge, "client devnull stream exceeds the configured byte limit"))?;
-            if total > max_bytes {
-                return Err(s3_error!(EntityTooLarge, "client devnull stream exceeds the {}-byte limit", max_bytes));
+fn drain_client_devnull(input: Body, max_bytes: u64, max_duration: Duration) -> BoxFuture<'static, S3Result<u64>> {
+    Box::pin(async move {
+        tokio::time::timeout(max_duration, async move {
+            let mut input = input;
+            let mut total = 0u64;
+            while let Some(frame) = input.frame().await {
+                let frame = frame.map_err(|e| s3_error!(InvalidRequest, "failed to read devnull stream: {}", e))?;
+                let Ok(chunk) = frame.into_data() else {
+                    continue;
+                };
+                let chunk_len = u64::try_from(chunk.len())
+                    .map_err(|_| s3_error!(InternalError, "devnull stream chunk length exceeds supported range"))?;
+                total = total
+                    .checked_add(chunk_len)
+                    .ok_or_else(|| s3_error!(EntityTooLarge, "client devnull stream exceeds the configured byte limit"))?;
+                if total > max_bytes {
+                    return Err(s3_error!(EntityTooLarge, "client devnull stream exceeds the {}-byte limit", max_bytes));
+                }
             }
-        }
-        Ok(total)
+            Ok(total)
+        })
+        .await
+        .map_err(|_| {
+            s3_error!(
+                RequestTimeout,
+                "client devnull stream exceeded the {}-second limit",
+                max_duration.as_secs()
+            )
+        })?
     })
-    .await
-    .map_err(|_| {
-        s3_error!(
-            RequestTimeout,
-            "client devnull stream exceeded the {}-second limit",
-            max_duration.as_secs()
-        )
-    })?
 }
 
-async fn drain_client_devnull_with_production_limits(input: Body) -> S3Result<u64> {
-    drain_client_devnull(input, CLIENT_DEVNULL_MAX_BYTES, CLIENT_DEVNULL_MAX_DURATION).await
+fn drain_client_devnull_with_production_limits(input: Body) -> BoxFuture<'static, S3Result<u64>> {
+    drain_client_devnull(input, CLIENT_DEVNULL_MAX_BYTES, CLIENT_DEVNULL_MAX_DURATION)
 }
 
 #[async_trait::async_trait]

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::storage::rpc::node_service::mrf::{self, MrfOperation, MrfReply};
+use futures::future::BoxFuture;
 use futures_util::{StreamExt, stream};
 use uuid::Uuid;
 
@@ -80,36 +81,38 @@ impl Route {
             .ok_or_else(|| admin_error(S3ErrorCode::InvalidArgument, "unknown MRF nodeId; refresh topology"))
     }
 
-    async fn observe(&self, target: &Target, operation: MrfOperation, budget: Duration) -> NodeObservation {
-        let result = timeout(budget, async {
-            if target.local {
-                return Ok(Some(mrf::execute(operation.clone()).await));
+    fn observe<'a>(&'a self, target: &'a Target, operation: MrfOperation, budget: Duration) -> BoxFuture<'a, NodeObservation> {
+        Box::pin(async move {
+            let result = timeout(budget, async {
+                if target.local {
+                    return Ok(Some(mrf::execute(operation.clone()).await));
+                }
+                let notification = self.context.notification_system().handle().ok_or(())?;
+                let client = notification.peer_client_for_grid_host(&target.host).ok_or(())?;
+                let command = serde_json::to_vec(&operation).map_err(|_| ())?;
+                let bytes = client
+                    .mrf_lifecycle(self.fingerprint.clone(), target.id.clone(), command, budget)
+                    .await
+                    .map_err(|_| ())?;
+                bytes
+                    .map(|bytes| serde_json::from_slice::<MrfReply>(&bytes).map_err(|_| ()))
+                    .transpose()
+            })
+            .await;
+            let (state, reply) = match result {
+                Ok(Ok(Some(reply))) if !valid_reply(&operation, &reply) => ("invalid_peer_response", None),
+                Ok(Ok(Some(reply))) => (if reply.is_success() { "ok" } else { "error" }, Some(reply)),
+                Ok(Ok(None)) => ("unsupported", None),
+                Ok(Err(())) => ("unavailable", None),
+                Err(_) => ("timed_out", None),
+            };
+            NodeObservation {
+                node_id: target.id.clone(),
+                host: target.host.clone(),
+                state: state.into(),
+                reply,
             }
-            let notification = self.context.notification_system().handle().ok_or(())?;
-            let client = notification.peer_client_for_grid_host(&target.host).ok_or(())?;
-            let command = serde_json::to_vec(&operation).map_err(|_| ())?;
-            let bytes = client
-                .mrf_lifecycle(self.fingerprint.clone(), target.id.clone(), command, budget)
-                .await
-                .map_err(|_| ())?;
-            bytes
-                .map(|bytes| serde_json::from_slice::<MrfReply>(&bytes).map_err(|_| ()))
-                .transpose()
         })
-        .await;
-        let (state, reply) = match result {
-            Ok(Ok(Some(reply))) if !valid_reply(&operation, &reply) => ("invalid_peer_response", None),
-            Ok(Ok(Some(reply))) => (if reply.is_success() { "ok" } else { "error" }, Some(reply)),
-            Ok(Ok(None)) => ("unsupported", None),
-            Ok(Err(())) => ("unavailable", None),
-            Err(_) => ("timed_out", None),
-        };
-        NodeObservation {
-            node_id: target.id.clone(),
-            host: target.host.clone(),
-            state: state.into(),
-            reply,
-        }
     }
 }
 

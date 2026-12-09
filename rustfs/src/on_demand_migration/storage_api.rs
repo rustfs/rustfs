@@ -23,6 +23,6 @@ pub(super) use crate::storage_api::on_demand_migration::{
     register_bucket_config_subscriber, remote_s3_client, save_config_with_opts,
 };
 
-pub(super) async fn local_node_name() -> String {
-    rustfs_common::get_global_local_node_name().await
+pub(super) fn local_node_name() -> futures::future::BoxFuture<'static, String> {
+    Box::pin(async move { rustfs_common::get_global_local_node_name().await })
 }

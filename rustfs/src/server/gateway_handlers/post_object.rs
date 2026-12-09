@@ -274,79 +274,81 @@ fn form_condition(value: &str) -> S3Result<HeaderValue> {
     header.map_err(|_| invalid_post_form_field())
 }
 
-async fn write_input(
-    envelope: &RequestEnvelope,
+fn write_input<'a>(
+    envelope: &'a RequestEnvelope,
     input: dto::PostObjectInput,
     retain_until: Option<time::OffsetDateTime>,
     archive_policy: Option<VerifiedPostArchivePolicy>,
-    checksum_headers: Option<&http::HeaderMap>,
-) -> S3Result<PutObjectWriteInput> {
-    let dto::PostObjectInput {
-        bucket,
-        key,
-        body,
-        content_length,
-        content_type,
-        metadata,
-        fields,
-    } = input;
-    let body = body.into_body();
-    let (body, length, post_archive) = if let Some(policy) = archive_policy {
-        let content_md5 = post_archive_content_md5(envelope, &fields)?;
-        let integrity = PostBodyIntegrity::for_archive(
-            checksum_headers.cloned().unwrap_or_else(|| envelope.headers().clone()),
-            content_md5,
-            crate::app::storage_api::object_usecase::options::get_content_sha256_with_query(
-                envelope.headers(),
-                envelope.uri().query(),
-            ),
-        );
-        let archive = stage_post_archive(envelope, bucket.as_str(), key.as_str(), body, integrity, policy).await?;
-        (None, None, Some(archive))
-    } else {
-        let (body, length) = match content_length {
-            Some(length) => {
-                let length = i64::try_from(length).map_err(|_| s3_error!(EntityTooLarge, "The object is too large"))?;
-                (body, length)
-            }
-            None => stage_post_body(envelope, bucket.as_str(), key.as_str(), body, None).await?,
+    checksum_headers: Option<&'a http::HeaderMap>,
+) -> BoxFuture<'a, S3Result<PutObjectWriteInput>> {
+    Box::pin(async move {
+        let dto::PostObjectInput {
+            bucket,
+            key,
+            body,
+            content_length,
+            content_type,
+            metadata,
+            fields,
+        } = input;
+        let body = body.into_body();
+        let (body, length, post_archive) = if let Some(policy) = archive_policy {
+            let content_md5 = post_archive_content_md5(envelope, &fields)?;
+            let integrity = PostBodyIntegrity::for_archive(
+                checksum_headers.cloned().unwrap_or_else(|| envelope.headers().clone()),
+                content_md5,
+                crate::app::storage_api::object_usecase::options::get_content_sha256_with_query(
+                    envelope.headers(),
+                    envelope.uri().query(),
+                ),
+            );
+            let archive = stage_post_archive(envelope, bucket.as_str(), key.as_str(), body, integrity, policy).await?;
+            (None, None, Some(archive))
+        } else {
+            let (body, length) = match content_length {
+                Some(length) => {
+                    let length = i64::try_from(length).map_err(|_| s3_error!(EntityTooLarge, "The object is too large"))?;
+                    (body, length)
+                }
+                None => stage_post_body(envelope, bucket.as_str(), key.as_str(), body, None).await?,
+            };
+            (Some(body), Some(length), None)
         };
-        (Some(body), Some(length), None)
-    };
 
-    Ok(PutObjectWriteInput {
-        bucket: bucket.as_str().to_owned(),
-        key: key.as_str().to_owned(),
-        body,
-        post_archive,
-        content_length: length,
-        metadata: Some(metadata.into_iter().collect()),
-        specific_if_none_match: is_specific_etag(fields.if_none_match.as_deref()),
-        object_lock_retain_until_date: retain_until,
-        cache_control: fields.cache_control,
-        content_disposition: fields.content_disposition,
-        content_encoding: fields.content_encoding,
-        content_language: fields.content_language,
-        content_type,
-        expires: fields.expires.map(|value| value.as_str().to_owned()),
-        tagging: fields.tagging,
-        server_side_encryption: fields.server_side_encryption.map(|value| value.as_str().to_owned()),
-        sse_customer_algorithm: fields.sse_customer_algorithm,
-        sse_customer_key: fields.sse_customer_key.map(|value| value.expose_secret().to_owned()),
-        sse_customer_key_md5: fields.sse_customer_key_md5,
-        ssekms_key_id: fields.ssekms_key_id,
-        content_md5: fields.content_md5,
-        object_lock_legal_hold_status: fields.object_lock_legal_hold_status.map(|value| value.as_str().to_owned()),
-        object_lock_mode: fields.object_lock_mode.map(|value| value.as_str().to_owned()),
-        storage_class: fields.storage_class.map(|value| value.as_str().to_owned()),
-        website_redirect_location: fields.website_redirect_location,
-        checksum_algorithm: fields.checksum_algorithm.map(|value| value.as_str().to_owned()),
-        checksum_crc32: fields.checksum_crc32,
-        checksum_crc32c: fields.checksum_crc32c,
-        checksum_crc64nvme: fields.checksum_crc64nvme,
-        checksum_sha1: fields.checksum_sha1,
-        checksum_sha256: fields.checksum_sha256,
-        ..Default::default()
+        Ok(PutObjectWriteInput {
+            bucket: bucket.as_str().to_owned(),
+            key: key.as_str().to_owned(),
+            body,
+            post_archive,
+            content_length: length,
+            metadata: Some(metadata.into_iter().collect()),
+            specific_if_none_match: is_specific_etag(fields.if_none_match.as_deref()),
+            object_lock_retain_until_date: retain_until,
+            cache_control: fields.cache_control,
+            content_disposition: fields.content_disposition,
+            content_encoding: fields.content_encoding,
+            content_language: fields.content_language,
+            content_type,
+            expires: fields.expires.map(|value| value.as_str().to_owned()),
+            tagging: fields.tagging,
+            server_side_encryption: fields.server_side_encryption.map(|value| value.as_str().to_owned()),
+            sse_customer_algorithm: fields.sse_customer_algorithm,
+            sse_customer_key: fields.sse_customer_key.map(|value| value.expose_secret().to_owned()),
+            sse_customer_key_md5: fields.sse_customer_key_md5,
+            ssekms_key_id: fields.ssekms_key_id,
+            content_md5: fields.content_md5,
+            object_lock_legal_hold_status: fields.object_lock_legal_hold_status.map(|value| value.as_str().to_owned()),
+            object_lock_mode: fields.object_lock_mode.map(|value| value.as_str().to_owned()),
+            storage_class: fields.storage_class.map(|value| value.as_str().to_owned()),
+            website_redirect_location: fields.website_redirect_location,
+            checksum_algorithm: fields.checksum_algorithm.map(|value| value.as_str().to_owned()),
+            checksum_crc32: fields.checksum_crc32,
+            checksum_crc32c: fields.checksum_crc32c,
+            checksum_crc64nvme: fields.checksum_crc64nvme,
+            checksum_sha1: fields.checksum_sha1,
+            checksum_sha256: fields.checksum_sha256,
+            ..Default::default()
+        })
     })
 }
 

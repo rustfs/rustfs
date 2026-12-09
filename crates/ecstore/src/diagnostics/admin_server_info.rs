@@ -28,6 +28,7 @@ use crate::{
 use crate::data_usage::load_data_usage_cache;
 use crate::storage_api_contracts::admin::StorageAdminApi;
 use crate::storage_api_contracts::bucket::BucketOptions;
+use futures::FutureExt as _;
 use rustfs_heal_contracts::heal_channel::DriveState;
 use rustfs_madmin::{
     BackendDisks, Disk, ErasureSetInfo, ITEM_INITIALIZING, ITEM_OFFLINE, ITEM_ONLINE, ITEM_UNKNOWN, InfoMessage, MemStats,
@@ -283,122 +284,127 @@ pub async fn get_server_info_with_inventory(
     get_pools: bool,
     include_inventory: bool,
 ) -> (InfoMessage, Option<rustfs_madmin::ClusterInventory>) {
-    let mut inventory = include_inventory.then(rustfs_madmin::ClusterInventory::default);
-    let started = tracing::enabled!(tracing::Level::TRACE).then(Instant::now);
+    async move {
+        let mut inventory = include_inventory.then(rustfs_madmin::ClusterInventory::default);
+        let started = tracing::enabled!(tracing::Level::TRACE).then(Instant::now);
 
-    let local = get_local_server_property().await;
+        let local = get_local_server_property().await;
 
-    let mut servers = {
-        if let Some(sys) = runtime_sources::notification_sys() {
-            sys.server_info().await
-        } else {
-            vec![]
-        }
-    };
-
-    servers.push(local);
-
-    let mut buckets = rustfs_madmin::Buckets::default();
-    let mut objects = rustfs_madmin::Objects::default();
-    let mut versions = rustfs_madmin::Versions::default();
-    let mut delete_markers = rustfs_madmin::DeleteMarkers::default();
-    let mut usage = rustfs_madmin::Usage::default();
-    let mut mode = ITEM_INITIALIZING;
-    let mut backend = rustfs_madmin::ErasureBackend::default();
-    let mut pools: HashMap<i32, HashMap<i32, ErasureSetInfo>> = HashMap::new();
-
-    if let Some(store) = runtime_sources::object_store_handle() {
-        mode = ITEM_ONLINE;
-        let namespace_options = BucketOptions {
-            cached: true,
-            no_metadata: true,
-            ..Default::default()
+        let mut servers = {
+            if let Some(sys) = runtime_sources::notification_sys() {
+                sys.server_info().await
+            } else {
+                vec![]
+            }
         };
-        let load_snapshot = load_server_info_usage_snapshot(store.clone());
-        let (snapshot, namespace) = if include_inventory {
-            let (snapshot, namespace, measured) =
-                inventory::collect(&store, load_snapshot, store.list_bucket_for_scanner(&namespace_options)).await;
-            inventory = Some(measured);
-            (snapshot, Some(namespace))
-        } else {
-            (load_snapshot.await, None)
-        };
-        apply_data_usage_result(snapshot, &mut buckets, &mut objects, &mut versions, &mut delete_markers, &mut usage);
-        if buckets.error.is_some() {
-            let listing = inventory::namespace_or_fallback(namespace, store.list_bucket_for_scanner(&namespace_options)).await;
-            apply_bucket_namespace_count(listing, &mut buckets);
-        }
 
-        let backend_info = StorageAdminApi::backend_info(store.as_ref()).await;
+        servers.push(local);
 
-        if let Some(endpoints) = runtime_sources::endpoint_pools() {
-            let (added, report) = reconcile_servers_with_endpoint_topology(&mut servers, &endpoints);
-            if added > 0 || !report.is_complete() {
-                warn!(
-                    event = "admin_v3_info_topology_incomplete",
-                    synthesized_servers = added,
-                    expected_drives = report.expected_drives,
-                    observed_drives = report.observed_drives,
-                    missing_drives = report.missing_drive_ids.len(),
-                    duplicate_drives = report.duplicate_drive_ids.len(),
-                    "admin v3 server_info reconciled endpoint topology before computing backend counters"
-                );
+        let mut buckets = rustfs_madmin::Buckets::default();
+        let mut objects = rustfs_madmin::Objects::default();
+        let mut versions = rustfs_madmin::Versions::default();
+        let mut delete_markers = rustfs_madmin::DeleteMarkers::default();
+        let mut usage = rustfs_madmin::Usage::default();
+        let mut mode = ITEM_INITIALIZING;
+        let mut backend = rustfs_madmin::ErasureBackend::default();
+        let mut pools: HashMap<i32, HashMap<i32, ErasureSetInfo>> = HashMap::new();
+
+        if let Some(store) = runtime_sources::object_store_handle() {
+            mode = ITEM_ONLINE;
+            let namespace_options = BucketOptions {
+                cached: true,
+                no_metadata: true,
+                ..Default::default()
+            };
+            let load_snapshot = load_server_info_usage_snapshot(store.clone());
+            let (snapshot, namespace) = if include_inventory {
+                let (snapshot, namespace, measured) =
+                    inventory::collect(&store, load_snapshot, store.list_bucket_for_scanner(&namespace_options)).await;
+                inventory = Some(measured);
+                (snapshot, Some(namespace))
+            } else {
+                (load_snapshot.await, None)
+            };
+            apply_data_usage_result(snapshot, &mut buckets, &mut objects, &mut versions, &mut delete_markers, &mut usage);
+            if buckets.error.is_some() {
+                let listing =
+                    inventory::namespace_or_fallback(namespace, store.list_bucket_for_scanner(&namespace_options)).await;
+                apply_bucket_namespace_count(listing, &mut buckets);
+            }
+
+            let backend_info = StorageAdminApi::backend_info(store.as_ref()).await;
+
+            if let Some(endpoints) = runtime_sources::endpoint_pools() {
+                let (added, report) = reconcile_servers_with_endpoint_topology(&mut servers, &endpoints);
+                if added > 0 || !report.is_complete() {
+                    warn!(
+                        event = "admin_v3_info_topology_incomplete",
+                        synthesized_servers = added,
+                        expected_drives = report.expected_drives,
+                        observed_drives = report.observed_drives,
+                        missing_drives = report.missing_drive_ids.len(),
+                        duplicate_drives = report.duplicate_drive_ids.len(),
+                        "admin v3 server_info reconciled endpoint topology before computing backend counters"
+                    );
+                }
+            }
+
+            let mut all_disks: Vec<Disk> = Vec::new();
+            for server in servers.iter() {
+                all_disks.extend(server.disks.clone());
+            }
+            let (online_disks, offline_disks, unknown_disks) = get_online_offline_disks_stats(&all_disks);
+
+            backend = rustfs_madmin::ErasureBackend {
+                backend_type: rustfs_madmin::BackendType::ErasureType,
+                online_disks: online_disks.sum(),
+                offline_disks: offline_disks.sum(),
+                unknown_disks: unknown_disks.sum(),
+                standard_sc_parity: backend_info.standard_sc_parity,
+                rr_sc_parity: backend_info.rr_sc_parity,
+                total_sets: backend_info.total_sets,
+                drives_per_set: backend_info.drives_per_set,
+            };
+            if get_pools {
+                pools = get_pools_info(&all_disks).await.unwrap_or_default();
             }
         }
 
-        let mut all_disks: Vec<Disk> = Vec::new();
-        for server in servers.iter() {
-            all_disks.extend(server.disks.clone());
-        }
-        let (online_disks, offline_disks, unknown_disks) = get_online_offline_disks_stats(&all_disks);
+        let services = rustfs_madmin::Services::default();
 
-        backend = rustfs_madmin::ErasureBackend {
-            backend_type: rustfs_madmin::BackendType::ErasureType,
-            online_disks: online_disks.sum(),
-            offline_disks: offline_disks.sum(),
-            unknown_disks: unknown_disks.sum(),
-            standard_sc_parity: backend_info.standard_sc_parity,
-            rr_sc_parity: backend_info.rr_sc_parity,
-            total_sets: backend_info.total_sets,
-            drives_per_set: backend_info.drives_per_set,
+        if let Some(started) = started {
+            trace!(
+                event = EVENT_SERVER_INFO,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_DIAGNOSTICS,
+                state = "completed",
+                mode,
+                include_pools = get_pools,
+                duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+                "Server info collected"
+            );
+        }
+
+        let info = InfoMessage {
+            mode: Some(mode.to_string()),
+            domain: None,
+            region: None,
+            sqs_arn: None,
+            deployment_id: runtime_sources::deployment_id(),
+            buckets: Some(buckets),
+            objects: Some(objects),
+            versions: Some(versions),
+            delete_markers: Some(delete_markers),
+            usage: Some(usage),
+            backend: Some(backend),
+            services: Some(services),
+            servers: Some(servers),
+            pools: Some(pools),
         };
-        if get_pools {
-            pools = get_pools_info(&all_disks).await.unwrap_or_default();
-        }
+        (info, inventory)
     }
-
-    let services = rustfs_madmin::Services::default();
-
-    if let Some(started) = started {
-        trace!(
-            event = EVENT_SERVER_INFO,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_DIAGNOSTICS,
-            state = "completed",
-            mode,
-            include_pools = get_pools,
-            duration_ms = started.elapsed().as_secs_f64() * 1000.0,
-            "Server info collected"
-        );
-    }
-
-    let info = InfoMessage {
-        mode: Some(mode.to_string()),
-        domain: None,
-        region: None,
-        sqs_arn: None,
-        deployment_id: runtime_sources::deployment_id(),
-        buckets: Some(buckets),
-        objects: Some(objects),
-        versions: Some(versions),
-        delete_markers: Some(delete_markers),
-        usage: Some(usage),
-        backend: Some(backend),
-        services: Some(services),
-        servers: Some(servers),
-        pools: Some(pools),
-    };
-    (info, inventory)
+    .boxed()
+    .await
 }
 
 fn is_online_drive_state(state: &str) -> bool {

@@ -179,21 +179,68 @@ impl DiskIoContext {
     }
 }
 
+pin_project_lite::pin_project! {
+    #[project = LazyDiskIoFutureProj]
+    enum LazyDiskIoFuture<F, Init> {
+        Uninit {
+            init: Option<Init>,
+            future: Option<F>,
+        },
+        Scoped {
+            #[pin]
+            future: tokio::task::futures::TaskLocalFuture<DiskIoContext, F>,
+        },
+        Direct {
+            #[pin]
+            future: F,
+        },
+    }
+}
+
+impl<F, Init> Future for LazyDiskIoFuture<F, Init>
+where
+    F: Future,
+    Init: FnOnce() -> DiskIoContext,
+{
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let next = match self.as_mut().project() {
+            LazyDiskIoFutureProj::Uninit { init, future } => {
+                let init = init.take().expect("lazy disk I/O context init must run once");
+                let future = future.take().expect("lazy disk I/O future must be initialized once");
+                let context = init();
+                Some(Self::Scoped {
+                    future: DISK_IO_CONTEXT.scope(context, future),
+                })
+            }
+            LazyDiskIoFutureProj::Scoped { .. } | LazyDiskIoFutureProj::Direct { .. } => None,
+        };
+        if let Some(next) = next {
+            self.set(next);
+        }
+        match self.project() {
+            LazyDiskIoFutureProj::Scoped { future } => future.poll(cx),
+            LazyDiskIoFutureProj::Direct { future } => future.poll(cx),
+            LazyDiskIoFutureProj::Uninit { .. } => unreachable!("lazy disk I/O future transitioned"),
+        }
+    }
+}
+
 /// Mark disk I/O issued by `future` as background work for local-disk admission.
 #[doc(hidden)]
-pub async fn with_background_disk_io<F: Future>(cancellation: CancellationToken, future: F) -> F::Output {
-    with_disk_io_context(
-        DiskIoContext {
+pub fn with_background_disk_io<F: Future>(cancellation: CancellationToken, future: F) -> impl Future<Output = F::Output> {
+    LazyDiskIoFuture::Uninit {
+        init: Some(move || DiskIoContext {
             class: DiskIoClass::Background,
             cancellation,
             admission_deadline: None,
             admission: None,
             permit: None,
             resource_unit: current_resource_unit(),
-        },
-        future,
-    )
-    .await
+        }),
+        future: Some(future),
+    }
 }
 
 /// Retain an already admitted resource unit without changing disk classification,
@@ -203,8 +250,8 @@ pub async fn with_background_disk_io<F: Future>(cancellation: CancellationToken,
 /// must return with a cancelled waiter so healthy disks can progress independently
 /// of a stalled native operation. Escaping buffers need their own memory leases.
 #[doc(hidden)]
-pub async fn with_background_resource_unit<F: Future>(unit: AdaptivePermit, future: F) -> F::Output {
-    RESOURCE_IO_UNIT.scope(ResourceIoUnit::from(unit), future).await
+pub fn with_background_resource_unit<F: Future>(unit: AdaptivePermit, future: F) -> impl Future<Output = F::Output> {
+    RESOURCE_IO_UNIT.scope(ResourceIoUnit::from(unit), future)
 }
 
 /// Retain only the previously admitted physical leaves touched by this I/O.
@@ -213,8 +260,8 @@ pub async fn with_background_resource_unit<F: Future>(unit: AdaptivePermit, futu
 /// later must use nonblocking admission. Do not pass unrelated parent resources
 /// to a native job that touches only some of its disks.
 #[doc(hidden)]
-pub async fn with_background_resource_set<F: Future>(units: AdaptivePermitSet, future: F) -> F::Output {
-    RESOURCE_IO_UNIT.scope(ResourceIoUnit::from(units), future).await
+pub fn with_background_resource_set<F: Future>(units: AdaptivePermitSet, future: F) -> impl Future<Output = F::Output> {
+    RESOURCE_IO_UNIT.scope(ResourceIoUnit::from(units), future)
 }
 
 pub(crate) fn current_resource_unit() -> Option<ResourceIoUnit> {
@@ -241,41 +288,42 @@ pub(crate) fn has_resource_io_scope() -> bool {
 /// Transfer only resource ownership into an existing spawned task. Disk
 /// classification/permits are not inherited: changing those can introduce a
 /// wait behind a disk permit still held by the parent.
-pub(crate) async fn with_optional_resource_unit<F: Future>(unit: Option<ResourceIoUnit>, future: F) -> F::Output {
+pub(crate) fn with_optional_resource_unit<F: Future>(unit: Option<ResourceIoUnit>, future: F) -> impl Future<Output = F::Output> {
     match unit {
-        Some(unit) => RESOURCE_IO_UNIT.scope(unit, future).await,
-        None => future.await,
+        Some(unit) => futures::future::Either::Left(RESOURCE_IO_UNIT.scope(unit, future)),
+        None => futures::future::Either::Right(future),
     }
 }
 
-pub(crate) async fn with_disk_io_context<F: Future>(context: DiskIoContext, future: F) -> F::Output {
-    DISK_IO_CONTEXT.scope(context, future).await
+pub(crate) fn with_disk_io_context<F: Future>(context: DiskIoContext, future: F) -> impl Future<Output = F::Output> {
+    DISK_IO_CONTEXT.scope(context, future)
 }
 
-pub(crate) async fn with_disk_io_permit<F: Future>(permit: Option<DiskIoPermit>, future: F) -> F::Output {
-    let Some(permit) = permit else {
-        return future.await;
-    };
-    let mut context = current_disk_io_context().unwrap_or_else(|| DiskIoContext {
-        class: DiskIoClass::Foreground,
-        cancellation: CancellationToken::new(),
-        admission_deadline: None,
-        admission: None,
-        permit: None,
-        resource_unit: None,
-    });
-    if context.resource_unit.is_none() {
-        context.resource_unit = permit.lease.resource_unit.clone();
-    }
-    context.admission = Some(permit.admission());
-    with_disk_io_context(
-        DiskIoContext {
-            permit: Some(permit),
-            ..context
+pub(crate) fn with_disk_io_permit<F: Future>(permit: Option<DiskIoPermit>, future: F) -> impl Future<Output = F::Output> {
+    match permit {
+        Some(permit) => LazyDiskIoFuture::Uninit {
+            init: Some(move || {
+                let mut context = current_disk_io_context().unwrap_or_else(|| DiskIoContext {
+                    class: DiskIoClass::Foreground,
+                    cancellation: CancellationToken::new(),
+                    admission_deadline: None,
+                    admission: None,
+                    permit: None,
+                    resource_unit: None,
+                });
+                if context.resource_unit.is_none() {
+                    context.resource_unit = permit.lease.resource_unit.clone();
+                }
+                context.admission = Some(permit.admission());
+                DiskIoContext {
+                    permit: Some(permit),
+                    ..context
+                }
+            }),
+            future: Some(future),
         },
-        future,
-    )
-    .await
+        None => LazyDiskIoFuture::Direct { future },
+    }
 }
 
 pub(crate) fn with_optional_disk_io_context<F: Future>(
@@ -285,12 +333,10 @@ pub(crate) fn with_optional_disk_io_context<F: Future>(
     // Capture at future construction, before JoinSet/spawn moves polling to a
     // different task. A resource-only scope has no DiskIoContext to carry it.
     let unit = current_resource_unit();
-    async move {
-        let future = with_optional_resource_unit(unit, future);
-        match context {
-            Some(context) => with_disk_io_context(context, future).await,
-            None => future.await,
-        }
+    let future = with_optional_resource_unit(unit, future);
+    match context {
+        Some(context) => futures::future::Either::Left(with_disk_io_context(context, future)),
+        None => futures::future::Either::Right(future),
     }
 }
 
@@ -333,11 +379,9 @@ pub(crate) fn with_detached_disk_io_context<F: Future>(future: F) -> impl Future
         })
         .ok()
         .flatten();
-    async move {
-        match context {
-            Some(context) => with_disk_io_context(context, future).await,
-            None => future.await,
-        }
+    match context {
+        Some(context) => futures::future::Either::Left(with_disk_io_context(context, future)),
+        None => futures::future::Either::Right(future),
     }
 }
 

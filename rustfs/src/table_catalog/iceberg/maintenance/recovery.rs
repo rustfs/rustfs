@@ -14,6 +14,9 @@
 
 use crate::table_catalog::identifier::is_valid_table_metadata_file_name;
 use crate::table_catalog::*;
+use futures::future::BoxFuture;
+
+type TableMetadataCleanupReportTuple = (usize, Vec<String>, Vec<String>, Vec<TableMetadataMaintenanceObjectCleanupReport>);
 
 pub(crate) fn insert_metadata_maintenance_reason(
     reasons_by_location: &mut BTreeMap<String, BTreeSet<TableMetadataMaintenanceReason>>,
@@ -134,15 +137,15 @@ impl TableMaintenanceObjectScope<'_> {
     }
 }
 
-pub(crate) async fn metadata_maintenance_referenced_object_reports<B>(
-    backend: &B,
-    table_bucket: &str,
-    namespace: &Namespace,
-    table: &IdentifierSegment,
-    warehouse_object_prefix: Option<&str>,
-    current_metadata: &serde_json::Value,
-    retained_metadata_locations: &[String],
-) -> TableCatalogStoreResult<Vec<TableMetadataMaintenanceReferencedObjectReport>>
+pub(crate) fn metadata_maintenance_referenced_object_reports<'a, B>(
+    backend: &'a B,
+    table_bucket: &'a str,
+    namespace: &'a Namespace,
+    table: &'a IdentifierSegment,
+    warehouse_object_prefix: Option<&'a str>,
+    current_metadata: &'a serde_json::Value,
+    retained_metadata_locations: &'a [String],
+) -> BoxFuture<'a, TableCatalogStoreResult<Vec<TableMetadataMaintenanceReferencedObjectReport>>>
 where
     B: TableCatalogObjectBackend,
 {
@@ -154,336 +157,353 @@ where
         current_metadata,
         retained_metadata_locations,
     )
-    .await
 }
 
-pub(crate) async fn metadata_maintenance_referenced_object_reports_for_entry<B>(
-    backend: &B,
-    entry: &TableEntry,
-    warehouse_object_prefix: Option<&str>,
-    current_metadata: &serde_json::Value,
-    retained_metadata_locations: &[String],
-) -> TableCatalogStoreResult<Vec<TableMetadataMaintenanceReferencedObjectReport>>
+pub(crate) fn metadata_maintenance_referenced_object_reports_for_entry<'a, B>(
+    backend: &'a B,
+    entry: &'a TableEntry,
+    warehouse_object_prefix: Option<&'a str>,
+    current_metadata: &'a serde_json::Value,
+    retained_metadata_locations: &'a [String],
+) -> BoxFuture<'a, TableCatalogStoreResult<Vec<TableMetadataMaintenanceReferencedObjectReport>>>
 where
     B: TableCatalogObjectBackend,
 {
-    table_metadata_dir_path_for_entry(entry)?;
-    metadata_maintenance_referenced_object_reports_in_scope(
-        backend,
-        &entry.table_bucket,
-        TableMaintenanceObjectScope::Entry(entry),
-        warehouse_object_prefix,
-        current_metadata,
-        retained_metadata_locations,
-    )
-    .await
+    Box::pin(async move {
+        table_metadata_dir_path_for_entry(entry)?;
+        metadata_maintenance_referenced_object_reports_in_scope(
+            backend,
+            &entry.table_bucket,
+            TableMaintenanceObjectScope::Entry(entry),
+            warehouse_object_prefix,
+            current_metadata,
+            retained_metadata_locations,
+        )
+        .await
+    })
 }
 
-async fn metadata_maintenance_referenced_object_reports_in_scope<B>(
-    backend: &B,
-    table_bucket: &str,
-    scope: TableMaintenanceObjectScope<'_>,
-    warehouse_object_prefix: Option<&str>,
-    current_metadata: &serde_json::Value,
-    retained_metadata_locations: &[String],
-) -> TableCatalogStoreResult<Vec<TableMetadataMaintenanceReferencedObjectReport>>
+fn metadata_maintenance_referenced_object_reports_in_scope<'a, B>(
+    backend: &'a B,
+    table_bucket: &'a str,
+    scope: TableMaintenanceObjectScope<'a>,
+    warehouse_object_prefix: Option<&'a str>,
+    current_metadata: &'a serde_json::Value,
+    retained_metadata_locations: &'a [String],
+) -> BoxFuture<'a, TableCatalogStoreResult<Vec<TableMetadataMaintenanceReferencedObjectReport>>>
 where
     B: TableCatalogObjectBackend,
 {
-    let mut reports = BTreeMap::<String, TableMetadataMaintenanceReferencedObjectAccumulator>::new();
-    metadata_maintenance_referenced_object_reports_for_metadata(
-        backend,
-        table_bucket,
-        scope,
-        warehouse_object_prefix,
-        current_metadata,
-        &mut reports,
-    )
-    .await?;
-
-    for metadata_location in retained_metadata_locations {
-        let metadata = match read_table_metadata_value(backend, table_bucket, metadata_location).await {
-            Ok(Some(metadata)) => metadata,
-            Ok(None) | Err(TableCatalogStoreError::Invalid(_)) => {
-                insert_referenced_object_report(
-                    &mut reports,
-                    metadata_location.clone(),
-                    TableMetadataMaintenanceObjectKind::MetadataFile,
-                    TableMetadataMaintenanceObjectState::ManualReviewRequired,
-                    TableMetadataMaintenanceReason::UnreadableMetadata,
-                );
-                continue;
-            }
-            Err(err) => return Err(err),
-        };
+    Box::pin(async move {
+        let mut reports = BTreeMap::<String, TableMetadataMaintenanceReferencedObjectAccumulator>::new();
         metadata_maintenance_referenced_object_reports_for_metadata(
             backend,
             table_bucket,
             scope,
             warehouse_object_prefix,
-            &metadata,
+            current_metadata,
             &mut reports,
         )
         .await?;
-    }
 
-    Ok(reports
-        .into_iter()
-        .map(|(object_location, report)| TableMetadataMaintenanceReferencedObjectReport {
-            object_location,
-            object_kind: report.object_kind,
-            state: report.state,
-            reasons: report.reasons.into_iter().collect(),
-        })
-        .collect())
-}
-
-async fn metadata_maintenance_referenced_object_reports_for_metadata<B>(
-    backend: &B,
-    table_bucket: &str,
-    scope: TableMaintenanceObjectScope<'_>,
-    warehouse_object_prefix: Option<&str>,
-    metadata: &serde_json::Value,
-    reports: &mut BTreeMap<String, TableMetadataMaintenanceReferencedObjectAccumulator>,
-) -> TableCatalogStoreResult<()>
-where
-    B: TableCatalogObjectBackend,
-{
-    let Some(snapshots) = metadata.get("snapshots").and_then(serde_json::Value::as_array) else {
-        return Ok(());
-    };
-
-    for snapshot in snapshots {
-        if let Some(manifest_list_location) = snapshot.get("manifest-list").and_then(serde_json::Value::as_str) {
-            metadata_maintenance_referenced_manifest_list(
+        for metadata_location in retained_metadata_locations {
+            let metadata = match read_table_metadata_value(backend, table_bucket, metadata_location).await {
+                Ok(Some(metadata)) => metadata,
+                Ok(None) | Err(TableCatalogStoreError::Invalid(_)) => {
+                    insert_referenced_object_report(
+                        &mut reports,
+                        metadata_location.clone(),
+                        TableMetadataMaintenanceObjectKind::MetadataFile,
+                        TableMetadataMaintenanceObjectState::ManualReviewRequired,
+                        TableMetadataMaintenanceReason::UnreadableMetadata,
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            metadata_maintenance_referenced_object_reports_for_metadata(
                 backend,
                 table_bucket,
                 scope,
                 warehouse_object_prefix,
-                manifest_list_location,
-                reports,
+                &metadata,
+                &mut reports,
             )
             .await?;
-            continue;
         }
 
-        let Some(manifests) = snapshot.get("manifests").and_then(serde_json::Value::as_array) else {
-            continue;
+        Ok(reports
+            .into_iter()
+            .map(|(object_location, report)| TableMetadataMaintenanceReferencedObjectReport {
+                object_location,
+                object_kind: report.object_kind,
+                state: report.state,
+                reasons: report.reasons.into_iter().collect(),
+            })
+            .collect())
+    })
+}
+
+fn metadata_maintenance_referenced_object_reports_for_metadata<'a, B>(
+    backend: &'a B,
+    table_bucket: &'a str,
+    scope: TableMaintenanceObjectScope<'a>,
+    warehouse_object_prefix: Option<&'a str>,
+    metadata: &'a serde_json::Value,
+    reports: &'a mut BTreeMap<String, TableMetadataMaintenanceReferencedObjectAccumulator>,
+) -> BoxFuture<'a, TableCatalogStoreResult<()>>
+where
+    B: TableCatalogObjectBackend,
+{
+    Box::pin(async move {
+        let Some(snapshots) = metadata.get("snapshots").and_then(serde_json::Value::as_array) else {
+            return Ok(());
         };
-        for manifest in manifests {
-            let Some(manifest_location) = manifest.as_str() else {
-                insert_referenced_object_report(
+
+        for snapshot in snapshots {
+            if let Some(manifest_list_location) = snapshot.get("manifest-list").and_then(serde_json::Value::as_str) {
+                metadata_maintenance_referenced_manifest_list(
+                    backend,
+                    table_bucket,
+                    scope,
+                    warehouse_object_prefix,
+                    manifest_list_location,
                     reports,
-                    "snapshots[].manifests".to_string(),
-                    TableMetadataMaintenanceObjectKind::ManifestFile,
-                    TableMetadataMaintenanceObjectState::ManualReviewRequired,
-                    TableMetadataMaintenanceReason::UnsupportedManifestAvro,
-                );
+                )
+                .await?;
+                continue;
+            }
+
+            let Some(manifests) = snapshot.get("manifests").and_then(serde_json::Value::as_array) else {
                 continue;
             };
+            for manifest in manifests {
+                let Some(manifest_location) = manifest.as_str() else {
+                    insert_referenced_object_report(
+                        reports,
+                        "snapshots[].manifests".to_string(),
+                        TableMetadataMaintenanceObjectKind::ManifestFile,
+                        TableMetadataMaintenanceObjectState::ManualReviewRequired,
+                        TableMetadataMaintenanceReason::UnsupportedManifestAvro,
+                    );
+                    continue;
+                };
+                metadata_maintenance_referenced_manifest_file(
+                    backend,
+                    table_bucket,
+                    scope,
+                    warehouse_object_prefix,
+                    manifest_location,
+                    reports,
+                )
+                .await?;
+            }
+        }
+
+        Ok(())
+    })
+}
+
+fn metadata_maintenance_referenced_manifest_list<'a, B>(
+    backend: &'a B,
+    table_bucket: &'a str,
+    scope: TableMaintenanceObjectScope<'a>,
+    warehouse_object_prefix: Option<&'a str>,
+    manifest_list_location: &'a str,
+    reports: &'a mut BTreeMap<String, TableMetadataMaintenanceReferencedObjectAccumulator>,
+) -> BoxFuture<'a, TableCatalogStoreResult<()>>
+where
+    B: TableCatalogObjectBackend,
+{
+    Box::pin(async move {
+        let Some(manifest_list_key) = table_catalog_object_key_from_location(table_bucket, manifest_list_location) else {
+            insert_referenced_object_report(
+                reports,
+                manifest_list_location.to_string(),
+                TableMetadataMaintenanceObjectKind::ManifestList,
+                TableMetadataMaintenanceObjectState::ManualReviewRequired,
+                TableMetadataMaintenanceReason::UnsupportedManifestAvro,
+            );
+            return Ok(());
+        };
+        if !scope
+            .object_kind(warehouse_object_prefix, &manifest_list_key)
+            .is_some_and(|kind| {
+                table_maintenance_object_kind_matches_reference(&kind, &TableMetadataMaintenanceObjectKind::ManifestList)
+            })
+        {
+            insert_referenced_object_report(
+                reports,
+                manifest_list_key,
+                TableMetadataMaintenanceObjectKind::ManifestList,
+                TableMetadataMaintenanceObjectState::ManualReviewRequired,
+                TableMetadataMaintenanceReason::UnsupportedManifestAvro,
+            );
+            return Ok(());
+        }
+        insert_referenced_object_report(
+            reports,
+            manifest_list_key.clone(),
+            TableMetadataMaintenanceObjectKind::ManifestList,
+            TableMetadataMaintenanceObjectState::Retained,
+            TableMetadataMaintenanceReason::ManifestList,
+        );
+
+        let manifest_list_object = match backend
+            .read_object_limited(table_bucket, &manifest_list_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
+            .await
+        {
+            Ok(Some(manifest_list_object)) => manifest_list_object,
+            Ok(None) | Err(TableCatalogStoreError::Invalid(_)) => {
+                mark_referenced_object_manual_review(
+                    reports,
+                    &manifest_list_key,
+                    TableMetadataMaintenanceReason::UnsupportedManifestAvro,
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        let manifest_paths = match decode_manifest_list_avro_async(manifest_list_object.data).await {
+            Ok(decoded) => decoded
+                .references
+                .into_iter()
+                .map(|reference| reference.manifest_path)
+                .collect::<Vec<_>>(),
+            Err(TableCatalogStoreError::Invalid(_)) => {
+                mark_referenced_object_manual_review(
+                    reports,
+                    &manifest_list_key,
+                    TableMetadataMaintenanceReason::UnsupportedManifestAvro,
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        for manifest_location in manifest_paths {
             metadata_maintenance_referenced_manifest_file(
                 backend,
                 table_bucket,
                 scope,
                 warehouse_object_prefix,
-                manifest_location,
+                &manifest_location,
                 reports,
             )
             .await?;
         }
-    }
 
-    Ok(())
+        Ok(())
+    })
 }
 
-async fn metadata_maintenance_referenced_manifest_list<B>(
-    backend: &B,
-    table_bucket: &str,
-    scope: TableMaintenanceObjectScope<'_>,
-    warehouse_object_prefix: Option<&str>,
-    manifest_list_location: &str,
-    reports: &mut BTreeMap<String, TableMetadataMaintenanceReferencedObjectAccumulator>,
-) -> TableCatalogStoreResult<()>
+fn metadata_maintenance_referenced_manifest_file<'a, B>(
+    backend: &'a B,
+    table_bucket: &'a str,
+    scope: TableMaintenanceObjectScope<'a>,
+    warehouse_object_prefix: Option<&'a str>,
+    manifest_location: &'a str,
+    reports: &'a mut BTreeMap<String, TableMetadataMaintenanceReferencedObjectAccumulator>,
+) -> BoxFuture<'a, TableCatalogStoreResult<()>>
 where
     B: TableCatalogObjectBackend,
 {
-    let Some(manifest_list_key) = table_catalog_object_key_from_location(table_bucket, manifest_list_location) else {
-        insert_referenced_object_report(
-            reports,
-            manifest_list_location.to_string(),
-            TableMetadataMaintenanceObjectKind::ManifestList,
-            TableMetadataMaintenanceObjectState::ManualReviewRequired,
-            TableMetadataMaintenanceReason::UnsupportedManifestAvro,
-        );
-        return Ok(());
-    };
-    if !scope
-        .object_kind(warehouse_object_prefix, &manifest_list_key)
-        .is_some_and(|kind| {
-            table_maintenance_object_kind_matches_reference(&kind, &TableMetadataMaintenanceObjectKind::ManifestList)
-        })
-    {
-        insert_referenced_object_report(
-            reports,
-            manifest_list_key,
-            TableMetadataMaintenanceObjectKind::ManifestList,
-            TableMetadataMaintenanceObjectState::ManualReviewRequired,
-            TableMetadataMaintenanceReason::UnsupportedManifestAvro,
-        );
-        return Ok(());
-    }
-    insert_referenced_object_report(
-        reports,
-        manifest_list_key.clone(),
-        TableMetadataMaintenanceObjectKind::ManifestList,
-        TableMetadataMaintenanceObjectState::Retained,
-        TableMetadataMaintenanceReason::ManifestList,
-    );
-
-    let manifest_list_object = match backend
-        .read_object_limited(table_bucket, &manifest_list_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
-        .await
-    {
-        Ok(Some(manifest_list_object)) => manifest_list_object,
-        Ok(None) | Err(TableCatalogStoreError::Invalid(_)) => {
-            mark_referenced_object_manual_review(
-                reports,
-                &manifest_list_key,
-                TableMetadataMaintenanceReason::UnsupportedManifestAvro,
-            );
-            return Ok(());
-        }
-        Err(err) => return Err(err),
-    };
-    let manifest_paths = match decode_manifest_list_avro_async(manifest_list_object.data).await {
-        Ok(decoded) => decoded
-            .references
-            .into_iter()
-            .map(|reference| reference.manifest_path)
-            .collect::<Vec<_>>(),
-        Err(TableCatalogStoreError::Invalid(_)) => {
-            mark_referenced_object_manual_review(
-                reports,
-                &manifest_list_key,
-                TableMetadataMaintenanceReason::UnsupportedManifestAvro,
-            );
-            return Ok(());
-        }
-        Err(err) => return Err(err),
-    };
-    for manifest_location in manifest_paths {
-        metadata_maintenance_referenced_manifest_file(
-            backend,
-            table_bucket,
-            scope,
-            warehouse_object_prefix,
-            &manifest_location,
-            reports,
-        )
-        .await?;
-    }
-
-    Ok(())
-}
-
-async fn metadata_maintenance_referenced_manifest_file<B>(
-    backend: &B,
-    table_bucket: &str,
-    scope: TableMaintenanceObjectScope<'_>,
-    warehouse_object_prefix: Option<&str>,
-    manifest_location: &str,
-    reports: &mut BTreeMap<String, TableMetadataMaintenanceReferencedObjectAccumulator>,
-) -> TableCatalogStoreResult<()>
-where
-    B: TableCatalogObjectBackend,
-{
-    let Some(manifest_key) = table_catalog_object_key_from_location(table_bucket, manifest_location) else {
-        insert_referenced_object_report(
-            reports,
-            manifest_location.to_string(),
-            TableMetadataMaintenanceObjectKind::ManifestFile,
-            TableMetadataMaintenanceObjectState::ManualReviewRequired,
-            TableMetadataMaintenanceReason::UnsupportedManifestAvro,
-        );
-        return Ok(());
-    };
-    if !scope.object_kind(warehouse_object_prefix, &manifest_key).is_some_and(|kind| {
-        table_maintenance_object_kind_matches_reference(&kind, &TableMetadataMaintenanceObjectKind::ManifestFile)
-    }) {
-        insert_referenced_object_report(
-            reports,
-            manifest_key,
-            TableMetadataMaintenanceObjectKind::ManifestFile,
-            TableMetadataMaintenanceObjectState::ManualReviewRequired,
-            TableMetadataMaintenanceReason::UnsupportedManifestAvro,
-        );
-        return Ok(());
-    }
-    insert_referenced_object_report(
-        reports,
-        manifest_key.clone(),
-        TableMetadataMaintenanceObjectKind::ManifestFile,
-        TableMetadataMaintenanceObjectState::Retained,
-        TableMetadataMaintenanceReason::ManifestFile,
-    );
-
-    let manifest_object = match backend
-        .read_object_limited(table_bucket, &manifest_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
-        .await
-    {
-        Ok(Some(manifest_object)) => manifest_object,
-        Ok(None) | Err(TableCatalogStoreError::Invalid(_)) => {
-            mark_referenced_object_manual_review(reports, &manifest_key, TableMetadataMaintenanceReason::UnsupportedManifestAvro);
-            return Ok(());
-        }
-        Err(err) => return Err(err),
-    };
-    let file_references = match decode_manifest_avro_async(manifest_object.data).await {
-        Ok(decoded) => decoded
-            .references
-            .into_iter()
-            .map(|reference| (reference.location, reference.object_kind))
-            .collect::<Vec<_>>(),
-        Err(TableCatalogStoreError::Invalid(_)) => {
-            mark_referenced_object_manual_review(reports, &manifest_key, TableMetadataMaintenanceReason::UnsupportedManifestAvro);
-            return Ok(());
-        }
-        Err(err) => return Err(err),
-    };
-    for (file_location, object_kind) in file_references {
-        let Some(file_key) = table_catalog_object_key_from_location(table_bucket, &file_location) else {
+    Box::pin(async move {
+        let Some(manifest_key) = table_catalog_object_key_from_location(table_bucket, manifest_location) else {
             insert_referenced_object_report(
                 reports,
-                file_location,
-                object_kind,
+                manifest_location.to_string(),
+                TableMetadataMaintenanceObjectKind::ManifestFile,
                 TableMetadataMaintenanceObjectState::ManualReviewRequired,
                 TableMetadataMaintenanceReason::UnsupportedManifestAvro,
             );
-            continue;
+            return Ok(());
         };
-        if !scope
-            .object_kind(warehouse_object_prefix, &file_key)
-            .is_some_and(|kind| table_maintenance_object_kind_matches_reference(&kind, &object_kind))
+        if !scope.object_kind(warehouse_object_prefix, &manifest_key).is_some_and(|kind| {
+            table_maintenance_object_kind_matches_reference(&kind, &TableMetadataMaintenanceObjectKind::ManifestFile)
+        }) {
+            insert_referenced_object_report(
+                reports,
+                manifest_key,
+                TableMetadataMaintenanceObjectKind::ManifestFile,
+                TableMetadataMaintenanceObjectState::ManualReviewRequired,
+                TableMetadataMaintenanceReason::UnsupportedManifestAvro,
+            );
+            return Ok(());
+        }
+        insert_referenced_object_report(
+            reports,
+            manifest_key.clone(),
+            TableMetadataMaintenanceObjectKind::ManifestFile,
+            TableMetadataMaintenanceObjectState::Retained,
+            TableMetadataMaintenanceReason::ManifestFile,
+        );
+
+        let manifest_object = match backend
+            .read_object_limited(table_bucket, &manifest_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
+            .await
         {
+            Ok(Some(manifest_object)) => manifest_object,
+            Ok(None) | Err(TableCatalogStoreError::Invalid(_)) => {
+                mark_referenced_object_manual_review(
+                    reports,
+                    &manifest_key,
+                    TableMetadataMaintenanceReason::UnsupportedManifestAvro,
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        let file_references = match decode_manifest_avro_async(manifest_object.data).await {
+            Ok(decoded) => decoded
+                .references
+                .into_iter()
+                .map(|reference| (reference.location, reference.object_kind))
+                .collect::<Vec<_>>(),
+            Err(TableCatalogStoreError::Invalid(_)) => {
+                mark_referenced_object_manual_review(
+                    reports,
+                    &manifest_key,
+                    TableMetadataMaintenanceReason::UnsupportedManifestAvro,
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        for (file_location, object_kind) in file_references {
+            let Some(file_key) = table_catalog_object_key_from_location(table_bucket, &file_location) else {
+                insert_referenced_object_report(
+                    reports,
+                    file_location,
+                    object_kind,
+                    TableMetadataMaintenanceObjectState::ManualReviewRequired,
+                    TableMetadataMaintenanceReason::UnsupportedManifestAvro,
+                );
+                continue;
+            };
+            if !scope
+                .object_kind(warehouse_object_prefix, &file_key)
+                .is_some_and(|kind| table_maintenance_object_kind_matches_reference(&kind, &object_kind))
+            {
+                insert_referenced_object_report(
+                    reports,
+                    file_key,
+                    object_kind,
+                    TableMetadataMaintenanceObjectState::ManualReviewRequired,
+                    TableMetadataMaintenanceReason::UnsupportedManifestAvro,
+                );
+                continue;
+            }
             insert_referenced_object_report(
                 reports,
                 file_key,
-                object_kind,
-                TableMetadataMaintenanceObjectState::ManualReviewRequired,
-                TableMetadataMaintenanceReason::UnsupportedManifestAvro,
+                object_kind.clone(),
+                TableMetadataMaintenanceObjectState::Retained,
+                table_metadata_maintenance_reason_for_object_kind(&object_kind),
             );
-            continue;
         }
-        insert_referenced_object_report(
-            reports,
-            file_key,
-            object_kind.clone(),
-            TableMetadataMaintenanceObjectState::Retained,
-            table_metadata_maintenance_reason_for_object_kind(&object_kind),
-        );
-    }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 fn mark_referenced_object_manual_review(
@@ -710,13 +730,13 @@ pub(crate) fn metadata_maintenance_reachability_graph_report(
     }
 }
 
-pub(crate) async fn metadata_maintenance_object_cleanup_reports_for_entry<B>(
-    backend: &B,
-    entry: &TableEntry,
-    warehouse_object_prefix: Option<&str>,
-    referenced_object_reports: &[TableMetadataMaintenanceReferencedObjectReport],
+pub(crate) fn metadata_maintenance_object_cleanup_reports_for_entry<'a, B>(
+    backend: &'a B,
+    entry: &'a TableEntry,
+    warehouse_object_prefix: Option<&'a str>,
+    referenced_object_reports: &'a [TableMetadataMaintenanceReferencedObjectReport],
     now: OffsetDateTime,
-) -> TableCatalogStoreResult<(usize, Vec<String>, Vec<String>, Vec<TableMetadataMaintenanceObjectCleanupReport>)>
+) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataCleanupReportTuple>>
 where
     B: TableCatalogObjectBackend,
 {
@@ -728,129 +748,132 @@ where
         referenced_object_reports,
         now,
     )
-    .await
 }
 
-async fn metadata_maintenance_object_cleanup_reports_in_scope<B>(
-    backend: &B,
-    table_bucket: &str,
-    scope: TableMaintenanceObjectScope<'_>,
-    warehouse_object_prefix: Option<&str>,
-    referenced_object_reports: &[TableMetadataMaintenanceReferencedObjectReport],
+fn metadata_maintenance_object_cleanup_reports_in_scope<'a, B>(
+    backend: &'a B,
+    table_bucket: &'a str,
+    scope: TableMaintenanceObjectScope<'a>,
+    warehouse_object_prefix: Option<&'a str>,
+    referenced_object_reports: &'a [TableMetadataMaintenanceReferencedObjectReport],
     now: OffsetDateTime,
-) -> TableCatalogStoreResult<(usize, Vec<String>, Vec<String>, Vec<TableMetadataMaintenanceObjectCleanupReport>)>
+) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataCleanupReportTuple>>
 where
     B: TableCatalogObjectBackend,
 {
-    let scanned_objects = table_maintenance_cleanup_objects(backend, table_bucket, scope, warehouse_object_prefix).await?;
-    if referenced_object_reports
-        .iter()
-        .any(|report| report.state == TableMetadataMaintenanceObjectState::ManualReviewRequired)
-    {
-        return Ok((scanned_objects.len(), Vec::new(), Vec::new(), Vec::new()));
-    }
-
-    let referenced_locations = referenced_object_reports
-        .iter()
-        .filter_map(|report| table_catalog_object_key_from_location(table_bucket, &report.object_location))
-        .collect::<BTreeSet<_>>();
-    let mut cleanup_candidate_locations = Vec::new();
-    let mut deletable_object_locations = Vec::new();
-    let mut cleanup_reports = Vec::new();
-
-    for (object_location, object_kind) in scanned_objects {
-        if referenced_locations.contains(&object_location) {
-            continue;
+    Box::pin(async move {
+        let scanned_objects = table_maintenance_cleanup_objects(backend, table_bucket, scope, warehouse_object_prefix).await?;
+        if referenced_object_reports
+            .iter()
+            .any(|report| report.state == TableMetadataMaintenanceObjectState::ManualReviewRequired)
+        {
+            return Ok((scanned_objects.len(), Vec::new(), Vec::new(), Vec::new()));
         }
-        let mut reasons = BTreeSet::from([
-            table_metadata_maintenance_reason_for_object_kind(&object_kind),
-            TableMetadataMaintenanceReason::NoCurrentReachability,
-        ]);
-        let state = match backend.object_metadata(table_bucket, &object_location).await? {
-            Some(object) if metadata_candidate_is_past_safety_window(object.mod_time, now) => {
-                reasons.insert(TableMetadataMaintenanceReason::SafetyWindowSatisfied);
-                cleanup_candidate_locations.push(object_location.clone());
-                deletable_object_locations.push(object_location.clone());
-                TableMetadataMaintenanceObjectState::Deletable
-            }
-            _ => {
-                reasons.insert(TableMetadataMaintenanceReason::SafetyWindowPending);
-                cleanup_candidate_locations.push(object_location.clone());
-                TableMetadataMaintenanceObjectState::PendingSafetyWindow
-            }
-        };
-        cleanup_reports.push(TableMetadataMaintenanceObjectCleanupReport {
-            object_location,
-            object_kind,
-            state,
-            reasons: reasons.into_iter().collect(),
-        });
-    }
 
-    Ok((
-        referenced_locations.len() + cleanup_reports.len(),
-        cleanup_candidate_locations,
-        deletable_object_locations,
-        cleanup_reports,
-    ))
+        let referenced_locations = referenced_object_reports
+            .iter()
+            .filter_map(|report| table_catalog_object_key_from_location(table_bucket, &report.object_location))
+            .collect::<BTreeSet<_>>();
+        let mut cleanup_candidate_locations = Vec::new();
+        let mut deletable_object_locations = Vec::new();
+        let mut cleanup_reports = Vec::new();
+
+        for (object_location, object_kind) in scanned_objects {
+            if referenced_locations.contains(&object_location) {
+                continue;
+            }
+            let mut reasons = BTreeSet::from([
+                table_metadata_maintenance_reason_for_object_kind(&object_kind),
+                TableMetadataMaintenanceReason::NoCurrentReachability,
+            ]);
+            let state = match backend.object_metadata(table_bucket, &object_location).await? {
+                Some(object) if metadata_candidate_is_past_safety_window(object.mod_time, now) => {
+                    reasons.insert(TableMetadataMaintenanceReason::SafetyWindowSatisfied);
+                    cleanup_candidate_locations.push(object_location.clone());
+                    deletable_object_locations.push(object_location.clone());
+                    TableMetadataMaintenanceObjectState::Deletable
+                }
+                _ => {
+                    reasons.insert(TableMetadataMaintenanceReason::SafetyWindowPending);
+                    cleanup_candidate_locations.push(object_location.clone());
+                    TableMetadataMaintenanceObjectState::PendingSafetyWindow
+                }
+            };
+            cleanup_reports.push(TableMetadataMaintenanceObjectCleanupReport {
+                object_location,
+                object_kind,
+                state,
+                reasons: reasons.into_iter().collect(),
+            });
+        }
+
+        Ok((
+            referenced_locations.len() + cleanup_reports.len(),
+            cleanup_candidate_locations,
+            deletable_object_locations,
+            cleanup_reports,
+        ))
+    })
 }
 
-async fn table_maintenance_cleanup_objects<B>(
-    backend: &B,
-    table_bucket: &str,
-    scope: TableMaintenanceObjectScope<'_>,
-    warehouse_object_prefix: Option<&str>,
-) -> TableCatalogStoreResult<BTreeMap<String, TableMetadataMaintenanceObjectKind>>
+fn table_maintenance_cleanup_objects<'a, B>(
+    backend: &'a B,
+    table_bucket: &'a str,
+    scope: TableMaintenanceObjectScope<'a>,
+    warehouse_object_prefix: Option<&'a str>,
+) -> BoxFuture<'a, TableCatalogStoreResult<BTreeMap<String, TableMetadataMaintenanceObjectKind>>>
 where
     B: TableCatalogObjectBackend,
 {
-    let mut objects = BTreeMap::new();
-    let (metadata_dir, data_dir, delete_dir) = scope.object_directories()?;
-    let mut metadata_prefixes = vec![format!("{metadata_dir}/")];
-    let mut data_prefixes = vec![format!("{data_dir}/")];
-    let mut delete_prefixes = vec![format!("{delete_dir}/")];
-    if let Some(warehouse_object_prefix) = warehouse_object_prefix {
-        metadata_prefixes.push(format!("{warehouse_object_prefix}{METADATA_DIR}/"));
-        data_prefixes.push(format!("{warehouse_object_prefix}{DATA_DIR}/"));
-        delete_prefixes.push(format!("{warehouse_object_prefix}{DELETE_DIR}/"));
-    }
-    metadata_prefixes.sort();
-    metadata_prefixes.dedup();
-    data_prefixes.sort();
-    data_prefixes.dedup();
-    delete_prefixes.sort();
-    delete_prefixes.dedup();
+    Box::pin(async move {
+        let mut objects = BTreeMap::new();
+        let (metadata_dir, data_dir, delete_dir) = scope.object_directories()?;
+        let mut metadata_prefixes = vec![format!("{metadata_dir}/")];
+        let mut data_prefixes = vec![format!("{data_dir}/")];
+        let mut delete_prefixes = vec![format!("{delete_dir}/")];
+        if let Some(warehouse_object_prefix) = warehouse_object_prefix {
+            metadata_prefixes.push(format!("{warehouse_object_prefix}{METADATA_DIR}/"));
+            data_prefixes.push(format!("{warehouse_object_prefix}{DATA_DIR}/"));
+            delete_prefixes.push(format!("{warehouse_object_prefix}{DELETE_DIR}/"));
+        }
+        metadata_prefixes.sort();
+        metadata_prefixes.dedup();
+        data_prefixes.sort();
+        data_prefixes.dedup();
+        delete_prefixes.sort();
+        delete_prefixes.dedup();
 
-    for metadata_prefix in metadata_prefixes {
-        for object in backend.list_objects(table_bucket, &metadata_prefix).await? {
-            if let Some(kind) = scope.object_kind(warehouse_object_prefix, &object)
-                && matches!(
-                    kind,
-                    TableMetadataMaintenanceObjectKind::ManifestList | TableMetadataMaintenanceObjectKind::ManifestFile
-                )
-            {
-                objects.insert(object, kind);
+        for metadata_prefix in metadata_prefixes {
+            for object in backend.list_objects(table_bucket, &metadata_prefix).await? {
+                if let Some(kind) = scope.object_kind(warehouse_object_prefix, &object)
+                    && matches!(
+                        kind,
+                        TableMetadataMaintenanceObjectKind::ManifestList | TableMetadataMaintenanceObjectKind::ManifestFile
+                    )
+                {
+                    objects.insert(object, kind);
+                }
             }
         }
-    }
 
-    for data_prefix in data_prefixes {
-        for object in backend.list_objects(table_bucket, &data_prefix).await? {
-            if scope.object_kind(warehouse_object_prefix, &object) == Some(TableMetadataMaintenanceObjectKind::DataFile) {
-                objects.insert(object, TableMetadataMaintenanceObjectKind::DataFile);
+        for data_prefix in data_prefixes {
+            for object in backend.list_objects(table_bucket, &data_prefix).await? {
+                if scope.object_kind(warehouse_object_prefix, &object) == Some(TableMetadataMaintenanceObjectKind::DataFile) {
+                    objects.insert(object, TableMetadataMaintenanceObjectKind::DataFile);
+                }
             }
         }
-    }
 
-    for delete_prefix in delete_prefixes {
-        for object in backend.list_objects(table_bucket, &delete_prefix).await? {
-            if scope.object_kind(warehouse_object_prefix, &object) == Some(TableMetadataMaintenanceObjectKind::DeleteFile) {
-                objects.insert(object, TableMetadataMaintenanceObjectKind::DeleteFile);
+        for delete_prefix in delete_prefixes {
+            for object in backend.list_objects(table_bucket, &delete_prefix).await? {
+                if scope.object_kind(warehouse_object_prefix, &object) == Some(TableMetadataMaintenanceObjectKind::DeleteFile) {
+                    objects.insert(object, TableMetadataMaintenanceObjectKind::DeleteFile);
+                }
             }
         }
-    }
 
-    Ok(objects)
+        Ok(objects)
+    })
 }
 
 pub(crate) fn mark_deleted_metadata_object_reports(
@@ -893,96 +916,98 @@ pub(crate) fn mark_deleted_object_cleanup_reports(
     }
 }
 
-pub(crate) async fn diagnose_table_catalog_from_export<B>(
-    backend: &B,
+pub(crate) fn diagnose_table_catalog_from_export<'a, B>(
+    backend: &'a B,
     catalog: TableCatalogExport,
     commit_recovery: TableCommitRecoveryReport,
     retain_recent_metadata_files: usize,
-) -> TableCatalogStoreResult<TableCatalogDiagnosticsReport>
+) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogDiagnosticsReport>>
 where
     B: TableCatalogObjectBackend,
 {
-    let current_metadata_location =
-        table_catalog_object_key_from_location(&catalog.table.table_bucket, &catalog.table.metadata_location);
-    let backing_manifest = catalog.backing_manifest.clone();
-    let metadata_prefix = table_metadata_dir_path_for_entry(&catalog.table)
-        .ok()
-        .map(|directory| format!("{directory}/"));
-    let is_valid_location = |location: &str| {
-        metadata_prefix.as_ref().is_some_and(|prefix| {
-            location
-                .strip_prefix(prefix.as_str())
-                .is_some_and(is_valid_table_metadata_file_name)
-        })
-    };
-    let mut retained = BTreeSet::new();
-    let mut current_metadata_for_refs = None;
-    let current_metadata_status =
-        if let Some(current_metadata_location) = current_metadata_location.filter(|location| is_valid_location(location)) {
-            retained.insert(current_metadata_location.clone());
-            match read_table_metadata_value(backend, &catalog.table_bucket.table_bucket, &current_metadata_location).await {
-                Ok(Some(current_metadata)) => {
-                    retained.extend(metadata_log_locations_matching(
-                        &current_metadata,
-                        &catalog.table_bucket.table_bucket,
-                        is_valid_location,
-                    ));
-                    current_metadata_for_refs = Some(current_metadata);
-                    TableMetadataPointerStatus::Valid
-                }
-                Ok(None) => TableMetadataPointerStatus::MissingObject,
-                Err(TableCatalogStoreError::Invalid(_)) => TableMetadataPointerStatus::InvalidJson,
-                Err(err) => return Err(err),
-            }
-        } else {
-            TableMetadataPointerStatus::InvalidLocation
+    Box::pin(async move {
+        let current_metadata_location =
+            table_catalog_object_key_from_location(&catalog.table.table_bucket, &catalog.table.metadata_location);
+        let backing_manifest = catalog.backing_manifest.clone();
+        let metadata_prefix = table_metadata_dir_path_for_entry(&catalog.table)
+            .ok()
+            .map(|directory| format!("{directory}/"));
+        let is_valid_location = |location: &str| {
+            metadata_prefix.as_ref().is_some_and(|prefix| {
+                location
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(is_valid_table_metadata_file_name)
+            })
         };
+        let mut retained = BTreeSet::new();
+        let mut current_metadata_for_refs = None;
+        let current_metadata_status =
+            if let Some(current_metadata_location) = current_metadata_location.filter(|location| is_valid_location(location)) {
+                retained.insert(current_metadata_location.clone());
+                match read_table_metadata_value(backend, &catalog.table_bucket.table_bucket, &current_metadata_location).await {
+                    Ok(Some(current_metadata)) => {
+                        retained.extend(metadata_log_locations_matching(
+                            &current_metadata,
+                            &catalog.table_bucket.table_bucket,
+                            is_valid_location,
+                        ));
+                        current_metadata_for_refs = Some(current_metadata);
+                        TableMetadataPointerStatus::Valid
+                    }
+                    Ok(None) => TableMetadataPointerStatus::MissingObject,
+                    Err(TableCatalogStoreError::Invalid(_)) => TableMetadataPointerStatus::InvalidJson,
+                    Err(err) => return Err(err),
+                }
+            } else {
+                TableMetadataPointerStatus::InvalidLocation
+            };
 
-    let mut metadata_locations = Vec::new();
-    // A renamed or registered table can keep a metadata directory unrelated to its current name.
-    // If the pointer is invalid, no directory can safely be treated as owned by this table.
-    if let Some(metadata_prefix) = metadata_prefix.as_ref() {
-        for object in backend
-            .list_objects(&catalog.table_bucket.table_bucket, metadata_prefix)
-            .await?
-        {
-            if is_valid_location(&object) {
-                metadata_locations.push(object);
+        let mut metadata_locations = Vec::new();
+        // A renamed or registered table can keep a metadata directory unrelated to its current name.
+        // If the pointer is invalid, no directory can safely be treated as owned by this table.
+        if let Some(metadata_prefix) = metadata_prefix.as_ref() {
+            for object in backend
+                .list_objects(&catalog.table_bucket.table_bucket, metadata_prefix)
+                .await?
+            {
+                if is_valid_location(&object) {
+                    metadata_locations.push(object);
+                }
             }
         }
-    }
-    metadata_locations.sort();
-    metadata_locations.dedup();
+        metadata_locations.sort();
+        metadata_locations.dedup();
 
-    for metadata_location in metadata_locations.iter().rev().take(retain_recent_metadata_files) {
-        retained.insert(metadata_location.clone());
-    }
-    if let Some(current_metadata) = current_metadata_for_refs.as_ref() {
-        retained.extend(
-            metadata_locations_for_protected_snapshot_refs_matching(
-                backend,
-                &catalog.table_bucket.table_bucket,
-                current_metadata,
-                &metadata_locations,
-                is_valid_location,
-            )
-            .await?,
-        );
-    }
+        for metadata_location in metadata_locations.iter().rev().take(retain_recent_metadata_files) {
+            retained.insert(metadata_location.clone());
+        }
+        if let Some(current_metadata) = current_metadata_for_refs.as_ref() {
+            retained.extend(
+                metadata_locations_for_protected_snapshot_refs_matching(
+                    backend,
+                    &catalog.table_bucket.table_bucket,
+                    current_metadata,
+                    &metadata_locations,
+                    is_valid_location,
+                )
+                .await?,
+            );
+        }
 
-    let orphan_metadata_candidate_locations = metadata_locations
-        .into_iter()
-        .filter(|metadata_location| !retained.contains(metadata_location))
-        .collect();
-    let (recovery_status, recommended_actions) = table_catalog_recovery_summary(&current_metadata_status, &commit_recovery);
+        let orphan_metadata_candidate_locations = metadata_locations
+            .into_iter()
+            .filter(|metadata_location| !retained.contains(metadata_location))
+            .collect();
+        let (recovery_status, recommended_actions) = table_catalog_recovery_summary(&current_metadata_status, &commit_recovery);
 
-    Ok(TableCatalogDiagnosticsReport {
-        catalog,
-        current_metadata_status,
-        recovery_status,
-        recommended_actions,
-        commit_recovery,
-        backing_manifest,
-        orphan_metadata_candidate_locations,
+        Ok(TableCatalogDiagnosticsReport {
+            catalog,
+            current_metadata_status,
+            recovery_status,
+            recommended_actions,
+            commit_recovery,
+            backing_manifest,
+            orphan_metadata_candidate_locations,
+        })
     })
 }

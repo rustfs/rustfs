@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::table_catalog::VectorEffectiveEncryptionV1;
+use futures::{FutureExt as _, future::BoxFuture};
 use rustfs_gateway_types::persistence::{
     PersistedBucketEncryptionConfiguration, PersistedBucketEncryptionRule, PersistedEncryptionByDefault,
 };
@@ -107,83 +108,86 @@ pub(super) fn configuration_xml(value: &VectorEffectiveEncryptionV1) -> Result<V
     .map_err(|_| unavailable())
 }
 
-pub(super) async fn preflight(
-    server: &ServerContextSlot,
-    envelope: &RequestEnvelope,
-    encryption: &VectorEffectiveEncryptionV1,
+pub(super) fn preflight<'a>(
+    server: &'a ServerContextSlot,
+    envelope: &'a RequestEnvelope,
+    encryption: &'a VectorEffectiveEncryptionV1,
     writes: bool,
-) -> Result<(), ProtocolError> {
-    if matches!(encryption, VectorEffectiveEncryptionV1::Unencrypted) {
-        return Ok(());
-    }
-    let app = server.installed_app_context().ok_or_else(unavailable)?;
-    let kms = app.kms().handle();
-    if let VectorEffectiveEncryptionV1::AwsKms { key_id, .. } = encryption {
-        let info = envelope.req_info().ok_or_else(denied)?;
-        let credential = info.cred.as_ref().ok_or_else(denied)?;
-        let iam = app.iam().handle();
-        let claims = credential.claims.clone().unwrap_or_default();
-        for action in [
-            Some(KmsAction::DecryptAction),
-            writes.then_some(KmsAction::GenerateDataKeyAction),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let (conditions, is_owner) = admission::authorization_conditions(&app, envelope, Action::KmsAction(action))?;
-            if !iam
-                .is_allowed(&Args {
-                    account: &credential.access_key,
-                    groups: &credential.groups,
-                    action: Action::KmsAction(action),
-                    bucket: "",
-                    object: key_id,
-                    conditions: &conditions,
-                    is_owner,
-                    claims: &claims,
-                    deny_only: false,
-                })
-                .await
+) -> BoxFuture<'a, Result<(), ProtocolError>> {
+    async move {
+        if matches!(encryption, VectorEffectiveEncryptionV1::Unencrypted) {
+            return Ok(());
+        }
+        let app = server.installed_app_context().ok_or_else(unavailable)?;
+        let kms = app.kms().handle();
+        if let VectorEffectiveEncryptionV1::AwsKms { key_id, .. } = encryption {
+            let info = envelope.req_info().ok_or_else(denied)?;
+            let credential = info.cred.as_ref().ok_or_else(denied)?;
+            let iam = app.iam().handle();
+            let claims = credential.claims.clone().unwrap_or_default();
+            for action in [
+                Some(KmsAction::DecryptAction),
+                writes.then_some(KmsAction::GenerateDataKeyAction),
+            ]
+            .into_iter()
+            .flatten()
             {
-                return Err(denied());
+                let (conditions, is_owner) = admission::authorization_conditions(&app, envelope, Action::KmsAction(action))?;
+                if !iam
+                    .is_allowed(&Args {
+                        account: &credential.access_key,
+                        groups: &credential.groups,
+                        action: Action::KmsAction(action),
+                        bucket: "",
+                        object: key_id,
+                        conditions: &conditions,
+                        is_owner,
+                        claims: &claims,
+                        deny_only: false,
+                    })
+                    .await
+                {
+                    return Err(denied());
+                }
+            }
+            let manager = kms.get_manager().await.ok_or_else(unavailable)?;
+            let mut context = OperationContext::new(credential.access_key.clone());
+            context.source_ip = envelope.remote_addr().map(|address| address.ip().to_string());
+            context.user_agent = envelope
+                .headers()
+                .get(http::header::USER_AGENT)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let metadata = manager
+                .describe_key_with_context(DescribeKeyRequest { key_id: key_id.clone() }, &context)
+                .await
+                .map_err(kms_error)?
+                .key_metadata;
+            let invalid = match metadata.key_state {
+                KeyState::Enabled => None,
+                KeyState::Disabled => Some((ErrorCode::KmsDisabled, "KMS key is disabled")),
+                KeyState::PendingDeletion | KeyState::PendingImport | KeyState::Unavailable => {
+                    Some((ErrorCode::KmsInvalidState, "KMS key is in an invalid state"))
+                }
+            };
+            if let Some((code, message)) = invalid {
+                return Err(ProtocolError::new(code, message));
+            }
+            if metadata.key_usage != KeyUsage::EncryptDecrypt {
+                return Err(ProtocolError::new(ErrorCode::KmsInvalidKeyUsage, "KMS key cannot encrypt Vector data"));
             }
         }
-        let manager = kms.get_manager().await.ok_or_else(unavailable)?;
-        let mut context = OperationContext::new(credential.access_key.clone());
-        context.source_ip = envelope.remote_addr().map(|address| address.ip().to_string());
-        context.user_agent = envelope
-            .headers()
-            .get(http::header::USER_AGENT)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let metadata = manager
-            .describe_key_with_context(DescribeKeyRequest { key_id: key_id.clone() }, &context)
-            .await
-            .map_err(kms_error)?
-            .key_metadata;
-        let invalid = match metadata.key_state {
-            KeyState::Enabled => None,
-            KeyState::Disabled => Some((ErrorCode::KmsDisabled, "KMS key is disabled")),
-            KeyState::PendingDeletion | KeyState::PendingImport | KeyState::Unavailable => {
-                Some((ErrorCode::KmsInvalidState, "KMS key is in an invalid state"))
+        if kms.get_encryption_service().await.is_none() {
+            let local_aes256_ready = matches!(encryption, VectorEffectiveEncryptionV1::Aes256)
+                && matches!(kms.get_status().await, rustfs_kms::KmsServiceStatus::NotConfigured)
+                && rustfs_sse::LocalSseDekProvider::validate_config().is_ok();
+            if !local_aes256_ready {
+                return Err(unavailable());
             }
-        };
-        if let Some((code, message)) = invalid {
-            return Err(ProtocolError::new(code, message));
         }
-        if metadata.key_usage != KeyUsage::EncryptDecrypt {
-            return Err(ProtocolError::new(ErrorCode::KmsInvalidKeyUsage, "KMS key cannot encrypt Vector data"));
-        }
+        Ok(())
     }
-    if kms.get_encryption_service().await.is_none() {
-        let local_aes256_ready = matches!(encryption, VectorEffectiveEncryptionV1::Aes256)
-            && matches!(kms.get_status().await, rustfs_kms::KmsServiceStatus::NotConfigured)
-            && rustfs_sse::LocalSseDekProvider::validate_config().is_ok();
-        if !local_aes256_ready {
-            return Err(unavailable());
-        }
-    }
-    Ok(())
+    .boxed()
 }
 
 fn kms_error(error: KmsError) -> ProtocolError {

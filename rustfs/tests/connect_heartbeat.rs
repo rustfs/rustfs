@@ -61,7 +61,7 @@ impl TestPki {
     fn new() -> Self {
         rustfs_tls_runtime::ensure_crypto_provider().expect("install the configured TLS crypto provider");
         let now = OffsetDateTime::now_utc();
-        let root_key = KeyPair::generate().expect("generate root key");
+        let root_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("generate root key");
         let mut root_params = CertificateParams::default();
         root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         root_params.not_before = now - time::Duration::days(30);
@@ -69,7 +69,7 @@ impl TestPki {
         root_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::DigitalSignature];
         let root = root_params.self_signed(&root_key).expect("sign root");
 
-        let server_key = KeyPair::generate().expect("generate server key");
+        let server_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("generate server key");
         let mut server_params = CertificateParams::default();
         server_params.not_before = now - time::Duration::hours(1);
         server_params.not_after = now + time::Duration::days(2);
@@ -120,7 +120,7 @@ impl TestPki {
         let device_key = if bind_identity {
             KeyPair::from_pkcs8_der_and_sign_algo(&private_key, &rcgen::PKCS_ECDSA_P256_SHA256).expect("device key")
         } else {
-            KeyPair::generate().expect("mismatched device key")
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("mismatched device key")
         };
         let mut params = CertificateParams::default();
         params.not_before = not_before;

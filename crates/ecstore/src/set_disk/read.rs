@@ -46,6 +46,7 @@ use crate::io_support::bitrot::{BitrotReaderStageMetrics, DeferredReaderStripeHa
 use crate::set_disk::coding;
 use crate::set_disk::runtime_sources;
 use crate::set_disk::shard_source::{ShardReadCost, ShardReadRepair};
+use futures::FutureExt as _;
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::{
     future::Future,
@@ -1061,15 +1062,8 @@ impl SetDisks {
             include_part_checksums: true,
             ..opts.clone()
         };
-        Box::pin(self.read_latest_past_dangling_versions(
-            bucket,
-            object,
-            &opts,
-            read_data,
-            MetadataReadPurpose::FullLayout,
-            disks,
-        ))
-        .await
+        self.read_latest_past_dangling_versions(bucket, object, &opts, read_data, MetadataReadPurpose::FullLayout, disks)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1263,7 +1257,27 @@ impl SetDisks {
         let metadata_fanout_complete = metadata_read.is_complete();
         let condition_stopped = metadata_read.condition_stopped;
         let verified_inline_body = metadata_read.verified_inline_body.take();
-        let (mut parts_metadata, errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
+        let (mut parts_metadata, mut errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
+        // If metadata quorum would fail while one or more remote disks were speculatively
+        // bypassed (`Offline`/`Returning` or host-timeout `PeerHealthState::is_degraded`),
+        // run one bounded on-demand recovery probe and retry only those bypassed slots before
+        // returning 503 (`ErasureReadQuorum`).
+        if parts_metadata.len() > 1 {
+            let parities = Self::list_object_parities(&parts_metadata, &errs);
+            if Self::common_parity(&parities, self.default_parity_count as i32) < 0 {
+                self.rescue_bypassed_metadata_quorum_slots(
+                    &disks,
+                    &mut parts_metadata,
+                    &mut errs,
+                    bucket,
+                    object,
+                    vid,
+                    opts,
+                    read_data,
+                )
+                .await;
+            }
+        }
         let check_local_absence = |error| check_absence(error, metadata_fanout_complete.then_some(errs.as_slice()));
         metadata_fanout_diagnostics.record(metadata_metrics_path);
         // warn!("get_object_fileinfo parts_metadata {:?}", &parts_metadata);
@@ -1291,8 +1305,9 @@ impl SetDisks {
                     && dangling_read.skips_dangling_versions()
                     && metadata_fanout_complete
                     && !is_meta_bucket
-                    && let Some(snapshot) =
-                        Box::pin(self.read_latest_past_dangling_versions(bucket, object, opts, read_data, purpose, &disks)).await
+                    && let Some(snapshot) = self
+                        .read_latest_past_dangling_versions(bucket, object, opts, read_data, purpose, &disks)
+                        .await
                 {
                     rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, "reached");
                     record_get_stage_duration_if_enabled(
@@ -1346,9 +1361,9 @@ impl SetDisks {
                         && dangling_read.skips_dangling_versions()
                         && metadata_fanout_complete
                         && !is_meta_bucket
-                        && let Some(snapshot) =
-                            Box::pin(self.read_latest_past_dangling_versions(bucket, object, opts, read_data, purpose, &disks))
-                                .await
+                        && let Some(snapshot) = self
+                            .read_latest_past_dangling_versions(bucket, object, opts, read_data, purpose, &disks)
+                            .await
                     {
                         rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, "reached");
                         return Ok(snapshot);
@@ -1498,6 +1513,101 @@ impl SetDisks {
         Ok(snapshot)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn rescue_bypassed_metadata_quorum_slots(
+        &self,
+        disks: &[Option<DiskStore>],
+        parts_metadata: &mut [FileInfo],
+        errs: &mut [Option<DiskError>],
+        bucket: &str,
+        object: &str,
+        vid: &str,
+        opts: &ObjectOptions,
+        read_data: bool,
+    ) -> bool {
+        let candidate_indices: Vec<usize> = errs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, err)| {
+                if !matches!(err, Some(DiskError::Timeout | DiskError::FaultyDisk | DiskError::FaultyRemoteDisk)) {
+                    return None;
+                }
+                let disk = disks.get(idx).and_then(Option::as_ref)?;
+                disk.is_quorum_recovery_bypassed().then_some(idx)
+            })
+            .collect();
+        if candidate_indices.is_empty() {
+            return false;
+        }
+
+        let mut probes = FuturesUnordered::new();
+        let mut probed_degraded_addrs = std::collections::HashSet::new();
+        for &idx in &candidate_indices {
+            let Some(disk) = disks.get(idx).and_then(Option::as_ref) else {
+                continue;
+            };
+            if !disk.is_faulty()
+                && let Some(addr) = disk.remote_peer_addr()
+                && !probed_degraded_addrs.insert(addr.to_owned())
+            {
+                continue;
+            }
+            probes.push(disk.probe_quorum_recovery_if_bypassed());
+        }
+        let mut recovered_any = false;
+        while let Some(recovered) = probes.next().await {
+            recovered_any |= recovered;
+        }
+        if !recovered_any {
+            return false;
+        }
+
+        let read_opts = ReadOptions {
+            incl_free_versions: opts.incl_free_versions,
+            read_data,
+            healing: false,
+            ..Default::default()
+        };
+        let mut retries = FuturesUnordered::new();
+        for &idx in &candidate_indices {
+            let Some(disk) = disks.get(idx).and_then(Option::as_ref) else {
+                continue;
+            };
+            if disk.is_quorum_recovery_bypassed() {
+                continue;
+            }
+            let read_opts_ref = &read_opts;
+            retries.push(async move {
+                let res = match tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    disk.read_version("", bucket, object, vid, read_opts_ref),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(DiskError::Timeout),
+                };
+                (idx, res)
+            });
+        }
+        let mut updated = false;
+        while let Some((idx, res)) = retries.next().await {
+            match res {
+                Ok(fi) => {
+                    parts_metadata[idx] = fi;
+                    errs[idx] = None;
+                    updated = true;
+                }
+                Err(err) => {
+                    parts_metadata[idx] = FileInfo::default();
+                    errs[idx] = Some(err);
+                    updated = true;
+                }
+            }
+        }
+        updated
+    }
+
     /// A latest read whose split cannot reach read quorum may still have a
     /// readable older version under newer versions that never committed;
     /// MinIO resolves this in `pickLatestQuorumFilesInfo`. With every drive
@@ -1506,202 +1616,209 @@ impl SetDisks {
     /// version whose exact read proves it dangling (the NoSuchVersion an
     /// explicit GET reports) is skipped and queued for heal, which owns its
     /// cleanup; any other outcome keeps the read-quorum error.
-    async fn read_latest_past_dangling_versions(
-        &self,
-        bucket: &str,
-        object: &str,
-        opts: &ObjectOptions,
+    fn read_latest_past_dangling_versions<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        opts: &'a ObjectOptions,
         read_data: bool,
         purpose: MetadataReadPurpose,
-        disks: &[Option<DiskStore>],
-    ) -> Option<GetObjectFileInfo> {
-        let disk_object = rustfs_utils::path::encode_dir_object_ref(object);
-        let (raw, errs) = Self::read_all_raw_file_info(disks, bucket, &disk_object, false).await;
-        if errs
-            .iter()
-            .any(|err| err.as_ref().is_some_and(|err| !matches!(err, DiskError::FileNotFound)))
-        {
-            return None;
-        }
-        // Stacks are newest first, so only each drive's first few headers can
-        // matter. Keep a version's newest modification time across drives: a
-        // rewritten null version can carry different times on different drives.
-        let mut newest = std::collections::HashMap::<Option<uuid::Uuid>, Option<time::OffsetDateTime>>::new();
-        let mut truncated = false;
-        let mut metadata = Vec::with_capacity(raw.len());
-        for raw in raw.into_iter().flatten() {
-            let mut meta = rustfs_filemeta::FileMeta::load(&raw.buf).ok()?;
-            let mut versions = meta
-                .versions
+        disks: &'a [Option<DiskStore>],
+    ) -> futures::future::BoxFuture<'a, Option<GetObjectFileInfo>> {
+        async move {
+            let disk_object = rustfs_utils::path::encode_dir_object_ref(object);
+            let (raw, errs) = Self::read_all_raw_file_info(disks, bucket, &disk_object, false).await;
+            if errs
                 .iter()
-                .enumerate()
-                .filter(|(_, version)| !version.header.free_version());
-            let mut retained_end = 0;
-            for (index, version) in versions.by_ref().take(MAX_DANGLING_LATEST_VERSIONS) {
-                let mod_time = newest.entry(version.header.version_id).or_insert(version.header.mod_time);
-                *mod_time = (*mod_time).max(version.header.mod_time);
-                retained_end = index + 1;
-            }
-            truncated |= versions.next().is_some();
-            meta.versions.truncate(retained_end);
-            metadata.push(meta);
-        }
-        let mut candidates = newest.into_iter().collect::<Vec<_>>();
-        candidates.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-
-        // Use the stored header for equal-time ordering: re-encoding a selected
-        // FileInfo can change legacy signatures or omit part-checksum metadata.
-        let selected_header = |snapshot: &GetObjectFileInfo| {
-            let selected = snapshot.fi();
-            let without_data;
-            let selected = if selected.data.is_some() {
-                let mut metadata = selected.clone();
-                metadata.data = None;
-                without_data = metadata;
-                &without_data
-            } else {
-                selected
-            };
-            let selected_version = selected.version_id.unwrap_or_else(uuid::Uuid::nil);
-            let mut version_buffer = uuid::Uuid::encode_buffer();
-            let version_id = selected_version.as_hyphenated().encode_lower(&mut version_buffer);
-            let include_part_checksums =
-                opts.include_part_checksums || opts.part_number.is_some() || opts.data_movement || opts.raw_data_movement_read;
-            metadata.iter().find_map(|meta| {
-                let version = meta
-                    .versions
-                    .iter()
-                    .filter(|version| !version.header.free_version())
-                    .take(MAX_DANGLING_LATEST_VERSIONS)
-                    .find(|version| {
-                        version.header.version_id.unwrap_or_else(uuid::Uuid::nil) == selected_version
-                            && version.header.mod_time == selected.mod_time
-                    })?;
-                let mut original = if include_part_checksums {
-                    meta.into_fileinfo(&selected.volume, &selected.name, version_id, false, opts.incl_free_versions, true)
-                } else {
-                    meta.into_fileinfo_without_part_checksums(
-                        &selected.volume,
-                        &selected.name,
-                        version_id,
-                        false,
-                        opts.incl_free_versions,
-                    )
-                }
-                .ok()?;
-                if !include_part_checksums {
-                    rustfs_utils::http::remove_str(&mut original.metadata, rustfs_utils::http::SUFFIX_PART_CHECKSUMS);
-                }
-                original.data = None;
-                original.is_latest = selected.is_latest;
-                original.successor_mod_time = selected.successor_mod_time;
-                original.num_versions = selected.num_versions;
-                (&original == selected).then_some(version.header.clone())
-            })
-        };
-
-        let mut best: Option<(Option<time::OffsetDateTime>, GetObjectFileInfo)> = None;
-        let mut skipped = Vec::new();
-        let mut recovered_null_overwrite = false;
-        let mut settled = false;
-        for (reads, (version_id, newest_mod_time)) in candidates.into_iter().enumerate() {
-            if best.as_ref().is_some_and(|(selected, _)| newest_mod_time < *selected) {
-                settled = true;
-                break;
-            }
-            if reads == MAX_DANGLING_LATEST_VERSIONS {
+                .any(|err| err.as_ref().is_some_and(|err| !matches!(err, DiskError::FileNotFound)))
+            {
                 return None;
             }
-            // The nil UUID addresses the null version slot at this layer.
-            let version_id = version_id.unwrap_or_else(uuid::Uuid::nil);
-            let exact = ObjectOptions {
-                version_id: Some(version_id.to_string()),
-                ..opts.clone()
-            };
-            let resolved_snapshot = match Box::pin(self.get_object_fileinfo_gated_inner(
-                bucket,
-                object,
-                &exact,
-                read_data,
-                false,
-                purpose,
-                DanglingRead::ReportNotFound,
-            ))
-            .await
-            {
-                Ok(snapshot) => Some((snapshot, true)),
-                Err(StorageError::VersionNotFound(..)) => {
-                    if !opts.suppress_read_repair {
-                        skipped.push(version_id);
+            // Stacks are newest first, so only each drive's first few headers can
+            // matter. Keep a version's newest modification time across drives: a
+            // rewritten null version can carry different times on different drives.
+            let mut newest = std::collections::HashMap::<Option<uuid::Uuid>, Option<time::OffsetDateTime>>::new();
+            let mut truncated = false;
+            let mut metadata = Vec::with_capacity(raw.len());
+            for raw in raw.into_iter().flatten() {
+                let mut meta = rustfs_filemeta::FileMeta::load(&raw.buf).ok()?;
+                let mut versions = meta
+                    .versions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, version)| !version.header.free_version());
+                let mut retained_end = 0;
+                for (index, version) in versions.by_ref().take(MAX_DANGLING_LATEST_VERSIONS) {
+                    let mod_time = newest.entry(version.header.version_id).or_insert(version.header.mod_time);
+                    *mod_time = (*mod_time).max(version.header.mod_time);
+                    retained_end = index + 1;
+                }
+                truncated |= versions.next().is_some();
+                meta.versions.truncate(retained_end);
+                metadata.push(meta);
+            }
+            let mut candidates = newest.into_iter().collect::<Vec<_>>();
+            candidates.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+
+            // Use the stored header for equal-time ordering: re-encoding a selected
+            // FileInfo can change legacy signatures or omit part-checksum metadata.
+            let selected_header = |snapshot: &GetObjectFileInfo| {
+                let selected = snapshot.fi();
+                let without_data;
+                let selected = if selected.data.is_some() {
+                    let mut metadata = selected.clone();
+                    metadata.data = None;
+                    without_data = metadata;
+                    &without_data
+                } else {
+                    selected
+                };
+                let selected_version = selected.version_id.unwrap_or_else(uuid::Uuid::nil);
+                let mut version_buffer = uuid::Uuid::encode_buffer();
+                let version_id = selected_version.as_hyphenated().encode_lower(&mut version_buffer);
+                let include_part_checksums = opts.include_part_checksums
+                    || opts.part_number.is_some()
+                    || opts.data_movement
+                    || opts.raw_data_movement_read;
+                metadata.iter().find_map(|meta| {
+                    let version = meta
+                        .versions
+                        .iter()
+                        .filter(|version| !version.header.free_version())
+                        .take(MAX_DANGLING_LATEST_VERSIONS)
+                        .find(|version| {
+                            version.header.version_id.unwrap_or_else(uuid::Uuid::nil) == selected_version
+                                && version.header.mod_time == selected.mod_time
+                        })?;
+                    let mut original = if include_part_checksums {
+                        meta.into_fileinfo(&selected.volume, &selected.name, version_id, false, opts.incl_free_versions, true)
+                    } else {
+                        meta.into_fileinfo_without_part_checksums(
+                            &selected.volume,
+                            &selected.name,
+                            version_id,
+                            false,
+                            opts.incl_free_versions,
+                        )
                     }
-                    None
-                }
-                Err(StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(..)) if version_id.is_nil() => {
-                    let snapshot = self
-                        .read_null_version_past_incomplete_overwrites(bucket, object, &exact, read_data, disks)
-                        .await?;
-                    recovered_null_overwrite = true;
-                    Some((snapshot, false))
-                }
-                Err(_) => return None,
+                    .ok()?;
+                    if !include_part_checksums {
+                        rustfs_utils::http::remove_str(&mut original.metadata, rustfs_utils::http::SUFFIX_PART_CHECKSUMS);
+                    }
+                    original.data = None;
+                    original.is_latest = selected.is_latest;
+                    original.successor_mod_time = selected.successor_mod_time;
+                    original.num_versions = selected.num_versions;
+                    (&original == selected).then_some(version.header.clone())
+                })
             };
-            if let Some((snapshot, require_live_header)) = resolved_snapshot {
-                let selected = snapshot.fi().mod_time;
-                let replace = match best.as_ref() {
-                    Some((current, previous)) if selected == *current => {
-                        if require_live_header {
-                            selected_header(&snapshot)?.sorts_before(&selected_header(previous)?)
-                        } else {
-                            match (selected_header(&snapshot), selected_header(previous)) {
-                                (Some(left), Some(right)) => left.sorts_before(&right),
-                                _ => false,
+
+            let mut best: Option<(Option<time::OffsetDateTime>, GetObjectFileInfo)> = None;
+            let mut skipped = Vec::new();
+            let mut recovered_null_overwrite = false;
+            let mut settled = false;
+            for (reads, (version_id, newest_mod_time)) in candidates.into_iter().enumerate() {
+                if best.as_ref().is_some_and(|(selected, _)| newest_mod_time < *selected) {
+                    settled = true;
+                    break;
+                }
+                if reads == MAX_DANGLING_LATEST_VERSIONS {
+                    return None;
+                }
+                // The nil UUID addresses the null version slot at this layer.
+                let version_id = version_id.unwrap_or_else(uuid::Uuid::nil);
+                let exact = ObjectOptions {
+                    version_id: Some(version_id.to_string()),
+                    ..opts.clone()
+                };
+                let resolved_snapshot = match self
+                    .get_object_fileinfo_gated_inner(
+                        bucket,
+                        object,
+                        &exact,
+                        read_data,
+                        false,
+                        purpose,
+                        DanglingRead::ReportNotFound,
+                    )
+                    .boxed()
+                    .await
+                {
+                    Ok(snapshot) => Some((snapshot, true)),
+                    Err(StorageError::VersionNotFound(..)) => {
+                        if !opts.suppress_read_repair {
+                            skipped.push(version_id);
+                        }
+                        None
+                    }
+                    Err(StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(..)) if version_id.is_nil() => {
+                        let snapshot = self
+                            .read_null_version_past_incomplete_overwrites(bucket, object, &exact, read_data, disks)
+                            .await?;
+                        recovered_null_overwrite = true;
+                        Some((snapshot, false))
+                    }
+                    Err(_) => return None,
+                };
+                if let Some((snapshot, require_live_header)) = resolved_snapshot {
+                    let selected = snapshot.fi().mod_time;
+                    let replace = match best.as_ref() {
+                        Some((current, previous)) if selected == *current => {
+                            if require_live_header {
+                                selected_header(&snapshot)?.sorts_before(&selected_header(previous)?)
+                            } else {
+                                match (selected_header(&snapshot), selected_header(previous)) {
+                                    (Some(left), Some(right)) => left.sorts_before(&right),
+                                    _ => false,
+                                }
                             }
                         }
+                        Some((current, _)) => selected > *current,
+                        None => true,
+                    };
+                    if replace {
+                        best = Some((selected, snapshot));
                     }
-                    Some((current, _)) => selected > *current,
-                    None => true,
-                };
-                if replace {
-                    best = Some((selected, snapshot));
                 }
             }
-        }
-        // Headers past each drive's first few were not compared; only a walk
-        // that proved no remaining candidate can be newer may stop early.
-        if !settled && truncated {
-            return None;
-        }
-        let (_, mut snapshot) = best?;
-        snapshot.mark_selected_as_latest();
-        if !opts.suppress_read_repair {
-            let mut version_buffer = uuid::Uuid::encode_buffer();
-            for version_id in skipped {
-                let version_id = version_id.as_hyphenated().encode_lower(&mut version_buffer);
-                submit_read_repair_heal(
-                    bucket,
-                    object,
-                    Some(version_id),
-                    self.pool_index,
-                    self.set_index,
-                    None,
-                    "dangling_latest_version",
-                )
-                .await;
+            // Headers past each drive's first few were not compared; only a walk
+            // that proved no remaining candidate can be newer may stop early.
+            if !settled && truncated {
+                return None;
             }
-            if recovered_null_overwrite {
-                submit_read_repair_heal(
-                    bucket,
-                    object,
-                    None,
-                    self.pool_index,
-                    self.set_index,
-                    None,
-                    "incomplete_overwrite_rollback",
-                )
-                .await;
+            let (_, mut snapshot) = best?;
+            snapshot.mark_selected_as_latest();
+            if !opts.suppress_read_repair {
+                let mut version_buffer = uuid::Uuid::encode_buffer();
+                for version_id in skipped {
+                    let version_id = version_id.as_hyphenated().encode_lower(&mut version_buffer);
+                    submit_read_repair_heal(
+                        bucket,
+                        object,
+                        Some(version_id),
+                        self.pool_index,
+                        self.set_index,
+                        None,
+                        "dangling_latest_version",
+                    )
+                    .await;
+                }
+                if recovered_null_overwrite {
+                    submit_read_repair_heal(
+                        bucket,
+                        object,
+                        None,
+                        self.pool_index,
+                        self.set_index,
+                        None,
+                        "incomplete_overwrite_rollback",
+                    )
+                    .await;
+                }
             }
+            Some(snapshot)
         }
-        Some(snapshot)
+        .boxed()
     }
 
     async fn read_null_version_past_incomplete_overwrites(
@@ -2319,17 +2436,25 @@ impl SetDisks {
 
             // If read quorum is about to fail because some remote disks are still in `Returning`
             // or `Offline` (e.g. immediately after a peer restarted in a rolling upgrade/rollback),
-            // probe those faulty drives on demand once before failing with 503.
+            // or speculatively fast-failed by host-timeout degradation, probe those bypassed
+            // drives on demand once before failing with 503.
             if reader_setup.available_shards() < erasure.data_shards {
                 let mut probes = None;
+                let mut probed_degraded_addrs = std::collections::HashSet::new();
                 for (index, err) in reader_setup.errors.iter().enumerate() {
-                    if matches!(err, Some(DiskError::FaultyDisk | DiskError::FaultyRemoteDisk))
+                    if matches!(err, Some(DiskError::FaultyDisk | DiskError::FaultyRemoteDisk | DiskError::Timeout))
                         && let Some(disk) = disks.get(index).and_then(Option::as_ref)
-                        && disk.is_faulty()
+                        && disk.is_quorum_recovery_bypassed()
                     {
+                        if !disk.is_faulty()
+                            && let Some(addr) = disk.remote_peer_addr()
+                            && !probed_degraded_addrs.insert(addr.to_owned())
+                        {
+                            continue;
+                        }
                         probes
                             .get_or_insert_with(FuturesUnordered::new)
-                            .push(disk.probe_quorum_recovery_if_faulty());
+                            .push(disk.probe_quorum_recovery_if_bypassed());
                     }
                 }
                 if let Some(mut probes) = probes {

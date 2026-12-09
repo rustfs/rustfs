@@ -17,44 +17,53 @@
 use super::*;
 
 impl DefaultBucketUsecase {
-    pub(crate) async fn execute_put_bucket_acl(
-        &self,
+    pub(crate) fn execute_put_bucket_acl<'a>(
+        &'a self,
         envelope: RequestEnvelope,
-        bucket: &str,
+        bucket: &'a str,
         has_xml_policy: bool,
-    ) -> rustfs_s3_types::S3Result<()> {
-        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketAcl, StatusCode::OK, |_| async move {
-            self.ensure_config_bucket(bucket).await?;
-            if has_xml_policy {
-                return Err(rustfs_s3_types::s3_error!(
-                    NotImplemented,
-                    "ACL XML grants are not supported; use canned ACL headers or omit ACL"
-                ));
-            }
-            Ok(())
-        })
-        .await
+    ) -> BoxFuture<'a, rustfs_s3_types::S3Result<()>> {
+        async move {
+            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketAcl, StatusCode::OK, |_| {
+                async move {
+                    self.ensure_config_bucket(bucket).await?;
+                    if has_xml_policy {
+                        return Err(rustfs_s3_types::s3_error!(
+                            NotImplemented,
+                            "ACL XML grants are not supported; use canned ACL headers or omit ACL"
+                        ));
+                    }
+                    Ok(())
+                }
+                .boxed()
+            })
+            .await
+        }
+        .boxed()
     }
 
     /// RustFS has one owner and no ACL storage: every bucket answers that owner with full control.
-    pub async fn execute_get_bucket_acl(
-        &self,
+    pub fn execute_get_bucket_acl<'a>(
+        &'a self,
         input: gateway_dto::GetBucketAclInput,
-    ) -> rustfs_s3_types::S3Result<gateway_dto::GetBucketAclOutput> {
-        let Some(store) = self.object_store() else {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-        };
+    ) -> BoxFuture<'a, rustfs_s3_types::S3Result<gateway_dto::GetBucketAclOutput>> {
+        async move {
+            let Some(store) = self.object_store() else {
+                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+            };
 
-        store
-            .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
+            store
+                .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
+                .await
+                .map_err(ApiError::from)?;
 
-        let owner = dto_values::owner();
-        Ok(gateway_dto::GetBucketAclOutput {
-            grants: Some(vec![dto_values::owner_full_control_grant(&owner)]),
-            owner: Some(owner),
-        })
+            let owner = dto_values::owner();
+            Ok(gateway_dto::GetBucketAclOutput {
+                grants: Some(vec![dto_values::owner_full_control_grant(&owner)]),
+                owner: Some(owner),
+            })
+        }
+        .boxed()
     }
 }
 

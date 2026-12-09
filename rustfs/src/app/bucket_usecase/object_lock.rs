@@ -113,112 +113,118 @@ impl DefaultBucketUsecase {
     ///
     /// Each write is fenced independently. A versioning write or peer reload can fail after
     /// the lock configuration is durable.
-    pub(crate) async fn execute_put_object_lock_configuration(
-        &self,
+    pub(crate) fn execute_put_object_lock_configuration<'a>(
+        &'a self,
         envelope: RequestEnvelope,
-        bucket: &str,
+        bucket: &'a str,
         config: Option<ObjectLockConfiguration>,
-    ) -> S3Result<()> {
-        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutObjectLockConfiguration, StatusCode::OK, |envelope| {
-            self.put_object_lock_configuration(envelope, bucket, config)
-        })
-        .await
+    ) -> BoxFuture<'a, S3Result<()>> {
+        async move {
+            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutObjectLockConfiguration, StatusCode::OK, |envelope| {
+                self.put_object_lock_configuration(envelope, bucket, config)
+            })
+            .await
+        }
+        .boxed()
     }
 
-    async fn put_object_lock_configuration(
-        &self,
+    fn put_object_lock_configuration<'a>(
+        &'a self,
         envelope: RequestEnvelope,
-        bucket: &str,
+        bucket: &'a str,
         config: Option<ObjectLockConfiguration>,
-    ) -> S3Result<()> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-        let Some(config) = config else {
-            return Err(s3_error!(InvalidArgument, "Invalid argument."));
-        };
-        self.ensure_config_bucket(bucket).await?;
-        validate_object_lock_configuration_input(&config)?;
+    ) -> BoxFuture<'a, S3Result<()>> {
+        async move {
+            let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+            let Some(config) = config else {
+                return Err(s3_error!(InvalidArgument, "Invalid argument."));
+            };
+            self.ensure_config_bucket(bucket).await?;
+            validate_object_lock_configuration_input(&config)?;
 
-        match metadata_sys::get_object_lock_config(bucket).await {
-            Ok(_) => {}
-            Err(StorageError::ConfigNotFound) => {
-                if !BucketVersioningSys::enabled(bucket).await {
-                    return Err(s3_error!(
-                        InvalidBucketState,
-                        "Object Lock configuration cannot be enabled on existing buckets"
-                    ));
+            match metadata_sys::get_object_lock_config(bucket).await {
+                Ok(_) => {}
+                Err(StorageError::ConfigNotFound) => {
+                    if !BucketVersioningSys::enabled(bucket).await {
+                        return Err(s3_error!(
+                            InvalidBucketState,
+                            "Object Lock configuration cannot be enabled on existing buckets"
+                        ));
+                    }
                 }
+                Err(err) => {
+                    warn!(
+                        component = LOG_COMPONENT_APP,
+                        subsystem = LOG_SUBSYSTEM_OBJECT_LOCK,
+                        event = "object_lock_config_load_failed",
+                        bucket = %bucket,
+                        error = ?err,
+                        "Failed to load bucket object lock configuration"
+                    );
+                    return Err(s3_error!(InternalError, "Failed to get bucket ObjectLockConfiguration"));
+                }
+            };
+
+            let data = serialize_config(&config)?;
+            let object_lock_config = String::from_utf8(data.clone()).map_err(to_internal_error)?;
+            let updated_at = update_bucket_config_for_incarnation(bucket, OBJECT_LOCK_CONFIG, data, expected_incarnation_id)
+                .await
+                .map_err(ApiError::from)?;
+
+            #[cfg(test)]
+            tests::after_lock_write(bucket).await;
+
+            // Versioning is a separate write and must stay fenced to the original incarnation.
+            let versioning_config = BucketVersioningSys::get(bucket).await.map_err(ApiError::from)?;
+            if !versioning_config.enabled() {
+                let versioning_config = PersistedVersioningConfiguration {
+                    status: Some("Enabled".to_owned()),
+                    ..Default::default()
+                };
+                let data = serialize_config(&versioning_config)?;
+                update_bucket_config_for_incarnation(bucket, BUCKET_VERSIONING_CONFIG, data, expected_incarnation_id)
+                    .await
+                    .map_err(ApiError::from)?;
             }
-            Err(err) => {
+
+            let peer_reload = match current_notification_system_for_context(self.context.as_deref()) {
+                Some(notification_sys) => notification_sys.load_bucket_metadata(bucket).await,
+                None => Ok(()),
+            };
+            #[cfg(test)]
+            let peer_reload = peer_reload.and(tests::peer_reload_outcome(bucket).await);
+            propagate_object_lock_peer_reload(peer_reload)?;
+
+            let site_result = site_replication_bucket_meta_hook(SRBucketMeta {
+                bucket: bucket.to_owned(),
+                r#type: "object-lock-config".to_owned(),
+                object_lock_config: Some(object_lock_config),
+                updated_at: Some(updated_at),
+                api_version: Some(SITE_REPL_API_VERSION.to_owned()),
+                ..Default::default()
+            })
+            .await;
+            #[cfg(test)]
+            let site_result = site_result.and_then(|()| tests::site_hook_outcome());
+            if let Err(err) = site_result {
                 warn!(
                     component = LOG_COMPONENT_APP,
                     subsystem = LOG_SUBSYSTEM_OBJECT_LOCK,
-                    event = "object_lock_config_load_failed",
+                    event = "put_object_lock_configuration",
                     bucket = %bucket,
+                    result = "site_replication_hook_failed",
                     error = ?err,
-                    "Failed to load bucket object lock configuration"
+                    "storage object lock state"
                 );
-                return Err(s3_error!(InternalError, "Failed to get bucket ObjectLockConfiguration"));
             }
-        };
 
-        let data = serialize_config(&config)?;
-        let object_lock_config = String::from_utf8(data.clone()).map_err(to_internal_error)?;
-        let updated_at = update_bucket_config_for_incarnation(bucket, OBJECT_LOCK_CONFIG, data, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-
-        #[cfg(test)]
-        tests::after_lock_write(bucket).await;
-
-        // Versioning is a separate write and must stay fenced to the original incarnation.
-        let versioning_config = BucketVersioningSys::get(bucket).await.map_err(ApiError::from)?;
-        if !versioning_config.enabled() {
-            let versioning_config = PersistedVersioningConfiguration {
-                status: Some("Enabled".to_owned()),
-                ..Default::default()
-            };
-            let data = serialize_config(&versioning_config)?;
-            update_bucket_config_for_incarnation(bucket, BUCKET_VERSIONING_CONFIG, data, expected_incarnation_id)
-                .await
-                .map_err(ApiError::from)?;
-        }
-
-        let peer_reload = match current_notification_system_for_context(self.context.as_deref()) {
-            Some(notification_sys) => notification_sys.load_bucket_metadata(bucket).await,
-            None => Ok(()),
-        };
-        #[cfg(test)]
-        let peer_reload = peer_reload.and(tests::peer_reload_outcome(bucket).await);
-        propagate_object_lock_peer_reload(peer_reload)?;
-
-        let site_result = site_replication_bucket_meta_hook(SRBucketMeta {
-            bucket: bucket.to_owned(),
-            r#type: "object-lock-config".to_owned(),
-            object_lock_config: Some(object_lock_config),
-            updated_at: Some(updated_at),
-            api_version: Some(SITE_REPL_API_VERSION.to_owned()),
-            ..Default::default()
-        })
-        .await;
-        #[cfg(test)]
-        let site_result = site_result.and_then(|()| tests::site_hook_outcome());
-        if let Err(err) = site_result {
-            warn!(
-                component = LOG_COMPONENT_APP,
-                subsystem = LOG_SUBSYSTEM_OBJECT_LOCK,
-                event = "put_object_lock_configuration",
-                bucket = %bucket,
-                result = "site_replication_hook_failed",
-                error = ?err,
-                "storage object lock state"
+            rustfs_scanner::record_dirty_usage_bucket_from_producer(
+                bucket,
+                rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
             );
+            Ok(())
         }
-
-        rustfs_scanner::record_dirty_usage_bucket_from_producer(
-            bucket,
-            rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
-        );
-        Ok(())
+        .boxed()
     }
 
     /// The stored Object Lock configuration as the gateway's answer holds it.
@@ -228,45 +234,50 @@ impl DefaultBucketUsecase {
     /// `InternalError` when the store is not initialized, the stored configuration cannot be read
     /// or cannot be represented; the lookup's storage error, `NoSuchBucket` among them;
     /// `ObjectLockConfigurationNotFoundError` when none is stored.
-    #[instrument(level = "debug", skip(self, input))]
-    pub async fn execute_get_object_lock_configuration(
-        &self,
+    pub fn execute_get_object_lock_configuration<'a>(
+        &'a self,
         input: gateway_dto::GetObjectLockConfigurationInput,
-    ) -> rustfs_s3_types::S3Result<gateway_dto::GetObjectLockConfigurationOutput> {
-        let bucket = input.bucket.as_str();
-        let Some(store) = self.object_store() else {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-        };
+    ) -> BoxFuture<'a, rustfs_s3_types::S3Result<gateway_dto::GetObjectLockConfigurationOutput>> {
+        tracing::Instrument::instrument(
+            async move {
+                let bucket = input.bucket.as_str();
+                let Some(store) = self.object_store() else {
+                    return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+                };
 
-        store
-            .get_bucket_info(bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
+                store
+                    .get_bucket_info(bucket, &BucketOptions::default())
+                    .await
+                    .map_err(ApiError::from)?;
 
-        let config = match metadata_sys::get_object_lock_config(bucket).await {
-            Ok((cfg, _created)) => cfg,
-            Err(StorageError::ConfigNotFound) => {
-                return Err(rustfs_s3_types::s3_error!(
-                    ObjectLockConfigurationNotFoundError,
-                    "Object Lock configuration does not exist for this bucket"
-                ));
-            }
-            Err(err) => {
-                warn!(
-                    component = LOG_COMPONENT_APP,
-                    subsystem = LOG_SUBSYSTEM_OBJECT_LOCK,
-                    event = "object_lock_config_load_failed",
-                    bucket = %bucket,
-                    error = ?err,
-                    "Failed to load bucket object lock configuration"
-                );
-                return Err(rustfs_s3_types::s3_error!(InternalError, "Failed to load Object Lock configuration"));
-            }
-        };
+                let config = match metadata_sys::get_object_lock_config(bucket).await {
+                    Ok((cfg, _created)) => cfg,
+                    Err(StorageError::ConfigNotFound) => {
+                        return Err(rustfs_s3_types::s3_error!(
+                            ObjectLockConfigurationNotFoundError,
+                            "Object Lock configuration does not exist for this bucket"
+                        ));
+                    }
+                    Err(err) => {
+                        warn!(
+                            component = LOG_COMPONENT_APP,
+                            subsystem = LOG_SUBSYSTEM_OBJECT_LOCK,
+                            event = "object_lock_config_load_failed",
+                            bucket = %bucket,
+                            error = ?err,
+                            "Failed to load bucket object lock configuration"
+                        );
+                        return Err(rustfs_s3_types::s3_error!(InternalError, "Failed to load Object Lock configuration"));
+                    }
+                };
 
-        Ok(gateway_dto::GetObjectLockConfigurationOutput {
-            object_lock_configuration: Some(dto_values::stored_config(&config, parse_object_lock_dto)?),
-        })
+                Ok(gateway_dto::GetObjectLockConfigurationOutput {
+                    object_lock_configuration: Some(dto_values::stored_config(&config, parse_object_lock_dto)?),
+                })
+            },
+            tracing::debug_span!("execute_get_object_lock_configuration"),
+        )
+        .boxed()
     }
 }
 

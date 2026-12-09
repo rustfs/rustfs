@@ -53,6 +53,7 @@ use super::storage_api::{
 use super::sys::{BucketOdmState, OnDemandMigrationSys};
 use async_trait::async_trait;
 use futures::StreamExt;
+use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use parking_lot::Mutex;
 use rustfs_utils::http::metadata_compat::{SUFFIX_ODM_SOURCE_ETAG, has_internal_suffix};
@@ -597,49 +598,51 @@ impl PriorityPullPermits {
     }
 
     /// Resolves with a permit; `Err` only when the semaphore is closed.
-    pub async fn acquire(self: &Arc<Self>, priority: PullPriority) -> Result<PullPermit, tokio::sync::AcquireError> {
-        match priority {
-            PullPriority::Online => {
-                self.online_waiters.fetch_add(1, Ordering::AcqRel);
-                self.bump();
-                let _waiting = OnlineWaiterGuard(self);
-                let inner = Arc::clone(&self.semaphore).acquire_owned().await?;
-                Ok(PullPermit {
-                    inner: Some(inner),
-                    permits: Arc::clone(self),
-                })
-            }
-            PullPriority::Backfill => {
-                let mut epoch = self.epoch.subscribe();
-                loop {
-                    epoch.borrow_and_update();
-                    if self.online_waiters.load(Ordering::Acquire) == 0 {
-                        match Arc::clone(&self.semaphore).try_acquire_owned() {
-                            Ok(inner) => {
-                                return Ok(PullPermit {
-                                    inner: Some(inner),
-                                    permits: Arc::clone(self),
-                                });
+    pub fn acquire(self: &Arc<Self>, priority: PullPriority) -> BoxFuture<'_, Result<PullPermit, tokio::sync::AcquireError>> {
+        Box::pin(async move {
+            match priority {
+                PullPriority::Online => {
+                    self.online_waiters.fetch_add(1, Ordering::AcqRel);
+                    self.bump();
+                    let _waiting = OnlineWaiterGuard(self);
+                    let inner = Arc::clone(&self.semaphore).acquire_owned().await?;
+                    Ok(PullPermit {
+                        inner: Some(inner),
+                        permits: Arc::clone(self),
+                    })
+                }
+                PullPriority::Backfill => {
+                    let mut epoch = self.epoch.subscribe();
+                    loop {
+                        epoch.borrow_and_update();
+                        if self.online_waiters.load(Ordering::Acquire) == 0 {
+                            match Arc::clone(&self.semaphore).try_acquire_owned() {
+                                Ok(inner) => {
+                                    return Ok(PullPermit {
+                                        inner: Some(inner),
+                                        permits: Arc::clone(self),
+                                    });
+                                }
+                                Err(TryAcquireError::Closed) => {
+                                    // Surface the same error an online waiter gets.
+                                    return Arc::clone(&self.semaphore).acquire_owned().await.map(|inner| PullPermit {
+                                        inner: Some(inner),
+                                        permits: Arc::clone(self),
+                                    });
+                                }
+                                Err(TryAcquireError::NoPermits) => {}
                             }
-                            Err(TryAcquireError::Closed) => {
-                                // Surface the same error an online waiter gets.
-                                return Arc::clone(&self.semaphore).acquire_owned().await.map(|inner| PullPermit {
-                                    inner: Some(inner),
-                                    permits: Arc::clone(self),
-                                });
-                            }
-                            Err(TryAcquireError::NoPermits) => {}
                         }
-                    }
-                    if epoch.changed().await.is_err() {
-                        return Arc::clone(&self.semaphore).acquire_owned().await.map(|inner| PullPermit {
-                            inner: Some(inner),
-                            permits: Arc::clone(self),
-                        });
+                        if epoch.changed().await.is_err() {
+                            return Arc::clone(&self.semaphore).acquire_owned().await.map(|inner| PullPermit {
+                                inner: Some(inner),
+                                permits: Arc::clone(self),
+                            });
+                        }
                     }
                 }
             }
-        }
+        })
     }
 }
 
@@ -658,84 +661,93 @@ pub struct StoredCheckpoint {
     pub etag: String,
 }
 
-pub async fn read_checkpoint(api: &Arc<ECStore>, bucket: &str) -> Result<Option<StoredCheckpoint>, BackfillError> {
-    match read_config_with_metadata(Arc::clone(api), &checkpoint_path(bucket), &ObjectOptions::default()).await {
-        Ok((data, info)) => {
-            let etag = info
-                .etag
-                .ok_or_else(|| BackfillError::Malformed("checkpoint has no entity tag".to_string()))?;
-            Ok(Some(StoredCheckpoint {
-                checkpoint: BackfillCheckpoint::from_json(&data)?,
-                etag,
-            }))
+pub fn read_checkpoint<'a>(
+    api: &'a Arc<ECStore>,
+    bucket: &'a str,
+) -> BoxFuture<'a, Result<Option<StoredCheckpoint>, BackfillError>> {
+    Box::pin(async move {
+        match read_config_with_metadata(Arc::clone(api), &checkpoint_path(bucket), &ObjectOptions::default()).await {
+            Ok((data, info)) => {
+                let etag = info
+                    .etag
+                    .ok_or_else(|| BackfillError::Malformed("checkpoint has no entity tag".to_string()))?;
+                Ok(Some(StoredCheckpoint {
+                    checkpoint: BackfillCheckpoint::from_json(&data)?,
+                    etag,
+                }))
+            }
+            Err(StorageError::ConfigNotFound) | Err(StorageError::FileNotFound) => Ok(None),
+            Err(err) => Err(err.into()),
         }
-        Err(StorageError::ConfigNotFound) | Err(StorageError::FileNotFound) => Ok(None),
-        Err(err) => Err(err.into()),
-    }
+    })
 }
 
 /// Compare-and-set save: `expected_etag` `None` requires the file to be
 /// absent. Returns the ETag of the saved document.
-async fn write_checkpoint(
-    api: &Arc<ECStore>,
-    bucket: &str,
+fn write_checkpoint<'a>(
+    api: &'a Arc<ECStore>,
+    bucket: &'a str,
     incarnation_id: Uuid,
-    checkpoint: &BackfillCheckpoint,
-    expected_etag: Option<&str>,
-) -> Result<String, BackfillError> {
-    let api = Arc::clone(api);
-    let bucket = bucket.to_string();
-    let checkpoint = checkpoint.clone();
-    let expected_etag = expected_etag.map(str::to_string);
-    // The storage commit owns detached work. Keep its user-bucket fence alive
-    // even when a caller aborts its waiter before the erasure tail has drained.
-    tokio::spawn(async move {
-        let fence = api.acquire_bucket_incarnation_fence(&bucket, incarnation_id).await?;
-        let mut opts = ObjectOptions::default();
-        fence.attach_to_object_options(&mut opts);
-        let result = write_checkpoint_while_fenced(&api, &bucket, &checkpoint, expected_etag.as_deref(), opts).await;
-        drop(fence);
-        result
+    checkpoint: &'a BackfillCheckpoint,
+    expected_etag: Option<&'a str>,
+) -> BoxFuture<'a, Result<String, BackfillError>> {
+    Box::pin(async move {
+        let api = Arc::clone(api);
+        let bucket = bucket.to_string();
+        let checkpoint = checkpoint.clone();
+        let expected_etag = expected_etag.map(str::to_string);
+        // The storage commit owns detached work. Keep its user-bucket fence alive
+        // even when a caller aborts its waiter before the erasure tail has drained.
+        tokio::spawn(async move {
+            let fence = api.acquire_bucket_incarnation_fence(&bucket, incarnation_id).await?;
+            let mut opts = ObjectOptions::default();
+            fence.attach_to_object_options(&mut opts);
+            let result = write_checkpoint_while_fenced(&api, &bucket, &checkpoint, expected_etag.as_deref(), opts).await;
+            drop(fence);
+            result
+        })
+        .await
+        .map_err(|err| StorageError::other(format!("backfill checkpoint task failed: {err}")))?
     })
-    .await
-    .map_err(|err| StorageError::other(format!("backfill checkpoint task failed: {err}")))?
 }
 
 /// The caller holds the destination bucket's lifecycle fence through the CAS
 /// write and its read-back, including the drained erasure write tail.
-async fn write_checkpoint_while_fenced(
-    api: &Arc<ECStore>,
-    bucket: &str,
-    checkpoint: &BackfillCheckpoint,
-    expected_etag: Option<&str>,
+fn write_checkpoint_while_fenced<'a>(
+    api: &'a Arc<ECStore>,
+    bucket: &'a str,
+    checkpoint: &'a BackfillCheckpoint,
+    expected_etag: Option<&'a str>,
     mut opts: ObjectOptions,
-) -> Result<String, BackfillError> {
-    let data = checkpoint.to_json()?;
-    let preconditions = match expected_etag {
-        Some(etag) => HTTPPreconditions {
-            if_match: Some(etag.to_string()),
-            ..Default::default()
-        },
-        None => HTTPPreconditions {
-            if_none_match: Some("*".to_string()),
-            ..Default::default()
-        },
-    };
-    opts.max_parity = true;
-    opts.write_completion = WriteCompletion::TailDrained;
-    opts.http_preconditions = Some(preconditions);
-    match save_config_with_opts(Arc::clone(api), &checkpoint_path(bucket), data, &opts).await {
-        Ok(()) => {}
-        Err(StorageError::PreconditionFailed) => return Err(BackfillError::Conflict(bucket.to_string())),
-        Err(err) => return Err(err.into()),
-    }
-    let stored = read_checkpoint(api, bucket)
-        .await?
-        .ok_or_else(|| BackfillError::Conflict(bucket.to_string()))?;
-    if stored.checkpoint.job_id != checkpoint.job_id || stored.checkpoint.updated_at != checkpoint.updated_at {
-        return Err(BackfillError::Conflict(bucket.to_string()));
-    }
-    Ok(stored.etag)
+) -> BoxFuture<'a, Result<String, BackfillError>> {
+    Box::pin(async move {
+        let data = checkpoint.to_json()?;
+        let preconditions = match expected_etag {
+            Some(etag) => HTTPPreconditions {
+                if_match: Some(etag.to_string()),
+                ..Default::default()
+            },
+            None => HTTPPreconditions {
+                if_none_match: Some("*".to_string()),
+                ..Default::default()
+            },
+        };
+        opts.max_parity = true;
+        opts.write_completion = WriteCompletion::TailDrained;
+        opts.http_preconditions = Some(preconditions);
+        match save_config_with_opts(Arc::clone(api), &checkpoint_path(bucket), data, &opts).await {
+            Ok(()) => {}
+            Err(StorageError::PreconditionFailed) => return Err(BackfillError::Conflict(bucket.to_string())),
+            Err(err) => return Err(err.into()),
+        }
+        let stored = read_checkpoint(api, bucket)
+            .await?
+            .ok_or_else(|| BackfillError::Conflict(bucket.to_string()))?;
+        if stored.checkpoint.job_id != checkpoint.job_id || stored.checkpoint.updated_at != checkpoint.updated_at {
+            return Err(BackfillError::Conflict(bucket.to_string()));
+        }
+        Ok(stored.etag)
+    })
 }
 
 /// Runtime handle of a job running in this process.
@@ -751,9 +763,11 @@ impl JobHandle {
         *self.done.borrow()
     }
 
-    async fn wait_done(&self) {
-        let mut rx = self.done.subscribe();
-        let _ = rx.wait_for(|done| *done).await;
+    fn wait_done(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut rx = self.done.subscribe();
+            let _ = rx.wait_for(|done| *done).await;
+        })
     }
 }
 
@@ -806,9 +820,11 @@ impl BackfillRunner {
     }
 
     /// Runner named after this node's endpoint.
-    pub async fn for_local_node(api: Arc<ECStore>, contexts: Arc<dyn BackfillContextFactory>) -> Arc<Self> {
-        let node = local_node_name().await;
-        Self::new(api, node, contexts)
+    pub fn for_local_node(api: Arc<ECStore>, contexts: Arc<dyn BackfillContextFactory>) -> BoxFuture<'static, Arc<Self>> {
+        Box::pin(async move {
+            let node = local_node_name().await;
+            Self::new(api, node, contexts)
+        })
     }
 
     pub fn node(&self) -> &str {
@@ -849,186 +865,206 @@ impl BackfillRunner {
     }
 
     /// Resolves once no job for `bucket` runs in this process.
-    pub async fn wait_until_idle(&self, bucket: &str) {
-        if let Some(handle) = self.live_job(bucket) {
-            handle.wait_done().await;
-        }
+    pub fn wait_until_idle<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(handle) = self.live_job(bucket) {
+                handle.wait_done().await;
+            }
+        })
     }
 
-    async fn lease_lock(&self, bucket: &str, timeout: Duration) -> Result<rustfs_lock::NamespaceLockGuard, BackfillError> {
-        let lock = self
-            .api
-            .current()
-            .new_ns_lock(RUSTFS_META_BUCKET, &lease_lock_key(bucket))
-            .await?;
-        lock.get_write_lock_quiet(timeout)
-            .await
-            .map_err(|_| BackfillError::LeaseBusy(bucket.to_string()))
+    fn lease_lock<'a>(
+        &'a self,
+        bucket: &'a str,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<rustfs_lock::NamespaceLockGuard, BackfillError>> {
+        Box::pin(async move {
+            let lock = self
+                .api
+                .current()
+                .new_ns_lock(RUSTFS_META_BUCKET, &lease_lock_key(bucket))
+                .await?;
+            lock.get_write_lock_quiet(timeout)
+                .await
+                .map_err(|_| BackfillError::LeaseBusy(bucket.to_string()))
+        })
     }
 
     /// Starts a job for `bucket`; `AlreadyRunning` while one holds a lease.
-    pub async fn start(&self, bucket: &str, request: BackfillRequest) -> Result<BackfillCheckpoint, BackfillError> {
-        let context = self
-            .contexts
-            .context(bucket)
-            .ok_or_else(|| BackfillError::Unavailable(bucket.to_string()))?;
-        let config_updated_at = context
-            .config_updated_at()
-            .await?
-            .ok_or_else(|| BackfillError::NotConfigured(bucket.to_string()))?;
+    pub fn start<'a>(
+        &'a self,
+        bucket: &'a str,
+        request: BackfillRequest,
+    ) -> BoxFuture<'a, Result<BackfillCheckpoint, BackfillError>> {
+        Box::pin(async move {
+            let context = self
+                .contexts
+                .context(bucket)
+                .ok_or_else(|| BackfillError::Unavailable(bucket.to_string()))?;
+            let config_updated_at = context
+                .config_updated_at()
+                .await?
+                .ok_or_else(|| BackfillError::NotConfigured(bucket.to_string()))?;
 
-        let _lock = self.lease_lock(bucket, get_lock_acquire_timeout()).await?;
-        let now = OffsetDateTime::now_utc();
-        if let Some(handle) = self.live_job(bucket) {
-            return Err(BackfillError::AlreadyRunning {
-                bucket: bucket.to_string(),
-                job_id: handle.job_id,
-                owner: self.node.clone(),
-            });
-        }
-        let live_api = self.api.current();
-        let stored = read_checkpoint(&live_api, bucket).await?;
-        if let Some(stored) = &stored
-            && stored.checkpoint.state.is_active()
-            && stored.checkpoint.lease_valid_at(now)
-        {
-            return Err(BackfillError::AlreadyRunning {
-                bucket: bucket.to_string(),
-                job_id: stored.checkpoint.job_id,
-                owner: stored.checkpoint.owner.as_ref().map(|o| o.node.clone()).unwrap_or_default(),
-            });
-        }
-        let checkpoint = BackfillCheckpoint::new(&request, config_updated_at, &self.node, now);
-        let etag = write_checkpoint(
-            &live_api,
-            bucket,
-            context.incarnation_id(),
-            &checkpoint,
-            stored.as_ref().map(|s| s.etag.as_str()),
-        )
-        .await?;
-        info!(
-            event = EVENT_ODM_BACKFILL_STATE,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-            state = checkpoint.state.as_str(),
-            result = "started",
-            bucket = %bucket,
-            job_id = %checkpoint.job_id,
-            dry_run = checkpoint.dry_run,
-            skip_existing = checkpoint.skip_existing.as_str(),
-            "On-demand migration backfill job started"
-        );
-        self.spawn_job(
-            bucket,
-            context,
-            StoredCheckpoint {
-                checkpoint: checkpoint.clone(),
-                etag,
-            },
-        );
-        Ok(checkpoint)
-    }
-
-    /// Cancels the job for `bucket` wherever it runs. Idempotent on a
-    /// finished job; `NotFound` when no checkpoint exists.
-    pub async fn cancel(&self, bucket: &str) -> Result<BackfillCheckpoint, BackfillError> {
-        if let Some(handle) = self.live_job(bucket) {
-            handle.cancel.cancel();
-            let _ = tokio::time::timeout(CANCEL_SETTLE_TIMEOUT, handle.wait_done()).await;
-            let live_api = self.api.current();
-            if let Some(stored) = read_checkpoint(&live_api, bucket).await? {
-                return Ok(stored.checkpoint);
-            }
-            return Ok(handle.snapshot.lock().clone());
-        }
-        let live_api = self.api.current();
-        let incarnation_id = live_api.bucket_incarnation_id_from_disk(bucket).await?;
-        let lock = self.lease_lock(bucket, get_lock_acquire_timeout()).await?;
-        let api_handle = self.api.clone();
-        let bucket = bucket.to_string();
-        tokio::spawn(async move {
-            let _lock = lock;
-            let api = api_handle.current();
-            let fence = api.acquire_bucket_incarnation_fence(&bucket, incarnation_id).await?;
-            let mut opts = ObjectOptions::default();
-            fence.attach_to_object_options(&mut opts);
-            let Some(stored) = read_checkpoint(&api, &bucket).await? else {
-                return Err(BackfillError::NotFound(bucket.to_string()));
-            };
-            if !stored.checkpoint.state.is_active() {
-                return Ok(stored.checkpoint);
-            }
-            let mut checkpoint = stored.checkpoint;
+            let _lock = self.lease_lock(bucket, get_lock_acquire_timeout()).await?;
             let now = OffsetDateTime::now_utc();
-            checkpoint.state = BackfillState::Cancelled;
-            checkpoint.updated_at = now;
-            write_checkpoint_while_fenced(&api, &bucket, &checkpoint, Some(&stored.etag), opts).await?;
+            if let Some(handle) = self.live_job(bucket) {
+                return Err(BackfillError::AlreadyRunning {
+                    bucket: bucket.to_string(),
+                    job_id: handle.job_id,
+                    owner: self.node.clone(),
+                });
+            }
+            let live_api = self.api.current();
+            let stored = read_checkpoint(&live_api, bucket).await?;
+            if let Some(stored) = &stored
+                && stored.checkpoint.state.is_active()
+                && stored.checkpoint.lease_valid_at(now)
+            {
+                return Err(BackfillError::AlreadyRunning {
+                    bucket: bucket.to_string(),
+                    job_id: stored.checkpoint.job_id,
+                    owner: stored.checkpoint.owner.as_ref().map(|o| o.node.clone()).unwrap_or_default(),
+                });
+            }
+            let checkpoint = BackfillCheckpoint::new(&request, config_updated_at, &self.node, now);
+            let etag = write_checkpoint(
+                &live_api,
+                bucket,
+                context.incarnation_id(),
+                &checkpoint,
+                stored.as_ref().map(|s| s.etag.as_str()),
+            )
+            .await?;
             info!(
                 event = EVENT_ODM_BACKFILL_STATE,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
                 state = checkpoint.state.as_str(),
-                result = "cancelled",
+                result = "started",
                 bucket = %bucket,
                 job_id = %checkpoint.job_id,
-                owner = %checkpoint.owner.as_ref().map(|o| o.node.as_str()).unwrap_or_default(),
-                "On-demand migration backfill job cancelled remotely"
+                dry_run = checkpoint.dry_run,
+                skip_existing = checkpoint.skip_existing.as_str(),
+                "On-demand migration backfill job started"
             );
-            drop(fence);
+            self.spawn_job(
+                bucket,
+                context,
+                StoredCheckpoint {
+                    checkpoint: checkpoint.clone(),
+                    etag,
+                },
+            );
             Ok(checkpoint)
         })
-        .await
-        .map_err(|err| StorageError::other(format!("backfill cancellation task failed: {err}")))?
+    }
+
+    /// Cancels the job for `bucket` wherever it runs. Idempotent on a
+    /// finished job; `NotFound` when no checkpoint exists.
+    pub fn cancel<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<BackfillCheckpoint, BackfillError>> {
+        Box::pin(async move {
+            if let Some(handle) = self.live_job(bucket) {
+                handle.cancel.cancel();
+                let _ = tokio::time::timeout(CANCEL_SETTLE_TIMEOUT, handle.wait_done()).await;
+                let live_api = self.api.current();
+                if let Some(stored) = read_checkpoint(&live_api, bucket).await? {
+                    return Ok(stored.checkpoint);
+                }
+                return Ok(handle.snapshot.lock().clone());
+            }
+            let live_api = self.api.current();
+            let incarnation_id = live_api.bucket_incarnation_id_from_disk(bucket).await?;
+            let lock = self.lease_lock(bucket, get_lock_acquire_timeout()).await?;
+            let api_handle = self.api.clone();
+            let bucket = bucket.to_string();
+            tokio::spawn(async move {
+                let _lock = lock;
+                let api = api_handle.current();
+                let fence = api.acquire_bucket_incarnation_fence(&bucket, incarnation_id).await?;
+                let mut opts = ObjectOptions::default();
+                fence.attach_to_object_options(&mut opts);
+                let Some(stored) = read_checkpoint(&api, &bucket).await? else {
+                    return Err(BackfillError::NotFound(bucket.to_string()));
+                };
+                if !stored.checkpoint.state.is_active() {
+                    return Ok(stored.checkpoint);
+                }
+                let mut checkpoint = stored.checkpoint;
+                let now = OffsetDateTime::now_utc();
+                checkpoint.state = BackfillState::Cancelled;
+                checkpoint.updated_at = now;
+                write_checkpoint_while_fenced(&api, &bucket, &checkpoint, Some(&stored.etag), opts).await?;
+                info!(
+                    event = EVENT_ODM_BACKFILL_STATE,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
+                    state = checkpoint.state.as_str(),
+                    result = "cancelled",
+                    bucket = %bucket,
+                    job_id = %checkpoint.job_id,
+                    owner = %checkpoint.owner.as_ref().map(|o| o.node.as_str()).unwrap_or_default(),
+                    "On-demand migration backfill job cancelled remotely"
+                );
+                drop(fence);
+                Ok(checkpoint)
+            })
+            .await
+            .map_err(|err| StorageError::other(format!("backfill cancellation task failed: {err}")))?
+        })
     }
 
     /// Latest checkpoint: the in-memory progress of a local job, else the
     /// persisted document.
-    pub async fn status(&self, bucket: &str) -> Result<Option<BackfillCheckpoint>, BackfillError> {
-        if let Some(handle) = self.live_job(bucket) {
-            return Ok(Some(handle.snapshot.lock().clone()));
-        }
-        let live_api = self.api.current();
-        Ok(read_checkpoint(&live_api, bucket).await?.map(|stored| stored.checkpoint))
+    pub fn status<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<Option<BackfillCheckpoint>, BackfillError>> {
+        Box::pin(async move {
+            if let Some(handle) = self.live_job(bucket) {
+                return Ok(Some(handle.snapshot.lock().clone()));
+            }
+            let live_api = self.api.current();
+            Ok(read_checkpoint(&live_api, bucket).await?.map(|stored| stored.checkpoint))
+        })
     }
 
     /// One recovery pass over the buckets this node has a state for.
-    pub async fn recover_once(&self) -> BackfillRecoveryStats {
-        let mut stats = BackfillRecoveryStats::default();
-        for bucket in self.contexts.buckets() {
-            if self.is_running_locally(&bucket) {
-                continue;
-            }
-            stats.scanned += 1;
-            match self.try_take_over(&bucket).await {
-                Ok(TakeoverOutcome::NotNeeded) => {}
-                Ok(TakeoverOutcome::TakenOver) => stats.taken_over += 1,
-                Ok(TakeoverOutcome::Cancelled) => stats.cancelled += 1,
-                Ok(TakeoverOutcome::Deferred) => stats.deferred += 1,
-                Err(err) => {
-                    stats.deferred += 1;
-                    warn!(
-                        event = EVENT_ODM_BACKFILL_RECOVERY,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-                        bucket = %bucket,
-                        error = %err,
-                        "On-demand migration backfill recovery failed for bucket"
-                    );
+    pub fn recover_once(&self) -> BoxFuture<'_, BackfillRecoveryStats> {
+        Box::pin(async move {
+            let mut stats = BackfillRecoveryStats::default();
+            for bucket in self.contexts.buckets() {
+                if self.is_running_locally(&bucket) {
+                    continue;
+                }
+                stats.scanned += 1;
+                match self.try_take_over(&bucket).await {
+                    Ok(TakeoverOutcome::NotNeeded) => {}
+                    Ok(TakeoverOutcome::TakenOver) => stats.taken_over += 1,
+                    Ok(TakeoverOutcome::Cancelled) => stats.cancelled += 1,
+                    Ok(TakeoverOutcome::Deferred) => stats.deferred += 1,
+                    Err(err) => {
+                        stats.deferred += 1;
+                        warn!(
+                            event = EVENT_ODM_BACKFILL_RECOVERY,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
+                            bucket = %bucket,
+                            error = %err,
+                            "On-demand migration backfill recovery failed for bucket"
+                        );
+                    }
                 }
             }
-        }
-        debug!(
-            event = EVENT_ODM_BACKFILL_RECOVERY,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-            scanned = stats.scanned,
-            taken_over = stats.taken_over,
-            cancelled = stats.cancelled,
-            deferred = stats.deferred,
-            "On-demand migration backfill recovery pass finished"
-        );
-        stats
+            debug!(
+                event = EVENT_ODM_BACKFILL_RECOVERY,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
+                scanned = stats.scanned,
+                taken_over = stats.taken_over,
+                cancelled = stats.cancelled,
+                deferred = stats.deferred,
+                "On-demand migration backfill recovery pass finished"
+            );
+            stats
+        })
     }
 
     fn takeover_due(&self, checkpoint: &BackfillCheckpoint, now: OffsetDateTime) -> bool {
@@ -1042,72 +1078,75 @@ impl BackfillRunner {
         }
     }
 
-    async fn try_take_over(&self, bucket: &str) -> Result<TakeoverOutcome, BackfillError> {
-        let now = OffsetDateTime::now_utc();
-        let live_api = self.api.current();
-        let Some(stored) = read_checkpoint(&live_api, bucket).await? else {
-            return Ok(TakeoverOutcome::NotNeeded);
-        };
-        if !self.takeover_due(&stored.checkpoint, now) {
-            return Ok(TakeoverOutcome::NotNeeded);
-        }
-        let Some(context) = self.contexts.context(bucket) else {
-            return Ok(TakeoverOutcome::Deferred);
-        };
-        let _lock = match self.lease_lock(bucket, TAKEOVER_LOCK_TIMEOUT).await {
-            Ok(lock) => lock,
-            Err(BackfillError::LeaseBusy(_)) => return Ok(TakeoverOutcome::Deferred),
-            Err(err) => return Err(err),
-        };
-        // Re-read under the lock: another node may have taken over meanwhile.
-        let now = OffsetDateTime::now_utc();
-        let live_api = self.api.current();
-        let Some(stored) = read_checkpoint(&live_api, bucket).await? else {
-            return Ok(TakeoverOutcome::NotNeeded);
-        };
-        if !self.takeover_due(&stored.checkpoint, now) || self.is_running_locally(bucket) {
-            return Ok(TakeoverOutcome::NotNeeded);
-        }
-        let mut checkpoint = stored.checkpoint.clone();
-        let previous_owner = checkpoint.owner.as_ref().map(|o| o.node.clone()).unwrap_or_default();
-        let config_updated_at = context.config_updated_at().await?;
-        if config_updated_at.map(|at| at.unix_timestamp_nanos()) != Some(checkpoint.config_updated_at.unix_timestamp_nanos()) {
-            checkpoint.state = BackfillState::Cancelled;
+    fn try_take_over<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<TakeoverOutcome, BackfillError>> {
+        Box::pin(async move {
+            let now = OffsetDateTime::now_utc();
+            let live_api = self.api.current();
+            let Some(stored) = read_checkpoint(&live_api, bucket).await? else {
+                return Ok(TakeoverOutcome::NotNeeded);
+            };
+            if !self.takeover_due(&stored.checkpoint, now) {
+                return Ok(TakeoverOutcome::NotNeeded);
+            }
+            let Some(context) = self.contexts.context(bucket) else {
+                return Ok(TakeoverOutcome::Deferred);
+            };
+            let _lock = match self.lease_lock(bucket, TAKEOVER_LOCK_TIMEOUT).await {
+                Ok(lock) => lock,
+                Err(BackfillError::LeaseBusy(_)) => return Ok(TakeoverOutcome::Deferred),
+                Err(err) => return Err(err),
+            };
+            // Re-read under the lock: another node may have taken over meanwhile.
+            let now = OffsetDateTime::now_utc();
+            let live_api = self.api.current();
+            let Some(stored) = read_checkpoint(&live_api, bucket).await? else {
+                return Ok(TakeoverOutcome::NotNeeded);
+            };
+            if !self.takeover_due(&stored.checkpoint, now) || self.is_running_locally(bucket) {
+                return Ok(TakeoverOutcome::NotNeeded);
+            }
+            let mut checkpoint = stored.checkpoint.clone();
+            let previous_owner = checkpoint.owner.as_ref().map(|o| o.node.clone()).unwrap_or_default();
+            let config_updated_at = context.config_updated_at().await?;
+            if config_updated_at.map(|at| at.unix_timestamp_nanos()) != Some(checkpoint.config_updated_at.unix_timestamp_nanos())
+            {
+                checkpoint.state = BackfillState::Cancelled;
+                checkpoint.updated_at = now;
+                checkpoint.record_failure("config_changed", None, now);
+                write_checkpoint(&live_api, bucket, context.incarnation_id(), &checkpoint, Some(&stored.etag)).await?;
+                info!(
+                    event = EVENT_ODM_BACKFILL_STATE,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
+                    state = checkpoint.state.as_str(),
+                    result = "config_changed",
+                    bucket = %bucket,
+                    job_id = %checkpoint.job_id,
+                    "On-demand migration backfill job cancelled: config changed since it started"
+                );
+                return Ok(TakeoverOutcome::Cancelled);
+            }
+            checkpoint.state = BackfillState::Running;
             checkpoint.updated_at = now;
-            checkpoint.record_failure("config_changed", None, now);
-            write_checkpoint(&live_api, bucket, context.incarnation_id(), &checkpoint, Some(&stored.etag)).await?;
-            info!(
-                event = EVENT_ODM_BACKFILL_STATE,
+            checkpoint.owner = Some(BackfillOwner {
+                node: self.node.clone(),
+                lease_until: now + BACKFILL_LEASE,
+            });
+            let etag = write_checkpoint(&live_api, bucket, context.incarnation_id(), &checkpoint, Some(&stored.etag)).await?;
+            warn!(
+                event = EVENT_ODM_BACKFILL_LEASE_TAKEOVER,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-                state = checkpoint.state.as_str(),
-                result = "config_changed",
                 bucket = %bucket,
                 job_id = %checkpoint.job_id,
-                "On-demand migration backfill job cancelled: config changed since it started"
+                previous_owner = %previous_owner,
+                listed = checkpoint.listed,
+                resumed_from_token = checkpoint.continuation_token.is_some(),
+                "On-demand migration backfill lease taken over"
             );
-            return Ok(TakeoverOutcome::Cancelled);
-        }
-        checkpoint.state = BackfillState::Running;
-        checkpoint.updated_at = now;
-        checkpoint.owner = Some(BackfillOwner {
-            node: self.node.clone(),
-            lease_until: now + BACKFILL_LEASE,
-        });
-        let etag = write_checkpoint(&live_api, bucket, context.incarnation_id(), &checkpoint, Some(&stored.etag)).await?;
-        warn!(
-            event = EVENT_ODM_BACKFILL_LEASE_TAKEOVER,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-            bucket = %bucket,
-            job_id = %checkpoint.job_id,
-            previous_owner = %previous_owner,
-            listed = checkpoint.listed,
-            resumed_from_token = checkpoint.continuation_token.is_some(),
-            "On-demand migration backfill lease taken over"
-        );
-        self.spawn_job(bucket, context, StoredCheckpoint { checkpoint, etag });
-        Ok(TakeoverOutcome::TakenOver)
+            self.spawn_job(bucket, context, StoredCheckpoint { checkpoint, etag });
+            Ok(TakeoverOutcome::TakenOver)
+        })
     }
 
     fn spawn_job(&self, bucket: &str, context: Arc<dyn BackfillContext>, stored: StoredCheckpoint) {
@@ -1175,75 +1214,77 @@ struct Job {
 }
 
 impl Job {
-    async fn run(&mut self) {
-        let outcome = self.main_loop().await;
-        let now = OffsetDateTime::now_utc();
-        let (state, result) = match outcome {
-            Ok(()) => {
-                if self.checkpoint.failed > 0 {
-                    (BackfillState::CompletedWithFailures, "completed_with_failures")
-                } else {
-                    (BackfillState::Completed, "completed")
+    fn run(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let outcome = self.main_loop().await;
+            let now = OffsetDateTime::now_utc();
+            let (state, result) = match outcome {
+                Ok(()) => {
+                    if self.checkpoint.failed > 0 {
+                        (BackfillState::CompletedWithFailures, "completed_with_failures")
+                    } else {
+                        (BackfillState::Completed, "completed")
+                    }
                 }
-            }
-            Err(Stop::Cancelled(reason)) => {
-                if reason != "admin" {
-                    self.checkpoint.record_failure(reason, None, now);
+                Err(Stop::Cancelled(reason)) => {
+                    if reason != "admin" {
+                        self.checkpoint.record_failure(reason, None, now);
+                    }
+                    (BackfillState::Cancelled, reason)
                 }
-                (BackfillState::Cancelled, reason)
-            }
-            Err(Stop::Unavailable) => {
-                self.checkpoint.record_failure("state_unavailable", None, now);
-                (BackfillState::Cancelled, "state_unavailable")
-            }
-            Err(Stop::Failed(err)) => {
-                self.checkpoint.record_failure(err.class_label(), None, now);
-                (BackfillState::Failed, "source_error")
-            }
-            Err(Stop::Lost) => {
-                // The document on disk is authoritative; do not touch it.
-                info!(
-                    event = EVENT_ODM_BACKFILL_STATE,
+                Err(Stop::Unavailable) => {
+                    self.checkpoint.record_failure("state_unavailable", None, now);
+                    (BackfillState::Cancelled, "state_unavailable")
+                }
+                Err(Stop::Failed(err)) => {
+                    self.checkpoint.record_failure(err.class_label(), None, now);
+                    (BackfillState::Failed, "source_error")
+                }
+                Err(Stop::Lost) => {
+                    // The document on disk is authoritative; do not touch it.
+                    info!(
+                        event = EVENT_ODM_BACKFILL_STATE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
+                        state = "lost",
+                        result = "superseded",
+                        bucket = %self.bucket,
+                        job_id = %self.checkpoint.job_id,
+                        "On-demand migration backfill job stopped: checkpoint owned elsewhere"
+                    );
+                    return;
+                }
+            };
+            self.checkpoint.state = state;
+            if let Err(err) = self.save(now).await {
+                warn!(
+                    event = EVENT_ODM_BACKFILL_CHECKPOINT,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-                    state = "lost",
-                    result = "superseded",
                     bucket = %self.bucket,
                     job_id = %self.checkpoint.job_id,
-                    "On-demand migration backfill job stopped: checkpoint owned elsewhere"
+                    state = state.as_str(),
+                    error = %err,
+                    "On-demand migration backfill final checkpoint save failed"
                 );
-                return;
             }
-        };
-        self.checkpoint.state = state;
-        if let Err(err) = self.save(now).await {
-            warn!(
-                event = EVENT_ODM_BACKFILL_CHECKPOINT,
+            info!(
+                event = EVENT_ODM_BACKFILL_STATE,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
+                state = state.as_str(),
+                result = result,
                 bucket = %self.bucket,
                 job_id = %self.checkpoint.job_id,
-                state = state.as_str(),
-                error = %err,
-                "On-demand migration backfill final checkpoint save failed"
+                listed = self.checkpoint.listed,
+                enqueued = self.checkpoint.enqueued,
+                pulled = self.checkpoint.pulled,
+                skipped_existing = self.checkpoint.skipped_existing,
+                failed = self.checkpoint.failed,
+                bytes = self.checkpoint.bytes,
+                "On-demand migration backfill job finished"
             );
-        }
-        info!(
-            event = EVENT_ODM_BACKFILL_STATE,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-            state = state.as_str(),
-            result = result,
-            bucket = %self.bucket,
-            job_id = %self.checkpoint.job_id,
-            listed = self.checkpoint.listed,
-            enqueued = self.checkpoint.enqueued,
-            pulled = self.checkpoint.pulled,
-            skipped_existing = self.checkpoint.skipped_existing,
-            failed = self.checkpoint.failed,
-            bytes = self.checkpoint.bytes,
-            "On-demand migration backfill job finished"
-        );
+        })
     }
 
     fn cancel_reason(&self) -> Option<&'static str> {
@@ -1256,35 +1297,37 @@ impl Job {
         }
     }
 
-    async fn main_loop(&mut self) -> Result<(), Stop> {
-        let mut cursor = self.checkpoint.continuation_token.clone();
-        let failed_at_resume = self.checkpoint.failed;
-        loop {
-            self.check_cancel()?;
-            let page = self.list_page(cursor.as_deref()).await?;
-            for object in &page.objects {
+    fn main_loop(&mut self) -> BoxFuture<'_, Result<(), Stop>> {
+        Box::pin(async move {
+            let mut cursor = self.checkpoint.continuation_token.clone();
+            let failed_at_resume = self.checkpoint.failed;
+            loop {
                 self.check_cancel()?;
-                self.checkpoint.listed += 1;
-                self.checkpoint.last_key = Some(object.key.clone());
-                self.keys_since_save += 1;
-                if !self.checkpoint.dry_run {
-                    self.process_key(object).await?;
+                let page = self.list_page(cursor.as_deref()).await?;
+                for object in &page.objects {
+                    self.check_cancel()?;
+                    self.checkpoint.listed += 1;
+                    self.checkpoint.last_key = Some(object.key.clone());
+                    self.keys_since_save += 1;
+                    if !self.checkpoint.dry_run {
+                        self.process_key(object).await?;
+                    }
+                    self.drain_ready();
+                    self.tick(false).await?;
                 }
-                self.drain_ready();
-                self.tick(false).await?;
+                // A persisted cursor certifies successful work, not just listing
+                // progress. Keep it at the first failed page for crash recovery.
+                self.drain_all().await?;
+                cursor = page.next_continuation_token;
+                if self.checkpoint.failed == failed_at_resume {
+                    self.checkpoint.continuation_token = cursor.clone();
+                }
+                self.tick(true).await?;
+                if !page.is_truncated {
+                    return Ok(());
+                }
             }
-            // A persisted cursor certifies successful work, not just listing
-            // progress. Keep it at the first failed page for crash recovery.
-            self.drain_all().await?;
-            cursor = page.next_continuation_token;
-            if self.checkpoint.failed == failed_at_resume {
-                self.checkpoint.continuation_token = cursor.clone();
-            }
-            self.tick(true).await?;
-            if !page.is_truncated {
-                return Ok(());
-            }
-        }
+        })
     }
 
     fn check_cancel(&self) -> Result<(), Stop> {
@@ -1294,118 +1337,122 @@ impl Job {
         }
     }
 
-    async fn list_page(&mut self, cursor: Option<&str>) -> Result<SourcePage, Stop> {
-        let mut attempt = 0;
-        loop {
-            while !self.context.source_available() {
-                self.sleep(BACKFILL_IDLE_POLL).await?;
-                self.tick(false).await?;
-            }
-            let prefix = self.checkpoint.prefix.clone();
-            let token = cursor.map(str::to_string);
-            match self
-                .context
-                .list_page(prefix.as_deref(), token.as_deref(), BACKFILL_LIST_PAGE_SIZE)
-                .await
-            {
-                Ok(page) => return Ok(page),
-                Err(err) if err.is_retryable() && attempt < LIST_MAX_RETRIES => {
-                    let delay = LIST_RETRY_BASE_DELAYS[attempt];
-                    attempt += 1;
-                    debug!(
-                        event = EVENT_ODM_BACKFILL_CHECKPOINT,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-                        bucket = %self.bucket,
-                        job_id = %self.checkpoint.job_id,
-                        error_class = err.class_label(),
-                        attempt,
-                        "On-demand migration backfill listing failed; retrying"
-                    );
-                    self.sleep(delay).await?;
+    fn list_page<'a>(&'a mut self, cursor: Option<&'a str>) -> BoxFuture<'a, Result<SourcePage, Stop>> {
+        Box::pin(async move {
+            let mut attempt = 0;
+            loop {
+                while !self.context.source_available() {
+                    self.sleep(BACKFILL_IDLE_POLL).await?;
                     self.tick(false).await?;
                 }
-                Err(err) => return Err(Stop::Failed(err)),
+                let prefix = self.checkpoint.prefix.clone();
+                let token = cursor.map(str::to_string);
+                match self
+                    .context
+                    .list_page(prefix.as_deref(), token.as_deref(), BACKFILL_LIST_PAGE_SIZE)
+                    .await
+                {
+                    Ok(page) => return Ok(page),
+                    Err(err) if err.is_retryable() && attempt < LIST_MAX_RETRIES => {
+                        let delay = LIST_RETRY_BASE_DELAYS[attempt];
+                        attempt += 1;
+                        debug!(
+                            event = EVENT_ODM_BACKFILL_CHECKPOINT,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
+                            bucket = %self.bucket,
+                            job_id = %self.checkpoint.job_id,
+                            error_class = err.class_label(),
+                            attempt,
+                            "On-demand migration backfill listing failed; retrying"
+                        );
+                        self.sleep(delay).await?;
+                        self.tick(false).await?;
+                    }
+                    Err(err) => return Err(Stop::Failed(err)),
+                }
             }
-        }
+        })
     }
 
-    async fn process_key(&mut self, object: &super::source_client::SourceObject) -> Result<(), Stop> {
-        let key = object.key.as_str();
-        match self.context.local_object(key).await {
-            Ok(Some(local)) => {
-                let skip = match self.checkpoint.skip_existing {
-                    SkipExisting::Always => true,
-                    SkipExisting::EtagOrSize => local.size == object.size && local.source_etag == object.etag,
-                };
-                if skip {
-                    self.checkpoint.skipped_existing += 1;
-                    trace!(
+    fn process_key<'a>(&'a mut self, object: &'a super::source_client::SourceObject) -> BoxFuture<'a, Result<(), Stop>> {
+        Box::pin(async move {
+            let key = object.key.as_str();
+            match self.context.local_object(key).await {
+                Ok(Some(local)) => {
+                    let skip = match self.checkpoint.skip_existing {
+                        SkipExisting::Always => true,
+                        SkipExisting::EtagOrSize => local.size == object.size && local.source_etag == object.etag,
+                    };
+                    if skip {
+                        self.checkpoint.skipped_existing += 1;
+                        trace!(
+                            event = EVENT_ODM_BACKFILL_KEY,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
+                            result = "skipped_existing",
+                            bucket = %self.bucket,
+                            key = %key,
+                            "On-demand migration backfill skipped an existing object"
+                        );
+                        return Ok(());
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let now = OffsetDateTime::now_utc();
+                    self.checkpoint.failed += 1;
+                    self.checkpoint.record_failure("local_lookup", Some(key), now);
+                    debug!(
                         event = EVENT_ODM_BACKFILL_KEY,
                         component = LOG_COMPONENT_ECSTORE,
                         subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-                        result = "skipped_existing",
+                        result = "local_lookup_failed",
                         bucket = %self.bucket,
-                        key = %key,
-                        "On-demand migration backfill skipped an existing object"
+                        key_hash = %key_hash(key),
+                        error = %err,
+                        "On-demand migration backfill could not read the local object"
                     );
                     return Ok(());
                 }
             }
-            Ok(None) => {}
-            Err(err) => {
-                let now = OffsetDateTime::now_utc();
-                self.checkpoint.failed += 1;
-                self.checkpoint.record_failure("local_lookup", Some(key), now);
-                debug!(
-                    event = EVENT_ODM_BACKFILL_KEY,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-                    result = "local_lookup_failed",
-                    bucket = %self.bucket,
-                    key_hash = %key_hash(key),
-                    error = %err,
-                    "On-demand migration backfill could not read the local object"
-                );
-                return Ok(());
+            while self.outstanding.len() >= self.context.max_outstanding() {
+                self.wait_one().await?;
+                self.tick(false).await?;
             }
-        }
-        while self.outstanding.len() >= self.context.max_outstanding() {
-            self.wait_one().await?;
-            self.tick(false).await?;
-        }
-        loop {
-            match self.context.enqueue(key) {
-                (EnqueueOutcome::Enqueued | EnqueueOutcome::Coalesced, report) => {
-                    self.checkpoint.enqueued += 1;
-                    let rx = report.ok_or(Stop::Unavailable)?;
-                    {
-                        let key = key.to_string();
-                        self.outstanding.push(Box::pin(async move { (key, rx.await) }));
+            loop {
+                match self.context.enqueue(key) {
+                    (EnqueueOutcome::Enqueued | EnqueueOutcome::Coalesced, report) => {
+                        self.checkpoint.enqueued += 1;
+                        let rx = report.ok_or(Stop::Unavailable)?;
+                        {
+                            let key = key.to_string();
+                            self.outstanding.push(Box::pin(async move { (key, rx.await) }));
+                        }
+                        trace!(
+                            event = EVENT_ODM_BACKFILL_KEY,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
+                            result = "enqueued",
+                            bucket = %self.bucket,
+                            key = %key,
+                            "On-demand migration backfill queued a pull"
+                        );
+                        return Ok(());
                     }
-                    trace!(
-                        event = EVENT_ODM_BACKFILL_KEY,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-                        result = "enqueued",
-                        bucket = %self.bucket,
-                        key = %key,
-                        "On-demand migration backfill queued a pull"
-                    );
-                    return Ok(());
-                }
-                (EnqueueOutcome::QueueFull, _) => {
-                    // Wait, never drop: one completion frees a slot.
-                    if self.outstanding.is_empty() {
-                        self.sleep(BACKFILL_IDLE_POLL).await?;
-                    } else {
-                        self.wait_one().await?;
+                    (EnqueueOutcome::QueueFull, _) => {
+                        // Wait, never drop: one completion frees a slot.
+                        if self.outstanding.is_empty() {
+                            self.sleep(BACKFILL_IDLE_POLL).await?;
+                        } else {
+                            self.wait_one().await?;
+                        }
+                        self.tick(false).await?;
                     }
-                    self.tick(false).await?;
+                    (EnqueueOutcome::Unavailable, _) => return Err(Stop::Unavailable),
                 }
-                (EnqueueOutcome::Unavailable, _) => return Err(Stop::Unavailable),
             }
-        }
+        })
     }
 
     fn record_report(&mut self, key: &str, report: Result<QueuedPullOutcome, oneshot::error::RecvError>) {
@@ -1438,110 +1485,123 @@ impl Job {
     }
 
     /// Waits for one report, keeping the checkpoint fresh meanwhile.
-    async fn wait_one(&mut self) -> Result<(), Stop> {
-        let admin_cancel = self.handle.cancel.clone();
-        let state_cancel = self.context.cancel_token();
-        loop {
-            self.check_cancel()?;
-            let next = tokio::select! {
-                next = self.outstanding.next() => next,
-                _ = tokio::time::sleep(BACKFILL_SAVE_INTERVAL) => {
-                    self.tick(false).await?;
-                    continue;
+    fn wait_one(&mut self) -> BoxFuture<'_, Result<(), Stop>> {
+        Box::pin(async move {
+            let admin_cancel = self.handle.cancel.clone();
+            let state_cancel = self.context.cancel_token();
+            loop {
+                self.check_cancel()?;
+                let next = tokio::select! {
+                    next = self.outstanding.next() => next,
+                    _ = tokio::time::sleep(BACKFILL_SAVE_INTERVAL) => {
+                        self.tick(false).await?;
+                        continue;
+                    }
+                    _ = admin_cancel.cancelled() => return Err(Stop::Cancelled("admin")),
+                    _ = state_cancel.cancelled() => return Err(Stop::Cancelled("config_changed")),
+                };
+                match next {
+                    Some((key, report)) => {
+                        self.record_report(&key, report);
+                        return Ok(());
+                    }
+                    None => return Ok(()),
                 }
-                _ = admin_cancel.cancelled() => return Err(Stop::Cancelled("admin")),
-                _ = state_cancel.cancelled() => return Err(Stop::Cancelled("config_changed")),
-            };
-            match next {
-                Some((key, report)) => {
-                    self.record_report(&key, report);
-                    return Ok(());
-                }
-                None => return Ok(()),
             }
-        }
+        })
     }
 
-    async fn drain_all(&mut self) -> Result<(), Stop> {
-        while !self.outstanding.is_empty() {
-            self.wait_one().await?;
-            self.tick(false).await?;
-        }
-        Ok(())
+    fn drain_all(&mut self) -> BoxFuture<'_, Result<(), Stop>> {
+        Box::pin(async move {
+            while !self.outstanding.is_empty() {
+                self.wait_one().await?;
+                self.tick(false).await?;
+            }
+            Ok(())
+        })
     }
 
-    async fn sleep(&mut self, duration: Duration) -> Result<(), Stop> {
-        let state_cancel = self.context.cancel_token();
-        tokio::select! {
-            _ = tokio::time::sleep(duration) => Ok(()),
-            _ = self.handle.cancel.cancelled() => Err(Stop::Cancelled("admin")),
-            _ = state_cancel.cancelled() => Err(Stop::Cancelled("config_changed")),
-        }
+    fn sleep(&mut self, duration: Duration) -> BoxFuture<'_, Result<(), Stop>> {
+        Box::pin(async move {
+            let state_cancel = self.context.cancel_token();
+            tokio::select! {
+                _ = tokio::time::sleep(duration) => Ok(()),
+                _ = self.handle.cancel.cancelled() => Err(Stop::Cancelled("admin")),
+                _ = state_cancel.cancelled() => Err(Stop::Cancelled("config_changed")),
+            }
+        })
     }
 
     /// Saves when due (or `force`d); every save renews the lease.
-    async fn tick(&mut self, force: bool) -> Result<(), Stop> {
-        if !force && self.keys_since_save < BACKFILL_SAVE_EVERY_KEYS && self.last_save.elapsed() < BACKFILL_SAVE_INTERVAL {
-            return Ok(());
-        }
-        let now = OffsetDateTime::now_utc();
-        match self.save(now).await {
-            Ok(()) => Ok(()),
-            Err(BackfillError::Conflict(_)) => match self.reconcile_conflict().await {
-                Ok(()) => Ok(()),
-                Err(stop) => Err(stop),
-            },
-            Err(err) => {
-                // Storage hiccup: keep going, the next tick retries.
-                warn!(
-                    event = EVENT_ODM_BACKFILL_CHECKPOINT,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-                    bucket = %self.bucket,
-                    job_id = %self.checkpoint.job_id,
-                    error = %err,
-                    "On-demand migration backfill checkpoint save failed"
-                );
-                Ok(())
+    fn tick(&mut self, force: bool) -> BoxFuture<'_, Result<(), Stop>> {
+        Box::pin(async move {
+            if !force && self.keys_since_save < BACKFILL_SAVE_EVERY_KEYS && self.last_save.elapsed() < BACKFILL_SAVE_INTERVAL {
+                return Ok(());
             }
-        }
+            let now = OffsetDateTime::now_utc();
+            match self.save(now).await {
+                Ok(()) => Ok(()),
+                Err(BackfillError::Conflict(_)) => match self.reconcile_conflict().await {
+                    Ok(()) => Ok(()),
+                    Err(stop) => Err(stop),
+                },
+                Err(err) => {
+                    // Storage hiccup: keep going, the next tick retries.
+                    warn!(
+                        event = EVENT_ODM_BACKFILL_CHECKPOINT,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
+                        bucket = %self.bucket,
+                        job_id = %self.checkpoint.job_id,
+                        error = %err,
+                        "On-demand migration backfill checkpoint save failed"
+                    );
+                    Ok(())
+                }
+            }
+        })
     }
 
     /// The `If-Match` failed: adopt the on-disk ETag when the document is
     /// still ours and running, else stop.
-    async fn reconcile_conflict(&mut self) -> Result<(), Stop> {
-        let live_api = self.api.current();
-        let stored = read_checkpoint(&live_api, &self.bucket).await.map_err(|_| Stop::Lost)?;
-        let Some(stored) = stored else {
-            return Err(Stop::Lost);
-        };
-        let on_disk = &stored.checkpoint;
-        if on_disk.job_id != self.checkpoint.job_id
-            || on_disk.state != BackfillState::Running
-            || on_disk.owner.as_ref().is_some_and(|owner| owner.node != self.node)
-        {
-            return Err(Stop::Lost);
-        }
-        self.etag = stored.etag;
-        Ok(())
+    fn reconcile_conflict(&mut self) -> BoxFuture<'_, Result<(), Stop>> {
+        Box::pin(async move {
+            let live_api = self.api.current();
+            let stored = read_checkpoint(&live_api, &self.bucket).await.map_err(|_| Stop::Lost)?;
+            let Some(stored) = stored else {
+                return Err(Stop::Lost);
+            };
+            let on_disk = &stored.checkpoint;
+            if on_disk.job_id != self.checkpoint.job_id
+                || on_disk.state != BackfillState::Running
+                || on_disk.owner.as_ref().is_some_and(|owner| owner.node != self.node)
+            {
+                return Err(Stop::Lost);
+            }
+            self.etag = stored.etag;
+            Ok(())
+        })
     }
 
-    async fn save(&mut self, now: OffsetDateTime) -> Result<(), BackfillError> {
-        self.checkpoint.updated_at = now;
-        if self.checkpoint.state.is_active() {
-            self.checkpoint.owner = Some(BackfillOwner {
-                node: self.node.clone(),
-                lease_until: now + BACKFILL_LEASE,
-            });
-        }
-        let live_api = self.api.current();
-        let etag =
-            write_checkpoint(&live_api, &self.bucket, self.context.incarnation_id(), &self.checkpoint, Some(&self.etag)).await?;
-        self.etag = etag;
-        self.keys_since_save = 0;
-        self.last_save = Instant::now();
-        *self.handle.snapshot.lock() = self.checkpoint.clone();
-        Ok(())
+    fn save(&mut self, now: OffsetDateTime) -> BoxFuture<'_, Result<(), BackfillError>> {
+        Box::pin(async move {
+            self.checkpoint.updated_at = now;
+            if self.checkpoint.state.is_active() {
+                self.checkpoint.owner = Some(BackfillOwner {
+                    node: self.node.clone(),
+                    lease_until: now + BACKFILL_LEASE,
+                });
+            }
+            let live_api = self.api.current();
+            let etag =
+                write_checkpoint(&live_api, &self.bucket, self.context.incarnation_id(), &self.checkpoint, Some(&self.etag))
+                    .await?;
+            self.etag = etag;
+            self.keys_since_save = 0;
+            self.last_save = Instant::now();
+            *self.handle.snapshot.lock() = self.checkpoint.clone();
+            Ok(())
+        })
     }
 }
 
@@ -1557,21 +1617,23 @@ pub fn spawn_backfill_recovery_loop(runner: Arc<BackfillRunner>) -> bool {
 
 /// Background recovery: scans every [`BACKFILL_RECOVERY_INTERVAL`], sooner
 /// while a takeover is deferred. Registered by the binary at startup.
-pub async fn run_backfill_recovery_loop(runner: Arc<BackfillRunner>, cancel: CancellationToken) {
-    let mut wait = Duration::ZERO;
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return,
-            _ = tokio::time::sleep(wait) => {}
+pub fn run_backfill_recovery_loop(runner: Arc<BackfillRunner>, cancel: CancellationToken) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let mut wait = Duration::ZERO;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(wait) => {}
+            }
+            let stats = runner.recover_once().await;
+            wait = if stats.deferred > 0 {
+                BACKFILL_RECOVERY_RETRY_INTERVAL
+            } else {
+                BACKFILL_RECOVERY_INTERVAL
+            };
         }
-        let stats = runner.recover_once().await;
-        wait = if stats.deferred > 0 {
-            BACKFILL_RECOVERY_RETRY_INTERVAL
-        } else {
-            BACKFILL_RECOVERY_INTERVAL
-        };
-    }
+    })
 }
 
 #[cfg(test)]

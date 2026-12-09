@@ -17,6 +17,7 @@ use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::server::ADMIN_PREFIX;
 use crate::update::current_version_check_snapshot;
+use futures::future::BoxFuture;
 use http::header::{CONTENT_TYPE, HeaderValue};
 use http::{HeaderMap, StatusCode};
 use hyper::Method;
@@ -35,13 +36,15 @@ pub fn register_version_check_route(r: &mut S3Router<AdminOperation>) -> std::io
     Ok(())
 }
 
-async fn authorize_version_check_request(req: &AdminRequest) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    }
+fn authorize_version_check_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        }
 
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]).await?;
-    Ok(())
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]).await?;
+        Ok(())
+    })
 }
 
 fn build_json_response<T: Serialize>(status: StatusCode, body: &T, request_id: Option<&HeaderValue>) -> S3Result<AdminResponse> {

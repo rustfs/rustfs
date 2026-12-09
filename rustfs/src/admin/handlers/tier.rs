@@ -31,6 +31,7 @@ use crate::{
     },
     server::ADMIN_PREFIX,
 };
+use futures::future::BoxFuture;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, StatusCode, Uri};
 use hyper::Method;
@@ -905,20 +906,22 @@ impl Operation for GetTierInfo {
 /// the members that answer. Neither source can stand in for the other, so a
 /// failure in one leaves the other's fields populated and says so in its own
 /// status.
-async fn tier_stats_body(store: Option<Arc<ECStore>>, tier_name: Option<&str>) -> TierStatsBodyV2 {
-    let (inventory_status, inventory) = tier_inventory(store).await;
-    let activity = cluster_tier_daily_stats().await;
-    let tier_types = {
-        let tier_config_mgr_handle = current_tier_config_handle();
-        let tier_config_mgr = tier_config_mgr_handle.read().await;
-        tier_config_mgr
-            .list_tiers()
-            .into_iter()
-            .map(|tier| (tier.name, tier.tier_type))
-            .collect()
-    };
+fn tier_stats_body<'a>(store: Option<Arc<ECStore>>, tier_name: Option<&'a str>) -> BoxFuture<'a, TierStatsBodyV2> {
+    Box::pin(async move {
+        let (inventory_status, inventory) = tier_inventory(store).await;
+        let activity = cluster_tier_daily_stats().await;
+        let tier_types = {
+            let tier_config_mgr_handle = current_tier_config_handle();
+            let tier_config_mgr = tier_config_mgr_handle.read().await;
+            tier_config_mgr
+                .list_tiers()
+                .into_iter()
+                .map(|tier| (tier.name, tier.tier_type))
+                .collect()
+        };
 
-    assemble_tier_stats_body(tier_types, inventory_status, inventory, activity, tier_name)
+        assemble_tier_stats_body(tier_types, inventory_status, inventory, activity, tier_name)
+    })
 }
 
 /// Join the configured tiers, the stored inventory and the rolling activity
@@ -984,66 +987,70 @@ fn tier_stats_wants_legacy_format(query: &TierStatsQuery) -> S3Result<bool> {
 /// Without a notification system this process is the whole cluster it can
 /// speak for, so its own ring is reported as a complete single-member result
 /// rather than as a cluster total it cannot prove.
-async fn cluster_tier_daily_stats() -> ClusterTierDailyStats {
-    let local = current_daily_tier_stats();
-    match current_notification_system() {
-        Some(notification_sys) => notification_sys.tier_daily_stats(local).await,
-        None => ClusterTierDailyStats {
-            stats: local,
-            nodes_reporting: 1,
-            nodes_expected: 1,
-            unavailable_nodes: Vec::new(),
-        },
-    }
+fn cluster_tier_daily_stats() -> BoxFuture<'static, ClusterTierDailyStats> {
+    Box::pin(async move {
+        let local = current_daily_tier_stats();
+        match current_notification_system() {
+            Some(notification_sys) => notification_sys.tier_daily_stats(local).await,
+            None => ClusterTierDailyStats {
+                stats: local,
+                nodes_reporting: 1,
+                nodes_expected: 1,
+                unavailable_nodes: Vec::new(),
+            },
+        }
+    })
 }
 
-async fn tier_inventory(store: Option<Arc<ECStore>>) -> (TierInventoryStatusBody, HashMap<String, TierStats>) {
-    let Some(store) = store else {
-        return (
-            TierInventoryStatusBody {
-                status: "unavailable",
-                updated_at: None,
-                detail: Some("object store is not initialized".to_string()),
-            },
-            HashMap::new(),
-        );
-    };
+fn tier_inventory(store: Option<Arc<ECStore>>) -> BoxFuture<'static, (TierInventoryStatusBody, HashMap<String, TierStats>)> {
+    Box::pin(async move {
+        let Some(store) = store else {
+            return (
+                TierInventoryStatusBody {
+                    status: "unavailable",
+                    updated_at: None,
+                    detail: Some("object store is not initialized".to_string()),
+                },
+                HashMap::new(),
+            );
+        };
 
-    match crate::admin::storage_api::data_usage::load_admin_data_usage_from_backend_cached(store).await {
-        Err(err) => (
-            TierInventoryStatusBody {
-                status: "unavailable",
-                updated_at: None,
-                detail: Some(format!("usage snapshot could not be read: {err}")),
-            },
-            HashMap::new(),
-        ),
-        Ok(usage) => {
-            let updated_at = usage.last_update.and_then(|updated| {
-                OffsetDateTime::from(updated)
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .ok()
-            });
-            match usage.tier_stats {
-                Some(tier_stats) => (
-                    TierInventoryStatusBody {
-                        status: "accounted",
-                        updated_at,
-                        detail: None,
-                    },
-                    tier_stats.tiers,
-                ),
-                None => (
-                    TierInventoryStatusBody {
-                        status: "not-accounted",
-                        updated_at,
-                        detail: Some("the persisted usage snapshot carries no per-tier accounting".to_string()),
-                    },
-                    HashMap::new(),
-                ),
+        match crate::admin::storage_api::data_usage::load_admin_data_usage_from_backend_cached(store).await {
+            Err(err) => (
+                TierInventoryStatusBody {
+                    status: "unavailable",
+                    updated_at: None,
+                    detail: Some(format!("usage snapshot could not be read: {err}")),
+                },
+                HashMap::new(),
+            ),
+            Ok(usage) => {
+                let updated_at = usage.last_update.and_then(|updated| {
+                    OffsetDateTime::from(updated)
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .ok()
+                });
+                match usage.tier_stats {
+                    Some(tier_stats) => (
+                        TierInventoryStatusBody {
+                            status: "accounted",
+                            updated_at,
+                            detail: None,
+                        },
+                        tier_stats.tiers,
+                    ),
+                    None => (
+                        TierInventoryStatusBody {
+                            status: "not-accounted",
+                            updated_at,
+                            detail: Some("the persisted usage snapshot carries no per-tier accounting".to_string()),
+                        },
+                        HashMap::new(),
+                    ),
+                }
             }
         }
-    }
+    })
 }
 
 fn format_rfc3339(at: OffsetDateTime) -> Option<String> {
