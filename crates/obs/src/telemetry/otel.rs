@@ -102,12 +102,22 @@ const LOCAL_BATCH_DURATION_HISTOGRAM_BUCKETS: &[f64] = &[
 const OBJECT_LOCK_DURATION_HISTOGRAM_METRICS: &[&str] = &[
     "rustfs_object_lock_diag_acquire_duration_seconds",
     "rustfs_object_lock_diag_hold_duration_seconds",
+    "rustfs_commit_lock_hold_seconds",
+    "rustfs_commit_lock_wait_seconds",
+    "rustfs_commit_lock_held_rename_seconds",
 ];
 
 // Resolve millisecond acquisitions without losing long-held delete and recovery locks.
 const OBJECT_LOCK_DURATION_HISTOGRAM_BUCKETS: &[f64] = &[
     0.0001, 0.00025, 0.0005, 0.00075, 0.001, 0.0015, 0.002, 0.003, 0.004, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05, 0.075,
     0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0, 60.0, 120.0,
+];
+
+// Default sub-second boundaries (50 us .. 60 s) for any `rustfs_*_seconds` histogram
+// not listed in a specialized family above, preventing fallback to OpenTelemetry SDK's
+// millisecond-oriented `[0.0, 5.0, 10.0, 25.0, ...]` default buckets.
+const DEFAULT_RUSTFS_SECONDS_HISTOGRAM_BUCKETS: &[f64] = &[
+    0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
 
 const INTERNODE_DURATION_HISTOGRAM_METRICS: &[&str] = &[
@@ -541,6 +551,9 @@ fn build_meter_provider(
 }
 
 fn duration_histogram_view(instrument: &Instrument) -> Option<Stream> {
+    if !matches!(instrument.kind(), opentelemetry_sdk::metrics::InstrumentKind::Histogram) {
+        return None;
+    }
     let boundaries = duration_histogram_buckets(instrument.name())?;
 
     Stream::builder()
@@ -561,6 +574,7 @@ fn duration_histogram_buckets(name: &str) -> Option<&'static [f64]> {
         _ if GET_OBJECT_DURATION_HISTOGRAM_METRICS.contains(&name) => Some(GET_OBJECT_DURATION_HISTOGRAM_BUCKETS),
         _ if OBJECT_LOCK_DURATION_HISTOGRAM_METRICS.contains(&name) => Some(OBJECT_LOCK_DURATION_HISTOGRAM_BUCKETS),
         _ if INTERNODE_DURATION_HISTOGRAM_METRICS.contains(&name) => Some(INTERNODE_DURATION_HISTOGRAM_BUCKETS),
+        _ if name.starts_with("rustfs_") && name.ends_with("_seconds") => Some(DEFAULT_RUSTFS_SECONDS_HISTOGRAM_BUCKETS),
         _ => None,
     }
 }
@@ -1182,11 +1196,23 @@ mod tests {
         }
         for name in [
             "rustfs_io_put_object_request_duration_seconds",
+            "rustfs_io_disk_permit_wait_duration_seconds",
+            "rustfs_s3_http_entry_to_dispatch_duration_seconds",
+            "rustfs_io_get_object_shard_read_duration_seconds",
+            "rustfs_io_get_object_shard_bitrot_verify_duration_seconds",
+            "rustfs_delete_tail_activity_duration_seconds",
+            "rustfs_local_walk_duration_seconds",
+            "rustfs_scanner_cache_save_duration_seconds",
+        ] {
+            assert_eq!(duration_histogram_buckets(name), Some(DEFAULT_RUSTFS_SECONDS_HISTOGRAM_BUCKETS));
+        }
+        for name in [
             "rustfs_io_get_object_response_size_bytes",
             "rustfs_io_get_object_local_batch_shards",
             "rustfs_object_lock_diag_slow_acquire_total",
             "rustfs_object_lock_diag_acquire_duration_seconds_bucket",
             "rustfs_http_server_response_body_chunk_size_bytes",
+            "process_cpu_seconds",
         ] {
             assert!(duration_histogram_buckets(name).is_none());
         }

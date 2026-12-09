@@ -185,16 +185,25 @@ impl FastObjectLockManager {
 
     /// Acquire multiple locks atomically - optimized version
     pub async fn acquire_locks_batch(&self, batch_request: BatchLockRequest) -> BatchLockResult {
-        // Pre-sort requests by (shard_id, key) to avoid deadlocks
+        // Pre-sort requests by (shard_id, key, owner) to avoid cross-owner deadlocks
+        // and place same-owner duplicate-key requests adjacent for coalescing.
         let mut sorted_requests = batch_request.requests;
         sorted_requests.sort_unstable_by(|a, b| {
             let shard_a = a.key.shard_index(self.shard_mask);
             let shard_b = b.key.shard_index(self.shard_mask);
-            shard_a.cmp(&shard_b).then_with(|| a.key.cmp(&b.key))
+            shard_a
+                .cmp(&shard_b)
+                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| a.owner.cmp(&b.owner))
         });
 
+        // Coalesce duplicate requests targeting the same (key, owner) within the batch
+        // (upgrading Shared + Exclusive -> Exclusive and preserving max priority/timeouts)
+        // so a single owner never self-deadlocks against its own earlier guard.
+        let coalesced_requests = Self::coalesce_same_owner_requests(sorted_requests);
+
         // Preserve shard order so every concurrent batch acquires locks in the same global order.
-        let shard_groups = self.group_requests_by_shard(sorted_requests);
+        let shard_groups = self.group_requests_by_shard(coalesced_requests);
 
         // Choose strategy based on request type
         if batch_request.all_or_nothing {
@@ -202,6 +211,33 @@ impl FastObjectLockManager {
         } else {
             self.acquire_locks_best_effort(&shard_groups).await
         }
+    }
+
+    /// Coalesce adjacent requests that share the same `(key, owner)` into one strongest request.
+    fn coalesce_same_owner_requests(sorted_requests: Vec<ObjectLockRequest>) -> Vec<ObjectLockRequest> {
+        let mut coalesced: Vec<ObjectLockRequest> = Vec::with_capacity(sorted_requests.len());
+        for req in sorted_requests {
+            if let Some(prev) = coalesced.last_mut()
+                && prev.key == req.key
+                && prev.owner == req.owner
+            {
+                if req.mode == crate::fast_lock::types::LockMode::Exclusive {
+                    prev.mode = crate::fast_lock::types::LockMode::Exclusive;
+                }
+                if req.priority > prev.priority {
+                    prev.priority = req.priority;
+                }
+                if req.acquire_timeout > prev.acquire_timeout {
+                    prev.acquire_timeout = req.acquire_timeout;
+                }
+                if req.lock_timeout > prev.lock_timeout {
+                    prev.lock_timeout = req.lock_timeout;
+                }
+                continue;
+            }
+            coalesced.push(req);
+        }
+        coalesced
     }
 
     /// Group requests by shard with proper fallback handling
@@ -694,6 +730,54 @@ mod tests {
         // Force-unlocking an already-clear resource is a no-op.
         assert_eq!(manager.force_unlock(&key), 0);
 
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_acquire_locks_batch_coalesces_same_owner_duplicate_keys_without_self_deadlock() {
+        use std::time::Duration;
+        let manager = FastObjectLockManager::new();
+        let dup_key = ObjectKey::new("bkt", "k-1");
+        let other_key = ObjectKey::new("bkt", "k-2");
+
+        // Ephyra shrunk counterexample: Write(k-1) + Read(k-1) by the same owner.
+        let mut batch = BatchLockRequest::new("single-owner");
+        batch
+            .requests
+            .push(ObjectLockRequest::new_write(dup_key.clone(), "single-owner").with_acquire_timeout(Duration::from_millis(100)));
+        batch.requests.push(
+            ObjectLockRequest::new_read(dup_key.clone(), "single-owner")
+                .with_acquire_timeout(Duration::from_millis(250))
+                .with_priority(crate::fast_lock::types::LockPriority::High),
+        );
+        batch.requests.push(
+            ObjectLockRequest::new_read(other_key.clone(), "single-owner").with_acquire_timeout(Duration::from_millis(100)),
+        );
+
+        let started = std::time::Instant::now();
+        let result = manager.acquire_locks_batch(batch).await;
+        assert!(result.all_acquired, "same-owner duplicate-key batch must succeed atomically");
+        assert!(result.failed_locks.is_empty());
+        assert_eq!(result.guards.len(), 2);
+        assert!(
+            started.elapsed() < Duration::from_millis(90),
+            "coalesced batch must not wait for acquire_timeout"
+        );
+
+        let info = manager.get_lock_info(&dup_key).expect("coalesced key must be locked");
+        assert_eq!(info.mode, LockMode::Exclusive, "Read + Write must upgrade to Exclusive");
+        assert_eq!(info.owner.as_ref(), "single-owner");
+
+        // While held exclusively by single-owner, a distinct owner must still conflict/time out.
+        let mut contender = BatchLockRequest::new("other-owner");
+        contender
+            .requests
+            .push(ObjectLockRequest::new_read(dup_key.clone(), "other-owner").with_acquire_timeout(Duration::from_millis(30)));
+        let contender_res = manager.acquire_locks_batch(contender).await;
+        assert!(!contender_res.all_acquired, "distinct owner must still be blocked");
+
+        drop(result);
+        assert!(manager.get_lock_info(&dup_key).is_none());
         manager.shutdown().await;
     }
 }

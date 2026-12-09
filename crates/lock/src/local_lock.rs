@@ -206,17 +206,25 @@ impl LocalLock {
             .into_iter()
             .zip(outcome.guards)
             .collect::<std::collections::HashMap<ObjectKey, FastLockGuard>>();
-        let mut failures = outcome
+        let failures = outcome
             .failed_locks
             .into_iter()
             .collect::<std::collections::HashMap<ObjectKey, LockResult>>();
+        let mut seen_acquired = std::collections::HashSet::with_capacity(resources.len());
         resources
             .iter()
             .map(|resource| {
                 if let Some(guard) = guards.remove(resource) {
+                    seen_acquired.insert(resource.clone());
                     return Ok(guard);
                 }
-                match failures.remove(resource) {
+                if seen_acquired.contains(resource) {
+                    return Err(crate::error::LockError::AlreadyLocked {
+                        resource: resource.to_string(),
+                        owner: owner.to_string(),
+                    });
+                }
+                match failures.get(resource) {
                     Some(LockResult::Timeout) => Err(crate::error::LockError::timeout(resource.to_string(), timeout)),
                     Some(LockResult::Conflict { current_owner, .. }) => Err(crate::error::LockError::AlreadyLocked {
                         resource: resource.to_string(),
@@ -228,5 +236,43 @@ impl LocalLock {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::LockError;
+
+    #[tokio::test]
+    async fn acquire_guard_batch_reports_timeout_or_conflict_for_every_contended_duplicate_slot() {
+        let manager = Arc::new(GlobalLockManager::new());
+        let local = LocalLock::new("ns".to_string(), Arc::clone(&manager));
+        let k1 = ObjectKey::new("bucket", "contended-dup");
+
+        let holder = local
+            .acquire_guard_batch(std::slice::from_ref(&k1), "holder", Duration::from_millis(200), Duration::from_secs(5))
+            .await;
+        assert_eq!(holder.len(), 1);
+        assert!(holder[0].is_ok());
+
+        let outcomes = local
+            .acquire_guard_batch(
+                &[k1.clone(), k1.clone(), k1.clone()],
+                "contender",
+                Duration::from_millis(40),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(outcomes.len(), 3);
+        for (slot, res) in outcomes.into_iter().enumerate() {
+            match res {
+                Err(LockError::Timeout { .. } | LockError::AlreadyLocked { .. }) => {}
+                other => panic!("slot {slot} must report timeout/conflict, not internal error: {other:?}"),
+            }
+        }
+
+        drop(holder);
+        manager.shutdown().await;
     }
 }

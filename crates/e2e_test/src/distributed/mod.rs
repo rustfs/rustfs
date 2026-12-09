@@ -23,6 +23,7 @@ mod catalog_fault_acceptance_test;
 #[cfg(all(feature = "catalog-fault-worker", unix))]
 mod catalog_fault_worker;
 mod chaos_test;
+mod compression_observability_shutdown_test;
 mod concurrency_stability_test;
 mod concurrent_data_movement_test;
 mod data_integrity_movement_test;
