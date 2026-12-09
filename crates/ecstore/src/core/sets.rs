@@ -284,21 +284,15 @@ impl Sets {
         };
         let pool_commit_lock_wait_queue = Arc::new(crate::set_disk::CommitLockWaitQueue::new());
 
+        let total_drives = set_count * set_drive_count;
+        let mut resolved_disks: Vec<Option<DiskStore>> = vec![None; total_drives];
         for i in 0..set_count {
-            let mut set_drive = Vec::with_capacity(set_drive_count);
-            let mut set_endpoints = Vec::with_capacity(set_drive_count);
             for j in 0..set_drive_count {
                 let idx = i * set_drive_count + j;
-                let endpoint = endpoints.endpoints.as_ref()[idx].clone();
-
-                set_endpoints.push(endpoint);
-
                 let Some(mut disk) = disks[idx].clone() else {
                     warn!("sets new set_drive {}-{} is none", i, j);
-                    set_drive.push(None);
                     continue;
                 };
-
                 if disk.is_local() && is_dist {
                     let local_disk_opt = match staged_local_set_drives {
                         Some(pool_sets) => pool_sets.get(i).and_then(|s| s.get(j)).cloned().flatten(),
@@ -306,7 +300,6 @@ impl Sets {
                     };
                     let Some(local_disk) = local_disk_opt else {
                         warn!("sets new set_drive {}-{} local_disk is none", i, j);
-                        set_drive.push(None);
                         continue;
                     };
 
@@ -316,23 +309,46 @@ impl Sets {
                     }
                     disk = local_disk;
                 }
+                resolved_disks[idx] = Some(disk);
+            }
+        }
 
-                let has_disk_id = disk.get_disk_id().await.unwrap_or_else(|err| {
-                    if err == DiskError::UnformattedDisk {
-                        error!("get_disk_id err {:?}", err);
-                    } else {
-                        warn!("get_disk_id err {:?}", err);
-                    }
-
-                    None
-                });
-
-                if let Some(_disk_id) = has_disk_id {
-                    set_drive.push(Some(disk));
+        // Resolve disk IDs concurrently (bounded) instead of serially across up to 4,096 drives.
+        let mut verified_disks: Vec<Option<DiskStore>> = vec![None; total_drives];
+        let mut id_checks = futures::stream::iter(resolved_disks.into_iter().enumerate().map(|(idx, disk_opt)| async move {
+            let Some(disk) = disk_opt else {
+                return (idx, None);
+            };
+            let set_idx = idx / set_drive_count;
+            let drive_idx = idx % set_drive_count;
+            let has_disk_id = disk.get_disk_id().await.unwrap_or_else(|err| {
+                if err == DiskError::UnformattedDisk {
+                    error!("get_disk_id err {:?}", err);
                 } else {
-                    error!("sets new set_drive {}-{} get_disk_id is none", i, j);
-                    set_drive.push(None);
+                    warn!("get_disk_id err {:?}", err);
                 }
+                None
+            });
+            if has_disk_id.is_some() {
+                (idx, Some(disk))
+            } else {
+                error!("sets new set_drive {}-{} get_disk_id is none", set_idx, drive_idx);
+                (idx, None)
+            }
+        }))
+        .buffer_unordered(64);
+        while let Some((idx, disk_opt)) = id_checks.next().await {
+            verified_disks[idx] = disk_opt;
+        }
+
+        for i in 0..set_count {
+            let mut set_drive = Vec::with_capacity(set_drive_count);
+            let mut set_endpoints = Vec::with_capacity(set_drive_count);
+            for j in 0..set_drive_count {
+                let idx = i * set_drive_count + j;
+                let endpoint = endpoints.endpoints.as_ref()[idx].clone();
+                set_endpoints.push(endpoint);
+                set_drive.push(verified_disks[idx].take());
             }
 
             #[cfg(test)]

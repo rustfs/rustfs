@@ -3242,7 +3242,7 @@ impl RemoteDisk {
             }
 
             let completed_before = health.completed_ops();
-            let probe_ok = if !initial && peer_health.has_recent_tcp_probe_ok(SKIP_IF_SUCCESS_BEFORE) {
+            let probe_ok = if peer_health.has_recent_tcp_probe_ok(SKIP_IF_SUCCESS_BEFORE) {
                 true
             } else if Self::perform_connectivity_check(&addr).await.is_ok() {
                 peer_health.record_tcp_probe_ok();
