@@ -156,6 +156,29 @@ fn heal_control_status_error(status: tonic::Status) -> Error {
     Error::from(status)
 }
 
+/// Marker error for an application-level `success = false` payload decoded from
+/// a live peer's control-plane response. The peer answered the gRPC call, so
+/// `PeerRestClient::is_network_like_error` must never evict it offline even if
+/// the peer's diagnostic message contains words like "timed out" or "connection".
+#[derive(Debug)]
+struct ControlPlaneResponseError(String);
+
+impl std::fmt::Display for ControlPlaneResponseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ControlPlaneResponseError {}
+
+fn is_control_plane_response_error(err: &Error) -> bool {
+    match err {
+        Error::RemoteNotInitialized | Error::InvalidArgument(..) => true,
+        Error::Io(io_err) if io_err.get_ref().is_some_and(|inner| inner.is::<ControlPlaneResponseError>()) => true,
+        other => crate::core::pools::is_retryable_pool_activation_error(other),
+    }
+}
+
 /// Decode a control-plane response failure. Peers at or above the typed
 /// `ControlPlaneErrorCode` change (backlog#1845) carry a machine-readable
 /// discriminant beside the legacy `error_info` string; prefer it, then fall
@@ -173,8 +196,14 @@ fn control_plane_failure(op: &str, bucket: Option<&str>, error_code: Option<i32>
             error_info.unwrap_or_else(|| format!("{op}: peer rejected invalid argument without details")),
         );
     }
+    if error_code
+        == Some(rustfs_protos::proto_gen::node_service::ControlPlaneErrorCode::ControlPlaneErrorServiceUnavailable as i32)
+    {
+        let reason = error_info.unwrap_or_else(|| format!("{op}: peer is temporarily unavailable"));
+        return crate::data_movement::data_movement_context_error(reason, Error::SlowDown);
+    }
     match error_info {
-        Some(msg) => Error::other(msg),
+        Some(msg) => Error::Io(std::io::Error::other(ControlPlaneResponseError(msg))),
         None => peer_failure_without_details(op, bucket),
     }
 }
@@ -1216,6 +1245,9 @@ impl PeerRestClient {
             && let Some(status) = embedded_tonic_status(io_err)
         {
             return is_network_like_status(status);
+        }
+        if is_control_plane_response_error(err) {
+            return false;
         }
         message_has_network_needle(&err.to_string())
     }
@@ -3348,34 +3380,34 @@ impl PeerRestClient {
 
     pub fn start_decommission(&self, pool_indices: Vec<usize>) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            self.finalize_result(
-                async {
-                    let pool_indices = pool_indices
-                        .into_iter()
-                        .map(|idx| {
-                            u32::try_from(idx)
-                                .map_err(|_| Error::other(format!("decommission pool index {idx} exceeds RPC range")))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let mut client = self.get_client().await?;
-                    let mut request = Request::new(StartDecommissionRequest { pool_indices });
-                    set_tonic_mutation_body_digest(&mut request)?;
+            let response = self
+                .finalize_result(
+                    async {
+                        let pool_indices = pool_indices
+                            .into_iter()
+                            .map(|idx| {
+                                u32::try_from(idx)
+                                    .map_err(|_| Error::other(format!("decommission pool index {idx} exceeds RPC range")))
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        let mut client = self.get_client().await?;
+                        let mut request = Request::new(StartDecommissionRequest { pool_indices });
+                        set_tonic_mutation_body_digest(&mut request)?;
 
-                    let response = client.start_decommission(request).await?.into_inner();
-                    if !response.success {
-                        return Err(control_plane_failure(
-                            "start_decommission",
-                            None,
-                            response.error_code,
-                            response.error_info,
-                        ));
+                        Ok(client.start_decommission(request).await?.into_inner())
                     }
-
-                    Ok(())
-                }
-                .await,
-            )
-            .await
+                    .await,
+                )
+                .await?;
+            if !response.success {
+                return Err(control_plane_failure(
+                    "start_decommission",
+                    None,
+                    response.error_code,
+                    response.error_info,
+                ));
+            }
+            Ok(())
         })
     }
 
@@ -3671,6 +3703,7 @@ mod tests {
         assert_eq!(ControlPlaneErrorCode::ControlPlaneErrorUnspecified as i32, 0);
         assert_eq!(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32, 1);
         assert_eq!(ControlPlaneErrorCode::ControlPlaneErrorInvalidArgument as i32, 2);
+        assert_eq!(ControlPlaneErrorCode::ControlPlaneErrorServiceUnavailable as i32, 3);
     }
 
     #[test]
@@ -3692,6 +3725,41 @@ mod tests {
                     if scope == "control-plane" && operation == "start_decommission" && actual_reason == reason
             ),
             "forwarded validation failures must remain typed and actionable"
+        );
+    }
+
+    #[test]
+    fn control_plane_failure_preserves_typed_service_unavailable_reason() {
+        use rustfs_protos::proto_gen::node_service::ControlPlaneErrorCode;
+
+        let reason =
+            "failed to acquire pool activation lock on .rustfs.sys/pool.bin: Lock acquisition timeout (timed out after 5s)";
+        let err = control_plane_failure(
+            "start_decommission",
+            None,
+            Some(ControlPlaneErrorCode::ControlPlaneErrorServiceUnavailable as i32),
+            Some(reason.to_string()),
+        );
+
+        assert!(
+            crate::core::pools::is_retryable_pool_activation_error(&err),
+            "forwarded transient contention must classify as retryable: {err:?}"
+        );
+        assert!(err.to_string().contains(reason), "diagnostic reason should survive: {err}");
+        assert!(
+            !PeerRestClient::is_network_like_error(&err),
+            "decoded ControlPlaneErrorServiceUnavailable with 'timed out' text must never evict a live peer"
+        );
+
+        let untyped = control_plane_failure(
+            "start_decommission",
+            None,
+            None,
+            Some("upstream lock request timed out: connection reset by peer".to_string()),
+        );
+        assert!(
+            !PeerRestClient::is_network_like_error(&untyped),
+            "decoded untyped ControlPlaneResponse failures must never evict a live peer"
         );
     }
 

@@ -21,7 +21,7 @@ pub(crate) use crate::storage::storage_api::set_build_commit_id;
 
 pub(crate) mod capacity {
     pub(crate) use crate::storage::storage_api::ecstore_capacity::{
-        is_pool_activation_fleet_proof_error, is_pool_activation_lock_timeout,
+        is_pool_activation_fleet_proof_error, is_pool_activation_lock_timeout, is_retryable_pool_activation_error,
     };
 
     pub(crate) mod service {
