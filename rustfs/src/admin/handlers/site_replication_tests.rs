@@ -2993,6 +2993,214 @@ fn test_merge_add_sites_propagates_replicate_ilm_expiry() {
     assert!(state.peers.values().all(|peer| peer.replicate_ilm_expiry));
 }
 
+fn named_site(name: &str, endpoint: &str) -> PeerSite {
+    PeerSite {
+        name: name.to_string(),
+        endpoint: endpoint.to_string(),
+        access_key: "ak".to_string(),
+        secret_key: "sk".to_string(),
+        ..PeerSite::default()
+    }
+}
+
+// The site that receives `add` used to keep the name inferred from its endpoint host while its peers
+// took the requested ones, so the operator's name for it reached neither its own state nor the join
+// request it sends out.
+#[test]
+fn test_add_names_the_local_site_as_the_request_states() {
+    let endpoint = "http://node1:9000";
+    let unnamed_state = SiteReplicationState::default();
+    assert_eq!(local_peer_at_endpoint(endpoint.to_string(), &unnamed_state).name, "node1");
+    let mut sites = vec![named_site("site-a", endpoint), named_site("site-b", "http://node2:9000")];
+
+    let local_peer = local_peer_for_add(endpoint.to_string(), &unnamed_state, &mut sites);
+    assert_eq!(local_peer.name, "site-a");
+    let local_deployment_id = local_peer.deployment_id.clone();
+    let state = merge_add_sites(unnamed_state, local_peer, sites, &[], "svc-ak".to_string(), "root".to_string(), false);
+
+    assert_eq!(state.name, "site-a");
+    assert_eq!(state.peers.get(&local_deployment_id).map(|peer| peer.name.as_str()), Some("site-a"));
+    // `state.peers` is the peer list the join request carries to every other site.
+    let mut names: Vec<&str> = state.peers.values().map(|peer| peer.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["site-a", "site-b"]);
+}
+
+#[test]
+fn test_add_renames_an_already_named_local_site_only_when_the_request_names_it() {
+    let endpoint = "https://local.example.com";
+    let stored = SiteReplicationState {
+        name: "stored-name".to_string(),
+        ..Default::default()
+    };
+    let local_name = |mut sites: Vec<PeerSite>| local_peer_for_add(endpoint.to_string(), &stored, &mut sites).name;
+
+    assert_eq!(local_name(vec![named_site("site-a", "https://local.example.com/")]), "site-a");
+    assert_eq!(
+        local_name(vec![named_site("", endpoint)]),
+        "stored-name",
+        "an empty name in the request keeps the current one"
+    );
+    assert_eq!(
+        local_name(vec![named_site("site-b", "https://remote.example.com")]),
+        "stored-name",
+        "another site's name never lands on the local site"
+    );
+
+    // The console omits the local site; the entry injected for it carries the current name.
+    let mut console_request = vec![named_site("site-b", "https://remote.example.com")];
+    let local_peer = local_peer_for_add(endpoint.to_string(), &stored, &mut console_request);
+    assert_eq!(local_peer.name, "stored-name");
+    assert_eq!(console_request.len(), 2);
+    assert_eq!(console_request[0].name, "stored-name");
+}
+
+// Removal addresses sites by name, and naming the local site removes the whole configuration, so a
+// name shared by two sites would let a removal meant for a peer dissolve the topology.
+#[test]
+fn test_add_rejects_two_sites_under_one_name() {
+    let endpoint = "http://node1:9000";
+    let state = SiteReplicationState::default();
+    let mut sites = vec![named_site("dc1", endpoint), named_site(" dc1 ", "http://node2:9000")];
+    let local_peer = local_peer_for_add(endpoint.to_string(), &state, &mut sites);
+    let err = validate_add_sites(&state, &sites, &local_peer).expect_err("a shared site name must be refused");
+    assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+    assert!(
+        err.message()
+            .is_some_and(|message| message.contains("duplicate site name `dc1`"))
+    );
+
+    // Unnamed sites on different hosts resolve to different names.
+    let mut unnamed = vec![named_site("", endpoint), named_site("", "http://node2:9000")];
+    let local_peer = local_peer_for_add(endpoint.to_string(), &state, &mut unnamed);
+    validate_add_sites(&state, &unnamed, &local_peer).expect("unnamed sites on different hosts pass name validation");
+}
+
+// A site that leaves its name out is still stored under one: the name on record for it, or its
+// endpoint host. That resolved name must not be another site's name either.
+#[test]
+fn test_add_rejects_an_unnamed_site_whose_resolved_name_is_taken() {
+    let local = "http://node1:9000";
+    let refused = |state: &SiteReplicationState, mut sites: Vec<PeerSite>| {
+        let local_peer = local_peer_for_add(local.to_string(), state, &mut sites);
+        let err = validate_add_sites(state, &sites, &local_peer).expect_err("a resolved name collision must be refused");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        err.message().unwrap_or_default().to_string()
+    };
+    let fresh = SiteReplicationState::default();
+
+    // Inferred from the endpoint host, against another site's explicit name.
+    let message = refused(&fresh, vec![named_site("node2", local), named_site("", "http://node2:9000")]);
+    assert!(message.contains("duplicate site name `node2`"), "{message}");
+    assert!(message.contains("`http://node2:9000` has no name in the request"), "{message}");
+    // The unnamed site is reported whichever side of the collision it is listed on.
+    let message = refused(&fresh, vec![named_site("", local), named_site("node1", "http://node2:9000")]);
+    assert!(message.contains("`http://node1:9000` has no name in the request"), "{message}");
+
+    // The unnamed local site keeps its current name, which a peer may not take.
+    let named_locally = SiteReplicationState {
+        name: "dc1".to_string(),
+        ..Default::default()
+    };
+    let message = refused(&named_locally, vec![named_site("", local), named_site("dc1", "http://node2:9000")]);
+    assert!(message.contains("duplicate site name `dc1`"), "{message}");
+
+    // An unnamed peer keeps the name already on record for its endpoint.
+    let mut recorded = peer("dc2", "http://node2:9000");
+    recorded.deployment_id = "dc2-dep".to_string();
+    let paired = SiteReplicationState {
+        peers: BTreeMap::from([("dc2-dep".to_string(), recorded)]),
+        ..Default::default()
+    };
+    let message = refused(
+        &paired,
+        vec![
+            named_site("dc1", local),
+            named_site("", "http://node2:9000"),
+            named_site("dc2", "http://node3:9000"),
+        ],
+    );
+    assert!(message.contains("duplicate site name `dc2`"), "{message}");
+
+    // Two unnamed sites on one host would both be named after it.
+    let message = refused(&fresh, vec![named_site("", local), named_site("", "http://node1:9100")]);
+    assert!(message.contains("duplicate site name `node1`"), "{message}");
+}
+
+// Validation judges the names the topology will carry, so it must resolve them the way the stored
+// peer list does.
+#[test]
+fn test_add_validation_resolves_names_as_the_stored_peers_do() {
+    let local = "http://node1:9000";
+    let mut recorded = peer("dc2", "http://node2:9000");
+    recorded.deployment_id = "dc2-dep".to_string();
+    let state = SiteReplicationState {
+        name: "dc1".to_string(),
+        peers: BTreeMap::from([("dc2-dep".to_string(), recorded)]),
+        ..Default::default()
+    };
+    let mut sites = vec![
+        named_site("", local),
+        named_site("", "http://node2:9000"),
+        named_site("", "http://node3:9000"),
+        named_site(" dc4 ", "http://node4:9000"),
+    ];
+    let local_peer = local_peer_for_add(local.to_string(), &state, &mut sites);
+    validate_add_sites(&state, &sites, &local_peer).expect("distinct resolved names are accepted");
+
+    let mut resolved: Vec<String> = sites
+        .iter()
+        .map(|site| resolved_add_site_name(&state, &local_peer, site))
+        .collect();
+    resolved.sort_unstable();
+    assert_eq!(resolved, ["dc1", "dc2", "dc4", "node3"]);
+    let merged = merge_add_sites(state, local_peer, sites, &[], "svc-ak".to_string(), "root".to_string(), false);
+    let mut stored: Vec<String> = merged.peers.values().map(|peer| peer.name.clone()).collect();
+    stored.sort_unstable();
+    assert_eq!(stored, resolved);
+}
+
+// Validation and removal compare trimmed names. A name stored with surrounding whitespace could not
+// be removed by name, and a whitespace-only name would blank the current one.
+#[test]
+fn test_add_trims_requested_site_names() {
+    let local = "http://node1:9000";
+    let fresh = SiteReplicationState::default();
+    let mut sites = vec![named_site("  site-a ", local), named_site(" site-b\t", "http://node2:9000")];
+    let local_peer = local_peer_for_add(local.to_string(), &fresh, &mut sites);
+    assert_eq!(local_peer.name, "site-a");
+    validate_add_sites(&fresh, &sites, &local_peer).expect("trimmed names are distinct");
+    let state = merge_add_sites(fresh, local_peer, sites, &[], "svc-ak".to_string(), "root".to_string(), false);
+    assert_eq!(state.name, "site-a");
+    let mut names: Vec<&str> = state.peers.values().map(|peer| peer.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["site-a", "site-b"]);
+
+    // The stored name is the one a removal request matches.
+    let remove = SRRemoveReq {
+        site_names: vec!["site-b".to_string()],
+        ..Default::default()
+    };
+    validate_remove_sites_req(&state, &remove).expect("the peer is removable by its configured name");
+    let after = remove_sites(state, remove);
+    assert_eq!(after.peers.values().map(|peer| peer.name.as_str()).collect::<Vec<_>>(), ["site-a"]);
+
+    // A whitespace-only name is an omitted name: the current one stays.
+    let stored = SiteReplicationState {
+        name: "stored-name".to_string(),
+        ..Default::default()
+    };
+    let mut blank = vec![named_site("   ", local), named_site("\t", "http://node2:9000")];
+    let local_peer = local_peer_for_add(local.to_string(), &stored, &mut blank);
+    assert_eq!(local_peer.name, "stored-name");
+    assert!(blank.iter().all(|site| site.name.is_empty()));
+    let state = merge_add_sites(stored, local_peer, blank, &[], "svc-ak".to_string(), "root".to_string(), false);
+    assert_eq!(state.name, "stored-name");
+    let mut names: Vec<&str> = state.peers.values().map(|peer| peer.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["node2", "stored-name"]);
+}
+
 #[test]
 fn test_merge_add_sites_deduplicates_local_site_from_input() {
     let local_peer = PeerInfo {
@@ -3046,7 +3254,8 @@ fn test_validate_add_sites_rejects_duplicate_endpoints() {
         },
     ];
 
-    let err = validate_add_sites(&sites, &local_peer).expect_err("duplicate endpoint should fail");
+    let err =
+        validate_add_sites(&SiteReplicationState::default(), &sites, &local_peer).expect_err("duplicate endpoint should fail");
 
     assert!(err.to_string().contains("duplicate site endpoint"));
 }
@@ -3060,7 +3269,8 @@ fn test_validate_add_sites_requires_remote_credentials() {
         ..Default::default()
     }];
 
-    let err = validate_add_sites(&sites, &local_peer).expect_err("missing remote secret should fail");
+    let err =
+        validate_add_sites(&SiteReplicationState::default(), &sites, &local_peer).expect_err("missing remote secret should fail");
 
     assert!(err.to_string().contains("secretKey is required"));
 }
@@ -3088,7 +3298,8 @@ fn test_ensure_local_site_present_injects_when_missing() {
         "an injected site must match the local endpoint"
     );
     // The console payload (remote-only) now validates end-to-end at the add-sites stage.
-    validate_add_sites(&sites, &local_peer).expect("add sites must validate after injecting the local site");
+    validate_add_sites(&SiteReplicationState::default(), &sites, &local_peer)
+        .expect("add sites must validate after injecting the local site");
 }
 
 #[test]
