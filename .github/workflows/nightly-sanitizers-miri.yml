@@ -1,0 +1,284 @@
+# Copyright 2026 RustFS Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Nightly Miri undefined-behavior checks and AddressSanitizer / ThreadSanitizer
+# memory and data-race verification on GitHub-hosted ubuntu-latest runners.
+# Scheduled + manual dispatch only; never blocks pull requests.
+
+name: Nightly Miri and Sanitizers
+
+on:
+  schedule:
+    # Nightly at 07:13 UTC (offset from cache-warm, ci, build, audit, and e2e lanes).
+    - cron: "13 7 * * *"
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: "Which sanitizer/Miri lanes to run"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - miri
+          - asan
+          - tsan
+      crates:
+        description: "Optional comma-separated crate list override (empty uses each lane's default crate set)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  miri:
+    name: Miri (pure-Rust UB checks)
+    if: github.repository == 'rustfs/rustfs' && (github.event_name == 'schedule' || inputs.jobs == 'all' || inputs.jobs == 'miri')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust nightly with Miri
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # master
+        with:
+          toolchain: nightly
+          components: miri, rust-src
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          cache-all-crates: false
+          cache-on-failure: true
+          shared-key: nightly-miri-hosted
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'schedule' }}
+
+      - name: Run Miri unit tests
+        env:
+          INPUT_CRATES: ${{ inputs.crates }}
+          MIRIFLAGS: "-Zmiri-disable-isolation"
+          RUST_BACKTRACE: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/miri
+
+          run_miri_lane() {
+            local label="$1"
+            shift
+            local log_file="artifacts/miri/${label}.log"
+            echo "::group::Miri ${label}"
+            if ! cargo +nightly miri test --locked "$@" 2>&1 | tee "$log_file"; then
+              echo "::endgroup::"
+              echo "::error::Miri failed for ${label}"
+              return 1
+            fi
+            echo "::endgroup::"
+            if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log_file"; then
+              echo "::error::Miri matched zero passing unit tests for ${label}"
+              return 1
+            fi
+          }
+
+          if [[ -n "$INPUT_CRATES" ]]; then
+            if [[ ! "$INPUT_CRATES" =~ ^[a-z0-9_-]+(,[a-z0-9_-]+)*$ ]]; then
+              echo "::error::Invalid crates input: ${INPUT_CRATES}"
+              exit 1
+            fi
+            IFS=',' read -r -a selected_crates <<< "$INPUT_CRATES"
+            for crate in "${selected_crates[@]}"; do
+              run_miri_lane "$crate" -p "$crate" --lib
+            done
+          else
+            # Syscall-free, pure-Rust unit suites covering request signing, binary metadata
+            # decoding/validation, IAM policy evaluation, and string utilities.
+            run_miri_lane "rustfs-signer" -p rustfs-signer --lib
+            run_miri_lane "rustfs-filemeta" -p rustfs-filemeta --lib -- \
+              filemeta::msgp_decode:: \
+              filemeta::inline_data:: \
+              filemeta::validation:: \
+              filemeta::transition_reconcile:: \
+              metadata_keys:: \
+              replication:: \
+              shard_integrity::
+            run_miri_lane "rustfs-policy" -p rustfs-policy --lib -- \
+              arn:: \
+              policy::action:: \
+              policy::doc:: \
+              policy::function::addr:: \
+              policy::function::binary:: \
+              policy::utils::
+            run_miri_lane "rustfs-utils-string" -p rustfs-utils --no-default-features --features string --lib -- string::
+          fi
+
+      - name: Upload Miri logs on failure
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nightly-miri-logs-${{ github.run_number }}-${{ github.run_attempt }}
+          path: artifacts/miri
+          retention-days: 14
+          if-no-files-found: warn
+
+  asan:
+    name: AddressSanitizer (ASan)
+    if: github.repository == 'rustfs/rustfs' && (github.event_name == 'schedule' || inputs.jobs == 'all' || inputs.jobs == 'asan')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust nightly with rust-src
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # master
+        with:
+          toolchain: nightly
+          components: rust-src
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          cache-all-crates: false
+          cache-on-failure: true
+          shared-key: nightly-asan-hosted
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'schedule' }}
+
+      - name: Run AddressSanitizer unit tests
+        env:
+          INPUT_CRATES: ${{ inputs.crates }}
+          RUSTFLAGS: "-Zsanitizer=address"
+          ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1:halt_on_error=1"
+          RUST_BACKTRACE: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/asan
+
+          if [[ -n "$INPUT_CRATES" ]]; then
+            if [[ ! "$INPUT_CRATES" =~ ^[a-z0-9_-]+(,[a-z0-9_-]+)*$ ]]; then
+              echo "::error::Invalid crates input: ${INPUT_CRATES}"
+              exit 1
+            fi
+            IFS=',' read -r -a selected_crates <<< "$INPUT_CRATES"
+          else
+            selected_crates=(rustfs-filemeta rustfs-policy rustfs-signer rustfs-lock)
+          fi
+
+          for crate in "${selected_crates[@]}"; do
+            log_file="artifacts/asan/${crate}.log"
+            echo "::group::ASan ${crate}"
+            if ! cargo +nightly test --locked -Zbuild-std --target x86_64-unknown-linux-gnu --lib -p "$crate" 2>&1 | tee "$log_file"; then
+              echo "::endgroup::"
+              echo "::error::ASan failed for ${crate}"
+              exit 1
+            fi
+            echo "::endgroup::"
+            if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log_file"; then
+              echo "::error::ASan matched zero passing unit tests for ${crate}"
+              exit 1
+            fi
+          done
+
+      - name: Upload ASan logs on failure
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nightly-asan-logs-${{ github.run_number }}-${{ github.run_attempt }}
+          path: artifacts/asan
+          retention-days: 14
+          if-no-files-found: warn
+
+  tsan:
+    name: ThreadSanitizer (TSan)
+    if: github.repository == 'rustfs/rustfs' && (github.event_name == 'schedule' || inputs.jobs == 'all' || inputs.jobs == 'tsan')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust nightly with rust-src
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # master
+        with:
+          toolchain: nightly
+          components: rust-src
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          cache-all-crates: false
+          cache-on-failure: true
+          shared-key: nightly-tsan-hosted
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'schedule' }}
+
+      - name: Run ThreadSanitizer unit tests
+        env:
+          INPUT_CRATES: ${{ inputs.crates }}
+          RUSTFLAGS: "-Zsanitizer=thread"
+          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+          RUST_BACKTRACE: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/tsan
+
+          if [[ -n "$INPUT_CRATES" ]]; then
+            if [[ ! "$INPUT_CRATES" =~ ^[a-z0-9_-]+(,[a-z0-9_-]+)*$ ]]; then
+              echo "::error::Invalid crates input: ${INPUT_CRATES}"
+              exit 1
+            fi
+            IFS=',' read -r -a selected_crates <<< "$INPUT_CRATES"
+          else
+            # Multi-threaded data-race verification across fast_lock and distributed_lock.
+            selected_crates=(rustfs-lock)
+          fi
+
+          for crate in "${selected_crates[@]}"; do
+            log_file="artifacts/tsan/${crate}.log"
+            echo "::group::TSan ${crate}"
+            if ! cargo +nightly test --locked -Zbuild-std --target x86_64-unknown-linux-gnu --lib -p "$crate" 2>&1 | tee "$log_file"; then
+              echo "::endgroup::"
+              echo "::error::TSan failed for ${crate}"
+              exit 1
+            fi
+            echo "::endgroup::"
+            if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log_file"; then
+              echo "::error::TSan matched zero passing unit tests for ${crate}"
+              exit 1
+            fi
+          done
+
+      - name: Upload TSan logs on failure
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nightly-tsan-logs-${{ github.run_number }}-${{ github.run_attempt }}
+          path: artifacts/tsan
+          retention-days: 14
+          if-no-files-found: warn

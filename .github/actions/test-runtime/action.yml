@@ -6,9 +6,34 @@ runs:
     - name: Install runtime tools
       shell: bash
       run: |
-        # These runners have no IPv6 route to the Git PPA inherited from the image.
-        sudo apt-get -o Acquire::ForceIPv4=true update
-        sudo apt-get -o Acquire::ForceIPv4=true install -y libssl-dev ripgrep
+        # These runners have no IPv6 route to the Git PPA inherited from the
+        # image, and Ubuntu mirrors occasionally fail index verification mid-sync
+        # ("File has unexpected size. Mirror sync in progress?").
+        apt_retry() {
+          local delay="${APT_RETRY_DELAY_SECS:-5}"
+          local attempt status
+          for attempt in 1 2 3 4; do
+            if sudo apt-get \
+              -o Acquire::ForceIPv4=true \
+              -o Acquire::Retries=5 \
+              -o Acquire::http::No-Cache=true \
+              -o Acquire::BrokenProxy=true \
+              -o Acquire::http::Pipeline-Depth=0 \
+              "$@"; then
+              return 0
+            else
+              status=$?
+            fi
+            if (( attempt == 4 )); then
+              return "$status"
+            fi
+            if (( delay > 0 )); then
+              sleep $((attempt * delay))
+            fi
+          done
+        }
+        apt_retry update
+        apt_retry install -y libssl-dev ripgrep
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
     - name: Install cargo-nextest
