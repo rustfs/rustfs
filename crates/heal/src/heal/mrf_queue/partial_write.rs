@@ -619,6 +619,7 @@ impl PartialWrites {
     }
 
     pub(super) fn park_delete_legacy_ambiguous(&mut self, anchor: &MrfDurableRepairAnchor) -> bool {
+        let since_ms = self.runtime.now_unix_millis();
         self.park(
             anchor,
             ResponsibilityState::BlockedDeleteLegacyAmbiguous {
