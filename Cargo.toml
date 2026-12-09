@@ -486,8 +486,12 @@ split-debuginfo = "off"
 # flamegraph and core dump diagnostics.
 [profile.production]
 inherits = "release"
-lto = "fat"
-codegen-units = 1
+# Keep ThinLTO and parallel codegen from `release` so official Linux
+# (`sm-standard-4` 28 GiB RAM, `ubicloud-standard-16-arm`) and desktop
+# release candidates complete within runner memory and wall-clock limits while
+# retaining DWARF line tables and symbol tables for separate debug archives.
+lto = "thin"
+codegen-units = 16
 debug = "line-tables-only"
 strip = "none"
 
