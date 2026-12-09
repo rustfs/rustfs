@@ -658,32 +658,18 @@ struct StamperParent {
     trusted: bool,
 }
 
-/// Whether stamps taken on the filesystem of `dir` can be trusted. Network
-/// and user-space filesystems (NFS, SMB, Ceph, FUSE, 9p, ...) take their
-/// times from another clock than the one the racy margin is measured
-/// against, and a change in the same timestamp tick shows only in their
-/// protocol's change attribute, which `statx` does not report. RustFS does
-/// not support them as data directories; listings there always read
-/// `xl.meta`.
+/// Attempts to stamp one object while RustFS keeps moving its parent or an
+/// ancestor; after that the listing reads the object without the cache.
 #[cfg(target_os = "linux")]
-fn stamps_trusted_on(dir: &std::fs::File) -> bool {
-    // Magic numbers from include/uapi/linux/magic.h (CIFS and SMB2 from the
-    // kernel's SMB client).
-    const REMOTE: [u64; 12] = [
-        0x6969,      // NFS
-        0x517B,      // SMB
-        0xFF53_4D42, // CIFS
-        0xFE53_4D42, // SMB2
-        0x00C3_6400, // Ceph
-        0x6573_5546, // FUSE
-        0x0102_1997, // 9p
-        0x5346_414F, // AFS
-        0x6B41_4653, // kAFS
-        0x7375_7245, // Coda
-        0x0116_1970, // GFS2
-        0x7461_636F, // OCFS2
-    ];
-    rustix::fs::fstatfs(dir).is_ok_and(|stat| !REMOTE.contains(&((stat.f_type as u64) & 0xFFFF_FFFF)))
+const STAMP_ATTEMPTS: usize = 2;
+
+/// Whether no RustFS mutation has begun on these paths since their
+/// generations were observed, and none is in flight.
+#[cfg(target_os = "linux")]
+fn generations_unchanged(generations: &[(usize, u64)]) -> bool {
+    generations
+        .iter()
+        .all(|&(slot, generation)| dir_listing_cache::observe(slot) == (generation, 0))
 }
 
 impl ListingStamper {
@@ -692,56 +678,90 @@ impl ListingStamper {
         let (Some(parent), Some(name)) = (object_dir.parent(), object_dir.file_name()) else {
             return Err(std::io::Error::new(ErrorKind::InvalidInput, "object directory without a parent"));
         };
+        let mut meta_path = PathBuf::from(name);
+        meta_path.push(STORAGE_FORMAT_FILE);
         // The handle follows the directory it was opened on. Once RustFS
         // renames or removes that directory or any directory above it (a
         // prefix delete moves it to the trash), the path may name another
         // directory or none, so stamps taken through the old handle would
         // describe objects the path no longer leads to. Such a mutation bumps
         // the generation of the path it moves and of its ancestors, never of
-        // what lies below, so the handle is reused only while the generations
-        // of the parent's path and of every ancestor below the disk root are
-        // unchanged with nothing in flight; otherwise the next object opens a
-        // fresh one.
-        let reusable = self.parent.as_ref().is_some_and(|open| {
-            open.path.as_path() == parent
-                && open
-                    .generations
-                    .iter()
-                    .all(|&(slot, generation)| dir_listing_cache::observe(slot) == (generation, 0))
-        });
-        if !reusable {
+        // what lies below, so the generations of the parent's path and of
+        // every ancestor below the disk root are checked like a seqlock:
+        // observed before the handle is opened, again before it is reused,
+        // and again after the stamps. Stamps are returned only if none
+        // changed and nothing was in flight; otherwise the handle is dropped
+        // and the next attempt opens the path afresh.
+        for _ in 0..STAMP_ATTEMPTS {
+            if !self
+                .parent
+                .as_ref()
+                .is_some_and(|open| open.path.as_path() == parent && generations_unchanged(&open.generations))
+            {
+                self.parent = None;
+                let generations = dir_listing_cache::path_generations(parent)
+                    .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "object parent outside a disk root"))?;
+                let dir = root.open_path_directory(parent)?;
+                let trusted = dir_listing_cache::stamps_trusted_on(&dir, parent);
+                self.parent = Some(StamperParent {
+                    path: parent.to_path_buf(),
+                    dir,
+                    generations,
+                    trusted,
+                });
+            }
+            let Some(open) = &self.parent else {
+                return Err(std::io::Error::new(ErrorKind::NotFound, "object parent directory"));
+            };
+            if !open.trusted {
+                return Err(std::io::Error::new(ErrorKind::Unsupported, "no stamps on this filesystem"));
+            }
+            #[cfg(test)]
+            run_before_object_stamp(object_dir);
+            let dir = dir_listing_cache::Stamp::at(&open.dir, Path::new(name))?;
+            let meta = dir_listing_cache::Stamp::at(&open.dir, &meta_path)?;
+            // The generation loads must not move before the stamps.
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            if generations_unchanged(&open.generations) {
+                return Ok(dir_listing_cache::ObjectStamps { dir, meta });
+            }
             self.parent = None;
-            // Observed before the open: a mutation after it shows at the next reuse check.
-            let generations = dir_listing_cache::path_generations(parent)
-                .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "object parent outside a disk root"))?;
-            let dir = root.open_path_directory(parent)?;
-            let trusted = stamps_trusted_on(&dir);
-            self.parent = Some(StamperParent {
-                path: parent.to_path_buf(),
-                dir,
-                generations,
-                trusted,
-            });
         }
-        let Some(open) = &self.parent else {
-            return Err(std::io::Error::new(ErrorKind::NotFound, "object parent directory"));
-        };
-        if !open.trusted {
-            return Err(std::io::Error::new(ErrorKind::Unsupported, "no stamps on network filesystems"));
-        }
-        let dir = dir_listing_cache::Stamp::at(&open.dir, Path::new(name))?;
-        let mut meta_path = PathBuf::from(name);
-        meta_path.push(STORAGE_FORMAT_FILE);
-        let meta = dir_listing_cache::Stamp::at(&open.dir, &meta_path)?;
-        Ok(dir_listing_cache::ObjectStamps { dir, meta })
+        Err(std::io::Error::new(ErrorKind::Interrupted, "object parent moved while it was stamped"))
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn stamps(&mut self, _root: &os::PublicationRoot, object_dir: &Path) -> std::io::Result<dir_listing_cache::ObjectStamps> {
-        Ok(dir_listing_cache::ObjectStamps {
-            dir: dir_listing_cache::Stamp::of(object_dir)?,
-            meta: dir_listing_cache::Stamp::of(&object_dir.join(STORAGE_FORMAT_FILE))?,
-        })
+    fn stamps(&mut self, _root: &os::PublicationRoot, _object_dir: &Path) -> std::io::Result<dir_listing_cache::ObjectStamps> {
+        Err(std::io::Error::new(ErrorKind::Unsupported, "listing caches run on Linux only"))
+    }
+}
+
+/// Runs once, right before the stamper stamps `object_dir`.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_before_object_stamp(object_dir: &Path, hook: impl FnOnce() + Send + 'static) {
+    BEFORE_OBJECT_STAMP
+        .lock()
+        .expect("object stamp hooks")
+        .push((object_dir.to_path_buf(), Box::new(hook)));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+type ObjectStampHook = (PathBuf, Box<dyn FnOnce() + Send>);
+
+#[cfg(all(test, target_os = "linux"))]
+static BEFORE_OBJECT_STAMP: std::sync::Mutex<Vec<ObjectStampHook>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(test, target_os = "linux"))]
+fn run_before_object_stamp(object_dir: &Path) {
+    let hook = {
+        let mut hooks = BEFORE_OBJECT_STAMP.lock().expect("object stamp hooks");
+        hooks
+            .iter()
+            .position(|(dir, _)| dir == object_dir)
+            .map(|index| hooks.swap_remove(index).1)
+    };
+    if let Some(hook) = hook {
+        hook();
     }
 }
 
@@ -3291,6 +3311,7 @@ struct DirectWriteInner {
     direct_cleared: bool,
     // Moves with the file and bounce buffer into every native flush.
     _resource_unit: Option<ResourceIoUnit>,
+    _listing_ticket: WriteTicket,
     #[cfg(test)]
     before_write: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
@@ -3382,7 +3403,13 @@ struct DirectWriter {
 
 #[cfg(target_os = "linux")]
 impl DirectWriter {
-    fn new(file: std::fs::File, align: usize, capacity: usize, resource_unit: Option<ResourceIoUnit>) -> std::io::Result<Self> {
+    fn new(
+        file: std::fs::File,
+        align: usize,
+        capacity: usize,
+        resource_unit: Option<ResourceIoUnit>,
+        listing_ticket: WriteTicket,
+    ) -> std::io::Result<Self> {
         let memory = resource_unit
             .as_ref()
             .and_then(ResourceIoUnit::memory_budget)
@@ -3397,6 +3424,7 @@ impl DirectWriter {
             align,
             direct_cleared: false,
             _resource_unit: resource_unit,
+            _listing_ticket: listing_ticket,
             #[cfg(test)]
             before_write: None,
         };
@@ -3415,7 +3443,8 @@ impl DirectWriter {
     #[cfg(test)]
     fn from_std_file_for_test(file: std::fs::File, align: usize, capacity: usize) -> Self {
         assert_eq!(capacity % align, 0, "test capacity must be an alignment multiple");
-        Self::new(file, align, capacity, current_resource_unit()).expect("aligned buffer allocation")
+        let no_listing_mutation = Arc::new(dir_listing_cache::DirMutationTicket::begin(std::iter::empty::<&Path>()));
+        Self::new(file, align, capacity, current_resource_unit(), no_listing_mutation).expect("aligned buffer allocation")
     }
 
     /// Drive an in-flight flush to completion, returning the recovered inner
@@ -3573,6 +3602,7 @@ fn open_direct_writer(
     file_path: &Path,
     state: &DirectIoWriteState,
     resource_unit: Option<ResourceIoUnit>,
+    listing_ticket: &WriteTicket,
 ) -> Result<Option<DirectWriter>> {
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -3614,7 +3644,9 @@ fn open_direct_writer(
 
     let align = *state.align.get_or_init(|| probe_direct_io_align(&file));
     let capacity = direct_write_staging_capacity(align);
-    Ok(Some(DirectWriter::new(file, align, capacity, resource_unit).map_err(to_file_error)?))
+    Ok(Some(
+        DirectWriter::new(file, align, capacity, resource_unit, Arc::clone(listing_ticket)).map_err(to_file_error)?,
+    ))
 }
 
 #[cfg(unix)]
@@ -4668,11 +4700,12 @@ async fn read_dir_entries_with_walk_stall(path: &Path, count: i32, stall: Option
     Ok(names)
 }
 
-/// Kernel stamp of a directory, read off the async workers.
+/// Kernel stamp of a directory, read off the async workers; an error where
+/// the listing cache does not trust stamps.
 async fn directory_stamp(path: &Path) -> Result<dir_listing_cache::Stamp> {
     let path = path.to_path_buf();
     let io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
-    spawn_blocking_with_disk_io_permit(io_permit, move || dir_listing_cache::Stamp::of(&path).map_err(to_file_error))
+    spawn_blocking_with_disk_io_permit(io_permit, move || dir_listing_cache::Stamp::of_directory(&path).map_err(to_file_error))
         .await
         .map_err(DiskError::from)?
         .map_err(DiskError::from)
@@ -5121,6 +5154,7 @@ struct ResourceWriteInner {
     file: std::fs::File,
     buffer: super::io_admission::memory::BackgroundBuffer,
     _resource_unit: ResourceIoUnit,
+    _listing_ticket: WriteTicket,
     #[cfg(test)]
     before_write: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
@@ -5139,7 +5173,13 @@ struct ResourceFileWriter {
 }
 
 impl ResourceFileWriter {
-    fn new(file: std::fs::File, resource_unit: ResourceIoUnit, reclaim_len: usize, reclaim_on_shutdown: bool) -> Self {
+    fn new(
+        file: std::fs::File,
+        resource_unit: ResourceIoUnit,
+        reclaim_len: usize,
+        reclaim_on_shutdown: bool,
+        listing_ticket: WriteTicket,
+    ) -> Self {
         #[cfg(target_os = "macos")]
         if reclaim_on_shutdown {
             let _ = set_std_fd_nocache(&file);
@@ -5151,6 +5191,7 @@ impl ResourceFileWriter {
                 file,
                 buffer: super::io_admission::memory::BackgroundBuffer::new(resource_unit.memory_budget()),
                 _resource_unit: resource_unit,
+                _listing_ticket: listing_ticket,
                 #[cfg(test)]
                 before_write: None,
             })),
@@ -5370,14 +5411,25 @@ fn take_presynced_tmp_file(file: &Path) -> bool {
     PRESYNCED_TMP_FILES.remove(file).is_some()
 }
 
+/// A RustFS namespace mutation that a file writer holds for its whole life:
+/// opening may create the file and its parent directories, and every write
+/// changes the file. Each blocking task that touches the file moves a clone
+/// along with it, so the mutation ends only after the last system call on
+/// the file returns, even if the writer is dropped first.
+type WriteTicket = Arc<dir_listing_cache::DirMutationTicket>;
+
+fn write_ticket(file_path: &Path) -> WriteTicket {
+    Arc::new(dir_listing_cache::DirMutationTicket::begin([file_path]))
+}
+
+/// Creates the file and possibly its parent directories, under the
+/// writer's [`WriteTicket`].
 fn open_lazy_local_file_std(
     file_path: &Path,
     volume_dir: &Path,
     _reclaim_on_shutdown: bool,
     parent_exists: bool,
 ) -> std::io::Result<std::fs::File> {
-    // Creates the file and possibly its parent directories.
-    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([file_path]);
     let mut open_opts = std::fs::OpenOptions::new();
     open_opts.write(true).create(true).truncate(true);
     let file = match parent_exists.then(|| open_opts.open(file_path)) {
@@ -5455,6 +5507,7 @@ pub(crate) struct LazyLocalFileWriter {
     last_integrity_digest: Option<[u8; 32]>,
     pending_integrity_idx: Option<(String, Bytes)>,
     state: LazyLocalFileWriterState,
+    listing_ticket: WriteTicket,
 }
 
 type LazyWriteResult = std::io::Result<(Option<std::fs::File>, usize, Option<[u8; 32]>)>;
@@ -5468,6 +5521,7 @@ enum LazyLocalFileWriterState {
 }
 
 impl LazyLocalFileWriter {
+    #[expect(clippy::too_many_arguments)]
     fn new(
         file_path: PathBuf,
         volume_dir: PathBuf,
@@ -5476,6 +5530,7 @@ impl LazyLocalFileWriter {
         sync_on_close: bool,
         mark_dir_presynced: bool,
         parent_exists: bool,
+        listing_ticket: WriteTicket,
     ) -> Self {
         Self {
             file_path,
@@ -5489,6 +5544,15 @@ impl LazyLocalFileWriter {
             last_integrity_digest: None,
             pending_integrity_idx: None,
             state: LazyLocalFileWriterState::Unopened,
+            listing_ticket,
+        }
+    }
+
+    /// A plain writer on a file already open, e.g. for appending.
+    fn opened(file: std::fs::File, file_path: PathBuf, volume_dir: PathBuf, listing_ticket: WriteTicket) -> Self {
+        Self {
+            state: LazyLocalFileWriterState::Open(file),
+            ..Self::new(file_path, volume_dir, 0, false, false, false, true, listing_ticket)
         }
     }
 
@@ -5509,7 +5573,9 @@ impl LazyLocalFileWriter {
         let parent_exists = self.parent_exists;
         let volume_dir_for_presync = (close_after && sync_on_close).then(|| self.volume_dir.clone());
         self.last_integrity_digest = None;
+        let listing_ticket = Arc::clone(&self.listing_ticket);
         let write_and_finish = move |mut file: std::fs::File, file_path: PathBuf| {
+            let _listing_ticket = listing_ticket;
             let digest = match integrity_spec {
                 Some((part, stripe, coding_index)) => {
                     Some(part.shard_digest(stripe, coding_index, &payload).map_err(|_| {
@@ -5709,7 +5775,9 @@ impl AsyncWrite for LazyLocalFileWriter {
                     let volume_dir = self.volume_dir.clone();
                     let reclaim_on_shutdown = self.reclaim_on_shutdown;
                     let parent_exists = self.parent_exists;
+                    let listing_ticket = Arc::clone(&self.listing_ticket);
                     self.state = LazyLocalFileWriterState::Closing(tokio::task::spawn_blocking(move || {
+                        let _listing_ticket = listing_ticket;
                         open_lazy_local_file_std(&file_path, &volume_dir, reclaim_on_shutdown, parent_exists).map(drop)
                     }));
                 }
@@ -5721,7 +5789,9 @@ impl AsyncWrite for LazyLocalFileWriter {
                     let reclaim_on_shutdown = self.reclaim_on_shutdown;
                     let sync_on_close = self.sync_on_close;
                     let mark_dir_presynced = self.mark_dir_presynced;
+                    let listing_ticket = Arc::clone(&self.listing_ticket);
                     self.state = LazyLocalFileWriterState::Closing(tokio::task::spawn_blocking(move || {
+                        let _listing_ticket = listing_ticket;
                         let idx_written = if let Some((idx_file_name, idx_payload)) = pending_idx {
                             let parent = file_path.parent().ok_or_else(|| {
                                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
@@ -6150,7 +6220,13 @@ impl StdBackend {
         .map_err(DiskError::from)?
     }
 
-    async fn open_resource_writer(&self, path: PathBuf, mode: WriteMode, resources: ResourceIoUnit) -> Result<FileWriter> {
+    async fn open_resource_writer(
+        &self,
+        path: PathBuf,
+        mode: WriteMode,
+        resources: ResourceIoUnit,
+        listing_ticket: WriteTicket,
+    ) -> Result<FileWriter> {
         #[cfg(target_os = "linux")]
         let mount_lease = self.mount_lease.clone();
         tokio::task::spawn_blocking(move || {
@@ -6187,7 +6263,8 @@ impl StdBackend {
                 }
             };
             let file = options.open(path).map_err(to_file_error)?;
-            Ok(Box::new(ResourceFileWriter::new(file, resources, reclaim_len, reclaim_on_shutdown)) as FileWriter)
+            let writer = ResourceFileWriter::new(file, resources, reclaim_len, reclaim_on_shutdown, listing_ticket);
+            Ok(Box::new(writer) as FileWriter)
         })
         .await
         .map_err(DiskError::from)?
@@ -6861,6 +6938,9 @@ impl LocalIoBackend for StdBackend {
                                         || (file_name.starts_with(".part.1.") && file_name.contains(".proof.")))));
                     }
                 }
+                // A namespace mutation of every directory above the file
+                // until the writer and its last system call are done.
+                let listing_ticket = write_ticket(&file_path);
 
                 // O_DIRECT streaming write (Linux, opt-in): shard bytes stream
                 // straight to the device so the commit-point fdatasync no longer
@@ -6878,9 +6958,10 @@ impl LocalIoBackend for StdBackend {
                     os::record_native_publication(&direct_path);
                     let resource_unit = current_resource_unit();
                     let mount_lease = self.mount_lease.clone();
+                    let direct_ticket = Arc::clone(&listing_ticket);
                     let direct = tokio::task::spawn_blocking(move || {
                         let _mount_lease = mount_lease;
-                        open_direct_writer(&direct_path, &write_state, resource_unit)
+                        open_direct_writer(&direct_path, &write_state, resource_unit, &direct_ticket)
                     })
                     .await
                     .map_err(|err| DiskError::other(format!("O_DIRECT open task failed: {err}")))??;
@@ -6895,7 +6976,7 @@ impl LocalIoBackend for StdBackend {
                     if let Some(parent) = file_path.parent() {
                         os::make_dir_all(parent, &volume_dir).await?;
                     }
-                    return self.open_resource_writer(file_path, mode, resources).await;
+                    return self.open_resource_writer(file_path, mode, resources, listing_ticket).await;
                 }
 
                 let reclaim_on_shutdown = force_reclaim_cache || should_reclaim_file_cache_after_write(size_hint);
@@ -6907,6 +6988,7 @@ impl LocalIoBackend for StdBackend {
                     sync_on_close,
                     mark_dir_presynced,
                     parent_exists,
+                    listing_ticket,
                 )))
             }
             WriteMode::Append => {
@@ -6918,6 +7000,7 @@ impl LocalIoBackend for StdBackend {
                 }
 
                 check_path_length(file_path.to_string_lossy().as_ref())?;
+                let listing_ticket = write_ticket(&file_path);
 
                 if let Some(resources) = current_resource_unit() {
                     if let Some(parent) = file_path.parent()
@@ -6925,12 +7008,15 @@ impl LocalIoBackend for StdBackend {
                     {
                         os::make_dir_all(parent, &volume_dir).await?;
                     }
-                    return self.open_resource_writer(file_path, mode, resources).await;
+                    return self.open_resource_writer(file_path, mode, resources, listing_ticket).await;
                 }
 
-                let f = self.open_file(file_path, O_CREATE | O_APPEND | O_WRONLY, volume_dir).await?;
-
-                Ok(Box::new(f))
+                let file = self
+                    .open_file(&file_path, O_CREATE | O_APPEND | O_WRONLY, &volume_dir)
+                    .await?
+                    .into_std()
+                    .await;
+                Ok(Box::new(LazyLocalFileWriter::opened(file, file_path, volume_dir, listing_ticket)))
             }
         }
     }
