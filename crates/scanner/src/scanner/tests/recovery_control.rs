@@ -1300,6 +1300,23 @@ where
 #[test]
 #[serial]
 fn issue_9629_admin_reset_coordinates_with_live_scanner_leader() {
+    async fn reset_while_leader_is_paused<T>(
+        probe: &ScannerStartupObservedProbe,
+        store_id: uuid::Uuid,
+        reset: impl std::future::Future<Output = T>,
+    ) -> T {
+        // Pause the live leader before a scan can advance its usage floor.
+        probe.wait().await;
+        assert!(global_metrics().report().await.leader_lock_held_by_this_process);
+        tokio::pin!(reset);
+        assert!(futures::poll!(&mut reset).is_pending(), "reset must wait for the live leader");
+        assert!(scanner_reset_yield_remaining(store_id).is_some(), "reset must ask the leader to yield");
+        probe.resume();
+        tokio::time::timeout(SCANNER_RESET_LEADER_LOCK_TIMEOUT + Duration::from_secs(5), reset)
+            .await
+            .expect("reset must finish after the live leader yields")
+    }
+
     run_with_scanner_test_runtime(async {
         let (_dir, store) = setup_scanner_cycle_store().await;
         let cycle = CurrentCycle {
@@ -1327,6 +1344,7 @@ fn issue_9629_admin_reset_coordinates_with_live_scanner_leader() {
         .await
         .expect("persist initial usage floor");
 
+        let startup_probe = ScannerStartupObservedProbe::install();
         let scanner_ctx = CancellationToken::new();
         let mut continuation = None;
         let store_for_leader = store.clone();
@@ -1346,6 +1364,7 @@ fn issue_9629_admin_reset_coordinates_with_live_scanner_leader() {
                     None,
                 )
                 .await;
+                wait_for_scanner_reset_yield_release(&leader_ctx, store_for_leader.scanner_store_id()).await;
                 if leader_ctx.is_cancelled() {
                     break;
                 }
@@ -1353,26 +1372,26 @@ fn issue_9629_admin_reset_coordinates_with_live_scanner_leader() {
             }
         });
 
-        // Wait until the live scanner actually acquires and holds `.rustfs.sys/leader.lock`.
-        let acquired = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let report = global_metrics().report().await;
-                if report.leader_lock_held_by_this_process {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
+        let store_id = store.scanner_store_id();
+        let reset_cycle = reset_while_leader_is_paused(
+            &startup_probe,
+            store_id,
+            reset_scanner_cycle_recovery(CancellationToken::new(), store.clone()),
+        )
         .await;
-        assert!(acquired.is_ok(), "live scanner must acquire leader.lock before admin reset test");
-
-        // Admin cycle-state reset MUST coordinate with the running scanner leader instead of timing out after 5s.
-        let reset_cycle = reset_scanner_cycle_recovery(CancellationToken::new(), store.clone()).await;
-        // Admin usage-state reset MUST likewise coordinate with the running scanner leader.
-        let reset_usage = reset_scanner_usage_state_for_full_rebuild(CancellationToken::new(), store.clone()).await;
+        let reset_usage = reset_while_leader_is_paused(
+            &startup_probe,
+            store_id,
+            reset_scanner_usage_state_for_full_rebuild(CancellationToken::new(), store.clone()),
+        )
+        .await;
 
         scanner_ctx.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(5), leader).await;
+        drop(startup_probe);
+        tokio::time::timeout(Duration::from_secs(5), leader)
+            .await
+            .expect("live scanner must stop after cancellation")
+            .expect("live scanner must not panic");
 
         assert!(
             reset_cycle.is_ok(),
