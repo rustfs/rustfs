@@ -488,6 +488,14 @@ codegen-units = 16
 debug = "line-tables-only"
 strip = "none"
 
+# Omit DWARF line tables for third-party dependencies in `production` (matching
+# `[profile.dev.package."*"]`): workspace crates still emit full line tables for
+# separate `.debug`/`.dSYM`/`.pdb` archives and all crates retain `.symtab`
+# function symbols, while preventing ~8.8 GiB production target caches and
+# 28 GiB `sm-standard-4` cgroup page-cache thrashing during ThinLTO.
+[profile.production.package."*"]
+debug = false
+
 [profile.profiling]
 inherits = "release"
 debug = true
