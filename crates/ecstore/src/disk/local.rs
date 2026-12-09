@@ -85,7 +85,10 @@ use crate::disk::{
     SnapshotLeaseToken, UpdateMetadataOpts, VolumeInfo, WalkDirOptions, acquire_context_disk_io_permit, conv_part_err_to_int,
     endpoint::Endpoint,
     error::{DiskError, Error, FileAccessDeniedWithContext, Result},
-    error_conv::{to_access_error, to_file_error, to_unformatted_disk_error, to_volume_error},
+    error_conv::{
+        is_hardware_or_mount_io_error, is_timeout_io_error, to_access_error, to_file_error, to_unformatted_disk_error,
+        to_volume_error,
+    },
     format::FormatV3,
     fs::{
         O_APPEND, O_CREATE, O_RDONLY, O_TRUNC, O_WRONLY, access, cached_access, invalidate_bucket_cache, lstat, lstat_std,
@@ -16395,6 +16398,22 @@ fn measure_local_batch_stage<T>(
     result
 }
 
+fn classify_check_parts_stat_error(err: std::io::Error) -> DiskError {
+    let e: DiskError = to_file_error(err).into();
+    match e {
+        DiskError::Io(ref io_err) if is_timeout_io_error(io_err) => DiskError::Timeout,
+        DiskError::Io(ref io_err) if is_hardware_or_mount_io_error(io_err) => DiskError::FaultyDisk,
+        other => other,
+    }
+}
+
+fn should_propagate_check_parts_error(err: &DiskError) -> bool {
+    matches!(
+        err,
+        DiskError::FaultyDisk | DiskError::UnformattedDisk | DiskError::DiskNotFound | DiskError::Timeout
+    )
+}
+
 impl LocalDisk {
     async fn check_deferred_org_volume(&self, org_volume: &str) -> Result<()> {
         let org_volume_path = self.io_get_bucket_path(org_volume)?;
@@ -16404,6 +16423,114 @@ impl LocalDisk {
                 .map_err(|e| to_access_error(e, DiskError::VolumeAccessDenied))?;
         }
         Ok(())
+    }
+
+    async fn check_parts_with_stat<F, Fut>(
+        &self,
+        volume: &str,
+        path: &str,
+        fi: &FileInfo,
+        mut stat_part: F,
+    ) -> Result<CheckPartsResp>
+    where
+        F: FnMut(PathBuf) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<std::fs::Metadata>>,
+    {
+        let layout = fi.validate(ValidationMode::RequireErasure)?.ok_or(DiskError::FileCorrupt)?;
+        let volume_dir = self.io_get_bucket_path(volume)?;
+        let file_path = self.io_get_object_path(volume, path)?;
+        check_path_length(file_path.to_string_lossy().as_ref())?;
+        let mut resp = CheckPartsResp {
+            results: vec![0; fi.parts.len()],
+        };
+
+        for (i, part) in fi.parts.iter().enumerate() {
+            let part_path = self.io_get_object_path(
+                volume,
+                path_join_buf(&[
+                    path,
+                    &fi.data_dir.map_or_else(|| "".to_string(), |dir| dir.to_string()),
+                    &format!("part.{}", part.number),
+                ])
+                .as_str(),
+            )?;
+
+            debug!(
+                event = EVENT_DISK_LOCAL_CHECK_PARTS,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                path = ?part_path,
+                part_number = part.number,
+                state = "checking",
+                "Disk local check_parts state changed"
+            );
+
+            match stat_part(part_path.clone()).await {
+                Ok(st) => {
+                    if st.is_dir() {
+                        resp.results[i] = CHECK_PART_FILE_NOT_FOUND;
+                        continue;
+                    }
+                    let expected_size = layout.shard_file_size(part.size).ok_or(DiskError::FileCorrupt)?;
+                    let expected_size = u64::try_from(expected_size).map_err(|_| DiskError::FileCorrupt)?;
+                    if st.len() < expected_size {
+                        resp.results[i] = CHECK_PART_FILE_CORRUPT;
+                        continue;
+                    }
+
+                    resp.results[i] = CHECK_PART_SUCCESS;
+                }
+                Err(err) => {
+                    debug!(
+                        event = EVENT_DISK_LOCAL_CHECK_PARTS,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                        path = ?part_path,
+                        part_number = part.number,
+                        state = "part_stat_failed",
+                        error = ?err,
+                        "Disk local check_parts state changed"
+                    );
+
+                    let e = classify_check_parts_stat_error(err);
+
+                    if e == DiskError::FileNotFound {
+                        if !skip_access_checks(volume)
+                            && let Err(access_err) = cached_access(&volume_dir).await
+                        {
+                            if access_err.kind() == ErrorKind::NotFound {
+                                resp.results[i] = CHECK_PART_VOLUME_NOT_FOUND;
+                                continue;
+                            }
+                            let volume_err = classify_check_parts_stat_error(access_err);
+                            if should_propagate_check_parts_error(&volume_err) {
+                                return Err(volume_err);
+                            }
+                        }
+                        resp.results[i] = CHECK_PART_FILE_NOT_FOUND;
+                    } else if should_propagate_check_parts_error(&e) {
+                        // Propagate drive/mount/timeout faults directly so DiskStore health tracking
+                        // isolates the failing drive and heal maps the error to offline
+                        // (`CHECK_PART_DISK_NOT_FOUND`) instead of swallowing it as `CHECK_PART_UNKNOWN`.
+                        return Err(e);
+                    } else {
+                        error!(
+                            event = EVENT_DISK_LOCAL_CHECK_PARTS,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                            path = ?file_path,
+                            part_number = part.number,
+                            state = "file_stat_failed",
+                            error = ?e,
+                            "Disk local check_parts state changed"
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
+
+        Ok(resp)
     }
 }
 
@@ -17096,99 +17223,8 @@ impl DiskAPI for LocalDisk {
     }
     #[tracing::instrument(level = "trace", skip_all)]
     async fn check_parts(&self, volume: &str, path: &str, fi: &FileInfo) -> Result<CheckPartsResp> {
-        let layout = fi.validate(ValidationMode::RequireErasure)?.ok_or(DiskError::FileCorrupt)?;
-        let volume_dir = self.io_get_bucket_path(volume)?;
-        let file_path = self.io_get_object_path(volume, path)?;
-        check_path_length(file_path.to_string_lossy().as_ref())?;
-        let mut resp = CheckPartsResp {
-            results: vec![0; fi.parts.len()],
-        };
-
-        for (i, part) in fi.parts.iter().enumerate() {
-            let part_path = self.io_get_object_path(
-                volume,
-                path_join_buf(&[
-                    path,
-                    &fi.data_dir.map_or_else(|| "".to_string(), |dir| dir.to_string()),
-                    &format!("part.{}", part.number),
-                ])
-                .as_str(),
-            )?;
-
-            debug!(
-                event = EVENT_DISK_LOCAL_CHECK_PARTS,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
-                path = ?part_path,
-                part_number = part.number,
-                state = "checking",
-                "Disk local check_parts state changed"
-            );
-
-            match lstat(&part_path).await {
-                Ok(st) => {
-                    if st.is_dir() {
-                        resp.results[i] = CHECK_PART_FILE_NOT_FOUND;
-                        continue;
-                    }
-                    let expected_size = layout.shard_file_size(part.size).ok_or(DiskError::FileCorrupt)?;
-                    let expected_size = u64::try_from(expected_size).map_err(|_| DiskError::FileCorrupt)?;
-                    if st.len() < expected_size {
-                        resp.results[i] = CHECK_PART_FILE_CORRUPT;
-                        continue;
-                    }
-
-                    resp.results[i] = CHECK_PART_SUCCESS;
-                }
-                Err(err) => {
-                    debug!(
-                        event = EVENT_DISK_LOCAL_CHECK_PARTS,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
-                        path = ?part_path,
-                        part_number = part.number,
-                        state = "part_stat_failed",
-                        error = ?err,
-                        "Disk local check_parts state changed"
-                    );
-
-                    let e: DiskError = to_file_error(err).into();
-
-                    if e == DiskError::FileNotFound {
-                        if !skip_access_checks(volume)
-                            && let Err(err) = cached_access(&volume_dir).await
-                            && err.kind() == ErrorKind::NotFound
-                        {
-                            resp.results[i] = CHECK_PART_VOLUME_NOT_FOUND;
-                            continue;
-                        }
-                        resp.results[i] = CHECK_PART_FILE_NOT_FOUND;
-                    } else if matches!(
-                        e,
-                        DiskError::FaultyDisk | DiskError::UnformattedDisk | DiskError::DiskNotFound | DiskError::Timeout
-                    ) {
-                        // Propagate drive/mount faults directly so DiskStore health tracking
-                        // isolates the failing drive and heal maps the error to offline
-                        // (`CHECK_PART_DISK_NOT_FOUND`) instead of swallowing it as `CHECK_PART_UNKNOWN`.
-                        return Err(e);
-                    } else {
-                        error!(
-                            event = EVENT_DISK_LOCAL_CHECK_PARTS,
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
-                            path = ?file_path,
-                            part_number = part.number,
-                            state = "file_stat_failed",
-                            error = ?e,
-                            "Disk local check_parts state changed"
-                        );
-                    }
-                    continue;
-                }
-            }
-        }
-
-        Ok(resp)
+        self.check_parts_with_stat(volume, path, fi, |part_path| async move { lstat(&part_path).await })
+            .await
     }
 
     #[tracing::instrument(level = "trace", skip_all)]

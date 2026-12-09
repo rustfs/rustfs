@@ -927,6 +927,14 @@ async fn remote_disk_belongs_to_set(disk: &Disk, set: &crate::SetDisks) -> bool 
     }
 }
 
+struct LocalScanCancellation {
+    /// Cancels on either parent abort/disconnect or scan budget exhaustion.
+    scan: CancellationToken,
+    /// Cancels only on parent abort/disconnect so budget-exhausted partial
+    /// checkpoints still persist while server shutdown aborts promptly.
+    abort: CancellationToken,
+}
+
 async fn scan_and_persist_local_bucket(
     disk: Arc<Disk>,
     ctx: CancellationToken,
@@ -938,19 +946,20 @@ async fn scan_and_persist_local_bucket(
 ) -> std::result::Result<RemoteScannerFrameResult, RemoteScannerServerError> {
     let store = resolve_scanner_object_store_handle()
         .ok_or_else(|| RemoteScannerServerError::worker("remote namespace scanner object layer is unavailable"))?;
-    scan_and_persist_local_bucket_with_store(disk, ctx, abort, budget, phase, phase_changed, request, store).await
+    let cancel = LocalScanCancellation { scan: ctx, abort };
+    scan_and_persist_local_bucket_with_store(disk, cancel, budget, phase, phase_changed, request, store).await
 }
 
 async fn scan_and_persist_local_bucket_with_store(
     disk: Arc<Disk>,
-    ctx: CancellationToken,
-    abort: CancellationToken,
+    cancel: LocalScanCancellation,
     budget: Arc<ScannerCycleBudget>,
     phase: Arc<AtomicU8>,
     phase_changed: Arc<Notify>,
     request: RemoteScannerRequestWire,
     store: Arc<crate::ECStore>,
 ) -> std::result::Result<RemoteScannerFrameResult, RemoteScannerServerError> {
+    let LocalScanCancellation { scan: ctx, abort } = cancel;
     let RemoteScannerRequestWire {
         bucket,
         next_cycle,

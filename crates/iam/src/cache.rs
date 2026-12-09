@@ -327,7 +327,7 @@ impl LockedCache {
     }
 
     fn replaced<T>(value: CacheEntity<T>) -> Arc<CacheEntity<T>> {
-        Arc::new(value.update_load_time())
+        Arc::new(value)
     }
 
     pub(crate) fn replace_policy_docs(&mut self, value: CacheEntity<PolicyDoc>) {
@@ -652,8 +652,6 @@ impl CacheInner {
 #[derive(Clone)]
 pub struct CacheEntity<T> {
     map: HashMap<String, T>,
-    /// The time of the reload
-    load_time: OffsetDateTime,
 }
 
 impl<T> Deref for CacheEntity<T> {
@@ -671,26 +669,13 @@ impl<T> DerefMut for CacheEntity<T> {
 
 impl<T> CacheEntity<T> {
     pub fn new(map: HashMap<String, T>) -> Self {
-        Self {
-            map,
-            load_time: OffsetDateTime::UNIX_EPOCH,
-        }
+        Self { map }
     }
 }
 
 impl<T> Default for CacheEntity<T> {
     fn default() -> Self {
-        Self {
-            map: HashMap::new(),
-            load_time: OffsetDateTime::UNIX_EPOCH,
-        }
-    }
-}
-
-impl<T> CacheEntity<T> {
-    pub fn update_load_time(mut self) -> Self {
-        self.load_time = OffsetDateTime::now_utc();
-        self
+        Self { map: HashMap::new() }
     }
 }
 

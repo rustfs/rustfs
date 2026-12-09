@@ -7727,8 +7727,8 @@ RUSTFS_REGION="us-west-2"
     fn compare_startup_peer_topology_allows_live_rolling_prefix_and_rejects_cold_or_mutated_drift() {
         let pool0 = sample_pool_fingerprint(0, 6, 3, "pool-0");
         let pool1 = sample_pool_fingerprint(1, 6, 3, "pool-1");
-        let expanded = vec![pool0.clone(), pool1.clone()];
-        let prefix = vec![pool0.clone()];
+        let expanded = vec![pool0.clone(), pool1];
+        let prefix = vec![pool0];
 
         // 1. Live running cluster serving exact strict prefix -> allowed for rolling/K8s expansion.
         let errs = compare_startup_peer_topology(
@@ -7831,7 +7831,7 @@ RUSTFS_REGION="us-west-2"
                     ep.is_local = host == local_host;
                     ep.pool_idx = pool_idx;
                     ep.set_idx = 0;
-                    ep.disk_idx = (h * 2 + d) as i32;
+                    ep.disk_idx = h * 2 + d;
                     eps.push(ep);
                 }
             }
@@ -7847,11 +7847,11 @@ RUSTFS_REGION="us-west-2"
 
         let pool0_fp = sample_pool_fingerprint(0, 6, 3, "pool-0");
         let pool1_fp = sample_pool_fingerprint(1, 6, 3, "pool-1");
-        let expanded_fp = vec![pool0_fp.clone(), pool1_fp.clone()];
+        let expanded_fp = vec![pool0_fp.clone(), pool1_fp];
         let prefix_fp = vec![pool0_fp];
 
         let mut running_prefix_peers = HashMap::new();
-        running_prefix_peers.insert("pool-0-0:9000".to_string(), sample_probe_response(prefix_fp.clone(), true, false));
+        running_prefix_peers.insert("pool-0-0:9000".to_string(), sample_probe_response(prefix_fp, true, false));
 
         // 1. Non-elected existing Pool 0 pod (`pool-0-2`) stages on `[pool-0]`.
         let eps_p0_2 = EndpointServerPools::from(vec![make_pool(0, "pool-0", "pool-0-2"), make_pool(1, "pool-1", "pool-0-2")]);
@@ -7933,7 +7933,7 @@ RUSTFS_REGION="us-west-2"
                     ep.is_local = host == local_host;
                     ep.pool_idx = pool_idx;
                     ep.set_idx = 0;
-                    ep.disk_idx = (h * 2 + d) as i32;
+                    ep.disk_idx = h * 2 + d;
                     eps.push(ep);
                 }
             }
