@@ -80,8 +80,34 @@ runs:
       if: runner.os == 'Linux'
       shell: bash
       run: |
-        sudo apt-get update
-        sudo apt-get install -y \
+        # ARC runners have no IPv6 route to the Git PPA, and Ubuntu mirrors
+        # occasionally fail index verification mid-sync ("File has unexpected
+        # size. Mirror sync in progress?").
+        apt_retry() {
+          local delay="${APT_RETRY_DELAY_SECS:-5}"
+          local attempt status
+          for attempt in 1 2 3 4; do
+            if sudo apt-get \
+              -o Acquire::ForceIPv4=true \
+              -o Acquire::Retries=5 \
+              -o Acquire::http::No-Cache=true \
+              -o Acquire::BrokenProxy=true \
+              -o Acquire::http::Pipeline-Depth=0 \
+              "$@"; then
+              return 0
+            else
+              status=$?
+            fi
+            if (( attempt == 4 )); then
+              return "$status"
+            fi
+            if (( delay > 0 )); then
+              sleep $((attempt * delay))
+            fi
+          done
+        }
+        apt_retry update
+        apt_retry install -y \
           build-essential \
           pkg-config \
           libssl-dev \
@@ -94,7 +120,27 @@ runs:
     - name: Install packaging and cross-linking dependencies (Ubuntu)
       if: runner.os == 'Linux' && inputs.install-build-packaging-tools == 'true'
       shell: bash
-      run: sudo apt-get install -y musl-tools zip unzip
+      run: |
+        delay="${APT_RETRY_DELAY_SECS:-5}"
+        for attempt in 1 2 3 4; do
+          if sudo apt-get \
+            -o Acquire::ForceIPv4=true \
+            -o Acquire::Retries=5 \
+            -o Acquire::http::No-Cache=true \
+            -o Acquire::BrokenProxy=true \
+            -o Acquire::http::Pipeline-Depth=0 \
+            install -y musl-tools zip unzip; then
+            break
+          else
+            status=$?
+          fi
+          if (( attempt == 4 )); then
+            exit "$status"
+          fi
+          if (( delay > 0 )); then
+            sleep $((attempt * delay))
+          fi
+        done
 
     # lld with bounded linker threads avoids the GNU ld link-storm bottleneck
     # (#5394) while keeping peak memory bounded on 28 GB sm-standard-4 pods.
@@ -102,7 +148,26 @@ runs:
       if: runner.os == 'Linux' && inputs.install-fast-linker == 'true'
       shell: bash
       run: |
-        sudo apt-get install -y lld
+        delay="${APT_RETRY_DELAY_SECS:-5}"
+        for attempt in 1 2 3 4; do
+          if sudo apt-get \
+            -o Acquire::ForceIPv4=true \
+            -o Acquire::Retries=5 \
+            -o Acquire::http::No-Cache=true \
+            -o Acquire::BrokenProxy=true \
+            -o Acquire::http::Pipeline-Depth=0 \
+            install -y lld; then
+            break
+          else
+            status=$?
+          fi
+          if (( attempt == 4 )); then
+            exit "$status"
+          fi
+          if (( delay > 0 )); then
+            sleep $((attempt * delay))
+          fi
+        done
         lld_flags="-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=2"
         existing_rustflags="${RUSTFLAGS:-}"
         existing_rustflags="${existing_rustflags#"${existing_rustflags%%[![:space:]]*}"}"
