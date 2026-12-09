@@ -331,6 +331,9 @@ const LISTING_READ_AHEAD_BATCH_SIZE: usize = 8;
 thread_local! {
     /// Batches this thread's walks started ahead of the one they consumed.
     static LISTING_READ_AHEAD_STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Most batches read ahead that this thread's walks held at once, over the
+    /// directory being read and every directory suspended above it.
+    static LISTING_READ_AHEAD_MOST_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The right of one walk on a disk to read ahead, released on drop. Only one
@@ -14437,6 +14440,10 @@ impl LocalDisk {
                         next_dir = Some((prefix.name, skip_object, dir_to_skip));
                         // The final child needs no continuation for this directory.
                         if entry.is_some() || !dir_stack.is_empty() {
+                            // A suspended directory keeps no batches read ahead: the
+                            // walk's bound on them holds across the whole tree, and
+                            // the dropped receivers stop their threads.
+                            read_ahead.clear();
                             ancestors.push(frame);
                         }
                         continue 'walk;
@@ -14574,6 +14581,15 @@ impl LocalDisk {
                                     LISTING_READ_AHEAD_STARTED.with(|started| started.set(started.get() + 1));
                                     next += len;
                                     budget -= len;
+                                }
+                                #[cfg(test)]
+                                {
+                                    let held = read_ahead.len()
+                                        + ancestors
+                                            .iter()
+                                            .map(|parent: &ScanFrame| parent.read_ahead.len())
+                                            .sum::<usize>();
+                                    LISTING_READ_AHEAD_MOST_HELD.with(|most| most.set(most.get().max(held)));
                                 }
                             }
                         };

@@ -14257,6 +14257,58 @@ async fn scan_dir_read_ahead_streams_exactly_what_one_batch_at_a_time_streams() 
     }
 }
 
+/// A walk never holds more than [`LISTING_READ_AHEAD_BATCHES`] batches read
+/// ahead, however deep the tree: a directory suspended while the walk descends
+/// into a child keeps none. Every level starts with a subdirectory, so the
+/// walk descends into it right after reading ahead the objects that follow.
+#[tokio::test]
+async fn scan_dir_read_ahead_stays_bounded_across_nested_directories() {
+    const DEPTH: usize = 5;
+    const OBJECTS_PER_LEVEL: usize = 70;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "read-ahead-nested";
+    let mut level_dir = dir.path().join(bucket);
+    let mut expected = Vec::new();
+    let mut level_prefix = String::new();
+    for level in 0..DEPTH {
+        for i in 0..OBJECTS_PER_LEVEL {
+            let name = format!("{level_prefix}o-{i:03}");
+            let object_dir = level_dir.join(format!("o-{i:03}"));
+            std::fs::create_dir_all(&object_dir).expect("object dir");
+            std::fs::write(object_dir.join(STORAGE_FORMAT_FILE), format!("meta of {name}")).expect("object metadata");
+            expected.push(name);
+        }
+        if level + 1 < DEPTH {
+            level_dir = level_dir.join("000_sub");
+            level_prefix.push_str("000_sub/");
+        }
+    }
+    expected.sort();
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    settle_directory().await;
+
+    LISTING_READ_AHEAD_STARTED.with(|count| count.set(0));
+    LISTING_READ_AHEAD_MOST_HELD.with(|most| most.set(0));
+    let listed = scan_entries_with(&disk, bucket, None, 0, true).await;
+    let mut objects: Vec<String> = listed
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| !name.ends_with('/'))
+        .collect();
+    objects.sort();
+    assert_eq!(objects, expected);
+    assert!(
+        LISTING_READ_AHEAD_STARTED.with(std::cell::Cell::get) >= DEPTH * LISTING_READ_AHEAD_BATCHES,
+        "every level must have read ahead"
+    );
+    let most_held = LISTING_READ_AHEAD_MOST_HELD.with(std::cell::Cell::get);
+    assert!(
+        most_held <= LISTING_READ_AHEAD_BATCHES,
+        "{most_held} batches read ahead at once over {DEPTH} levels, bound is {LISTING_READ_AHEAD_BATCHES}"
+    );
+}
+
 #[tokio::test]
 async fn scan_dir_cached_listing_sees_put_and_delete_between_pages() {
     let dir = tempfile::tempdir().expect("tempdir");
