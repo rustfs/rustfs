@@ -113,17 +113,40 @@ pub(crate) fn owned_admin_json_response<T: serde::Serialize>(
     ))
 }
 
-pub(crate) async fn supervise_admin_mutation<T>(
+fn supervise_admin_mutation_erased(
+    operation: &'static str,
+    mutation: futures::future::BoxFuture<'static, rustfs_s3_types::S3Result<Box<dyn std::any::Any + Send>>>,
+) -> futures::future::BoxFuture<'static, rustfs_s3_types::S3Result<Box<dyn std::any::Any + Send>>> {
+    Box::pin(async move {
+        tokio::spawn(mutation).await.map_err(|err| {
+            let outcome = if err.is_cancelled() { "cancelled" } else { "panicked" };
+            rustfs_s3_types::s3_error!(InternalError, "{} task {}", operation, outcome)
+        })?
+    })
+}
+
+pub(crate) fn supervise_admin_mutation<T>(
     operation: &'static str,
     mutation: impl std::future::Future<Output = rustfs_s3_types::S3Result<T>> + Send + 'static,
-) -> rustfs_s3_types::S3Result<T>
+) -> futures::future::BoxFuture<'static, rustfs_s3_types::S3Result<T>>
 where
     T: Send + 'static,
 {
-    tokio::spawn(mutation).await.map_err(|err| {
-        let outcome = if err.is_cancelled() { "cancelled" } else { "panicked" };
-        rustfs_s3_types::s3_error!(InternalError, "{} task {}", operation, outcome)
-    })?
+    use futures::FutureExt as _;
+
+    let erased = async move {
+        let value = mutation.await?;
+        Ok(Box::new(value) as Box<dyn std::any::Any + Send>)
+    }
+    .boxed();
+    async move {
+        let boxed = supervise_admin_mutation_erased(operation, erased).await?;
+        boxed
+            .downcast::<T>()
+            .map(|value| *value)
+            .map_err(|_| rustfs_s3_types::s3_error!(InternalError, "{} task type mismatch", operation))
+    }
+    .boxed()
 }
 
 #[cfg(test)]

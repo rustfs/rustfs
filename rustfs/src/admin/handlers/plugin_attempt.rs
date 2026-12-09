@@ -12,6 +12,7 @@ use crate::{
     },
     server::ADMIN_PREFIX,
 };
+use futures::future::BoxFuture;
 use http::{Method, StatusCode};
 use matchit::Params;
 use rustfs_iam::{
@@ -172,10 +173,12 @@ fn same_parent_authority(before_names: &[String], before_policy: &Policy, after_
             (Some(before), Some(after)) if before == after
         )
 }
-async fn require_builtin_authorization() -> S3Result<()> {
-    rustfs_iam::sys::IamSys::<rustfs_iam::store::object::ObjectStore>::ensure_restricted_credential_vending()
-        .await
-        .map_err(|_| s3::error(S3ErrorCode::AccessDenied, "external policy plugin unsupported for attempt credentials"))
+fn require_builtin_authorization() -> BoxFuture<'static, S3Result<()>> {
+    Box::pin(async move {
+        rustfs_iam::sys::IamSys::<rustfs_iam::store::object::ObjectStore>::ensure_restricted_credential_vending()
+            .await
+            .map_err(|_| s3::error(S3ErrorCode::AccessDenied, "external policy plugin unsupported for attempt credentials"))
+    })
 }
 
 struct Issue;

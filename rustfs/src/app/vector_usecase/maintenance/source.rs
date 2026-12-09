@@ -197,28 +197,31 @@ impl MaintenanceSource {
         }
     }
 
-    pub(super) async fn authorize_actions(
-        &self,
-        expected: &VectorMaintenanceExecutionIdentityV1,
-        resource: &VectorMaintenanceResourceV1,
-        actions: &[S3VectorsAction],
-    ) -> TableCatalogStoreResult<()> {
-        self.check_admission(expected).await?;
-        let identity = resource.identity()?;
-        let bucket = resource.bucket().to_handle()?;
-        let namespace =
-            Namespace::parse(resource.namespace()).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
-        let name = CatalogName::parse(resource.name()).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
-        let catalog = Catalog::for_vector_scope(self.backend.clone(), bucket.clone()).await?;
-        let snapshot = catalog
-            .read_vector_maintenance_authorization(&identity, &namespace, &name)
-            .await?;
-        let buckets = DefaultBucketUsecase::with_context(Some(self.app.clone()));
-        let lifecycle = buckets
-            .acquire_bucket_handle_guard(&bucket)
-            .await
-            .map_err(|error| authorization_error(ApiError::other(error)))?;
-        self.authorize_snapshot(expected, &snapshot, &lifecycle, actions).await
+    pub(super) fn authorize_actions<'a>(
+        &'a self,
+        expected: &'a VectorMaintenanceExecutionIdentityV1,
+        resource: &'a VectorMaintenanceResourceV1,
+        actions: &'a [S3VectorsAction],
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        async move {
+            self.check_admission(expected).await?;
+            let identity = resource.identity()?;
+            let bucket = resource.bucket().to_handle()?;
+            let namespace =
+                Namespace::parse(resource.namespace()).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
+            let name = CatalogName::parse(resource.name()).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
+            let catalog = Catalog::for_vector_scope(self.backend.clone(), bucket.clone()).await?;
+            let snapshot = catalog
+                .read_vector_maintenance_authorization(&identity, &namespace, &name)
+                .await?;
+            let buckets = DefaultBucketUsecase::with_context(Some(self.app.clone()));
+            let lifecycle = buckets
+                .acquire_bucket_handle_guard(&bucket)
+                .await
+                .map_err(|error| authorization_error(ApiError::other(error)))?;
+            self.authorize_snapshot(expected, &snapshot, &lifecycle, actions).await
+        }
+        .boxed()
     }
 
     #[cfg(test)]
@@ -239,334 +242,345 @@ impl MaintenanceSource {
         guard.check_held()
     }
 
-    pub(super) async fn authorize_actions_with_guard(
-        &self,
-        catalog: &Catalog,
-        guard: &VectorMaintenanceDispatchGuard,
-        actions: &[S3VectorsAction],
-    ) -> TableCatalogStoreResult<()> {
-        self.check_admission(&self.identity).await?;
-        guard.check_held()?;
-        if guard.lease().execution_identity() != &self.identity {
-            return Err(authorization_error(ApiError::access_denied()));
-        }
-        let snapshot = catalog.read_vector_maintenance_authorization_with_guard(guard).await?;
-        self.authorize_snapshot(&self.identity, &snapshot, &guard.lifecycle_owner(), actions)
-            .await?;
-        guard.check_held()
-    }
-
-    async fn authorize_snapshot(
-        &self,
-        expected: &VectorMaintenanceExecutionIdentityV1,
-        snapshot: &VectorMaintenanceAuthorizationSnapshot,
-        lifecycle: &crate::app::storage_api::managed::BucketIncarnationFenceGuard,
-        actions: &[S3VectorsAction],
-    ) -> TableCatalogStoreResult<()> {
-        let bucket = snapshot
-            .resource()
-            .resource()
-            .vector_bucket()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance requires a Vector bucket".into()))?;
-        let name = snapshot.resource().name();
-        let buckets = DefaultBucketUsecase::with_context(Some(self.app.clone()));
-        let metadata = buckets
-            .read_managed_bucket_metadata(bucket, lifecycle)
-            .await
-            .map_err(|error| authorization_error(ApiError::other(error)))?;
-        let facts = authorization_facts(bucket, &metadata).map_err(|error| authorization_error(ApiError::other(error)))?;
-        let (current, credential) = resolve_identity(&self.app, expected.account())
-            .await
-            .map_err(authorization_error)?;
-        if current.user_generation() != expected.user_generation() {
-            return Err(authorization_error(ApiError::access_denied()));
-        }
-        if is_system_maintenance_identity(&current) {
-            return Ok(());
-        }
-        let mut conditions = identity_conditions(&self.app, &credential).map_err(authorization_error)?;
-        conditions.insert("RequestedRegion".into(), vec![bucket.region().into()]);
-        for (key, value) in facts.tags {
-            conditions.insert(format!("VectorBucketTag/{key}"), vec![value]);
-        }
-        for (key, value) in &snapshot.definition().tags {
-            conditions.insert(format!("ResourceTag/{key}"), vec![value.clone()]);
-        }
-        for action in actions.iter().copied() {
-            let args = Args {
-                account: &credential.access_key,
-                groups: &credential.groups,
-                action: Action::S3VectorsAction(action),
-                bucket: bucket.public_name().as_str(),
-                object: name.as_str(),
-                conditions: &conditions,
-                is_owner: false,
-                claims: credential.claims_or_empty(),
-                deny_only: false,
-            };
-            if !self
-                .app
-                .iam()
-                .handle()
-                .is_allowed_with_resource_policy(&args, facts.policy.as_ref())
-                .await
-                .map_err(|error| authorization_error(ApiError::from(error)))?
-            {
+    pub(super) fn authorize_actions_with_guard<'a>(
+        &'a self,
+        catalog: &'a Catalog,
+        guard: &'a VectorMaintenanceDispatchGuard,
+        actions: &'a [S3VectorsAction],
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        async move {
+            self.check_admission(&self.identity).await?;
+            guard.check_held()?;
+            if guard.lease().execution_identity() != &self.identity {
                 return Err(authorization_error(ApiError::access_denied()));
             }
+            let snapshot = catalog.read_vector_maintenance_authorization_with_guard(guard).await?;
+            self.authorize_snapshot(&self.identity, &snapshot, &guard.lifecycle_owner(), actions)
+                .await?;
+            guard.check_held()
         }
-        Ok(())
+        .boxed()
     }
 
-    async fn advance_resource(
-        &self,
-        catalog: &Catalog,
-        active: &mut VectorMaintenanceActiveBucketCursor,
-        budget: &VectorMaintenanceDiscoveryBudget,
-    ) -> TableCatalogStoreResult<Advance> {
-        let one = NonZeroU16::new(1).ok_or_else(|| TableCatalogStoreError::Invalid("invalid discovery size".into()))?;
-        if active.current_resource.is_none()
-            && active.resources.is_none()
-            && active.resource_stage == VectorMaintenanceResourceStage::OrphanGc
-        {
-            return Ok(Advance::BucketComplete);
-        }
-        if active.current_resource.is_none() {
-            let (mut resources, next) = catalog
-                .list_vector_maintenance_resources(&active.bucket, active.resources.as_ref(), one, budget)
-                .await?
-                .into_parts();
-            active.resources = next;
-            let Some(resource) = resources.pop() else {
-                return Ok(if active.resources.is_some() {
-                    Advance::Continue
-                } else {
-                    Advance::BucketComplete
-                });
-            };
-            active.current_resource = Some(resource);
-            active.resource_stage = VectorMaintenanceResourceStage::ExistingJobs;
-        }
-        if active.resource_stage == VectorMaintenanceResourceStage::Recovery
-            && let Some(previous) = active.current_resource.as_ref()
-            && previous.state() == VectorMaintenanceResourceState::Deleted
-            && previous.maintenance().is_none()
-        {
-            // Enrollment replaces the delete intent while this cursor retains its earlier snapshot.
-            // Reserve two lock acquisitions, one identity check, and at most three bounded reads.
-            if !(0..6).all(|_| budget.try_start_call()) {
-                return Ok(Advance::Continue);
+    fn authorize_snapshot<'a>(
+        &'a self,
+        expected: &'a VectorMaintenanceExecutionIdentityV1,
+        snapshot: &'a VectorMaintenanceAuthorizationSnapshot,
+        lifecycle: &'a crate::app::storage_api::managed::BucketIncarnationFenceGuard,
+        actions: &'a [S3VectorsAction],
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        async move {
+            let bucket = snapshot
+                .resource()
+                .resource()
+                .vector_bucket()
+                .ok_or_else(|| TableCatalogStoreError::Invalid("maintenance requires a Vector bucket".into()))?;
+            let name = snapshot.resource().name();
+            let buckets = DefaultBucketUsecase::with_context(Some(self.app.clone()));
+            let metadata = buckets
+                .read_managed_bucket_metadata(bucket, lifecycle)
+                .await
+                .map_err(|error| authorization_error(ApiError::other(error)))?;
+            let facts = authorization_facts(bucket, &metadata).map_err(|error| authorization_error(ApiError::other(error)))?;
+            let (current, credential) = resolve_identity(&self.app, expected.account())
+                .await
+                .map_err(authorization_error)?;
+            if current.user_generation() != expected.user_generation() {
+                return Err(authorization_error(ApiError::access_denied()));
             }
-            active.current_resource = Some(
-                catalog
-                    .read_vector_maintenance_resource(previous.resource(), previous.namespace(), previous.name())
-                    .await?,
-            );
+            if is_system_maintenance_identity(&current) {
+                return Ok(());
+            }
+            let mut conditions = identity_conditions(&self.app, &credential).map_err(authorization_error)?;
+            conditions.insert("RequestedRegion".into(), vec![bucket.region().into()]);
+            for (key, value) in facts.tags {
+                conditions.insert(format!("VectorBucketTag/{key}"), vec![value]);
+            }
+            for (key, value) in &snapshot.definition().tags {
+                conditions.insert(format!("ResourceTag/{key}"), vec![value.clone()]);
+            }
+            for action in actions.iter().copied() {
+                let args = Args {
+                    account: &credential.access_key,
+                    groups: &credential.groups,
+                    action: Action::S3VectorsAction(action),
+                    bucket: bucket.public_name().as_str(),
+                    object: name.as_str(),
+                    conditions: &conditions,
+                    is_owner: false,
+                    claims: credential.claims_or_empty(),
+                    deny_only: false,
+                };
+                if !self
+                    .app
+                    .iam()
+                    .handle()
+                    .is_allowed_with_resource_policy(&args, facts.policy.as_ref())
+                    .await
+                    .map_err(|error| authorization_error(ApiError::from(error)))?
+                {
+                    return Err(authorization_error(ApiError::access_denied()));
+                }
+            }
+            Ok(())
         }
-        let observed = active
-            .current_resource
-            .as_ref()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("missing discovery resource".into()))?;
-        let resource = VectorMaintenanceResourceV1::try_new(observed.resource(), observed.namespace(), observed.name())?;
-        use VectorMaintenanceResourceStage as Stage;
-        let target = match active.resource_stage {
-            Stage::ExistingJobs => {
-                let (jobs, next) = catalog
-                    .list_vector_maintenance_jobs(observed.resource(), active.jobs.as_ref(), one, budget)
+        .boxed()
+    }
+
+    fn advance_resource<'a>(
+        &'a self,
+        catalog: &'a Catalog,
+        active: &'a mut VectorMaintenanceActiveBucketCursor,
+        budget: &'a VectorMaintenanceDiscoveryBudget,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Advance>> {
+        async move {
+            let one = NonZeroU16::new(1).ok_or_else(|| TableCatalogStoreError::Invalid("invalid discovery size".into()))?;
+            if active.current_resource.is_none()
+                && active.resources.is_none()
+                && active.resource_stage == VectorMaintenanceResourceStage::OrphanGc
+            {
+                return Ok(Advance::BucketComplete);
+            }
+            if active.current_resource.is_none() {
+                let (mut resources, next) = catalog
+                    .list_vector_maintenance_resources(&active.bucket, active.resources.as_ref(), one, budget)
                     .await?
                     .into_parts();
-                active.jobs = next;
-                if active.jobs.is_none() {
-                    active.resource_stage = Stage::Preparation;
-                }
-                match jobs.into_iter().next() {
-                    Some(job) => {
-                        let expired = if let Some(lease) = job.job().lease() {
-                            let expires = OffsetDateTime::parse(lease.expires_at(), &Rfc3339)
-                                .map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
-                            expires <= OffsetDateTime::now_utc()
-                        } else {
-                            false
-                        };
-                        if *job.job().kind() == VectorMaintenanceKind::DeleteRecovery
-                            && job
-                                .job()
-                                .input()
-                                .source()
-                                .as_ref()
-                                .is_some_and(|source| *source.kind() == VectorMaintenanceSourceKind::RetirementAuthorization)
-                            && (matches!(
-                                job.job().state(),
-                                VectorMaintenanceJobState::RecoveryRequired | VectorMaintenanceJobState::ManualReview
-                            ) || (*job.job().state() == VectorMaintenanceJobState::Running && expired))
-                        {
-                            Some(VectorMaintenanceTarget::InspectRetirementRecovery {
-                                resource,
-                                job_id: *job.job().job_id(),
-                                expected_revision: *job.job().revision(),
-                            })
-                        } else if matches!(job.job().kind(), VectorMaintenanceKind::AnnBuild | VectorMaintenanceKind::Compaction)
-                            && (*job.job().state() == VectorMaintenanceJobState::RecoveryRequired
-                                || (*job.job().state() == VectorMaintenanceJobState::Running && expired))
-                        {
-                            Some(VectorMaintenanceTarget::PrepareRecovery {
-                                resource,
-                                kind: VectorMaintenanceKind::CommitRecovery,
-                                expected_source: VectorMaintenanceSourceV1::try_new(
-                                    VectorMaintenanceSourceKind::MaintenanceJob,
-                                    job.observed_object().into(),
-                                )?,
-                            })
-                        } else if matches!(
-                            job.job().state(),
-                            VectorMaintenanceJobState::Queued
-                                | VectorMaintenanceJobState::Running
-                                | VectorMaintenanceJobState::RetryScheduled
-                        ) {
-                            Some(VectorMaintenanceTarget::ExistingJob {
-                                resource,
-                                job_id: *job.job().job_id(),
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    None => None,
-                }
-            }
-            Stage::Preparation => {
-                active.resource_stage = Stage::Recovery;
-                let kind = match observed.state() {
-                    VectorMaintenanceResourceState::Active if observed.head().is_some_and(|head| *head.entry_version() == 3) => {
-                        Some(VectorMaintenancePreparationKind::Current)
-                    }
-                    VectorMaintenanceResourceState::Deleted | VectorMaintenanceResourceState::Deleting
-                        if observed.maintenance().is_none() =>
-                    {
-                        Some(VectorMaintenancePreparationKind::Deleted)
-                    }
-                    _ => None,
+                active.resources = next;
+                let Some(resource) = resources.pop() else {
+                    return Ok(if active.resources.is_some() {
+                        Advance::Continue
+                    } else {
+                        Advance::BucketComplete
+                    });
                 };
-                kind.map(|kind| VectorMaintenanceTarget::Preparation {
-                    resource,
-                    kind,
-                    expected: observed.observed_object().into(),
-                })
+                active.current_resource = Some(resource);
+                active.resource_stage = VectorMaintenanceResourceStage::ExistingJobs;
             }
-            Stage::Recovery => {
-                active.resource_stage = Stage::Retirements;
-                let kind = match observed.state() {
-                    VectorMaintenanceResourceState::Pending => {
-                        Some((VectorMaintenanceKind::CreateRecovery, VectorMaintenanceSourceKind::CreateIntent))
-                    }
-                    VectorMaintenanceResourceState::Deleting | VectorMaintenanceResourceState::Deleted => {
-                        Some((VectorMaintenanceKind::DeleteRecovery, VectorMaintenanceSourceKind::DeleteIntent))
-                    }
-                    VectorMaintenanceResourceState::Active => None,
-                };
-                match (kind, observed.source_intent()) {
-                    (Some((kind, source_kind)), Some(reference)) => Some(VectorMaintenanceTarget::PrepareRecovery {
-                        resource,
-                        kind,
-                        expected_source: VectorMaintenanceSourceV1::try_new(source_kind, reference.into())?,
-                    }),
-                    _ => None,
+            if active.resource_stage == VectorMaintenanceResourceStage::Recovery
+                && let Some(previous) = active.current_resource.as_ref()
+                && previous.state() == VectorMaintenanceResourceState::Deleted
+                && previous.maintenance().is_none()
+            {
+                // Enrollment replaces the delete intent while this cursor retains its earlier snapshot.
+                // Reserve two lock acquisitions, one identity check, and at most three bounded reads.
+                if !(0..6).all(|_| budget.try_start_call()) {
+                    return Ok(Advance::Continue);
                 }
+                active.current_resource = Some(
+                    catalog
+                        .read_vector_maintenance_resource(previous.resource(), previous.namespace(), previous.name())
+                        .await?,
+                );
             }
-            Stage::Retirements => {
-                if observed.maintenance().is_none() {
-                    active.resource_stage = Stage::Ann;
-                    None
-                } else {
-                    let (authorities, next) = catalog
-                        .list_vector_retirement_authorities(
-                            observed.resource(),
-                            observed.namespace(),
-                            observed.name(),
-                            active.retirements.as_ref(),
-                            one,
-                            budget,
-                        )
+            let observed = active
+                .current_resource
+                .as_ref()
+                .ok_or_else(|| TableCatalogStoreError::Invalid("missing discovery resource".into()))?;
+            let resource = VectorMaintenanceResourceV1::try_new(observed.resource(), observed.namespace(), observed.name())?;
+            use VectorMaintenanceResourceStage as Stage;
+            let target = match active.resource_stage {
+                Stage::ExistingJobs => {
+                    let (jobs, next) = catalog
+                        .list_vector_maintenance_jobs(observed.resource(), active.jobs.as_ref(), one, budget)
                         .await?
                         .into_parts();
-                    active.retirements = next;
-                    if active.retirements.is_none() {
-                        active.resource_stage = Stage::Ann;
+                    active.jobs = next;
+                    if active.jobs.is_none() {
+                        active.resource_stage = Stage::Preparation;
                     }
-                    authorities
-                        .into_iter()
-                        .find(|authority| *authority.state() != Some(VectorRetirementProgressState::Completed))
-                        .map(|authority| {
-                            Ok(VectorMaintenanceTarget::PrepareRecovery {
-                                resource,
-                                kind: VectorMaintenanceKind::DeleteRecovery,
-                                expected_source: VectorMaintenanceSourceV1::try_new(
-                                    VectorMaintenanceSourceKind::RetirementAuthorization,
-                                    authority.authorization_ref().into(),
-                                )?,
-                            })
-                        })
-                        .transpose()?
+                    match jobs.into_iter().next() {
+                        Some(job) => {
+                            let expired = if let Some(lease) = job.job().lease() {
+                                let expires = OffsetDateTime::parse(lease.expires_at(), &Rfc3339)
+                                    .map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
+                                expires <= OffsetDateTime::now_utc()
+                            } else {
+                                false
+                            };
+                            if *job.job().kind() == VectorMaintenanceKind::DeleteRecovery
+                                && job
+                                    .job()
+                                    .input()
+                                    .source()
+                                    .as_ref()
+                                    .is_some_and(|source| *source.kind() == VectorMaintenanceSourceKind::RetirementAuthorization)
+                                && (matches!(
+                                    job.job().state(),
+                                    VectorMaintenanceJobState::RecoveryRequired | VectorMaintenanceJobState::ManualReview
+                                ) || (*job.job().state() == VectorMaintenanceJobState::Running && expired))
+                            {
+                                Some(VectorMaintenanceTarget::InspectRetirementRecovery {
+                                    resource,
+                                    job_id: *job.job().job_id(),
+                                    expected_revision: *job.job().revision(),
+                                })
+                            } else if matches!(
+                                job.job().kind(),
+                                VectorMaintenanceKind::AnnBuild | VectorMaintenanceKind::Compaction
+                            ) && (*job.job().state() == VectorMaintenanceJobState::RecoveryRequired
+                                || (*job.job().state() == VectorMaintenanceJobState::Running && expired))
+                            {
+                                Some(VectorMaintenanceTarget::PrepareRecovery {
+                                    resource,
+                                    kind: VectorMaintenanceKind::CommitRecovery,
+                                    expected_source: VectorMaintenanceSourceV1::try_new(
+                                        VectorMaintenanceSourceKind::MaintenanceJob,
+                                        job.observed_object().into(),
+                                    )?,
+                                })
+                            } else if matches!(
+                                job.job().state(),
+                                VectorMaintenanceJobState::Queued
+                                    | VectorMaintenanceJobState::Running
+                                    | VectorMaintenanceJobState::RetryScheduled
+                            ) {
+                                Some(VectorMaintenanceTarget::ExistingJob {
+                                    resource,
+                                    job_id: *job.job().job_id(),
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    }
                 }
-            }
-            Stage::Ann | Stage::Compaction => {
-                let kind = if active.resource_stage == Stage::Ann {
-                    VectorMaintenanceKind::AnnBuild
-                } else {
-                    VectorMaintenanceKind::Compaction
-                };
-                active.resource_stage = if active.resource_stage == Stage::Ann {
-                    Stage::Compaction
-                } else {
-                    Stage::Gc
-                };
-                match observed
-                    .head()
-                    .filter(|head| *head.entry_version() == 4 && *head.state() == TableCatalogEntryState::Active)
-                {
-                    Some(head) => Some(VectorMaintenanceTarget::NewJob(Box::new(VectorMaintenanceSemanticSpec::try_new(
+                Stage::Preparation => {
+                    active.resource_stage = Stage::Recovery;
+                    let kind = match observed.state() {
+                        VectorMaintenanceResourceState::Active
+                            if observed.head().is_some_and(|head| *head.entry_version() == 3) =>
+                        {
+                            Some(VectorMaintenancePreparationKind::Current)
+                        }
+                        VectorMaintenanceResourceState::Deleted | VectorMaintenanceResourceState::Deleting
+                            if observed.maintenance().is_none() =>
+                        {
+                            Some(VectorMaintenancePreparationKind::Deleted)
+                        }
+                        _ => None,
+                    };
+                    kind.map(|kind| VectorMaintenanceTarget::Preparation {
                         resource,
                         kind,
-                        VectorMaintenanceOrigin::Periodic,
-                        VectorMaintenanceInputV1::try_new(Some(head.clone()), None, None)?,
-                        self.identity.clone(),
-                        None,
-                        self.policy.clone(),
-                    )?))),
-                    None => None,
+                        expected: observed.observed_object().into(),
+                    })
                 }
-            }
-            Stage::Gc | Stage::OrphanGc => {
-                let kind = if active.resource_stage == Stage::Gc {
-                    VectorMaintenanceKind::HistoryGc
-                } else {
-                    VectorMaintenanceKind::OrphanGc
-                };
-                let target =
-                    observed
+                Stage::Recovery => {
+                    active.resource_stage = Stage::Retirements;
+                    let kind = match observed.state() {
+                        VectorMaintenanceResourceState::Pending => {
+                            Some((VectorMaintenanceKind::CreateRecovery, VectorMaintenanceSourceKind::CreateIntent))
+                        }
+                        VectorMaintenanceResourceState::Deleting | VectorMaintenanceResourceState::Deleted => {
+                            Some((VectorMaintenanceKind::DeleteRecovery, VectorMaintenanceSourceKind::DeleteIntent))
+                        }
+                        VectorMaintenanceResourceState::Active => None,
+                    };
+                    match (kind, observed.source_intent()) {
+                        (Some((kind, source_kind)), Some(reference)) => Some(VectorMaintenanceTarget::PrepareRecovery {
+                            resource,
+                            kind,
+                            expected_source: VectorMaintenanceSourceV1::try_new(source_kind, reference.into())?,
+                        }),
+                        _ => None,
+                    }
+                }
+                Stage::Retirements => {
+                    if observed.maintenance().is_none() {
+                        active.resource_stage = Stage::Ann;
+                        None
+                    } else {
+                        let (authorities, next) = catalog
+                            .list_vector_retirement_authorities(
+                                observed.resource(),
+                                observed.namespace(),
+                                observed.name(),
+                                active.retirements.as_ref(),
+                                one,
+                                budget,
+                            )
+                            .await?
+                            .into_parts();
+                        active.retirements = next;
+                        if active.retirements.is_none() {
+                            active.resource_stage = Stage::Ann;
+                        }
+                        authorities
+                            .into_iter()
+                            .find(|authority| *authority.state() != Some(VectorRetirementProgressState::Completed))
+                            .map(|authority| {
+                                Ok(VectorMaintenanceTarget::PrepareRecovery {
+                                    resource,
+                                    kind: VectorMaintenanceKind::DeleteRecovery,
+                                    expected_source: VectorMaintenanceSourceV1::try_new(
+                                        VectorMaintenanceSourceKind::RetirementAuthorization,
+                                        authority.authorization_ref().into(),
+                                    )?,
+                                })
+                            })
+                            .transpose()?
+                    }
+                }
+                Stage::Ann | Stage::Compaction => {
+                    let kind = if active.resource_stage == Stage::Ann {
+                        VectorMaintenanceKind::AnnBuild
+                    } else {
+                        VectorMaintenanceKind::Compaction
+                    };
+                    active.resource_stage = if active.resource_stage == Stage::Ann {
+                        Stage::Compaction
+                    } else {
+                        Stage::Gc
+                    };
+                    match observed
                         .head()
-                        .filter(|_| observed.maintenance().is_some())
-                        .map(|head| VectorMaintenanceTarget::PrepareGc {
+                        .filter(|head| *head.entry_version() == 4 && *head.state() == TableCatalogEntryState::Active)
+                    {
+                        Some(head) => Some(VectorMaintenanceTarget::NewJob(Box::new(VectorMaintenanceSemanticSpec::try_new(
+                            resource,
+                            kind,
+                            VectorMaintenanceOrigin::Periodic,
+                            VectorMaintenanceInputV1::try_new(Some(head.clone()), None, None)?,
+                            self.identity.clone(),
+                            None,
+                            self.policy.clone(),
+                        )?))),
+                        None => None,
+                    }
+                }
+                Stage::Gc | Stage::OrphanGc => {
+                    let kind = if active.resource_stage == Stage::Gc {
+                        VectorMaintenanceKind::HistoryGc
+                    } else {
+                        VectorMaintenanceKind::OrphanGc
+                    };
+                    let target = observed.head().filter(|_| observed.maintenance().is_some()).map(|head| {
+                        VectorMaintenanceTarget::PrepareGc {
                             resource,
                             kind,
                             expected_head: Box::new(head.clone()),
-                        });
-                if active.resource_stage == Stage::Gc {
-                    active.resource_stage = Stage::OrphanGc;
-                } else {
-                    active.current_resource = None;
-                    active.jobs = None;
-                    active.retirements = None;
-                    if target.is_none() && active.resources.is_none() {
-                        return Ok(Advance::BucketComplete);
+                        }
+                    });
+                    if active.resource_stage == Stage::Gc {
+                        active.resource_stage = Stage::OrphanGc;
+                    } else {
+                        active.current_resource = None;
+                        active.jobs = None;
+                        active.retirements = None;
+                        if target.is_none() && active.resources.is_none() {
+                            return Ok(Advance::BucketComplete);
+                        }
                     }
+                    target
                 }
-                target
-            }
-        };
-        Ok(target
-            .map(|target| Advance::Target(Box::new(target)))
-            .unwrap_or(Advance::Continue))
+            };
+            Ok(target
+                .map(|target| Advance::Target(Box::new(target)))
+                .unwrap_or(Advance::Continue))
+        }
+        .boxed()
     }
 }
 

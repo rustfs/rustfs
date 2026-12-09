@@ -580,61 +580,65 @@ pub enum ProfileError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
-pub async fn capture_cpu_profile(
-    request: &ProfileCaptureRequest,
-    cancel: &CancellationToken,
-) -> Result<ProfileResult, ProfileError> {
-    request.validate(ProfileTool::Cpu, unix_now()?)?;
-    check_cancel(cancel)?;
-
-    #[cfg(all(
-        feature = "pyroscope",
-        any(
-            all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")),
-            all(
-                target_os = "linux",
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            )
-        )
-    ))]
-    {
-        let _lease = CollectorLease::acquire()?;
-        let owned_request = request.clone();
-        let owned_cancel = cancel.clone();
-        let (data, elapsed) = tokio::task::spawn_blocking(move || local_cpu::collect(&owned_request, &owned_cancel))
-            .await
-            .map_err(|_| ProfileError::CollectionFailed)??;
+pub fn capture_cpu_profile<'a>(
+    request: &'a ProfileCaptureRequest,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<ProfileResult, ProfileError>> {
+    Box::pin(async move {
+        request.validate(ProfileTool::Cpu, unix_now()?)?;
         check_cancel(cancel)?;
-        let outcome = if data.dropped_sample_count == 0 {
-            ProfileResult::succeeded(request, ProfileTool::Cpu, elapsed, ProfileData::Cpu(data))
-        } else {
-            ProfileResult::partial(request, ProfileTool::Cpu, elapsed, ProfileData::Cpu(data))
-        };
-        Ok(outcome)
-    }
 
-    #[cfg(not(all(
-        feature = "pyroscope",
-        any(
-            all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")),
-            all(
-                target_os = "linux",
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
+        #[cfg(all(
+            feature = "pyroscope",
+            any(
+                all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")),
+                all(
+                    target_os = "linux",
+                    target_env = "gnu",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
             )
-        )
-    )))]
-    Ok(ProfileResult::unsupported(request, ProfileTool::Cpu, ProfileReasonCode::UnsupportedTool))
+        ))]
+        {
+            let _lease = CollectorLease::acquire()?;
+            let owned_request = request.clone();
+            let owned_cancel = cancel.clone();
+            let (data, elapsed) = tokio::task::spawn_blocking(move || local_cpu::collect(&owned_request, &owned_cancel))
+                .await
+                .map_err(|_| ProfileError::CollectionFailed)??;
+            check_cancel(cancel)?;
+            let outcome = if data.dropped_sample_count == 0 {
+                ProfileResult::succeeded(request, ProfileTool::Cpu, elapsed, ProfileData::Cpu(data))
+            } else {
+                ProfileResult::partial(request, ProfileTool::Cpu, elapsed, ProfileData::Cpu(data))
+            };
+            Ok(outcome)
+        }
+
+        #[cfg(not(all(
+            feature = "pyroscope",
+            any(
+                all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")),
+                all(
+                    target_os = "linux",
+                    target_env = "gnu",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        )))]
+        Ok(ProfileResult::unsupported(request, ProfileTool::Cpu, ProfileReasonCode::UnsupportedTool))
+    })
 }
 
-pub async fn export_cpu_profile(
-    request: &ProfileCaptureRequest,
-    key: &DeviceIdentity,
-    cancel: &CancellationToken,
-) -> Result<SignedProfileExport, ProfileError> {
-    let result = capture_cpu_profile(request, cancel).await?;
-    encode_signed_profile_export(request, &result, key, cancel)
+pub fn export_cpu_profile<'a>(
+    request: &'a ProfileCaptureRequest,
+    key: &'a DeviceIdentity,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<SignedProfileExport, ProfileError>> {
+    Box::pin(async move {
+        let result = capture_cpu_profile(request, cancel).await?;
+        encode_signed_profile_export(request, &result, key, cancel)
+    })
 }
 
 #[cfg(all(

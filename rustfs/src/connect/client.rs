@@ -120,240 +120,264 @@ impl ConnectClient {
         })
     }
 
-    pub async fn register(
-        &self,
-        identity_store: &IdentityStore,
-        credential_store: &CredentialStore,
-        token: &RegistrationToken,
-    ) -> Result<DeviceCredential, ClientError> {
-        let lock = credential_store.lock().await?;
-        if let Some((credential, _, _)) =
-            Self::recover_valid_credential_locked(&lock, identity_store, credential_store, &self.roots, &self.root_certificates)?
-        {
-            ensure_credential_time(&credential, unix_now())?;
-            return Ok(credential);
-        }
-
-        let identity = identity_store.load_or_create()?;
-        let mut candidate = PendingRegistration {
-            token_uid: token.registration_token_uid.clone(),
-            request_id: Uuid::new_v4().to_string(),
-            certificate_request: identity.certificate_request_base64()?,
-            previous_credential_fingerprint: None,
-            next_public_key_sha256: None,
-            state_proof: String::new(),
-        };
-        candidate.state_proof = identity.sign_pending_registration_state(&pending_registration_state(&candidate));
-        let pending = credential_store.claim_pending_registration(&candidate)?;
-        if pending.token_uid != token.registration_token_uid
-            || pending.previous_credential_fingerprint.is_some()
-            || pending.next_public_key_sha256.is_some()
-            || !is_request_id(&pending.request_id)
-            || !certificate_request_matches(&pending.certificate_request, &identity)?
-            || !pending_registration_is_bound(&pending, &identity)
-        {
-            return Err(ClientError::PendingRegistration);
-        }
-
-        let credential = match self.exchange_registration(token, &pending, &identity).await {
-            Ok(credential) => credential,
-            Err(error @ (ClientError::AccessRevoked { .. } | ClientError::Rejected { .. })) => {
-                credential_store.clear_pending_registration()?;
-                return Err(error);
+    pub fn register<'a>(
+        &'a self,
+        identity_store: &'a IdentityStore,
+        credential_store: &'a CredentialStore,
+        token: &'a RegistrationToken,
+    ) -> futures::future::BoxFuture<'a, Result<DeviceCredential, ClientError>> {
+        Box::pin(async move {
+            let lock = credential_store.lock().await?;
+            if let Some((credential, _, _)) = Self::recover_valid_credential_locked(
+                &lock,
+                identity_store,
+                credential_store,
+                &self.roots,
+                &self.root_certificates,
+            )? {
+                ensure_credential_time(&credential, unix_now())?;
+                return Ok(credential);
             }
-            Err(error) => return Err(error),
-        };
-        credential_store.save(&credential)?;
-        credential_store.clear_pending_registration()?;
-        Ok(credential)
-    }
 
-    pub async fn reenroll(
-        &self,
-        identity_store: &IdentityStore,
-        credential_store: &CredentialStore,
-        token: &RegistrationToken,
-    ) -> Result<DeviceCredential, ClientError> {
-        let lock = credential_store.lock().await?;
-        let (credential, _, _) =
-            Self::recover_valid_credential_locked(&lock, identity_store, credential_store, &self.roots, &self.root_certificates)?
-                .ok_or(ClientError::NotRegistered)?;
-        let fingerprint = certificate_fingerprint(&credential.certificate)?;
-        if credential_store.load_completed_registration()?.is_some_and(|completed| {
-            completed.token_uid == token.registration_token_uid && completed.credential_fingerprint == fingerprint
-        }) {
-            return Ok(credential);
-        }
-        credential_store.clear_pending_rotation()?;
-        let next = identity_store.load_or_create_next()?;
-        let next_fingerprint = public_key_fingerprint(&next);
-        let mut candidate = PendingRegistration {
-            token_uid: token.registration_token_uid.clone(),
-            request_id: Uuid::new_v4().to_string(),
-            certificate_request: next.certificate_request_base64()?,
-            previous_credential_fingerprint: Some(fingerprint.clone()),
-            next_public_key_sha256: Some(next_fingerprint.clone()),
-            state_proof: String::new(),
-        };
-        candidate.state_proof = next.sign_pending_registration_state(&pending_registration_state(&candidate));
-        let pending = credential_store.claim_pending_registration(&candidate)?;
-        if pending.token_uid != token.registration_token_uid
-            || pending.previous_credential_fingerprint.as_deref() != Some(&fingerprint)
-            || pending.next_public_key_sha256.as_deref() != Some(&next_fingerprint)
-            || !is_request_id(&pending.request_id)
-            || !certificate_request_matches(&pending.certificate_request, &next)?
-            || !pending_registration_is_bound(&pending, &next)
-        {
-            return Err(ClientError::PendingRegistration);
-        }
-        let enrolled = match self.exchange_registration(token, &pending, &next).await {
-            Ok(credential) => credential,
-            Err(error @ (ClientError::AccessRevoked { .. } | ClientError::Rejected { .. })) => {
-                credential_store.clear_pending_registration()?;
-                identity_store.clear_next()?;
-                return Err(error);
+            let identity = identity_store.load_or_create()?;
+            let mut candidate = PendingRegistration {
+                token_uid: token.registration_token_uid.clone(),
+                request_id: Uuid::new_v4().to_string(),
+                certificate_request: identity.certificate_request_base64()?,
+                previous_credential_fingerprint: None,
+                next_public_key_sha256: None,
+                state_proof: String::new(),
+            };
+            candidate.state_proof = identity.sign_pending_registration_state(&pending_registration_state(&candidate));
+            let pending = credential_store.claim_pending_registration(&candidate)?;
+            if pending.token_uid != token.registration_token_uid
+                || pending.previous_credential_fingerprint.is_some()
+                || pending.next_public_key_sha256.is_some()
+                || !is_request_id(&pending.request_id)
+                || !certificate_request_matches(&pending.certificate_request, &identity)?
+                || !pending_registration_is_bound(&pending, &identity)
+            {
+                return Err(ClientError::PendingRegistration);
             }
-            Err(error) => return Err(error),
-        };
-        credential_store.save(&enrolled)?;
-        identity_store.commit_next(&next)?;
-        credential_store.save_completed_registration(&CompletedRegistration {
-            token_uid: token.registration_token_uid.clone(),
-            credential_fingerprint: certificate_fingerprint(&enrolled.certificate)?,
-        })?;
-        credential_store.clear_pending_registration()?;
-        Ok(enrolled)
+
+            let credential = match self.exchange_registration(token, &pending, &identity).await {
+                Ok(credential) => credential,
+                Err(error @ (ClientError::AccessRevoked { .. } | ClientError::Rejected { .. })) => {
+                    credential_store.clear_pending_registration()?;
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
+            credential_store.save(&credential)?;
+            credential_store.clear_pending_registration()?;
+            Ok(credential)
+        })
     }
 
-    async fn exchange_registration(
-        &self,
-        token: &RegistrationToken,
-        pending: &PendingRegistration,
-        identity: &super::identity::DeviceIdentity,
-    ) -> Result<DeviceCredential, ClientError> {
-        let csr_der = base64_simd::STANDARD
-            .decode_to_vec(&pending.certificate_request)
-            .map_err(|_| ClientError::PendingRegistration)?;
-        let transcript = RegistrationTranscript::build(
-            &token.registration_token_uid,
-            &token.organization_uid,
-            &token.cluster_uid,
-            &pending.request_id,
-            &token.challenge_nonce,
-            token.expires_unix,
-            &csr_der,
-        )?;
-        let proof = identity.sign_registration(&transcript);
-        let body = RegistrationRequest::new(token, &pending.request_id, &pending.certificate_request, &proof);
-        let url = self.url("./registrationTokens:exchange")?;
-        let response = self
-            .send(StatusCode::CREATED, || self.client.post(url.clone()).json(&body))
-            .await?;
-        let cluster = format!("organizations/{}/clusters/{}", token.organization_uid, token.cluster_uid);
-        let credential = validate_credential(
-            response,
-            identity,
-            &self.roots,
-            &self.root_certificates,
-            ExpectedDevice::Registration { cluster: &cluster },
-        )?;
-        Ok(credential)
+    pub fn reenroll<'a>(
+        &'a self,
+        identity_store: &'a IdentityStore,
+        credential_store: &'a CredentialStore,
+        token: &'a RegistrationToken,
+    ) -> futures::future::BoxFuture<'a, Result<DeviceCredential, ClientError>> {
+        Box::pin(async move {
+            let lock = credential_store.lock().await?;
+            let (credential, _, _) = Self::recover_valid_credential_locked(
+                &lock,
+                identity_store,
+                credential_store,
+                &self.roots,
+                &self.root_certificates,
+            )?
+            .ok_or(ClientError::NotRegistered)?;
+            let fingerprint = certificate_fingerprint(&credential.certificate)?;
+            if credential_store.load_completed_registration()?.is_some_and(|completed| {
+                completed.token_uid == token.registration_token_uid && completed.credential_fingerprint == fingerprint
+            }) {
+                return Ok(credential);
+            }
+            credential_store.clear_pending_rotation()?;
+            let next = identity_store.load_or_create_next()?;
+            let next_fingerprint = public_key_fingerprint(&next);
+            let mut candidate = PendingRegistration {
+                token_uid: token.registration_token_uid.clone(),
+                request_id: Uuid::new_v4().to_string(),
+                certificate_request: next.certificate_request_base64()?,
+                previous_credential_fingerprint: Some(fingerprint.clone()),
+                next_public_key_sha256: Some(next_fingerprint.clone()),
+                state_proof: String::new(),
+            };
+            candidate.state_proof = next.sign_pending_registration_state(&pending_registration_state(&candidate));
+            let pending = credential_store.claim_pending_registration(&candidate)?;
+            if pending.token_uid != token.registration_token_uid
+                || pending.previous_credential_fingerprint.as_deref() != Some(&fingerprint)
+                || pending.next_public_key_sha256.as_deref() != Some(&next_fingerprint)
+                || !is_request_id(&pending.request_id)
+                || !certificate_request_matches(&pending.certificate_request, &next)?
+                || !pending_registration_is_bound(&pending, &next)
+            {
+                return Err(ClientError::PendingRegistration);
+            }
+            let enrolled = match self.exchange_registration(token, &pending, &next).await {
+                Ok(credential) => credential,
+                Err(error @ (ClientError::AccessRevoked { .. } | ClientError::Rejected { .. })) => {
+                    credential_store.clear_pending_registration()?;
+                    identity_store.clear_next()?;
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
+            credential_store.save(&enrolled)?;
+            identity_store.commit_next(&next)?;
+            credential_store.save_completed_registration(&CompletedRegistration {
+                token_uid: token.registration_token_uid.clone(),
+                credential_fingerprint: certificate_fingerprint(&enrolled.certificate)?,
+            })?;
+            credential_store.clear_pending_registration()?;
+            Ok(enrolled)
+        })
     }
 
-    pub async fn rotate_if_due(
-        &self,
-        identity_store: &IdentityStore,
-        credential_store: &CredentialStore,
+    fn exchange_registration<'a>(
+        &'a self,
+        token: &'a RegistrationToken,
+        pending: &'a PendingRegistration,
+        identity: &'a super::identity::DeviceIdentity,
+    ) -> futures::future::BoxFuture<'a, Result<DeviceCredential, ClientError>> {
+        Box::pin(async move {
+            let csr_der = base64_simd::STANDARD
+                .decode_to_vec(&pending.certificate_request)
+                .map_err(|_| ClientError::PendingRegistration)?;
+            let transcript = RegistrationTranscript::build(
+                &token.registration_token_uid,
+                &token.organization_uid,
+                &token.cluster_uid,
+                &pending.request_id,
+                &token.challenge_nonce,
+                token.expires_unix,
+                &csr_der,
+            )?;
+            let proof = identity.sign_registration(&transcript);
+            let body = RegistrationRequest::new(token, &pending.request_id, &pending.certificate_request, &proof);
+            let url = self.url("./registrationTokens:exchange")?;
+            let response = self
+                .send(StatusCode::CREATED, || self.client.post(url.clone()).json(&body))
+                .await?;
+            let cluster = format!("organizations/{}/clusters/{}", token.organization_uid, token.cluster_uid);
+            let credential = validate_credential(
+                response,
+                identity,
+                &self.roots,
+                &self.root_certificates,
+                ExpectedDevice::Registration { cluster: &cluster },
+            )?;
+            Ok(credential)
+        })
+    }
+
+    pub fn rotate_if_due<'a>(
+        &'a self,
+        identity_store: &'a IdentityStore,
+        credential_store: &'a CredentialStore,
         now_unix: i64,
-    ) -> Result<Option<DeviceCredential>, ClientError> {
-        let mut last_status = None;
-        for attempt in 0..MAX_ATTEMPTS {
-            match self.rotate_if_due_once(identity_store, credential_store, now_unix).await? {
-                RotationAttempt::Completed(credential) => return Ok(credential),
-                RotationAttempt::ReenrollmentPending => return Err(ClientError::PendingRegistration),
-                RotationAttempt::Unavailable {
-                    status: Some(status), ..
-                } => last_status = Some(status),
-                RotationAttempt::Unavailable { status: None, .. } => {}
+    ) -> futures::future::BoxFuture<'a, Result<Option<DeviceCredential>, ClientError>> {
+        Box::pin(async move {
+            let mut last_status = None;
+            for attempt in 0..MAX_ATTEMPTS {
+                match self.rotate_if_due_once(identity_store, credential_store, now_unix).await? {
+                    RotationAttempt::Completed(credential) => return Ok(credential),
+                    RotationAttempt::ReenrollmentPending => return Err(ClientError::PendingRegistration),
+                    RotationAttempt::Unavailable {
+                        status: Some(status), ..
+                    } => last_status = Some(status),
+                    RotationAttempt::Unavailable { status: None, .. } => {}
+                }
+                if attempt + 1 < MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1))).await;
+                }
             }
-            if attempt + 1 < MAX_ATTEMPTS {
-                tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1))).await;
-            }
-        }
-        Err(ClientError::Unavailable { status: last_status })
+            Err(ClientError::Unavailable { status: last_status })
+        })
     }
 
-    pub(crate) async fn rotate_if_due_once(
-        &self,
-        identity_store: &IdentityStore,
-        credential_store: &CredentialStore,
+    pub(crate) fn rotate_if_due_once<'a>(
+        &'a self,
+        identity_store: &'a IdentityStore,
+        credential_store: &'a CredentialStore,
         now_unix: i64,
-    ) -> Result<RotationAttempt, ClientError> {
-        let lock = credential_store.lock().await?;
-        let (credential, identity, reenrollment_pending) =
-            Self::recover_valid_credential_locked(&lock, identity_store, credential_store, &self.roots, &self.root_certificates)?
-                .ok_or(ClientError::NotRegistered)?;
-        if reenrollment_pending {
-            return Ok(RotationAttempt::ReenrollmentPending);
-        }
-        ensure_credential_time(&credential, now_unix)?;
-        if credential.not_after_unix - now_unix > ROTATION_THRESHOLD_SECONDS {
-            return Ok(RotationAttempt::Completed(None));
-        }
-        let fingerprint = certificate_fingerprint(&credential.certificate)?;
-        let next = identity_store.load_or_create_next()?;
-        let candidate = PendingRotation {
-            credential_fingerprint: fingerprint.clone(),
-            device_name: credential.name.clone(),
-            request_id: Uuid::new_v4().to_string(),
-            certificate_request: next.certificate_request_base64()?,
-            next_public_key_sha256: public_key_fingerprint(&next),
-        };
-        let pending = credential_store.claim_pending_rotation(&candidate)?;
-        if pending.credential_fingerprint != fingerprint
-            || pending.device_name != credential.name
-            || !is_request_id(&pending.request_id)
-            || pending.next_public_key_sha256 != public_key_fingerprint(&next)
-            || !certificate_request_matches(&pending.certificate_request, &next)?
-        {
-            return Err(ClientError::PendingRotation);
-        }
-        let body = RotationRequest::new(
-            &identity,
-            &fingerprint,
-            &credential.name,
-            &pending.request_id,
-            &pending.certificate_request,
-        )?;
-        let private_key = identity.to_pkcs8_pem()?;
-        let mut identity_pem = Zeroizing::new(Vec::with_capacity(credential.certificate_chain.len() + private_key.len() + 1));
-        identity_pem.extend_from_slice(credential.certificate_chain.as_bytes());
-        identity_pem.push(b'\n');
-        identity_pem.extend_from_slice(private_key.as_bytes());
-        let tls_identity = reqwest::Identity::from_pem(&identity_pem).map_err(|_| ClientError::IdentityCertificate)?;
-        let client = build_client(&self.root_certificates, self.timeout, Some(tls_identity), self.proxy.as_ref())?;
-        let path = format!("clusterDevices/{}:rotateCredential", credential.uid);
-        let url = self.url(&path)?;
-        let response = match self.send_once(StatusCode::OK, client.post(url).json(&body)).await? {
-            SingleRequest::Response(response) => *response,
-            SingleRequest::Unavailable { status, retry_after } => {
-                return Ok(RotationAttempt::Unavailable { status, retry_after });
+    ) -> futures::future::BoxFuture<'a, Result<RotationAttempt, ClientError>> {
+        Box::pin(async move {
+            let lock = credential_store.lock().await?;
+            let (credential, identity, reenrollment_pending) = Self::recover_valid_credential_locked(
+                &lock,
+                identity_store,
+                credential_store,
+                &self.roots,
+                &self.root_certificates,
+            )?
+            .ok_or(ClientError::NotRegistered)?;
+            if reenrollment_pending {
+                return Ok(RotationAttempt::ReenrollmentPending);
             }
-        };
-        let rotated = validate_credential(
-            response,
-            &next,
-            &self.roots,
-            &self.root_certificates,
-            ExpectedDevice::Rotation { name: &credential.name },
-        )?;
-        if rotated.name != credential.name || rotated.uid != credential.uid {
-            return Err(ClientError::Credential(CredentialValidationError::Identity));
-        }
-        credential_store.save(&rotated)?;
-        identity_store.commit_next(&next)?;
-        credential_store.clear_pending_rotation()?;
-        Ok(RotationAttempt::Completed(Some(rotated)))
+            ensure_credential_time(&credential, now_unix)?;
+            if credential.not_after_unix - now_unix > ROTATION_THRESHOLD_SECONDS {
+                return Ok(RotationAttempt::Completed(None));
+            }
+            let fingerprint = certificate_fingerprint(&credential.certificate)?;
+            let next = identity_store.load_or_create_next()?;
+            let candidate = PendingRotation {
+                credential_fingerprint: fingerprint.clone(),
+                device_name: credential.name.clone(),
+                request_id: Uuid::new_v4().to_string(),
+                certificate_request: next.certificate_request_base64()?,
+                next_public_key_sha256: public_key_fingerprint(&next),
+            };
+            let pending = credential_store.claim_pending_rotation(&candidate)?;
+            if pending.credential_fingerprint != fingerprint
+                || pending.device_name != credential.name
+                || !is_request_id(&pending.request_id)
+                || pending.next_public_key_sha256 != public_key_fingerprint(&next)
+                || !certificate_request_matches(&pending.certificate_request, &next)?
+            {
+                return Err(ClientError::PendingRotation);
+            }
+            let body = RotationRequest::new(
+                &identity,
+                &fingerprint,
+                &credential.name,
+                &pending.request_id,
+                &pending.certificate_request,
+            )?;
+            let private_key = identity.to_pkcs8_pem()?;
+            let mut identity_pem = Zeroizing::new(Vec::with_capacity(credential.certificate_chain.len() + private_key.len() + 1));
+            identity_pem.extend_from_slice(credential.certificate_chain.as_bytes());
+            identity_pem.push(b'\n');
+            identity_pem.extend_from_slice(private_key.as_bytes());
+            let tls_identity = reqwest::Identity::from_pem(&identity_pem).map_err(|_| ClientError::IdentityCertificate)?;
+            let client = build_client(&self.root_certificates, self.timeout, Some(tls_identity), self.proxy.as_ref())?;
+            let path = format!("clusterDevices/{}:rotateCredential", credential.uid);
+            let url = self.url(&path)?;
+            let response = match self.send_once(StatusCode::OK, client.post(url).json(&body)).await? {
+                SingleRequest::Response(response) => *response,
+                SingleRequest::Unavailable { status, retry_after } => {
+                    return Ok(RotationAttempt::Unavailable { status, retry_after });
+                }
+            };
+            let rotated = validate_credential(
+                response,
+                &next,
+                &self.roots,
+                &self.root_certificates,
+                ExpectedDevice::Rotation { name: &credential.name },
+            )?;
+            if rotated.name != credential.name || rotated.uid != credential.uid {
+                return Err(ClientError::Credential(CredentialValidationError::Identity));
+            }
+            credential_store.save(&rotated)?;
+            identity_store.commit_next(&next)?;
+            credential_store.clear_pending_rotation()?;
+            Ok(RotationAttempt::Completed(Some(rotated)))
+        })
     }
 
     pub(crate) fn recover_valid_credential_locked(
@@ -473,89 +497,101 @@ impl ConnectClient {
         Ok(Some((credential, current, false)))
     }
 
-    async fn send<F>(&self, success: StatusCode, mut request: F) -> Result<CredentialResponse, ClientError>
+    fn send<'a, F>(
+        &'a self,
+        success: StatusCode,
+        mut request: F,
+    ) -> futures::future::BoxFuture<'a, Result<CredentialResponse, ClientError>>
     where
-        F: FnMut() -> reqwest::RequestBuilder,
+        F: FnMut() -> reqwest::RequestBuilder + Send + 'a,
     {
-        let mut last_status = None;
-        let mut last_transport_failure = None;
-        for attempt in 0..MAX_ATTEMPTS {
-            match request().send().await {
-                Ok(response) if response.status() == success => return decode_response(response).await,
-                Ok(response) if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
-                    let status = response.status();
-                    let reason = decode_reason(response).await;
-                    return Err(ClientError::AccessRevoked { status, reason });
-                }
-                Ok(response) if matches!(response.status(), StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS) => {
-                    last_status = Some(response.status());
-                }
-                Ok(response) if response.status().is_client_error() => {
-                    let status = response.status();
-                    let reason = decode_reason(response).await;
-                    return Err(ClientError::Rejected { status, reason });
-                }
-                Ok(response) if response.status().is_server_error() => {
-                    last_status = Some(response.status());
-                }
-                Ok(response) => {
-                    let status = response.status();
-                    let reason = decode_reason(response).await;
-                    return Err(ClientError::Rejected { status, reason });
-                }
-                Err(error) => {
-                    if let Some(failure) = classify_transport_failure(&error, self.proxy.is_some()) {
-                        last_transport_failure = Some(failure);
-                    } else if !error.is_timeout() && !error.is_connect() {
-                        return Err(ClientError::Transport(error));
+        Box::pin(async move {
+            let mut last_status = None;
+            let mut last_transport_failure = None;
+            for attempt in 0..MAX_ATTEMPTS {
+                match request().send().await {
+                    Ok(response) if response.status() == success => return decode_response(response).await,
+                    Ok(response) if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                        let status = response.status();
+                        let reason = decode_reason(response).await;
+                        return Err(ClientError::AccessRevoked { status, reason });
+                    }
+                    Ok(response) if matches!(response.status(), StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS) => {
+                        last_status = Some(response.status());
+                    }
+                    Ok(response) if response.status().is_client_error() => {
+                        let status = response.status();
+                        let reason = decode_reason(response).await;
+                        return Err(ClientError::Rejected { status, reason });
+                    }
+                    Ok(response) if response.status().is_server_error() => {
+                        last_status = Some(response.status());
+                    }
+                    Ok(response) => {
+                        let status = response.status();
+                        let reason = decode_reason(response).await;
+                        return Err(ClientError::Rejected { status, reason });
+                    }
+                    Err(error) => {
+                        if let Some(failure) = classify_transport_failure(&error, self.proxy.is_some()) {
+                            last_transport_failure = Some(failure);
+                        } else if !error.is_timeout() && !error.is_connect() {
+                            return Err(ClientError::Transport(error));
+                        }
                     }
                 }
-            }
 
-            if attempt + 1 < MAX_ATTEMPTS {
-                tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1))).await;
+                if attempt + 1 < MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1))).await;
+                }
             }
-        }
-        if let Some(failure) = last_transport_failure {
-            return Err(failure.into());
-        }
-        Err(ClientError::Unavailable { status: last_status })
+            if let Some(failure) = last_transport_failure {
+                return Err(failure.into());
+            }
+            Err(ClientError::Unavailable { status: last_status })
+        })
     }
 
-    async fn send_once(&self, success: StatusCode, request: reqwest::RequestBuilder) -> Result<SingleRequest, ClientError> {
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                if let Some(failure) = classify_transport_failure(&error, self.proxy.is_some()) {
-                    return Err(failure.into());
+    fn send_once(
+        &self,
+        success: StatusCode,
+        request: reqwest::RequestBuilder,
+    ) -> futures::future::BoxFuture<'_, Result<SingleRequest, ClientError>> {
+        Box::pin(async move {
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    if let Some(failure) = classify_transport_failure(&error, self.proxy.is_some()) {
+                        return Err(failure.into());
+                    }
+                    if error.is_timeout() || error.is_connect() {
+                        return Ok(SingleRequest::Unavailable {
+                            status: None,
+                            retry_after: None,
+                        });
+                    }
+                    return Err(ClientError::Transport(error));
                 }
-                if error.is_timeout() || error.is_connect() {
-                    return Ok(SingleRequest::Unavailable {
-                        status: None,
-                        retry_after: None,
-                    });
-                }
-                return Err(ClientError::Transport(error));
+            };
+            let status = response.status();
+            if status == success {
+                return decode_response(response)
+                    .await
+                    .map(|response| SingleRequest::Response(Box::new(response)));
             }
-        };
-        let status = response.status();
-        if status == success {
-            return decode_response(response)
-                .await
-                .map(|response| SingleRequest::Response(Box::new(response)));
-        }
-        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                let reason = decode_reason(response).await;
+                return Err(ClientError::AccessRevoked { status, reason });
+            }
+            if matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS) || status.is_server_error() {
+                return Ok(SingleRequest::Unavailable {
+                    status: Some(status),
+                    retry_after: retry_after(response.headers(), Utc::now()),
+                });
+            }
             let reason = decode_reason(response).await;
-            return Err(ClientError::AccessRevoked { status, reason });
-        }
-        if matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS) || status.is_server_error() {
-            return Ok(SingleRequest::Unavailable {
-                status: Some(status),
-                retry_after: retry_after(response.headers(), Utc::now()),
-            });
-        }
-        let reason = decode_reason(response).await;
-        Err(ClientError::Rejected { status, reason })
+            Err(ClientError::Rejected { status, reason })
+        })
     }
 
     fn url(&self, path: &str) -> Result<Url, ClientError> {
@@ -685,20 +721,26 @@ impl From<TransportFailure> for ClientError {
     }
 }
 
-async fn decode_response(mut response: reqwest::Response) -> Result<CredentialResponse, ClientError> {
-    let body = read_body(&mut response).await?;
-    serde_json::from_slice(&body).map_err(|_| ClientError::Response)
+fn decode_response(
+    mut response: reqwest::Response,
+) -> futures::future::BoxFuture<'static, Result<CredentialResponse, ClientError>> {
+    Box::pin(async move {
+        let body = read_body(&mut response).await?;
+        serde_json::from_slice(&body).map_err(|_| ClientError::Response)
+    })
 }
 
-async fn read_body(response: &mut reqwest::Response) -> Result<Vec<u8>, ClientError> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(ClientError::Transport)? {
-        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-            return Err(ClientError::ResponseTooLarge);
+fn read_body(response: &mut reqwest::Response) -> futures::future::BoxFuture<'_, Result<Vec<u8>, ClientError>> {
+    Box::pin(async move {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(ClientError::Transport)? {
+            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(ClientError::ResponseTooLarge);
+            }
+            body.extend_from_slice(&chunk);
         }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+        Ok(body)
+    })
 }
 
 #[derive(Deserialize)]
@@ -713,13 +755,15 @@ struct ErrorDetail {
     reason: String,
 }
 
-async fn decode_reason(mut response: reqwest::Response) -> Option<String> {
-    let body = read_body(&mut response).await.ok()?;
-    serde_json::from_slice::<ErrorEnvelope>(&body)
-        .ok()?
-        .details
-        .into_iter()
-        .find_map(|detail| (!detail.reason.is_empty()).then_some(detail.reason))
+fn decode_reason(mut response: reqwest::Response) -> futures::future::BoxFuture<'static, Option<String>> {
+    Box::pin(async move {
+        let body = read_body(&mut response).await.ok()?;
+        serde_json::from_slice::<ErrorEnvelope>(&body)
+            .ok()?
+            .details
+            .into_iter()
+            .find_map(|detail| (!detail.reason.is_empty()).then_some(detail.reason))
+    })
 }
 
 #[derive(Debug, thiserror::Error)]

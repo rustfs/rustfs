@@ -15,6 +15,7 @@
 //! Durable server-leaf publication. Trust and client identity remain owned by their original source.
 
 use super::tls_material;
+use futures::{FutureExt, future::BoxFuture};
 use rustfs_config::{DEFAULT_TLS_RELOAD_ENABLE, ENV_TLS_RELOAD_ENABLE, RUSTFS_TLS_CERT, RUSTFS_TLS_KEY};
 use rustfs_tls_runtime::{ServerTlsMaterial, TlsMaterialSnapshot, TlsSource};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
@@ -443,15 +444,18 @@ fn state_from_generation(generation: Option<&PublishedGeneration>, tls_path: &st
     })
 }
 
-pub(crate) async fn certificate_state(tls_path: String) -> Result<CertificateState, PublishError> {
-    tokio::task::spawn_blocking(move || {
-        let root = configured_root()?.ok_or(PublishError::Disabled)?;
-        validate_source_separation(&root, &tls_path)?;
-        single_default_source(&tls_path)?;
-        state_at(&root, &tls_path)
-    })
-    .await
-    .map_err(|_| PublishError::Storage)?
+pub(crate) fn certificate_state(tls_path: String) -> BoxFuture<'static, Result<CertificateState, PublishError>> {
+    async move {
+        tokio::task::spawn_blocking(move || {
+            let root = configured_root()?.ok_or(PublishError::Disabled)?;
+            validate_source_separation(&root, &tls_path)?;
+            single_default_source(&tls_path)?;
+            state_at(&root, &tls_path)
+        })
+        .await
+        .map_err(|_| PublishError::Storage)?
+    }
+    .boxed()
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<(), PublishError> {
@@ -664,20 +668,23 @@ fn publish_at_inner(
     result
 }
 
-pub(crate) async fn publish(tls_path: String, request: PublishRequest) -> Result<PublishReceipt, PublishError> {
-    if !rustfs_utils::get_env_bool(ENV_TLS_RELOAD_ENABLE, DEFAULT_TLS_RELOAD_ENABLE) {
-        return Err(PublishError::Disabled);
+pub(crate) fn publish(tls_path: String, request: PublishRequest) -> BoxFuture<'static, Result<PublishReceipt, PublishError>> {
+    async move {
+        if !rustfs_utils::get_env_bool(ENV_TLS_RELOAD_ENABLE, DEFAULT_TLS_RELOAD_ENABLE) {
+            return Err(PublishError::Disabled);
+        }
+        if rustfs_utils::get_env_bool(rustfs_config::ENV_TRUST_LEAF_CERT_AS_CA, rustfs_config::DEFAULT_TRUST_LEAF_CERT_AS_CA) {
+            return Err(PublishError::Disabled);
+        }
+        let root = configured_root()?.ok_or(PublishError::Disabled)?;
+        let notification_path = tls_path.clone();
+        let result = tokio::task::spawn_blocking(move || publish_at(&root, &tls_path, request))
+            .await
+            .map_err(|_| PublishError::Storage)?;
+        tls_material::notify_server_publication(&notification_path);
+        result
     }
-    if rustfs_utils::get_env_bool(rustfs_config::ENV_TRUST_LEAF_CERT_AS_CA, rustfs_config::DEFAULT_TRUST_LEAF_CERT_AS_CA) {
-        return Err(PublishError::Disabled);
-    }
-    let root = configured_root()?.ok_or(PublishError::Disabled)?;
-    let notification_path = tls_path.clone();
-    let result = tokio::task::spawn_blocking(move || publish_at(&root, &tls_path, request))
-        .await
-        .map_err(|_| PublishError::Storage)?;
-    tls_material::notify_server_publication(&notification_path);
-    result
+    .boxed()
 }
 
 #[cfg(all(test, unix))]

@@ -14,6 +14,7 @@
 
 use crate::module_switches::{heal_enabled_from_env, scanner_enabled_from_env};
 use crate::storage::storage_api::runtime_sources_consumer::EndpointServerPools;
+use futures::future::BoxFuture;
 use jiff::Timestamp;
 use rmp_serde::Deserializer;
 use rustfs_heal::HealOperationsSnapshot;
@@ -330,17 +331,19 @@ impl NodeHealStatusSnapshot {
     }
 }
 
-pub(crate) async fn capture_node_heal_status(info: BackgroundHealInfo) -> NodeHealStatusSnapshot {
-    let progress = rustfs_heal::current_heal_progress_snapshot().await;
+pub(crate) fn capture_node_heal_status(info: BackgroundHealInfo) -> BoxFuture<'static, NodeHealStatusSnapshot> {
+    Box::pin(async move {
+        let progress = rustfs_heal::current_heal_progress_snapshot().await;
 
-    NodeHealStatusSnapshot {
-        version: NODE_HEAL_STATUS_VERSION,
-        services_enabled: scanner_enabled_from_env() || heal_enabled_from_env(),
-        initialized: rustfs_heal::heal_runtime_initialized(),
-        info: info.into(),
-        operations: rustfs_heal::current_heal_operations_snapshot().await,
-        progress,
-    }
+        NodeHealStatusSnapshot {
+            version: NODE_HEAL_STATUS_VERSION,
+            services_enabled: scanner_enabled_from_env() || heal_enabled_from_env(),
+            initialized: rustfs_heal::heal_runtime_initialized(),
+            info: info.into(),
+            operations: rustfs_heal::current_heal_operations_snapshot().await,
+            progress,
+        }
+    })
 }
 
 pub(crate) fn encode_node_heal_status(snapshot: &NodeHealStatusSnapshot, protocol_version: u32) -> Result<Vec<u8>, String> {
@@ -466,8 +469,10 @@ impl From<ReplacementRecoveryRecordWire> for rustfs_heal::ReplacementRecoveryRec
     }
 }
 
-pub(crate) async fn capture_node_replacement_recovery_status() -> NodeReplacementRecoveryStatusSnapshot {
-    NodeReplacementRecoveryStatusSnapshot::new(rustfs_heal::current_replacement_recovery_snapshot().await)
+pub(crate) fn capture_node_replacement_recovery_status() -> BoxFuture<'static, NodeReplacementRecoveryStatusSnapshot> {
+    Box::pin(
+        async move { NodeReplacementRecoveryStatusSnapshot::new(rustfs_heal::current_replacement_recovery_snapshot().await) },
+    )
 }
 
 /// Encodes the snapshot for the caller's protocol version. A caller below

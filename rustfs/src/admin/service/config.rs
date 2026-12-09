@@ -24,6 +24,8 @@ use crate::admin::storage_api::runtime::ECStore;
 use crate::server::{
     MODULE_SWITCHES_SIGNAL_SUBSYSTEM, apply_audit_module_switch_for_context, reconcile_event_notifier_from_store,
 };
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use rustfs_audit::reload_audit_config;
 use rustfs_config::AUDIT_DEFAULT_DIR;
 use rustfs_config::audit::{AUDIT_MQTT_SUB_SYS, AUDIT_REDIS_DEFAULT_CHANNEL, AUDIT_WEBHOOK_SUB_SYS};
@@ -47,21 +49,24 @@ static RUNTIME_CONFIG_RELOAD_MUTEX: AsyncMutex<()> = AsyncMutex::const_new(());
 
 // Runtime publication lock order: reload mutex -> server-config local lock ->
 // transaction lock -> config object lock.
-pub(crate) async fn with_runtime_config_reload_lock<Fut, T>(operation: Fut) -> S3Result<T>
+pub(crate) fn with_runtime_config_reload_lock<Fut, T>(operation: Fut) -> BoxFuture<'static, S3Result<T>>
 where
     Fut: Future<Output = S3Result<T>> + Send + 'static,
     T: Send + 'static,
 {
-    let reload_guard = RUNTIME_CONFIG_RELOAD_MUTEX.lock().await;
-    tokio::spawn(async move {
-        let _reload_guard = reload_guard;
-        operation.await
-    })
-    .await
-    .map_err(|err| {
-        let outcome = if err.is_cancelled() { "cancelled" } else { "panicked" };
-        internal_error(format!("runtime config reload task {outcome}"))
-    })?
+    async move {
+        let reload_guard = RUNTIME_CONFIG_RELOAD_MUTEX.lock().await;
+        tokio::spawn(async move {
+            let _reload_guard = reload_guard;
+            operation.await
+        })
+        .await
+        .map_err(|err| {
+            let outcome = if err.is_cancelled() { "cancelled" } else { "panicked" };
+            internal_error(format!("runtime config reload task {outcome}"))
+        })?
+    }
+    .boxed()
 }
 
 pub fn is_dynamic_config_subsystem(sub_system: &str) -> bool {
@@ -451,142 +456,161 @@ async fn validate_vector_maintenance_config(context: Option<&AppContext>, config
     Ok(())
 }
 
-async fn prepare_server_config_with_mode_for_context(
-    context: Option<&AppContext>,
-    config: &ServerConfig,
-    sub_system: Option<&str>,
-    storage_class_mode: StorageClassValidationMode<'_>,
-) -> S3Result<PreparedRuntimeConfig> {
-    let mut prepared = PreparedRuntimeConfig::default();
+fn prepare_server_config_with_mode_for_context<'a>(
+    context: Option<&'a AppContext>,
+    config: &'a ServerConfig,
+    sub_system: Option<&'a str>,
+    storage_class_mode: StorageClassValidationMode<'a>,
+) -> BoxFuture<'a, S3Result<PreparedRuntimeConfig>> {
+    async move {
+        let mut prepared = PreparedRuntimeConfig::default();
 
-    match sub_system {
-        Some(STORAGE_CLASS_SUB_SYS) => {
-            prepared.storage_class =
-                Some(prepare_storage_class_runtime_config_for_context(context, config, storage_class_mode).await?);
-        }
-        Some(sub_system) if NOTIFY_SUB_SYSTEMS.contains(&sub_system) => validate_notify_subsystem_config(config, sub_system)?,
-        Some(AUDIT_WEBHOOK_SUB_SYS) => validate_audit_subsystem_config(config, AUDIT_WEBHOOK_SUB_SYS)?,
-        Some(AUDIT_MQTT_SUB_SYS) => validate_audit_subsystem_config(config, AUDIT_MQTT_SUB_SYS)?,
-        Some(IDENTITY_OPENID_SUB_SYS) => validate_identity_openid_config(config)?,
-        Some(SCANNER_SUB_SYS | HEAL_SUB_SYS) => rustfs_scanner::validate_scanner_runtime_config(config)
-            .map_err(|err| invalid_request(format!("invalid scanner config: {err}")))?,
-        Some(rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS) => {
-            validate_vector_maintenance_config(context, config).await?;
-        }
-        Some(_) => {}
-        None => {
-            validate_vector_maintenance_config(context, config).await?;
-            prepared.storage_class =
-                Some(prepare_storage_class_runtime_config_for_context(context, config, storage_class_mode).await?);
-            for sub_system in NOTIFY_SUB_SYSTEMS {
-                validate_notify_subsystem_config(config, sub_system)?;
+        match sub_system {
+            Some(STORAGE_CLASS_SUB_SYS) => {
+                prepared.storage_class =
+                    Some(prepare_storage_class_runtime_config_for_context(context, config, storage_class_mode).await?);
             }
-            validate_audit_subsystem_config(config, AUDIT_WEBHOOK_SUB_SYS)?;
-            validate_audit_subsystem_config(config, AUDIT_MQTT_SUB_SYS)?;
-            validate_identity_openid_config(config)?;
-            rustfs_scanner::validate_scanner_runtime_config(config)
-                .map_err(|err| invalid_request(format!("invalid scanner config: {err}")))?;
+            Some(sub_system) if NOTIFY_SUB_SYSTEMS.contains(&sub_system) => validate_notify_subsystem_config(config, sub_system)?,
+            Some(AUDIT_WEBHOOK_SUB_SYS) => validate_audit_subsystem_config(config, AUDIT_WEBHOOK_SUB_SYS)?,
+            Some(AUDIT_MQTT_SUB_SYS) => validate_audit_subsystem_config(config, AUDIT_MQTT_SUB_SYS)?,
+            Some(IDENTITY_OPENID_SUB_SYS) => validate_identity_openid_config(config)?,
+            Some(SCANNER_SUB_SYS | HEAL_SUB_SYS) => rustfs_scanner::validate_scanner_runtime_config(config)
+                .map_err(|err| invalid_request(format!("invalid scanner config: {err}")))?,
+            Some(rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS) => {
+                validate_vector_maintenance_config(context, config).await?;
+            }
+            Some(_) => {}
+            None => {
+                validate_vector_maintenance_config(context, config).await?;
+                prepared.storage_class =
+                    Some(prepare_storage_class_runtime_config_for_context(context, config, storage_class_mode).await?);
+                for sub_system in NOTIFY_SUB_SYSTEMS {
+                    validate_notify_subsystem_config(config, sub_system)?;
+                }
+                validate_audit_subsystem_config(config, AUDIT_WEBHOOK_SUB_SYS)?;
+                validate_audit_subsystem_config(config, AUDIT_MQTT_SUB_SYS)?;
+                validate_identity_openid_config(config)?;
+                rustfs_scanner::validate_scanner_runtime_config(config)
+                    .map_err(|err| invalid_request(format!("invalid scanner config: {err}")))?;
+            }
         }
-    }
 
-    Ok(prepared)
+        Ok(prepared)
+    }
+    .boxed()
 }
 
-pub(crate) async fn prepare_server_config_for_context(
-    context: Option<&AppContext>,
-    config: &ServerConfig,
-    sub_system: Option<&str>,
-) -> S3Result<PreparedRuntimeConfig> {
+pub(crate) fn prepare_server_config_for_context<'a>(
+    context: Option<&'a AppContext>,
+    config: &'a ServerConfig,
+    sub_system: Option<&'a str>,
+) -> BoxFuture<'a, S3Result<PreparedRuntimeConfig>> {
     prepare_server_config_with_mode_for_context(
         context,
         config,
         sub_system,
         StorageClassValidationMode::Mutation(StorageClassMutationCheck::default()),
     )
-    .await
 }
 
-pub(crate) async fn prepare_server_config_mutation_for_context(
-    context: Option<&AppContext>,
-    config: &ServerConfig,
-    sub_system: Option<&str>,
-    check: StorageClassMutationCheck<'_>,
-) -> S3Result<PreparedRuntimeConfig> {
-    prepare_server_config_with_mode_for_context(context, config, sub_system, StorageClassValidationMode::Mutation(check)).await
+pub(crate) fn prepare_server_config_mutation_for_context<'a>(
+    context: Option<&'a AppContext>,
+    config: &'a ServerConfig,
+    sub_system: Option<&'a str>,
+    check: StorageClassMutationCheck<'a>,
+) -> BoxFuture<'a, S3Result<PreparedRuntimeConfig>> {
+    prepare_server_config_with_mode_for_context(context, config, sub_system, StorageClassValidationMode::Mutation(check))
 }
 
-pub async fn validate_server_config_for_context(
-    context: Option<&AppContext>,
-    config: &ServerConfig,
-    sub_system: Option<&str>,
-) -> S3Result<()> {
-    prepare_server_config_for_context(context, config, sub_system)
-        .await
-        .map(|_| ())
-}
-
-pub(crate) async fn prepare_server_config_mutation(
-    config: &ServerConfig,
-    sub_system: Option<&str>,
-    check: StorageClassMutationCheck<'_>,
-) -> S3Result<PreparedRuntimeConfig> {
-    let context = current_app_context();
-    prepare_server_config_mutation_for_context(context.as_deref(), config, sub_system, check).await
-}
-
-pub async fn validate_server_config(config: &ServerConfig, sub_system: Option<&str>) -> S3Result<()> {
-    let context = current_app_context();
-    validate_server_config_for_context(context.as_deref(), config, sub_system).await
-}
-
-pub async fn apply_dynamic_config_for_subsystem_for_context(
-    context: Option<&AppContext>,
-    config: &ServerConfig,
-    sub_system: &str,
-) -> S3Result<bool> {
-    if dynamic_config_reload_plan(sub_system).is_none() {
-        return Ok(false);
-    }
-
-    match sub_system {
-        STORAGE_CLASS_SUB_SYS => apply_storage_class_runtime_config_for_context(context, config).await?,
-        AUDIT_WEBHOOK_SUB_SYS | AUDIT_MQTT_SUB_SYS => reload_audit_config(config.clone())
+pub fn validate_server_config_for_context<'a>(
+    context: Option<&'a AppContext>,
+    config: &'a ServerConfig,
+    sub_system: Option<&'a str>,
+) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        prepare_server_config_for_context(context, config, sub_system)
             .await
-            .map_err(|err| internal_error(format!("failed to reload audit config: {err}")))?,
-        sub_system if NOTIFY_SUB_SYSTEMS.contains(&sub_system) => {
-            // The notify lifecycle is intentionally process-wide. The explicit
-            // store keeps the persisted snapshot bound to the request context;
-            // the ECStore NotificationSys resolved below is the peer-broadcast
-            // service, not the notify target runtime.
-            let system = rustfs_notify::ensure_live_events();
-            let store = resolve_runtime_config_store_for_context(context)?;
-            system
-                .reload_persisted_config_from_store(store)
-                .await
-                .map_err(|err| internal_error(format!("failed to reload notification config: {err}")))?;
-        }
-        SCANNER_SUB_SYS => rustfs_scanner::apply_scanner_runtime_config(config)
-            .map_err(|err| internal_error(format!("failed to reload scanner config: {err}")))?,
-        HEAL_SUB_SYS => rustfs_scanner::apply_scanner_runtime_config(config)
-            .map_err(|err| internal_error(format!("failed to reload heal scanner controls: {err}")))?,
-        _ => return Ok(false),
+            .map(|_| ())
     }
-
-    Ok(true)
+    .boxed()
 }
 
-pub async fn apply_dynamic_config_for_subsystem(config: &ServerConfig, sub_system: &str) -> S3Result<bool> {
-    let context = current_app_context();
-    apply_dynamic_config_for_subsystem_for_context(context.as_deref(), config, sub_system).await
+pub(crate) fn prepare_server_config_mutation<'a>(
+    config: &'a ServerConfig,
+    sub_system: Option<&'a str>,
+    check: StorageClassMutationCheck<'a>,
+) -> BoxFuture<'a, S3Result<PreparedRuntimeConfig>> {
+    async move {
+        let context = current_app_context();
+        prepare_server_config_mutation_for_context(context.as_deref(), config, sub_system, check).await
+    }
+    .boxed()
 }
 
-pub async fn reload_dynamic_config_runtime_state_for_context(context: Option<&AppContext>, sub_system: &str) -> S3Result<()> {
+pub fn validate_server_config<'a>(config: &'a ServerConfig, sub_system: Option<&'a str>) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        let context = current_app_context();
+        validate_server_config_for_context(context.as_deref(), config, sub_system).await
+    }
+    .boxed()
+}
+
+pub fn apply_dynamic_config_for_subsystem_for_context<'a>(
+    context: Option<&'a AppContext>,
+    config: &'a ServerConfig,
+    sub_system: &'a str,
+) -> BoxFuture<'a, S3Result<bool>> {
+    async move {
+        if dynamic_config_reload_plan(sub_system).is_none() {
+            return Ok(false);
+        }
+
+        match sub_system {
+            STORAGE_CLASS_SUB_SYS => apply_storage_class_runtime_config_for_context(context, config).await?,
+            AUDIT_WEBHOOK_SUB_SYS | AUDIT_MQTT_SUB_SYS => reload_audit_config(config.clone())
+                .await
+                .map_err(|err| internal_error(format!("failed to reload audit config: {err}")))?,
+            sub_system if NOTIFY_SUB_SYSTEMS.contains(&sub_system) => {
+                // The notify lifecycle is intentionally process-wide. The explicit
+                // store keeps the persisted snapshot bound to the request context;
+                // the ECStore NotificationSys resolved below is the peer-broadcast
+                // service, not the notify target runtime.
+                let system = rustfs_notify::ensure_live_events();
+                let store = resolve_runtime_config_store_for_context(context)?;
+                system
+                    .reload_persisted_config_from_store(store)
+                    .await
+                    .map_err(|err| internal_error(format!("failed to reload notification config: {err}")))?;
+            }
+            SCANNER_SUB_SYS => rustfs_scanner::apply_scanner_runtime_config(config)
+                .map_err(|err| internal_error(format!("failed to reload scanner config: {err}")))?,
+            HEAL_SUB_SYS => rustfs_scanner::apply_scanner_runtime_config(config)
+                .map_err(|err| internal_error(format!("failed to reload heal scanner controls: {err}")))?,
+            _ => return Ok(false),
+        }
+
+        Ok(true)
+    }
+    .boxed()
+}
+
+pub fn apply_dynamic_config_for_subsystem<'a>(config: &'a ServerConfig, sub_system: &'a str) -> BoxFuture<'a, S3Result<bool>> {
+    async move {
+        let context = current_app_context();
+        apply_dynamic_config_for_subsystem_for_context(context.as_deref(), config, sub_system).await
+    }
+    .boxed()
+}
+
+pub fn reload_dynamic_config_runtime_state_for_context(
+    context: Option<&AppContext>,
+    sub_system: &str,
+) -> BoxFuture<'static, S3Result<()>> {
     let context = context.cloned();
     let sub_system = sub_system.to_owned();
     with_runtime_config_reload_lock(async move {
         reload_dynamic_config_runtime_state_under_reload_lock_for_context(context.as_ref(), &sub_system).await
     })
-    .await
 }
 
 async fn reload_dynamic_config_runtime_state_under_reload_lock_for_context(
@@ -671,9 +695,13 @@ async fn reload_dynamic_config_runtime_state_under_reload_lock_for_context(
     Ok(())
 }
 
-pub async fn reload_dynamic_config_runtime_state(sub_system: &str) -> S3Result<()> {
-    let context = current_app_context();
-    reload_dynamic_config_runtime_state_for_context(context.as_deref(), sub_system).await
+pub fn reload_dynamic_config_runtime_state(sub_system: &str) -> BoxFuture<'static, S3Result<()>> {
+    let sub_system = sub_system.to_owned();
+    async move {
+        let context = current_app_context();
+        reload_dynamic_config_runtime_state_for_context(context.as_deref(), &sub_system).await
+    }
+    .boxed()
 }
 
 async fn reload_runtime_config_snapshot_with<PublishFuture, ApplyWorkers, ApplyWorkersFuture>(
@@ -760,24 +788,28 @@ where
     })?
 }
 
-pub(crate) async fn publish_latest_runtime_config_snapshot(sub_system: &str) -> S3Result<()> {
-    let context = current_app_context();
+pub(crate) fn publish_latest_runtime_config_snapshot(sub_system: &str) -> BoxFuture<'static, S3Result<()>> {
     let sub_system = sub_system.to_owned();
-    with_runtime_config_reload_lock(async move {
-        publish_latest_runtime_config_snapshot_under_reload_lock_for_context(context.as_deref(), Some(&sub_system), |_| async {
-            Ok(())
+    async move {
+        let context = current_app_context();
+        with_runtime_config_reload_lock(async move {
+            publish_latest_runtime_config_snapshot_under_reload_lock_for_context(
+                context.as_deref(),
+                Some(&sub_system),
+                |_| async { Ok(()) },
+            )
+            .await
         })
         .await
-    })
-    .await
+    }
+    .boxed()
 }
 
-pub async fn reload_runtime_config_snapshot_for_context(context: Option<&AppContext>) -> S3Result<()> {
+pub fn reload_runtime_config_snapshot_for_context(context: Option<&AppContext>) -> BoxFuture<'static, S3Result<()>> {
     let context = context.cloned();
     with_runtime_config_reload_lock(async move {
         reload_runtime_config_snapshot_under_reload_lock_for_context(context.as_ref()).await
     })
-    .await
 }
 
 async fn reload_runtime_config_snapshot_under_reload_lock_for_context(context: Option<&AppContext>) -> S3Result<()> {
@@ -810,129 +842,168 @@ async fn reload_runtime_config_snapshot_under_reload_lock_for_context(context: O
     .await
 }
 
-pub async fn reload_runtime_config_snapshot() -> S3Result<()> {
-    let context = current_app_context();
-    reload_runtime_config_snapshot_for_context(context.as_deref()).await
+pub fn reload_runtime_config_snapshot() -> BoxFuture<'static, S3Result<()>> {
+    async move {
+        let context = current_app_context();
+        reload_runtime_config_snapshot_for_context(context.as_deref()).await
+    }
+    .boxed()
 }
 
-pub async fn preflight_dynamic_config_reload_for_context(context: Option<&AppContext>, sub_system: &str) -> S3Result<()> {
-    if sub_system != MODULE_SWITCHES_SIGNAL_SUBSYSTEM && !is_dynamic_config_subsystem(sub_system) {
-        return Err(internal_error(format!("unsupported dynamic config subsystem: {sub_system}")));
-    }
+pub fn preflight_dynamic_config_reload_for_context<'a>(
+    context: Option<&'a AppContext>,
+    sub_system: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        if sub_system != MODULE_SWITCHES_SIGNAL_SUBSYSTEM && !is_dynamic_config_subsystem(sub_system) {
+            return Err(internal_error(format!("unsupported dynamic config subsystem: {sub_system}")));
+        }
 
-    let Some(notification_sys) = current_notification_system_for_context(context) else {
-        return Ok(());
-    };
+        let Some(notification_sys) = current_notification_system_for_context(context) else {
+            return Ok(());
+        };
 
-    let mut failed = 0usize;
-    for failure in notification_sys.preflight_dynamic_config(sub_system).await {
-        if failure.err.is_some() {
-            failed += 1;
-            let host = if failure.host.is_empty() { "<unknown>" } else { &failure.host };
-            warn!(
-                peer = host,
-                config_subsystem = sub_system,
-                reason = "unsupported",
-                "Peer does not support dynamic config convergence"
-            );
+        let mut failed = 0usize;
+        for failure in notification_sys.preflight_dynamic_config(sub_system).await {
+            if failure.err.is_some() {
+                failed += 1;
+                let host = if failure.host.is_empty() { "<unknown>" } else { &failure.host };
+                warn!(
+                    peer = host,
+                    config_subsystem = sub_system,
+                    reason = "unsupported",
+                    "Peer does not support dynamic config convergence"
+                );
+            }
+        }
+
+        if failed == 0 {
+            Ok(())
+        } else {
+            Err(internal_error(format!(
+                "{failed} peer(s) do not support dynamic config convergence for {sub_system}"
+            )))
         }
     }
-
-    if failed == 0 {
-        Ok(())
-    } else {
-        Err(internal_error(format!(
-            "{failed} peer(s) do not support dynamic config convergence for {sub_system}"
-        )))
-    }
+    .boxed()
 }
 
-pub async fn preflight_dynamic_config_reload(sub_system: &str) -> S3Result<()> {
-    let context = current_app_context();
-    preflight_dynamic_config_reload_for_context(context.as_deref(), sub_system).await
+pub fn preflight_dynamic_config_reload<'a>(sub_system: &'a str) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        let context = current_app_context();
+        preflight_dynamic_config_reload_for_context(context.as_deref(), sub_system).await
+    }
+    .boxed()
 }
 
-pub async fn signal_dynamic_config_reload_checked_for_context(context: Option<&AppContext>, sub_system: &str) -> S3Result<()> {
-    if sub_system != MODULE_SWITCHES_SIGNAL_SUBSYSTEM && !is_dynamic_config_subsystem(sub_system) {
-        return Err(internal_error(format!("unsupported dynamic config subsystem: {sub_system}")));
-    }
+pub fn signal_dynamic_config_reload_checked_for_context<'a>(
+    context: Option<&'a AppContext>,
+    sub_system: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        if sub_system != MODULE_SWITCHES_SIGNAL_SUBSYSTEM && !is_dynamic_config_subsystem(sub_system) {
+            return Err(internal_error(format!("unsupported dynamic config subsystem: {sub_system}")));
+        }
 
-    let Some(notification_sys) = current_notification_system_for_context(context) else {
-        return Ok(());
-    };
+        let Some(notification_sys) = current_notification_system_for_context(context) else {
+            return Ok(());
+        };
 
-    let mut failed = 0usize;
-    for failure in notification_sys.reload_dynamic_config(sub_system).await {
-        if failure.err.is_some() {
-            failed += 1;
-            let host = if failure.host.is_empty() { "<unknown>" } else { &failure.host };
-            warn!(
-                peer = host,
-                config_subsystem = sub_system,
-                reason = "reload_failed",
-                "Peer dynamic config convergence failed"
-            );
+        let mut failed = 0usize;
+        for failure in notification_sys.reload_dynamic_config(sub_system).await {
+            if failure.err.is_some() {
+                failed += 1;
+                let host = if failure.host.is_empty() { "<unknown>" } else { &failure.host };
+                warn!(
+                    peer = host,
+                    config_subsystem = sub_system,
+                    reason = "reload_failed",
+                    "Peer dynamic config convergence failed"
+                );
+            }
+        }
+
+        if failed == 0 {
+            Ok(())
+        } else {
+            Err(internal_error(format!("{failed} peer(s) failed dynamic config reload for {sub_system}")))
         }
     }
-
-    if failed == 0 {
-        Ok(())
-    } else {
-        Err(internal_error(format!("{failed} peer(s) failed dynamic config reload for {sub_system}")))
-    }
+    .boxed()
 }
 
-pub async fn signal_dynamic_config_reload_for_context(context: Option<&AppContext>, sub_system: &str) {
-    if let Err(err) = signal_dynamic_config_reload_checked_for_context(context, sub_system).await {
-        tracing::warn!("peer dynamic config reload for {} failed: {}", sub_system, err);
-    }
-}
-
-pub async fn signal_dynamic_config_reload(sub_system: &str) {
-    let context = current_app_context();
-    signal_dynamic_config_reload_for_context(context.as_deref(), sub_system).await;
-}
-
-pub async fn signal_dynamic_config_reload_checked(sub_system: &str) -> S3Result<()> {
-    let context = current_app_context();
-    signal_dynamic_config_reload_checked_for_context(context.as_deref(), sub_system).await
-}
-
-pub async fn signal_config_snapshot_reload_checked_for_context(context: Option<&AppContext>) -> S3Result<()> {
-    let Some(notification_sys) = current_notification_system_for_context(context) else {
-        return Ok(());
-    };
-
-    let mut failed = 0usize;
-    for failure in notification_sys.refresh_config_snapshot().await {
-        if failure.err.is_some() {
-            failed += 1;
-            let host = if failure.host.is_empty() { "<unknown>" } else { &failure.host };
-            warn!(peer = host, reason = "reload_failed", "Peer config snapshot refresh failed");
+pub fn signal_dynamic_config_reload_for_context<'a>(context: Option<&'a AppContext>, sub_system: &'a str) -> BoxFuture<'a, ()> {
+    async move {
+        if let Err(err) = signal_dynamic_config_reload_checked_for_context(context, sub_system).await {
+            tracing::warn!("peer dynamic config reload for {} failed: {}", sub_system, err);
         }
     }
+    .boxed()
+}
 
-    if failed == 0 {
-        Ok(())
-    } else {
-        Err(internal_error(format!("{failed} peer(s) failed config snapshot reload")))
+pub fn signal_dynamic_config_reload<'a>(sub_system: &'a str) -> BoxFuture<'a, ()> {
+    async move {
+        let context = current_app_context();
+        signal_dynamic_config_reload_for_context(context.as_deref(), sub_system).await;
     }
+    .boxed()
 }
 
-pub async fn signal_config_snapshot_reload_for_context(context: Option<&AppContext>) {
-    if let Err(err) = signal_config_snapshot_reload_checked_for_context(context).await {
-        tracing::warn!("peer config snapshot refresh failed: {err}");
+pub fn signal_dynamic_config_reload_checked<'a>(sub_system: &'a str) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        let context = current_app_context();
+        signal_dynamic_config_reload_checked_for_context(context.as_deref(), sub_system).await
     }
+    .boxed()
 }
 
-pub async fn signal_config_snapshot_reload() {
-    let context = current_app_context();
-    signal_config_snapshot_reload_for_context(context.as_deref()).await;
+pub fn signal_config_snapshot_reload_checked_for_context<'a>(context: Option<&'a AppContext>) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        let Some(notification_sys) = current_notification_system_for_context(context) else {
+            return Ok(());
+        };
+
+        let mut failed = 0usize;
+        for failure in notification_sys.refresh_config_snapshot().await {
+            if failure.err.is_some() {
+                failed += 1;
+                let host = if failure.host.is_empty() { "<unknown>" } else { &failure.host };
+                warn!(peer = host, reason = "reload_failed", "Peer config snapshot refresh failed");
+            }
+        }
+
+        if failed == 0 {
+            Ok(())
+        } else {
+            Err(internal_error(format!("{failed} peer(s) failed config snapshot reload")))
+        }
+    }
+    .boxed()
 }
 
-pub async fn signal_config_snapshot_reload_checked() -> S3Result<()> {
-    let context = current_app_context();
-    signal_config_snapshot_reload_checked_for_context(context.as_deref()).await
+pub fn signal_config_snapshot_reload_for_context<'a>(context: Option<&'a AppContext>) -> BoxFuture<'a, ()> {
+    async move {
+        if let Err(err) = signal_config_snapshot_reload_checked_for_context(context).await {
+            tracing::warn!("peer config snapshot refresh failed: {err}");
+        }
+    }
+    .boxed()
+}
+
+pub fn signal_config_snapshot_reload() -> BoxFuture<'static, ()> {
+    async move {
+        let context = current_app_context();
+        signal_config_snapshot_reload_for_context(context.as_deref()).await;
+    }
+    .boxed()
+}
+
+pub fn signal_config_snapshot_reload_checked() -> BoxFuture<'static, S3Result<()>> {
+    async move {
+        let context = current_app_context();
+        signal_config_snapshot_reload_checked_for_context(context.as_deref()).await
+    }
+    .boxed()
 }
 
 #[cfg(test)]

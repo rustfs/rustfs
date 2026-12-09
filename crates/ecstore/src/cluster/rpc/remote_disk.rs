@@ -2577,13 +2577,16 @@ impl RemoteDisk {
     async fn open_write_with_retry(&self, request: WriteStreamRequest) -> Result<FileWriter> {
         #[cfg(feature = "internode-transport")]
         if self.external_streams {
-            return self.data_transport.open_write(request).await;
+            let writer = self.data_transport.open_write(request).await?;
+            self.record_peer_reply();
+            return Ok(writer);
         }
         let mut attempt = 1;
         let mut last_retry_classification = None;
         loop {
             match self.data_transport.open_write(request.clone()).await {
                 Ok(writer) => {
+                    self.record_peer_reply();
                     if attempt > 1
                         && let Some(classification) = last_retry_classification
                     {
@@ -2646,11 +2649,14 @@ impl RemoteDisk {
         };
         #[cfg(feature = "internode-transport")]
         if self.external_streams {
-            return transport.open_read(request).await;
+            let reader = transport.open_read(request).await?;
+            self.record_peer_reply();
+            return Ok(reader);
         }
         let open_started = time::Instant::now();
         let reader = match Self::open_read_with_retry(transport.as_ref(), request.clone()).await {
             Ok(reader) => {
+                self.record_peer_reply();
                 observe_host_read_latency(&self.addr, open_started.elapsed());
                 reader
             }
@@ -3083,15 +3089,15 @@ impl RemoteDisk {
         }
     }
 
-    /// Record a post-quorum straggler timeout observed during metadata fanout.
-    /// Requires `HOST_TIMEOUT_MIN_DISTINCT_DISKS` (>= 2) distinct drives on the
-    /// same host to time out within the correlation window, so a single slow HDD
-    /// never engages host-level fast-fail while a `SIGSTOP`'d peer holding 4
-    /// drives fast-fails immediately on subsequent requests.
-    pub(crate) fn record_straggler_timeout_if_stalled(&self, host_completed_before: u64) {
+    /// Record a post-quorum straggler cancellation observed during metadata fanout.
+    ///
+    /// Post-quorum straggler grace windows are short (250-350ms) and can fire during
+    /// routine disk flush bursts or brief scheduling pauses on an otherwise healthy
+    /// peer. Deprioritize the peer for speculative read setup via `record_host_slow_read`,
+    /// without engaging `PeerHealthState` host-level fast-fail; genuine full-timeout RPC
+    /// failures still engage host-level fast-fail directly.
+    pub(crate) fn record_straggler_timeout_if_stalled(&self, _host_completed_before: u64) {
         record_host_slow_read(&self.addr);
-        self.peer_health
-            .record_timeout_if_stalled(&self.endpoint.to_string(), host_completed_before);
     }
 
     /// Record that this remote disk lost a `DataBlocksFirst` reader-setup hedge
@@ -3128,10 +3134,31 @@ impl RemoteDisk {
         rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&self.addr);
     }
 
+    pub(crate) fn is_quorum_recovery_bypassed(&self) -> bool {
+        self.health.is_faulty() || self.peer_health.is_degraded()
+    }
+
+    pub(crate) fn peer_addr(&self) -> &str {
+        &self.addr
+    }
+
     /// On-demand bounded recovery probe used only when a read is about to fail read quorum due to
     /// `FaultyDisk` remote drives (e.g., drives waiting in `Returning` right after a rolling restart).
+    #[cfg(test)]
     pub(crate) async fn probe_quorum_recovery_if_faulty(&self) -> bool {
         if !self.health.is_faulty() {
+            return false;
+        }
+        self.probe_quorum_recovery_if_bypassed().await
+    }
+
+    /// On-demand bounded recovery probe used when metadata or data quorum is about to fail
+    /// because a remote drive is either faulty (`Offline`/`Returning`) or speculatively bypassed
+    /// by host-level timeout degradation (`PeerHealthState::is_degraded`).
+    pub(crate) async fn probe_quorum_recovery_if_bypassed(&self) -> bool {
+        let was_faulty = self.health.is_faulty();
+        let was_degraded = self.peer_health.is_degraded();
+        if !was_faulty && !was_degraded {
             return false;
         }
         let Ok(Ok(())) = timeout(
@@ -3144,15 +3171,20 @@ impl RemoteDisk {
         };
         clear_host_slow_read(&self.addr);
         rustfs_io_metrics::internode_metrics::record_peer_reachable(&self.addr);
-        let became_online = self
-            .health
-            .mark_peer_restarted_online(&self.endpoint, "on_demand_quorum_recovery_probe_success");
-        if became_online {
-            self.health
-                .record_online_boot_epoch(crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&self.addr));
+        if was_faulty {
+            let became_online = self
+                .health
+                .mark_peer_restarted_online(&self.endpoint, "on_demand_quorum_recovery_probe_success");
+            if became_online {
+                self.health
+                    .record_online_boot_epoch(crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&self.addr));
+                super::remote_locker::expedite_lock_probe_for_peer(&self.addr);
+            }
+            became_online || was_degraded
+        } else {
             super::remote_locker::expedite_lock_probe_for_peer(&self.addr);
+            true
         }
-        became_online
     }
 
     async fn perform_recovery_probe(addr: &str, endpoint: &Endpoint, peer_health: &PeerHealthState) -> Result<()> {
@@ -6297,11 +6329,14 @@ impl DiskAPI for RemoteDisk {
         };
         #[cfg(feature = "internode-transport")]
         if self.external_streams {
-            return self.data_transport.open_read_chunks(request).await;
+            let reader = self.data_transport.open_read_chunks(request).await?;
+            self.record_peer_reply();
+            return Ok(reader);
         }
         let open_started = time::Instant::now();
         let reader = match self.open_read_chunks_with_retry(request.clone()).await {
             Ok(reader) => {
+                self.record_peer_reply();
                 observe_host_read_latency(&self.addr, open_started.elapsed());
                 reader
             }
@@ -17339,5 +17374,122 @@ mod tests {
             Some(PREPARED_DELETE_BATCH_MAX_ITEMS)
         );
         assert_eq!(next_finish_prepared_delete_chunk_len(&many[..5], Some(1024)), Some(5));
+    }
+
+    #[tokio::test]
+    async fn straggler_cancellation_deprioritizes_read_setup_without_triggering_host_fast_fail() {
+        let addr = "http://127.0.0.1:59821";
+        clear_host_timeout_degradation(addr);
+        clear_host_slow_read(addr);
+
+        let d0 = make_regression_drive(addr, 0, false).await;
+        let d1 = make_regression_drive(addr, 1, false).await;
+        let d2 = make_regression_drive(addr, 2, false).await;
+        let before = d0.host_completed_ops();
+
+        // Post-quorum straggler cancellation across all 3 drives on one peer (250-350ms grace)
+        // must deprioritize read setup, but MUST NOT engage host-level 5s fast-fail blackout.
+        d0.record_straggler_timeout_if_stalled(before);
+        d1.record_straggler_timeout_if_stalled(before);
+        d2.record_straggler_timeout_if_stalled(before);
+
+        assert!(
+            d0.is_deprioritized_for_read_setup(),
+            "straggler cancellation should still deprioritize speculative read setup"
+        );
+        assert!(
+            !is_host_timeout_degraded(addr),
+            "250-350ms post-quorum straggler cancellations must not engage host-level fast-fail"
+        );
+        let unary = d2
+            .execute_with_timeout_for_op("read_version", || async { Ok::<(), Error>(()) }, Duration::from_secs(1))
+            .await;
+        assert!(
+            unary.is_ok(),
+            "subsequent unary RPC on healthy peer must not be fast-failed after straggler cancellations"
+        );
+
+        clear_host_slow_read(addr);
+        clear_host_timeout_degradation(addr);
+    }
+
+    #[tokio::test]
+    async fn http_data_plane_open_write_and_read_advance_peer_health_progress() {
+        let transport = RecordingInternodeDataTransport::default();
+        let disk = new_remote_disk_with_transport(Arc::new(transport)).await;
+        let addr = disk.peer_addr().to_owned();
+        clear_host_timeout_degradation(&addr);
+
+        let before_write = disk.host_completed_ops();
+        record_host_disk_timeout(&addr, &format!("{addr}/disk0"));
+        record_host_disk_timeout(&addr, &format!("{addr}/disk1"));
+        assert!(is_host_timeout_degraded(&addr));
+
+        let _writer = disk
+            .create_file("bucket", "bucket", "object/part.1", 16)
+            .await
+            .expect("open_write must succeed");
+        assert!(
+            disk.host_completed_ops() > before_write,
+            "successful HTTP data-plane open_write must advance host progress"
+        );
+        assert!(
+            !is_host_timeout_degraded(&addr),
+            "successful HTTP data-plane open_write must clear stale host timeout degradation"
+        );
+
+        let before_read = disk.host_completed_ops();
+        let _reader = disk
+            .read_file_stream("bucket", "object/part.1", 0, 16)
+            .await
+            .expect("open_read must succeed");
+        assert!(
+            disk.host_completed_ops() > before_read,
+            "successful HTTP data-plane open_read must advance host progress"
+        );
+        clear_host_timeout_degradation(&addr);
+    }
+
+    #[tokio::test]
+    #[serial(remote_disk_recovery_probe)]
+    async fn probe_quorum_recovery_if_bypassed_recovers_host_degraded_online_peer() {
+        runtime_sources::ensure_test_rpc_secret();
+        let Some(peer) = TestGrpcPeer::spawn(Bytes::new(), Bytes::from_static(b"ok")).await else {
+            return;
+        };
+        let addr = peer.addr.clone();
+        clear_host_timeout_degradation(&addr);
+
+        let d0 = make_regression_drive(&addr, 0, false).await;
+        let d1 = make_regression_drive(&addr, 1, false).await;
+        assert_eq!(d0.runtime_state(), RuntimeDriveHealthState::Online);
+
+        // Engage host-level timeout degradation while drives remain Online (not faulty).
+        record_host_disk_timeout(&addr, &d0.endpoint.to_string());
+        record_host_disk_timeout(&addr, &d1.endpoint.to_string());
+        assert!(is_host_timeout_degraded(&addr));
+        assert!(d0.is_quorum_recovery_bypassed());
+        assert!(!d0.health.is_faulty());
+
+        // Fast-fail rejects unary ops while degraded; probe_quorum_recovery_if_bypassed rescues it.
+        let rejected = d0
+            .execute_with_timeout_for_op("read_version", || async { Ok::<(), Error>(()) }, Duration::from_secs(1))
+            .await;
+        assert_eq!(rejected, Err(DiskError::Timeout));
+
+        assert!(
+            d0.probe_quorum_recovery_if_bypassed().await,
+            "on-demand probe must rescue host-degraded online peer"
+        );
+        assert!(!is_host_timeout_degraded(&addr));
+        assert!(!d0.is_quorum_recovery_bypassed());
+        let recovered = d0
+            .execute_with_timeout_for_op("read_version", || async { Ok::<(), Error>(()) }, Duration::from_secs(1))
+            .await;
+        assert!(recovered.is_ok(), "unary RPC must succeed immediately after recovery probe");
+
+        rustfs_protos::evict_failed_connection(&addr).await;
+        clear_host_timeout_degradation(&addr);
+        peer.stop().await;
     }
 }

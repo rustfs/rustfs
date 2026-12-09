@@ -17,6 +17,7 @@ use crate::disk::{
     },
     os,
 };
+use futures::FutureExt as _;
 use uuid::Uuid;
 
 fn validate_round(round: &MultipartRecoveryRound) -> Result<()> {
@@ -129,21 +130,15 @@ impl LocalDisk {
     pub(super) fn recover_multipart_source_native(
         &self,
         request: MultipartSourceRequest,
-    ) -> impl std::future::Future<Output = Result<MultipartSourceResponse>> + Send + '_ {
+    ) -> futures::future::BoxFuture<'_, Result<MultipartSourceResponse>> {
         match &request.operation {
-            MultipartSourceOperation::Inspect { .. } => {
-                futures::future::Either::Left(Box::pin(self.inspect_multipart_source_native(request)))
-            }
+            MultipartSourceOperation::Inspect { .. } => Box::pin(self.inspect_multipart_source_native(request)),
             MultipartSourceOperation::UpgradeLegacy { .. }
             | MultipartSourceOperation::PrepareAbort { .. }
             | MultipartSourceOperation::CommitAbort { .. }
             | MultipartSourceOperation::DeleteAborted { .. }
-            | MultipartSourceOperation::ConfirmCleanupTarget { .. } => futures::future::Either::Right(
-                futures::future::Either::Left(Box::pin(self.abort_multipart_source_native(request))),
-            ),
-            _ => futures::future::Either::Right(futures::future::Either::Right(Box::pin(
-                self.recover_multipart_source_native_inner(request),
-            ))),
+            | MultipartSourceOperation::ConfirmCleanupTarget { .. } => Box::pin(self.abort_multipart_source_native(request)),
+            _ => Box::pin(self.recover_multipart_source_native_inner(request)),
         }
     }
 
@@ -151,12 +146,10 @@ impl LocalDisk {
     pub(super) fn recover_multipart_source_v2_native(
         &self,
         request: MultipartSourceV2Request,
-    ) -> impl std::future::Future<Output = Result<MultipartSourceV2Response>> + Send + '_ {
+    ) -> futures::future::BoxFuture<'_, Result<MultipartSourceV2Response>> {
         match &request.operation {
-            MultipartSourceV2Operation::Inspect { .. } => {
-                futures::future::Either::Left(Box::pin(self.inspect_multipart_source_v2_native(request)))
-            }
-            _ => futures::future::Either::Right(Box::pin(self.abort_multipart_source_v2_native(request))),
+            MultipartSourceV2Operation::Inspect { .. } => Box::pin(self.inspect_multipart_source_v2_native(request)),
+            _ => Box::pin(self.abort_multipart_source_v2_native(request)),
         }
     }
 
@@ -208,60 +201,72 @@ impl LocalDisk {
     }
 
     async fn inspect_multipart_source_v2_native(&self, request: MultipartSourceV2Request) -> Result<MultipartSourceV2Response> {
-        request.validate()?;
-        let store = self.open_multipart_source_store(&request.path, None).await?;
-        let MultipartSourceV2Operation::Inspect { lineage } = request.operation else {
-            return Err(DiskError::UnsupportedDisk);
-        };
-        let loaded = store.load().await?;
-        if let (Some(expected), Some(snapshot)) = (lineage.as_ref(), loaded.snapshot.as_ref())
-            && expected != &snapshot.lineage
-        {
-            return Err(DiskError::ConditionalDeleteConflict);
-        }
-        let mut negative_certificate = None;
-        let mut ready_certificate = None;
-        if let Some(state) = loaded.state.as_ref()
-            && state.phase != MultipartSourcePhase::Aborting
-            && let Some(round) = state.recovery.as_ref()
-        {
-            if state.negative_certificate_sha256.is_some() {
-                negative_certificate = Some(store.read_certificate(round.round, false).await?);
+        async move {
+            request.validate()?;
+            let store = self.open_multipart_source_store(&request.path, None).await?;
+            let MultipartSourceV2Operation::Inspect { lineage } = request.operation else {
+                return Err(DiskError::UnsupportedDisk);
+            };
+            let loaded = store.load().await?;
+            if let (Some(expected), Some(snapshot)) = (lineage.as_ref(), loaded.snapshot.as_ref())
+                && expected != &snapshot.lineage
+            {
+                return Err(DiskError::ConditionalDeleteConflict);
             }
-            if state.ready_certificate_sha256.is_some() {
-                ready_certificate = Some(store.read_certificate(round.round, true).await?);
+            let mut negative_certificate = None;
+            let mut ready_certificate = None;
+            if let Some(state) = loaded.state.as_ref()
+                && state.phase != MultipartSourcePhase::Aborting
+                && let Some(round) = state.recovery.as_ref()
+            {
+                if state.negative_certificate_sha256.is_some() {
+                    negative_certificate = Some(store.read_certificate(round.round, false).await?);
+                }
+                if state.ready_certificate_sha256.is_some() {
+                    ready_certificate = Some(store.read_certificate(round.round, true).await?);
+                }
             }
+            let abort_v1_certificate = store.read_abort_certificate(&loaded).await?;
+            let abort_v2_certificate = store.read_abort_v2_certificate(&loaded).await?;
+            Ok(MultipartSourceV2Response::Inspected(Box::new(MultipartSourceV2Inspection {
+                disk_id: store.disk_id,
+                snapshot: loaded.snapshot,
+                original: loaded.original,
+                recovery: loaded.state.as_ref().and_then(|state| state.recovery.clone()),
+                negative_certificate,
+                ready_certificate,
+                root_missing: loaded.root_missing,
+                abort_round: loaded
+                    .state
+                    .as_ref()
+                    .and_then(|state| state.abort.as_ref().map(|abort| abort.round.clone())),
+                abort_v1_certificate,
+                abort_v2_certificate,
+                terminal_certificate: loaded.state.map_or_else(Vec::new, |state| state.terminal_certificate),
+            })))
         }
-        let abort_v1_certificate = store.read_abort_certificate(&loaded).await?;
-        let abort_v2_certificate = store.read_abort_v2_certificate(&loaded).await?;
-        Ok(MultipartSourceV2Response::Inspected(Box::new(MultipartSourceV2Inspection {
-            disk_id: store.disk_id,
-            snapshot: loaded.snapshot,
-            original: loaded.original,
-            recovery: loaded.state.as_ref().and_then(|state| state.recovery.clone()),
-            negative_certificate,
-            ready_certificate,
-            root_missing: loaded.root_missing,
-            abort_round: loaded
-                .state
-                .as_ref()
-                .and_then(|state| state.abort.as_ref().map(|abort| abort.round.clone())),
-            abort_v1_certificate,
-            abort_v2_certificate,
-            terminal_certificate: loaded.state.map_or_else(Vec::new, |state| state.terminal_certificate),
-        })))
+        .boxed()
+        .await
     }
 
     async fn abort_multipart_source_native(&self, request: MultipartSourceRequest) -> Result<MultipartSourceResponse> {
-        request.validate()?;
-        let store = self.open_multipart_source_store(&request.path, None).await?;
-        self.recover_multipart_abort_owned(store, request.operation).await
+        async move {
+            request.validate()?;
+            let store = self.open_multipart_source_store(&request.path, None).await?;
+            self.recover_multipart_abort_owned(store, request.operation).await
+        }
+        .boxed()
+        .await
     }
 
     async fn abort_multipart_source_v2_native(&self, request: MultipartSourceV2Request) -> Result<MultipartSourceV2Response> {
-        request.validate()?;
-        let store = self.open_multipart_source_store(&request.path, None).await?;
-        self.recover_multipart_abort_v2_owned(store, request.operation).await
+        async move {
+            request.validate()?;
+            let store = self.open_multipart_source_store(&request.path, None).await?;
+            self.recover_multipart_abort_v2_owned(store, request.operation).await
+        }
+        .boxed()
+        .await
     }
 
     async fn recover_multipart_source_native_inner(&self, request: MultipartSourceRequest) -> Result<MultipartSourceResponse> {

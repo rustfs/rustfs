@@ -25,6 +25,7 @@ use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::storage_api::access::spawn_traced;
 use crate::admin::storage_api::metrics::{CollectMetricsOpts, MetricType, collect_local_metrics};
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, Uri};
 use hyper::StatusCode;
@@ -189,13 +190,15 @@ pub struct MetricsHandler {}
 
 /// The pre-check keeps this endpoint's historical `AccessDenied` missing-credentials
 /// response; the shared gate reports `InvalidRequest` "get cred failed".
-async fn authorize_metrics_request(req: &AdminRequest) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(AccessDenied, "Signature is required"));
-    }
+fn authorize_metrics_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(AccessDenied, "Signature is required"));
+        }
 
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::GetMetricsAction)]).await?;
-    Ok(())
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::GetMetricsAction)]).await?;
+        Ok(())
+    })
 }
 
 #[async_trait::async_trait]

@@ -92,33 +92,41 @@ pub(crate) async fn authorize_replication_only_put_headers<R: AuthorizationReque
     if !has_replication_only_put_headers(req.headers()) {
         return Ok(());
     }
-    if crate::auth::is_presigned_request_head(req.headers(), req.uri().query()) {
-        let action = Action::S3Action(S3Action::ReplicateObjectAction);
-        if let Some(req_info) = req.req_info() {
-            let denial = DenialContext {
-                quiet: req_info.suppress_denial_log,
-                suppress_audit: req_info.suppress_denial_audit,
-                auditor: DenialAuditor::global(),
-                bucket: req_info.bucket.as_deref().unwrap_or_default(),
-                object: req_info.object.as_deref().unwrap_or_default(),
-                version_id: req_info.version_id.as_deref(),
-                account: req_info.cred.as_ref().map(|c| c.access_key.as_str()),
-                is_owner: req_info.is_owner,
-            };
-            return Err(denial.deny(req, "presigned_replication_headers", action));
-        }
-        return Err(s3_error!(AccessDenied, "Access Denied"));
-    }
+    authorize_replication_only_put_headers_slow(req.as_dyn_mut()).await
+}
 
-    authorize_request(req, Action::S3Action(S3Action::ReplicateObjectAction)).await?;
-    if get_header(req.headers(), SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP).is_some() {
-        authorize_request(req, Action::S3Action(S3Action::PutObjectRetentionAction)).await?;
-    }
-    if get_header(req.headers(), SUFFIX_SOURCE_REPLICATION_LEGALHOLD_TIMESTAMP).is_some() {
-        authorize_request(req, Action::S3Action(S3Action::PutObjectLegalHoldAction)).await?;
-    }
-    req_info_mut(req)?.replication_request_authorized = true;
-    Ok(())
+fn authorize_replication_only_put_headers_slow<'a>(
+    req: &'a mut dyn AuthorizationRequest,
+) -> futures::future::BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        if crate::auth::is_presigned_request_head(req.headers(), req.uri().query()) {
+            let action = Action::S3Action(S3Action::ReplicateObjectAction);
+            if let Some(req_info) = req.req_info() {
+                let denial = DenialContext {
+                    quiet: req_info.suppress_denial_log,
+                    suppress_audit: req_info.suppress_denial_audit,
+                    auditor: DenialAuditor::global(),
+                    bucket: req_info.bucket.as_deref().unwrap_or_default(),
+                    object: req_info.object.as_deref().unwrap_or_default(),
+                    version_id: req_info.version_id.as_deref(),
+                    account: req_info.cred.as_ref().map(|c| c.access_key.as_str()),
+                    is_owner: req_info.is_owner,
+                };
+                return Err(denial.deny(req, "presigned_replication_headers", action));
+            }
+            return Err(s3_error!(AccessDenied, "Access Denied"));
+        }
+
+        authorize_request(req, Action::S3Action(S3Action::ReplicateObjectAction)).await?;
+        if get_header(req.headers(), SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP).is_some() {
+            authorize_request(req, Action::S3Action(S3Action::PutObjectRetentionAction)).await?;
+        }
+        if get_header(req.headers(), SUFFIX_SOURCE_REPLICATION_LEGALHOLD_TIMESTAMP).is_some() {
+            authorize_request(req, Action::S3Action(S3Action::PutObjectLegalHoldAction)).await?;
+        }
+        req_info_mut(req)?.replication_request_authorized = true;
+        Ok(())
+    })
 }
 
 /// Authorizes a bucket-configuration mutation for either edge: `action` on `bucket`, with the
@@ -133,32 +141,50 @@ pub(crate) async fn authorize_replication_only_put_headers<R: AuthorizationReque
 ///
 /// `InternalError` when the access phase installed no `ReqInfo`; what [`authorize_request`]
 /// refuses; then the snapshot's lock or store error.
-pub(crate) async fn authorize_bucket_config_mutation<R: AuthorizationRequest + ?Sized>(
-    server_ctx: &ServerContextSlot,
-    req: &mut R,
-    bucket: &str,
+pub(crate) fn authorize_bucket_config_mutation<'a, R: AuthorizationRequest + ?Sized>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut R,
+    bucket: &'a str,
     action: Action,
-) -> S3Result<()> {
-    req_info_mut(req)?.bucket = Some(bucket.to_owned());
-    let snapshot = load_bucket_config_mutation_snapshot(server_ctx, req, bucket).await;
-    authorize_request(req, action).await?;
-    req.install_bucket_config_mutation(snapshot?);
-    Ok(())
+) -> futures::future::BoxFuture<'a, S3Result<()>> {
+    authorize_bucket_config_mutation_erased(server_ctx, req.as_dyn_mut(), bucket, action)
+}
+
+fn authorize_bucket_config_mutation_erased<'a>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut dyn AuthorizationRequest,
+    bucket: &'a str,
+    action: Action,
+) -> futures::future::BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        req_info_mut(req)?.bucket = Some(bucket.to_owned());
+        let snapshot = load_bucket_config_mutation_snapshot(server_ctx, req, bucket).await;
+        authorize_request(req, action).await?;
+        req.install_bucket_config_mutation(snapshot?);
+        Ok(())
+    })
 }
 
 /// Authorizes tag deletion under the IAM repair scope for unreadable stored tags.
-pub(crate) async fn authorize_bucket_tag_deletion<R: AuthorizationRequest + ?Sized>(
-    server_ctx: &ServerContextSlot,
-    req: &mut R,
-    bucket: &str,
-) -> S3Result<()> {
-    rustfs_iam::sys::with_bucket_tag_deletion(authorize_bucket_config_mutation(
+pub(crate) fn authorize_bucket_tag_deletion<'a, R: AuthorizationRequest + ?Sized>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut R,
+    bucket: &'a str,
+) -> futures::future::BoxFuture<'a, S3Result<()>> {
+    authorize_bucket_tag_deletion_erased(server_ctx, req.as_dyn_mut(), bucket)
+}
+
+fn authorize_bucket_tag_deletion_erased<'a>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut dyn AuthorizationRequest,
+    bucket: &'a str,
+) -> futures::future::BoxFuture<'a, S3Result<()>> {
+    Box::pin(rustfs_iam::sys::with_bucket_tag_deletion(authorize_bucket_config_mutation_erased(
         server_ctx,
         req,
         bucket,
         Action::S3Action(S3Action::PutBucketTaggingAction),
-    ))
-    .await
+    )))
 }
 
 /// Returns true when the owner (root or parent=root credentials) may bypass bucket policy
@@ -345,13 +371,23 @@ pub(crate) async fn authorize_write_etag_condition<R: AuthorizationRequest + ?Si
     Ok(())
 }
 
-pub(crate) async fn authorize_request_with_location_constraint<R: AuthorizationRequest + ?Sized>(
-    req: &mut R,
+pub(crate) fn authorize_request_with_location_constraint<'a, R: AuthorizationRequest + ?Sized>(
+    req: &'a mut R,
     action: Action,
     location_constraint: Option<String>,
-) -> S3Result<()> {
-    let internal_object_authorization = req.internal_object_authorization();
-    authorize_request_core(req, action, location_constraint, internal_object_authorization).await
+) -> futures::future::BoxFuture<'a, S3Result<()>> {
+    authorize_request_with_location_constraint_erased(req.as_dyn_mut(), action, location_constraint)
+}
+
+fn authorize_request_with_location_constraint_erased<'a>(
+    req: &'a mut dyn AuthorizationRequest,
+    action: Action,
+    location_constraint: Option<String>,
+) -> futures::future::BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let internal_object_authorization = req.internal_object_authorization();
+        authorize_request_core(req, action, location_constraint, internal_object_authorization).await
+    })
 }
 
 /// The policy decision shared by every request edge. `internal_object_authorization`
@@ -372,7 +408,7 @@ pub(crate) async fn authorize_request_core<R: AuthorizationRequest + ?Sized>(
         return Ok(());
     }
     let facts = policy_request_facts(req, action, location_constraint.as_deref())?;
-    authorize_request_with_facts(req, &facts, internal_object_authorization).await
+    authorize_request_with_facts(req.as_dyn_mut(), &facts, internal_object_authorization).await
 }
 
 /// Checks whether a root/owner object read, multipart, or staged-part action can be decided
@@ -460,16 +496,26 @@ async fn try_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(req: &R) -> 
 
 /// Checks whether a caller may learn that the current object is absent. Only called
 /// on a terminal read error, after the original object authorization succeeded.
-pub(crate) async fn authorize_missing_object_disclosure<R: AuthorizationRequest + ?Sized>(req: &mut R) -> S3Result<()> {
-    let info = req_info_mut(req)?;
-    info.object = None;
-    info.version_id = None;
-    info.suppress_denial_log = true;
-    info.suppress_denial_audit = true;
-    let mut facts = policy_request_facts(req, Action::S3Action(S3Action::ListBucketAction), None)?;
-    // The caller made an object read. Only actual listings supply prefix, delimiter and max-keys.
-    facts.clear_list_query();
-    authorize_request_with_facts(req, &facts, false).await
+pub(crate) fn authorize_missing_object_disclosure<'a, R: AuthorizationRequest + ?Sized>(
+    req: &'a mut R,
+) -> futures::future::BoxFuture<'a, S3Result<()>> {
+    authorize_missing_object_disclosure_erased(req.as_dyn_mut())
+}
+
+fn authorize_missing_object_disclosure_erased<'a>(
+    req: &'a mut dyn AuthorizationRequest,
+) -> futures::future::BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let info = req_info_mut(req)?;
+        info.object = None;
+        info.version_id = None;
+        info.suppress_denial_log = true;
+        info.suppress_denial_audit = true;
+        let mut facts = policy_request_facts(req, Action::S3Action(S3Action::ListBucketAction), None)?;
+        // The caller made an object read. Only actual listings supply prefix, delimiter and max-keys.
+        facts.clear_list_query();
+        authorize_request_with_facts(req, &facts, false).await
+    })
 }
 
 fn policy_request_facts<R: AuthorizationRequest + ?Sized>(
@@ -518,299 +564,137 @@ async fn is_allowed_by_bucket_policy(
     cached.as_mut().expect("loaded above").is_allowed(store, args).await
 }
 
-async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
-    req: &mut R,
-    facts: &AuthzFacts,
+fn authorize_request_with_facts<'a>(
+    req: &'a mut dyn AuthorizationRequest,
+    facts: &'a AuthzFacts,
     internal_object_authorization: bool,
-) -> S3Result<()> {
-    let action = facts.action();
-    let req_info = req.req_info().ok_or_else(missing_req_info_error)?;
-    let cred = req_info.cred.clone();
-    let is_owner = req_info.is_owner;
-    let bucket = req_info.bucket.clone().unwrap_or_default();
-    let object = req_info.object.clone().unwrap_or_default();
-    let version_id = req_info.version_id.clone();
-    let quiet_denial = req_info.suppress_denial_log;
-    let suppress_denial_audit = req_info.suppress_denial_audit;
-    let denial = DenialContext {
-        quiet: quiet_denial,
-        suppress_audit: suppress_denial_audit,
-        auditor: DenialAuditor::global(),
-        bucket: bucket.as_str(),
-        object: object.as_str(),
-        version_id: version_id.as_deref(),
-        account: cred.as_ref().map(|c| c.access_key.as_str()),
-        is_owner,
-    };
-
-    // Reserved system buckets hold IAM, configuration, and bucket metadata and are never an S3
-    // resource, even for the owner. Callers that derive the bucket outside the gateway path parser
-    // (admin routes, alternate protocols) reach this gate directly, where wildcard resource
-    // policies (`arn:aws:s3:::*`) would otherwise match them.
-    if is_reserved_meta_bucket(bucket.as_str()) {
-        return Err(denial.deny(req, "reserved_bucket", action));
-    }
-
-    if crate::storage::storage_api::managed::BucketMetadata::is_canonical_vector_storage_bucket_id(bucket.as_str()) {
-        return Err(denial.deny(req, "managed_bucket_requires_managed_access", action));
-    }
-
-    let store = request_object_store(req)?;
-
-    if let Some(cred) = &cred {
-        let iam_store = request_iam_store(req)?;
-
-        let root_access_key = root_access_key();
-        let principal = request_principal(req, cred, &root_access_key).with_owner(is_owner);
-        let mut conditions = authorization_conditions_with_internal(req, &principal, facts, internal_object_authorization)?;
-
-        let action_args = build_args(&principal, facts, &conditions);
-        let prepared = iam_store.prepare_auth(&action_args).await;
-        let needs_tag_from_iam = prepared.needs_existing_object_tag;
-
-        let deny_accounts = bucket_policy_deny_accounts(cred);
-        let mut cached_bucket_policy: Option<LoadedBucketPolicy> = None;
-        let bucket_tag_hint = if !bucket.is_empty() && !object.is_empty() {
-            let (hint, loaded) = load_bucket_policy_and_tag_hint(store.as_ref(), bucket.as_str(), action).await;
-            cached_bucket_policy = Some(loaded);
-            Some(hint)
-        } else {
-            None
+) -> futures::future::BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let action = facts.action();
+        let req_info = req.req_info().ok_or_else(missing_req_info_error)?;
+        let cred = req_info.cred.clone();
+        let is_owner = req_info.is_owner;
+        let bucket = req_info.bucket.clone().unwrap_or_default();
+        let object = req_info.object.clone().unwrap_or_default();
+        let version_id = req_info.version_id.clone();
+        let quiet_denial = req_info.suppress_denial_log;
+        let suppress_denial_audit = req_info.suppress_denial_audit;
+        let denial = DenialContext {
+            quiet: quiet_denial,
+            suppress_audit: suppress_denial_audit,
+            auditor: DenialAuditor::global(),
+            bucket: bucket.as_str(),
+            object: object.as_str(),
+            version_id: version_id.as_deref(),
+            account: cred.as_ref().map(|c| c.access_key.as_str()),
+            is_owner,
         };
-        let mut needs_tag_from_bucket = false;
-        if let Some(hint) = bucket_tag_hint.as_ref() {
-            // Check the same accounts as the explicit-Deny gate below so a tag-conditioned Deny
-            // naming the parent user loads object tags before evaluation.
-            for &account in &deny_accounts {
-                let bucket_args = BucketPolicyArgs {
-                    bucket: bucket.as_str(),
-                    action,
-                    is_owner,
-                    account,
-                    groups: &cred.groups,
-                    conditions: &conditions,
-                    object: object.as_str(),
-                };
-                if bucket_policy_needs_existing_object_tag_from_hint(hint, &bucket_args).await {
-                    needs_tag_from_bucket = true;
-                    break;
-                }
-            }
+
+        // Reserved system buckets hold IAM, configuration, and bucket metadata and are never an S3
+        // resource, even for the owner. Callers that derive the bucket outside the gateway path parser
+        // (admin routes, alternate protocols) reach this gate directly, where wildcard resource
+        // policies (`arn:aws:s3:::*`) would otherwise match them.
+        if is_reserved_meta_bucket(bucket.as_str()) {
+            return Err(denial.deny(req, "reserved_bucket", action));
         }
 
-        let needs_tag = needs_tag_from_iam || needs_tag_from_bucket;
-        if needs_tag {
-            tracing::debug!(
-                event = EVENT_OBJECT_TAG_AUTHORIZATION,
-                component = LOG_COMPONENT_ACCESS,
-                subsystem = LOG_SUBSYSTEM_AUTHORIZATION,
-                anonymous = false,
-                bucket = %bucket,
-                ?action,
-                needs_tag_from_iam,
-                needs_tag_from_bucket,
-                "Object tag authorization conditions required"
-            );
+        if crate::storage::storage_api::managed::BucketMetadata::is_canonical_vector_storage_bucket_id(bucket.as_str()) {
+            return Err(denial.deny(req, "managed_bucket_requires_managed_access", action));
         }
-        maybe_merge_object_tag_conditions(
-            req,
-            action,
-            bucket.as_str(),
-            object.as_str(),
-            version_id.as_deref(),
-            &mut conditions,
-            needs_tag,
-        )
-        .await?;
-        let bucket_name = bucket.as_str();
 
-        let check_explicit_iam_deny = prepared.combined_policy_for_view().is_some();
+        let store = request_object_store(req)?;
 
-        let probe_bucket_policy = if req.permission_probe() && !bucket.is_empty() {
-            if cached_bucket_policy.is_none() {
-                cached_bucket_policy = Some(LoadedBucketPolicy::load(store.as_ref(), &bucket).await);
-            }
-            match cached_bucket_policy.as_ref().expect("loaded above") {
-                LoadedBucketPolicy::Present(policy) => Some(policy.clone()),
-                LoadedBucketPolicy::Missing => None,
-                LoadedBucketPolicy::Error(Some(error)) if is_err_bucket_not_found(error) => None,
-                LoadedBucketPolicy::Error(_) => {
-                    return Err(rustfs_s3_types::s3_error!(NotImplemented, "permission query is unavailable"));
-                }
-            }
-        } else {
-            None
-        };
-        if req.permission_probe() {
-            use rustfs_policy::policy::probe::{PROBE_EXISTING_TAGS_RESOLVED, bucket_policy_probe_decision};
-            if needs_tag {
-                conditions.insert(PROBE_EXISTING_TAGS_RESOLVED.to_owned(), vec!["true".to_owned()]);
-            }
-            let args = build_args(&principal, facts, &conditions);
-            let bucket_args = BucketPolicyArgs {
-                bucket: bucket.as_str(),
-                action,
-                is_owner,
-                account: &cred.access_key,
-                groups: &cred.groups,
-                conditions: &conditions,
-                object: object.as_str(),
-            };
-            let guard = if owner_can_bypass_policy_deny(is_owner, &action) {
-                Some(true)
-            } else if let Some(policy) = &probe_bucket_policy {
-                let mut combined = Some(true);
-                for &account in &deny_accounts {
-                    match bucket_policy_probe_decision(
-                        policy,
-                        &BucketPolicyArgs {
-                            is_owner: true,
-                            account,
-                            ..bucket_args.clone()
-                        },
-                    )
-                    .await
-                    {
-                        Some(false) => {
-                            combined = Some(false);
-                            break;
-                        }
-                        None => combined = None,
-                        Some(true) => {}
-                    }
-                }
-                combined
+        if let Some(cred) = &cred {
+            let iam_store = request_iam_store(req)?;
+
+            let root_access_key = root_access_key();
+            let principal = request_principal(req, cred, &root_access_key).with_owner(is_owner);
+            let mut conditions = authorization_conditions_with_internal(req, &principal, facts, internal_object_authorization)?;
+
+            let action_args = build_args(&principal, facts, &conditions);
+            let prepared = iam_store.prepare_auth(&action_args).await;
+            let needs_tag_from_iam = prepared.needs_existing_object_tag;
+
+            let deny_accounts = bucket_policy_deny_accounts(cred);
+            let mut cached_bucket_policy: Option<LoadedBucketPolicy> = None;
+            let bucket_tag_hint = if !bucket.is_empty() && !object.is_empty() {
+                let (hint, loaded) = load_bucket_policy_and_tag_hint(store.as_ref(), bucket.as_str(), action).await;
+                cached_bucket_policy = Some(loaded);
+                Some(hint)
             } else {
-                Some(true)
+                None
             };
-            if guard.is_none() {
-                return Err(rustfs_s3_types::s3_error!(NotImplemented, "permission query lacks operation facts"));
-            }
-            if guard != Some(false) && prepared.has_unknown_probe_conditions(&args).await {
-                let fallback = if let Some(policy) = &probe_bucket_policy {
-                    bucket_policy_probe_decision(policy, &bucket_args).await
-                } else {
-                    Some(is_owner)
-                };
-                let iam_deny_known_absent = if check_explicit_iam_deny {
-                    let mut deny_args = args.clone();
-                    deny_args.deny_only = true;
-                    prepared.probe_decision(&deny_args).await == Some(true)
-                } else {
-                    true
-                };
-                if !prepared.permits_bucket_policy_probe_fallback() || fallback != Some(true) || !iam_deny_known_absent {
-                    return Err(rustfs_s3_types::s3_error!(NotImplemented, "permission query lacks operation facts"));
-                }
-            }
-        }
-
-        // Per AWS S3: root can always perform GetBucketPolicy, PutBucketPolicy, DeleteBucketPolicy
-        // even if bucket policy explicitly denies. Other actions (ListBucket, GetObject, etc.) are
-        // subject to bucket policy Deny for root as well. See: repost.aws/knowledge-center/s3-accidentally-denied-access
-        // Here "owner" means root or credentials whose parent_user is root (e.g. Console admin via STS).
-        let owner_can_bypass_deny = owner_can_bypass_policy_deny(is_owner, &action);
-        if !bucket_name.is_empty() && !owner_can_bypass_deny {
-            // A bucket-policy Deny naming a user also binds their STS sessions and service accounts.
-            for &account in &deny_accounts {
-                if !is_allowed_by_bucket_policy(
-                    store.as_ref(),
-                    &mut cached_bucket_policy,
-                    &BucketPolicyArgs {
-                        bucket: bucket_name,
+            let mut needs_tag_from_bucket = false;
+            if let Some(hint) = bucket_tag_hint.as_ref() {
+                // Check the same accounts as the explicit-Deny gate below so a tag-conditioned Deny
+                // naming the parent user loads object tags before evaluation.
+                for &account in &deny_accounts {
+                    let bucket_args = BucketPolicyArgs {
+                        bucket: bucket.as_str(),
                         action,
-                        // Early explicit-deny gate for bucket policy: use owner short-circuit path so
-                        // deny statements are enforced before IAM/bucket allow fallback evaluation.
-                        is_owner: true,
+                        is_owner,
                         account,
                         groups: &cred.groups,
                         conditions: &conditions,
                         object: object.as_str(),
-                    },
-                )
-                .await
-                .map_err(ApiError::from)?
-                {
-                    return Err(denial.deny(req, "bucket_policy_explicit_deny", action));
+                    };
+                    if bucket_policy_needs_existing_object_tag_from_hint(hint, &bucket_args).await {
+                        needs_tag_from_bucket = true;
+                        break;
+                    }
                 }
             }
-        }
 
-        let probe_evaluation_conditions = if req.permission_probe() {
-            use rustfs_policy::policy::probe::{
-                PROBE_COPY_SOURCE_KNOWN, PROBE_EXISTING_TAGS_RESOLVED, PROBE_IF_MATCH_KNOWN, PROBE_IF_NONE_MATCH_KNOWN,
-                PROBE_RETENTION_FACTS_KNOWN,
+            let needs_tag = needs_tag_from_iam || needs_tag_from_bucket;
+            if needs_tag {
+                tracing::debug!(
+                    event = EVENT_OBJECT_TAG_AUTHORIZATION,
+                    component = LOG_COMPONENT_ACCESS,
+                    subsystem = LOG_SUBSYSTEM_AUTHORIZATION,
+                    anonymous = false,
+                    bucket = %bucket,
+                    ?action,
+                    needs_tag_from_iam,
+                    needs_tag_from_bucket,
+                    "Object tag authorization conditions required"
+                );
+            }
+            maybe_merge_object_tag_conditions(
+                req,
+                action,
+                bucket.as_str(),
+                object.as_str(),
+                version_id.as_deref(),
+                &mut conditions,
+                needs_tag,
+            )
+            .await?;
+            let bucket_name = bucket.as_str();
+
+            let check_explicit_iam_deny = prepared.combined_policy_for_view().is_some();
+
+            let probe_bucket_policy = if req.permission_probe() && !bucket.is_empty() {
+                if cached_bucket_policy.is_none() {
+                    cached_bucket_policy = Some(LoadedBucketPolicy::load(store.as_ref(), &bucket).await);
+                }
+                match cached_bucket_policy.as_ref().expect("loaded above") {
+                    LoadedBucketPolicy::Present(policy) => Some(policy.clone()),
+                    LoadedBucketPolicy::Missing => None,
+                    LoadedBucketPolicy::Error(Some(error)) if is_err_bucket_not_found(error) => None,
+                    LoadedBucketPolicy::Error(_) => {
+                        return Err(rustfs_s3_types::s3_error!(NotImplemented, "permission query is unavailable"));
+                    }
+                }
+            } else {
+                None
             };
-            let mut values = conditions.clone();
-            let original_values = base_conditions(&principal, facts);
-            for marker in [
-                PROBE_EXISTING_TAGS_RESOLVED,
-                PROBE_RETENTION_FACTS_KNOWN,
-                PROBE_COPY_SOURCE_KNOWN,
-                PROBE_IF_MATCH_KNOWN,
-                PROBE_IF_NONE_MATCH_KNOWN,
-            ] {
-                values.remove(marker);
-                if let Some(value) = original_values.get(marker) {
-                    values.insert(marker.to_owned(), value.clone());
+            if req.permission_probe() {
+                use rustfs_policy::policy::probe::{PROBE_EXISTING_TAGS_RESOLVED, bucket_policy_probe_decision};
+                if needs_tag {
+                    conditions.insert(PROBE_EXISTING_TAGS_RESOLVED.to_owned(), vec!["true".to_owned()]);
                 }
-            }
-            Some(values)
-        } else {
-            None
-        };
-        let evaluation_conditions = probe_evaluation_conditions.as_ref().unwrap_or(&conditions);
-        let iam_allowed = {
-            let mut final_args = build_args(&principal, facts, evaluation_conditions);
-            let allowed = iam_store
-                .try_eval_prepared(&prepared, &final_args)
-                .await
-                .map_err(iam_authorization_error)?;
-            if !allowed && check_explicit_iam_deny {
-                // Only an implicit IAM denial may fall back to a bucket policy Allow.
-                final_args.deny_only = true;
-                if !iam_store
-                    .try_eval_prepared(&prepared, &final_args)
-                    .await
-                    .map_err(iam_authorization_error)?
-                {
-                    return Err(denial.deny(req, "iam_explicit_deny", action));
-                }
-            }
-            allowed
-        };
-
-        if iam_allowed {
-            if !internal_object_authorization && req.evaluates_table_data_plane() {
-                authorize_table_data_plane_if_needed(
-                    req,
-                    action,
-                    bucket.as_str(),
-                    object.as_str(),
-                    cred,
-                    is_owner,
-                    TablePermissionConditions {
-                        evaluation: evaluation_conditions,
-                        probe: Some(&conditions),
-                    },
-                )
-                .await?;
-            }
-            return Ok(());
-        }
-
-        if action == Action::S3Action(S3Action::ListAllMyBucketsAction) {
-            denial.log("iam_implicit_deny", action);
-            return Err(ApiError::access_denied().into());
-        }
-
-        if req.permission_probe()
-            && let Some(policy) = &probe_bucket_policy
-        {
-            use rustfs_policy::policy::probe::bucket_policy_probe_decision;
-            if bucket_policy_probe_decision(
-                policy,
-                &BucketPolicyArgs {
+                let args = build_args(&principal, facts, &conditions);
+                let bucket_args = BucketPolicyArgs {
                     bucket: bucket.as_str(),
                     action,
                     is_owner,
@@ -818,178 +702,342 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
                     groups: &cred.groups,
                     conditions: &conditions,
                     object: object.as_str(),
-                },
-            )
-            .await
-            .is_none()
-            {
-                return Err(rustfs_s3_types::s3_error!(NotImplemented, "permission query lacks operation facts"));
+                };
+                let guard = if owner_can_bypass_policy_deny(is_owner, &action) {
+                    Some(true)
+                } else if let Some(policy) = &probe_bucket_policy {
+                    let mut combined = Some(true);
+                    for &account in &deny_accounts {
+                        match bucket_policy_probe_decision(
+                            policy,
+                            &BucketPolicyArgs {
+                                is_owner: true,
+                                account,
+                                ..bucket_args.clone()
+                            },
+                        )
+                        .await
+                        {
+                            Some(false) => {
+                                combined = Some(false);
+                                break;
+                            }
+                            None => combined = None,
+                            Some(true) => {}
+                        }
+                    }
+                    combined
+                } else {
+                    Some(true)
+                };
+                if guard.is_none() {
+                    return Err(rustfs_s3_types::s3_error!(NotImplemented, "permission query lacks operation facts"));
+                }
+                if guard != Some(false) && prepared.has_unknown_probe_conditions(&args).await {
+                    let fallback = if let Some(policy) = &probe_bucket_policy {
+                        bucket_policy_probe_decision(policy, &bucket_args).await
+                    } else {
+                        Some(is_owner)
+                    };
+                    let iam_deny_known_absent = if check_explicit_iam_deny {
+                        let mut deny_args = args.clone();
+                        deny_args.deny_only = true;
+                        prepared.probe_decision(&deny_args).await == Some(true)
+                    } else {
+                        true
+                    };
+                    if !prepared.permits_bucket_policy_probe_fallback() || fallback != Some(true) || !iam_deny_known_absent {
+                        return Err(rustfs_s3_types::s3_error!(NotImplemented, "permission query lacks operation facts"));
+                    }
+                }
             }
-        }
 
-        let policy_allowed_fallback = is_allowed_by_bucket_policy(
-            store.as_ref(),
-            &mut cached_bucket_policy,
-            &BucketPolicyArgs {
-                bucket: bucket.as_str(),
-                action,
-                is_owner,
-                account: &cred.access_key,
-                groups: &cred.groups,
-                conditions: evaluation_conditions,
-                object: object.as_str(),
-            },
-        )
-        .await
-        .map_err(ApiError::from)?;
+            // Per AWS S3: root can always perform GetBucketPolicy, PutBucketPolicy, DeleteBucketPolicy
+            // even if bucket policy explicitly denies. Other actions (ListBucket, GetObject, etc.) are
+            // subject to bucket policy Deny for root as well. See: repost.aws/knowledge-center/s3-accidentally-denied-access
+            // Here "owner" means root or credentials whose parent_user is root (e.g. Console admin via STS).
+            let owner_can_bypass_deny = owner_can_bypass_policy_deny(is_owner, &action);
+            if !bucket_name.is_empty() && !owner_can_bypass_deny {
+                // A bucket-policy Deny naming a user also binds their STS sessions and service accounts.
+                for &account in &deny_accounts {
+                    if !is_allowed_by_bucket_policy(
+                        store.as_ref(),
+                        &mut cached_bucket_policy,
+                        &BucketPolicyArgs {
+                            bucket: bucket_name,
+                            action,
+                            // Early explicit-deny gate for bucket policy: use owner short-circuit path so
+                            // deny statements are enforced before IAM/bucket allow fallback evaluation.
+                            is_owner: true,
+                            account,
+                            groups: &cred.groups,
+                            conditions: &conditions,
+                            object: object.as_str(),
+                        },
+                    )
+                    .await
+                    .map_err(ApiError::from)?
+                    {
+                        return Err(denial.deny(req, "bucket_policy_explicit_deny", action));
+                    }
+                }
+            }
 
-        if policy_allowed_fallback {
-            if !internal_object_authorization && req.evaluates_table_data_plane() {
-                authorize_table_data_plane_if_needed(
-                    req,
-                    action,
-                    bucket.as_str(),
-                    object.as_str(),
-                    cred,
-                    is_owner,
-                    TablePermissionConditions {
-                        evaluation: evaluation_conditions,
-                        probe: Some(&conditions),
+            let probe_evaluation_conditions = if req.permission_probe() {
+                use rustfs_policy::policy::probe::{
+                    PROBE_COPY_SOURCE_KNOWN, PROBE_EXISTING_TAGS_RESOLVED, PROBE_IF_MATCH_KNOWN, PROBE_IF_NONE_MATCH_KNOWN,
+                    PROBE_RETENTION_FACTS_KNOWN,
+                };
+                let mut values = conditions.clone();
+                let original_values = base_conditions(&principal, facts);
+                for marker in [
+                    PROBE_EXISTING_TAGS_RESOLVED,
+                    PROBE_RETENTION_FACTS_KNOWN,
+                    PROBE_COPY_SOURCE_KNOWN,
+                    PROBE_IF_MATCH_KNOWN,
+                    PROBE_IF_NONE_MATCH_KNOWN,
+                ] {
+                    values.remove(marker);
+                    if let Some(value) = original_values.get(marker) {
+                        values.insert(marker.to_owned(), value.clone());
+                    }
+                }
+                Some(values)
+            } else {
+                None
+            };
+            let evaluation_conditions = probe_evaluation_conditions.as_ref().unwrap_or(&conditions);
+            let iam_allowed = {
+                let mut final_args = build_args(&principal, facts, evaluation_conditions);
+                let allowed = iam_store
+                    .try_eval_prepared(&prepared, &final_args)
+                    .await
+                    .map_err(iam_authorization_error)?;
+                if !allowed && check_explicit_iam_deny {
+                    // Only an implicit IAM denial may fall back to a bucket policy Allow.
+                    final_args.deny_only = true;
+                    if !iam_store
+                        .try_eval_prepared(&prepared, &final_args)
+                        .await
+                        .map_err(iam_authorization_error)?
+                    {
+                        return Err(denial.deny(req, "iam_explicit_deny", action));
+                    }
+                }
+                allowed
+            };
+
+            if iam_allowed {
+                if !internal_object_authorization && req.evaluates_table_data_plane() {
+                    authorize_table_data_plane_if_needed(
+                        req,
+                        action,
+                        bucket.as_str(),
+                        object.as_str(),
+                        cred,
+                        is_owner,
+                        TablePermissionConditions {
+                            evaluation: evaluation_conditions,
+                            probe: Some(&conditions),
+                        },
+                    )
+                    .await?;
+                }
+                return Ok(());
+            }
+
+            if action == Action::S3Action(S3Action::ListAllMyBucketsAction) {
+                denial.log("iam_implicit_deny", action);
+                return Err(ApiError::access_denied().into());
+            }
+
+            if req.permission_probe()
+                && let Some(policy) = &probe_bucket_policy
+            {
+                use rustfs_policy::policy::probe::bucket_policy_probe_decision;
+                if bucket_policy_probe_decision(
+                    policy,
+                    &BucketPolicyArgs {
+                        bucket: bucket.as_str(),
+                        action,
+                        is_owner,
+                        account: &cred.access_key,
+                        groups: &cred.groups,
+                        conditions: &conditions,
+                        object: object.as_str(),
                     },
                 )
-                .await?;
+                .await
+                .is_none()
+                {
+                    return Err(rustfs_s3_types::s3_error!(NotImplemented, "permission query lacks operation facts"));
+                }
             }
-            return Ok(());
-        }
-    } else {
-        let default_cred = rustfs_credentials::Credentials::default();
-        let root_access_key = root_access_key();
-        let principal = request_principal(req, &default_cred, &root_access_key);
-        let mut conditions = authorization_conditions_with_internal(req, &principal, facts, internal_object_authorization)?;
 
-        let no_groups: Option<Vec<String>> = None;
-        let mut cached_bucket_policy: Option<LoadedBucketPolicy> = None;
-        let bucket_tag_hint = if !bucket.is_empty() && !object.is_empty() {
-            let (hint, loaded) = load_bucket_policy_and_tag_hint(store.as_ref(), bucket.as_str(), action).await;
-            cached_bucket_policy = Some(loaded);
-            Some(hint)
-        } else {
-            None
-        };
-        let needs_tag_from_bucket = if let Some(hint) = bucket_tag_hint.as_ref() {
-            let bucket_args = BucketPolicyArgs {
-                bucket: bucket.as_str(),
-                action,
-                is_owner: false,
-                account: "",
-                groups: &no_groups,
-                conditions: &conditions,
-                object: object.as_str(),
-            };
-            bucket_policy_needs_existing_object_tag_from_hint(hint, &bucket_args).await
-        } else {
-            false
-        };
-        if needs_tag_from_bucket {
-            tracing::debug!(
-                event = EVENT_OBJECT_TAG_AUTHORIZATION,
-                component = LOG_COMPONENT_ACCESS,
-                subsystem = LOG_SUBSYSTEM_AUTHORIZATION,
-                anonymous = true,
-                bucket = %bucket,
-                ?action,
-                "Object tag authorization conditions required"
-            );
-        }
-        maybe_merge_object_tag_conditions(
-            req,
-            action,
-            bucket.as_str(),
-            object.as_str(),
-            version_id.as_deref(),
-            &mut conditions,
-            needs_tag_from_bucket,
-        )
-        .await?;
-        let bucket_name = bucket.as_str();
-
-        if !bucket_name.is_empty()
-            && !is_allowed_by_bucket_policy(
-                store.as_ref(),
-                &mut cached_bucket_policy,
-                &BucketPolicyArgs {
-                    bucket: bucket_name,
-                    action,
-                    // Early explicit-deny gate for bucket policy in anonymous path.
-                    is_owner: true,
-                    account: "",
-                    groups: &None,
-                    conditions: &conditions,
-                    object: object.as_str(),
-                },
-            )
-            .await
-            .map_err(ApiError::from)?
-        {
-            return Err(denial.deny(req, "bucket_policy_explicit_deny", action));
-        }
-
-        if action != Action::S3Action(S3Action::ListAllMyBucketsAction) {
-            let policy_allowed = is_allowed_by_bucket_policy(
+            let policy_allowed_fallback = is_allowed_by_bucket_policy(
                 store.as_ref(),
                 &mut cached_bucket_policy,
                 &BucketPolicyArgs {
                     bucket: bucket.as_str(),
                     action,
-                    is_owner: false,
-                    account: "",
-                    groups: &None,
-                    conditions: &conditions,
+                    is_owner,
+                    account: &cred.access_key,
+                    groups: &cred.groups,
+                    conditions: evaluation_conditions,
                     object: object.as_str(),
                 },
             )
             .await
             .map_err(ApiError::from)?;
 
-            // A bucket policy granting s3:ListBucket also covers listing versions.
-            // Keep this compatibility fallback inside the same public-access gate.
-            let policy_allowed = policy_allowed
-                || (action == Action::S3Action(S3Action::ListBucketVersionsAction)
-                    && is_allowed_by_bucket_policy(
-                        store.as_ref(),
-                        &mut cached_bucket_policy,
-                        &BucketPolicyArgs {
-                            bucket: bucket.as_str(),
-                            action: Action::S3Action(S3Action::ListBucketAction),
-                            is_owner: false,
-                            account: "",
-                            groups: &None,
-                            conditions: &conditions,
-                            object: "",
+            if policy_allowed_fallback {
+                if !internal_object_authorization && req.evaluates_table_data_plane() {
+                    authorize_table_data_plane_if_needed(
+                        req,
+                        action,
+                        bucket.as_str(),
+                        object.as_str(),
+                        cred,
+                        is_owner,
+                        TablePermissionConditions {
+                            evaluation: evaluation_conditions,
+                            probe: Some(&conditions),
                         },
                     )
-                    .await
-                    .map_err(ApiError::from)?);
-
-            if policy_allowed {
-                if req.evaluates_table_data_plane() {
-                    deny_anonymous_table_data_plane_if_needed(req, action, bucket.as_str(), object.as_str()).await?;
-                }
-                // RestrictPublicBuckets: when true, deny public access even if bucket policy allows it.
-                match store.restricts_public_bucket_access(bucket_name).await {
-                    Ok(true) => return Err(denial.deny(req, "restrict_public_buckets", action)),
-                    Ok(false) => {}
-                    Err(StorageError::ConfigNotFound) => {}
-                    Err(_) => {
-                        return Err(denial.deny(req, "public_access_block_unavailable", action));
-                    }
+                    .await?;
                 }
                 return Ok(());
             }
-        }
-    }
+        } else {
+            let default_cred = rustfs_credentials::Credentials::default();
+            let root_access_key = root_access_key();
+            let principal = request_principal(req, &default_cred, &root_access_key);
+            let mut conditions = authorization_conditions_with_internal(req, &principal, facts, internal_object_authorization)?;
 
-    Err(denial.deny(req, "no_policy_allows_action", action))
+            let no_groups: Option<Vec<String>> = None;
+            let mut cached_bucket_policy: Option<LoadedBucketPolicy> = None;
+            let bucket_tag_hint = if !bucket.is_empty() && !object.is_empty() {
+                let (hint, loaded) = load_bucket_policy_and_tag_hint(store.as_ref(), bucket.as_str(), action).await;
+                cached_bucket_policy = Some(loaded);
+                Some(hint)
+            } else {
+                None
+            };
+            let needs_tag_from_bucket = if let Some(hint) = bucket_tag_hint.as_ref() {
+                let bucket_args = BucketPolicyArgs {
+                    bucket: bucket.as_str(),
+                    action,
+                    is_owner: false,
+                    account: "",
+                    groups: &no_groups,
+                    conditions: &conditions,
+                    object: object.as_str(),
+                };
+                bucket_policy_needs_existing_object_tag_from_hint(hint, &bucket_args).await
+            } else {
+                false
+            };
+            if needs_tag_from_bucket {
+                tracing::debug!(
+                    event = EVENT_OBJECT_TAG_AUTHORIZATION,
+                    component = LOG_COMPONENT_ACCESS,
+                    subsystem = LOG_SUBSYSTEM_AUTHORIZATION,
+                    anonymous = true,
+                    bucket = %bucket,
+                    ?action,
+                    "Object tag authorization conditions required"
+                );
+            }
+            maybe_merge_object_tag_conditions(
+                req,
+                action,
+                bucket.as_str(),
+                object.as_str(),
+                version_id.as_deref(),
+                &mut conditions,
+                needs_tag_from_bucket,
+            )
+            .await?;
+            let bucket_name = bucket.as_str();
+
+            if !bucket_name.is_empty()
+                && !is_allowed_by_bucket_policy(
+                    store.as_ref(),
+                    &mut cached_bucket_policy,
+                    &BucketPolicyArgs {
+                        bucket: bucket_name,
+                        action,
+                        // Early explicit-deny gate for bucket policy in anonymous path.
+                        is_owner: true,
+                        account: "",
+                        groups: &None,
+                        conditions: &conditions,
+                        object: object.as_str(),
+                    },
+                )
+                .await
+                .map_err(ApiError::from)?
+            {
+                return Err(denial.deny(req, "bucket_policy_explicit_deny", action));
+            }
+
+            if action != Action::S3Action(S3Action::ListAllMyBucketsAction) {
+                let policy_allowed = is_allowed_by_bucket_policy(
+                    store.as_ref(),
+                    &mut cached_bucket_policy,
+                    &BucketPolicyArgs {
+                        bucket: bucket.as_str(),
+                        action,
+                        is_owner: false,
+                        account: "",
+                        groups: &None,
+                        conditions: &conditions,
+                        object: object.as_str(),
+                    },
+                )
+                .await
+                .map_err(ApiError::from)?;
+
+                // A bucket policy granting s3:ListBucket also covers listing versions.
+                // Keep this compatibility fallback inside the same public-access gate.
+                let policy_allowed = policy_allowed
+                    || (action == Action::S3Action(S3Action::ListBucketVersionsAction)
+                        && is_allowed_by_bucket_policy(
+                            store.as_ref(),
+                            &mut cached_bucket_policy,
+                            &BucketPolicyArgs {
+                                bucket: bucket.as_str(),
+                                action: Action::S3Action(S3Action::ListBucketAction),
+                                is_owner: false,
+                                account: "",
+                                groups: &None,
+                                conditions: &conditions,
+                                object: "",
+                            },
+                        )
+                        .await
+                        .map_err(ApiError::from)?);
+
+                if policy_allowed {
+                    if req.evaluates_table_data_plane() {
+                        deny_anonymous_table_data_plane_if_needed(req, action, bucket.as_str(), object.as_str()).await?;
+                    }
+                    // RestrictPublicBuckets: when true, deny public access even if bucket policy allows it.
+                    match store.restricts_public_bucket_access(bucket_name).await {
+                        Ok(true) => return Err(denial.deny(req, "restrict_public_buckets", action)),
+                        Ok(false) => {}
+                        Err(StorageError::ConfigNotFound) => {}
+                        Err(_) => {
+                            return Err(denial.deny(req, "public_access_block_unavailable", action));
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        Err(denial.deny(req, "no_policy_allows_action", action))
+    })
 }
 
 // Multipart parts are staged and become visible only after CompleteMultipartUpload,

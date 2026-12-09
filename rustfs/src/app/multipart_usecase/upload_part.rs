@@ -21,6 +21,7 @@ use crate::app::object::{BodyChunks, upload_frame_reader};
 use crate::app::storage_api::multipart_usecase::access::AuthorizationRequest;
 use crate::app::storage_api::multipart_usecase::contract::multipart::MultipartInfo;
 use crate::app::storage_api::multipart_usecase::contract::multipart::MultipartOwner;
+use futures::{FutureExt as _, future::BoxFuture};
 use http_body::Body as _;
 use rustfs_gateway_stream::Body;
 use rustfs_gateway_types::{RecordedUpload, resolve_upload_async};
@@ -42,26 +43,38 @@ impl RecordedUpload for PartUpload {
     }
 }
 
-async fn lookup_part_upload(store: &ECStore, bucket: &str, key: &str, id: &str, opts: &ObjectOptions) -> S3Result<MultipartInfo> {
-    let result = store.get_multipart_info(bucket, key, id, opts).await;
-    result.map_err(multipart_upload_api_error)
+fn lookup_part_upload<'a>(
+    store: &'a ECStore,
+    bucket: &'a str,
+    key: &'a str,
+    id: &'a str,
+    opts: &'a ObjectOptions,
+) -> BoxFuture<'a, S3Result<MultipartInfo>> {
+    async move {
+        let result = store.get_multipart_info(bucket, key, id, opts).await;
+        result.map_err(multipart_upload_api_error)
+    }
+    .boxed()
 }
 
-pub(super) async fn lookup_recorded_part_upload(
-    store: &ECStore,
-    bucket: &str,
-    key: &str,
-    id: &str,
-    opts: &ObjectOptions,
-) -> S3Result<Option<PartUpload>> {
-    let result = store.lookup_multipart_part_binding(bucket, key, id, opts).await;
-    #[cfg(test)]
-    let result = tests::observe_lookup(result);
-    match result.map_err(multipart_upload_api_error) {
-        Ok((info, owner)) => Ok(owner.map(|owner| PartUpload { owner, info })),
-        Err(error) if error.code() == &S3ErrorCode::NoSuchUpload => Ok(None),
-        Err(error) => Err(error),
+pub(super) fn lookup_recorded_part_upload<'a>(
+    store: &'a ECStore,
+    bucket: &'a str,
+    key: &'a str,
+    id: &'a str,
+    opts: &'a ObjectOptions,
+) -> BoxFuture<'a, S3Result<Option<PartUpload>>> {
+    async move {
+        let result = store.lookup_multipart_part_binding(bucket, key, id, opts).await;
+        #[cfg(test)]
+        let result = tests::observe_lookup(result);
+        match result.map_err(multipart_upload_api_error) {
+            Ok((info, owner)) => Ok(owner.map(|owner| PartUpload { owner, info })),
+            Err(error) if error.code() == &S3ErrorCode::NoSuchUpload => Ok(None),
+            Err(error) => Err(error),
+        }
     }
+    .boxed()
 }
 
 enum UploadPartChecksumStage<'a> {
@@ -179,457 +192,472 @@ fn normalize_presigned_part_checksums(req: &mut RequestEnvelope, input: &mut Upl
 
 impl DefaultMultipartUsecase {
     /// Records the gateway audit. The protocol client records its own projected response.
-    pub(crate) async fn execute_upload_part_with_audit(
-        &self,
+    pub(crate) fn execute_upload_part_with_audit<'a>(
+        &'a self,
         envelope: RequestEnvelope,
         input: UploadPartWriteInput,
-    ) -> S3Result<UploadPartWriteOutput> {
+    ) -> BoxFuture<'a, S3Result<UploadPartWriteOutput>> {
         RequestEnvelope::audit_only_operation(envelope, S3Operation::UploadPart, http::StatusCode::OK, |envelope| {
             self.execute_upload_part_owned(envelope, input)
         })
-        .await
+        .boxed()
     }
 
-    #[instrument(name = "execute_upload_part", level = "debug", skip(self, req, input))]
-    #[hotpath::measure(impl_type = "MultipartUsecase")]
-    pub(crate) async fn execute_upload_part_owned(
-        &self,
+    pub(crate) fn execute_upload_part_owned<'a>(
+        &'a self,
         req: RequestEnvelope,
         input: UploadPartWriteInput,
-    ) -> S3Result<UploadPartWriteOutput> {
-        self.execute_upload_part_with_origin(req, input, MultipartOrigin::Request)
-            .await
-            .map(|(output, _)| output)
+    ) -> BoxFuture<'a, S3Result<UploadPartWriteOutput>> {
+        #[hotpath::measure(impl_type = "MultipartUsecase")]
+        async fn execute_upload_part_owned(
+            usecase: &DefaultMultipartUsecase,
+            req: RequestEnvelope,
+            input: UploadPartWriteInput,
+        ) -> S3Result<UploadPartWriteOutput> {
+            usecase
+                .execute_upload_part_with_origin(req, input, MultipartOrigin::Request)
+                .await
+                .map(|(output, _)| output)
+        }
+
+        tracing::Instrument::instrument(
+            async move { execute_upload_part_owned(self, req, input).await },
+            tracing::debug_span!("execute_upload_part"),
+        )
+        .boxed()
     }
 
-    pub(crate) async fn execute_upload_part_with_origin(
-        &self,
+    pub(crate) fn execute_upload_part_with_origin<'a>(
+        &'a self,
         req: RequestEnvelope,
         input: UploadPartWriteInput,
         mut origin: MultipartOrigin,
-    ) -> S3Result<(UploadPartWriteOutput, CompletePart)> {
+    ) -> BoxFuture<'a, S3Result<(UploadPartWriteOutput, CompletePart)>> {
         if origin.is_managed() {
             let owner = self.clone();
             return run_owned_mutation(async move {
                 let helper = origin.take_completion();
-                let result = (Box::pin(owner.execute_upload_part_with_origin_inner(req, input, origin))
-                    as futures::future::BoxFuture<'_, _>)
-                    .await;
+                let result = owner.execute_upload_part_with_origin_inner(req, input, origin).await;
                 if let Some(helper) = helper {
                     let _ = helper.complete_owned(&result, http::StatusCode::OK, &HeaderMap::new());
                 }
                 result
             })
-            .await;
+            .boxed();
         }
-        (Box::pin(self.execute_upload_part_with_origin_inner(req, input, origin)) as futures::future::BoxFuture<'_, _>).await
+        self.execute_upload_part_with_origin_inner(req, input, origin)
     }
 
-    async fn execute_upload_part_with_origin_inner(
-        &self,
+    fn execute_upload_part_with_origin_inner<'a>(
+        &'a self,
         mut req: RequestEnvelope,
         mut input: UploadPartWriteInput,
         origin: MultipartOrigin,
-    ) -> S3Result<(UploadPartWriteOutput, CompletePart)> {
-        if origin.is_managed() {
-            req.headers_mut().clear();
-        } else {
-            reject_presigned_multipart_max_total_object_size_for_other_operation(
-                req.headers(),
-                req.uri().query(),
-                req.verified_sigv4().is_some(),
-            )?;
-            reject_presigned_put_max_content_length_for_other_operation(
-                req.headers(),
-                req.uri().query(),
-                req.verified_presigned().is_some(),
-            )?;
-            normalize_presigned_part_checksums(&mut req, &mut input)?;
-        }
-        let (bucket, key) = input.target.resource();
-        let mut opts = ObjectOptions::default();
-        origin.apply_bucket_guard(&req, bucket, &mut opts)?;
-        let part_principal = origin.principal(&req);
-        let UploadPartWriteInput {
-            body,
-            frame_trailers,
-            trailing_headers,
-            part_number,
-            content_length,
-            sse_customer_algorithm,
-            sse_customer_key,
-            sse_customer_key_md5,
-            ..
-        } = input;
-
-        let part_id = parse_upload_part_number(part_number)?;
-
-        if !origin.is_managed() {
-            reject_veeam_sosapi_mutation(|| self.object_store(), bucket, key).await?;
-            validate_table_catalog_object_mutation(bucket, key).await?;
-        }
-
-        // cuObject S3-over-RDMA UploadPart: an empty HTTP body plus
-        // `x-amz-rdma-token` means the part bytes are read from the client's
-        // registered buffer (see `object::cuobject::rdma_put_body`).
-        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
-        let (body, content_length, rdma_put) = match crate::app::object::cuobject::rdma_token_for_request(req.headers()) {
-            Some(token) if content_length.unwrap_or(0) == 0 => {
-                let (body, total) = crate::app::object::cuobject::rdma_put_body(bucket, key, &token)?;
-                let total = i64::try_from(total).map_err(|_| S3Error::new(S3ErrorCode::EntityTooLarge))?;
-                (Some(body), Some(total), Some(total))
+    ) -> BoxFuture<'a, S3Result<(UploadPartWriteOutput, CompletePart)>> {
+        async move {
+            if origin.is_managed() {
+                req.headers_mut().clear();
+            } else {
+                reject_presigned_multipart_max_total_object_size_for_other_operation(
+                    req.headers(),
+                    req.uri().query(),
+                    req.verified_sigv4().is_some(),
+                )?;
+                reject_presigned_put_max_content_length_for_other_operation(
+                    req.headers(),
+                    req.uri().query(),
+                    req.verified_presigned().is_some(),
+                )?;
+                normalize_presigned_part_checksums(&mut req, &mut input)?;
             }
-            _ => (body, content_length, None),
-        };
-        #[cfg(not(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux")))]
-        let rdma_put: Option<i64> = None;
-        let size = resolve_upload_part_size(content_length, body.as_ref())?;
-        if let Some(size) = size {
-            reject_oversize_single_upload(size)?;
-        }
-        let body_stream = body.ok_or_else(|| s3_error!(IncompleteBody))?;
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
-        let record_s3_metrics = !origin.is_managed();
-        let multipart_info_started = record_s3_metrics.then(rustfs_io_metrics::put_stage_timer).flatten();
-        let (upload_id, fi) = match &input.target {
-            UploadPartTarget::Legacy { upload_id, .. } => {
-                let info = lookup_part_upload(&store, bucket, key, upload_id, &opts).await?;
-                (upload_id.clone(), info)
+            let (bucket, key) = input.target.resource();
+            let mut opts = ObjectOptions::default();
+            origin.apply_bucket_guard(&req, bucket, &mut opts)?;
+            let part_principal = origin.principal(&req);
+            let UploadPartWriteInput {
+                body,
+                frame_trailers,
+                trailing_headers,
+                part_number,
+                content_length,
+                sse_customer_algorithm,
+                sse_customer_key,
+                sse_customer_key_md5,
+                ..
+            } = input;
+
+            let part_id = parse_upload_part_number(part_number)?;
+
+            if !origin.is_managed() {
+                reject_veeam_sosapi_mutation(|| self.object_store(), bucket, key).await?;
+                validate_table_catalog_object_mutation(bucket, key).await?;
             }
-            UploadPartTarget::Gateway {
-                bucket: bucket_name,
-                key: object_key,
-                upload_id,
-            } => {
-                let lookup_store = &store;
-                let lookup_opts = &opts;
-                let (id, upload) = resolve_upload_async(upload_id, bucket_name, object_key, |id| async move {
-                    lookup_recorded_part_upload(lookup_store, bucket, key, id, lookup_opts).await
-                })
-                .await?
-                .map_err(|rejection| S3Error::with_message(S3ErrorCode::NoSuchUpload, rejection.reason()))?;
-                (id.id().to_owned(), upload.info)
-            }
-        };
-        rustfs_io_metrics::record_put_object_stage_duration_from("multipart_get_info", multipart_info_started);
-        origin
-            .validate_encryption(key, &fi.user_defined, part_principal.as_ref())
-            .await?;
-        authorize_sse_kms_multipart_write(part_principal.as_ref(), &fi.user_defined).await?;
-        let max_total_object_size = multipart_max_total_object_size(&fi.user_defined)?;
-        let mut size = require_upload_part_size(size, max_total_object_size.is_some())?;
-        if let Some(limit) = max_total_object_size
-            && u64::try_from(size).is_ok_and(|size| size > limit)
-        {
-            return Err(S3Error::new(S3ErrorCode::EntityTooLarge));
-        }
-        let admission_wait_started = record_s3_metrics.then(rustfs_io_metrics::put_stage_timer).flatten();
-        let admission = self.concurrency_manager().admit_multipart_part(size).await;
-        rustfs_io_metrics::record_put_object_stage_duration_from("multipart_admission_wait", admission_wait_started);
-        let upload_part_admission = match admission
-            .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "foreground write admission closed"))?
-        {
-            ForegroundWriteAdmission::Disabled => None,
-            ForegroundWriteAdmission::Admitted(permit) => {
-                if record_s3_metrics {
-                    counter!("rustfs.upload_part.foreground_admission.total", "result" => "admitted").increment(1);
+
+            // cuObject S3-over-RDMA UploadPart: an empty HTTP body plus
+            // `x-amz-rdma-token` means the part bytes are read from the client's
+            // registered buffer (see `object::cuobject::rdma_put_body`).
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let (body, content_length, rdma_put) = match crate::app::object::cuobject::rdma_token_for_request(req.headers()) {
+                Some(token) if content_length.unwrap_or(0) == 0 => {
+                    let (body, total) = crate::app::object::cuobject::rdma_put_body(bucket, key, &token)?;
+                    let total = i64::try_from(total).map_err(|_| S3Error::new(S3ErrorCode::EntityTooLarge))?;
+                    (Some(body), Some(total), Some(total))
                 }
-                Some(permit)
+                _ => (body, content_length, None),
+            };
+            #[cfg(not(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux")))]
+            let rdma_put: Option<i64> = None;
+            let size = resolve_upload_part_size(content_length, body.as_ref())?;
+            if let Some(size) = size {
+                reject_oversize_single_upload(size)?;
             }
-            ForegroundWriteAdmission::Rejected(reason) => {
-                if record_s3_metrics {
-                    counter!(
-                        "rustfs.upload_part.foreground_admission.total",
-                        "result" => "rejected",
-                        "reason" => reason.as_str()
+            let body_stream = body.ok_or_else(|| s3_error!(IncompleteBody))?;
+            let Some(store) = self.object_store() else {
+                return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
+            };
+            let record_s3_metrics = !origin.is_managed();
+            let multipart_info_started = record_s3_metrics.then(rustfs_io_metrics::put_stage_timer).flatten();
+            let (upload_id, fi) = match &input.target {
+                UploadPartTarget::Legacy { upload_id, .. } => {
+                    let info = lookup_part_upload(&store, bucket, key, upload_id, &opts).await?;
+                    (upload_id.clone(), info)
+                }
+                UploadPartTarget::Gateway {
+                    bucket: bucket_name,
+                    key: object_key,
+                    upload_id,
+                } => {
+                    let lookup_store = &store;
+                    let lookup_opts = &opts;
+                    let (id, upload) = resolve_upload_async(upload_id, bucket_name, object_key, |id| async move {
+                        lookup_recorded_part_upload(lookup_store, bucket, key, id, lookup_opts).await
+                    })
+                    .await?
+                    .map_err(|rejection| S3Error::with_message(S3ErrorCode::NoSuchUpload, rejection.reason()))?;
+                    (id.id().to_owned(), upload.info)
+                }
+            };
+            rustfs_io_metrics::record_put_object_stage_duration_from("multipart_get_info", multipart_info_started);
+            origin
+                .validate_encryption(key, &fi.user_defined, part_principal.as_ref())
+                .await?;
+            authorize_sse_kms_multipart_write(part_principal.as_ref(), &fi.user_defined).await?;
+            let max_total_object_size = multipart_max_total_object_size(&fi.user_defined)?;
+            let mut size = require_upload_part_size(size, max_total_object_size.is_some())?;
+            if let Some(limit) = max_total_object_size
+                && u64::try_from(size).is_ok_and(|size| size > limit)
+            {
+                return Err(S3Error::new(S3ErrorCode::EntityTooLarge));
+            }
+            let admission_wait_started = record_s3_metrics.then(rustfs_io_metrics::put_stage_timer).flatten();
+            let admission = self.concurrency_manager().admit_multipart_part(size).await;
+            rustfs_io_metrics::record_put_object_stage_duration_from("multipart_admission_wait", admission_wait_started);
+            let upload_part_admission = match admission
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "foreground write admission closed"))?
+            {
+                ForegroundWriteAdmission::Disabled => None,
+                ForegroundWriteAdmission::Admitted(permit) => {
+                    if record_s3_metrics {
+                        counter!("rustfs.upload_part.foreground_admission.total", "result" => "admitted").increment(1);
+                    }
+                    Some(permit)
+                }
+                ForegroundWriteAdmission::Rejected(reason) => {
+                    if record_s3_metrics {
+                        counter!(
+                            "rustfs.upload_part.foreground_admission.total",
+                            "result" => "rejected",
+                            "reason" => reason.as_str()
+                        )
+                        .increment(1);
+                        rustfs_io_metrics::record_foreground_write_rejected(
+                            rustfs_io_metrics::ForegroundWriteOp::UploadPart,
+                            reason.is_queue_full(),
+                        );
+                    }
+                    return Err(crate::error::foreground_write_slowdown_error(
+                        crate::error::ForegroundWriteAdmissionOp::MultipartPart,
+                        reason,
+                    ));
+                }
+            };
+            let upload_part_stage_guard = record_s3_metrics
+                .then(|| rustfs_io_metrics::record_foreground_write_admitted(rustfs_io_metrics::ForegroundWriteOp::UploadPart));
+            let mut completed_part_bytes: u64 = 0;
+            let post_admission_result: S3Result<(UploadPartWriteOutput, CompletePart)> = async {
+                let (chunks, _) = BodyChunks::with_trailers(body_stream, frame_trailers);
+                let body_stream: UploadChunks = Box::new(chunks);
+                let request_id = req.request_context().map(|ctx| ctx.request_id.as_str()).unwrap_or_default();
+                let timeout = upload_part_body_read_timeout(put_object_body_read_timeout(), max_total_object_size.is_some());
+                let (body_stream, progress_control) = if let Some(control) = req.body_read_control() {
+                    control.activate_upload(timeout, bucket, key, request_id, size.max(0) as u64);
+                    (body_stream, control.clone())
+                } else {
+                    guard_native_upload_progress(body_stream, timeout, bucket, key, request_id, size.max(0) as u64)
+                };
+
+                let ingress_stage_start =
+                    (record_s3_metrics && rustfs_io_metrics::put_stage_metrics_enabled()).then(std::time::Instant::now);
+
+                // Stream directly from the chunked HTTP body stream; adaptive buffering is
+                // applied below only when disk compression is enabled.
+                let body = upload_frame_reader(body_stream.map(|f| f.map_err(s3s_body_error_to_io)));
+
+                // An SSE-C passthrough session stores ciphertext parts verbatim: a
+                // compression key restored on the session describes those stored
+                // bytes and must not add a second compression layer, and each part's
+                // plaintext length comes from the sender (backlog#2363).
+                let preserve_ciphertext = contains_key_str(&fi.user_defined, SUFFIX_REPLICATION_PRESERVE_CIPHERTEXT);
+                let is_disk_compressed = !preserve_ciphertext
+                    && rustfs_utils::http::contains_key_str(&fi.user_defined, rustfs_utils::http::SUFFIX_COMPRESSION);
+
+                let actual_size = if preserve_ciphertext {
+                    passthrough_part_actual_size(req.headers()).unwrap_or(size)
+                } else {
+                    size
+                };
+
+                let mut md5hex = if let Some(base64_md5) = input.content_md5 {
+                    let md5 = base64_simd::STANDARD
+                        .decode_to_vec(base64_md5.as_bytes())
+                        .map_err(|e| ApiError::from(StorageError::other(format!("Invalid content MD5: {e}"))))?;
+                    Some(hex_simd::encode_to_string(&md5, hex_simd::AsciiCase::Lower))
+                } else {
+                    None
+                };
+
+                let mut sha256hex = get_content_sha256_with_query(req.headers(), req.uri().query());
+
+                let mut write_plan = WritePlan::new();
+                let etag_algorithm = multipart_etag_algorithm(&fi.user_defined);
+                let mut reader = if is_disk_compressed {
+                    let buffer_size = get_buffer_size_opt_in(size);
+                    let body = tokio::io::BufReader::with_capacity(buffer_size, body);
+                    let algorithm = CompressionAlgorithm::default();
+                    let mut hrd = HashReader::from_stream_with_etag(
+                        body,
+                        size,
+                        actual_size,
+                        md5hex.take(),
+                        sha256hex.take(),
+                        false,
+                        etag_algorithm,
                     )
-                    .increment(1);
-                    rustfs_io_metrics::record_foreground_write_rejected(
-                        rustfs_io_metrics::ForegroundWriteOp::UploadPart,
-                        reason.is_queue_full(),
+                    .map_err(ApiError::from)?;
+
+                    hrd.add_checksum(req.headers(), trailing_headers.clone(), false)
+                        .map_err(|error| upload_part_checksum_error(error, UploadPartChecksumStage::Header(req.headers())))?;
+
+                    size = HashReader::SIZE_PRESERVE_LAYER;
+                    write_plan = write_plan.with_compression(algorithm);
+                    hrd
+                } else {
+                    HashReader::from_stream_with_etag(body, size, actual_size, md5hex, sha256hex, false, etag_algorithm)
+                        .map_err(ApiError::from)?
+                };
+
+                reader
+                    .add_checksum(req.headers(), trailing_headers.clone(), size < 0)
+                    .map_err(|error| upload_part_checksum_error(error, UploadPartChecksumStage::Header(req.headers())))?;
+                opts.want_checksum = reader.checksum();
+
+                // An SSE-C passthrough session stores ciphertext parts verbatim: no
+                // material recovery, no validation against the (absent) customer key.
+                let has_ssec = !preserve_ciphertext
+                    && fi
+                        .user_defined
+                        .contains_key("x-amz-server-side-encryption-customer-algorithm");
+                let (server_side_encryption, ssekms_key_id) = if has_ssec || preserve_ciphertext {
+                    (None, None)
+                } else {
+                    let sse = fi.user_defined.get("x-amz-server-side-encryption").cloned();
+                    let key_id = match sse.as_ref() {
+                        Some(sse) if sse.as_str() == "aws:kms" => fi
+                            .user_defined
+                            .get("x-amz-server-side-encryption-aws-kms-key-id")
+                            .map(|s| s.to_string()),
+                        _ => None,
+                    };
+                    (sse, key_id)
+                };
+                if !preserve_ciphertext {
+                    EncryptionRequest {
+                        bucket,
+                        key,
+                        server_side_encryption: server_side_encryption.clone(),
+                        ssekms_key_id: ssekms_key_id.clone(),
+                        ssekms_context: None,
+                        sse_customer_algorithm: sse_customer_algorithm.clone(),
+                        sse_customer_key: sse_customer_key.clone(),
+                        sse_customer_key_md5: sse_customer_key_md5.clone(),
+                        content_size: actual_size,
+                        principal: if origin.is_managed() { part_principal.as_ref() } else { None },
+                    }
+                    .validate_multipart_ssec(&fi.user_defined)
+                    .map_err(ApiError::from)?;
+                }
+                let (requested_sse, requested_kms_key_id) = if has_ssec {
+                    let ssec_material = sse_decryption(DecryptionRequest {
+                        bucket,
+                        key,
+                        metadata: &fi.user_defined,
+                        sse_customer_key: sse_customer_key.as_ref(),
+                        sse_customer_key_md5: sse_customer_key_md5.as_ref(),
+                        principal: if origin.is_managed() { part_principal.as_ref() } else { None },
+                    })
+                    .await?
+                    .ok_or_else(|| ApiError::from(StorageError::other("Missing SSE-C session material")))?;
+                    let ssec_write = match ssec_material.key_kind {
+                        EncryptionKeyKind::Object => {
+                            WriteEncryption::multipart_object_key(ssec_material.key_bytes, part_id as u32)
+                        }
+                        EncryptionKeyKind::Direct => {
+                            WriteEncryption::multipart(ssec_material.key_bytes, ssec_material.base_nonce, part_id)
+                        }
+                    };
+                    write_plan = write_plan.with_encryption(ssec_write);
+                    // An SSE-C part answers with its customer-key headers only.
+                    (None, None)
+                } else if let Some(server_side_encryption) = server_side_encryption {
+                    // Reuse the stored envelope after authorizing this caller against its
+                    // pinned destination key above.
+                    let managed_material = sse_decryption(DecryptionRequest {
+                        bucket,
+                        key,
+                        metadata: &fi.user_defined,
+                        sse_customer_key: None,
+                        sse_customer_key_md5: None,
+                        principal: if origin.is_managed() { part_principal.as_ref() } else { None },
+                    })
+                    .await?
+                    .ok_or_else(|| ApiError::from(StorageError::other("Missing managed SSE session material")))?;
+                    let managed_write = match managed_material.key_kind {
+                        EncryptionKeyKind::Object => {
+                            WriteEncryption::multipart_object_key(managed_material.key_bytes, part_id as u32)
+                        }
+                        EncryptionKeyKind::Direct => {
+                            WriteEncryption::multipart(managed_material.key_bytes, managed_material.base_nonce, part_id)
+                        }
+                    };
+                    write_plan = write_plan.with_encryption(managed_write.for_sse_type(managed_material.sse_type));
+                    (Some(server_side_encryption), ssekms_key_id)
+                } else {
+                    (None, None)
+                };
+
+                reader = write_plan.apply(reader, actual_size).map_err(ApiError::from)?;
+
+                {
+                    use rustfs_rio::HashReaderMut;
+                    let inner = reader.take_inner();
+                    reader.inner = rustfs_rio::boxed_reader(DemandReader::new(inner, progress_control));
+                }
+
+                let mut reader = PutObjReader::new(reader);
+
+                if let Some(stage_start) = ingress_stage_start {
+                    rustfs_io_metrics::record_put_object_stage_duration(
+                        "multipart_ingress_prepare",
+                        stage_start.elapsed().as_secs_f64() * 1000.0,
                     );
                 }
-                return Err(crate::error::foreground_write_slowdown_error(
-                    crate::error::ForegroundWriteAdmissionOp::MultipartPart,
-                    reason,
-                ));
-            }
-        };
-        let upload_part_stage_guard = record_s3_metrics
-            .then(|| rustfs_io_metrics::record_foreground_write_admitted(rustfs_io_metrics::ForegroundWriteOp::UploadPart));
-        let mut completed_part_bytes: u64 = 0;
-        let post_admission_result: S3Result<(UploadPartWriteOutput, CompletePart)> = async {
-            let (chunks, _) = BodyChunks::with_trailers(body_stream, frame_trailers);
-            let body_stream: UploadChunks = Box::new(chunks);
-            let request_id = req.request_context().map(|ctx| ctx.request_id.as_str()).unwrap_or_default();
-            let timeout = upload_part_body_read_timeout(put_object_body_read_timeout(), max_total_object_size.is_some());
-            let (body_stream, progress_control) = if let Some(control) = req.body_read_control() {
-                control.activate_upload(timeout, bucket, key, request_id, size.max(0) as u64);
-                (body_stream, control.clone())
-            } else {
-                guard_native_upload_progress(body_stream, timeout, bucket, key, request_id, size.max(0) as u64)
-            };
 
-            let ingress_stage_start =
-                (record_s3_metrics && rustfs_io_metrics::put_stage_metrics_enabled()).then(std::time::Instant::now);
+                let _upload_part_admission = upload_part_admission;
+                let store_write_started = record_s3_metrics.then(rustfs_io_metrics::put_stage_timer).flatten();
+                let result = store
+                    .put_object_part(bucket, key, &upload_id, part_id, &mut reader, &opts)
+                    .await;
+                rustfs_io_metrics::record_put_object_stage_duration_from("multipart_store_write", store_write_started);
+                drop(_upload_part_admission);
+                let info = result.map_err(|error| {
+                    let algorithm = opts.want_checksum.as_ref().map(|checksum| checksum.checksum_type);
+                    upload_part_checksum_error(error, UploadPartChecksumStage::Body(algorithm))
+                })?;
+                completed_part_bytes = u64::try_from(actual_size.max(0)).unwrap_or(info.size as u64);
 
-            // Stream directly from the chunked HTTP body stream; adaptive buffering is
-            // applied below only when disk compression is enabled.
-            let body = upload_frame_reader(body_stream.map(|f| f.map_err(s3s_body_error_to_io)));
+                let mut checksum_crc32 = input.checksum_crc32;
+                let mut checksum_crc32c = input.checksum_crc32c;
+                let mut checksum_sha1 = input.checksum_sha1;
+                let mut checksum_sha256 = input.checksum_sha256;
+                let mut checksum_crc64nvme = input.checksum_crc64nvme;
 
-            // An SSE-C passthrough session stores ciphertext parts verbatim: a
-            // compression key restored on the session describes those stored
-            // bytes and must not add a second compression layer, and each part's
-            // plaintext length comes from the sender (backlog#2363).
-            let preserve_ciphertext = contains_key_str(&fi.user_defined, SUFFIX_REPLICATION_PRESERVE_CIPHERTEXT);
-            let is_disk_compressed = !preserve_ciphertext
-                && rustfs_utils::http::contains_key_str(&fi.user_defined, rustfs_utils::http::SUFFIX_COMPRESSION);
-
-            let actual_size = if preserve_ciphertext {
-                passthrough_part_actual_size(req.headers()).unwrap_or(size)
-            } else {
-                size
-            };
-
-            let mut md5hex = if let Some(base64_md5) = input.content_md5 {
-                let md5 = base64_simd::STANDARD
-                    .decode_to_vec(base64_md5.as_bytes())
-                    .map_err(|e| ApiError::from(StorageError::other(format!("Invalid content MD5: {e}"))))?;
-                Some(hex_simd::encode_to_string(&md5, hex_simd::AsciiCase::Lower))
-            } else {
-                None
-            };
-
-            let mut sha256hex = get_content_sha256_with_query(req.headers(), req.uri().query());
-
-            let mut write_plan = WritePlan::new();
-            let etag_algorithm = multipart_etag_algorithm(&fi.user_defined);
-            let mut reader = if is_disk_compressed {
-                let buffer_size = get_buffer_size_opt_in(size);
-                let body = tokio::io::BufReader::with_capacity(buffer_size, body);
-                let algorithm = CompressionAlgorithm::default();
-                let mut hrd = HashReader::from_stream_with_etag(
-                    body,
-                    size,
-                    actual_size,
-                    md5hex.take(),
-                    sha256hex.take(),
-                    false,
-                    etag_algorithm,
-                )
-                .map_err(ApiError::from)?;
-
-                hrd.add_checksum(req.headers(), trailing_headers.clone(), false)
-                    .map_err(|error| upload_part_checksum_error(error, UploadPartChecksumStage::Header(req.headers())))?;
-
-                size = HashReader::SIZE_PRESERVE_LAYER;
-                write_plan = write_plan.with_compression(algorithm);
-                hrd
-            } else {
-                HashReader::from_stream_with_etag(body, size, actual_size, md5hex, sha256hex, false, etag_algorithm)
-                    .map_err(ApiError::from)?
-            };
-
-            reader
-                .add_checksum(req.headers(), trailing_headers.clone(), size < 0)
-                .map_err(|error| upload_part_checksum_error(error, UploadPartChecksumStage::Header(req.headers())))?;
-            opts.want_checksum = reader.checksum();
-
-            // An SSE-C passthrough session stores ciphertext parts verbatim: no
-            // material recovery, no validation against the (absent) customer key.
-            let has_ssec = !preserve_ciphertext
-                && fi
-                    .user_defined
-                    .contains_key("x-amz-server-side-encryption-customer-algorithm");
-            let (server_side_encryption, ssekms_key_id) = if has_ssec || preserve_ciphertext {
-                (None, None)
-            } else {
-                let sse = fi.user_defined.get("x-amz-server-side-encryption").cloned();
-                let key_id = match sse.as_ref() {
-                    Some(sse) if sse.as_str() == "aws:kms" => fi
-                        .user_defined
-                        .get("x-amz-server-side-encryption-aws-kms-key-id")
-                        .map(|s| s.to_string()),
-                    _ => None,
-                };
-                (sse, key_id)
-            };
-            if !preserve_ciphertext {
-                EncryptionRequest {
-                    bucket,
-                    key,
-                    server_side_encryption: server_side_encryption.clone(),
-                    ssekms_key_id: ssekms_key_id.clone(),
-                    ssekms_context: None,
-                    sse_customer_algorithm: sse_customer_algorithm.clone(),
-                    sse_customer_key: sse_customer_key.clone(),
-                    sse_customer_key_md5: sse_customer_key_md5.clone(),
-                    content_size: actual_size,
-                    principal: if origin.is_managed() { part_principal.as_ref() } else { None },
-                }
-                .validate_multipart_ssec(&fi.user_defined)
-                .map_err(ApiError::from)?;
-            }
-            let (requested_sse, requested_kms_key_id) = if has_ssec {
-                let ssec_material = sse_decryption(DecryptionRequest {
-                    bucket,
-                    key,
-                    metadata: &fi.user_defined,
-                    sse_customer_key: sse_customer_key.as_ref(),
-                    sse_customer_key_md5: sse_customer_key_md5.as_ref(),
-                    principal: if origin.is_managed() { part_principal.as_ref() } else { None },
-                })
-                .await?
-                .ok_or_else(|| ApiError::from(StorageError::other("Missing SSE-C session material")))?;
-                let ssec_write = match ssec_material.key_kind {
-                    EncryptionKeyKind::Object => WriteEncryption::multipart_object_key(ssec_material.key_bytes, part_id as u32),
-                    EncryptionKeyKind::Direct => {
-                        WriteEncryption::multipart(ssec_material.key_bytes, ssec_material.base_nonce, part_id)
-                    }
-                };
-                write_plan = write_plan.with_encryption(ssec_write);
-                // An SSE-C part answers with its customer-key headers only.
-                (None, None)
-            } else if let Some(server_side_encryption) = server_side_encryption {
-                // Reuse the stored envelope after authorizing this caller against its
-                // pinned destination key above.
-                let managed_material = sse_decryption(DecryptionRequest {
-                    bucket,
-                    key,
-                    metadata: &fi.user_defined,
-                    sse_customer_key: None,
-                    sse_customer_key_md5: None,
-                    principal: if origin.is_managed() { part_principal.as_ref() } else { None },
-                })
-                .await?
-                .ok_or_else(|| ApiError::from(StorageError::other("Missing managed SSE session material")))?;
-                let managed_write = match managed_material.key_kind {
-                    EncryptionKeyKind::Object => {
-                        WriteEncryption::multipart_object_key(managed_material.key_bytes, part_id as u32)
-                    }
-                    EncryptionKeyKind::Direct => {
-                        WriteEncryption::multipart(managed_material.key_bytes, managed_material.base_nonce, part_id)
-                    }
-                };
-                write_plan = write_plan.with_encryption(managed_write.for_sse_type(managed_material.sse_type));
-                (Some(server_side_encryption), ssekms_key_id)
-            } else {
-                (None, None)
-            };
-
-            reader = write_plan.apply(reader, actual_size).map_err(ApiError::from)?;
-
-            {
-                use rustfs_rio::HashReaderMut;
-                let inner = reader.take_inner();
-                reader.inner = rustfs_rio::boxed_reader(DemandReader::new(inner, progress_control));
-            }
-
-            let mut reader = PutObjReader::new(reader);
-
-            if let Some(stage_start) = ingress_stage_start {
-                rustfs_io_metrics::record_put_object_stage_duration(
-                    "multipart_ingress_prepare",
-                    stage_start.elapsed().as_secs_f64() * 1000.0,
-                );
-            }
-
-            let _upload_part_admission = upload_part_admission;
-            let store_write_started = record_s3_metrics.then(rustfs_io_metrics::put_stage_timer).flatten();
-            let result = store
-                .put_object_part(bucket, key, &upload_id, part_id, &mut reader, &opts)
-                .await;
-            rustfs_io_metrics::record_put_object_stage_duration_from("multipart_store_write", store_write_started);
-            drop(_upload_part_admission);
-            let info = result.map_err(|error| {
-                let algorithm = opts.want_checksum.as_ref().map(|checksum| checksum.checksum_type);
-                upload_part_checksum_error(error, UploadPartChecksumStage::Body(algorithm))
-            })?;
-            completed_part_bytes = u64::try_from(actual_size.max(0)).unwrap_or(info.size as u64);
-
-            let mut checksum_crc32 = input.checksum_crc32;
-            let mut checksum_crc32c = input.checksum_crc32c;
-            let mut checksum_sha1 = input.checksum_sha1;
-            let mut checksum_sha256 = input.checksum_sha256;
-            let mut checksum_crc64nvme = input.checksum_crc64nvme;
-
-            if let (Some(algorithm), Some(trailers)) = (input.checksum_algorithm.as_deref(), trailing_headers) {
-                let echo = match algorithm {
-                    "CRC32" => Some(("x-amz-checksum-crc32", &mut checksum_crc32)),
-                    "CRC32C" => Some(("x-amz-checksum-crc32c", &mut checksum_crc32c)),
-                    "SHA1" => Some(("x-amz-checksum-sha1", &mut checksum_sha1)),
-                    "SHA256" => Some(("x-amz-checksum-sha256", &mut checksum_sha256)),
-                    "CRC64NVME" => Some(("x-amz-checksum-crc64nvme", &mut checksum_crc64nvme)),
-                    _ => None,
-                };
-                if let Some((name, field)) = echo {
-                    match trailers.lookup(name) {
-                        rustfs_rio::TrailerValue::Present(value) => *field = Some(value),
-                        rustfs_rio::TrailerValue::Missing => *field = None,
-                        rustfs_rio::TrailerValue::Pending => {}
+                if let (Some(algorithm), Some(trailers)) = (input.checksum_algorithm.as_deref(), trailing_headers) {
+                    let echo = match algorithm {
+                        "CRC32" => Some(("x-amz-checksum-crc32", &mut checksum_crc32)),
+                        "CRC32C" => Some(("x-amz-checksum-crc32c", &mut checksum_crc32c)),
+                        "SHA1" => Some(("x-amz-checksum-sha1", &mut checksum_sha1)),
+                        "SHA256" => Some(("x-amz-checksum-sha256", &mut checksum_sha256)),
+                        "CRC64NVME" => Some(("x-amz-checksum-crc64nvme", &mut checksum_crc64nvme)),
+                        _ => None,
+                    };
+                    if let Some((name, field)) = echo {
+                        match trailers.lookup(name) {
+                            rustfs_rio::TrailerValue::Present(value) => *field = Some(value),
+                            rustfs_rio::TrailerValue::Missing => *field = None,
+                            rustfs_rio::TrailerValue::Pending => {}
+                        }
                     }
                 }
-            }
 
-            // XXHash3/64/128 and SHA-512 have no typed UploadPartOutput field; echo the
-            // server-computed part checksum as a raw response header (#1261).
-            #[cfg_attr(
-                not(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux")),
-                allow(unused_mut, reason = "mutated only by the cuObject RDMA branch")
-            )]
-            let mut upload_part_extra_checksum_headers =
-                crate::app::object_usecase::additional_checksum_echo_pairs(&opts.want_checksum);
-            #[cfg(not(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux")))]
-            let _ = rdma_put;
-            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
-            if let Some(moved) = rdma_put {
-                upload_part_extra_checksum_headers.push((crate::app::object::cuobject::RDMA_REPLY_HEADER, "200".to_owned()));
-                upload_part_extra_checksum_headers
-                    .push((crate::app::object::cuobject::RDMA_BYTES_TRANSFERRED_HEADER, moved.to_string()));
-            }
+                // XXHash3/64/128 and SHA-512 have no typed UploadPartOutput field; echo the
+                // server-computed part checksum as a raw response header (#1261).
+                #[cfg_attr(
+                    not(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux")),
+                    allow(unused_mut, reason = "mutated only by the cuObject RDMA branch")
+                )]
+                let mut upload_part_extra_checksum_headers =
+                    crate::app::object_usecase::additional_checksum_echo_pairs(&opts.want_checksum);
+                #[cfg(not(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux")))]
+                let _ = rdma_put;
+                #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                if let Some(moved) = rdma_put {
+                    upload_part_extra_checksum_headers.push((crate::app::object::cuobject::RDMA_REPLY_HEADER, "200".to_owned()));
+                    upload_part_extra_checksum_headers
+                        .push((crate::app::object::cuobject::RDMA_BYTES_TRANSFERRED_HEADER, moved.to_string()));
+                }
 
-            let mut headers = HeaderMap::new();
-            crate::app::object_usecase::inject_additional_checksum_headers(&mut headers, &upload_part_extra_checksum_headers);
-            // Only Managed multipart callers inspect the returned CompletePart; Request callers discard it.
-            let completed_part = CompletePart {
-                part_num: info.part_num,
-                etag: origin.is_managed().then(|| info.etag.clone()).flatten(),
-                ..Default::default()
-            };
-            Ok((
-                UploadPartWriteOutput {
-                    server_side_encryption: requested_sse,
-                    ssekms_key_id: requested_kms_key_id,
-                    sse_customer_algorithm,
-                    sse_customer_key_md5,
-                    checksum_crc32,
-                    checksum_crc32c,
-                    checksum_sha1,
-                    checksum_sha256,
-                    checksum_crc64nvme,
-                    e_tag: info.etag,
-                    headers,
-                },
-                completed_part,
-            ))
-        }
-        .await;
-        match post_admission_result {
-            Ok(output) => {
-                if let Some(guard) = upload_part_stage_guard {
-                    guard.complete_ok(completed_part_bytes);
-                }
-                Ok(output)
+                let mut headers = HeaderMap::new();
+                crate::app::object_usecase::inject_additional_checksum_headers(&mut headers, &upload_part_extra_checksum_headers);
+                // Only Managed multipart callers inspect the returned CompletePart; Request callers discard it.
+                let completed_part = CompletePart {
+                    part_num: info.part_num,
+                    etag: origin.is_managed().then(|| info.etag.clone()).flatten(),
+                    ..Default::default()
+                };
+                Ok((
+                    UploadPartWriteOutput {
+                        server_side_encryption: requested_sse,
+                        ssekms_key_id: requested_kms_key_id,
+                        sse_customer_algorithm,
+                        sse_customer_key_md5,
+                        checksum_crc32,
+                        checksum_crc32c,
+                        checksum_sha1,
+                        checksum_sha256,
+                        checksum_crc64nvme,
+                        e_tag: info.etag,
+                        headers,
+                    },
+                    completed_part,
+                ))
             }
-            Err(err) => {
-                if let Some(guard) = upload_part_stage_guard {
-                    guard.fail(crate::error::classify_post_admission_write_failure(&err));
+            .await;
+            match post_admission_result {
+                Ok(output) => {
+                    if let Some(guard) = upload_part_stage_guard {
+                        guard.complete_ok(completed_part_bytes);
+                    }
+                    Ok(output)
                 }
-                Err(err)
+                Err(err) => {
+                    if let Some(guard) = upload_part_stage_guard {
+                        guard.fail(crate::error::classify_post_admission_write_failure(&err));
+                    }
+                    Err(err)
+                }
             }
         }
+        .boxed()
     }
 }
 

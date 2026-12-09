@@ -1,5 +1,7 @@
 # FTPS uploads
 
+Protected FTPS data connections must resume the TLS session of their own control connection. Configure clients to reuse the control connection’s TLS session for each protected transfer. Clients that open a fresh TLS session for the data connection receive FTP status `522`.
+
 FTPS `STOR` buffers at most one 16 MiB payload chunk per active upload in the
 protocol driver. It waits for the storage backend to consume each chunk before
 reading the next. Backend, TLS, connection, and allocator overhead are additional;

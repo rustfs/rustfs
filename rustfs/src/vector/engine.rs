@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use futures::stream::BoxStream;
+use futures::{future::BoxFuture, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -108,54 +108,64 @@ impl<B: TableCatalogObjectBackend> VectorEngine<B> {
         Ok(Self { inner })
     }
 
-    pub(crate) async fn prepare_reserved_initial_manifest(
-        &self,
-        access: &ManagedObjectAccess,
+    pub(crate) fn prepare_reserved_initial_manifest<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
         request: VectorPrepareRequest,
-        reserved: &CatalogMetadataRef,
-    ) -> Result<PreparedCatalogCommit, VectorManifestError> {
-        let plan = plan_initial_manifest(&request.parts.resource_identity, &request.index, &request.parts.commit_id).await?;
-        plan.verify_reserved_reference(reserved)?;
-        self.inner.prepare_initial_manifest(access, request, &plan, reserved).await
+        reserved: &'a CatalogMetadataRef,
+    ) -> BoxFuture<'a, Result<PreparedCatalogCommit, VectorManifestError>> {
+        Box::pin(async move {
+            let plan = plan_initial_manifest(&request.parts.resource_identity, &request.index, &request.parts.commit_id).await?;
+            plan.verify_reserved_reference(reserved)?;
+            self.inner.prepare_initial_manifest(access, request, &plan, reserved).await
+        })
     }
 
-    pub(crate) async fn open_catalog_entry(
-        &self,
-        access: &ManagedObjectAccess,
-        entry: &VectorCatalogEntry,
-    ) -> Result<VectorSnapshot<B>, VectorManifestError> {
-        let snapshot = self.inner.open_catalog_entry(access, entry).await?;
-        Ok(VectorSnapshot { inner: snapshot })
+    pub(crate) fn open_catalog_entry<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
+        entry: &'a VectorCatalogEntry,
+    ) -> BoxFuture<'a, Result<VectorSnapshot<B>, VectorManifestError>> {
+        Box::pin(async move {
+            let snapshot = self.inner.open_catalog_entry(access, entry).await?;
+            Ok(VectorSnapshot { inner: snapshot })
+        })
     }
 
-    pub(crate) async fn open_committed_version(
-        &self,
-        access: &ManagedObjectAccess,
-        resource: &CatalogResourceIdentity,
+    pub(crate) fn open_committed_version<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
+        resource: &'a CatalogResourceIdentity,
         version: NonZeroU64,
-    ) -> Result<VectorSnapshot<B>, VectorManifestError> {
-        let snapshot = self.inner.open_committed_version(access, resource, version).await?;
-        Ok(VectorSnapshot { inner: snapshot })
+    ) -> BoxFuture<'a, Result<VectorSnapshot<B>, VectorManifestError>> {
+        Box::pin(async move {
+            let snapshot = self.inner.open_committed_version(access, resource, version).await?;
+            Ok(VectorSnapshot { inner: snapshot })
+        })
     }
 
-    pub(crate) async fn put_vectors(
-        &self,
-        access: &ManagedObjectAccess,
+    pub(crate) fn put_vectors<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
         request: VectorPrepareRequest,
-        records: &[VectorRecord],
-    ) -> Result<VectorSnapshot<B>, VectorDatasetError> {
-        let snapshot = self.inner.put_vectors(access, request, records).await?;
-        Ok(VectorSnapshot { inner: snapshot })
+        records: &'a [VectorRecord],
+    ) -> BoxFuture<'a, Result<VectorSnapshot<B>, VectorDatasetError>> {
+        Box::pin(async move {
+            let snapshot = self.inner.put_vectors(access, request, records).await?;
+            Ok(VectorSnapshot { inner: snapshot })
+        })
     }
 
-    pub(crate) async fn delete_vectors(
-        &self,
-        access: &ManagedObjectAccess,
+    pub(crate) fn delete_vectors<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
         request: VectorPrepareRequest,
-        keys: &[String],
-    ) -> Result<VectorSnapshot<B>, VectorDatasetError> {
-        let snapshot = self.inner.delete_vectors(access, request, keys).await?;
-        Ok(VectorSnapshot { inner: snapshot })
+        keys: &'a [String],
+    ) -> BoxFuture<'a, Result<VectorSnapshot<B>, VectorDatasetError>> {
+        Box::pin(async move {
+            let snapshot = self.inner.delete_vectors(access, request, keys).await?;
+            Ok(VectorSnapshot { inner: snapshot })
+        })
     }
 
     #[cfg(test)]

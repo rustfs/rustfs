@@ -4,6 +4,7 @@
 use super::resource_list_pagination::ResourceListPagination;
 use super::*;
 use crate::app::storage_api::managed::{ManagedBucketConfigMutation, ManagedBucketPrecheckError};
+use futures::{FutureExt as _, future::BoxFuture};
 use rustfs_gateway_types::cors_tagging::{PersistedTag, PersistedTagging};
 use std::{
     collections::BTreeMap,
@@ -146,18 +147,21 @@ pub(super) fn authorization_facts(
     })
 }
 
-async fn authorize_bucket_metadata(
-    authorization: &AuthorizedVectorRequest,
-    request: &Request,
-    bucket: &BucketHandle,
-    metadata: &BucketMetadata,
-) -> Result<BucketAuthorizationFacts, ProtocolError> {
-    let facts = authorization_facts(bucket, metadata)?;
-    authorization
-        .verified
-        .authorize(request, &VectorTarget::Bucket(&facts))
-        .await?;
-    Ok(facts)
+fn authorize_bucket_metadata<'a>(
+    authorization: &'a AuthorizedVectorRequest,
+    request: &'a Request,
+    bucket: &'a BucketHandle,
+    metadata: &'a BucketMetadata,
+) -> BoxFuture<'a, Result<BucketAuthorizationFacts, ProtocolError>> {
+    async move {
+        let facts = authorization_facts(bucket, metadata)?;
+        authorization
+            .verified
+            .authorize(request, &VectorTarget::Bucket(&facts))
+            .await?;
+        Ok(facts)
+    }
+    .boxed()
 }
 
 fn arn(handle: &BucketHandle) -> String {
@@ -233,137 +237,148 @@ fn validate_put_bucket_policy_input(request: &Request) -> Result<(), ProtocolErr
     Ok(())
 }
 
+type AuthorizedBucketFence = (BucketIncarnationFenceGuard, Arc<BucketMetadata>, BucketAuthorizationFacts);
+
 impl DefaultVectorUsecase {
-    async fn authorize_bucket_with_fence(
-        &self,
-        authorization: &AuthorizedVectorRequest,
-        request: &Request,
-        bucket: &BucketHandle,
-    ) -> Result<(BucketIncarnationFenceGuard, Arc<BucketMetadata>, BucketAuthorizationFacts), ProtocolError> {
-        let guard = self
-            .buckets()
-            .acquire_bucket_handle_guard(bucket)
-            .await
-            .map_err(bucket_error)?;
-        let metadata = self
-            .buckets()
-            .read_managed_bucket_metadata(bucket, &guard)
-            .await
-            .map_err(bucket_error)?;
-        let facts = authorize_bucket_metadata(authorization, request, bucket, &metadata).await?;
-        if guard.is_lock_lost() {
-            return Err(unavailable());
+    fn authorize_bucket_with_fence<'a>(
+        &'a self,
+        authorization: &'a AuthorizedVectorRequest,
+        request: &'a Request,
+        bucket: &'a BucketHandle,
+    ) -> BoxFuture<'a, Result<AuthorizedBucketFence, ProtocolError>> {
+        async move {
+            let guard = self
+                .buckets()
+                .acquire_bucket_handle_guard(bucket)
+                .await
+                .map_err(bucket_error)?;
+            let metadata = self
+                .buckets()
+                .read_managed_bucket_metadata(bucket, &guard)
+                .await
+                .map_err(bucket_error)?;
+            let facts = authorize_bucket_metadata(authorization, request, bucket, &metadata).await?;
+            if guard.is_lock_lost() {
+                return Err(unavailable());
+            }
+            Ok((guard, metadata, facts))
         }
-        Ok((guard, metadata, facts))
+        .boxed()
     }
 
-    async fn map_delete_storage_error(
-        &self,
-        identity: &BucketHandle,
+    fn map_delete_storage_error<'a>(
+        &'a self,
+        identity: &'a BucketHandle,
         error: crate::app::bucket_usecase::BucketResolveError,
-    ) -> ProtocolError {
-        use crate::app::bucket_usecase::BucketResolveError as E;
-        use crate::app::storage_api::vector_usecase::StorageError;
+    ) -> BoxFuture<'a, ProtocolError> {
+        async move {
+            use crate::app::bucket_usecase::BucketResolveError as E;
+            use crate::app::storage_api::vector_usecase::StorageError;
 
-        if matches!(&error, E::Storage(StorageError::PreconditionFailed) | E::Storage(StorageError::Io(_)))
-            && let Err(recheck) = self.buckets().acquire_bucket_handle_guard(identity).await
-            && matches!(
-                recheck,
-                E::MissingIdentity
-                    | E::Storage(
-                        StorageError::BucketNotFound(_)
-                            | StorageError::ConfigNotFound
-                            | StorageError::VolumeNotFound
-                            | StorageError::ObjectNotFound(_, _)
-                    )
-            )
-        {
-            return ProtocolError::new(ErrorCode::NotFound, "Vector bucket does not exist");
+            if matches!(&error, E::Storage(StorageError::PreconditionFailed) | E::Storage(StorageError::Io(_)))
+                && let Err(recheck) = self.buckets().acquire_bucket_handle_guard(identity).await
+                && matches!(
+                    recheck,
+                    E::MissingIdentity
+                        | E::Storage(
+                            StorageError::BucketNotFound(_)
+                                | StorageError::ConfigNotFound
+                                | StorageError::VolumeNotFound
+                                | StorageError::ObjectNotFound(_, _)
+                        )
+                )
+            {
+                return ProtocolError::new(ErrorCode::NotFound, "Vector bucket does not exist");
+            }
+            bucket_error(error)
         }
-        bucket_error(error)
+        .boxed()
     }
 
-    pub(super) async fn delete_vector_bucket_with_precheck<P, PFut, E>(
-        &self,
-        identity: &BucketHandle,
+    pub(super) fn delete_vector_bucket_with_precheck<'a, P, PFut, E>(
+        &'a self,
+        identity: &'a BucketHandle,
         precheck: P,
-    ) -> Result<(), ManagedBucketPrecheckError<E, crate::app::bucket_usecase::BucketResolveError>>
+    ) -> BoxFuture<'a, Result<(), ManagedBucketPrecheckError<E, crate::app::bucket_usecase::BucketResolveError>>>
     where
-        P: FnOnce(&BucketMetadata) -> PFut + Send,
-        PFut: std::future::Future<Output = Result<(), E>> + Send,
-        E: Send,
+        P: FnOnce(&BucketMetadata) -> PFut + Send + 'a,
+        PFut: std::future::Future<Output = Result<(), E>> + Send + 'a,
+        E: Send + 'a,
     {
-        use crate::app::storage_api::vector_usecase::StorageError;
+        async move {
+            use crate::app::storage_api::vector_usecase::StorageError;
 
-        let buckets = self.buckets();
-        let store = buckets
-            .checked_vector_store(identity)
-            .map_err(ManagedBucketPrecheckError::Storage)?;
-        #[cfg(test)]
-        let mut diagnostic = crate::table_catalog::CatalogRetirementDeleteProbe::begin(identity, store.id);
-        let catalog = crate::table_catalog::ObjectTableCatalogStore::for_vector_scope(
-            crate::table_catalog::EcStoreTableCatalogObjectBackend::new(store.clone()),
-            identity.clone(),
-        )
-        .await
-        .map_err(StorageError::other);
-        #[cfg(test)]
-        diagnostic.catalog_scope_returned(&catalog);
-        let catalog = catalog
-            .map_err(crate::app::bucket_usecase::BucketResolveError::Storage)
-            .map_err(ManagedBucketPrecheckError::Storage)?;
-        let prepared_identity = identity.clone();
-        let cleanup_instance_id = store.id;
-        #[cfg(test)]
-        diagnostic.managed_started();
-        #[cfg(test)]
-        let mut callback_diagnostic = diagnostic.callback();
-        let result = crate::app::storage_api::managed::delete_managed_bucket_with_precheck_and_preparation(
-            &store,
-            identity,
-            precheck,
-            move |guard| async move {
-                #[cfg(test)]
-                callback_diagnostic.entered();
-                let execution =
-                    crate::table_catalog::CatalogCleanupExecution::new(cleanup_instance_id).map_err(StorageError::other);
-                #[cfg(test)]
-                if execution.is_err() {
-                    callback_diagnostic.returned(&execution);
+            let buckets = self.buckets();
+            let store = buckets
+                .checked_vector_store(identity)
+                .map_err(ManagedBucketPrecheckError::Storage)?;
+            #[cfg(test)]
+            let mut diagnostic = crate::table_catalog::CatalogRetirementDeleteProbe::begin(identity, store.id);
+            let catalog = crate::table_catalog::ObjectTableCatalogStore::for_vector_scope(
+                crate::table_catalog::EcStoreTableCatalogObjectBackend::new(store.clone()),
+                identity.clone(),
+            )
+            .await
+            .map_err(StorageError::other);
+            #[cfg(test)]
+            diagnostic.catalog_scope_returned(&catalog);
+            let catalog = catalog
+                .map_err(crate::app::bucket_usecase::BucketResolveError::Storage)
+                .map_err(ManagedBucketPrecheckError::Storage)?;
+            let prepared_identity = identity.clone();
+            let cleanup_instance_id = store.id;
+            #[cfg(test)]
+            diagnostic.managed_started();
+            #[cfg(test)]
+            let mut callback_diagnostic = diagnostic.callback();
+            let result = crate::app::storage_api::managed::delete_managed_bucket_with_precheck_and_preparation(
+                &store,
+                identity,
+                precheck,
+                move |guard| async move {
+                    #[cfg(test)]
+                    callback_diagnostic.entered();
+                    let execution =
+                        crate::table_catalog::CatalogCleanupExecution::new(cleanup_instance_id).map_err(StorageError::other);
+                    #[cfg(test)]
+                    if execution.is_err() {
+                        callback_diagnostic.returned(&execution);
+                    }
+                    let execution = execution?;
+                    let result = catalog
+                        .prepare_vector_bucket_delete(&prepared_identity, guard, execution)
+                        .await
+                        .map_err(StorageError::other);
+                    #[cfg(test)]
+                    callback_diagnostic.returned(&result);
+                    result
+                },
+            )
+            .await;
+            match result {
+                Ok(()) => {
+                    #[cfg(test)]
+                    diagnostic.managed_returned(&Ok::<(), StorageError>(()));
+                    Ok(())
                 }
-                let execution = execution?;
-                let result = catalog
-                    .prepare_vector_bucket_delete(&prepared_identity, guard, execution)
-                    .await
-                    .map_err(StorageError::other);
-                #[cfg(test)]
-                callback_diagnostic.returned(&result);
-                result
-            },
-        )
-        .await;
-        match result {
-            Ok(()) => {
-                #[cfg(test)]
-                diagnostic.managed_returned(&Ok::<(), StorageError>(()));
-                Ok(())
-            }
-            Err(ManagedBucketPrecheckError::Storage(error)) => {
-                let probe_result = Err::<(), StorageError>(error);
-                #[cfg(test)]
-                diagnostic.managed_returned(&probe_result);
-                let Err(error) = probe_result else { unreachable!() };
-                Err(ManagedBucketPrecheckError::Storage(error.into()))
-            }
-            Err(ManagedBucketPrecheckError::Precheck(error)) => {
-                #[cfg(test)]
-                diagnostic.managed_returned(&Err::<(), StorageError>(StorageError::PrefixAccessDenied(
-                    identity.storage_bucket_id().as_str().to_owned(),
-                    String::new(),
-                )));
-                Err(ManagedBucketPrecheckError::Precheck(error))
+                Err(ManagedBucketPrecheckError::Storage(error)) => {
+                    let probe_result = Err::<(), StorageError>(error);
+                    #[cfg(test)]
+                    diagnostic.managed_returned(&probe_result);
+                    let Err(error) = probe_result else { unreachable!() };
+                    Err(ManagedBucketPrecheckError::Storage(error.into()))
+                }
+                Err(ManagedBucketPrecheckError::Precheck(error)) => {
+                    #[cfg(test)]
+                    diagnostic.managed_returned(&Err::<(), StorageError>(StorageError::PrefixAccessDenied(
+                        identity.storage_bucket_id().as_str().to_owned(),
+                        String::new(),
+                    )));
+                    Err(ManagedBucketPrecheckError::Precheck(error))
+                }
             }
         }
+        .boxed()
     }
 
     #[cfg(test)]
@@ -381,44 +396,19 @@ impl DefaultVectorUsecase {
         }
     }
 
-    async fn execute_authorized_bucket_mutation(
-        &self,
-        authorization: &AuthorizedVectorRequest,
-        request: &Request,
-        bucket: &BucketHandle,
+    fn execute_authorized_bucket_mutation<'a>(
+        &'a self,
+        authorization: &'a AuthorizedVectorRequest,
+        request: &'a Request,
+        bucket: &'a BucketHandle,
         plan: AuthorizedBucketMutationPlan,
-    ) -> Result<Response, ProtocolError> {
-        #[cfg(test)]
-        maybe_pause_vector_bucket(bucket, VectorBucketPausePoint::BeforeBucketControlMutationLock).await;
-        match plan {
-            AuthorizedBucketMutationPlan::DeleteBucket => {
-                let deletion = self.delete_vector_bucket_with_precheck(bucket, |metadata| {
-                    let facts = authorization_facts(bucket, metadata);
-                    async move {
-                        let facts = facts?;
-                        authorization
-                            .verified
-                            .authorize(request, &VectorTarget::Bucket(&facts))
-                            .await?;
-                        Ok::<(), ProtocolError>(())
-                    }
-                });
-                #[cfg(test)]
-                let deletion = crate::table_catalog::with_catalog_retirement_request(
-                    authorization.request_id.as_uuid(),
-                    authorization.verified.fault_http_request_id(),
-                    deletion,
-                );
-                match deletion.await {
-                    Ok(()) => Ok(Response::DeleteVectorBucket(dto::DeleteVectorBucketOutput {})),
-                    Err(ManagedBucketPrecheckError::Precheck(error)) => Err(error),
-                    Err(ManagedBucketPrecheckError::Storage(error)) => Err(self.map_delete_storage_error(bucket, error).await),
-                }
-            }
-            AuthorizedBucketMutationPlan::MutateConfig { mutation, response } => {
-                match self
-                    .buckets()
-                    .mutate_managed_bucket_config_with_precheck(bucket, mutation, |metadata| {
+    ) -> BoxFuture<'a, Result<Response, ProtocolError>> {
+        async move {
+            #[cfg(test)]
+            maybe_pause_vector_bucket(bucket, VectorBucketPausePoint::BeforeBucketControlMutationLock).await;
+            match plan {
+                AuthorizedBucketMutationPlan::DeleteBucket => {
+                    let deletion = self.delete_vector_bucket_with_precheck(bucket, |metadata| {
                         let facts = authorization_facts(bucket, metadata);
                         async move {
                             let facts = facts?;
@@ -426,353 +416,315 @@ impl DefaultVectorUsecase {
                                 .verified
                                 .authorize(request, &VectorTarget::Bucket(&facts))
                                 .await?;
-                            validate_put_bucket_policy_input(request)
+                            Ok::<(), ProtocolError>(())
                         }
-                    })
-                    .await
-                {
-                    Ok(_) => Ok(response),
-                    Err(ManagedBucketPrecheckError::Precheck(error)) => Err(error),
-                    Err(ManagedBucketPrecheckError::Storage(error)) => Err(bucket_error(error)),
+                    });
+                    #[cfg(test)]
+                    let deletion = crate::table_catalog::with_catalog_retirement_request(
+                        authorization.request_id.as_uuid(),
+                        authorization.verified.fault_http_request_id(),
+                        deletion,
+                    );
+                    match deletion.await {
+                        Ok(()) => Ok(Response::DeleteVectorBucket(dto::DeleteVectorBucketOutput {})),
+                        Err(ManagedBucketPrecheckError::Precheck(error)) => Err(error),
+                        Err(ManagedBucketPrecheckError::Storage(error)) => {
+                            Err(self.map_delete_storage_error(bucket, error).await)
+                        }
+                    }
+                }
+                AuthorizedBucketMutationPlan::MutateConfig { mutation, response } => {
+                    match self
+                        .buckets()
+                        .mutate_managed_bucket_config_with_precheck(bucket, mutation, |metadata| {
+                            let facts = authorization_facts(bucket, metadata);
+                            async move {
+                                let facts = facts?;
+                                authorization
+                                    .verified
+                                    .authorize(request, &VectorTarget::Bucket(&facts))
+                                    .await?;
+                                validate_put_bucket_policy_input(request)
+                            }
+                        })
+                        .await
+                    {
+                        Ok(_) => Ok(response),
+                        Err(ManagedBucketPrecheckError::Precheck(error)) => Err(error),
+                        Err(ManagedBucketPrecheckError::Storage(error)) => Err(bucket_error(error)),
+                    }
                 }
             }
         }
+        .boxed()
     }
 
-    pub(super) async fn initialize_index_catalog(
-        &self,
-        authorization: &AuthorizedVectorRequest,
-        index: &CatalogName,
-    ) -> Result<(), ProtocolError> {
-        let bucket = authorization.bucket.as_ref().ok_or_else(unavailable)?;
-        let catalog = authorization.catalog.as_ref().ok_or_else(unavailable)?;
-        let lifecycle = Arc::new(
-            self.buckets()
-                .acquire_bucket_handle_guard(bucket)
+    pub(super) fn initialize_index_catalog<'a>(
+        &'a self,
+        authorization: &'a AuthorizedVectorRequest,
+        index: &'a CatalogName,
+    ) -> BoxFuture<'a, Result<(), ProtocolError>> {
+        async move {
+            let bucket = authorization.bucket.as_ref().ok_or_else(unavailable)?;
+            let catalog = authorization.catalog.as_ref().ok_or_else(unavailable)?;
+            let lifecycle = Arc::new(
+                self.buckets()
+                    .acquire_bucket_handle_guard(bucket)
+                    .await
+                    .map_err(bucket_error)?,
+            );
+            let metadata = self
+                .buckets()
+                .read_managed_bucket_metadata(bucket, &lifecycle)
                 .await
-                .map_err(bucket_error)?,
-        );
-        let metadata = self
-            .buckets()
-            .read_managed_bucket_metadata(bucket, &lifecycle)
-            .await
-            .map_err(bucket_error)?;
-        let facts = authorization_facts(bucket, &metadata)?;
-        authorization
-            .verified
-            .authorize(
-                authorization.verified.request(),
-                &VectorTarget::NewIndex {
-                    bucket: &facts,
-                    index_name: index,
-                },
-            )
-            .await?;
-        #[cfg(test)]
-        maybe_pause_vector_bucket(bucket, VectorBucketPausePoint::BeforeIndexCatalogParent).await;
-        catalog
-            .ensure_vector_catalog_parent(bucket, lifecycle.clone())
-            .await
-            .map_err(catalog_error)?;
-        if lifecycle.is_lock_lost() {
-            return Err(unavailable());
-        }
-        Ok(())
-    }
-
-    pub(super) async fn execute_bucket(
-        &self,
-        authorization: AuthorizedVectorRequest,
-        request: &Request,
-    ) -> Result<Response, ProtocolError> {
-        if let Request::CreateVectorBucket(input) = request {
-            let envelope = authorization
+                .map_err(bucket_error)?;
+            let facts = authorization_facts(bucket, &metadata)?;
+            authorization
                 .verified
                 .authorize(
-                    request,
-                    &VectorTarget::NewBucket {
-                        public_name: &input.vector_bucket_name,
+                    authorization.verified.request(),
+                    &VectorTarget::NewIndex {
+                        bucket: &facts,
+                        index_name: index,
                     },
                 )
                 .await?;
-            let effective = encryption::requested(input.encryption_configuration.as_ref(), None)?;
-            encryption::preflight(&self.server, &envelope, &effective, true).await?;
-            let account = AccountNamespaceId::try_new(String::new()).map_err(|_| unavailable())?;
-            let public_name = BucketPublicName::try_new(input.vector_bucket_name.clone()).map_err(|_| denied())?;
-            let usecase = self.buckets();
-            let storage_id = usecase
-                .checked_storage_bucket_id(BucketKind::Vector, &account, &self.region, &public_name)
-                .map_err(bucket_error)?;
-            let handle = BucketHandle::try_from_parts(
-                BucketKind::Vector,
-                account,
-                self.region.clone(),
-                public_name,
-                storage_id,
-                BucketIncarnation::try_new(Uuid::new_v4()).map_err(|_| unavailable())?,
-            )
-            .map_err(|_| denied())?;
-            let tagging = PersistedTagging {
-                tag_set: input
-                    .tags
-                    .iter()
-                    .flat_map(|tags| tags.iter())
-                    .map(|(key, value)| PersistedTag {
-                        key: Some(key.clone()),
-                        value: Some(value.clone()),
-                    })
-                    .collect(),
-            };
-            let tags = if tagging.tag_set.is_empty() {
-                Vec::new()
-            } else {
-                crate::app::storage_api::vector_usecase::serialize(&tagging).map_err(|_| unavailable())?
-            };
-            let handle = usecase
-                .create_managed_bucket(handle, encryption::configuration_xml(&effective)?, tags)
+            #[cfg(test)]
+            maybe_pause_vector_bucket(bucket, VectorBucketPausePoint::BeforeIndexCatalogParent).await;
+            catalog
+                .ensure_vector_catalog_parent(bucket, lifecycle.clone())
                 .await
-                .map_err(bucket_error)?;
-            return Ok(Response::CreateVectorBucket(dto::CreateVectorBucketOutput {
-                vector_bucket_arn: arn(&handle),
-            }));
+                .map_err(catalog_error)?;
+            if lifecycle.is_lock_lost() {
+                return Err(unavailable());
+            }
+            Ok(())
         }
-        if let Request::ListVectorBuckets(input) = request {
-            authorization
-                .verified
-                .authorize(request, &VectorTarget::Service)
-                .await
-                .map_err(normalize_resource_list_error)?;
-            let pagination = ResourceListPagination::for_request(self, &authorization, request, None)
-                .map_err(normalize_resource_list_error)?;
-            let cursor = pagination
-                .decode(input.next_token.as_deref())
-                .map_err(normalize_resource_list_error)?;
-            let snapshots = self
+        .boxed()
+    }
+
+    pub(super) fn execute_bucket<'a>(
+        &'a self,
+        authorization: AuthorizedVectorRequest,
+        request: &'a Request,
+    ) -> BoxFuture<'a, Result<Response, ProtocolError>> {
+        async move {
+            if let Request::CreateVectorBucket(input) = request {
+                let envelope = authorization
+                    .verified
+                    .authorize(
+                        request,
+                        &VectorTarget::NewBucket {
+                            public_name: &input.vector_bucket_name,
+                        },
+                    )
+                    .await?;
+                let effective = encryption::requested(input.encryption_configuration.as_ref(), None)?;
+                encryption::preflight(&self.server, &envelope, &effective, true).await?;
+                let account = AccountNamespaceId::try_new(String::new()).map_err(|_| unavailable())?;
+                let public_name = BucketPublicName::try_new(input.vector_bucket_name.clone()).map_err(|_| denied())?;
+                let usecase = self.buckets();
+                let storage_id = usecase
+                    .checked_storage_bucket_id(BucketKind::Vector, &account, &self.region, &public_name)
+                    .map_err(bucket_error)?;
+                let handle = BucketHandle::try_from_parts(
+                    BucketKind::Vector,
+                    account,
+                    self.region.clone(),
+                    public_name,
+                    storage_id,
+                    BucketIncarnation::try_new(Uuid::new_v4()).map_err(|_| unavailable())?,
+                )
+                .map_err(|_| denied())?;
+                let tagging = PersistedTagging {
+                    tag_set: input
+                        .tags
+                        .iter()
+                        .flat_map(|tags| tags.iter())
+                        .map(|(key, value)| PersistedTag {
+                            key: Some(key.clone()),
+                            value: Some(value.clone()),
+                        })
+                        .collect(),
+                };
+                let tags = if tagging.tag_set.is_empty() {
+                    Vec::new()
+                } else {
+                    crate::app::storage_api::vector_usecase::serialize(&tagging).map_err(|_| unavailable())?
+                };
+                let handle = usecase
+                    .create_managed_bucket(handle, encryption::configuration_xml(&effective)?, tags)
+                    .await
+                    .map_err(bucket_error)?;
+                return Ok(Response::CreateVectorBucket(dto::CreateVectorBucketOutput {
+                    vector_bucket_arn: arn(&handle),
+                }));
+            }
+            if let Request::ListVectorBuckets(input) = request {
+                authorization
+                    .verified
+                    .authorize(request, &VectorTarget::Service)
+                    .await
+                    .map_err(normalize_resource_list_error)?;
+                let pagination = ResourceListPagination::for_request(self, &authorization, request, None)
+                    .map_err(normalize_resource_list_error)?;
+                let cursor = pagination
+                    .decode(input.next_token.as_deref())
+                    .map_err(normalize_resource_list_error)?;
+                let snapshots = self
+                    .buckets()
+                    .list_managed_buckets(&AccountNamespaceId::try_new(String::new()).map_err(|_| unavailable())?, &self.region)
+                    .await
+                    .map_err(|error| normalize_resource_list_error(bucket_error(error)))?;
+                let max = usize::try_from(input.max_results.unwrap_or(500)).map_err(|_| denied())?;
+                if let Some(cursor) = &cursor
+                    && let Some((handle, _)) = snapshots
+                        .iter()
+                        .find(|(handle, _)| handle.public_name().as_str() == cursor.after)
+                {
+                    pagination
+                        .check_identity(cursor, handle, None)
+                        .map_err(normalize_resource_list_error)?;
+                }
+                let mut buckets: Vec<_> = snapshots
+                    .into_iter()
+                    .filter(|(handle, _)| {
+                        cursor
+                            .as_ref()
+                            .is_none_or(|cursor| handle.public_name().as_str() > cursor.after.as_str())
+                            && input
+                                .prefix
+                                .as_ref()
+                                .is_none_or(|prefix| handle.public_name().as_str().starts_with(prefix))
+                    })
+                    .take(max.checked_add(1).ok_or_else(unavailable)?)
+                    .collect();
+                let next_token = if buckets.len() > max {
+                    buckets.pop();
+                    let (last, _) = buckets.last().ok_or_else(unavailable)?;
+                    Some(
+                        pagination
+                            .encode(last.public_name().as_str(), last, None)
+                            .map_err(normalize_resource_list_error)?,
+                    )
+                } else {
+                    None
+                };
+                authorization
+                    .verified
+                    .authorize(request, &VectorTarget::Service)
+                    .await
+                    .map_err(normalize_resource_list_error)?;
+                return Ok(Response::ListVectorBuckets(dto::ListVectorBucketsOutput {
+                    vector_buckets: buckets
+                        .into_iter()
+                        .map(|(handle, snapshot)| dto::VectorBucketSummary {
+                            vector_bucket_name: handle.public_name().as_str().into(),
+                            vector_bucket_arn: arn(&handle),
+                            creation_time: snapshot.created.unix_timestamp_nanos() as f64 / 1_000_000_000.0,
+                        })
+                        .collect(),
+                    next_token,
+                }));
+            }
+            let bucket = authorization.bucket.as_ref().ok_or_else(unavailable)?;
+            if let Some(plan) = bucket_mutation_plan(request) {
+                return self
+                    .execute_authorized_bucket_mutation(&authorization, request, bucket, plan)
+                    .await;
+            }
+            if let Request::ListIndexes(input) = request {
+                return self
+                    .list_indexes(&authorization, request, bucket, input)
+                    .await
+                    .map_err(normalize_resource_list_error);
+            }
+            let (guard, metadata, facts) = self.authorize_bucket_with_fence(&authorization, request, bucket).await?;
+            let response = match request {
+                Request::GetVectorBucket(_) => Response::GetVectorBucket(dto::GetVectorBucketOutput {
+                    vector_bucket: dto::VectorBucket {
+                        vector_bucket_name: bucket.public_name().as_str().into(),
+                        vector_bucket_arn: arn(bucket),
+                        creation_time: metadata.created.unix_timestamp_nanos() as f64 / 1_000_000_000.0,
+                        encryption_configuration: encryption::public_configuration(&encryption::stored(&metadata)?),
+                        default_index_mode: Some(dto::IndexMode::Enhanced),
+                    },
+                }),
+                Request::GetVectorBucketPolicy(_) => {
+                    if metadata.policy_config_json.is_empty() {
+                        return Err(ProtocolError::new(ErrorCode::NotFound, "The vector bucket policy does not exist"));
+                    }
+                    Response::GetVectorBucketPolicy(dto::GetVectorBucketPolicyOutput {
+                        policy: Some(String::from_utf8(metadata.policy_config_json.clone()).map_err(|_| unavailable())?),
+                    })
+                }
+                Request::ListTagsForResource(_) => {
+                    Response::ListTagsForResource(dto::ListTagsForResourceOutput { tags: facts.tags })
+                }
+                Request::PutVectorBucketDefaultIndexMode(input) => {
+                    if input.default_index_mode != dto::IndexMode::Enhanced {
+                        return Err(ProtocolError::validation("defaultIndexMode", "only ENHANCED is supported"));
+                    }
+                    Response::PutVectorBucketDefaultIndexMode(dto::PutVectorBucketDefaultIndexModeOutput {})
+                }
+                _ => {
+                    return Err(ProtocolError::new(
+                        ErrorCode::InternalServer,
+                        "request does not match its admitted target",
+                    ));
+                }
+            };
+            if guard.is_lock_lost() {
+                return Err(unavailable());
+            }
+            Ok(response)
+        }
+        .boxed()
+    }
+
+    fn verify_list_indexes_parent_bucket<'a>(&'a self, bucket: &'a BucketHandle) -> BoxFuture<'a, Result<(), ProtocolError>> {
+        async move {
+            let guard = self
                 .buckets()
-                .list_managed_buckets(&AccountNamespaceId::try_new(String::new()).map_err(|_| unavailable())?, &self.region)
+                .acquire_bucket_handle_guard(bucket)
                 .await
                 .map_err(|error| normalize_resource_list_error(bucket_error(error)))?;
-            let max = usize::try_from(input.max_results.unwrap_or(500)).map_err(|_| denied())?;
-            if let Some(cursor) = &cursor
-                && let Some((handle, _)) = snapshots
-                    .iter()
-                    .find(|(handle, _)| handle.public_name().as_str() == cursor.after)
-            {
-                pagination
-                    .check_identity(cursor, handle, None)
-                    .map_err(normalize_resource_list_error)?;
+            if guard.is_lock_lost() {
+                return Err(unavailable());
             }
-            let mut buckets: Vec<_> = snapshots
-                .into_iter()
-                .filter(|(handle, _)| {
-                    cursor
-                        .as_ref()
-                        .is_none_or(|cursor| handle.public_name().as_str() > cursor.after.as_str())
-                        && input
-                            .prefix
-                            .as_ref()
-                            .is_none_or(|prefix| handle.public_name().as_str().starts_with(prefix))
-                })
-                .take(max.checked_add(1).ok_or_else(unavailable)?)
-                .collect();
-            let next_token = if buckets.len() > max {
-                buckets.pop();
-                let (last, _) = buckets.last().ok_or_else(unavailable)?;
-                Some(
-                    pagination
-                        .encode(last.public_name().as_str(), last, None)
-                        .map_err(normalize_resource_list_error)?,
-                )
-            } else {
-                None
-            };
-            authorization
-                .verified
-                .authorize(request, &VectorTarget::Service)
-                .await
-                .map_err(normalize_resource_list_error)?;
-            return Ok(Response::ListVectorBuckets(dto::ListVectorBucketsOutput {
-                vector_buckets: buckets
-                    .into_iter()
-                    .map(|(handle, snapshot)| dto::VectorBucketSummary {
-                        vector_bucket_name: handle.public_name().as_str().into(),
-                        vector_bucket_arn: arn(&handle),
-                        creation_time: snapshot.created.unix_timestamp_nanos() as f64 / 1_000_000_000.0,
-                    })
-                    .collect(),
-                next_token,
-            }));
+            Ok(())
         }
-        let bucket = authorization.bucket.as_ref().ok_or_else(unavailable)?;
-        if let Some(plan) = bucket_mutation_plan(request) {
-            return self
-                .execute_authorized_bucket_mutation(&authorization, request, bucket, plan)
-                .await;
-        }
-        if let Request::ListIndexes(input) = request {
-            return self
-                .list_indexes(&authorization, request, bucket, input)
-                .await
-                .map_err(normalize_resource_list_error);
-        }
-        let (guard, metadata, facts) = self.authorize_bucket_with_fence(&authorization, request, bucket).await?;
-        let response = match request {
-            Request::GetVectorBucket(_) => Response::GetVectorBucket(dto::GetVectorBucketOutput {
-                vector_bucket: dto::VectorBucket {
-                    vector_bucket_name: bucket.public_name().as_str().into(),
-                    vector_bucket_arn: arn(bucket),
-                    creation_time: metadata.created.unix_timestamp_nanos() as f64 / 1_000_000_000.0,
-                    encryption_configuration: encryption::public_configuration(&encryption::stored(&metadata)?),
-                    default_index_mode: Some(dto::IndexMode::Enhanced),
-                },
-            }),
-            Request::GetVectorBucketPolicy(_) => {
-                if metadata.policy_config_json.is_empty() {
-                    return Err(ProtocolError::new(ErrorCode::NotFound, "The vector bucket policy does not exist"));
-                }
-                Response::GetVectorBucketPolicy(dto::GetVectorBucketPolicyOutput {
-                    policy: Some(String::from_utf8(metadata.policy_config_json.clone()).map_err(|_| unavailable())?),
-                })
-            }
-            Request::ListTagsForResource(_) => Response::ListTagsForResource(dto::ListTagsForResourceOutput { tags: facts.tags }),
-            Request::PutVectorBucketDefaultIndexMode(input) => {
-                if input.default_index_mode != dto::IndexMode::Enhanced {
-                    return Err(ProtocolError::validation("defaultIndexMode", "only ENHANCED is supported"));
-                }
-                Response::PutVectorBucketDefaultIndexMode(dto::PutVectorBucketDefaultIndexModeOutput {})
-            }
-            _ => {
-                return Err(ProtocolError::new(
-                    ErrorCode::InternalServer,
-                    "request does not match its admitted target",
-                ));
-            }
-        };
-        if guard.is_lock_lost() {
-            return Err(unavailable());
-        }
-        Ok(response)
+        .boxed()
     }
 
-    async fn verify_list_indexes_parent_bucket(&self, bucket: &BucketHandle) -> Result<(), ProtocolError> {
-        let guard = self
-            .buckets()
-            .acquire_bucket_handle_guard(bucket)
-            .await
-            .map_err(|error| normalize_resource_list_error(bucket_error(error)))?;
-        if guard.is_lock_lost() {
-            return Err(unavailable());
-        }
-        Ok(())
-    }
-
-    async fn open_listed_vector_index(
-        &self,
-        catalog: &Catalog,
-        bucket: &BucketHandle,
-        namespace: &crate::table_catalog::Namespace,
-        name: &CatalogName,
-    ) -> Result<
-        Option<(
-            crate::table_catalog::VectorCatalogOperationGuard,
-            crate::table_catalog::VectorCatalogEntry,
-        )>,
-        ProtocolError,
+    fn open_listed_vector_index<'a>(
+        &'a self,
+        catalog: &'a Catalog,
+        bucket: &'a BucketHandle,
+        namespace: &'a crate::table_catalog::Namespace,
+        name: &'a CatalogName,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            Option<(
+                crate::table_catalog::VectorCatalogOperationGuard,
+                crate::table_catalog::VectorCatalogEntry,
+            )>,
+            ProtocolError,
+        >,
     > {
-        for _attempt in 0..2 {
-            match catalog.begin_vector_operation(bucket, namespace, name).await {
-                Ok((operation, current)) => {
-                    if operation.resource_identity().vector_bucket() != Some(bucket) {
-                        self.verify_list_indexes_parent_bucket(bucket).await?;
-                        return Err(unavailable());
-                    }
-                    operation
-                        .check_held()
-                        .map_err(|error| normalize_resource_list_error(catalog_error(error)))?;
-                    return Ok(Some((operation, current)));
-                }
-                Err(
-                    TableCatalogStoreError::NotFound(_)
-                    | TableCatalogStoreError::NamespaceNotFound(_)
-                    | TableCatalogStoreError::TableNotFound(_),
-                ) => {
-                    self.verify_list_indexes_parent_bucket(bucket).await?;
-                    return Ok(None);
-                }
-                Err(TableCatalogStoreError::Conflict(message)) if is_per_index_lifetime_conflict(&message) => {
-                    self.verify_list_indexes_parent_bucket(bucket).await?;
-                }
-                Err(TableCatalogStoreError::Conflict(message)) => {
-                    self.verify_list_indexes_parent_bucket(bucket).await?;
-                    return Err(map_list_indexes_non_race_conflict(&message));
-                }
-                Err(TableCatalogStoreError::Internal(message)) => {
-                    self.verify_list_indexes_parent_bucket(bucket).await?;
-                    return Err(catalog_error(TableCatalogStoreError::Internal(message)));
-                }
-                Err(error) => return Err(normalize_resource_list_error(catalog_error(error))),
-            }
-        }
-        self.verify_list_indexes_parent_bucket(bucket).await?;
-        Err(unavailable())
-    }
-
-    async fn list_indexes(
-        &self,
-        authorization: &AuthorizedVectorRequest,
-        request: &Request,
-        bucket: &BucketHandle,
-        input: &dto::ListIndexesInput,
-    ) -> Result<Response, ProtocolError> {
-        use crate::table_catalog::TableCatalogStore;
-
-        // Authorize against the authoritative bucket state before touching the Catalog,
-        // then drop the fence so Catalog list/read methods do not nest lifecycle locks.
-        let (pre_guard, _, _) = self
-            .authorize_bucket_with_fence(authorization, request, bucket)
-            .await
-            .map_err(normalize_resource_list_error)?;
-        drop(pre_guard);
-
-        let pagination = ResourceListPagination::for_request(self, authorization, request, Some(bucket))
-            .map_err(normalize_resource_list_error)?;
-        let position = pagination
-            .decode(input.next_token.as_deref())
-            .map_err(normalize_resource_list_error)?;
-        let max = usize::try_from(input.max_results.unwrap_or(500)).map_err(|_| denied())?;
-        let (prefix_page_floor, max_scanned_pages) = list_indexes_scan_limits(bucket);
-        let raw_page_size = max.checked_add(1).ok_or_else(unavailable)?;
-        let bounded_page_size = if input.prefix.is_some() {
-            raw_page_size.max(prefix_page_floor)
-        } else {
-            raw_page_size
-        };
-        let page_size = NonZeroUsize::new(bounded_page_size).ok_or_else(unavailable)?;
-        let catalog = match self.catalog(bucket, authorization.reader.clone()).await {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                self.verify_list_indexes_parent_bucket(bucket).await?;
-                return Err(normalize_resource_list_error(error));
-            }
-        };
-        let namespace = index_namespace()?;
-        let mut cursor = if let Some(position) = &position {
-            let name = CatalogName::parse(&position.after).map_err(|_| unavailable())?;
-            let mut anchor_verified = false;
+        async move {
             for _attempt in 0..2 {
-                match catalog.begin_vector_operation(bucket, &namespace, &name).await {
-                    Ok((operation, _)) => {
-                        let resource = operation.resource_identity();
-                        if resource.vector_bucket() != Some(bucket) {
+                match catalog.begin_vector_operation(bucket, namespace, name).await {
+                    Ok((operation, current)) => {
+                        if operation.resource_identity().vector_bucket() != Some(bucket) {
                             self.verify_list_indexes_parent_bucket(bucket).await?;
                             return Err(unavailable());
                         }
-                        pagination.check_identity(position, bucket, Some(resource.table_id().as_str()))?;
                         operation
                             .check_held()
                             .map_err(|error| normalize_resource_list_error(catalog_error(error)))?;
-                        anchor_verified = true;
-                        break;
+                        return Ok(Some((operation, current)));
                     }
                     Err(
                         TableCatalogStoreError::NotFound(_)
@@ -780,8 +732,7 @@ impl DefaultVectorUsecase {
                         | TableCatalogStoreError::TableNotFound(_),
                     ) => {
                         self.verify_list_indexes_parent_bucket(bucket).await?;
-                        anchor_verified = true;
-                        break;
+                        return Ok(None);
                     }
                     Err(TableCatalogStoreError::Conflict(message)) if is_per_index_lifetime_conflict(&message) => {
                         self.verify_list_indexes_parent_bucket(bucket).await?;
@@ -797,89 +748,180 @@ impl DefaultVectorUsecase {
                     Err(error) => return Err(normalize_resource_list_error(catalog_error(error))),
                 }
             }
-            if !anchor_verified {
-                // Anchor index lifetime kept changing across retries (`Vector Index lifetime changed`)
-                // while the parent bucket remained the same, so its table_id cannot match the token.
-                return Err(ProtocolError::validation("nextToken", "Invalid continuation token"));
-            }
-            Some(
-                catalog
-                    .vector_index_list_cursor_after(bucket, &namespace, &name)
-                    .map_err(|error| normalize_resource_list_error(catalog_error(error)))?,
-            )
-        } else {
-            None
-        };
+            self.verify_list_indexes_parent_bucket(bucket).await?;
+            Err(unavailable())
+        }
+        .boxed()
+    }
 
-        let mut indexes = Vec::with_capacity(max.min(64));
-        let mut last_returned: Option<(String, String)> = None;
-        let mut next_token = None;
-        let mut scanned_pages = 0usize;
-        let scan_started = Instant::now();
+    fn list_indexes<'a>(
+        &'a self,
+        authorization: &'a AuthorizedVectorRequest,
+        request: &'a Request,
+        bucket: &'a BucketHandle,
+        input: &'a dto::ListIndexesInput,
+    ) -> BoxFuture<'a, Result<Response, ProtocolError>> {
+        async move {
+            use crate::table_catalog::TableCatalogStore;
 
-        'pages: loop {
-            if scanned_pages >= max_scanned_pages || scan_started.elapsed() >= LIST_INDEXES_SCAN_DEADLINE {
-                return Err(ProtocolError::new(
-                    ErrorCode::ServiceUnavailable,
-                    "Vector Index prefix scan budget exceeded",
-                ));
-            }
-            scanned_pages += 1;
-
-            let page = match catalog
-                .list_tables_page(
-                    bucket.storage_bucket_id().as_str(),
-                    &namespace.public_name(),
-                    cursor.as_deref(),
-                    page_size,
-                )
+            // Authorize against the authoritative bucket state before touching the Catalog,
+            // then drop the fence so Catalog list/read methods do not nest lifecycle locks.
+            let (pre_guard, _, _) = self
+                .authorize_bucket_with_fence(authorization, request, bucket)
                 .await
-            {
-                Ok(page) => page,
-                Err(TableCatalogStoreError::Conflict(message)) => {
-                    self.verify_list_indexes_parent_bucket(bucket).await?;
-                    return Err(map_list_indexes_non_race_conflict(&message));
-                }
+                .map_err(normalize_resource_list_error)?;
+            drop(pre_guard);
+
+            let pagination = ResourceListPagination::for_request(self, authorization, request, Some(bucket))
+                .map_err(normalize_resource_list_error)?;
+            let position = pagination
+                .decode(input.next_token.as_deref())
+                .map_err(normalize_resource_list_error)?;
+            let max = usize::try_from(input.max_results.unwrap_or(500)).map_err(|_| denied())?;
+            let (prefix_page_floor, max_scanned_pages) = list_indexes_scan_limits(bucket);
+            let raw_page_size = max.checked_add(1).ok_or_else(unavailable)?;
+            let bounded_page_size = if input.prefix.is_some() {
+                raw_page_size.max(prefix_page_floor)
+            } else {
+                raw_page_size
+            };
+            let page_size = NonZeroUsize::new(bounded_page_size).ok_or_else(unavailable)?;
+            let catalog = match self.catalog(bucket, authorization.reader.clone()).await {
+                Ok(catalog) => catalog,
                 Err(error) => {
-                    if matches!(error, TableCatalogStoreError::NotFound(_) | TableCatalogStoreError::Internal(_)) {
-                        self.verify_list_indexes_parent_bucket(bucket).await?;
-                    }
-                    return Err(normalize_resource_list_error(catalog_error(error)));
+                    self.verify_list_indexes_parent_bucket(bucket).await?;
+                    return Err(normalize_resource_list_error(error));
                 }
             };
-            #[cfg(test)]
-            maybe_pause_vector_bucket(bucket, VectorBucketPausePoint::AfterListIndexesPageFetched).await;
+            let namespace = index_namespace()?;
+            let mut cursor = if let Some(position) = &position {
+                let name = CatalogName::parse(&position.after).map_err(|_| unavailable())?;
+                let mut anchor_verified = false;
+                for _attempt in 0..2 {
+                    match catalog.begin_vector_operation(bucket, &namespace, &name).await {
+                        Ok((operation, _)) => {
+                            let resource = operation.resource_identity();
+                            if resource.vector_bucket() != Some(bucket) {
+                                self.verify_list_indexes_parent_bucket(bucket).await?;
+                                return Err(unavailable());
+                            }
+                            pagination.check_identity(position, bucket, Some(resource.table_id().as_str()))?;
+                            operation
+                                .check_held()
+                                .map_err(|error| normalize_resource_list_error(catalog_error(error)))?;
+                            anchor_verified = true;
+                            break;
+                        }
+                        Err(
+                            TableCatalogStoreError::NotFound(_)
+                            | TableCatalogStoreError::NamespaceNotFound(_)
+                            | TableCatalogStoreError::TableNotFound(_),
+                        ) => {
+                            self.verify_list_indexes_parent_bucket(bucket).await?;
+                            anchor_verified = true;
+                            break;
+                        }
+                        Err(TableCatalogStoreError::Conflict(message)) if is_per_index_lifetime_conflict(&message) => {
+                            self.verify_list_indexes_parent_bucket(bucket).await?;
+                        }
+                        Err(TableCatalogStoreError::Conflict(message)) => {
+                            self.verify_list_indexes_parent_bucket(bucket).await?;
+                            return Err(map_list_indexes_non_race_conflict(&message));
+                        }
+                        Err(TableCatalogStoreError::Internal(message)) => {
+                            self.verify_list_indexes_parent_bucket(bucket).await?;
+                            return Err(catalog_error(TableCatalogStoreError::Internal(message)));
+                        }
+                        Err(error) => return Err(normalize_resource_list_error(catalog_error(error))),
+                    }
+                }
+                if !anchor_verified {
+                    // Anchor index lifetime kept changing across retries (`Vector Index lifetime changed`)
+                    // while the parent bucket remained the same, so its table_id cannot match the token.
+                    return Err(ProtocolError::validation("nextToken", "Invalid continuation token"));
+                }
+                Some(
+                    catalog
+                        .vector_index_list_cursor_after(bucket, &namespace, &name)
+                        .map_err(|error| normalize_resource_list_error(catalog_error(error)))?,
+                )
+            } else {
+                None
+            };
 
-            for listed in page.entries {
-                if input.prefix.as_ref().is_some_and(|prefix| !listed.table.starts_with(prefix)) {
-                    continue;
+            let mut indexes = Vec::with_capacity(max.min(64));
+            let mut last_returned: Option<(String, String)> = None;
+            let mut next_token = None;
+            let mut scanned_pages = 0usize;
+            let scan_started = Instant::now();
+
+            'pages: loop {
+                if scanned_pages >= max_scanned_pages || scan_started.elapsed() >= LIST_INDEXES_SCAN_DEADLINE {
+                    return Err(ProtocolError::new(
+                        ErrorCode::ServiceUnavailable,
+                        "Vector Index prefix scan budget exceeded",
+                    ));
                 }
-                if indexes.len() == max {
-                    let (name, table_id) = last_returned.as_ref().ok_or_else(unavailable)?;
-                    next_token = Some(pagination.encode(name, bucket, Some(table_id))?);
-                    break 'pages;
-                }
-                let name = CatalogName::parse(&listed.table).map_err(|_| unavailable())?;
-                let Some((operation, current)) = self.open_listed_vector_index(&catalog, bucket, &namespace, &name).await? else {
-                    continue;
+                scanned_pages += 1;
+
+                let page = match catalog
+                    .list_tables_page(
+                        bucket.storage_bucket_id().as_str(),
+                        &namespace.public_name(),
+                        cursor.as_deref(),
+                        page_size,
+                    )
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(TableCatalogStoreError::Conflict(message)) => {
+                        self.verify_list_indexes_parent_bucket(bucket).await?;
+                        return Err(map_list_indexes_non_race_conflict(&message));
+                    }
+                    Err(error) => {
+                        if matches!(error, TableCatalogStoreError::NotFound(_) | TableCatalogStoreError::Internal(_)) {
+                            self.verify_list_indexes_parent_bucket(bucket).await?;
+                        }
+                        return Err(normalize_resource_list_error(catalog_error(error)));
+                    }
                 };
-                let table_id = operation.resource_identity().table_id().as_str().to_owned();
-                last_returned = Some((listed.table.clone(), table_id));
-                indexes.push(dto::IndexSummary {
-                    vector_bucket_name: bucket.public_name().as_str().into(),
-                    index_name: listed.table,
-                    index_arn: format!("{}/index/{}", arn(bucket), name.as_str()),
-                    creation_time: current.created_at().map_err(catalog_error)?.unix_timestamp_nanos() as f64 / 1_000_000_000.0,
-                });
-            }
-            match page.next_cursor {
-                Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
-                Some(_) => return Err(unavailable()),
-                None => break,
-            }
-        }
+                #[cfg(test)]
+                maybe_pause_vector_bucket(bucket, VectorBucketPausePoint::AfterListIndexesPageFetched).await;
 
-        let (_post_guard, _, _) = self.authorize_bucket_with_fence(authorization, request, bucket).await?;
-        Ok(Response::ListIndexes(dto::ListIndexesOutput { next_token, indexes }))
+                for listed in page.entries {
+                    if input.prefix.as_ref().is_some_and(|prefix| !listed.table.starts_with(prefix)) {
+                        continue;
+                    }
+                    if indexes.len() == max {
+                        let (name, table_id) = last_returned.as_ref().ok_or_else(unavailable)?;
+                        next_token = Some(pagination.encode(name, bucket, Some(table_id))?);
+                        break 'pages;
+                    }
+                    let name = CatalogName::parse(&listed.table).map_err(|_| unavailable())?;
+                    let Some((operation, current)) = self.open_listed_vector_index(&catalog, bucket, &namespace, &name).await?
+                    else {
+                        continue;
+                    };
+                    let table_id = operation.resource_identity().table_id().as_str().to_owned();
+                    last_returned = Some((listed.table.clone(), table_id));
+                    indexes.push(dto::IndexSummary {
+                        vector_bucket_name: bucket.public_name().as_str().into(),
+                        index_name: listed.table,
+                        index_arn: format!("{}/index/{}", arn(bucket), name.as_str()),
+                        creation_time: current.created_at().map_err(catalog_error)?.unix_timestamp_nanos() as f64
+                            / 1_000_000_000.0,
+                    });
+                }
+                match page.next_cursor {
+                    Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
+                    Some(_) => return Err(unavailable()),
+                    None => break,
+                }
+            }
+
+            let (_post_guard, _, _) = self.authorize_bucket_with_fence(authorization, request, bucket).await?;
+            Ok(Response::ListIndexes(dto::ListIndexesOutput { next_token, indexes }))
+        }
+        .boxed()
     }
 }

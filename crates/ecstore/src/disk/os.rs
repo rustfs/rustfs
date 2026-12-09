@@ -2852,7 +2852,12 @@ const DEFAULT_FSYNC_WORKER_IDLE_SPIN_ITERS: usize = 256;
 const MAX_FSYNC_WORKER_IDLE_SPIN_ITERS: usize = 1024;
 const FALLBACK_NAMESPACE_QUEUE_SHARDS: usize = 8;
 
-const ENV_FSYNC_WORKERS_PER_DISK: &str = "RUSTFS_EXPERIMENTAL_FSYNC_WORKERS_PER_DISK";
+const ENV_FSYNC_WORKERS_PER_DISK: &str = "RUSTFS_FSYNC_WORKERS_PER_DISK";
+/// Upper bound for the configured or derived fsync worker count.
+const MAX_CONFIGURED_FSYNC_WORKERS_PER_DISK: usize = 128;
+/// Device-derived defaults stay within this range.
+#[cfg(target_os = "linux")]
+const DEVICE_FSYNC_WORKERS_RANGE: std::ops::RangeInclusive<usize> = MAX_FSYNC_WORKERS_PER_DISK..=64;
 const ENV_FSYNC_WORKER_IDLE_SPIN_ITERS: &str = "RUSTFS_EXPERIMENTAL_FSYNC_WORKER_IDLE_SPIN_ITERS";
 const ENV_FSYNC_WORKER_KEEP_MULTIPLE_IDLE: &str = "RUSTFS_EXPERIMENTAL_FSYNC_WORKER_KEEP_MULTIPLE_IDLE";
 
@@ -2865,9 +2870,29 @@ struct FsyncWorkerPolicy {
 
 impl FsyncWorkerPolicy {
     fn from_env() -> Self {
-        let max_workers = match rustfs_utils::get_env_usize(ENV_FSYNC_WORKERS_PER_DISK, MAX_FSYNC_WORKERS_PER_DISK) {
-            4 => 4,
-            _ => MAX_FSYNC_WORKERS_PER_DISK,
+        Self::from_env_with_default(MAX_FSYNC_WORKERS_PER_DISK)
+    }
+
+    /// Policy for the disk at `root`: `RUSTFS_FSYNC_WORKERS_PER_DISK` when set,
+    /// otherwise a count derived from the block device queue.
+    ///
+    /// Every metadata barrier of a PUT or DELETE runs on this lane, and each
+    /// worker sits in `fsync` until the filesystem commits. The journal (jbd2,
+    /// XFS log) commits all waiting callers together, so the number of workers
+    /// is how many barriers one commit can carry. With 8, sixteen clients
+    /// deleting at once queue behind eight commits at a time; on a virtio disk
+    /// with a 256-request queue, 32 workers raised DELETE from ~850 to ~1,150
+    /// obj/s one by one and from ~1,000 to ~1,800 in batches of 100, with the
+    /// same `fsync` calls in the same order. Waiting workers cost a blocked
+    /// thread each, not CPU, so the default follows the device queue depth.
+    fn for_disk(root: &Path) -> Self {
+        Self::from_env_with_default(device_fsync_workers(root).unwrap_or(MAX_FSYNC_WORKERS_PER_DISK))
+    }
+
+    fn from_env_with_default(default_workers: usize) -> Self {
+        let max_workers = match rustfs_utils::get_env_usize(ENV_FSYNC_WORKERS_PER_DISK, default_workers) {
+            n @ 1..=MAX_CONFIGURED_FSYNC_WORKERS_PER_DISK => n,
+            _ => default_workers,
         };
         Self {
             max_workers,
@@ -2880,6 +2905,28 @@ impl FsyncWorkerPolicy {
 
 // Resolve once so each queue uses one policy throughout worker retirement and respawn.
 static FSYNC_WORKER_POLICY: LazyLock<FsyncWorkerPolicy> = LazyLock::new(FsyncWorkerPolicy::from_env);
+
+/// One fsync worker per eight requests the device queue accepts
+/// (`queue/nr_requests` of the disk holding `root`), within
+/// `DEVICE_FSYNC_WORKERS_RANGE`. `None` when the device is unknown.
+#[cfg(target_os = "linux")]
+fn device_fsync_workers(root: &Path) -> Option<usize> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = std::fs::metadata(root).ok()?.dev();
+    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+    let device = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+    // A partition has no queue of its own: use its disk's.
+    let queue = [device.join("queue"), device.join("../queue")]
+        .into_iter()
+        .find(|queue| queue.is_dir())?;
+    let nr_requests: usize = std::fs::read_to_string(queue.join("nr_requests")).ok()?.trim().parse().ok()?;
+    Some((nr_requests / 8).clamp(*DEVICE_FSYNC_WORKERS_RANGE.start(), *DEVICE_FSYNC_WORKERS_RANGE.end()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn device_fsync_workers(_root: &Path) -> Option<usize> {
+    None
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiskBlockingLane {
@@ -3356,7 +3403,7 @@ pub(crate) fn register_disk_blocking_queue(root: &Path, io_root: &Path) -> Arc<D
             matches.then(|| entry.queue.upgrade()).flatten()
         })
         .unwrap_or_else(|| {
-            let queue = DiskBlockingQueue::new();
+            let queue = DiskBlockingQueue::with_fsync_worker_policy(FsyncWorkerPolicy::for_disk(root));
             queues.push(RegisteredDiskBlockingQueue {
                 #[cfg(not(unix))]
                 root: root.to_path_buf(),
@@ -3513,7 +3560,7 @@ impl MetadataMutationLockHandle {
 
 /// Distinct handle for the per-path namespace mutation lock domain.
 #[derive(Clone)]
-pub(in crate::disk) struct NamespaceMutationLockHandle(Arc<NamespaceMutationLock>);
+pub(in crate::disk) struct NamespaceMutationLockHandle(Arc<NamespaceMutationLock>, PathBuf);
 
 #[cfg(all(test, unix))]
 impl NamespaceMutationLockHandle {
@@ -3527,7 +3574,7 @@ pub(crate) fn lookup_metadata_mutation_lock(object: &Path) -> MetadataMutationLo
 }
 
 pub(in crate::disk) fn lookup_namespace_mutation_lock(path: &Path) -> NamespaceMutationLockHandle {
-    NamespaceMutationLockHandle(disk_namespace_mutation_lock(path))
+    NamespaceMutationLockHandle(disk_namespace_mutation_lock(path), path.to_path_buf())
 }
 
 /// Serializes the complete xl.meta read/modify/commit transaction. This domain
@@ -3559,6 +3606,9 @@ pub(crate) async fn acquire_metadata_mutation_lease_with_lock(
 /// Keeps a namespace transaction serialized even when its async waiter is
 /// cancelled while a blocking filesystem call is still running.
 pub(crate) struct NamespaceMutationLease {
+    // Marks the leased paths as changing for directory listings until the
+    // lease, and with it the last blocking call that holds it, is gone.
+    _dir_ticket: super::dir_listing_cache::DirMutationTicket,
     _namespace_guard: OwnedMutexGuard<()>,
     _staging_guard: Option<OwnedMutexGuard<()>>,
     _volume_guard: Option<OwnedRwLockReadGuard<()>>,
@@ -3605,8 +3655,10 @@ pub(in crate::disk) async fn acquire_namespace_mutation_lease_with_lock_and_queu
     blocking_queue: Arc<DiskBlockingQueue>,
     namespace_owner: Option<Arc<dyn Send + Sync>>,
 ) -> Arc<NamespaceMutationLease> {
+    let namespace_guard = lock.0.clone().lock_owned().await;
     Arc::new(NamespaceMutationLease {
-        _namespace_guard: lock.0.clone().lock_owned().await,
+        _dir_ticket: super::dir_listing_cache::DirMutationTicket::begin([lock.1.as_path()]),
+        _namespace_guard: namespace_guard,
         _staging_guard: None,
         _volume_guard: None,
         external_guard: Mutex::new(None),
@@ -3677,6 +3729,9 @@ pub(crate) async fn acquire_rename_data_mutation_lease_with_owner(
     let volume_guard = disk_volume_mutation_lock(root, volume).read_owned().await;
     let blocking_queue = disk_blocking_queue_for_root(root);
     Arc::new(NamespaceMutationLease {
+        _dir_ticket: super::dir_listing_cache::DirMutationTicket::begin(
+            std::iter::once(destination_object).chain(staging_prefix),
+        ),
         _namespace_guard: namespace_guard,
         _staging_guard: staging_guard,
         _volume_guard: Some(volume_guard),
@@ -4417,7 +4472,7 @@ pub(crate) async fn remove_file_with_owner(
                 }
                 #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                 prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Remove, &path);
-                std::fs::remove_file(path)
+                super::dir_listing_cache::with_namespace_change([path.as_path()], || std::fs::remove_file(&path))
             })
             .await;
     }
@@ -4502,7 +4557,7 @@ pub(crate) async fn remove_dir_with_owner(
                 }
                 #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                 prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Remove, &path);
-                std::fs::remove_dir(path)
+                super::dir_listing_cache::with_namespace_change([path.as_path()], || std::fs::remove_dir(&path))
             })
             .await;
     }
@@ -4530,7 +4585,7 @@ pub(in crate::disk) async fn rename_with_namespace_owner(
 ) -> io::Result<()> {
     record_native_publication(dst);
     if namespace_owner.is_none() {
-        return tokio::fs::rename(src, dst).await;
+        return super::fs::rename(src, dst).await;
     }
     let src = src.to_path_buf();
     let dst = dst.to_path_buf();
@@ -4541,7 +4596,7 @@ pub(in crate::disk) async fn rename_with_namespace_owner(
             prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Rename, &src);
             prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Rename, &dst);
         }
-        std::fs::rename(src, dst)
+        super::dir_listing_cache::with_namespace_change([src.as_path(), dst.as_path()], || std::fs::rename(&src, &dst))
     })
     .await
 }
@@ -4552,7 +4607,7 @@ pub(in crate::disk) async fn create_dir_all_with_namespace_owner(
 ) -> io::Result<()> {
     record_native_publication(path);
     if namespace_owner.is_none() {
-        return tokio::fs::create_dir_all(path).await;
+        return super::fs::make_dir_all(path).await;
     }
     let path = path.to_path_buf();
     let lease = acquire_namespace_mutation_lease_with_owner(&path, namespace_owner).await;
@@ -5092,9 +5147,13 @@ pub(crate) mod multipart_source_syscall_failures {
         triggered: std::sync::atomic::AtomicUsize,
     }
     static FAILURES: LazyLock<Mutex<HashMap<Key, Arc<Failure>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    /// Faults for any direct child of a directory, for destinations with
+    /// unpredictable names such as trash entries.
+    static FAILURES_BELOW: LazyLock<Mutex<HashMap<Key, Arc<Failure>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     pub(crate) struct FailureGuard {
         key: Key,
         failure: Arc<Failure>,
+        below: bool,
     }
     impl FailureGuard {
         pub(crate) fn was_triggered(&self) -> bool {
@@ -5103,7 +5162,7 @@ pub(crate) mod multipart_source_syscall_failures {
     }
     impl Drop for FailureGuard {
         fn drop(&mut self) {
-            let mut failures = FAILURES.lock();
+            let mut failures = if self.below { FAILURES_BELOW.lock() } else { FAILURES.lock() };
             if failures
                 .get(&self.key)
                 .is_some_and(|current| Arc::ptr_eq(current, &self.failure))
@@ -5116,19 +5175,37 @@ pub(crate) mod multipart_source_syscall_failures {
         fail_once_with_error(stage, path, io::Error::new(kind, "injected native physical syscall failure"))
     }
     pub(crate) fn fail_once_with_error(stage: Stage, path: &Path, error: io::Error) -> FailureGuard {
+        arm(&FAILURES, stage, path, error, false)
+    }
+    /// Fails the first `stage` on any direct child of `dir`.
+    pub(crate) fn fail_once_below(stage: Stage, dir: &Path, kind: io::ErrorKind) -> FailureGuard {
+        let error = io::Error::new(kind, "injected native physical syscall failure");
+        arm(&FAILURES_BELOW, stage, dir, error, true)
+    }
+    fn arm(
+        failures: &Mutex<HashMap<Key, Arc<Failure>>>,
+        stage: Stage,
+        path: &Path,
+        error: io::Error,
+        below: bool,
+    ) -> FailureGuard {
         let key = (stage, path.to_path_buf());
         let failure = Arc::new(Failure {
             error: Mutex::new(Some(error)),
             triggered: std::sync::atomic::AtomicUsize::new(0),
         });
         assert!(
-            FAILURES.lock().insert(key.clone(), failure.clone()).is_none(),
+            failures.lock().insert(key.clone(), failure.clone()).is_none(),
             "physical fault already armed"
         );
-        FailureGuard { key, failure }
+        FailureGuard { key, failure, below }
     }
     pub(crate) fn check(stage: Stage, path: &Path) -> io::Result<()> {
-        if let Some(failure) = FAILURES.lock().remove(&(stage, path.to_path_buf())) {
+        let failure = FAILURES.lock().remove(&(stage, path.to_path_buf())).or_else(|| {
+            let parent = path.parent()?;
+            FAILURES_BELOW.lock().remove(&(stage, parent.to_path_buf()))
+        });
+        if let Some(failure) = failure {
             failure.triggered.fetch_add(1, std::sync::atomic::Ordering::Release);
             return Err(failure.error.lock().take().expect("one-shot physical fault owns its error"));
         }
@@ -6237,6 +6314,8 @@ fn prepare_rename_with_retry(
 fn rename_prepared(_src_file_path: &Path, dst_file_path: &Path, preparation: &RenamePreparation) -> io::Result<()> {
     #[cfg(test)]
     multipart_source_syscall_failures::check(multipart_source_syscall_failures::Stage::Rename, dst_file_path)?;
+    // The source's directory loses an entry and the destination's gains one.
+    let _listing_ticket = super::dir_listing_cache::DirMutationTicket::begin([_src_file_path, dst_file_path]);
     #[cfg(windows)]
     {
         let parent_guard = preparation
@@ -6991,6 +7070,7 @@ impl LinuxCommitDirectories {
 
     fn rename(&self, source: &Path, destination: &Path, prepared: Option<&PreparedRenameSource>) -> io::Result<()> {
         record_native_publication(destination);
+        let _listing_ticket = super::dir_listing_cache::DirMutationTicket::begin([source, destination]);
         let source_name = self.file_name(source, true)?;
         let destination_name = self.file_name(destination, false)?;
         let destination_was_prepared = self.destination.get().is_some();
@@ -9644,6 +9724,8 @@ pub(crate) fn mkdir_all_below_existing_base_std(
     publication_root: &PublicationRoot,
 ) -> io::Result<ExistingBaseDirectoryGuard> {
     record_native_publication(dir_path);
+    // Every directory created here gains an entry in its parent.
+    let _listing_ticket = super::dir_listing_cache::DirMutationTicket::begin([dir_path]);
     let relative = existing_base_directory_suffix(dir_path, base_dir)?;
 
     #[cfg(unix)]
@@ -14535,13 +14617,14 @@ mod tests {
     }
 
     #[test]
-    fn disk_blocking_queue_fsync_worker_limit_accepts_only_experiment_values() {
+    fn disk_blocking_queue_fsync_worker_limit_is_configurable_within_bounds() {
         for (input, expected) in [
             (None, 8),
             (Some("4"), 4),
-            (Some("8"), 8),
+            (Some("32"), 32),
+            (Some("128"), 128),
             (Some("0"), 8),
-            (Some("16"), 8),
+            (Some("129"), 8),
             (Some("invalid"), 8),
         ] {
             temp_env::with_var(ENV_FSYNC_WORKERS_PER_DISK, input, || {

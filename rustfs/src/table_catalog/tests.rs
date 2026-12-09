@@ -14798,7 +14798,7 @@ fn assert_object_mutation_reserved_prefix_sources(delete: &str, put: &str, extra
         &[
             "validate_object_key(&key, \"DeleteObjects\")",
             "if let Err(err) = validate_table_catalog_object_mutation(&bucket, &key).await {",
-            "continue;\n            }",
+            "continue;\n                }",
             "authorized_deletes.push(AuthorizedDelete { idx, object });",
         ],
     );

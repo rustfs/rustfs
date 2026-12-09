@@ -163,7 +163,7 @@ fn peer_metric_entry_wires_local_replication_failures() {
     let body = source
         .split("fn peer_metric_entry(")
         .nth(1)
-        .and_then(|rest| rest.split("async fn build_metrics_summary").next())
+        .and_then(|rest| rest.split("fn build_metrics_summary").next())
         .expect("peer metric builder");
 
     assert!(body.contains("failed:"), "the local site metric must expose failed replication totals");
@@ -1602,7 +1602,7 @@ fn a_pending_endpoint_refresh_still_drains_the_retry_queue() {
     let body = source
         .split("fn reconcile_site_replication_wiring()")
         .nth(1)
-        .and_then(|rest| rest.split("async fn send_site_replication_bootstrap_plan").next())
+        .and_then(|rest| rest.split("fn send_site_replication_bootstrap_plan").next())
         .expect("reconcile function body");
     let refresh_arm = body
         .split("resume_pending_endpoint_refresh(")
@@ -1626,7 +1626,7 @@ fn reconcile_redrives_a_pending_endpoint_refresh() {
     let body = source
         .split("fn reconcile_site_replication_wiring()")
         .nth(1)
-        .and_then(|rest| rest.split("async fn send_site_replication_bootstrap_plan").next())
+        .and_then(|rest| rest.split("fn send_site_replication_bootstrap_plan").next())
         .expect("reconcile function body");
 
     assert!(
@@ -4259,9 +4259,9 @@ fn pending_endpoint_refresh_allows_removing_every_unacked_peer() {
 #[test]
 fn an_interrupted_endpoint_refresh_undoes_every_bucket_it_rewrote() {
     let body = include_str!("site_replication.rs")
-        .split("async fn refresh_bucket_targets_after_endpoint_edit")
+        .split("fn refresh_bucket_targets_after_endpoint_edit")
         .nth(1)
-        .and_then(|rest| rest.split("async fn site_bucket_resync_manifest_entry").next())
+        .and_then(|rest| rest.split("fn site_bucket_resync_manifest_entry").next())
         .expect("refresh body");
 
     assert!(body.contains("rewritten.push(bucket.name.clone());"));
@@ -4311,9 +4311,9 @@ fn a_peer_side_endpoint_refresh_journal_is_not_resumed_locally() {
     );
     assert!(
         include_str!("site_replication.rs")
-            .split("async fn resume_pending_endpoint_refresh")
+            .split("fn resume_pending_endpoint_refresh")
             .nth(1)
-            .and_then(|rest| rest.split("async fn pending_remove_ready_to_finalize").next())
+            .and_then(|rest| rest.split("fn pending_remove_ready_to_finalize").next())
             .expect("resume body")
             .contains("pending_endpoint_refresh_is_locally_driven"),
         "the resume path must refuse a journal it does not own"
@@ -5471,7 +5471,7 @@ fn test_zero_rule_lifecycle_tombstone_recognition() {
 fn test_lifecycle_merge_holds_metadata_transaction_across_read_and_write() {
     let source = include_str!("site_replication.rs");
     let apply = source
-        .split("async fn apply_bucket_meta_item")
+        .split("fn apply_bucket_meta_item")
         .nth(1)
         .and_then(|rest| rest.split("fn group_info_requires_upsert").next())
         .expect("apply_bucket_meta_item source");
@@ -6456,11 +6456,11 @@ fn test_iam_policy_mapping_and_group_items_gate_on_incoming_updated_at() {
         ".update_service_account(",
     ];
     for (start, end, judged_by_shared_verdict) in [
-        ("async fn apply_iam_policy_item(", "async fn apply_iam_policy_mapping_item(", true),
-        ("async fn apply_iam_policy_mapping_item(", "async fn apply_iam_group_info_item(", true),
-        ("async fn apply_iam_group_info_item(", "async fn apply_iam_sts_account_item(", true),
-        ("async fn apply_iam_user_item(", "async fn apply_iam_service_account_item(", true),
-        ("async fn apply_iam_service_account_item(", "fn claims_unix_timestamp(", false),
+        ("fn apply_iam_policy_item<'a>(", "fn apply_iam_policy_mapping_item<'a>(", true),
+        ("fn apply_iam_policy_mapping_item<'a>(", "fn apply_iam_group_info_item<'a>(", true),
+        ("fn apply_iam_group_info_item<'a>(", "fn apply_iam_sts_account_item<'a>(", true),
+        ("fn apply_iam_user_item<'a>(", "fn apply_iam_service_account_item<'a>(", true),
+        ("fn apply_iam_service_account_item<'a>(", "fn claims_unix_timestamp(", false),
     ] {
         let body = source
             .split(start)
@@ -6494,7 +6494,7 @@ fn test_iam_policy_mapping_and_group_items_gate_on_incoming_updated_at() {
         }
     }
     let dispatch = source
-        .split("async fn apply_iam_item(")
+        .split("fn apply_iam_item(")
         .nth(1)
         .and_then(|rest| rest.split("fn replicated_write_stamp(").next())
         .expect("apply_iam_item");
@@ -8148,7 +8148,7 @@ fn test_bucket_meta_staleness_is_judged_against_the_applied_source_timestamp() {
 fn test_apply_bucket_meta_item_writes_through_the_source_stamped_entries() {
     let source = include_str!("site_replication.rs");
     let apply = source
-        .split("async fn apply_bucket_meta_item")
+        .split("fn apply_bucket_meta_item")
         .nth(1)
         .and_then(|rest| rest.split("fn group_info_requires_upsert").next())
         .expect("apply_bucket_meta_item source");

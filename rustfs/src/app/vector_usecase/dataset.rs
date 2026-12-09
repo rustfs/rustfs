@@ -10,6 +10,7 @@ use crate::{
     },
     vector::service::{ManagedDatasetAccess, VectorRequestAccess},
 };
+use futures::{FutureExt as _, future::BoxFuture};
 
 #[derive(Default)]
 pub(super) struct CandidateReader {
@@ -103,46 +104,49 @@ pub(super) struct IndexRequest<'a> {
 }
 
 impl IndexRequest<'_> {
-    async fn authorized_envelope(
-        &self,
-        request: &Request,
-        resource: &CatalogResourceIdentity,
-        definition: &VectorIndexDefinitionV1,
-        lifecycle: &BucketIncarnationFenceGuard,
-    ) -> Result<RequestEnvelope, ProtocolError> {
-        let admitted = self.authorization;
-        admitted
-            .bound
-            .require_same(request, admitted.resource.as_ref())
-            .map_err(access_error)?;
-        if admitted.resource.as_ref().is_some_and(|expected| expected != resource) {
-            return Err(denied());
-        }
-        let bucket = admitted.bucket.as_ref().ok_or_else(unavailable)?;
-        if resource.vector_bucket() != Some(bucket) {
-            return Err(denied());
-        }
-        let snapshot = self
-            .owner
-            .buckets()
-            .read_managed_bucket_metadata(bucket, lifecycle)
-            .await
-            .map_err(bucket_error)?;
-        let facts = bucket::authorization_facts(bucket, &snapshot)?;
-        let target = if matches!(request, Request::CreateIndex(_)) {
-            VectorTarget::NewIndex {
-                bucket: &facts,
-                index_name: self.index,
+    fn authorized_envelope<'a>(
+        &'a self,
+        request: &'a Request,
+        resource: &'a CatalogResourceIdentity,
+        definition: &'a VectorIndexDefinitionV1,
+        lifecycle: &'a BucketIncarnationFenceGuard,
+    ) -> BoxFuture<'a, Result<RequestEnvelope, ProtocolError>> {
+        async move {
+            let admitted = self.authorization;
+            admitted
+                .bound
+                .require_same(request, admitted.resource.as_ref())
+                .map_err(access_error)?;
+            if admitted.resource.as_ref().is_some_and(|expected| expected != resource) {
+                return Err(denied());
             }
-        } else {
-            VectorTarget::Index {
-                bucket: &facts,
-                index_name: self.index,
-                resource,
-                definition,
+            let bucket = admitted.bucket.as_ref().ok_or_else(unavailable)?;
+            if resource.vector_bucket() != Some(bucket) {
+                return Err(denied());
             }
-        };
-        admitted.verified.authorize(request, &target).await
+            let snapshot = self
+                .owner
+                .buckets()
+                .read_managed_bucket_metadata(bucket, lifecycle)
+                .await
+                .map_err(bucket_error)?;
+            let facts = bucket::authorization_facts(bucket, &snapshot)?;
+            let target = if matches!(request, Request::CreateIndex(_)) {
+                VectorTarget::NewIndex {
+                    bucket: &facts,
+                    index_name: self.index,
+                }
+            } else {
+                VectorTarget::Index {
+                    bucket: &facts,
+                    index_name: self.index,
+                    resource,
+                    definition,
+                }
+            };
+            admitted.verified.authorize(request, &target).await
+        }
+        .boxed()
     }
 }
 

@@ -18,6 +18,7 @@ use crate::storage_api::startup::storage::{
     init_ecstore_config, init_global_config_sys, init_local_disks_with_instance_ctx, init_lock_clients,
     prewarm_local_disk_id_map_with_instance_ctx, try_migrate_server_config,
 };
+use futures::{FutureExt as _, future::BoxFuture};
 use rustfs_common::{GlobalReadiness, SystemStage};
 use std::{
     io::{Error, ErrorKind, Result},
@@ -48,218 +49,231 @@ pub(crate) struct StartupStorageRuntime {
 #[error(transparent)]
 pub(crate) struct StartupEndpointDiscoveryTimeout(pub(crate) Error);
 
-pub(crate) async fn init_startup_storage_foundation(
-    server_address: &str,
-    volumes: &[String],
-    instance_ctx: &Arc<InstanceContext>,
-) -> Result<EndpointServerPools> {
-    info!(
-        target: "rustfs::main::run",
-        event = EVENT_ENDPOINT_PARSING_STARTED,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STORAGE,
-        server_address = %server_address,
-        volume_count = volumes.len(),
-        "Starting endpoint parsing"
-    );
-    ECStore::validate_startup_storage_class_for_volumes(volumes)
-        .inspect_err(|err| {
-            error!(
-                target: "rustfs::main::run",
-                event = EVENT_STARTUP_STORAGE_STAGE,
-                component = LOG_COMPONENT_MAIN,
-                subsystem = LOG_SUBSYSTEM_STORAGE,
-                stage = "storage_class_validation",
-                state = "failed",
-                error = %err,
-                "Storage-class validation failed"
-            );
-        })
-        .map_err(Error::other)?;
-    let (endpoint_pools, setup_type) = EndpointServerPools::from_volumes(server_address, volumes.to_vec())
-        .await
-        .inspect_err(|err| {
-            error!(
-                target: "rustfs::main::run",
-                event = EVENT_STARTUP_STORAGE_STAGE,
-                component = LOG_COMPONENT_MAIN,
-                subsystem = LOG_SUBSYSTEM_STORAGE,
-                stage = "endpoint_parsing",
-                state = "failed",
-                error = ?err,
-                "Endpoint parsing failed"
-            );
-        })
-        .map_err(|err| {
-            if err.kind() == ErrorKind::TimedOut {
-                Error::new(ErrorKind::TimedOut, StartupEndpointDiscoveryTimeout(err))
-            } else {
-                Error::other(err)
-            }
-        })?;
-    ECStore::validate_startup_storage_class(&endpoint_pools)
-        .inspect_err(|err| {
-            error!(
-                target: "rustfs::main::run",
-                event = EVENT_STARTUP_STORAGE_STAGE,
-                component = LOG_COMPONENT_MAIN,
-                subsystem = LOG_SUBSYSTEM_STORAGE,
-                stage = "storage_class_validation",
-                state = "failed",
-                error = %err,
-                "Storage-class validation failed"
-            );
-        })
-        .map_err(Error::other)?;
-    enforce_unsupported_fs_policy(&endpoint_pools)?;
+pub(crate) fn init_startup_storage_foundation<'a>(
+    server_address: &'a str,
+    volumes: &'a [String],
+    instance_ctx: &'a Arc<InstanceContext>,
+) -> BoxFuture<'a, Result<EndpointServerPools>> {
+    async move {
+        info!(
+            target: "rustfs::main::run",
+            event = EVENT_ENDPOINT_PARSING_STARTED,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STORAGE,
+            server_address = %server_address,
+            volume_count = volumes.len(),
+            "Starting endpoint parsing"
+        );
+        ECStore::validate_startup_storage_class_for_volumes(volumes)
+            .inspect_err(|err| {
+                error!(
+                    target: "rustfs::main::run",
+                    event = EVENT_STARTUP_STORAGE_STAGE,
+                    component = LOG_COMPONENT_MAIN,
+                    subsystem = LOG_SUBSYSTEM_STORAGE,
+                    stage = "storage_class_validation",
+                    state = "failed",
+                    error = %err,
+                    "Storage-class validation failed"
+                );
+            })
+            .map_err(Error::other)?;
+        let (endpoint_pools, setup_type) = EndpointServerPools::from_volumes(server_address, volumes.to_vec())
+            .await
+            .inspect_err(|err| {
+                error!(
+                    target: "rustfs::main::run",
+                    event = EVENT_STARTUP_STORAGE_STAGE,
+                    component = LOG_COMPONENT_MAIN,
+                    subsystem = LOG_SUBSYSTEM_STORAGE,
+                    stage = "endpoint_parsing",
+                    state = "failed",
+                    error = ?err,
+                    "Endpoint parsing failed"
+                );
+            })
+            .map_err(|err| {
+                if err.kind() == ErrorKind::TimedOut {
+                    Error::new(ErrorKind::TimedOut, StartupEndpointDiscoveryTimeout(err))
+                } else {
+                    Error::other(err)
+                }
+            })?;
+        ECStore::validate_startup_storage_class(&endpoint_pools)
+            .inspect_err(|err| {
+                error!(
+                    target: "rustfs::main::run",
+                    event = EVENT_STARTUP_STORAGE_STAGE,
+                    component = LOG_COMPONENT_MAIN,
+                    subsystem = LOG_SUBSYSTEM_STORAGE,
+                    stage = "storage_class_validation",
+                    state = "failed",
+                    error = %err,
+                    "Storage-class validation failed"
+                );
+            })
+            .map_err(Error::other)?;
+        enforce_unsupported_fs_policy(&endpoint_pools)?;
 
-    instance_ctx.set_endpoints(endpoint_pools.clone());
-    instance_ctx.update_erasure_type(setup_type).await;
+        instance_ctx.set_endpoints(endpoint_pools.clone());
+        instance_ctx.update_erasure_type(setup_type).await;
 
-    debug!(
-        target: "rustfs::main::run",
-        event = EVENT_STARTUP_STORAGE_STAGE,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STORAGE,
-        stage = "local_disk_initialization",
-        state = "starting",
-        "starting local disk initialization"
-    );
-    init_local_disks_with_instance_ctx(instance_ctx, endpoint_pools.clone())
-        .await
-        .inspect_err(|err| {
-            error!(
-                target: "rustfs::main::run",
-                event = EVENT_STARTUP_STORAGE_STAGE,
-                component = LOG_COMPONENT_MAIN,
-                subsystem = LOG_SUBSYSTEM_STORAGE,
-                stage = "local_disk_initialization",
-                state = "failed",
-                error = ?err,
-                "Local disk initialization failed"
-            );
-        })
-        .map_err(Error::other)?;
-    prewarm_local_disk_id_map_with_instance_ctx(instance_ctx).await;
-    init_lock_clients(endpoint_pools.clone());
+        debug!(
+            target: "rustfs::main::run",
+            event = EVENT_STARTUP_STORAGE_STAGE,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STORAGE,
+            stage = "local_disk_initialization",
+            state = "starting",
+            "starting local disk initialization"
+        );
+        init_local_disks_with_instance_ctx(instance_ctx, endpoint_pools.clone())
+            .await
+            .inspect_err(|err| {
+                error!(
+                    target: "rustfs::main::run",
+                    event = EVENT_STARTUP_STORAGE_STAGE,
+                    component = LOG_COMPONENT_MAIN,
+                    subsystem = LOG_SUBSYSTEM_STORAGE,
+                    stage = "local_disk_initialization",
+                    state = "failed",
+                    error = ?err,
+                    "Local disk initialization failed"
+                );
+            })
+            .map_err(Error::other)?;
+        prewarm_local_disk_id_map_with_instance_ctx(instance_ctx).await;
+        init_lock_clients(endpoint_pools.clone());
 
-    log_storage_pool_layout(&endpoint_pools);
+        log_storage_pool_layout(&endpoint_pools);
 
-    Ok(endpoint_pools)
+        Ok(endpoint_pools)
+    }
+    .boxed()
 }
 
-pub(crate) async fn init_embedded_startup_storage_foundation(
-    server_address: &str,
-    volumes: &[String],
-    instance_ctx: &Arc<InstanceContext>,
-) -> Result<EndpointServerPools> {
-    ECStore::validate_startup_storage_class_for_volumes(volumes)
-        .inspect_err(|err| {
-            error!(
-                target: "rustfs::main::run",
-                event = EVENT_STARTUP_STORAGE_STAGE,
-                component = LOG_COMPONENT_MAIN,
-                subsystem = LOG_SUBSYSTEM_STORAGE,
-                stage = "storage_class_validation",
-                state = "failed",
-                error = %err,
-                "Storage-class validation failed"
-            );
-        })
-        .map_err(Error::other)?;
-    let (endpoint_pools, setup_type) = EndpointServerPools::from_volumes(server_address, volumes.to_vec())
-        .await
-        .map_err(|err| Error::other(format!("endpoints: {err}")))?;
-    ECStore::validate_startup_storage_class(&endpoint_pools).map_err(|err| Error::other(format!("storage class: {err}")))?;
-    enforce_unsupported_fs_policy(&endpoint_pools).map_err(|err| Error::other(format!("unsupported fs guard: {err}")))?;
+pub(crate) fn init_embedded_startup_storage_foundation<'a>(
+    server_address: &'a str,
+    volumes: &'a [String],
+    instance_ctx: &'a Arc<InstanceContext>,
+) -> BoxFuture<'a, Result<EndpointServerPools>> {
+    async move {
+        ECStore::validate_startup_storage_class_for_volumes(volumes)
+            .inspect_err(|err| {
+                error!(
+                    target: "rustfs::main::run",
+                    event = EVENT_STARTUP_STORAGE_STAGE,
+                    component = LOG_COMPONENT_MAIN,
+                    subsystem = LOG_SUBSYSTEM_STORAGE,
+                    stage = "storage_class_validation",
+                    state = "failed",
+                    error = %err,
+                    "Storage-class validation failed"
+                );
+            })
+            .map_err(Error::other)?;
+        let (endpoint_pools, setup_type) = EndpointServerPools::from_volumes(server_address, volumes.to_vec())
+            .await
+            .map_err(|err| Error::other(format!("endpoints: {err}")))?;
+        ECStore::validate_startup_storage_class(&endpoint_pools).map_err(|err| Error::other(format!("storage class: {err}")))?;
+        enforce_unsupported_fs_policy(&endpoint_pools).map_err(|err| Error::other(format!("unsupported fs guard: {err}")))?;
 
-    instance_ctx.set_endpoints(endpoint_pools.clone());
-    instance_ctx.update_erasure_type(setup_type).await;
+        instance_ctx.set_endpoints(endpoint_pools.clone());
+        instance_ctx.update_erasure_type(setup_type).await;
 
-    init_local_disks_with_instance_ctx(instance_ctx, endpoint_pools.clone())
-        .await
-        .map_err(|err| Error::other(format!("local disks: {err}")))?;
-    init_lock_clients(endpoint_pools.clone());
+        init_local_disks_with_instance_ctx(instance_ctx, endpoint_pools.clone())
+            .await
+            .map_err(|err| Error::other(format!("local disks: {err}")))?;
+        init_lock_clients(endpoint_pools.clone());
 
-    Ok(endpoint_pools)
+        Ok(endpoint_pools)
+    }
+    .boxed()
 }
 
-pub(crate) async fn init_startup_storage_runtime(
+pub(crate) fn init_startup_storage_runtime<'a>(
     server_addr: SocketAddr,
-    endpoint_pools: &EndpointServerPools,
+    endpoint_pools: &'a EndpointServerPools,
     readiness: Arc<GlobalReadiness>,
     instance_ctx: Arc<InstanceContext>,
     ctx: CancellationToken,
-) -> Result<StartupStorageRuntime> {
-    rustfs_scanner::register_scanner_pause_backlog_retirement();
-    let handoff = consume_read_only_scanner_handoff(&instance_ctx, endpoint_pools, server_addr).await?;
+) -> BoxFuture<'a, Result<StartupStorageRuntime>> {
+    async move {
+        rustfs_scanner::register_scanner_pause_backlog_retirement();
+        let handoff = consume_read_only_scanner_handoff(&instance_ctx, endpoint_pools, server_addr).await?;
 
-    debug!(
-        target: "rustfs::main::run",
-        event = EVENT_STARTUP_STORAGE_STAGE,
-        component = LOG_COMPONENT_MAIN,
-        subsystem = LOG_SUBSYSTEM_STORAGE,
-        stage = "ecstore_initialization",
-        state = "starting",
-        "starting ECStore initialization"
-    );
-    let store = ECStore::new_with_instance_ctx(server_addr, endpoint_pools.clone(), ctx.clone(), instance_ctx)
-        .await
-        .inspect_err(|err| {
-            error!(
-                target: "rustfs::main::run",
-                event = EVENT_STARTUP_STORAGE_STAGE,
-                component = LOG_COMPONENT_MAIN,
-                subsystem = LOG_SUBSYSTEM_STORAGE,
-                stage = "ecstore_initialization",
-                state = "failed",
-                error = ?err,
-                "ECStore initialization failed"
-            );
-        })?;
+        debug!(
+            target: "rustfs::main::run",
+            event = EVENT_STARTUP_STORAGE_STAGE,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STORAGE,
+            stage = "ecstore_initialization",
+            state = "starting",
+            "starting ECStore initialization"
+        );
+        let store = ECStore::new_with_instance_ctx(server_addr, endpoint_pools.clone(), ctx.clone(), instance_ctx)
+            .await
+            .inspect_err(|err| {
+                error!(
+                    target: "rustfs::main::run",
+                    event = EVENT_STARTUP_STORAGE_STAGE,
+                    component = LOG_COMPONENT_MAIN,
+                    subsystem = LOG_SUBSYSTEM_STORAGE,
+                    stage = "ecstore_initialization",
+                    state = "failed",
+                    error = ?err,
+                    "ECStore initialization failed"
+                );
+            })?;
 
-    restore_read_only_scanner_handoff(store.as_ref(), handoff);
-    init_startup_storage_global_config(store.clone()).await?;
-    readiness.mark_stage(SystemStage::StorageReady);
-    init_background_replication(store.clone()).await;
+        restore_read_only_scanner_handoff(store.as_ref(), handoff);
+        init_startup_storage_global_config(store.clone()).await?;
+        readiness.mark_stage(SystemStage::StorageReady);
+        init_background_replication(store.clone()).await;
 
-    Ok(StartupStorageRuntime {
-        store,
-        shutdown_token: ctx,
-    })
+        Ok(StartupStorageRuntime {
+            store,
+            shutdown_token: ctx,
+        })
+    }
+    .boxed()
 }
 
-pub(crate) async fn init_embedded_startup_storage_runtime(
+pub(crate) fn init_embedded_startup_storage_runtime<'a>(
     server_addr: SocketAddr,
-    endpoint_pools: &EndpointServerPools,
+    endpoint_pools: &'a EndpointServerPools,
     readiness: Arc<GlobalReadiness>,
     shutdown_token: CancellationToken,
     instance_ctx: Arc<InstanceContext>,
-) -> Result<StartupStorageRuntime> {
-    rustfs_scanner::register_scanner_pause_backlog_retirement();
-    let handoff = consume_read_only_scanner_handoff(&instance_ctx, endpoint_pools, server_addr).await?;
-    let store =
-        match ECStore::new_with_instance_ctx(server_addr, endpoint_pools.clone(), shutdown_token.clone(), instance_ctx).await {
-            Ok(store) => store,
-            Err(err) => {
-                error!(
-                    component = LOG_COMPONENT_EMBEDDED,
-                    subsystem = LOG_SUBSYSTEM_EMBEDDED,
-                    event = EVENT_EMBEDDED_STORAGE_INIT_FAILED,
-                    stage = "ecstore_new",
-                    error = ?err,
-                    "Embedded storage initialization failed"
-                );
-                return Err(Error::other(format!("ECStore: {err}")));
-            }
-        };
+) -> BoxFuture<'a, Result<StartupStorageRuntime>> {
+    async move {
+        rustfs_scanner::register_scanner_pause_backlog_retirement();
+        let handoff = consume_read_only_scanner_handoff(&instance_ctx, endpoint_pools, server_addr).await?;
+        let store =
+            match ECStore::new_with_instance_ctx(server_addr, endpoint_pools.clone(), shutdown_token.clone(), instance_ctx).await
+            {
+                Ok(store) => store,
+                Err(err) => {
+                    error!(
+                        component = LOG_COMPONENT_EMBEDDED,
+                        subsystem = LOG_SUBSYSTEM_EMBEDDED,
+                        event = EVENT_EMBEDDED_STORAGE_INIT_FAILED,
+                        stage = "ecstore_new",
+                        error = ?err,
+                        "Embedded storage initialization failed"
+                    );
+                    return Err(Error::other(format!("ECStore: {err}")));
+                }
+            };
 
-    restore_read_only_scanner_handoff(store.as_ref(), handoff);
-    init_embedded_startup_storage_global_config(store.clone()).await?;
-    readiness.mark_stage(SystemStage::StorageReady);
-    init_background_replication(store.clone()).await;
+        restore_read_only_scanner_handoff(store.as_ref(), handoff);
+        init_embedded_startup_storage_global_config(store.clone()).await?;
+        readiness.mark_stage(SystemStage::StorageReady);
+        init_background_replication(store.clone()).await;
 
-    Ok(StartupStorageRuntime { store, shutdown_token })
+        Ok(StartupStorageRuntime { store, shutdown_token })
+    }
+    .boxed()
 }
 
 fn scanner_handoff_owner(endpoint_pools: &EndpointServerPools, server_addr: SocketAddr) -> String {
@@ -272,16 +286,19 @@ fn scanner_handoff_owner(endpoint_pools: &EndpointServerPools, server_addr: Sock
     }
 }
 
-async fn consume_read_only_scanner_handoff(
-    instance_ctx: &InstanceContext,
-    endpoint_pools: &EndpointServerPools,
+fn consume_read_only_scanner_handoff<'a>(
+    instance_ctx: &'a InstanceContext,
+    endpoint_pools: &'a EndpointServerPools,
     server_addr: SocketAddr,
-) -> Result<Option<String>> {
-    let owner = scanner_handoff_owner(endpoint_pools, server_addr);
-    // ECStore construction can start delete recovery and data movement.
-    rustfs_heal::heal::consume_read_only_scanner_handoff(&owner, &instance_ctx.local_disk_inventory().await)
-        .await
-        .map_err(|error| Error::other(format!("scanner shutdown receipt: {error}")))
+) -> BoxFuture<'a, Result<Option<String>>> {
+    async move {
+        let owner = scanner_handoff_owner(endpoint_pools, server_addr);
+        // ECStore construction can start delete recovery and data movement.
+        rustfs_heal::heal::consume_read_only_scanner_handoff(&owner, &instance_ctx.local_disk_inventory().await)
+            .await
+            .map_err(|error| Error::other(format!("scanner shutdown receipt: {error}")))
+    }
+    .boxed()
 }
 
 fn restore_read_only_scanner_handoff(store: &ECStore, previous: Option<String>) {
@@ -296,76 +313,82 @@ fn restore_read_only_scanner_handoff(store: &ECStore, previous: Option<String>) 
     }
 }
 
-async fn init_startup_storage_global_config(store: Arc<ECStore>) -> Result<()> {
-    init_ecstore_config();
-    try_migrate_server_config(store.clone()).await;
+fn init_startup_storage_global_config(store: Arc<ECStore>) -> BoxFuture<'static, Result<()>> {
+    async move {
+        init_ecstore_config();
+        try_migrate_server_config(store.clone()).await;
 
-    let mut retry_count = 0;
-    while let Err(e) = init_global_config_sys(store.clone()).await {
-        if global_config_init_error_is_deterministic(&e) {
+        let mut retry_count = 0;
+        while let Err(e) = init_global_config_sys(store.clone()).await {
+            if global_config_init_error_is_deterministic(&e) {
+                error!(
+                    target: "rustfs::main::run",
+                    event = EVENT_STARTUP_STORAGE_STAGE,
+                    component = LOG_COMPONENT_MAIN,
+                    subsystem = LOG_SUBSYSTEM_STORAGE,
+                    stage = "global_config_initialization",
+                    state = "failed",
+                    retryable = false,
+                    error = ?e,
+                    "Global config initialization failed with a deterministic error, not retrying"
+                );
+                return Err(Error::other(format!("ecconfig::init_global_config_sys failed: {e}")));
+            }
+            let next_retry_count = retry_count + 1;
             error!(
                 target: "rustfs::main::run",
                 event = EVENT_STARTUP_STORAGE_STAGE,
                 component = LOG_COMPONENT_MAIN,
                 subsystem = LOG_SUBSYSTEM_STORAGE,
                 stage = "global_config_initialization",
-                state = "failed",
-                retryable = false,
+                state = "retrying",
+                retry_count = next_retry_count,
                 error = ?e,
-                "Global config initialization failed with a deterministic error, not retrying"
+                "Global config initialization retry failed"
             );
-            return Err(Error::other(format!("ecconfig::init_global_config_sys failed: {e}")));
+            retry_count = next_retry_count;
+            if global_config_retry_exhausted(retry_count) {
+                return Err(Error::other(format!("ecconfig::init_global_config_sys failed: {e}")));
+            }
+            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
         }
-        let next_retry_count = retry_count + 1;
-        error!(
-            target: "rustfs::main::run",
-            event = EVENT_STARTUP_STORAGE_STAGE,
-            component = LOG_COMPONENT_MAIN,
-            subsystem = LOG_SUBSYSTEM_STORAGE,
-            stage = "global_config_initialization",
-            state = "retrying",
-            retry_count = next_retry_count,
-            error = ?e,
-            "Global config initialization retry failed"
-        );
-        retry_count = next_retry_count;
-        if global_config_retry_exhausted(retry_count) {
-            return Err(Error::other(format!("ecconfig::init_global_config_sys failed: {e}")));
-        }
-        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-    }
 
-    Ok(())
+        Ok(())
+    }
+    .boxed()
 }
 
-async fn init_embedded_startup_storage_global_config(store: Arc<ECStore>) -> Result<()> {
-    init_ecstore_config();
-    try_migrate_server_config(store.clone()).await;
+fn init_embedded_startup_storage_global_config(store: Arc<ECStore>) -> BoxFuture<'static, Result<()>> {
+    async move {
+        init_ecstore_config();
+        try_migrate_server_config(store.clone()).await;
 
-    let mut retry = 0;
-    while let Err(err) = init_global_config_sys(store.clone()).await {
-        if global_config_init_error_is_deterministic(&err) {
-            return Err(Error::other(format!("init_global_config_sys failed with a deterministic error: {err}")));
+        let mut retry = 0;
+        while let Err(err) = init_global_config_sys(store.clone()).await {
+            if global_config_init_error_is_deterministic(&err) {
+                return Err(Error::other(format!("init_global_config_sys failed with a deterministic error: {err}")));
+            }
+            retry += 1;
+            if retry > GLOBAL_CONFIG_INIT_MAX_RETRIES {
+                return Err(Error::other(format!(
+                    "init_global_config_sys failed after {GLOBAL_CONFIG_INIT_MAX_RETRIES} retries: {err}"
+                )));
+            }
+            debug!(
+                component = LOG_COMPONENT_EMBEDDED,
+                subsystem = LOG_SUBSYSTEM_EMBEDDED,
+                event = EVENT_EMBEDDED_STORAGE_INIT_RETRY,
+                stage = "global_config_sys",
+                retry,
+                error = %err,
+                "Embedded storage initialization retry scheduled"
+            );
+            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
         }
-        retry += 1;
-        if retry > GLOBAL_CONFIG_INIT_MAX_RETRIES {
-            return Err(Error::other(format!(
-                "init_global_config_sys failed after {GLOBAL_CONFIG_INIT_MAX_RETRIES} retries: {err}"
-            )));
-        }
-        debug!(
-            component = LOG_COMPONENT_EMBEDDED,
-            subsystem = LOG_SUBSYSTEM_EMBEDDED,
-            event = EVENT_EMBEDDED_STORAGE_INIT_RETRY,
-            stage = "global_config_sys",
-            retry,
-            error = %err,
-            "Embedded storage initialization retry scheduled"
-        );
-        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+
+        Ok(())
     }
-
-    Ok(())
+    .boxed()
 }
 
 fn log_storage_pool_layout(endpoint_pools: &EndpointServerPools) {

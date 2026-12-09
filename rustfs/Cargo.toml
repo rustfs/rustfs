@@ -349,7 +349,7 @@ aws-sdk-s3 = { workspace = true, default-features = false, features = ["sigv4a",
 tokio-stream.workspace = true
 tokio-util = { workspace = true, features = ["io", "compat", "time", "rt"] }
 tonic = { workspace = true, features = ["codegen", "router", "transport", "gzip", "deflate"] }
-tower = { workspace = true, features = ["timeout"] }
+tower = { workspace = true, features = ["timeout", "util"] }
 tower-http = { workspace = true, features = ["trace", "compression-full", "cors", "catch-panic", "timeout", "limit", "request-id", "add-extension"] }
 h3 = { workspace = true, optional = true }
 h3-quinn = { workspace = true, optional = true }

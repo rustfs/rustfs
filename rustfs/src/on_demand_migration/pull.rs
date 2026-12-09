@@ -46,7 +46,8 @@ use super::stats::{PullFailureReason, PullPath};
 use super::sys::{BucketOdmState, OnDemandMigrationSys, PullError, PullOutcome, PullSlot};
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::{FutureExt, Stream, StreamExt, future::Shared};
+use futures::future::{BoxFuture, Shared};
+use futures::{FutureExt, Stream, StreamExt};
 use parking_lot::Mutex;
 use rand::RngExt;
 use std::collections::HashMap;
@@ -572,18 +573,25 @@ struct PullContext<'a> {
 }
 
 impl PullContext<'_> {
-    async fn observe<T>(&self, call: impl Future<Output = Result<T, SourceError>>) -> Result<T, AttemptError> {
-        let started = Instant::now();
-        let result = call.await;
-        self.state.observe_source(started.elapsed(), self.key, result.as_ref().err());
-        result.map_err(|err| AttemptError::source(&err))
+    fn observe<'a, T: Send + 'a>(
+        &'a self,
+        call: impl Future<Output = Result<T, SourceError>> + Send + 'a,
+    ) -> BoxFuture<'a, Result<T, AttemptError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let result = call.await;
+            self.state.observe_source(started.elapsed(), self.key, result.as_ref().err());
+            result.map_err(|err| AttemptError::source(&err))
+        })
     }
 
-    async fn local_object(&self) -> Result<Option<LocalObject>, AttemptError> {
-        self.write_back
-            .local_object(self.state.bucket(), self.key)
-            .await
-            .map_err(|err| AttemptError::write_back(&err))
+    fn local_object(&self) -> BoxFuture<'_, Result<Option<LocalObject>, AttemptError>> {
+        Box::pin(async move {
+            self.write_back
+                .local_object(self.state.bucket(), self.key)
+                .await
+                .map_err(|err| AttemptError::write_back(&err))
+        })
     }
 }
 
@@ -596,135 +604,143 @@ fn retry_delay(retry: usize) -> Duration {
 
 /// One attempt: local check, HEAD, optional tags, GET, second local check,
 /// then the write-back. Errors carry whether a retry may help.
-async fn pull_once(ctx: &PullContext<'_>) -> Result<PullCompletion, AttemptError> {
-    if ctx.cancel.is_cancelled() {
-        return Err(AttemptError::canceled());
-    }
-    if let Some(local) = ctx.local_object().await?
-        && !local.delete_marker
-    {
-        return Ok(PullCompletion::AlreadyPresent(local));
-    }
+fn pull_once<'a>(ctx: &'a PullContext<'a>) -> BoxFuture<'a, Result<PullCompletion, AttemptError>> {
+    Box::pin(async move {
+        if ctx.cancel.is_cancelled() {
+            return Err(AttemptError::canceled());
+        }
+        if let Some(local) = ctx.local_object().await?
+            && !local.delete_marker
+        {
+            return Ok(PullCompletion::AlreadyPresent(local));
+        }
 
-    let policy = &ctx.state.config().policy;
-    ctx.observe(ctx.source.head_object(ctx.key)).await?;
-    let tags = if policy.copy_tags {
-        Some(ctx.observe(ctx.source.get_object_tagging(ctx.key)).await?)
-    } else {
-        None
-    };
-    let (head, body) = ctx.observe(ctx.source.get_object(ctx.key)).await?;
+        let policy = &ctx.state.config().policy;
+        ctx.observe(ctx.source.head_object(ctx.key)).await?;
+        let tags = if policy.copy_tags {
+            Some(ctx.observe(ctx.source.get_object_tagging(ctx.key)).await?)
+        } else {
+            None
+        };
+        let (head, body) = ctx.observe(ctx.source.get_object(ctx.key)).await?;
 
-    // Re-checked after the source round trips: a client PUT that landed in
-    // between must not be overwritten by the older source copy.
-    if let Some(local) = ctx.local_object().await?
-        && !local.delete_marker
-    {
-        return Ok(PullCompletion::AlreadyPresent(local));
-    }
+        // Re-checked after the source round trips: a client PUT that landed in
+        // between must not be overwritten by the older source copy.
+        if let Some(local) = ctx.local_object().await?
+            && !local.delete_marker
+        {
+            return Ok(PullCompletion::AlreadyPresent(local));
+        }
 
-    let idle_timeout = Duration::from_millis(policy.source_timeout.idle_ms);
-    let (rx, pump) = spawn_pump(body, head.size, idle_timeout, ctx.cancel.clone());
-    let shared: SharedSourceHandle = Arc::new(Mutex::new(SharedSource { rx, leftover: None }));
-    let request = WriteBackRequest::new(ctx.state, ctx.key, head, tags);
-    let part_size = policy.multipart_part_size_bytes.max(1);
-    let written = if request.head.size > part_size {
-        write_multipart(ctx.write_back, &request, &shared, part_size).await
-    } else {
-        ctx.write_back
-            .put_object(&request, PartBody::boxed(&shared, request.head.size))
-            .await
-    };
-    match written {
-        Ok(outcome) => Ok(PullCompletion::Stored(outcome)),
-        Err(err) => Err(match pump.take() {
-            Some(PumpFailure::Canceled) => AttemptError::canceled(),
-            Some(PumpFailure::Source(source_err)) => AttemptError::source(&source_err),
-            None => AttemptError::write_back(&err),
-        }),
-    }
+        let idle_timeout = Duration::from_millis(policy.source_timeout.idle_ms);
+        let (rx, pump) = spawn_pump(body, head.size, idle_timeout, ctx.cancel.clone());
+        let shared: SharedSourceHandle = Arc::new(Mutex::new(SharedSource { rx, leftover: None }));
+        let request = WriteBackRequest::new(ctx.state, ctx.key, head, tags);
+        let part_size = policy.multipart_part_size_bytes.max(1);
+        let written = if request.head.size > part_size {
+            write_multipart(ctx.write_back, &request, &shared, part_size).await
+        } else {
+            ctx.write_back
+                .put_object(&request, PartBody::boxed(&shared, request.head.size))
+                .await
+        };
+        match written {
+            Ok(outcome) => Ok(PullCompletion::Stored(outcome)),
+            Err(err) => Err(match pump.take() {
+                Some(PumpFailure::Canceled) => AttemptError::canceled(),
+                Some(PumpFailure::Source(source_err)) => AttemptError::source(&source_err),
+                None => AttemptError::write_back(&err),
+            }),
+        }
+    })
 }
 
-async fn write_multipart(
-    write_back: &Arc<dyn OdmWriteBack>,
-    request: &WriteBackRequest,
-    shared: &SharedSourceHandle,
+fn write_multipart<'a>(
+    write_back: &'a Arc<dyn OdmWriteBack>,
+    request: &'a WriteBackRequest,
+    shared: &'a SharedSourceHandle,
     part_size: u64,
-) -> Result<WriteBackOutcome, WriteBackError> {
-    let size = request.head.size;
-    let part_count = size.div_ceil(part_size);
-    if part_count > MAX_MULTIPART_PARTS {
-        return Err(WriteBackError::Unsupported(format!(
-            "object of {size} bytes needs {part_count} parts of {part_size} bytes; the limit is {MAX_MULTIPART_PARTS}"
-        )));
-    }
-    let upload_id = write_back.create_multipart_upload(request).await?;
-    let staged = stage_parts(write_back, request, &upload_id, shared, part_size, part_count).await;
-    let completed = match staged {
-        Ok(parts) => write_back.complete_multipart_upload(request, &upload_id, parts).await,
-        Err(err) => Err(err),
-    };
-    if completed.is_err()
-        && let Err(abort_err) = write_back.abort_multipart_upload(request, &upload_id).await
-    {
-        debug!(
-            event = EVENT_ODM_PULL_FAILED,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-            bucket = %request.bucket,
-            key = %request.key,
-            error = %abort_err,
-            "On-demand migration multipart abort failed after a write-back error"
-        );
-    }
-    completed
+) -> BoxFuture<'a, Result<WriteBackOutcome, WriteBackError>> {
+    Box::pin(async move {
+        let size = request.head.size;
+        let part_count = size.div_ceil(part_size);
+        if part_count > MAX_MULTIPART_PARTS {
+            return Err(WriteBackError::Unsupported(format!(
+                "object of {size} bytes needs {part_count} parts of {part_size} bytes; the limit is {MAX_MULTIPART_PARTS}"
+            )));
+        }
+        let upload_id = write_back.create_multipart_upload(request).await?;
+        let staged = stage_parts(write_back, request, &upload_id, shared, part_size, part_count).await;
+        let completed = match staged {
+            Ok(parts) => write_back.complete_multipart_upload(request, &upload_id, parts).await,
+            Err(err) => Err(err),
+        };
+        if completed.is_err()
+            && let Err(abort_err) = write_back.abort_multipart_upload(request, &upload_id).await
+        {
+            debug!(
+                event = EVENT_ODM_PULL_FAILED,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
+                bucket = %request.bucket,
+                key = %request.key,
+                error = %abort_err,
+                "On-demand migration multipart abort failed after a write-back error"
+            );
+        }
+        completed
+    })
 }
 
-async fn stage_parts(
-    write_back: &Arc<dyn OdmWriteBack>,
-    request: &WriteBackRequest,
-    upload_id: &str,
-    shared: &SharedSourceHandle,
+fn stage_parts<'a>(
+    write_back: &'a Arc<dyn OdmWriteBack>,
+    request: &'a WriteBackRequest,
+    upload_id: &'a str,
+    shared: &'a SharedSourceHandle,
     part_size: u64,
     part_count: u64,
-) -> Result<Vec<WriteBackPart>, WriteBackError> {
-    let size = request.head.size;
-    let mut parts = Vec::with_capacity(usize::try_from(part_count).unwrap_or(0));
-    let mut offset = 0;
-    for part_number in 1..=part_count {
-        let len = part_size.min(size - offset);
-        let part_number = usize::try_from(part_number)
-            .map_err(|_| WriteBackError::Unsupported(format!("part number {part_number} does not fit this platform")))?;
-        let part = write_back
-            .upload_part(request, upload_id, part_number, len, PartBody::boxed(shared, len))
-            .await?;
-        parts.push(part);
-        offset += len;
-    }
-    Ok(parts)
+) -> BoxFuture<'a, Result<Vec<WriteBackPart>, WriteBackError>> {
+    Box::pin(async move {
+        let size = request.head.size;
+        let mut parts = Vec::with_capacity(usize::try_from(part_count).unwrap_or(0));
+        let mut offset = 0;
+        for part_number in 1..=part_count {
+            let len = part_size.min(size - offset);
+            let part_number = usize::try_from(part_number)
+                .map_err(|_| WriteBackError::Unsupported(format!("part number {part_number} does not fit this platform")))?;
+            let part = write_back
+                .upload_part(request, upload_id, part_number, len, PartBody::boxed(shared, len))
+                .await?;
+            parts.push(part);
+            offset += len;
+        }
+        Ok(parts)
+    })
 }
 
 /// Full pull with the retry policy: transient source failures are retried
 /// up to [`PULL_MAX_RETRIES`] times with [`PULL_RETRY_BASE_DELAYS`] plus
 /// jitter; everything else fails immediately.
-async fn pull_object(ctx: &PullContext<'_>) -> Result<PullCompletion, PullError> {
-    let mut retries = 0;
-    loop {
-        match pull_once(ctx).await {
-            Ok(completion) => return Ok(completion),
-            Err(AttemptError { error, retryable }) => {
-                if !retryable || retries >= PULL_MAX_RETRIES {
-                    return Err(error);
-                }
-                let delay = retry_delay(retries);
-                retries += 1;
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = ctx.cancel.cancelled() => return Err(AttemptError::canceled().error),
+fn pull_object<'a>(ctx: &'a PullContext<'a>) -> BoxFuture<'a, Result<PullCompletion, PullError>> {
+    Box::pin(async move {
+        let mut retries = 0;
+        loop {
+            match pull_once(ctx).await {
+                Ok(completion) => return Ok(completion),
+                Err(AttemptError { error, retryable }) => {
+                    if !retryable || retries >= PULL_MAX_RETRIES {
+                        return Err(error);
+                    }
+                    let delay = retry_delay(retries);
+                    retries += 1;
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = ctx.cancel.cancelled() => return Err(AttemptError::canceled().error),
+                    }
                 }
             }
         }
-    }
+    })
 }
 
 /// Counts and logs the end of one pull.
@@ -780,46 +796,50 @@ fn record_completion(state: &BucketOdmState, key: &str, path: PullPath, result: 
 /// write-back that failed because the source stalled is counted as the source
 /// timeout it is rather than as a local write failure. Callers that do not
 /// wrap the source body pass a default guard.
-pub async fn commit_inline(
-    state: &Arc<BucketOdmState>,
-    key: &str,
+pub fn commit_inline<'a>(
+    state: &'a Arc<BucketOdmState>,
+    key: &'a str,
     head: SourceHead,
     tags: Option<HashMap<String, String>>,
     body: WriteBackBody,
-    idle: &SourceIdleGuard,
-) -> Result<WriteBackOutcome, PullError> {
-    let Some(write_back) = state.write_back() else {
-        let error = PullError::new(PullFailureReason::LocalWrite, "on-demand migration write-back is not installed");
-        record_completion(state, key, PullPath::Inline, &Err(error.clone()));
-        return Err(error);
-    };
-    commit_inline_with(state, write_back, key, head, tags, body, idle).await
+    idle: &'a SourceIdleGuard,
+) -> BoxFuture<'a, Result<WriteBackOutcome, PullError>> {
+    Box::pin(async move {
+        let Some(write_back) = state.write_back() else {
+            let error = PullError::new(PullFailureReason::LocalWrite, "on-demand migration write-back is not installed");
+            record_completion(state, key, PullPath::Inline, &Err(error.clone()));
+            return Err(error);
+        };
+        commit_inline_with(state, write_back, key, head, tags, body, idle).await
+    })
 }
 
 /// [`commit_inline`] with an explicit write-back (tests and embedders).
-pub async fn commit_inline_with(
-    state: &Arc<BucketOdmState>,
-    write_back: &Arc<dyn OdmWriteBack>,
-    key: &str,
+pub fn commit_inline_with<'a>(
+    state: &'a Arc<BucketOdmState>,
+    write_back: &'a Arc<dyn OdmWriteBack>,
+    key: &'a str,
     head: SourceHead,
     tags: Option<HashMap<String, String>>,
     body: WriteBackBody,
-    idle: &SourceIdleGuard,
-) -> Result<WriteBackOutcome, PullError> {
-    let request = WriteBackRequest::new(state, key, head, tags);
-    let result = write_back.put_object(&request, body).await.map_err(|err| {
-        if idle.timed_out() {
-            PullError::new(PullFailureReason::SourceTimeout, SourceError::Timeout.to_string())
-        } else {
-            PullError::new(err.reason(), err.to_string())
-        }
-    });
-    let completion = result
-        .as_ref()
-        .map(|outcome| PullCompletion::Stored(outcome.clone()))
-        .map_err(Clone::clone);
-    record_completion(state, key, PullPath::Inline, &completion);
-    result
+    idle: &'a SourceIdleGuard,
+) -> BoxFuture<'a, Result<WriteBackOutcome, PullError>> {
+    Box::pin(async move {
+        let request = WriteBackRequest::new(state, key, head, tags);
+        let result = write_back.put_object(&request, body).await.map_err(|err| {
+            if idle.timed_out() {
+                PullError::new(PullFailureReason::SourceTimeout, SourceError::Timeout.to_string())
+            } else {
+                PullError::new(err.reason(), err.to_string())
+            }
+        });
+        let completion = result
+            .as_ref()
+            .map(|outcome| PullCompletion::Stored(outcome.clone()))
+            .map_err(Clone::clone);
+        record_completion(state, key, PullPath::Inline, &completion);
+        result
+    })
 }
 
 struct PullJob {
@@ -898,10 +918,12 @@ impl PullQueue {
     }
 
     /// Resolves once the dispatcher and every in-flight job have exited.
-    pub async fn wait_until_stopped(&self) {
-        let mut stopped = self.stopped.clone();
-        // A closed channel means the dispatcher is gone as well.
-        let _ = stopped.wait_for(|stopped| *stopped).await;
+    pub fn wait_until_stopped(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut stopped = self.stopped.clone();
+            // A closed channel means the dispatcher is gone as well.
+            let _ = stopped.wait_for(|stopped| *stopped).await;
+        })
     }
 
     pub fn enqueue(&self, key: &str, reason: PullReason) -> EnqueueOutcome {
@@ -941,105 +963,109 @@ impl PullQueue {
 /// concurrency to `max_concurrent_pulls`) and runs the pull in its own task.
 /// On cancellation it stops taking jobs, fails the queued ones as
 /// `canceled`, and waits for in-flight tasks before reporting stopped.
-async fn dispatch(
+fn dispatch(
     queue: Arc<PullQueue>,
     state: Arc<BucketOdmState>,
     source: Arc<dyn PullSource>,
     write_back: Arc<dyn OdmWriteBack>,
     mut rx: mpsc::Receiver<PullJob>,
     stopped: watch::Sender<bool>,
-) {
-    let cancel = state.cancel_token();
-    let mut tasks = JoinSet::new();
-    loop {
-        while tasks.try_join_next().is_some() {}
-        let job = tokio::select! {
-            _ = cancel.cancelled() => break,
-            job = rx.recv() => match job {
-                Some(job) => job,
-                None => break,
-            },
-        };
-        let pending = PendingKeyGuard {
-            queue: Arc::clone(&queue),
-            key: job.key.clone(),
-        };
-        let slot = match state.acquire_pull_slot_with_priority(&job.key, job.reason.priority()).await {
-            Ok(slot) => slot,
-            Err(err) => {
-                let result: Result<PullCompletion, PullError> = Err(err);
-                record_completion(&state, &job.key, job.reason.path(), &result);
-                drop(pending);
-                break;
-            }
-        };
-        tasks.spawn(run_job(
-            Arc::clone(&state),
-            Arc::clone(&source),
-            Arc::clone(&write_back),
-            slot,
-            job,
-            pending,
-        ));
-    }
+) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let cancel = state.cancel_token();
+        let mut tasks = JoinSet::new();
+        loop {
+            while tasks.try_join_next().is_some() {}
+            let job = tokio::select! {
+                _ = cancel.cancelled() => break,
+                job = rx.recv() => match job {
+                    Some(job) => job,
+                    None => break,
+                },
+            };
+            let pending = PendingKeyGuard {
+                queue: Arc::clone(&queue),
+                key: job.key.clone(),
+            };
+            let slot = match state.acquire_pull_slot_with_priority(&job.key, job.reason.priority()).await {
+                Ok(slot) => slot,
+                Err(err) => {
+                    let result: Result<PullCompletion, PullError> = Err(err);
+                    record_completion(&state, &job.key, job.reason.path(), &result);
+                    drop(pending);
+                    break;
+                }
+            };
+            tasks.spawn(run_job(
+                Arc::clone(&state),
+                Arc::clone(&source),
+                Arc::clone(&write_back),
+                slot,
+                job,
+                pending,
+            ));
+        }
 
-    rx.close();
-    while let Ok(job) = rx.try_recv() {
-        queue.pending.lock().remove(&job.key);
-        state.stats().record_pull_failure(PullFailureReason::Canceled);
-    }
-    while tasks.join_next().await.is_some() {}
-    debug!(
-        event = EVENT_ODM_PULL_QUEUE_STOPPED,
-        component = LOG_COMPONENT_ECSTORE,
-        subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
-        bucket = %state.bucket(),
-        "On-demand migration pull queue stopped"
-    );
-    stopped.send_replace(true);
+        rx.close();
+        while let Ok(job) = rx.try_recv() {
+            queue.pending.lock().remove(&job.key);
+            state.stats().record_pull_failure(PullFailureReason::Canceled);
+        }
+        while tasks.join_next().await.is_some() {}
+        debug!(
+            event = EVENT_ODM_PULL_QUEUE_STOPPED,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_ON_DEMAND_MIGRATION,
+            bucket = %state.bucket(),
+            "On-demand migration pull queue stopped"
+        );
+        stopped.send_replace(true);
+    })
 }
 
-async fn run_job(
+fn run_job(
     state: Arc<BucketOdmState>,
     source: Arc<dyn PullSource>,
     write_back: Arc<dyn OdmWriteBack>,
     slot: PullSlot,
     job: PullJob,
     pending: PendingKeyGuard,
-) {
-    let _pending = pending;
-    let cancel = state.cancel_token();
-    let report = match slot {
-        PullSlot::Follower(follower) => {
-            // Someone else (inline GET or an earlier job) is pulling the key;
-            // its result makes this job redundant.
-            match follower.wait().await {
-                Ok(outcome) => QueuedPullOutcome::Stored { size: outcome.size },
-                Err(err) => QueuedPullOutcome::Failed(err),
+) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let _pending = pending;
+        let cancel = state.cancel_token();
+        let report = match slot {
+            PullSlot::Follower(follower) => {
+                // Someone else (inline GET or an earlier job) is pulling the key;
+                // its result makes this job redundant.
+                match follower.wait().await {
+                    Ok(outcome) => QueuedPullOutcome::Stored { size: outcome.size },
+                    Err(err) => QueuedPullOutcome::Failed(err),
+                }
             }
+            PullSlot::Leader(leader) => {
+                let ctx = PullContext {
+                    state: &state,
+                    source: &source,
+                    write_back: &write_back,
+                    key: &job.key,
+                    cancel: &cancel,
+                };
+                let result = pull_object(&ctx).await;
+                record_completion(&state, &job.key, job.reason.path(), &result);
+                let report = match &result {
+                    Ok(PullCompletion::Stored(outcome)) => QueuedPullOutcome::Stored { size: outcome.size },
+                    Ok(PullCompletion::AlreadyPresent(_)) => QueuedPullOutcome::AlreadyPresent,
+                    Err(err) => QueuedPullOutcome::Failed(err.clone()),
+                };
+                leader.complete(result.map(|completion| completion.outcome()));
+                report
+            }
+        };
+        if let Some(tx) = job.report {
+            let _ = tx.send(report);
         }
-        PullSlot::Leader(leader) => {
-            let ctx = PullContext {
-                state: &state,
-                source: &source,
-                write_back: &write_back,
-                key: &job.key,
-                cancel: &cancel,
-            };
-            let result = pull_object(&ctx).await;
-            record_completion(&state, &job.key, job.reason.path(), &result);
-            let report = match &result {
-                Ok(PullCompletion::Stored(outcome)) => QueuedPullOutcome::Stored { size: outcome.size },
-                Ok(PullCompletion::AlreadyPresent(_)) => QueuedPullOutcome::AlreadyPresent,
-                Err(err) => QueuedPullOutcome::Failed(err.clone()),
-            };
-            leader.complete(result.map(|completion| completion.outcome()));
-            report
-        }
-    };
-    if let Some(tx) = job.report {
-        let _ = tx.send(report);
-    }
+    })
 }
 
 impl BucketOdmState {

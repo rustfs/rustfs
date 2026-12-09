@@ -28,6 +28,7 @@ use crate::admin::runtime_sources::current_object_data_cache;
 use crate::admin::utils::owned_json_response;
 use crate::app::object_data_cache::ObjectDataCacheAdapter;
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_object_data_cache::{ObjectDataCacheIdentity, ObjectDataCacheInvalidationReason, ObjectDataCacheInvalidationResult};
@@ -77,12 +78,14 @@ pub fn register_object_data_cache_route(r: &mut S3Router<AdminOperation>) -> std
 
 /// The pre-check keeps these endpoints' historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(InvalidRequest, "missing credentials"));
-    }
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
-    Ok(())
+fn authorize(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "missing credentials"));
+        }
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+        Ok(())
+    })
 }
 
 fn query_value(req: &AdminRequest, key: &str) -> Option<String> {

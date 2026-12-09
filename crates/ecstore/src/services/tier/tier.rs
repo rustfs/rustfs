@@ -291,33 +291,37 @@ async fn build_warm_backend_with_deadline(
     probe: bool,
     deadline: Option<Instant>,
 ) -> std::result::Result<WarmBackendImpl, AdminError> {
-    #[cfg(test)]
-    {
-        let wait = wait_for_tier_driver_build_barrier(&tier.name);
-        if let Some(deadline) = deadline {
-            timeout_at(deadline, wait)
-                .await
-                .map_err(|_| tier_validation_timeout("Timed out preparing the remote tier backend"))?;
-        } else {
-            wait.await;
+    async move {
+        #[cfg(test)]
+        {
+            let wait = wait_for_tier_driver_build_barrier(&tier.name);
+            if let Some(deadline) = deadline {
+                timeout_at(deadline, wait)
+                    .await
+                    .map_err(|_| tier_validation_timeout("Timed out preparing the remote tier backend"))?;
+            } else {
+                wait.await;
+            }
         }
-    }
 
-    let driver = if let Some(deadline) = deadline {
-        timeout_at(deadline, construct_warm_backend(tier))
-            .await
-            .map_err(|_| tier_validation_timeout("Timed out preparing the remote tier backend"))??
-    } else {
-        construct_warm_backend(tier).await?
-    };
-    if probe {
-        if let Some(deadline) = deadline {
-            check_warm_backend_until(Some(&driver), deadline).await?;
+        let driver = if let Some(deadline) = deadline {
+            timeout_at(deadline, construct_warm_backend(tier))
+                .await
+                .map_err(|_| tier_validation_timeout("Timed out preparing the remote tier backend"))??
         } else {
-            check_warm_backend(Some(&driver)).await?;
+            construct_warm_backend(tier).await?
+        };
+        if probe {
+            if let Some(deadline) = deadline {
+                check_warm_backend_until(Some(&driver), deadline).await?;
+            } else {
+                check_warm_backend(Some(&driver)).await?;
+            }
         }
+        Ok(driver)
     }
-    Ok(driver)
+    .boxed()
+    .await
 }
 
 const TIER_CONFIG_LEGACY_FILE: &str = "tier-config.json";
@@ -4160,36 +4164,40 @@ impl TierConfigMgr {
     where
         S: TierReferenceProofStore + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper> + 'static,
     {
-        mutation.normalize_add_tier_name().map_err(TierConfigUpdateError::Mutation)?;
-        let initial_config_lock = Self::acquire_tier_config_write_lock(api.clone()).await?;
-        Self::reject_pending_mutation_recovery_before_update(handle, api.clone()).await?;
-        let (candidate, version) = load_tier_config_for_update(api.clone())
-            .await
-            .map_err(TierConfigUpdateError::Load)?;
-        drop(initial_config_lock);
+        async move {
+            mutation.normalize_add_tier_name().map_err(TierConfigUpdateError::Mutation)?;
+            let initial_config_lock = Self::acquire_tier_config_write_lock(api.clone()).await?;
+            Self::reject_pending_mutation_recovery_before_update(handle, api.clone()).await?;
+            let (candidate, version) = load_tier_config_for_update(api.clone())
+                .await
+                .map_err(TierConfigUpdateError::Load)?;
+            drop(initial_config_lock);
 
-        let prepared = Self::prevalidate_candidate_owned(candidate, version, mutation).await?;
+            let prepared = Self::prevalidate_candidate_owned(candidate, version, mutation).await?;
 
-        let config_lock = Self::acquire_tier_config_write_lock(api.clone()).await?;
-        Self::reject_pending_mutation_recovery_before_update(handle, api.clone()).await?;
-        let update = Self::admin_update_lock(handle).await;
-        let (candidate, version) = load_tier_config_for_update(api.clone())
+            let config_lock = Self::acquire_tier_config_write_lock(api.clone()).await?;
+            Self::reject_pending_mutation_recovery_before_update(handle, api.clone()).await?;
+            let update = Self::admin_update_lock(handle).await;
+            let (candidate, version) = load_tier_config_for_update(api.clone())
+                .await
+                .map_err(TierConfigUpdateError::Load)?;
+            if version != prepared.version {
+                return Err(TierConfigUpdateError::Load(io::Error::other(
+                    "tier configuration changed while the remote backend mutation was being validated",
+                )));
+            }
+            Self::update_candidate_owned(
+                handle,
+                api,
+                candidate,
+                version,
+                TierCandidateMutation::Prevalidated(Box::new(prepared)),
+                update,
+                Some(config_lock),
+            )
             .await
-            .map_err(TierConfigUpdateError::Load)?;
-        if version != prepared.version {
-            return Err(TierConfigUpdateError::Load(io::Error::other(
-                "tier configuration changed while the remote backend mutation was being validated",
-            )));
         }
-        Self::update_candidate_owned(
-            handle,
-            api,
-            candidate,
-            version,
-            TierCandidateMutation::Prevalidated(Box::new(prepared)),
-            update,
-            Some(config_lock),
-        )
+        .boxed()
         .await
     }
 
@@ -5141,7 +5149,7 @@ impl TierConfigMgr {
             }
             #[cfg(not(test))]
             {
-                update_task.await
+                update_task.boxed().await
             }
         })
         .await
@@ -5176,92 +5184,96 @@ impl TierConfigMgr {
             + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>
             + ListOperations<Error = Error, ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>>,
     {
-        // Lock order matches update_candidate_with_config_lock: namespace tier-config lock before admin_updates.
-        let mut config_lock: Option<rustfs_lock::NamespaceLockGuard> = None;
-        let (snapshot, candidate, current_config_etag, recovery_plan, update) = loop {
-            let mut snapshot = Self::load_and_reconcile_mutation_recovery_snapshot(handle, api.clone(), true).await?;
-            if snapshot.requires_config_lock() && config_lock.is_none() {
-                config_lock = Some(
-                    Self::acquire_tier_config_write_lock(api.clone())
-                        .await
-                        .map_err(|err| match err {
-                            TierConfigUpdateError::Load(err) => err,
-                            other => io::Error::other(format!("{other:?}")),
-                        })?,
-                );
-                continue;
-            }
+        async move {
+            // Lock order matches update_candidate_with_config_lock: namespace tier-config lock before admin_updates.
+            let mut config_lock: Option<rustfs_lock::NamespaceLockGuard> = None;
+            let (snapshot, candidate, current_config_etag, recovery_plan, update) = loop {
+                let mut snapshot = Self::load_and_reconcile_mutation_recovery_snapshot(handle, api.clone(), true).await?;
+                if snapshot.requires_config_lock() && config_lock.is_none() {
+                    config_lock = Some(
+                        Self::acquire_tier_config_write_lock(api.clone())
+                            .await
+                            .map_err(|err| match err {
+                                TierConfigUpdateError::Load(err) => err,
+                                other => io::Error::other(format!("{other:?}")),
+                            })?,
+                    );
+                    continue;
+                }
 
-            Self::reconcile_terminal_dual_prefix_mutation_intents(api.clone(), &mut snapshot).await?;
-            Self::recover_prepared_coordinator_mutation_intents(api.clone(), &mut snapshot.coordinator_intents).await?;
-            if config_lock.is_some() {
-                Self::recover_expired_peer_only_prepares(api.clone(), &snapshot).await?;
-            }
+                Self::reconcile_terminal_dual_prefix_mutation_intents(api.clone(), &mut snapshot).await?;
+                Self::recover_prepared_coordinator_mutation_intents(api.clone(), &mut snapshot.coordinator_intents).await?;
+                if config_lock.is_some() {
+                    Self::recover_expired_peer_only_prepares(api.clone(), &snapshot).await?;
+                }
 
-            snapshot = Self::load_and_reconcile_mutation_recovery_snapshot(handle, api.clone(), true).await?;
-            if snapshot.requires_config_lock() && config_lock.is_none() {
-                config_lock = Some(
-                    Self::acquire_tier_config_write_lock(api.clone())
-                        .await
-                        .map_err(|err| match err {
-                            TierConfigUpdateError::Load(err) => err,
-                            other => io::Error::other(format!("{other:?}")),
-                        })?,
-                );
-                continue;
-            }
+                snapshot = Self::load_and_reconcile_mutation_recovery_snapshot(handle, api.clone(), true).await?;
+                if snapshot.requires_config_lock() && config_lock.is_none() {
+                    config_lock = Some(
+                        Self::acquire_tier_config_write_lock(api.clone())
+                            .await
+                            .map_err(|err| match err {
+                                TierConfigUpdateError::Load(err) => err,
+                                other => io::Error::other(format!("{other:?}")),
+                            })?,
+                    );
+                    continue;
+                }
 
-            let preloaded_recovery = if config_lock.is_some() {
-                let (candidate, current_config_etag) = load_tier_config_for_update(api.clone()).await?;
-                let recovery_plan = Self::plan_committed_mutation_recovery(&snapshot, current_config_etag.as_deref())?;
-                Self::replay_recovered_committed_mutation_intents(&snapshot, &recovery_plan).await?;
-                Some((candidate, current_config_etag, recovery_plan))
-            } else {
-                None
-            };
-
-            let update = Self::admin_update_lock(handle).await;
-            if Self::mutation_blocks_revision(handle).await != snapshot.allowance.revision {
-                drop(update);
-                continue;
-            }
-            let (candidate, current_config_etag, recovery_plan) = match preloaded_recovery {
-                Some(recovery) => recovery,
-                None => {
+                let preloaded_recovery = if config_lock.is_some() {
                     let (candidate, current_config_etag) = load_tier_config_for_update(api.clone()).await?;
                     let recovery_plan = Self::plan_committed_mutation_recovery(&snapshot, current_config_etag.as_deref())?;
                     Self::replay_recovered_committed_mutation_intents(&snapshot, &recovery_plan).await?;
-                    (candidate, current_config_etag, recovery_plan)
+                    Some((candidate, current_config_etag, recovery_plan))
+                } else {
+                    None
+                };
+
+                let update = Self::admin_update_lock(handle).await;
+                if Self::mutation_blocks_revision(handle).await != snapshot.allowance.revision {
+                    drop(update);
+                    continue;
                 }
+                let (candidate, current_config_etag, recovery_plan) = match preloaded_recovery {
+                    Some(recovery) => recovery,
+                    None => {
+                        let (candidate, current_config_etag) = load_tier_config_for_update(api.clone()).await?;
+                        let recovery_plan = Self::plan_committed_mutation_recovery(&snapshot, current_config_etag.as_deref())?;
+                        Self::replay_recovered_committed_mutation_intents(&snapshot, &recovery_plan).await?;
+                        (candidate, current_config_etag, recovery_plan)
+                    }
+                };
+                break (snapshot, candidate, current_config_etag, recovery_plan, update);
             };
-            break (snapshot, candidate, current_config_etag, recovery_plan, update);
-        };
-        let allowance = snapshot.allowance();
-        Self::publish_reloaded_candidate_owned_with_allowed_mutation_blocks(
-            handle,
-            candidate,
-            current_config_etag,
-            update,
-            Some(allowance),
-        )
+            let allowance = snapshot.allowance();
+            Self::publish_reloaded_candidate_owned_with_allowed_mutation_blocks(
+                handle,
+                candidate,
+                current_config_etag,
+                update,
+                Some(allowance),
+            )
+            .await
+            .map_err(io::Error::other)?;
+            Self::delete_finished_coordinator_mutation_intents(api.clone(), &snapshot, &recovery_plan.coordinator_cleanup_order)
+                .await?;
+            Self::delete_finished_peer_mutation_intents(api.clone(), &snapshot, &recovery_plan.peer_cleanup_order).await?;
+            let settled_snapshot = if !snapshot.is_quiescent() {
+                let settled_snapshot = Self::load_and_reconcile_mutation_recovery_snapshot(handle, api.clone(), false).await?;
+                Self::delete_finished_peer_mutation_intents(api, &settled_snapshot, &[]).await?;
+                Some(settled_snapshot)
+            } else {
+                None
+            };
+            let final_intents = settled_snapshot
+                .as_ref()
+                .map_or(snapshot.intents.as_slice(), |settled| settled.intents.as_slice());
+            Self::record_settled_committed_mutations(handle, &snapshot.intents, final_intents).await;
+            drop(config_lock);
+            Ok(())
+        }
+        .boxed()
         .await
-        .map_err(io::Error::other)?;
-        Self::delete_finished_coordinator_mutation_intents(api.clone(), &snapshot, &recovery_plan.coordinator_cleanup_order)
-            .await?;
-        Self::delete_finished_peer_mutation_intents(api.clone(), &snapshot, &recovery_plan.peer_cleanup_order).await?;
-        let settled_snapshot = if !snapshot.is_quiescent() {
-            let settled_snapshot = Self::load_and_reconcile_mutation_recovery_snapshot(handle, api.clone(), false).await?;
-            Self::delete_finished_peer_mutation_intents(api, &settled_snapshot, &[]).await?;
-            Some(settled_snapshot)
-        } else {
-            None
-        };
-        let final_intents = settled_snapshot
-            .as_ref()
-            .map_or(snapshot.intents.as_slice(), |settled| settled.intents.as_slice());
-        Self::record_settled_committed_mutations(handle, &snapshot.intents, final_intents).await;
-        drop(config_lock);
-        Ok(())
     }
 
     async fn record_settled_committed_mutation(handle: &Arc<RwLock<Self>>, mutation_id: uuid::Uuid, expires_at_unix_nanos: i64) {
@@ -7449,78 +7461,82 @@ where
             DeletedObject = DeletedObject,
         >,
 {
-    let target_path = tier_config_path(TIER_CONFIG_FILE);
-    if api
-        .get_object_info(
-            RUSTFS_META_BUCKET,
-            &target_path,
-            &ObjectOptions {
-                no_lock: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .is_ok()
-    {
-        debug!("tier config already exists in RustFS metadata bucket, skip migration");
-        return;
-    }
-
-    let opts = ObjectOptions {
-        max_parity: true,
-        no_lock: true,
-        ..Default::default()
-    };
-
-    let legacy_path = tier_config_path(TIER_CONFIG_LEGACY_FILE);
-    match read_tier_config_from_bucket(api.clone(), RUSTFS_META_BUCKET, &legacy_path, &opts).await {
-        Ok(Some(data)) => match TierConfigMgr::unmarshal(&data)
-            .and_then(|cfg| encode_external_tiering_config_blob(&cfg).map_err(io::Error::other))
+    async move {
+        let target_path = tier_config_path(TIER_CONFIG_FILE);
+        if api
+            .get_object_info(
+                RUSTFS_META_BUCKET,
+                &target_path,
+                &ObjectOptions {
+                    no_lock: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_ok()
         {
-            Ok(out) => {
-                if write_tier_config_to_rustfs(api.clone(), &target_path, out).await.is_ok() {
-                    info!("Migrated tier config from legacy RustFS metadata format");
-                    return;
+            debug!("tier config already exists in RustFS metadata bucket, skip migration");
+            return;
+        }
+
+        let opts = ObjectOptions {
+            max_parity: true,
+            no_lock: true,
+            ..Default::default()
+        };
+
+        let legacy_path = tier_config_path(TIER_CONFIG_LEGACY_FILE);
+        match read_tier_config_from_bucket(api.clone(), RUSTFS_META_BUCKET, &legacy_path, &opts).await {
+            Ok(Some(data)) => match TierConfigMgr::unmarshal(&data)
+                .and_then(|cfg| encode_external_tiering_config_blob(&cfg).map_err(io::Error::other))
+            {
+                Ok(out) => {
+                    if write_tier_config_to_rustfs(api.clone(), &target_path, out).await.is_ok() {
+                        info!("Migrated tier config from legacy RustFS metadata format");
+                        return;
+                    }
                 }
-            }
+                Err(err) => debug!(
+                    bucket = RUSTFS_META_BUCKET,
+                    path = %legacy_path,
+                    error = %err,
+                    "Skipping incompatible legacy tier config migration"
+                ),
+            },
+            Ok(None) => {}
             Err(err) => debug!(
                 bucket = RUSTFS_META_BUCKET,
                 path = %legacy_path,
                 error = %err,
-                "Skipping incompatible legacy tier config migration"
+                "Skipping legacy tier config migration after read failure"
             ),
-        },
-        Ok(None) => {}
-        Err(err) => debug!(
-            bucket = RUSTFS_META_BUCKET,
-            path = %legacy_path,
-            error = %err,
-            "Skipping legacy tier config migration after read failure"
-        ),
-    }
+        }
 
-    match read_tier_config_from_bucket(api.clone(), MIGRATING_META_BUCKET, &target_path, &opts).await {
-        Ok(Some(data)) => match decode_tiering_config_blob(&data).and_then(|cfg| encode_external_tiering_config_blob(&cfg)) {
-            Ok(out) => {
-                if write_tier_config_to_rustfs(api.clone(), &target_path, out).await.is_ok() {
-                    info!("Migrated compatible tier config from migrating metadata bucket");
+        match read_tier_config_from_bucket(api.clone(), MIGRATING_META_BUCKET, &target_path, &opts).await {
+            Ok(Some(data)) => match decode_tiering_config_blob(&data).and_then(|cfg| encode_external_tiering_config_blob(&cfg)) {
+                Ok(out) => {
+                    if write_tier_config_to_rustfs(api.clone(), &target_path, out).await.is_ok() {
+                        info!("Migrated compatible tier config from migrating metadata bucket");
+                    }
                 }
-            }
+                Err(err) => debug!(
+                    bucket = MIGRATING_META_BUCKET,
+                    path = %target_path,
+                    error = %err,
+                    "Skipping incompatible migrating tier config"
+                ),
+            },
+            Ok(None) => {}
             Err(err) => debug!(
                 bucket = MIGRATING_META_BUCKET,
                 path = %target_path,
                 error = %err,
-                "Skipping incompatible migrating tier config"
+                "Skipping migrating tier config after read failure"
             ),
-        },
-        Ok(None) => {}
-        Err(err) => debug!(
-            bucket = MIGRATING_META_BUCKET,
-            path = %target_path,
-            error = %err,
-            "Skipping migrating tier config after read failure"
-        ),
+        }
     }
+    .boxed()
+    .await
 }
 
 pub fn is_err_config_not_found(err: &StorageError) -> bool {

@@ -32,6 +32,7 @@ use crate::storage::access_owned::object_read::{authorize_get_object, authorize_
 use crate::storage::req_info::ReqInfo;
 use crate::storage::request_markers::WebsiteRead;
 use crate::storage::{get_bucket_website_config_for_store, validate_website_configuration};
+use futures::FutureExt as _;
 use http::header::{CONTENT_TYPE, HOST, HeaderName};
 use http::{Extensions, HeaderMap, HeaderValue, Method, Response, StatusCode, Uri};
 use rustfs_gateway_stream::Body;
@@ -92,7 +93,7 @@ impl WebsiteHost {
             server_ctx: Arc::clone(&self.server_ctx),
         };
         // The reads are large futures; boxed, a website request does not grow the caller's stack.
-        match Box::pin(serve(&request, target, self.scheme)).await {
+        match serve(&request, target, self.scheme).boxed().await {
             Ok(response) => response,
             Err(err) => website_error(err.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), head),
         }
@@ -195,7 +196,7 @@ impl WebsiteRequest {
             sse_customer_key: None,
             sse_customer_key_md5: None,
         };
-        Box::pin(self.usecase().execute_get_object(envelope, fields)).await
+        self.usecase().execute_get_object(envelope, fields).boxed().await
     }
 
     /// The redirect location HeadObject reports for `bucket/key`, read unconditionally.
@@ -212,7 +213,7 @@ impl WebsiteRequest {
             sse_customer_key: None,
             sse_customer_key_md5: None,
         };
-        let answered = Box::pin(self.usecase().execute_head_object_fields(envelope, fields)).await?;
+        let answered = self.usecase().execute_head_object_fields(envelope, fields).boxed().await?;
         Ok(answered.output.dto.website_redirect_location)
     }
 }

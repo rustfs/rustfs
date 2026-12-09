@@ -19,6 +19,7 @@ use crate::app::RequestEnvelope;
 use crate::app::dto_values::stored_etag;
 use crate::app::object::quota_accounting_object_size;
 use crate::app::storage_api::multipart_usecase::{EC_BLOCK_SIZE_RESPONSE_HEADER, StorageObjectInfo};
+use futures::FutureExt as _;
 use http::HeaderValue;
 use http::StatusCode;
 use rustfs_gateway_types::dto::{
@@ -232,68 +233,91 @@ impl DefaultMultipartUsecase {
     /// # Errors
     ///
     /// Returns the S3 error from request, encryption, quota, object-lock, or storage checks when completion is rejected.
-    #[instrument(level = "debug", skip(self, envelope, input))]
-    #[hotpath::measure(impl_type = "MultipartUsecase")]
-    pub async fn execute_complete_multipart_upload(
-        &self,
+    pub fn execute_complete_multipart_upload<'a>(
+        &'a self,
         envelope: RequestEnvelope,
         input: CompleteMultipartUploadInput,
-    ) -> S3Result<CompleteMultipartUploadOutput> {
-        let mut input = input;
-        let multipart_upload = Some(std::mem::take(&mut input.multipart_upload));
-        self.execute_complete_multipart_upload_parts(envelope, input, multipart_upload)
-            .await
+    ) -> futures::future::BoxFuture<'a, S3Result<CompleteMultipartUploadOutput>> {
+        #[hotpath::measure(impl_type = "MultipartUsecase")]
+        async fn execute_complete_multipart_upload(
+            usecase: &DefaultMultipartUsecase,
+            envelope: RequestEnvelope,
+            mut input: CompleteMultipartUploadInput,
+        ) -> S3Result<CompleteMultipartUploadOutput> {
+            let multipart_upload = Some(std::mem::take(&mut input.multipart_upload));
+            usecase
+                .execute_complete_multipart_upload_parts(envelope, input, multipart_upload)
+                .await
+        }
+
+        tracing::Instrument::instrument(
+            async move { execute_complete_multipart_upload(self, envelope, input).await },
+            tracing::debug_span!("execute_complete_multipart_upload"),
+        )
+        .boxed()
     }
 
-    pub(crate) async fn execute_complete_multipart_upload_parts(
+    pub(crate) fn execute_complete_multipart_upload_parts(
         &self,
         envelope: RequestEnvelope,
         input: CompleteMultipartUploadInput,
         multipart_upload: Option<rustfs_gateway_types::dto::CompletedMultipartUpload>,
-    ) -> S3Result<CompleteMultipartUploadOutput> {
-        self.complete_multipart_with_origin(envelope, input, multipart_upload, MultipartOrigin::Request)
-            .await
-            .map(|(output, _)| output)
+    ) -> futures::future::BoxFuture<'static, S3Result<CompleteMultipartUploadOutput>> {
+        let owner = self.clone();
+        async move {
+            owner
+                .complete_multipart_with_origin(envelope, input, multipart_upload, MultipartOrigin::Request)
+                .await
+                .map(|(output, _)| output)
+        }
+        .boxed()
     }
 
-    pub(crate) async fn complete_multipart_with_origin(
+    pub(crate) fn complete_multipart_with_origin(
         &self,
         envelope: RequestEnvelope,
         input: CompleteMultipartUploadInput,
         multipart_upload: Option<rustfs_gateway_types::dto::CompletedMultipartUpload>,
         origin: MultipartOrigin,
-    ) -> S3Result<(CompleteMultipartUploadOutput, StorageObjectInfo)> {
+    ) -> futures::future::BoxFuture<'static, S3Result<(CompleteMultipartUploadOutput, StorageObjectInfo)>> {
         let owner = self.clone();
-        run_owned_mutation(async move {
-            let complete_stage_guard = rustfs_io_metrics::record_foreground_write_admitted(
-                rustfs_io_metrics::ForegroundWriteOp::CompleteMultipartUpload,
-            );
-            match Box::pin(owner.execute_complete_multipart_upload_owned(envelope, input, multipart_upload, origin)).await {
-                Ok((output, obj_info)) => {
-                    let committed_bytes = if obj_info.multipart_completion_replayed {
-                        0
-                    } else {
-                        u64::try_from(obj_info.get_actual_size().unwrap_or(obj_info.size).max(0)).unwrap_or(0)
-                    };
-                    complete_stage_guard.complete_ok(committed_bytes);
-                    Ok((output, obj_info))
+        async move {
+            run_owned_mutation(async move {
+                let complete_stage_guard = rustfs_io_metrics::record_foreground_write_admitted(
+                    rustfs_io_metrics::ForegroundWriteOp::CompleteMultipartUpload,
+                );
+                match owner
+                    .execute_complete_multipart_upload_owned(envelope, input, multipart_upload, origin)
+                    .await
+                {
+                    Ok((output, obj_info)) => {
+                        let committed_bytes = if obj_info.multipart_completion_replayed {
+                            0
+                        } else {
+                            u64::try_from(obj_info.get_actual_size().unwrap_or(obj_info.size).max(0)).unwrap_or(0)
+                        };
+                        complete_stage_guard.complete_ok(committed_bytes);
+                        Ok((output, obj_info))
+                    }
+                    Err(err) => {
+                        complete_stage_guard.fail(crate::error::classify_post_admission_write_failure(&err));
+                        Err(err)
+                    }
                 }
-                Err(err) => {
-                    complete_stage_guard.fail(crate::error::classify_post_admission_write_failure(&err));
-                    Err(err)
-                }
-            }
-        })
-        .await
+            })
+            .await
+        }
+        .boxed()
     }
 
-    async fn execute_complete_multipart_upload_owned(
+    fn execute_complete_multipart_upload_owned(
         &self,
         envelope: RequestEnvelope,
         input: CompleteMultipartUploadInput,
         multipart_upload: Option<rustfs_gateway_types::dto::CompletedMultipartUpload>,
         mut origin: MultipartOrigin,
-    ) -> S3Result<(CompleteMultipartUploadOutput, StorageObjectInfo)> {
+    ) -> futures::future::BoxFuture<'_, S3Result<(CompleteMultipartUploadOutput, StorageObjectInfo)>> {
+        async move {
         static MANAGED_COMPLETE_HEADERS: std::sync::LazyLock<HeaderMap> = std::sync::LazyLock::new(|| {
             let mut h = HeaderMap::with_capacity(1);
             h.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
@@ -358,7 +382,7 @@ impl DefaultMultipartUsecase {
                 return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
             };
 
-            match Box::pin(store.get_object_info(&bucket, &key, &ObjectOptions::default())).await {
+            match store.get_object_info(&bucket, &key, &ObjectOptions::default()).boxed().await {
                 Ok(info) => {
                     if info.delete_marker {
                         if if_match.is_some() {
@@ -510,7 +534,7 @@ impl DefaultMultipartUsecase {
         let object_lock_config_state = if origin.is_managed() {
             metadata_sys::ObjectLockConfigState::ConfirmedAbsent
         } else {
-            Box::pin(load_bucket_object_lock_config_state(&bucket)).await?
+            load_bucket_object_lock_config_state(&bucket).boxed().await?
         };
         let prelookup_required = quota_enabled
             || (!super::super::object::shared::put_like_write_creates_new_version(&opts)
@@ -522,7 +546,7 @@ impl DefaultMultipartUsecase {
                 internal_object_info_lookup_opts(get_opts(&bucket, &key, None, None, headers).await.map_err(ApiError::from)?)
             };
             origin.apply_bucket_guard(&envelope, &bucket, &mut current_opts)?;
-            match Box::pin(store.get_object_info(&bucket, &key, &current_opts)).await {
+            match store.get_object_info(&bucket, &key, &current_opts).boxed().await {
                 Ok(existing_obj_info) => {
                     validate_existing_object_lock_for_write(&object_lock_config_state, &existing_obj_info, &current_opts)?;
                     Some(Some(if quota_enabled {
@@ -555,14 +579,15 @@ impl DefaultMultipartUsecase {
         // is already gone must not re-evaluate or rewrite that decision.
         let completion_replication_decision =
             if let Some(user_defined) = upload_user_defined.as_ref().filter(|_| !origin.is_managed()) {
-                let completion_replication_decision = Box::pin(must_replicate_object(
+                let completion_replication_decision = must_replicate_object(
                     &bucket,
                     &key,
                     user_defined,
                     "".to_string(),
                     opts.delete_marker_replication_status(),
                     opts.replication_request,
-                ))
+                )
+                .boxed()
                 .await;
                 let mut completion_replication_metadata = HashMap::new();
                 if completion_replication_decision.replicate_any() {
@@ -600,12 +625,10 @@ impl DefaultMultipartUsecase {
             Box::pin(async move {
                 let _origin = origin;
                 let _table_data_plane_publication_guards = table_data_plane_publication_guards;
-                let obj_info =
-                    Box::pin(
-                        store
-                            .clone()
-                            .complete_multipart_upload(&bucket, &key, &upload_id, uploaded_parts, &opts),
-                    )
+                let obj_info = store
+                    .clone()
+                    .complete_multipart_upload(&bucket, &key, &upload_id, uploaded_parts, &opts)
+                    .boxed()
                     .await
                     .map_err(map_get_object_reader_error)?;
                 let _ = invalidate_object_data_cache_after_complete_multipart_success(&cache_adapter, &bucket, &key).await;
@@ -640,13 +663,9 @@ impl DefaultMultipartUsecase {
                         && decision.replicate_any()
                     {
                         warn!("need multipart replication");
-                        Box::pin(schedule_object_replication(
-                            obj_info.clone(),
-                            store,
-                            decision,
-                            opts.expected_bucket_incarnation_id,
-                        ))
-                        .await;
+                        schedule_object_replication(obj_info.clone(), store, decision, opts.expected_bucket_incarnation_id)
+                            .boxed()
+                            .await;
                     }
 
                     rustfs_scanner::record_dirty_usage_object_from_producer(
@@ -821,6 +840,8 @@ impl DefaultMultipartUsecase {
         let result = Ok(output);
         let _ = helper.complete_owned(&result, StatusCode::OK, &answer_headers);
         result.map(|output| (output, obj_info))
+        }
+        .boxed()
     }
 }
 

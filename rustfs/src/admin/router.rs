@@ -32,6 +32,7 @@ use crate::license::license_check;
 #[cfg(test)]
 use crate::server::is_table_catalog_path;
 use crate::server::{ADMIN_PREFIX, HEALTH_PREFIX, HEALTH_READY_PATH, is_control_plane_route, is_sts_query_request};
+use futures::future::BoxFuture;
 use http::HeaderValue;
 use http::header::HeaderName;
 use hyper::HeaderMap;
@@ -301,36 +302,40 @@ fn resolve_object_lambda_webhook_config_from_server_config(
     })
 }
 
-async fn load_current_server_config() -> S3Result<Config> {
-    if let Some(system) = notification_system() {
-        return Ok(system.config_snapshot().await);
-    }
+fn load_current_server_config() -> BoxFuture<'static, S3Result<Config>> {
+    Box::pin(async move {
+        if let Some(system) = notification_system() {
+            return Ok(system.config_snapshot().await);
+        }
 
-    if let Some(store) = current_object_store_handle() {
-        match read_admin_config_without_migrate(store).await {
-            Ok(config) => return Ok(config),
-            Err(err) => {
-                warn!(
-                    event = EVENT_ADMIN_ROUTER_STATE,
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_OBJECT_LAMBDA,
-                    result = "config_reload_failed",
-                    error = %err,
-                    "admin router state"
-                );
+        if let Some(store) = current_object_store_handle() {
+            match read_admin_config_without_migrate(store).await {
+                Ok(config) => return Ok(config),
+                Err(err) => {
+                    warn!(
+                        event = EVENT_ADMIN_ROUTER_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_OBJECT_LAMBDA,
+                        result = "config_reload_failed",
+                        error = %err,
+                        "admin router state"
+                    );
+                }
             }
         }
-    }
 
-    let config = current_server_config()
-        .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "server config is not initialized"))?;
-    Ok(config)
+        let config = current_server_config()
+            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "server config is not initialized"))?;
+        Ok(config)
+    })
 }
 
-async fn resolve_object_lambda_webhook_config(uri: &Uri) -> S3Result<ObjectLambdaWebhookConfig> {
-    let config = load_current_server_config().await?;
-    let arn = parse_object_lambda_arn(uri)?;
-    resolve_object_lambda_webhook_config_from_server_config(&config, &arn)
+fn resolve_object_lambda_webhook_config(uri: &Uri) -> BoxFuture<'_, S3Result<ObjectLambdaWebhookConfig>> {
+    Box::pin(async move {
+        let config = load_current_server_config().await?;
+        let arn = parse_object_lambda_arn(uri)?;
+        resolve_object_lambda_webhook_config_from_server_config(&config, &arn)
+    })
 }
 
 fn build_object_lambda_http_client(config: &ObjectLambdaWebhookConfig) -> S3Result<reqwest::Client> {
@@ -396,11 +401,13 @@ fn build_object_lambda_http_client_with_resolver(
         .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("failed to build object lambda http client: {e}")))
 }
 
-async fn send_object_lambda_request(request: reqwest::RequestBuilder) -> S3Result<reqwest::Response> {
-    request
-        .send()
-        .await
-        .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "object lambda target request failed"))
+fn send_object_lambda_request(request: reqwest::RequestBuilder) -> BoxFuture<'static, S3Result<reqwest::Response>> {
+    Box::pin(async move {
+        request
+            .send()
+            .await
+            .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "object lambda target request failed"))
+    })
 }
 
 fn outbound_policy() -> S3Result<&'static OutboundPolicy> {
@@ -733,121 +740,138 @@ fn build_object_lambda_passthrough_response(
     AdminResponse::with_headers(status, body, response_headers)
 }
 
-async fn invoke_object_lambda_target(
-    req: &RequestEnvelope,
-    bucket: &str,
-    object: &str,
+fn invoke_object_lambda_target<'a>(
+    req: &'a RequestEnvelope,
+    bucket: &'a str,
+    object: &'a str,
     get_resp: Answered<GetObjectOutputFacts>,
-) -> S3Result<AdminResponse> {
-    let lambda_config = resolve_object_lambda_webhook_config(req.uri()).await?;
-    let client = build_object_lambda_http_client(&lambda_config)?;
-    let lambda_arn = query_value_exact(req.uri(), "lambdaArn")
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            S3Error::with_message(S3ErrorCode::InvalidRequest, "lambdaArn query parameter must be provided exactly once")
-        })?;
-    let input_s3_url = build_object_lambda_source_url(req)?;
-    let output_route = Uuid::new_v4().to_string();
-    let output_token = Uuid::new_v4().to_string();
-    let event_payload = build_object_lambda_event_payload(req, &lambda_arn, &input_s3_url, &output_route, &output_token)?;
+) -> BoxFuture<'a, S3Result<AdminResponse>> {
+    Box::pin(async move {
+        let lambda_config = resolve_object_lambda_webhook_config(req.uri()).await?;
+        let client = build_object_lambda_http_client(&lambda_config)?;
+        let lambda_arn = query_value_exact(req.uri(), "lambdaArn")
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                S3Error::with_message(S3ErrorCode::InvalidRequest, "lambdaArn query parameter must be provided exactly once")
+            })?;
+        let input_s3_url = build_object_lambda_source_url(req)?;
+        let output_route = Uuid::new_v4().to_string();
+        let output_token = Uuid::new_v4().to_string();
+        let event_payload = build_object_lambda_event_payload(req, &lambda_arn, &input_s3_url, &output_route, &output_token)?;
 
-    let Answered { output, headers, .. } = get_resp;
-    let response_headers = build_get_object_response_headers(&output, headers)?;
+        let Answered { output, headers, .. } = get_resp;
+        let response_headers = build_get_object_response_headers(&output, headers)?;
 
-    let mut request_builder = client
-        .post(lambda_config.endpoint)
-        .header("x-rustfs-object-lambda-bucket", bucket)
-        .header("x-rustfs-object-lambda-key", object)
-        .header("x-rustfs-object-lambda-request-uri", req.uri().to_string())
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(event_payload);
+        let mut request_builder = client
+            .post(lambda_config.endpoint)
+            .header("x-rustfs-object-lambda-bucket", bucket)
+            .header("x-rustfs-object-lambda-key", object)
+            .header("x-rustfs-object-lambda-request-uri", req.uri().to_string())
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(event_payload);
 
-    if !lambda_config.auth_token.is_empty() {
-        let tokens = lambda_config.auth_token.split_whitespace().collect::<Vec<_>>();
-        request_builder = match tokens.as_slice() {
-            [scheme, token] if !scheme.is_empty() && !token.is_empty() => {
-                request_builder.header(reqwest::header::AUTHORIZATION, lambda_config.auth_token)
-            }
-            [token] if !token.is_empty() => request_builder.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}")),
-            _ => request_builder,
-        };
-    }
-
-    if let Some(version_id) = output.dto.version_id.as_deref() {
-        request_builder = request_builder.header("x-rustfs-object-lambda-version-id", version_id);
-    }
-
-    let lambda_response = send_object_lambda_request(request_builder).await?;
-
-    let status = lambda_response.status();
-    let lambda_headers = lambda_response.headers().clone();
-    if status.is_success() {
-        validate_object_lambda_response_auth_headers(&lambda_headers, &output_route, &output_token)?;
-    }
-    let body = rustfs_s3_types::Body::from_stream(lambda_response.bytes_stream());
-    Ok(build_object_lambda_passthrough_response(response_headers, &lambda_headers, status, body))
-}
-
-async fn authorize_object_lambda_request(req: &mut RequestEnvelope, bucket: &str, object: &str) -> S3Result<()> {
-    let Some(input_cred) = req.credentials() else {
-        return Err(S3Error::with_message(S3ErrorCode::AccessDenied, "Signature is required"));
-    };
-
-    let (cred, is_owner) =
-        check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), input_cred.access_key()).await?;
-
-    req.install_req_info(ReqInfo {
-        cred: Some(cred),
-        is_owner,
-        bucket: Some(bucket.to_owned()),
-        object: Some(object.to_owned()),
-        version_id: None,
-        region: current_region(),
-        ..Default::default()
-    });
-
-    license_check().map_err(|er| match er.kind() {
-        std::io::ErrorKind::PermissionDenied => S3Error::with_message(S3ErrorCode::AccessDenied, format!("{er}")),
-        _ => {
-            error!(
-                event = EVENT_ADMIN_ROUTER_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_OBJECT_LAMBDA,
-                result = "license_check_failed",
-                error = %er,
-                "admin router state"
-            );
-            S3Error::with_message(S3ErrorCode::InternalError, "License validation failed")
+        if !lambda_config.auth_token.is_empty() {
+            let tokens = lambda_config.auth_token.split_whitespace().collect::<Vec<_>>();
+            request_builder = match tokens.as_slice() {
+                [scheme, token] if !scheme.is_empty() && !token.is_empty() => {
+                    request_builder.header(reqwest::header::AUTHORIZATION, lambda_config.auth_token)
+                }
+                [token] if !token.is_empty() => request_builder.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}")),
+                _ => request_builder,
+            };
         }
-    })?;
 
-    // GetObject authorizes the requested version and evaluates the read conditions.
-    Ok(())
+        if let Some(version_id) = output.dto.version_id.as_deref() {
+            request_builder = request_builder.header("x-rustfs-object-lambda-version-id", version_id);
+        }
+
+        let lambda_response = send_object_lambda_request(request_builder).await?;
+
+        let status = lambda_response.status();
+        let lambda_headers = lambda_response.headers().clone();
+        if status.is_success() {
+            validate_object_lambda_response_auth_headers(&lambda_headers, &output_route, &output_token)?;
+        }
+        let body = rustfs_s3_types::Body::from_stream(lambda_response.bytes_stream());
+        Ok(build_object_lambda_passthrough_response(response_headers, &lambda_headers, status, body))
+    })
 }
 
-async fn authorized_object_lambda_get_request(
-    req: &RequestEnvelope,
-    bucket: &str,
-    object: &str,
-) -> S3Result<(RequestEnvelope, GetObjectFields)> {
-    let (uri, input) = build_object_lambda_get_request(req, bucket, object)?;
-    let slot = req.server_context().ok_or_else(server_context_not_ready_error)?;
-    let mut envelope = req.fork_for_authorization();
-    *envelope.uri_mut() = uri;
-    crate::admin::storage_api::access::authorize_get_object(slot, &mut envelope, bucket, object, input.version_id.as_deref())
-        .await?;
-    Ok((envelope, input))
+fn authorize_object_lambda_request<'a>(
+    req: &'a mut RequestEnvelope,
+    bucket: &'a str,
+    object: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let Some(input_cred) = req.credentials() else {
+            return Err(S3Error::with_message(S3ErrorCode::AccessDenied, "Signature is required"));
+        };
+
+        let (cred, is_owner) =
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), input_cred.access_key()).await?;
+
+        req.install_req_info(ReqInfo {
+            cred: Some(cred),
+            is_owner,
+            bucket: Some(bucket.to_owned()),
+            object: Some(object.to_owned()),
+            version_id: None,
+            region: current_region(),
+            ..Default::default()
+        });
+
+        license_check().map_err(|er| match er.kind() {
+            std::io::ErrorKind::PermissionDenied => S3Error::with_message(S3ErrorCode::AccessDenied, format!("{er}")),
+            _ => {
+                error!(
+                    event = EVENT_ADMIN_ROUTER_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_OBJECT_LAMBDA,
+                    result = "license_check_failed",
+                    error = %er,
+                    "admin router state"
+                );
+                S3Error::with_message(S3ErrorCode::InternalError, "License validation failed")
+            }
+        })?;
+
+        // GetObject authorizes the requested version and evaluates the read conditions.
+        Ok(())
+    })
 }
 
-async fn handle_object_lambda_request(mut req: RequestEnvelope, bucket: &str, object: &str) -> S3Result<AdminResponse> {
-    authorize_object_lambda_request(&mut req, bucket, object).await?;
-    validate_object_lambda_query(req.uri())?;
-    let (envelope, get_input) = authorized_object_lambda_get_request(&req, bucket, object).await?;
-    let slot = req.server_context().ok_or_else(server_context_not_ready_error)?;
-    let usecase = crate::app::object_usecase::DefaultObjectUsecase::with_context(slot.app_context());
-    rustfs_io_metrics::record_s3_op(rustfs_s3_ops::S3Operation::GetObject);
-    let get_resp = usecase.execute_get_object(envelope, get_input).await?;
-    invoke_object_lambda_target(&req, bucket, object, get_resp).await
+fn authorized_object_lambda_get_request<'a>(
+    req: &'a RequestEnvelope,
+    bucket: &'a str,
+    object: &'a str,
+) -> BoxFuture<'a, S3Result<(RequestEnvelope, GetObjectFields)>> {
+    Box::pin(async move {
+        let (uri, input) = build_object_lambda_get_request(req, bucket, object)?;
+        let slot = req.server_context().ok_or_else(server_context_not_ready_error)?;
+        let mut envelope = req.fork_for_authorization();
+        *envelope.uri_mut() = uri;
+        crate::admin::storage_api::access::authorize_get_object(slot, &mut envelope, bucket, object, input.version_id.as_deref())
+            .await?;
+        Ok((envelope, input))
+    })
+}
+
+fn handle_object_lambda_request<'a>(
+    req: RequestEnvelope,
+    bucket: &'a str,
+    object: &'a str,
+) -> BoxFuture<'a, S3Result<AdminResponse>> {
+    Box::pin(async move {
+        let mut req = req;
+        authorize_object_lambda_request(&mut req, bucket, object).await?;
+        validate_object_lambda_query(req.uri())?;
+        let (envelope, get_input) = authorized_object_lambda_get_request(&req, bucket, object).await?;
+        let slot = req.server_context().ok_or_else(server_context_not_ready_error)?;
+        let usecase = crate::app::object_usecase::DefaultObjectUsecase::with_context(slot.app_context());
+        rustfs_io_metrics::record_s3_op(rustfs_s3_ops::S3Operation::GetObject);
+        let get_resp = usecase.execute_get_object(envelope, get_input).await?;
+        invoke_object_lambda_target(&req, bucket, object, get_resp).await
+    })
 }
 
 /// The bucket and key of an Object Lambda request, which takes precedence over every other route
@@ -857,12 +881,12 @@ pub(crate) fn object_lambda_target(method: &Method, uri: &Uri) -> Option<(String
 }
 
 /// Serves an admitted Object Lambda request using the identity established at the edge.
-pub(crate) async fn serve_object_lambda(
+pub(crate) fn serve_object_lambda<'a>(
     envelope: crate::app::RequestEnvelope,
-    bucket: &str,
-    object: &str,
-) -> rustfs_s3_types::S3Result<AdminResponse> {
-    Box::pin(handle_object_lambda_request(envelope, bucket, object)).await
+    bucket: &'a str,
+    object: &'a str,
+) -> BoxFuture<'a, rustfs_s3_types::S3Result<AdminResponse>> {
+    handle_object_lambda_request(envelope, bucket, object)
 }
 
 pub struct S3Router<T> {
@@ -1203,20 +1227,22 @@ pub(crate) fn admit_reserved_console(
 /// Answers a request `router` admitted from its route table: an extension route by its key,
 /// every other route by its canonical path, an unknown v4 admin path `426`, and anything else
 /// `NotImplemented`. Object Lambda and the console are each edge's own.
-pub(crate) async fn dispatch<T: OwnedOperation>(
+pub(crate) fn dispatch<T: OwnedOperation>(
     router: &S3Router<T>,
     envelope: crate::app::RequestEnvelope,
     body: rustfs_s3_types::Body,
-) -> rustfs_s3_types::S3Result<AdminResponse> {
-    let key = s3_extension::route_key(envelope.method(), envelope.uri())
-        .unwrap_or_else(|| route_key_canonical(envelope.method(), envelope.uri().path()));
-    if let Ok(mat) = router.table.at(&key) {
-        return mat.value.call(AdminRequest::new(envelope, body), mat.params).await;
-    }
-    if is_admin_v4_fallback_path(envelope.uri().path()) {
-        return Ok(AdminResponse::new(StatusCode::UPGRADE_REQUIRED, rustfs_s3_types::Body::empty()));
-    }
-    Err(rustfs_s3_types::S3Error::new(rustfs_s3_types::S3ErrorCode::NotImplemented))
+) -> BoxFuture<'_, rustfs_s3_types::S3Result<AdminResponse>> {
+    Box::pin(async move {
+        let key = s3_extension::route_key(envelope.method(), envelope.uri())
+            .unwrap_or_else(|| route_key_canonical(envelope.method(), envelope.uri().path()));
+        if let Ok(mat) = router.table.at(&key) {
+            return mat.value.call(AdminRequest::new(envelope, body), mat.params).await;
+        }
+        if is_admin_v4_fallback_path(envelope.uri().path()) {
+            return Ok(AdminResponse::new(StatusCode::UPGRADE_REQUIRED, rustfs_s3_types::Body::empty()));
+        }
+        Err(rustfs_s3_types::S3Error::new(rustfs_s3_types::S3ErrorCode::NotImplemented))
+    })
 }
 
 /// Registers one owned admin operation with the legacy router. The router

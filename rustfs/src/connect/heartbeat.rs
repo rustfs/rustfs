@@ -178,31 +178,38 @@ impl HeartbeatSender {
         })
     }
 
-    pub(crate) async fn send(&self, heartbeat: &PendingHeartbeat) -> Result<Delivery, HeartbeatError> {
-        match self.transport.post("heartbeats", heartbeat).await? {
-            TelemetryDelivery::Accepted { body, .. } => {
-                let accepted: HeartbeatResponse = serde_json::from_slice(&body).map_err(|_| HeartbeatError::Response)?;
-                if accepted.accepted_version != PROTOCOL_VERSION
-                    || accepted.capability_hints.len() > 32
-                    || accepted.capability_hints.iter().any(|hint| hint.len() > 32)
-                    || !is_exact_utc_seconds(&accepted.server_time)
-                {
-                    return Err(HeartbeatError::Response);
+    pub(crate) fn send<'a>(
+        &'a self,
+        heartbeat: &'a PendingHeartbeat,
+    ) -> futures::future::BoxFuture<'a, Result<Delivery, HeartbeatError>> {
+        Box::pin(async move {
+            match self.transport.post("heartbeats", heartbeat).await? {
+                TelemetryDelivery::Accepted { body, .. } => {
+                    let accepted: HeartbeatResponse = serde_json::from_slice(&body).map_err(|_| HeartbeatError::Response)?;
+                    if accepted.accepted_version != PROTOCOL_VERSION
+                        || accepted.capability_hints.len() > 32
+                        || accepted.capability_hints.iter().any(|hint| hint.len() > 32)
+                        || !is_exact_utc_seconds(&accepted.server_time)
+                    {
+                        return Err(HeartbeatError::Response);
+                    }
+                    let policy = accepted
+                        .diagnostic_collection_policy
+                        .unwrap_or_else(DiagnosticCollectionPolicy::stopped);
+                    policy.validate().map_err(|_| HeartbeatError::Response)?;
+                    Ok(Delivery::Accepted {
+                        server_time: accepted.server_time,
+                        diagnostic_collection_policy: policy,
+                        diagnostic_job: accepted.diagnostic_job.map(Box::new),
+                    })
                 }
-                let policy = accepted
-                    .diagnostic_collection_policy
-                    .unwrap_or_else(DiagnosticCollectionPolicy::stopped);
-                policy.validate().map_err(|_| HeartbeatError::Response)?;
-                Ok(Delivery::Accepted {
-                    server_time: accepted.server_time,
-                    diagnostic_collection_policy: policy,
-                    diagnostic_job: accepted.diagnostic_job.map(Box::new),
-                })
+                TelemetryDelivery::Retry { retry_after } => Ok(Delivery::Retry { retry_after }),
+                TelemetryDelivery::AuthenticationStopped { status, reason } => {
+                    Ok(Delivery::AuthenticationStopped { status, reason })
+                }
+                TelemetryDelivery::Rejected { status, reason } => Ok(Delivery::Rejected { status, reason }),
             }
-            TelemetryDelivery::Retry { retry_after } => Ok(Delivery::Retry { retry_after }),
-            TelemetryDelivery::AuthenticationStopped { status, reason } => Ok(Delivery::AuthenticationStopped { status, reason }),
-            TelemetryDelivery::Rejected { status, reason } => Ok(Delivery::Rejected { status, reason }),
-        }
+        })
     }
 }
 
@@ -242,23 +249,30 @@ impl HeartbeatStateStore {
         Ok(lock)
     }
 
-    pub(crate) async fn prepare(
+    pub(crate) fn prepare(
         &self,
         summary: CoarseNodeSummary,
         now: DateTime<Utc>,
-    ) -> Result<PendingHeartbeat, HeartbeatError> {
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || store.prepare_sync(summary, now))
-            .await
-            .map_err(|source| state_io(&self.path, io::Error::other(source)))?
+    ) -> futures::future::BoxFuture<'_, Result<PendingHeartbeat, HeartbeatError>> {
+        Box::pin(async move {
+            let store = self.clone();
+            tokio::task::spawn_blocking(move || store.prepare_sync(summary, now))
+                .await
+                .map_err(|source| state_io(&self.path, io::Error::other(source)))?
+        })
     }
 
-    pub(crate) async fn mark_accepted(&self, accepted: &PendingHeartbeat) -> Result<(), HeartbeatError> {
-        let store = self.clone();
-        let accepted = accepted.clone();
-        tokio::task::spawn_blocking(move || store.mark_accepted_sync(&accepted))
-            .await
-            .map_err(|source| state_io(&self.path, io::Error::other(source)))?
+    pub(crate) fn mark_accepted<'a>(
+        &'a self,
+        accepted: &'a PendingHeartbeat,
+    ) -> futures::future::BoxFuture<'a, Result<(), HeartbeatError>> {
+        Box::pin(async move {
+            let store = self.clone();
+            let accepted = accepted.clone();
+            tokio::task::spawn_blocking(move || store.mark_accepted_sync(&accepted))
+                .await
+                .map_err(|source| state_io(&self.path, io::Error::other(source)))?
+        })
     }
 
     fn prepare_sync(&self, summary: CoarseNodeSummary, now: DateTime<Utc>) -> Result<PendingHeartbeat, HeartbeatError> {

@@ -49,6 +49,7 @@ use crate::admin::utils::owned_json_response;
 use crate::auth::{check_key_valid, get_session_token};
 use crate::server::ADMIN_PREFIX;
 use base64_simd::STANDARD as BASE64;
+use futures::future::BoxFuture;
 use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
@@ -585,30 +586,32 @@ struct BackupContext {
 }
 
 impl BackupContext {
-    async fn resolve() -> Result<Self, Failure> {
-        let Some(service_manager) = current_kms_runtime_service_manager() else {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, "kms service manager is not initialized".to_string()));
-        };
-        let Some(config) = service_manager.get_config().await else {
-            return Err((StatusCode::CONFLICT, "kms is not configured".to_string()));
-        };
-        // A bundle is bound to the deployment that produced it and a restore
-        // refuses a foreign one. Without an identity that binding would be
-        // empty on both sides, which is exactly the confused-deputy case the
-        // manifest field exists to prevent.
-        let Some(deployment_identity) = current_deployment_id().filter(|id| !id.is_empty()) else {
-            return Err((
-                StatusCode::CONFLICT,
-                "deployment identity is not available; a bundle cannot be bound to this deployment".to_string(),
-            ));
-        };
-        let environment = BackupEnvironment::from_env(&config)?;
+    fn resolve() -> BoxFuture<'static, Result<Self, Failure>> {
+        Box::pin(async move {
+            let Some(service_manager) = current_kms_runtime_service_manager() else {
+                return Err((StatusCode::SERVICE_UNAVAILABLE, "kms service manager is not initialized".to_string()));
+            };
+            let Some(config) = service_manager.get_config().await else {
+                return Err((StatusCode::CONFLICT, "kms is not configured".to_string()));
+            };
+            // A bundle is bound to the deployment that produced it and a restore
+            // refuses a foreign one. Without an identity that binding would be
+            // empty on both sides, which is exactly the confused-deputy case the
+            // manifest field exists to prevent.
+            let Some(deployment_identity) = current_deployment_id().filter(|id| !id.is_empty()) else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "deployment identity is not available; a bundle cannot be bound to this deployment".to_string(),
+                ));
+            };
+            let environment = BackupEnvironment::from_env(&config)?;
 
-        Ok(Self {
-            service_manager,
-            config,
-            deployment_identity,
-            environment,
+            Ok(Self {
+                service_manager,
+                config,
+                deployment_identity,
+                environment,
+            })
         })
     }
 
@@ -645,59 +648,61 @@ fn responsibility_detail(backend: &KmsBackend) -> String {
     }
 }
 
-async fn execute_backup(
-    manager: &KmsManager,
-    context: &BackupContext,
-    request: &KmsBackupRequest,
-) -> Result<KmsBackupResponse, Failure> {
-    // Two independent gates on purpose. The configuration decides what this
-    // deployment is allowed to export, so it is checked first and cannot be
-    // circumvented by whatever handle a caller managed to obtain; the client
-    // lookup then supplies the fence the export actually needs.
-    context.local_config()?;
-    let Some(client) = manager.local_backup_client() else {
-        return Err((
-            StatusCode::NOT_IMPLEMENTED,
-            format!(
-                "backend {} cannot export a RustFS bundle: {}",
-                backend_wire_name(&context.config.backend),
-                responsibility_detail(&context.config.backend)
-            ),
-        ));
-    };
+fn execute_backup<'a>(
+    manager: &'a KmsManager,
+    context: &'a BackupContext,
+    request: &'a KmsBackupRequest,
+) -> BoxFuture<'a, Result<KmsBackupResponse, Failure>> {
+    Box::pin(async move {
+        // Two independent gates on purpose. The configuration decides what this
+        // deployment is allowed to export, so it is checked first and cannot be
+        // circumvented by whatever handle a caller managed to obtain; the client
+        // lookup then supplies the fence the export actually needs.
+        context.local_config()?;
+        let Some(client) = manager.local_backup_client() else {
+            return Err((
+                StatusCode::NOT_IMPLEMENTED,
+                format!(
+                    "backend {} cannot export a RustFS bundle: {}",
+                    backend_wire_name(&context.config.backend),
+                    responsibility_detail(&context.config.backend)
+                ),
+            ));
+        };
 
-    let backup_id = match &request.backup_id {
-        Some(id) => validated_bundle_name(id)?.to_string(),
-        None => generated_backup_id(),
-    };
-    let destination = context.environment.root.join(&backup_id);
+        let backup_id = match &request.backup_id {
+            Some(id) => validated_bundle_name(id)?.to_string(),
+            None => generated_backup_id(),
+        };
+        let destination = context.environment.root.join(&backup_id);
 
-    let sanitized = SanitizedKmsConfig::from_config(&context.config);
-    let sanitized_bytes = serde_json::to_vec(&sanitized)
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("sanitized config: {error}")))?;
+        let sanitized = SanitizedKmsConfig::from_config(&context.config);
+        let sanitized_bytes = serde_json::to_vec(&sanitized)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("sanitized config: {error}")))?;
 
-    let export_request = LocalBackupExportRequest {
-        backup_id: backup_id.clone(),
-        deployment_identity: context.deployment_identity.clone(),
-        rustfs_version: env!("CARGO_PKG_VERSION").to_string(),
-        snapshot_generation: snapshot_generation_now(),
-        destination,
-        sanitized_config: Some(sanitized_bytes),
-    };
+        let export_request = LocalBackupExportRequest {
+            backup_id: backup_id.clone(),
+            deployment_identity: context.deployment_identity.clone(),
+            rustfs_version: env!("CARGO_PKG_VERSION").to_string(),
+            snapshot_generation: snapshot_generation_now(),
+            destination,
+            sanitized_config: Some(sanitized_bytes),
+        };
 
-    let manifest = export_local_backup(client, &context.environment.kek, &export_request)
-        .await
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("backup export failed: {error}")))?;
+        let manifest = export_local_backup(client, &context.environment.kek, &export_request)
+            .await
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("backup export failed: {error}")))?;
 
-    Ok(KmsBackupResponse {
-        backup_id: manifest.backup_id,
-        snapshot_generation: manifest.snapshot_generation,
-        deployment_identity: manifest.deployment_identity,
-        artifact_count: manifest.artifacts.len(),
-        manifest_digest: manifest.manifest_digest.hex,
-        backup_kek_id: context.environment.kek_id.clone(),
-        backup_kek_version: context.environment.kek_version,
-        sanitized_config_included: true,
+        Ok(KmsBackupResponse {
+            backup_id: manifest.backup_id,
+            snapshot_generation: manifest.snapshot_generation,
+            deployment_identity: manifest.deployment_identity,
+            artifact_count: manifest.artifacts.len(),
+            manifest_digest: manifest.manifest_digest.hex,
+            backup_kek_id: context.environment.kek_id.clone(),
+            backup_kek_version: context.environment.kek_version,
+            sanitized_config_included: true,
+        })
     })
 }
 
@@ -724,22 +729,24 @@ fn restore_request_for(
     })
 }
 
-async fn execute_restore_dry_run(
-    context: &BackupContext,
-    request: &KmsRestoreDryRunRequest,
-) -> Result<KmsRestoreDryRunResponse, Failure> {
-    let bundle_dir = context.bundle_dir(&request.bundle)?;
-    let restore_request =
-        restore_request_for(context, bundle_dir.clone(), request.observed_generation, RestoreConflictPolicy::Fail)?;
+fn execute_restore_dry_run<'a>(
+    context: &'a BackupContext,
+    request: &'a KmsRestoreDryRunRequest,
+) -> BoxFuture<'a, Result<KmsRestoreDryRunResponse, Failure>> {
+    Box::pin(async move {
+        let bundle_dir = context.bundle_dir(&request.bundle)?;
+        let restore_request =
+            restore_request_for(context, bundle_dir.clone(), request.observed_generation, RestoreConflictPolicy::Fail)?;
 
-    let report = dry_run_local_restore(&context.environment.kek, &restore_request)
-        .await
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("restore dry-run failed: {error}")))?;
+        let report = dry_run_local_restore(&context.environment.kek, &restore_request)
+            .await
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("restore dry-run failed: {error}")))?;
 
-    let config_comparison = read_bundle_config(context, &bundle_dir).await;
-    Ok(KmsRestoreDryRunResponse {
-        report,
-        config_comparison,
+        let config_comparison = read_bundle_config(context, &bundle_dir).await;
+        Ok(KmsRestoreDryRunResponse {
+            report,
+            config_comparison,
+        })
     })
 }
 
@@ -749,142 +756,157 @@ async fn execute_restore_dry_run(
 /// one whose artifact cannot be opened, simply has no comparison to show. The
 /// restore path itself already rejects a bundle that fails verification, so a
 /// missing comparison can never widen what a restore accepts.
-async fn read_bundle_config(context: &BackupContext, bundle_dir: &std::path::Path) -> Option<ConfigComparison> {
-    let manifest = read_local_bundle_manifest(bundle_dir).await.ok()?;
-    let descriptor = manifest
-        .artifacts
-        .iter()
-        .find(|artifact| artifact.kind == rustfs_kms::backup::ArtifactKind::KmsConfig)?;
-    let plaintext = rustfs_kms::backup::decrypt_bundle_artifact(bundle_dir, &manifest, descriptor, &context.environment.kek)
-        .await
-        .ok()?;
-    let bundle: SanitizedKmsConfig = serde_json::from_slice(&plaintext).ok()?;
-    let current = SanitizedKmsConfig::from_config(&context.config);
-    Some(ConfigComparison {
-        identical: bundle == current,
-        bundle,
-        current,
+fn read_bundle_config<'a>(
+    context: &'a BackupContext,
+    bundle_dir: &'a std::path::Path,
+) -> BoxFuture<'a, Option<ConfigComparison>> {
+    Box::pin(async move {
+        let manifest = read_local_bundle_manifest(bundle_dir).await.ok()?;
+        let descriptor = manifest
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == rustfs_kms::backup::ArtifactKind::KmsConfig)?;
+        let plaintext = rustfs_kms::backup::decrypt_bundle_artifact(bundle_dir, &manifest, descriptor, &context.environment.kek)
+            .await
+            .ok()?;
+        let bundle: SanitizedKmsConfig = serde_json::from_slice(&plaintext).ok()?;
+        let current = SanitizedKmsConfig::from_config(&context.config);
+        Some(ConfigComparison {
+            identical: bundle == current,
+            bundle,
+            current,
+        })
     })
 }
 
-async fn execute_restore(context: &BackupContext, request: &KmsRestoreRequest) -> Result<LocalRestoreReport, Failure> {
-    // A live service holds the key directory open and caches what it has
-    // already read, so a restore underneath it could publish material the
-    // running process never observes. Refusing is the only outcome that keeps
-    // "complete old state or complete new state" true at the process level.
-    if matches!(context.service_manager.get_status().await, KmsServiceStatus::Running) {
-        return Err((
-            StatusCode::CONFLICT,
-            "kms service is running; stop it before restoring so the restore cannot race the live key directory".to_string(),
-        ));
-    }
+fn execute_restore<'a>(
+    context: &'a BackupContext,
+    request: &'a KmsRestoreRequest,
+) -> BoxFuture<'a, Result<LocalRestoreReport, Failure>> {
+    Box::pin(async move {
+        // A live service holds the key directory open and caches what it has
+        // already read, so a restore underneath it could publish material the
+        // running process never observes. Refusing is the only outcome that keeps
+        // "complete old state or complete new state" true at the process level.
+        if matches!(context.service_manager.get_status().await, KmsServiceStatus::Running) {
+            return Err((
+                StatusCode::CONFLICT,
+                "kms service is running; stop it before restoring so the restore cannot race the live key directory".to_string(),
+            ));
+        }
 
-    let bundle_dir = context.bundle_dir(&request.bundle)?;
-    let manifest = read_local_bundle_manifest(&bundle_dir)
-        .await
-        .map_err(|error| (StatusCode::BAD_REQUEST, format!("bundle is not restorable: {error}")))?;
+        let bundle_dir = context.bundle_dir(&request.bundle)?;
+        let manifest = read_local_bundle_manifest(&bundle_dir)
+            .await
+            .map_err(|error| (StatusCode::BAD_REQUEST, format!("bundle is not restorable: {error}")))?;
 
-    if request.confirm_backup_id != manifest.backup_id {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "confirm_backup_id does not match the bundle manifest; review the dry-run report and confirm the backup id \
-             it reports"
-                .to_string(),
-        ));
-    }
+        if request.confirm_backup_id != manifest.backup_id {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "confirm_backup_id does not match the bundle manifest; review the dry-run report and confirm the backup id \
+                 it reports"
+                    .to_string(),
+            ));
+        }
 
-    let restore_request = restore_request_for(context, bundle_dir, request.observed_generation, request.confirm_conflict_policy)?;
+        let restore_request =
+            restore_request_for(context, bundle_dir, request.observed_generation, request.confirm_conflict_policy)?;
 
-    restore_local_backup(&context.environment.kek, &restore_request)
-        .await
-        .map_err(|error| (StatusCode::CONFLICT, format!("restore refused: {error}")))
-}
-
-async fn execute_restore_abort(
-    context: &BackupContext,
-    request: &KmsRestoreAbortRequest,
-) -> Result<KmsRestoreAbortResponse, Failure> {
-    let local = context.local_config()?;
-    let target = local.key_dir.display().to_string();
-    if request.confirm_target_key_dir != target {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "confirm_target_key_dir does not match the configured key directory".to_string(),
-        ));
-    }
-
-    abort_local_restore(&local.key_dir)
-        .await
-        .map_err(|error| (StatusCode::CONFLICT, format!("restore abort refused: {error}")))?;
-
-    Ok(KmsRestoreAbortResponse {
-        target_key_dir: target,
-        aborted: true,
+        restore_local_backup(&context.environment.kek, &restore_request)
+            .await
+            .map_err(|error| (StatusCode::CONFLICT, format!("restore refused: {error}")))
     })
 }
 
-async fn backup_status() -> KmsBackupStatusResponse {
-    let Some(service_manager) = current_kms_runtime_service_manager() else {
-        return KmsBackupStatusResponse {
-            service_status: "unavailable".to_string(),
-            backend: None,
-            responsibility: None,
-            export_supported: false,
-            deployment_identity: None,
-            backup_root: None,
-            backup_kek_configured: false,
-            backup_kek_id: None,
-            backup_kek_version: None,
-            target_key_dir: None,
-            unavailable_reason: Some("kms service manager is not initialized".to_string()),
+fn execute_restore_abort<'a>(
+    context: &'a BackupContext,
+    request: &'a KmsRestoreAbortRequest,
+) -> BoxFuture<'a, Result<KmsRestoreAbortResponse, Failure>> {
+    Box::pin(async move {
+        let local = context.local_config()?;
+        let target = local.key_dir.display().to_string();
+        if request.confirm_target_key_dir != target {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "confirm_target_key_dir does not match the configured key directory".to_string(),
+            ));
+        }
+
+        abort_local_restore(&local.key_dir)
+            .await
+            .map_err(|error| (StatusCode::CONFLICT, format!("restore abort refused: {error}")))?;
+
+        Ok(KmsRestoreAbortResponse {
+            target_key_dir: target,
+            aborted: true,
+        })
+    })
+}
+
+fn backup_status() -> BoxFuture<'static, KmsBackupStatusResponse> {
+    Box::pin(async move {
+        let Some(service_manager) = current_kms_runtime_service_manager() else {
+            return KmsBackupStatusResponse {
+                service_status: "unavailable".to_string(),
+                backend: None,
+                responsibility: None,
+                export_supported: false,
+                deployment_identity: None,
+                backup_root: None,
+                backup_kek_configured: false,
+                backup_kek_id: None,
+                backup_kek_version: None,
+                target_key_dir: None,
+                unavailable_reason: Some("kms service manager is not initialized".to_string()),
+            };
         };
-    };
 
-    let status = service_manager.get_status().await;
-    let config = service_manager.get_config().await;
-    let deployment_identity = current_deployment_id().filter(|id| !id.is_empty());
+        let status = service_manager.get_status().await;
+        let config = service_manager.get_config().await;
+        let deployment_identity = current_deployment_id().filter(|id| !id.is_empty());
 
-    let (backend, responsibility, target_key_dir) = match &config {
-        Some(config) => (
-            Some(backend_wire_name(&config.backend).to_string()),
-            declared_responsibility(&config.backend),
-            match &config.backend_config {
-                BackendConfig::Local(local) => Some(local.key_dir.display().to_string()),
-                _ => None,
-            },
-        ),
-        None => (None, None, None),
-    };
+        let (backend, responsibility, target_key_dir) = match &config {
+            Some(config) => (
+                Some(backend_wire_name(&config.backend).to_string()),
+                declared_responsibility(&config.backend),
+                match &config.backend_config {
+                    BackendConfig::Local(local) => Some(local.key_dir.display().to_string()),
+                    _ => None,
+                },
+            ),
+            None => (None, None, None),
+        };
 
-    let environment = config.as_ref().map(BackupEnvironment::from_env);
-    let (backup_root, backup_kek_id, backup_kek_version, unavailable_reason) = match &environment {
-        Some(Ok(environment)) => (
-            Some(environment.root.display().to_string()),
-            Some(environment.kek_id.clone()),
-            Some(environment.kek_version),
-            None,
-        ),
-        Some(Err((_, reason))) => (None, None, None, Some(reason.clone())),
-        None => (None, None, None, Some("kms is not configured".to_string())),
-    };
+        let environment = config.as_ref().map(BackupEnvironment::from_env);
+        let (backup_root, backup_kek_id, backup_kek_version, unavailable_reason) = match &environment {
+            Some(Ok(environment)) => (
+                Some(environment.root.display().to_string()),
+                Some(environment.kek_id.clone()),
+                Some(environment.kek_version),
+                None,
+            ),
+            Some(Err((_, reason))) => (None, None, None, Some(reason.clone())),
+            None => (None, None, None, Some("kms is not configured".to_string())),
+        };
 
-    let backup_kek_configured = backup_kek_id.is_some();
-    KmsBackupStatusResponse {
-        service_status: format!("{status:?}"),
-        export_supported: backup_kek_configured
-            && deployment_identity.is_some()
-            && responsibility == Some(BackupResponsibility::FullMaterial)
-            && backend.as_deref() == Some("local"),
-        backend,
-        responsibility,
-        deployment_identity,
-        backup_root,
-        backup_kek_configured,
-        backup_kek_id,
-        backup_kek_version,
-        target_key_dir,
-        unavailable_reason,
-    }
+        let backup_kek_configured = backup_kek_id.is_some();
+        KmsBackupStatusResponse {
+            service_status: format!("{status:?}"),
+            export_supported: backup_kek_configured
+                && deployment_identity.is_some()
+                && responsibility == Some(BackupResponsibility::FullMaterial)
+                && backend.as_deref() == Some("local"),
+            backend,
+            responsibility,
+            deployment_identity,
+            backup_root,
+            backup_kek_configured,
+            backup_kek_id,
+            backup_kek_version,
+            target_key_dir,
+            unavailable_reason,
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -906,31 +928,34 @@ fn failure_response(failure: Failure) -> S3Result<AdminResponse> {
 ///
 /// Returns the audit state and the raw body. The gate runs before the body is
 /// parsed so an unauthorized caller learns nothing about the request contract.
-async fn authorize(
-    mut req: AdminRequest,
+fn authorize(
+    req: AdminRequest,
     actions: Vec<Action>,
     operation: KmsAdminOperation,
-) -> S3Result<(KmsAdminAudit, Vec<u8>)> {
-    let Some(cred) = req.credentials() else {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    };
-    let (cred, owner) =
-        check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), cred.access_key()).await?;
-    let audit = KmsAdminAudit::from_envelope(req.envelope(), &cred);
+) -> BoxFuture<'static, S3Result<(KmsAdminAudit, Vec<u8>)>> {
+    Box::pin(async move {
+        let mut req = req;
+        let Some(cred) = req.credentials() else {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        };
+        let (cred, owner) =
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), cred.access_key()).await?;
+        let audit = KmsAdminAudit::from_envelope(req.envelope(), &cred);
 
-    audit.gate_admin(
-        validate_admin_request(req.headers(), &cred, owner, false, actions, req.envelope()).await,
-        operation,
-        None,
-    )?;
+        audit.gate_admin(
+            validate_admin_request(req.headers(), &cred, owner, false, actions, req.envelope()).await,
+            operation,
+            None,
+        )?;
 
-    let body = req
-        .take_body()
-        .store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE)
-        .await
-        .map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?
-        .to_vec();
-    Ok((audit, body))
+        let body = req
+            .take_body()
+            .store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE)
+            .await
+            .map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?
+            .to_vec();
+        Ok((audit, body))
+    })
 }
 
 fn parse_body<T: for<'de> Deserialize<'de>>(body: &[u8]) -> S3Result<T> {

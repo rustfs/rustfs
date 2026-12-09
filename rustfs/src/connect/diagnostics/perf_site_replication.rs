@@ -397,27 +397,29 @@ impl S3SiteReplicationProbe {
         Self { source, destination }
     }
 
-    async fn execute(
-        &self,
-        request: &SiteReplicationPerformanceRequest,
-        cancel: &CancellationToken,
-    ) -> Result<SiteReplicationProbeMeasurement, SiteReplicationProbeError> {
-        self.validate_endpoint_bindings(request)?;
-        let started = Instant::now();
-        let cleanup_window = request.late_arrival_cleanup.min(MAX_LATE_ARRIVAL_CLEANUP);
-        let operation_deadline = started + request.duration.saturating_sub(cleanup_window);
-        self.confirm_topology(request, operation_deadline, cancel).await?;
-        let key = format!("rustfs-connect/site-replication/{}", request.artifact_uid);
-        let payload_len = usize::try_from(request.traffic_bytes).map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
-        let payload = Bytes::from(vec![0xa5; payload_len]);
+    fn execute<'a>(
+        &'a self,
+        request: &'a SiteReplicationPerformanceRequest,
+        cancel: &'a CancellationToken,
+    ) -> futures::future::BoxFuture<'a, Result<SiteReplicationProbeMeasurement, SiteReplicationProbeError>> {
+        Box::pin(async move {
+            self.validate_endpoint_bindings(request)?;
+            let started = Instant::now();
+            let cleanup_window = request.late_arrival_cleanup.min(MAX_LATE_ARRIVAL_CLEANUP);
+            let operation_deadline = started + request.duration.saturating_sub(cleanup_window);
+            self.confirm_topology(request, operation_deadline, cancel).await?;
+            let key = format!("rustfs-connect/site-replication/{}", request.artifact_uid);
+            let payload_len = usize::try_from(request.traffic_bytes).map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
+            let payload = Bytes::from(vec![0xa5; payload_len]);
 
-        let measured = self.measure(request, &key, payload, operation_deadline, cancel).await;
-        let cleanup_deadline = (started + request.duration).min(Instant::now() + cleanup_window);
-        let cleanup = self.cleanup_late_arrivals(request, &key, cleanup_deadline).await;
-        if cleanup.is_err() {
-            return Err(SiteReplicationProbeError::CleanupFailed);
-        }
-        measured
+            let measured = self.measure(request, &key, payload, operation_deadline, cancel).await;
+            let cleanup_deadline = (started + request.duration).min(Instant::now() + cleanup_window);
+            let cleanup = self.cleanup_late_arrivals(request, &key, cleanup_deadline).await;
+            if cleanup.is_err() {
+                return Err(SiteReplicationProbeError::CleanupFailed);
+            }
+            measured
+        })
     }
 
     fn validate_endpoint_bindings(&self, request: &SiteReplicationPerformanceRequest) -> Result<(), SiteReplicationProbeError> {
@@ -431,205 +433,216 @@ impl S3SiteReplicationProbe {
         Ok(())
     }
 
-    async fn measure(
-        &self,
-        request: &SiteReplicationPerformanceRequest,
-        key: &str,
+    fn measure<'a>(
+        &'a self,
+        request: &'a SiteReplicationPerformanceRequest,
+        key: &'a str,
         payload: Bytes,
         deadline: Instant,
-        cancel: &CancellationToken,
-    ) -> Result<SiteReplicationProbeMeasurement, SiteReplicationProbeError> {
-        let source_url = object_url(&self.source.endpoint, &request.scratch_bucket, key, None)?;
-        let replication_started = Instant::now();
-        // Do not cancel an in-flight PUT: a cancelled request may still commit at
-        // the server. Waiting for its bounded response preserves the version ID;
-        // the fallback version listing in cleanup also covers a lost response.
-        let response = self
-            .source
-            .send(Method::PUT, source_url, payload.clone(), deadline, None)
-            .await?;
-        if !response.status().is_success() {
-            return status_error(response.status());
-        }
-        let version_id = response
-            .headers()
-            .get("x-amz-version-id")
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty() && *value != "null")
-            .ok_or(SiteReplicationProbeError::VersioningRequired)?
-            .to_owned();
-        drain_response(response, 16_384, deadline, None).await?;
-
-        loop {
-            if cancel.is_cancelled() {
-                return Err(SiteReplicationProbeError::Cancelled);
-            }
-            if Instant::now() >= deadline {
-                return Err(SiteReplicationProbeError::DestinationUnconfirmed);
-            }
-            let destination_url = object_url(&self.destination.endpoint, &request.scratch_bucket, key, Some(&version_id))?;
+        cancel: &'a CancellationToken,
+    ) -> futures::future::BoxFuture<'a, Result<SiteReplicationProbeMeasurement, SiteReplicationProbeError>> {
+        Box::pin(async move {
+            let source_url = object_url(&self.source.endpoint, &request.scratch_bucket, key, None)?;
+            let replication_started = Instant::now();
+            // Do not cancel an in-flight PUT: a cancelled request may still commit at
+            // the server. Waiting for its bounded response preserves the version ID;
+            // the fallback version listing in cleanup also covers a lost response.
             let response = self
-                .destination
-                .send(Method::GET, destination_url, Bytes::new(), deadline, Some(cancel))
+                .source
+                .send(Method::PUT, source_url, payload.clone(), deadline, None)
                 .await?;
-            if response.status() == StatusCode::NOT_FOUND {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
             if !response.status().is_success() {
                 return status_error(response.status());
             }
-            let returned_version = response
+            let version_id = response
                 .headers()
                 .get("x-amz-version-id")
-                .and_then(|value| value.to_str().ok());
-            if returned_version != Some(version_id.as_str()) {
-                return Err(SiteReplicationProbeError::DestinationUnconfirmed);
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.is_empty() && *value != "null")
+                .ok_or(SiteReplicationProbeError::VersioningRequired)?
+                .to_owned();
+            drain_response(response, 16_384, deadline, None).await?;
+
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(SiteReplicationProbeError::Cancelled);
+                }
+                if Instant::now() >= deadline {
+                    return Err(SiteReplicationProbeError::DestinationUnconfirmed);
+                }
+                let destination_url = object_url(&self.destination.endpoint, &request.scratch_bucket, key, Some(&version_id))?;
+                let response = self
+                    .destination
+                    .send(Method::GET, destination_url, Bytes::new(), deadline, Some(cancel))
+                    .await?;
+                if response.status() == StatusCode::NOT_FOUND {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                if !response.status().is_success() {
+                    return status_error(response.status());
+                }
+                let returned_version = response
+                    .headers()
+                    .get("x-amz-version-id")
+                    .and_then(|value| value.to_str().ok());
+                if returned_version != Some(version_id.as_str()) {
+                    return Err(SiteReplicationProbeError::DestinationUnconfirmed);
+                }
+                let body = drain_response(response, request.traffic_bytes, deadline, Some(cancel)).await?;
+                if body.as_slice() != payload.as_ref() {
+                    return Err(SiteReplicationProbeError::DestinationUnconfirmed);
+                }
+                let elapsed = replication_started.elapsed();
+                return Ok(SiteReplicationProbeMeasurement {
+                    replicated_bytes: request.traffic_bytes,
+                    confirmed_objects: 1,
+                    duration: elapsed,
+                    max_observed_lag: elapsed,
+                });
             }
-            let body = drain_response(response, request.traffic_bytes, deadline, Some(cancel)).await?;
-            if body.as_slice() != payload.as_ref() {
-                return Err(SiteReplicationProbeError::DestinationUnconfirmed);
-            }
-            let elapsed = replication_started.elapsed();
-            return Ok(SiteReplicationProbeMeasurement {
-                replicated_bytes: request.traffic_bytes,
-                confirmed_objects: 1,
-                duration: elapsed,
-                max_observed_lag: elapsed,
-            });
-        }
+        })
     }
 
-    async fn confirm_topology(
-        &self,
-        request: &SiteReplicationPerformanceRequest,
+    fn confirm_topology<'a>(
+        &'a self,
+        request: &'a SiteReplicationPerformanceRequest,
         deadline: Instant,
-        cancel: &CancellationToken,
-    ) -> Result<(), SiteReplicationProbeError> {
-        let url = self
-            .source
-            .endpoint
-            .join("rustfs/admin/v3/site-replication/info")
-            .map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
-        let response = self
-            .source
-            .send(Method::GET, url, Bytes::new(), deadline, Some(cancel))
-            .await?;
-        if !response.status().is_success() {
-            return status_error(response.status());
-        }
-        let body = drain_response(response, 262_144, deadline, Some(cancel)).await?;
-        let info: SiteReplicationInfo = serde_json::from_slice(&body).map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
-        let expected = [&request.source_deployment_id, &request.destination_deployment_id];
-        if !info.enabled
-            || !expected
-                .iter()
-                .all(|id| info.sites.iter().any(|site| &site.deployment_id == *id))
-        {
-            return Err(SiteReplicationProbeError::SiteReplicationUnavailable);
-        }
-        Ok(())
-    }
-
-    async fn cleanup_late_arrivals(
-        &self,
-        request: &SiteReplicationPerformanceRequest,
-        key: &str,
-        deadline: Instant,
-    ) -> Result<(), SiteReplicationProbeError> {
-        let mut clean = false;
-        loop {
-            if Instant::now() >= deadline {
-                return clean.then_some(()).ok_or(SiteReplicationProbeError::CleanupFailed);
-            }
-            self.delete_key_versions(&self.source, &request.scratch_bucket, key, deadline)
+        cancel: &'a CancellationToken,
+    ) -> futures::future::BoxFuture<'a, Result<(), SiteReplicationProbeError>> {
+        Box::pin(async move {
+            let url = self
+                .source
+                .endpoint
+                .join("rustfs/admin/v3/site-replication/info")
+                .map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
+            let response = self
+                .source
+                .send(Method::GET, url, Bytes::new(), deadline, Some(cancel))
                 .await?;
-            self.delete_key_versions(&self.destination, &request.scratch_bucket, key, deadline)
-                .await?;
-            clean = true;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+            if !response.status().is_success() {
+                return status_error(response.status());
+            }
+            let body = drain_response(response, 262_144, deadline, Some(cancel)).await?;
+            let info: SiteReplicationInfo =
+                serde_json::from_slice(&body).map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
+            let expected = [&request.source_deployment_id, &request.destination_deployment_id];
+            if !info.enabled
+                || !expected
+                    .iter()
+                    .all(|id| info.sites.iter().any(|site| &site.deployment_id == *id))
+            {
+                return Err(SiteReplicationProbeError::SiteReplicationUnavailable);
+            }
+            Ok(())
+        })
     }
 
-    async fn delete_key_versions(
-        &self,
-        endpoint: &SiteReplicationEndpoint,
-        bucket: &str,
-        key: &str,
+    fn cleanup_late_arrivals<'a>(
+        &'a self,
+        request: &'a SiteReplicationPerformanceRequest,
+        key: &'a str,
         deadline: Instant,
-    ) -> Result<usize, SiteReplicationProbeError> {
-        let list_url = list_versions_url(&endpoint.endpoint, bucket, key)?;
-        let response = endpoint.send(Method::GET, list_url, Bytes::new(), deadline, None).await?;
-        if !response.status().is_success() {
-            return status_error(response.status());
-        }
-        let body = drain_response(response, MAX_RESPONSE_BYTES, deadline, None).await?;
-        let listed: ListVersionsResult =
-            quick_xml::de::from_reader(body.as_slice()).map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
-        if listed.is_truncated {
-            return Err(SiteReplicationProbeError::CleanupFailed);
-        }
-        let versions = listed
-            .versions
-            .into_iter()
-            .chain(listed.delete_markers)
-            .filter(|version| version.key == key)
-            .collect::<Vec<_>>();
-        for version in &versions {
-            let url = object_url(&endpoint.endpoint, bucket, key, Some(&version.version_id))?;
-            let response = endpoint.send(Method::DELETE, url, Bytes::new(), deadline, None).await?;
-            if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND {
+    ) -> futures::future::BoxFuture<'a, Result<(), SiteReplicationProbeError>> {
+        Box::pin(async move {
+            let mut clean = false;
+            loop {
+                if Instant::now() >= deadline {
+                    return clean.then_some(()).ok_or(SiteReplicationProbeError::CleanupFailed);
+                }
+                self.delete_key_versions(&self.source, &request.scratch_bucket, key, deadline)
+                    .await?;
+                self.delete_key_versions(&self.destination, &request.scratch_bucket, key, deadline)
+                    .await?;
+                clean = true;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+    }
+
+    fn delete_key_versions<'a>(
+        &'a self,
+        endpoint: &'a SiteReplicationEndpoint,
+        bucket: &'a str,
+        key: &'a str,
+        deadline: Instant,
+    ) -> futures::future::BoxFuture<'a, Result<usize, SiteReplicationProbeError>> {
+        Box::pin(async move {
+            let list_url = list_versions_url(&endpoint.endpoint, bucket, key)?;
+            let response = endpoint.send(Method::GET, list_url, Bytes::new(), deadline, None).await?;
+            if !response.status().is_success() {
+                return status_error(response.status());
+            }
+            let body = drain_response(response, MAX_RESPONSE_BYTES, deadline, None).await?;
+            let listed: ListVersionsResult =
+                quick_xml::de::from_reader(body.as_slice()).map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
+            if listed.is_truncated {
                 return Err(SiteReplicationProbeError::CleanupFailed);
             }
-            drain_response(response, 16_384, deadline, None).await?;
-        }
-        Ok(versions.len())
+            let versions = listed
+                .versions
+                .into_iter()
+                .chain(listed.delete_markers)
+                .filter(|version| version.key == key)
+                .collect::<Vec<_>>();
+            for version in &versions {
+                let url = object_url(&endpoint.endpoint, bucket, key, Some(&version.version_id))?;
+                let response = endpoint.send(Method::DELETE, url, Bytes::new(), deadline, None).await?;
+                if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND {
+                    return Err(SiteReplicationProbeError::CleanupFailed);
+                }
+                drain_response(response, 16_384, deadline, None).await?;
+            }
+            Ok(versions.len())
+        })
     }
 }
 
 impl SiteReplicationEndpoint {
-    async fn send(
-        &self,
+    fn send<'a>(
+        &'a self,
         method: Method,
         url: Url,
         payload: Bytes,
         deadline: Instant,
-        cancel: Option<&CancellationToken>,
-    ) -> Result<Response, SiteReplicationProbeError> {
-        let payload_hash = hex_lower(&Sha256::digest(&payload));
-        let unsigned = http::Request::builder()
-            .method(method.clone())
-            .uri(url.as_str())
-            .header("x-amz-content-sha256", payload_hash)
-            .body(())
+        cancel: Option<&'a CancellationToken>,
+    ) -> futures::future::BoxFuture<'a, Result<Response, SiteReplicationProbeError>> {
+        Box::pin(async move {
+            let payload_hash = hex_lower(&Sha256::digest(&payload));
+            let unsigned = http::Request::builder()
+                .method(method.clone())
+                .uri(url.as_str())
+                .header("x-amz-content-sha256", payload_hash)
+                .body(())
+                .map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
+            let headers = rustfs_signer::try_sign_v4_headers(
+                unsigned.into_parts().0,
+                i64::try_from(payload.len()).map_err(|_| SiteReplicationProbeError::ProtocolFailure)?,
+                &self.access_key,
+                &self.secret_key,
+                &self.session_token,
+                "us-east-1",
+            )
             .map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
-        let headers = rustfs_signer::try_sign_v4_headers(
-            unsigned.into_parts().0,
-            i64::try_from(payload.len()).map_err(|_| SiteReplicationProbeError::ProtocolFailure)?,
-            &self.access_key,
-            &self.secret_key,
-            &self.session_token,
-            "us-east-1",
-        )
-        .map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
-        let sent = self.client.request(method, url).headers(headers).body(payload).send();
-        let timed = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), sent);
-        let response = if let Some(cancel) = cancel {
-            tokio::select! {
-                () = cancel.cancelled() => return Err(SiteReplicationProbeError::Cancelled),
-                response = timed => response,
-            }
-        } else {
-            timed.await
-        };
-        response.map_err(|_| SiteReplicationProbeError::TimedOut)?.map_err(|error| {
-            if error.is_timeout() {
-                SiteReplicationProbeError::TimedOut
-            } else if error.is_connect() {
-                SiteReplicationProbeError::EndpointUnavailable
+            let sent = self.client.request(method, url).headers(headers).body(payload).send();
+            let timed = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), sent);
+            let response = if let Some(cancel) = cancel {
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(SiteReplicationProbeError::Cancelled),
+                    response = timed => response,
+                }
             } else {
-                SiteReplicationProbeError::ProtocolFailure
-            }
+                timed.await
+            };
+            response.map_err(|_| SiteReplicationProbeError::TimedOut)?.map_err(|error| {
+                if error.is_timeout() {
+                    SiteReplicationProbeError::TimedOut
+                } else if error.is_connect() {
+                    SiteReplicationProbeError::EndpointUnavailable
+                } else {
+                    SiteReplicationProbeError::ProtocolFailure
+                }
+            })
         })
     }
 }
@@ -640,7 +653,7 @@ impl SiteReplicationProbe for S3SiteReplicationProbe {
         request: &'a SiteReplicationPerformanceRequest,
         cancel: &'a CancellationToken,
     ) -> SiteReplicationProbeFuture<'a> {
-        Box::pin(self.execute(request, cancel))
+        self.execute(request, cancel)
     }
 }
 
@@ -684,52 +697,54 @@ pub enum SiteReplicationPerformanceError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
-pub async fn measure_site_replication(
-    request: &SiteReplicationPerformanceRequest,
-    probe: &impl SiteReplicationProbe,
-    cancel: &CancellationToken,
-) -> Result<SiteReplicationMeasurement, SiteReplicationPerformanceError> {
-    request.validate(unix_now()?)?;
-    if SITE_REPLICATION_COLLECTOR_ACTIVE
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err(SiteReplicationPerformanceError::Busy);
-    }
-    let _guard = ActiveGuard;
-    if cancel.is_cancelled() {
-        return Ok(terminal_measurement(
-            request,
-            SiteReplicationOutcome::Cancelled,
-            SiteReplicationReasonCode::Cancelled,
-            SiteReplicationTargetReasonCode::Cancelled,
-            Duration::ZERO,
-        ));
-    }
-    let started = Instant::now();
-    Ok(match probe.probe(request, cancel).await {
-        Ok(sample)
-            if sample.replicated_bytes == request.traffic_bytes
-                && sample.confirmed_objects == 1
-                && !sample.duration.is_zero() =>
+pub fn measure_site_replication<'a>(
+    request: &'a SiteReplicationPerformanceRequest,
+    probe: &'a impl SiteReplicationProbe,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<SiteReplicationMeasurement, SiteReplicationPerformanceError>> {
+    Box::pin(async move {
+        request.validate(unix_now()?)?;
+        if SITE_REPLICATION_COLLECTOR_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
         {
-            success_measurement(request, sample)
+            return Err(SiteReplicationPerformanceError::Busy);
         }
-        Ok(_) => terminal_measurement(
-            request,
-            SiteReplicationOutcome::Failed,
-            SiteReplicationReasonCode::CollectionFailed,
-            SiteReplicationTargetReasonCode::DestinationUnconfirmed,
-            started.elapsed(),
-        ),
-        Err(SiteReplicationProbeError::Cancelled) => terminal_measurement(
-            request,
-            SiteReplicationOutcome::Cancelled,
-            SiteReplicationReasonCode::Cancelled,
-            SiteReplicationTargetReasonCode::Cancelled,
-            started.elapsed(),
-        ),
-        Err(error) => failed_measurement(request, started.elapsed(), error),
+        let _guard = ActiveGuard;
+        if cancel.is_cancelled() {
+            return Ok(terminal_measurement(
+                request,
+                SiteReplicationOutcome::Cancelled,
+                SiteReplicationReasonCode::Cancelled,
+                SiteReplicationTargetReasonCode::Cancelled,
+                Duration::ZERO,
+            ));
+        }
+        let started = Instant::now();
+        Ok(match probe.probe(request, cancel).await {
+            Ok(sample)
+                if sample.replicated_bytes == request.traffic_bytes
+                    && sample.confirmed_objects == 1
+                    && !sample.duration.is_zero() =>
+            {
+                success_measurement(request, sample)
+            }
+            Ok(_) => terminal_measurement(
+                request,
+                SiteReplicationOutcome::Failed,
+                SiteReplicationReasonCode::CollectionFailed,
+                SiteReplicationTargetReasonCode::DestinationUnconfirmed,
+                started.elapsed(),
+            ),
+            Err(SiteReplicationProbeError::Cancelled) => terminal_measurement(
+                request,
+                SiteReplicationOutcome::Cancelled,
+                SiteReplicationReasonCode::Cancelled,
+                SiteReplicationTargetReasonCode::Cancelled,
+                started.elapsed(),
+            ),
+            Err(error) => failed_measurement(request, started.elapsed(), error),
+        })
     })
 }
 
@@ -1281,37 +1296,39 @@ struct ListedVersion {
     version_id: String,
 }
 
-async fn drain_response(
+fn drain_response(
     response: Response,
     max_bytes: u64,
     deadline: Instant,
     cancel: Option<&CancellationToken>,
-) -> Result<Vec<u8>, SiteReplicationProbeError> {
-    if response.content_length().is_some_and(|length| length > max_bytes) {
-        return Err(SiteReplicationProbeError::ProtocolFailure);
-    }
-    let max_bytes = usize::try_from(max_bytes).map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
-    let mut body = Vec::with_capacity(max_bytes.min(16_384));
-    let mut stream = response.bytes_stream();
-    loop {
-        let next = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), stream.next());
-        let chunk = if let Some(cancel) = cancel {
-            tokio::select! {
-                () = cancel.cancelled() => return Err(SiteReplicationProbeError::Cancelled),
-                chunk = next => chunk,
-            }
-        } else {
-            next.await
-        }
-        .map_err(|_| SiteReplicationProbeError::TimedOut)?;
-        let Some(chunk) = chunk else { break };
-        let chunk = chunk.map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
-        if body.len().saturating_add(chunk.len()) > max_bytes {
+) -> futures::future::BoxFuture<'_, Result<Vec<u8>, SiteReplicationProbeError>> {
+    Box::pin(async move {
+        if response.content_length().is_some_and(|length| length > max_bytes) {
             return Err(SiteReplicationProbeError::ProtocolFailure);
         }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+        let max_bytes = usize::try_from(max_bytes).map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
+        let mut body = Vec::with_capacity(max_bytes.min(16_384));
+        let mut stream = response.bytes_stream();
+        loop {
+            let next = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), stream.next());
+            let chunk = if let Some(cancel) = cancel {
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(SiteReplicationProbeError::Cancelled),
+                    chunk = next => chunk,
+                }
+            } else {
+                next.await
+            }
+            .map_err(|_| SiteReplicationProbeError::TimedOut)?;
+            let Some(chunk) = chunk else { break };
+            let chunk = chunk.map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
+            if body.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(SiteReplicationProbeError::ProtocolFailure);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    })
 }
 
 fn object_url(endpoint: &Url, bucket: &str, key: &str, version_id: Option<&str>) -> Result<Url, SiteReplicationProbeError> {

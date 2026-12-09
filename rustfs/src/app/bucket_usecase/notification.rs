@@ -133,54 +133,57 @@ fn resolve_notification_region(global_region: Option<String>, request_region: Op
 
 impl DefaultBucketUsecase {
     /// The stored notification configuration, or an empty answer when none is stored.
-    pub async fn execute_get_bucket_notification_configuration(
-        &self,
+    pub fn execute_get_bucket_notification_configuration<'a>(
+        &'a self,
         input: gateway_dto::GetBucketNotificationConfigurationInput,
-    ) -> rustfs_s3_types::S3Result<gateway_dto::GetBucketNotificationConfigurationOutput> {
-        let bucket = input.bucket.as_str();
-        let Some(store) = self.object_store() else {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-        };
+    ) -> BoxFuture<'a, rustfs_s3_types::S3Result<gateway_dto::GetBucketNotificationConfigurationOutput>> {
+        async move {
+            let bucket = input.bucket.as_str();
+            let Some(store) = self.object_store() else {
+                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+            };
 
-        store
-            .get_bucket_info(bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
+            store
+                .get_bucket_info(bucket, &BucketOptions::default())
+                .await
+                .map_err(ApiError::from)?;
 
-        let stored = match metadata_sys::get_notification_config(bucket).await {
-            Ok(config) => config,
-            // An unreadable config is not "no notifications configured".
-            Err(err) if crate::storage_api::error::is_unreadable_config_error(&err) => {
-                return Err(ApiError::from(err).into());
-            }
-            Err(err) => {
-                warn!(
-                    component = LOG_COMPONENT_APP,
-                    subsystem = LOG_SUBSYSTEM_BUCKET,
-                    event = "bucket_notification_config_load_failed",
-                    bucket = %bucket,
-                    error = ?err,
-                    "Failed to load bucket notification configuration"
-                );
-                None
-            }
-        };
-        let Some(stored) = stored else {
-            return Ok(gateway_dto::GetBucketNotificationConfigurationOutput::default());
-        };
+            let stored = match metadata_sys::get_notification_config(bucket).await {
+                Ok(config) => config,
+                // An unreadable config is not "no notifications configured".
+                Err(err) if crate::storage_api::error::is_unreadable_config_error(&err) => {
+                    return Err(ApiError::from(err).into());
+                }
+                Err(err) => {
+                    warn!(
+                        component = LOG_COMPONENT_APP,
+                        subsystem = LOG_SUBSYSTEM_BUCKET,
+                        event = "bucket_notification_config_load_failed",
+                        bucket = %bucket,
+                        error = ?err,
+                        "Failed to load bucket notification configuration"
+                    );
+                    None
+                }
+            };
+            let Some(stored) = stored else {
+                return Ok(gateway_dto::GetBucketNotificationConfigurationOutput::default());
+            };
 
-        let gateway_dto::NotificationConfiguration {
-            event_bridge_configuration,
-            lambda_function_configurations,
-            queue_configurations,
-            topic_configurations,
-        } = dto_values::stored_config(&stored, parse_notification_dto)?;
-        Ok(gateway_dto::GetBucketNotificationConfigurationOutput {
-            event_bridge_configuration,
-            lambda_function_configurations,
-            queue_configurations,
-            topic_configurations,
-        })
+            let gateway_dto::NotificationConfiguration {
+                event_bridge_configuration,
+                lambda_function_configurations,
+                queue_configurations,
+                topic_configurations,
+            } = dto_values::stored_config(&stored, parse_notification_dto)?;
+            Ok(gateway_dto::GetBucketNotificationConfigurationOutput {
+                event_bridge_configuration,
+                lambda_function_configurations,
+                queue_configurations,
+                topic_configurations,
+            })
+        }
+        .boxed()
     }
 
     pub(crate) async fn execute_delete_bucket_notification_configuration(
@@ -214,48 +217,57 @@ impl DefaultBucketUsecase {
         destinations: Vec<NotificationDestination>,
         prepared: S3Result<PersistedNotificationConfiguration>,
     ) -> S3Result<gateway_dto::PutBucketNotificationConfigurationOutput> {
-        RequestEnvelope::audit_only_operation(
-            envelope,
-            S3Operation::PutBucketNotificationConfiguration,
-            StatusCode::OK,
-            |envelope| async move {
-                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                let request_context = envelope.request_context().cloned();
+        async move {
+            RequestEnvelope::audit_only_operation(
+                envelope,
+                S3Operation::PutBucketNotificationConfiguration,
+                StatusCode::OK,
+                |envelope| {
+                    async move {
+                        let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                        let request_context = envelope.request_context().cloned();
 
-                for destination in &destinations {
-                    validate_notification_filter_rules(destination)?;
-                }
-                let persisted_notification_configuration = prepared?;
+                        for destination in &destinations {
+                            validate_notification_filter_rules(destination)?;
+                        }
+                        let persisted_notification_configuration = prepared?;
 
-                let Some(store) = self.object_store() else {
-                    return Err(s3_error!(InternalError, "Not init"));
-                };
-                store
-                    .get_bucket_info(bucket, &BucketOptions::default())
-                    .await
-                    .map_err(ApiError::from)?;
+                        let Some(store) = self.object_store() else {
+                            return Err(s3_error!(InternalError, "Not init"));
+                        };
+                        store
+                            .get_bucket_info(bucket, &BucketOptions::default())
+                            .await
+                            .map_err(ApiError::from)?;
 
-                let event_rules = build_notification_event_rules(destinations)?;
-                if !event_rules.is_empty() {
-                    let region =
-                        resolve_notification_region(self.global_region().map(|region| region.to_string()), envelope.region());
-                    // The metadata publisher applies rules only after the durable update.
-                    current_notify_interface_for_context(self.context.as_deref())
-                        .validate_event_specific_rules(bucket, &region, &event_rules)
-                        .await
-                        .map_err(|e| s3_error!(InternalError, "Failed to add rules: {e}"))?;
-                }
+                        let event_rules = build_notification_event_rules(destinations)?;
+                        if !event_rules.is_empty() {
+                            let region = resolve_notification_region(
+                                self.global_region().map(|region| region.to_string()),
+                                envelope.region(),
+                            );
+                            // The metadata publisher applies rules only after the durable update.
+                            current_notify_interface_for_context(self.context.as_deref())
+                                .validate_event_specific_rules(bucket, &region, &event_rules)
+                                .await
+                                .map_err(|e| s3_error!(InternalError, "Failed to add rules: {e}"))?;
+                        }
 
-                let data = serialize_config(&persisted_notification_configuration)?;
-                update_bucket_config_for_incarnation(bucket, BUCKET_NOTIFICATION_CONFIG, data, expected_incarnation_id)
-                    .await
-                    .map_err(ApiError::from)?;
+                        let data = serialize_config(&persisted_notification_configuration)?;
+                        update_bucket_config_for_incarnation(bucket, BUCKET_NOTIFICATION_CONFIG, data, expected_incarnation_id)
+                            .await
+                            .map_err(ApiError::from)?;
 
-                notify_bucket_metadata_reload(bucket.to_owned(), "put bucket notification", request_context, false).await;
+                        notify_bucket_metadata_reload(bucket.to_owned(), "put bucket notification", request_context, false).await;
 
-                Ok(gateway_dto::PutBucketNotificationConfigurationOutput::default())
-            },
-        )
+                        Ok(gateway_dto::PutBucketNotificationConfigurationOutput::default())
+                    }
+                    .boxed()
+                },
+            )
+            .await
+        }
+        .boxed()
         .await
     }
 }

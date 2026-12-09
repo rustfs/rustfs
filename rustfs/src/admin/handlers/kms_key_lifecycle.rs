@@ -23,6 +23,7 @@ use crate::admin::runtime_sources::current_kms_runtime_service_manager;
 use crate::admin::utils::{extract_query_params, owned_json_response};
 use crate::auth::{check_key_valid, get_session_token};
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
@@ -155,83 +156,85 @@ fn lifecycle_error_status(error: &KmsError) -> StatusCode {
 /// Run one lifecycle operation against the manager and build the HTTP reply.
 /// Split from the handlers so the status/response contract is unit-testable
 /// without the admin auth stack.
-async fn execute_lifecycle(
-    manager: &KmsManager,
-    key_id: &str,
+fn execute_lifecycle<'a>(
+    manager: &'a KmsManager,
+    key_id: &'a str,
     operation: LifecycleOperation,
-    context: &OperationContext,
-) -> (StatusCode, KmsKeyLifecycleResponse) {
-    let result = match operation {
-        LifecycleOperation::Enable => manager.enable_key_with_context(key_id, context).await,
-        LifecycleOperation::Disable => manager.disable_key_with_context(key_id, context).await,
-        LifecycleOperation::Rotate => manager.rotate_key_with_context(key_id, context).await,
-    };
+    context: &'a OperationContext,
+) -> BoxFuture<'a, (StatusCode, KmsKeyLifecycleResponse)> {
+    Box::pin(async move {
+        let result = match operation {
+            LifecycleOperation::Enable => manager.enable_key_with_context(key_id, context).await,
+            LifecycleOperation::Disable => manager.disable_key_with_context(key_id, context).await,
+            LifecycleOperation::Rotate => manager.rotate_key_with_context(key_id, context).await,
+        };
 
-    match result {
-        Ok(()) => {
-            info!(
-                event = EVENT_ADMIN_KMS_KEYS_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_KMS_KEYS,
-                action = operation.action(),
-                key_id = %key_id,
-                state = "completed",
-                "admin kms keys state"
-            );
-            // Best effort: the state change already succeeded, so a failing
-            // describe only drops the metadata echo from the response.
-            let key_metadata = match manager
-                .describe_key(DescribeKeyRequest {
-                    key_id: key_id.to_string(),
-                })
-                .await
-            {
-                Ok(response) => Some(response.key_metadata),
-                Err(error) => {
-                    warn!(
-                        event = EVENT_ADMIN_KMS_KEYS_STATE,
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_KMS_KEYS,
-                        action = operation.action(),
-                        key_id = %key_id,
-                        error = %error,
-                        "key lifecycle change succeeded but describe failed"
-                    );
-                    None
-                }
-            };
-            (
-                StatusCode::OK,
-                KmsKeyLifecycleResponse {
-                    success: true,
-                    message: format!("key {} successfully", operation.past_tense()),
-                    key_id: key_id.to_string(),
-                    key_metadata,
-                },
-            )
+        match result {
+            Ok(()) => {
+                info!(
+                    event = EVENT_ADMIN_KMS_KEYS_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_KMS_KEYS,
+                    action = operation.action(),
+                    key_id = %key_id,
+                    state = "completed",
+                    "admin kms keys state"
+                );
+                // Best effort: the state change already succeeded, so a failing
+                // describe only drops the metadata echo from the response.
+                let key_metadata = match manager
+                    .describe_key(DescribeKeyRequest {
+                        key_id: key_id.to_string(),
+                    })
+                    .await
+                {
+                    Ok(response) => Some(response.key_metadata),
+                    Err(error) => {
+                        warn!(
+                            event = EVENT_ADMIN_KMS_KEYS_STATE,
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_KMS_KEYS,
+                            action = operation.action(),
+                            key_id = %key_id,
+                            error = %error,
+                            "key lifecycle change succeeded but describe failed"
+                        );
+                        None
+                    }
+                };
+                (
+                    StatusCode::OK,
+                    KmsKeyLifecycleResponse {
+                        success: true,
+                        message: format!("key {} successfully", operation.past_tense()),
+                        key_id: key_id.to_string(),
+                        key_metadata,
+                    },
+                )
+            }
+            Err(error) => {
+                error!(
+                    event = EVENT_ADMIN_KMS_KEYS_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_KMS_KEYS,
+                    action = operation.action(),
+                    key_id = %key_id,
+                    result = "failed",
+                    error = %error,
+                    "admin kms keys state"
+                );
+                (
+                    lifecycle_error_status(&error),
+                    KmsKeyLifecycleResponse {
+                        success: false,
+                        message: format!("Failed to {} key: {error}", operation.verb()),
+                        key_id: key_id.to_string(),
+                        key_metadata: None,
+                    },
+                )
+            }
         }
-        Err(error) => {
-            error!(
-                event = EVENT_ADMIN_KMS_KEYS_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_KMS_KEYS,
-                action = operation.action(),
-                key_id = %key_id,
-                result = "failed",
-                error = %error,
-                "admin kms keys state"
-            );
-            (
-                lifecycle_error_status(&error),
-                KmsKeyLifecycleResponse {
-                    success: false,
-                    message: format!("Failed to {} key: {error}", operation.verb()),
-                    key_id: key_id.to_string(),
-                    key_metadata: None,
-                },
-            )
-        }
-    }
+    })
 }
 
 fn unavailable_response(message: &str, key_id: String) -> S3Result<AdminResponse> {
@@ -246,70 +249,73 @@ fn unavailable_response(message: &str, key_id: String) -> S3Result<AdminResponse
     )
 }
 
-async fn handle_lifecycle_request(
-    mut req: AdminRequest,
+fn handle_lifecycle_request(
+    req: AdminRequest,
     actions: Vec<Action>,
     operation: LifecycleOperation,
-) -> S3Result<AdminResponse> {
-    let Some(cred) = req.credentials() else {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    };
-
-    let (cred, owner) =
-        check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), cred.access_key()).await?;
-
-    // The body (or the `keyId` query parameter) names the key this operation acts
-    // on, so it has to be resolved before the gate runs. A read failure is
-    // surfaced only afterwards so an unauthorized caller still sees AccessDenied.
-    let body = req.take_body().store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE).await;
-    let scoped = body.as_ref().ok().and_then(|body| scoped_key_id(body, req.uri()));
-    let audit = KmsAdminAudit::from_envelope(req.envelope(), &cred);
-
-    audit.gate(
-        validate_admin_request_with_kms_key(
-            req.headers(),
-            &cred,
-            owner,
-            false,
-            actions,
-            req.envelope(),
-            scoped.as_deref().unwrap_or_default(),
-        )
-        .await,
-        operation.audit_operation(),
-        scoped.as_deref(),
-    )?;
-
-    let body = body.map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?;
-
-    let request: KmsKeyLifecycleRequest = if body.is_empty() {
-        let query_params = extract_query_params(req.uri());
-        let Some(key_id) = query_params.get("keyId") else {
-            return owned_json_response(
-                StatusCode::BAD_REQUEST,
-                &KmsKeyLifecycleResponse {
-                    success: false,
-                    message: "missing required parameter: 'keyId'".to_string(),
-                    key_id: "".to_string(),
-                    key_metadata: None,
-                },
-            );
+) -> BoxFuture<'static, S3Result<AdminResponse>> {
+    Box::pin(async move {
+        let mut req = req;
+        let Some(cred) = req.credentials() else {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
         };
-        KmsKeyLifecycleRequest { key_id: key_id.clone() }
-    } else {
-        serde_json::from_slice(&body).map_err(|e| s3_error!(InvalidRequest, "invalid JSON: {}", e))?
-    };
 
-    let Some(service_manager) = kms_service_manager_from_context() else {
-        return unavailable_response("kms service manager is not initialized", request.key_id);
-    };
+        let (cred, owner) =
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), cred.access_key()).await?;
 
-    let Some(manager) = service_manager.get_manager().await else {
-        return unavailable_response("kms service is not running", request.key_id);
-    };
+        // The body (or the `keyId` query parameter) names the key this operation acts
+        // on, so it has to be resolved before the gate runs. A read failure is
+        // surfaced only afterwards so an unauthorized caller still sees AccessDenied.
+        let body = req.take_body().store_all_limited(MAX_ADMIN_REQUEST_BODY_SIZE).await;
+        let scoped = body.as_ref().ok().and_then(|body| scoped_key_id(body, req.uri()));
+        let audit = KmsAdminAudit::from_envelope(req.envelope(), &cred);
 
-    let (status, response) = execute_lifecycle(&manager, &request.key_id, operation, audit.context()).await;
-    owned_json_response(status, &response)
+        audit.gate(
+            validate_admin_request_with_kms_key(
+                req.headers(),
+                &cred,
+                owner,
+                false,
+                actions,
+                req.envelope(),
+                scoped.as_deref().unwrap_or_default(),
+            )
+            .await,
+            operation.audit_operation(),
+            scoped.as_deref(),
+        )?;
+
+        let body = body.map_err(|e| s3_error!(InvalidRequest, "failed to read request body: {}", e))?;
+
+        let request: KmsKeyLifecycleRequest = if body.is_empty() {
+            let query_params = extract_query_params(req.uri());
+            let Some(key_id) = query_params.get("keyId") else {
+                return owned_json_response(
+                    StatusCode::BAD_REQUEST,
+                    &KmsKeyLifecycleResponse {
+                        success: false,
+                        message: "missing required parameter: 'keyId'".to_string(),
+                        key_id: "".to_string(),
+                        key_metadata: None,
+                    },
+                );
+            };
+            KmsKeyLifecycleRequest { key_id: key_id.clone() }
+        } else {
+            serde_json::from_slice(&body).map_err(|e| s3_error!(InvalidRequest, "invalid JSON: {}", e))?
+        };
+
+        let Some(service_manager) = kms_service_manager_from_context() else {
+            return unavailable_response("kms service manager is not initialized", request.key_id);
+        };
+
+        let Some(manager) = service_manager.get_manager().await else {
+            return unavailable_response("kms service is not running", request.key_id);
+        };
+
+        let (status, response) = execute_lifecycle(&manager, &request.key_id, operation, audit.context()).await;
+        owned_json_response(status, &response)
+    })
 }
 
 fn kms_service_manager_from_context() -> Option<Arc<rustfs_kms::KmsServiceManager>> {
@@ -474,7 +480,7 @@ mod tests {
     fn lifecycle_requests_authorize_against_the_key_they_operate_on() {
         let src = include_str!("kms_key_lifecycle.rs");
         let handler = src
-            .split_once("async fn handle_lifecycle_request(")
+            .split_once("fn handle_lifecycle_request(")
             .expect("lifecycle entry point should exist")
             .1;
         let handler = &handler[..handler.find("\nfn kms_service_manager_from_context").unwrap_or(handler.len())];

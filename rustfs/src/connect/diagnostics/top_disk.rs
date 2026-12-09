@@ -68,44 +68,46 @@ pub struct TopDiskData {
     pub window_millis: u64,
 }
 
-pub async fn capture_top_disk(
-    request: &TopCaptureRequest,
-    cancel: &CancellationToken,
-) -> Result<TopResult<TopDiskData>, TopCaptureError> {
-    request.validate_capture(TOOL_ID)?;
-    if cancel.is_cancelled() {
-        return request.cancelled(TOOL_ID);
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    return request.unsupported(TOOL_ID, TopReasonCode::UnsupportedPlatform);
-
-    #[cfg(target_os = "linux")]
-    {
-        let Some(_permit) = request.acquire(cancel).await? else {
-            return request.cancelled(TOOL_ID);
-        };
-        // A queued request may outlive its authorization while another capture owns the lease.
+pub fn capture_top_disk<'a>(
+    request: &'a TopCaptureRequest,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<TopResult<TopDiskData>, TopCaptureError>> {
+    Box::pin(async move {
         request.validate_capture(TOOL_ID)?;
         if cancel.is_cancelled() {
             return request.cancelled(TOOL_ID);
         }
-        let mut sampler = rustfs_io_metrics::ProcessSampler::new();
-        let before = process_snapshot(&mut sampler)?;
-        #[cfg(test)]
-        if let Some(write_fixture_data) = AFTER_INITIAL_DISK_SNAPSHOT.get() {
-            write_fixture_data();
+
+        #[cfg(not(target_os = "linux"))]
+        return request.unsupported(TOOL_ID, TopReasonCode::UnsupportedPlatform);
+
+        #[cfg(target_os = "linux")]
+        {
+            let Some(_permit) = request.acquire(cancel).await? else {
+                return request.cancelled(TOOL_ID);
+            };
+            // A queued request may outlive its authorization while another capture owns the lease.
+            request.validate_capture(TOOL_ID)?;
+            if cancel.is_cancelled() {
+                return request.cancelled(TOOL_ID);
+            }
+            let mut sampler = rustfs_io_metrics::ProcessSampler::new();
+            let before = process_snapshot(&mut sampler)?;
+            #[cfg(test)]
+            if let Some(write_fixture_data) = AFTER_INITIAL_DISK_SNAPSHOT.get() {
+                write_fixture_data();
+            }
+            if !request.wait_window(TOOL_ID, cancel).await? {
+                return request.cancelled(TOOL_ID);
+            }
+            let after = process_snapshot(&mut sampler)?;
+            // Report the authorized window, as Top API does. The timer can only
+            // overshoot it, and validate_capture already bounded it by the limit;
+            // measuring the sleep would reject a capture that ran as requested.
+            let window_millis = u64::try_from(request.window.as_millis()).map_err(|_| TopCaptureError::Limits)?;
+            evaluate_disk_window(request, before, after, window_millis)
         }
-        if !request.wait_window(TOOL_ID, cancel).await? {
-            return request.cancelled(TOOL_ID);
-        }
-        let after = process_snapshot(&mut sampler)?;
-        // Report the authorized window, as Top API does. The timer can only
-        // overshoot it, and validate_capture already bounded it by the limit;
-        // measuring the sleep would reject a capture that ran as requested.
-        let window_millis = u64::try_from(request.window.as_millis()).map_err(|_| TopCaptureError::Limits)?;
-        evaluate_disk_window(request, before, after, window_millis)
-    }
+    })
 }
 
 pub fn evaluate_disk_window(

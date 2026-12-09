@@ -34,6 +34,7 @@ use crate::app::storage_api::bucket::metadata_sys::get_notification_config;
 use crate::server::{
     ADMIN_PREFIX, is_notify_module_enabled, refresh_notify_module_enabled, refresh_persisted_module_switches_from_store,
 };
+use futures::future::BoxFuture;
 use http::StatusCode;
 use hyper::Method;
 use matchit::Params;
@@ -51,38 +52,40 @@ use tracing::{error, info, warn};
 
 const LOG_COMPONENT_ADMIN_API: &str = "admin_api";
 
-pub(super) async fn converge_target_mutation_on_cluster(
-    context: Option<&AppContext>,
-    target_type: &str,
+pub(super) fn converge_target_mutation_on_cluster<'a>(
+    context: Option<&'a AppContext>,
+    target_type: &'a str,
     local_result: Result<(), rustfs_notify::NotificationError>,
-) -> S3Result<()> {
-    let subsystem = notification_target_subsystem(target_type)?;
-    let peer_result = signal_dynamic_config_reload_checked_for_context(context, subsystem).await;
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let subsystem = notification_target_subsystem(target_type)?;
+        let peer_result = signal_dynamic_config_reload_checked_for_context(context, subsystem).await;
 
-    match (local_result, peer_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Ok(()), Err(_)) => Err(s3_error!(
-            InternalError,
-            "notification target update completed locally but peer convergence failed"
-        )),
-        (Err(local), peer) => {
-            let peer_failed = peer.is_err();
-            let message = match local {
-                rustfs_notify::NotificationError::ConfigurationConvergence { persisted: true, .. } => {
-                    "notification target configuration was persisted but local runtime convergence failed"
+        match (local_result, peer_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(_)) => Err(s3_error!(
+                InternalError,
+                "notification target update completed locally but peer convergence failed"
+            )),
+            (Err(local), peer) => {
+                let peer_failed = peer.is_err();
+                let message = match local {
+                    rustfs_notify::NotificationError::ConfigurationConvergence { persisted: true, .. } => {
+                        "notification target configuration was persisted but local runtime convergence failed"
+                    }
+                    rustfs_notify::NotificationError::ConfigurationConvergence { persisted: false, .. } => {
+                        "notification target configuration was unchanged but local runtime convergence failed"
+                    }
+                    _ => "notification target update failed; persistence status is unknown",
+                };
+                if peer_failed {
+                    Err(s3_error!(InternalError, "{}; peer convergence also failed", message))
+                } else {
+                    Err(s3_error!(InternalError, "{}", message))
                 }
-                rustfs_notify::NotificationError::ConfigurationConvergence { persisted: false, .. } => {
-                    "notification target configuration was unchanged but local runtime convergence failed"
-                }
-                _ => "notification target update failed; persistence status is unknown",
-            };
-            if peer_failed {
-                Err(s3_error!(InternalError, "{}; peer convergence also failed", message))
-            } else {
-                Err(s3_error!(InternalError, "{}", message))
             }
         }
-    }
+    })
 }
 
 fn notification_target_subsystem(target_type: &str) -> S3Result<&'static str> {
@@ -93,8 +96,13 @@ fn notification_target_subsystem(target_type: &str) -> S3Result<&'static str> {
         .ok_or_else(|| s3_error!(InvalidArgument, "unsupported notification target type: {}", target_type))
 }
 
-pub(super) async fn preflight_target_mutation_on_cluster(context: Option<&AppContext>, target_type: &str) -> S3Result<()> {
-    preflight_dynamic_config_reload_for_context(context, notification_target_subsystem(target_type)?).await
+pub(super) fn preflight_target_mutation_on_cluster<'a>(
+    context: Option<&'a AppContext>,
+    target_type: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(
+        async move { preflight_dynamic_config_reload_for_context(context, notification_target_subsystem(target_type)?).await },
+    )
 }
 
 const LOG_SUBSYSTEM_NOTIFICATION_TARGET: &str = "notification_target";
@@ -392,12 +400,14 @@ fn notification_target_specs() -> &'static [AdminTargetSpec] {
 
 /// The pre-check keeps these endpoints' historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn authorize_notification_admin_request(req: &AdminRequest, action: AdminAction) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(InvalidRequest, "credentials not found"));
-    }
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
-    Ok(())
+fn authorize_notification_admin_request(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "credentials not found"));
+        }
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+        Ok(())
+    })
 }
 
 fn target_mutation_block_reason(config: &Config, target_type: &str, target_name: &str) -> S3Result<Option<String>> {
@@ -411,20 +421,22 @@ fn target_mutation_block_reason(config: &Config, target_type: &str, target_name:
     )
 }
 
-async fn notification_target_operation_block_reason(action: &str) -> Option<String> {
-    if let Err(err) = refresh_persisted_module_switches_from_store().await {
-        warn!(
-            event = EVENT_ADMIN_REQUEST_REJECTED,
-            component = LOG_COMPONENT_ADMIN_API,
-            subsystem = LOG_SUBSYSTEM_NOTIFICATION_TARGET,
-            operation = "reload_persisted_module_switches",
-            result = "failed",
-            error = %err,
-            "admin request rejected"
-        );
-    }
-    refresh_notify_module_enabled();
-    target_module_disabled_reason("notify", rustfs_config::ENV_NOTIFY_ENABLE, is_notify_module_enabled(), action)
+fn notification_target_operation_block_reason(action: &str) -> BoxFuture<'_, Option<String>> {
+    Box::pin(async move {
+        if let Err(err) = refresh_persisted_module_switches_from_store().await {
+            warn!(
+                event = EVENT_ADMIN_REQUEST_REJECTED,
+                component = LOG_COMPONENT_ADMIN_API,
+                subsystem = LOG_SUBSYSTEM_NOTIFICATION_TARGET,
+                operation = "reload_persisted_module_switches",
+                result = "failed",
+                error = %err,
+                "admin request rejected"
+            );
+        }
+        refresh_notify_module_enabled();
+        target_module_disabled_reason("notify", rustfs_config::ENV_NOTIFY_ENABLE, is_notify_module_enabled(), action)
+    })
 }
 
 fn merge_notification_endpoints(

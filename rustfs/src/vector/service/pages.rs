@@ -3,8 +3,11 @@
 
 use super::*;
 use crate::table_catalog::CatalogObjectKey;
+use futures::future::BoxFuture;
 use std::num::NonZeroU64;
 use zeroize::Zeroizing;
+
+type ResumedPageSession<B> = (PaginationSession, VectorSnapshot<B>, u64);
 
 impl<B: TableCatalogObjectBackend> VectorService<B> {
     pub(super) fn page_binding(
@@ -69,69 +72,73 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         })?)
     }
 
-    pub(super) async fn persist_page_session(
-        &self,
-        context: &dyn VectorRequestAccess,
-        bound: &BoundIndex<B>,
-        session: &PaginationSession,
-    ) -> Result<(), VectorServiceError> {
-        let managed = context
-            .managed_query_results(bound.guard.clone(), bound.entry.definition())
-            .await?;
-        let key = session_key(&managed.access, &session.id())?;
-        let bytes = session.encode()?;
-        managed
-            .objects
-            .create_only(&managed.access, &key, bytes::Bytes::from_owner(bytes))
-            .await?;
-        bound.guard.check_held()?;
-        if context.pagination_now() >= session.state.expires_at {
-            return Err(PaginationError::invalid_token().into());
-        }
-        Ok(())
+    pub(super) fn persist_page_session<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+        bound: &'a BoundIndex<B>,
+        session: &'a PaginationSession,
+    ) -> BoxFuture<'a, Result<(), VectorServiceError>> {
+        Box::pin(async move {
+            let managed = context
+                .managed_query_results(bound.guard.clone(), bound.entry.definition())
+                .await?;
+            let key = session_key(&managed.access, &session.id())?;
+            let bytes = session.encode()?;
+            managed
+                .objects
+                .create_only(&managed.access, &key, bytes::Bytes::from_owner(bytes))
+                .await?;
+            bound.guard.check_held()?;
+            if context.pagination_now() >= session.state.expires_at {
+                return Err(PaginationError::invalid_token().into());
+            }
+            Ok(())
+        })
     }
 
-    pub(super) async fn resume_page_session(
-        &self,
-        context: &dyn VectorRequestAccess,
-        bound: &BoundIndex<B>,
-        value: &str,
-        binding: &SessionBinding,
-    ) -> Result<(PaginationSession, VectorSnapshot<B>, u64), VectorServiceError> {
-        let token = ParsedToken::parse(value).map_err(|_| PaginationError::invalid_token())?;
-        let managed = context
-            .managed_query_results(bound.guard.clone(), bound.entry.definition())
-            .await?;
-        let key = session_key(&managed.access, token.session_id())?;
-        let metadata = managed
-            .objects
-            .head(&managed.access, &key)
-            .await
-            .map_err(session_read_error)?;
-        if metadata.size > pagination::MAX_SESSION_BYTES as u64 || metadata.body_revision.is_none() {
-            return Err(PaginationError::CorruptSession.into());
-        }
-        let record = managed
-            .objects
-            .get(&managed.access, &key, None, metadata.body_revision)
-            .await
-            .map_err(session_read_error)?;
-        let bytes = Zeroizing::new(record.data);
-        let session = PaginationSession::decode(&bytes, token.session_id())?;
-        let position = session
-            .verify(&token, binding, context.pagination_now())
-            .map_err(|_| PaginationError::invalid_token())?;
-        let version = NonZeroU64::new(session.state.snapshot_version).ok_or(PaginationError::CorruptSession)?;
-        let snapshot = bound
-            .engine
-            .open_committed_version(&bound.access, bound.guard.resource_identity(), version)
-            .await
-            .map_err(snapshot_reopen_error)?;
-        if snapshot.snapshot_digest() != session.state.snapshot_digest {
-            return Err(PaginationError::CorruptSession.into());
-        }
-        bound.guard.check_held()?;
-        Ok((session, snapshot, position))
+    pub(super) fn resume_page_session<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+        bound: &'a BoundIndex<B>,
+        value: &'a str,
+        binding: &'a SessionBinding,
+    ) -> BoxFuture<'a, Result<ResumedPageSession<B>, VectorServiceError>> {
+        Box::pin(async move {
+            let token = ParsedToken::parse(value).map_err(|_| PaginationError::invalid_token())?;
+            let managed = context
+                .managed_query_results(bound.guard.clone(), bound.entry.definition())
+                .await?;
+            let key = session_key(&managed.access, token.session_id())?;
+            let metadata = managed
+                .objects
+                .head(&managed.access, &key)
+                .await
+                .map_err(session_read_error)?;
+            if metadata.size > pagination::MAX_SESSION_BYTES as u64 || metadata.body_revision.is_none() {
+                return Err(PaginationError::CorruptSession.into());
+            }
+            let record = managed
+                .objects
+                .get(&managed.access, &key, None, metadata.body_revision)
+                .await
+                .map_err(session_read_error)?;
+            let bytes = Zeroizing::new(record.data);
+            let session = PaginationSession::decode(&bytes, token.session_id())?;
+            let position = session
+                .verify(&token, binding, context.pagination_now())
+                .map_err(|_| PaginationError::invalid_token())?;
+            let version = NonZeroU64::new(session.state.snapshot_version).ok_or(PaginationError::CorruptSession)?;
+            let snapshot = bound
+                .engine
+                .open_committed_version(&bound.access, bound.guard.resource_identity(), version)
+                .await
+                .map_err(snapshot_reopen_error)?;
+            if snapshot.snapshot_digest() != session.state.snapshot_digest {
+                return Err(PaginationError::CorruptSession.into());
+            }
+            bound.guard.check_held()?;
+            Ok((session, snapshot, position))
+        })
     }
 }
 

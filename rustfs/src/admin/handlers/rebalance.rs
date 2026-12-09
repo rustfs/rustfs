@@ -28,6 +28,7 @@ use crate::{
     },
     server::ADMIN_PREFIX,
 };
+use futures::future::BoxFuture;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use hyper::Method;
@@ -139,51 +140,55 @@ fn rebalance_start_failure_error(start_err: &StorageError, rollback_result: &Res
     rebalance_internal_error(rebalance_start_rollback_error(&start_err.to_string(), rollback_result))
 }
 
-async fn retry_rebalance_start_operation<T, F, Fut>(
+fn retry_rebalance_start_operation<'a, T, F, Fut>(
     operation: &'static str,
-    rebalance_id: &str,
-    request_id: &str,
-    actor: &str,
-    remote_addr: &str,
+    rebalance_id: &'a str,
+    request_id: &'a str,
+    actor: &'a str,
+    remote_addr: &'a str,
     deadline: Instant,
-    mut operation_fn: F,
-) -> Result<T, StorageError>
+    operation_fn: F,
+) -> BoxFuture<'a, Result<T, StorageError>>
 where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, StorageError>>,
+    T: Send + 'a,
+    F: FnMut() -> Fut + Send + 'a,
+    Fut: Future<Output = Result<T, StorageError>> + Send + 'a,
 {
-    let mut attempt = 1_u32;
-    loop {
-        match operation_fn().await {
-            Ok(value) => return Ok(value),
-            Err(err) if is_rebalance_start_fleet_proof_retryable(&err) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(err);
+    Box::pin(async move {
+        let mut operation_fn = operation_fn;
+        let mut attempt = 1_u32;
+        loop {
+            match operation_fn().await {
+                Ok(value) => return Ok(value),
+                Err(err) if is_rebalance_start_fleet_proof_retryable(&err) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(err);
+                    }
+                    let delay = REBALANCE_START_FLEET_PROOF_RETRY_DELAY.min(deadline.saturating_duration_since(now));
+                    warn!(
+                        event = EVENT_ADMIN_REBALANCE_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_REBALANCE,
+                        action = "start",
+                        state = "fleet_proof_retry_scheduled",
+                        result = "retrying",
+                        operation,
+                        attempt,
+                        retry_delay_ms = delay.as_millis(),
+                        request_id = %request_id,
+                        actor = %actor,
+                        remote_addr = %remote_addr,
+                        rebalance_id = %rebalance_id,
+                        "admin rebalance state"
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt = attempt.saturating_add(1);
                 }
-                let delay = REBALANCE_START_FLEET_PROOF_RETRY_DELAY.min(deadline.saturating_duration_since(now));
-                warn!(
-                    event = EVENT_ADMIN_REBALANCE_STATE,
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_REBALANCE,
-                    action = "start",
-                    state = "fleet_proof_retry_scheduled",
-                    result = "retrying",
-                    operation,
-                    attempt,
-                    retry_delay_ms = delay.as_millis(),
-                    request_id = %request_id,
-                    actor = %actor,
-                    remote_addr = %remote_addr,
-                    rebalance_id = %rebalance_id,
-                    "admin rebalance state"
-                );
-                tokio::time::sleep(delay).await;
-                attempt = attempt.saturating_add(1);
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         }
-    }
+    })
 }
 
 fn rebalance_rollback_stop_failure_message(rebalance_id: &str, failures: &[String]) -> String {
@@ -234,96 +239,100 @@ fn rebalance_start_steps(has_notification_sys: bool) -> &'static [RebalanceStart
     }
 }
 
-async fn rollback_cluster_rebalance_start(
-    store: &Arc<ECStore>,
-    notification_sys: Option<&NotificationSys>,
-    rebalance_id: &str,
-) -> Result<(), String> {
-    let stop_attempt_at = OffsetDateTime::now_utc();
-    if let Some(notification_sys) = notification_sys {
-        let stop_failures = notification_sys
-            .stop_rebalance_failures(Some(rebalance_id))
-            .await
-            .map_err(|err| format!("cluster stop_rebalance rollback for {rebalance_id} failed: {err}"))?;
-        let terminal_reload_attempt_at = OffsetDateTime::now_utc();
-        let terminal_reload_failures = match notification_sys.load_rebalance_meta_failures(false).await {
-            Ok(failures) => failures,
-            Err(err) => vec![format!("terminal rebalance reload rollback for {rebalance_id} failed: {err}")],
-        };
-        if !stop_failures.is_empty() || !terminal_reload_failures.is_empty() {
-            let record = RebalanceStopPropagationRecord {
-                stop_attempt_at: Some(stop_attempt_at),
-                stop_failures: stop_failures.clone(),
-                terminal_reload_attempt_at: Some(terminal_reload_attempt_at),
-                terminal_reload_failures: terminal_reload_failures.clone(),
-            };
-            store
-                .record_rebalance_stop_propagation(rebalance_id, record)
+fn rollback_cluster_rebalance_start<'a>(
+    store: &'a Arc<ECStore>,
+    notification_sys: Option<&'a NotificationSys>,
+    rebalance_id: &'a str,
+) -> BoxFuture<'a, Result<(), String>> {
+    Box::pin(async move {
+        let stop_attempt_at = OffsetDateTime::now_utc();
+        if let Some(notification_sys) = notification_sys {
+            let stop_failures = notification_sys
+                .stop_rebalance_failures(Some(rebalance_id))
                 .await
-                .map_err(|err| {
-                    format!(
-                        "cluster rebalance rollback for {rebalance_id} partial; failed to persist stop propagation: {err}; {}",
-                        rebalance_rollback_failure_message(rebalance_id, &stop_failures, &terminal_reload_failures)
-                    )
-                })?;
-            return Err(rebalance_rollback_failure_message(
-                rebalance_id,
-                &stop_failures,
-                &terminal_reload_failures,
-            ));
+                .map_err(|err| format!("cluster stop_rebalance rollback for {rebalance_id} failed: {err}"))?;
+            let terminal_reload_attempt_at = OffsetDateTime::now_utc();
+            let terminal_reload_failures = match notification_sys.load_rebalance_meta_failures(false).await {
+                Ok(failures) => failures,
+                Err(err) => vec![format!("terminal rebalance reload rollback for {rebalance_id} failed: {err}")],
+            };
+            if !stop_failures.is_empty() || !terminal_reload_failures.is_empty() {
+                let record = RebalanceStopPropagationRecord {
+                    stop_attempt_at: Some(stop_attempt_at),
+                    stop_failures: stop_failures.clone(),
+                    terminal_reload_attempt_at: Some(terminal_reload_attempt_at),
+                    terminal_reload_failures: terminal_reload_failures.clone(),
+                };
+                store
+                    .record_rebalance_stop_propagation(rebalance_id, record)
+                    .await
+                    .map_err(|err| {
+                        format!(
+                            "cluster rebalance rollback for {rebalance_id} partial; failed to persist stop propagation: {err}; {}",
+                            rebalance_rollback_failure_message(rebalance_id, &stop_failures, &terminal_reload_failures)
+                        )
+                    })?;
+                return Err(rebalance_rollback_failure_message(
+                    rebalance_id,
+                    &stop_failures,
+                    &terminal_reload_failures,
+                ));
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
 
-    store
-        .stop_rebalance_for_id(Some(rebalance_id))
-        .await
-        .map_err(|err| format!("local stop_rebalance rollback for {rebalance_id} failed: {err}"))?;
-    Ok(())
+        store
+            .stop_rebalance_for_id(Some(rebalance_id))
+            .await
+            .map_err(|err| format!("local stop_rebalance rollback for {rebalance_id} failed: {err}"))?;
+        Ok(())
+    })
 }
 
-async fn rollback_rebalance_start_for_admin(
-    store: &Arc<ECStore>,
-    notification_sys: Option<&NotificationSys>,
-    rebalance_id: &str,
-    start_err: &StorageError,
-    request_id: &str,
-    actor: &str,
-    remote_addr: &str,
-) -> S3Result<()> {
-    let rollback_result = rollback_cluster_rebalance_start(store, notification_sys, rebalance_id).await;
-    let rollback_label = rollback_result_label(&rollback_result);
-    match &rollback_result {
-        Ok(_) => info!(
-            event = EVENT_ADMIN_REBALANCE_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_REBALANCE,
-            action = "start",
-            result = rollback_label,
-            request_id = %request_id,
-            actor = %actor,
-            remote_addr = %remote_addr,
-            rebalance_id = %rebalance_id,
-            propagation_error = %start_err,
-            "admin rebalance state"
-        ),
-        Err(rollback_err) => error!(
-            event = EVENT_ADMIN_REBALANCE_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_REBALANCE,
-            action = "start",
-            result = rollback_label,
-            request_id = %request_id,
-            actor = %actor,
-            remote_addr = %remote_addr,
-            rebalance_id = %rebalance_id,
-            propagation_error = %start_err,
-            rollback_error = %rollback_err,
-            "admin rebalance state"
-        ),
-    }
+fn rollback_rebalance_start_for_admin<'a>(
+    store: &'a Arc<ECStore>,
+    notification_sys: Option<&'a NotificationSys>,
+    rebalance_id: &'a str,
+    start_err: &'a StorageError,
+    request_id: &'a str,
+    actor: &'a str,
+    remote_addr: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let rollback_result = rollback_cluster_rebalance_start(store, notification_sys, rebalance_id).await;
+        let rollback_label = rollback_result_label(&rollback_result);
+        match &rollback_result {
+            Ok(_) => info!(
+                event = EVENT_ADMIN_REBALANCE_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_REBALANCE,
+                action = "start",
+                result = rollback_label,
+                request_id = %request_id,
+                actor = %actor,
+                remote_addr = %remote_addr,
+                rebalance_id = %rebalance_id,
+                propagation_error = %start_err,
+                "admin rebalance state"
+            ),
+            Err(rollback_err) => error!(
+                event = EVENT_ADMIN_REBALANCE_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_REBALANCE,
+                action = "start",
+                result = rollback_label,
+                request_id = %request_id,
+                actor = %actor,
+                remote_addr = %remote_addr,
+                rebalance_id = %rebalance_id,
+                propagation_error = %start_err,
+                rollback_error = %rollback_err,
+                "admin rebalance state"
+            ),
+        }
 
-    Err(rebalance_start_failure_error(start_err, &rollback_result))
+        Err(rebalance_start_failure_error(start_err, &rollback_result))
+    })
 }
 
 pub fn register_rebalance_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
@@ -991,11 +1000,13 @@ impl Operation for RebalanceStatus {
     }
 }
 
-async fn rebalance_stop_target_id(store: &Arc<ECStore>) -> S3Result<Option<String>> {
-    store
-        .prepare_rebalance_stop()
-        .await
-        .map_err(|e| s3_error!(InternalError, "failed to prepare rebalance metadata for stop: {}", e))
+fn rebalance_stop_target_id(store: &Arc<ECStore>) -> BoxFuture<'_, S3Result<Option<String>>> {
+    Box::pin(async move {
+        store
+            .prepare_rebalance_stop()
+            .await
+            .map_err(|e| s3_error!(InternalError, "failed to prepare rebalance metadata for stop: {}", e))
+    })
 }
 
 #[cfg(test)]
@@ -1004,35 +1015,37 @@ tokio::task_local! {
     static REBALANCE_STOP_TEST_PHASE: std::sync::Arc<std::sync::atomic::AtomicU8>;
 }
 
-async fn stop_rebalance_admission_first(
-    store: &Arc<ECStore>,
-    notification_sys: Option<&NotificationSys>,
-    expected_rebalance_id: &str,
-) -> S3Result<Vec<String>> {
-    // prepare_rebalance_stop already closed admission for this exact run.
+fn stop_rebalance_admission_first<'a>(
+    store: &'a Arc<ECStore>,
+    notification_sys: Option<&'a NotificationSys>,
+    expected_rebalance_id: &'a str,
+) -> BoxFuture<'a, S3Result<Vec<String>>> {
+    Box::pin(async move {
+        // prepare_rebalance_stop already closed admission for this exact run.
 
-    if let Some(notification_sys) = notification_sys {
-        return notification_sys
-            .stop_rebalance_failures(Some(expected_rebalance_id))
+        if let Some(notification_sys) = notification_sys {
+            return notification_sys
+                .stop_rebalance_failures(Some(expected_rebalance_id))
+                .await
+                .map_err(|e| s3_error!(InternalError, "failed to stop rebalance via notification system: {}", e));
+        }
+
+        #[cfg(test)]
+        let _ = REBALANCE_STOP_TEST_PHASE.try_with(|phase| phase.store(1, std::sync::atomic::Ordering::Relaxed));
+        store
+            .stop_rebalance_for_id(Some(expected_rebalance_id))
             .await
-            .map_err(|e| s3_error!(InternalError, "failed to stop rebalance via notification system: {}", e));
-    }
-
-    #[cfg(test)]
-    let _ = REBALANCE_STOP_TEST_PHASE.try_with(|phase| phase.store(1, std::sync::atomic::Ordering::Relaxed));
-    store
-        .stop_rebalance_for_id(Some(expected_rebalance_id))
-        .await
-        .map_err(|e| s3_error!(InternalError, "failed to stop rebalance: {}", e))?;
-    // `stop_rebalance_for_id` waits for the activation fence, marks every
-    // participating pool stopped, and durably saves that terminal snapshot.
-    // Saving `StoppedAt` again would acquire the same rebalance metadata lock a
-    // second time after the stop has already completed. In-flight worker cleanup
-    // can still be releasing that lock, turning a successful stop into an
-    // unrelated lock-retry delay on the admin request path.
-    #[cfg(test)]
-    let _ = REBALANCE_STOP_TEST_PHASE.try_with(|phase| phase.store(3, std::sync::atomic::Ordering::Relaxed));
-    Ok(Vec::new())
+            .map_err(|e| s3_error!(InternalError, "failed to stop rebalance: {}", e))?;
+        // `stop_rebalance_for_id` waits for the activation fence, marks every
+        // participating pool stopped, and durably saves that terminal snapshot.
+        // Saving `StoppedAt` again would acquire the same rebalance metadata lock a
+        // second time after the stop has already completed. In-flight worker cleanup
+        // can still be releasing that lock, turning a successful stop into an
+        // unrelated lock-retry delay on the admin request path.
+        #[cfg(test)]
+        let _ = REBALANCE_STOP_TEST_PHASE.try_with(|phase| phase.store(3, std::sync::atomic::Ordering::Relaxed));
+        Ok(Vec::new())
+    })
 }
 
 // RebalanceStop

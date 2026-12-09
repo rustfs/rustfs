@@ -14,6 +14,9 @@
 
 use super::super::*;
 use crate::table_catalog::store::TableCommitLockPublication;
+use futures::future::BoxFuture;
+
+type IcebergGraphPublicationRef<'a> = (&'a ValidatedIcebergSnapshotGraph, &'a (dyn IcebergGraphPublication + Sync));
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,144 +86,149 @@ pub(crate) fn table_catalog_recovery_summary(
 }
 
 /// Validate the exact base, candidate, and graph evidence under publication protection.
-async fn prepare_iceberg_commit<B: TableCatalogObjectBackend>(
-    backend: &B,
-    reader: &dyn CatalogObjectReader,
-    graph: Option<(&ValidatedIcebergSnapshotGraph, &(dyn IcebergGraphPublication + Sync))>,
-    current: &TableEntry,
+fn prepare_iceberg_commit<'a, B: TableCatalogObjectBackend>(
+    backend: &'a B,
+    reader: &'a dyn CatalogObjectReader,
+    graph: Option<IcebergGraphPublicationRef<'a>>,
+    current: &'a TableEntry,
     bucket_incarnation: Uuid,
     request: TableCommitRequest,
-) -> TableCatalogStoreResult<PreparedCatalogCommit> {
-    if current.version != TABLE_CATALOG_ENTRY_VERSION
-        || current.vector_head_binding.is_some()
-        || !current.format.eq_ignore_ascii_case("iceberg")
-        || request.table_bucket != current.table_bucket
-        || request.namespace != current.namespace
-        || request.table != current.table
-    {
-        return Err(TableCatalogStoreError::Invalid(
-            "Iceberg preparation requires the matching Table entry".to_string(),
-        ));
-    }
-    if !is_valid_table_metadata_location_for_entry(current, &request.new_metadata_location)
-        || (!request.expected_metadata_location.is_empty()
-            && !is_valid_table_metadata_location_for_entry(current, &request.expected_metadata_location))
-    {
-        return Err(TableCatalogStoreError::Invalid(
-            "metadata location must be inside the table metadata directory".to_string(),
-        ));
-    }
-    let candidate_object = reader
-        .read_object_limited(&request.table_bucket, &request.new_metadata_location, TABLE_METADATA_JSON_MAX_SIZE)
-        .await?
-        .ok_or_else(|| TableCatalogStoreError::NotFound(format!("new metadata object {}", request.new_metadata_location)))?;
-    let base_object = if request.expected_metadata_location.is_empty() {
-        None
-    } else {
-        Some(
-            reader
-                .read_object_limited(&request.table_bucket, &request.expected_metadata_location, TABLE_METADATA_JSON_MAX_SIZE)
-                .await?
-                .ok_or_else(|| {
-                    TableCatalogStoreError::NotFound(format!("base metadata object {}", request.expected_metadata_location))
-                })?,
-        )
-    };
-    let candidate_ref =
-        CatalogMetadataRef::from_read(CatalogObjectKey::try_new(request.new_metadata_location.clone())?, &candidate_object)?;
-    let base_ref = base_object
-        .as_ref()
-        .map(|object| {
-            CatalogMetadataRef::from_read(CatalogObjectKey::try_new(request.expected_metadata_location.clone())?, object)
-        })
-        .transpose()?;
-    let parse_request = request.clone();
-    let (base, candidate, state) = tokio::task::spawn_blocking(move || {
-        validate_commit_metadata_digest(&parse_request, &candidate_object)?;
-        let candidate = decode_table_metadata_json(&parse_request.new_metadata_location, &candidate_object.data)?;
-        validate_supported_table_metadata(&candidate)?;
-        let state =
-            table_metadata_commit_state(&parse_request.table_bucket, &parse_request.new_metadata_location, &candidate_object)?;
-        let base = base_object
-            .map(|object| decode_table_metadata_json(&parse_request.expected_metadata_location, &object.data))
-            .transpose()?;
-        Ok::<_, TableCatalogStoreError>((base, candidate, state))
-    })
-    .await
-    .map_err(|err| TableCatalogStoreError::Internal(format!("Iceberg preparation parser task failed: {err}")))??;
-    let client_requirements = request
-        .requirements
-        .iter()
-        .filter(|requirement| {
-            requirement.get("type").and_then(serde_json::Value::as_str) != Some(TABLE_METADATA_DIGEST_REQUIREMENT_TYPE)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    if let Some(base) = &base {
-        validate_supported_table_metadata(base)?;
-        validate_table_commit_requirements(base, &client_requirements)?;
-        validate_table_metadata_transition(base, &candidate)?;
-        if table_metadata_uuid(base)? != table_metadata_uuid(&candidate)? {
-            return Err(TableCatalogStoreError::Conflict("table uuid changed across metadata commit".to_string()));
+) -> BoxFuture<'a, TableCatalogStoreResult<PreparedCatalogCommit>> {
+    Box::pin(async move {
+        if current.version != TABLE_CATALOG_ENTRY_VERSION
+            || current.vector_head_binding.is_some()
+            || !current.format.eq_ignore_ascii_case("iceberg")
+            || request.table_bucket != current.table_bucket
+            || request.namespace != current.namespace
+            || request.table != current.table
+        {
+            return Err(TableCatalogStoreError::Invalid(
+                "Iceberg preparation requires the matching Table entry".to_string(),
+            ));
         }
-    } else if !client_requirements.is_empty() {
-        return Err(TableCatalogStoreError::Invalid("commit requirements need base metadata".to_string()));
-    }
-    if table_metadata_uuid(&candidate)? != current.table_uuid {
-        return Err(TableCatalogStoreError::Conflict(
-            "metadata table uuid does not match catalog identity".to_string(),
-        ));
-    }
-    let mut target = current.clone();
-    if let Some(warehouse) = &state.warehouse_location {
-        target.warehouse_location.clone_from(warehouse);
-    }
-    if let Some(version) = state.format_version {
-        target.format_version = version;
-    }
-    if let Some((graph, publication)) = graph {
-        graph.validate_for_commit(&target, base.as_ref(), &candidate, publication)?;
-    } else {
-        validate_table_snapshot_changes(
-            &TableSnapshotGraphValidationContext::with_reader(backend, &current.table_bucket, &target, reader),
-            base.as_ref(),
-            &candidate,
+        if !is_valid_table_metadata_location_for_entry(current, &request.new_metadata_location)
+            || (!request.expected_metadata_location.is_empty()
+                && !is_valid_table_metadata_location_for_entry(current, &request.expected_metadata_location))
+        {
+            return Err(TableCatalogStoreError::Invalid(
+                "metadata location must be inside the table metadata directory".to_string(),
+            ));
+        }
+        let candidate_object = reader
+            .read_object_limited(&request.table_bucket, &request.new_metadata_location, TABLE_METADATA_JSON_MAX_SIZE)
+            .await?
+            .ok_or_else(|| TableCatalogStoreError::NotFound(format!("new metadata object {}", request.new_metadata_location)))?;
+        let base_object = if request.expected_metadata_location.is_empty() {
+            None
+        } else {
+            Some(
+                reader
+                    .read_object_limited(&request.table_bucket, &request.expected_metadata_location, TABLE_METADATA_JSON_MAX_SIZE)
+                    .await?
+                    .ok_or_else(|| {
+                        TableCatalogStoreError::NotFound(format!("base metadata object {}", request.expected_metadata_location))
+                    })?,
+            )
+        };
+        let candidate_ref =
+            CatalogMetadataRef::from_read(CatalogObjectKey::try_new(request.new_metadata_location.clone())?, &candidate_object)?;
+        let base_ref = base_object
+            .as_ref()
+            .map(|object| {
+                CatalogMetadataRef::from_read(CatalogObjectKey::try_new(request.expected_metadata_location.clone())?, object)
+            })
+            .transpose()?;
+        let parse_request = request.clone();
+        let (base, candidate, state) = tokio::task::spawn_blocking(move || {
+            validate_commit_metadata_digest(&parse_request, &candidate_object)?;
+            let candidate = decode_table_metadata_json(&parse_request.new_metadata_location, &candidate_object.data)?;
+            validate_supported_table_metadata(&candidate)?;
+            let state = table_metadata_commit_state(
+                &parse_request.table_bucket,
+                &parse_request.new_metadata_location,
+                &candidate_object,
+            )?;
+            let base = base_object
+                .map(|object| decode_table_metadata_json(&parse_request.expected_metadata_location, &object.data))
+                .transpose()?;
+            Ok::<_, TableCatalogStoreError>((base, candidate, state))
+        })
+        .await
+        .map_err(|err| TableCatalogStoreError::Internal(format!("Iceberg preparation parser task failed: {err}")))??;
+        let client_requirements = request
+            .requirements
+            .iter()
+            .filter(|requirement| {
+                requirement.get("type").and_then(serde_json::Value::as_str) != Some(TABLE_METADATA_DIGEST_REQUIREMENT_TYPE)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if let Some(base) = &base {
+            validate_supported_table_metadata(base)?;
+            validate_table_commit_requirements(base, &client_requirements)?;
+            validate_table_metadata_transition(base, &candidate)?;
+            if table_metadata_uuid(base)? != table_metadata_uuid(&candidate)? {
+                return Err(TableCatalogStoreError::Conflict("table uuid changed across metadata commit".to_string()));
+            }
+        } else if !client_requirements.is_empty() {
+            return Err(TableCatalogStoreError::Invalid("commit requirements need base metadata".to_string()));
+        }
+        if table_metadata_uuid(&candidate)? != current.table_uuid {
+            return Err(TableCatalogStoreError::Conflict(
+                "metadata table uuid does not match catalog identity".to_string(),
+            ));
+        }
+        let mut target = current.clone();
+        if let Some(warehouse) = &state.warehouse_location {
+            target.warehouse_location.clone_from(warehouse);
+        }
+        if let Some(version) = state.format_version {
+            target.format_version = version;
+        }
+        if let Some((graph, publication)) = graph {
+            graph.validate_for_commit(&target, base.as_ref(), &candidate, publication)?;
+        } else {
+            validate_table_snapshot_changes(
+                &TableSnapshotGraphValidationContext::with_reader(backend, &current.table_bucket, &target, reader),
+                base.as_ref(),
+                &candidate,
+            )
+            .await?;
+        }
+        let descriptor = iceberg_format_descriptor(candidate_ref.clone(), &candidate, &request.requirements)?;
+        let base_descriptor = base_ref
+            .as_ref()
+            .zip(base.as_ref())
+            .map(|(reference, metadata)| iceberg_format_descriptor(reference.clone(), metadata, &request.requirements))
+            .transpose()?;
+        let mut expected = current.clone();
+        expected.version_token.clone_from(&request.expected_version_token);
+        expected.metadata_location.clone_from(&request.expected_metadata_location);
+        let parts = CatalogCommitParts {
+            resource_identity: CatalogResourceIdentity::try_table(
+                current.table_bucket.clone(),
+                bucket_incarnation,
+                crate::storage_api::table::managed::ManagedTableId::try_new(current.table_id.clone())
+                    .map_err(|err| TableCatalogStoreError::Invalid(err.to_string()))?,
+            )?,
+            namespace: parse_namespace_for_store(&request.namespace)?,
+            name: CatalogName::from(&parse_table_for_store(&request.table)?),
+            expected_head: CatalogExpectedHead::from_entry(&expected, base_ref, base_descriptor)?,
+            commit_id: CatalogCommitId::try_new(request.commit_id)?,
+            operation: request.operation,
+            idempotency_key: request.idempotency_key,
+            writer: request.writer,
+        };
+        PreparedCatalogCommit::try_from_validated_parts(
+            parts,
+            candidate_ref,
+            descriptor,
+            CatalogEntryUpdates::try_new(state.warehouse_location, state.format_version)?,
+            serde_json::to_vec(&request.requirements).map_err(|err| {
+                TableCatalogStoreError::Invalid(format!("failed to encode Iceberg compatibility requirements: {err}"))
+            })?,
         )
-        .await?;
-    }
-    let descriptor = iceberg_format_descriptor(candidate_ref.clone(), &candidate, &request.requirements)?;
-    let base_descriptor = base_ref
-        .as_ref()
-        .zip(base.as_ref())
-        .map(|(reference, metadata)| iceberg_format_descriptor(reference.clone(), metadata, &request.requirements))
-        .transpose()?;
-    let mut expected = current.clone();
-    expected.version_token.clone_from(&request.expected_version_token);
-    expected.metadata_location.clone_from(&request.expected_metadata_location);
-    let parts = CatalogCommitParts {
-        resource_identity: CatalogResourceIdentity::try_table(
-            current.table_bucket.clone(),
-            bucket_incarnation,
-            crate::storage_api::table::managed::ManagedTableId::try_new(current.table_id.clone())
-                .map_err(|err| TableCatalogStoreError::Invalid(err.to_string()))?,
-        )?,
-        namespace: parse_namespace_for_store(&request.namespace)?,
-        name: CatalogName::from(&parse_table_for_store(&request.table)?),
-        expected_head: CatalogExpectedHead::from_entry(&expected, base_ref, base_descriptor)?,
-        commit_id: CatalogCommitId::try_new(request.commit_id)?,
-        operation: request.operation,
-        idempotency_key: request.idempotency_key,
-        writer: request.writer,
-    };
-    PreparedCatalogCommit::try_from_validated_parts(
-        parts,
-        candidate_ref,
-        descriptor,
-        CatalogEntryUpdates::try_new(state.warehouse_location, state.format_version)?,
-        serde_json::to_vec(&request.requirements).map_err(|err| {
-            TableCatalogStoreError::Invalid(format!("failed to encode Iceberg compatibility requirements: {err}"))
-        })?,
-    )
+    })
 }
 
 fn iceberg_format_descriptor(
@@ -488,42 +496,44 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogCommit for ObjectTableCatalogSt
 }
 
 impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
-    async fn commit_iceberg_with_graph(
-        &self,
+    fn commit_iceberg_with_graph<'a>(
+        &'a self,
         request: TableCommitRequest,
-        publication: &(dyn TableCommitPublication + Sync),
-        graph: Option<(&ValidatedIcebergSnapshotGraph, &(dyn IcebergGraphPublication + Sync))>,
-    ) -> TableCatalogStoreResult<TableCommitResult> {
-        let compatibility =
-            CatalogJsonArray::from_canonical_bytes(&serde_json::to_vec(&request.requirements).map_err(|err| {
-                TableCatalogStoreError::Invalid(format!("failed to encode Iceberg compatibility requirements: {err}"))
-            })?)?;
-        let fields = CatalogCommitFields {
-            table_bucket: request.table_bucket.clone(),
-            namespace: request.namespace.clone(),
-            table: request.table.clone(),
-            commit_id: request.commit_id.clone(),
-            idempotency_key: request.idempotency_key.clone(),
-            operation: request.operation.clone(),
-            expected_version_token: request.expected_version_token.clone(),
-            expected_metadata_location: request.expected_metadata_location.clone(),
-            new_metadata_location: request.new_metadata_location.clone(),
-            writer: request.writer.clone(),
-        };
-        let preparation = IcebergCommitPreparation {
-            backend: &self.backend,
-            request,
-            graph,
-        };
-        self.commit_catalog_with_preparation(
-            CatalogCommitInput::Pending {
-                fields: Box::new(fields),
-                compatibility,
-                preparation: &preparation,
-            },
-            publication,
-        )
-        .await
+        publication: &'a (dyn TableCommitPublication + Sync),
+        graph: Option<IcebergGraphPublicationRef<'a>>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCommitResult>> {
+        Box::pin(async move {
+            let compatibility =
+                CatalogJsonArray::from_canonical_bytes(&serde_json::to_vec(&request.requirements).map_err(|err| {
+                    TableCatalogStoreError::Invalid(format!("failed to encode Iceberg compatibility requirements: {err}"))
+                })?)?;
+            let fields = CatalogCommitFields {
+                table_bucket: request.table_bucket.clone(),
+                namespace: request.namespace.clone(),
+                table: request.table.clone(),
+                commit_id: request.commit_id.clone(),
+                idempotency_key: request.idempotency_key.clone(),
+                operation: request.operation.clone(),
+                expected_version_token: request.expected_version_token.clone(),
+                expected_metadata_location: request.expected_metadata_location.clone(),
+                new_metadata_location: request.new_metadata_location.clone(),
+                writer: request.writer.clone(),
+            };
+            let preparation = IcebergCommitPreparation {
+                backend: &self.backend,
+                request,
+                graph,
+            };
+            self.commit_catalog_with_preparation(
+                CatalogCommitInput::Pending {
+                    fields: Box::new(fields),
+                    compatibility,
+                    preparation: &preparation,
+                },
+                publication,
+            )
+            .await
+        })
     }
 }
 

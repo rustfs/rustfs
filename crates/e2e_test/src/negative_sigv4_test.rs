@@ -854,6 +854,87 @@ async fn valid_header_sigv4_request_succeeds() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+/// A client that percent-encodes a semicolon in the key signs the encoded
+/// canonical URI. Veeam block-set keys such as `[0;499999]` depend on the
+/// server verifying the URI it received rather than a rewritten spelling.
+#[tokio::test]
+async fn header_sigv4_verifies_the_percent_encoded_semicolon_key() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    init_logging();
+    let mut env = RustFSTestEnvironment::new().await?;
+    setup(&mut env).await?;
+
+    let key = "semicolon;key.txt";
+    let expected = b"semicolon-key-body";
+    env.create_s3_client()
+        .put_object()
+        .bucket(BUCKET)
+        .key(key)
+        .body(ByteStream::from_static(expected))
+        .send()
+        .await?;
+
+    let signer = SigV4::new(&env);
+    let encoded = format!("/{BUCKET}/semicolon%3Bkey.txt");
+    let encoded_headers = signer.sign("GET", &encoded, "", UNSIGNED_PAYLOAD);
+    let response = send_signed(&env, reqwest::Method::GET, &encoded, &encoded_headers, None).await?;
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "a signature over the percent-encoded canonical URI must verify"
+    );
+    assert_eq!(response.bytes().await?.as_ref(), expected);
+
+    // Signing the literal `;` while the wire URI carries `%3B` is a mismatch.
+    let literal = format!("/{BUCKET}/semicolon;key.txt");
+    let literal_headers = signer.sign("GET", &literal, "", UNSIGNED_PAYLOAD);
+    let mismatch = send_signed(&env, reqwest::Method::GET, &encoded, &literal_headers, None).await?;
+    assert_eq!(
+        mismatch.status().as_u16(),
+        403,
+        "a signature over the literal semicolon must not verify the encoded URI"
+    );
+    assert_error_code(&mismatch.text().await?, "SignatureDoesNotMatch");
+    Ok(())
+}
+
+/// A request whose query string is present but empty (`?`) canonicalizes to
+/// the empty query. The signer and verifier must agree without panicking on an
+/// empty query map.
+#[tokio::test]
+async fn header_sigv4_accepts_an_empty_canonical_query() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    init_logging();
+    let mut env = RustFSTestEnvironment::new().await?;
+    setup(&mut env).await?;
+
+    let signer = SigV4::new(&env);
+    let canonical_uri = format!("/{BUCKET}");
+    let headers = signer.sign("GET", &canonical_uri, "", UNSIGNED_PAYLOAD);
+
+    let empty_query = format!("/{BUCKET}?");
+    let response = send_signed(&env, reqwest::Method::GET, &empty_query, &headers, None).await?;
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "an empty query with an empty canonical query must verify"
+    );
+
+    // A signature over the empty query must not verify a non-empty one.
+    let with_query = format!("/{BUCKET}?max-keys=1");
+    let mismatch = send_signed(&env, reqwest::Method::GET, &with_query, &headers, None).await?;
+    assert_eq!(
+        mismatch.status().as_u16(),
+        403,
+        "an empty canonical query must not verify a non-empty query"
+    );
+    assert_error_code(&mismatch.text().await?, "SignatureDoesNotMatch");
+
+    // Positive control for the same request with the query signed.
+    let signed_query = signer.sign("GET", &canonical_uri, "max-keys=1", UNSIGNED_PAYLOAD);
+    let accepted = send_signed(&env, reqwest::Method::GET, &with_query, &signed_query, None).await?;
+    assert_eq!(accepted.status().as_u16(), 200, "a signed non-empty query must verify");
+    Ok(())
+}
+
 const XM99_SOURCE_BUCKET: &str = "xm99-private-source";
 const XM99_SOURCE_BODY: &[u8] = b"private source object";
 const XM99_TARGET_BODY: &[u8] = b"original target object";

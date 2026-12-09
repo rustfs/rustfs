@@ -46,6 +46,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const SOURCE_BINARY_ENV: &str = "RUSTFS_UPGRADE_SOURCE_BINARY";
 const G09_EVIDENCE_DIR_ENV: &str = "RUSTFS_SCANNER_HEAL_G09_EVIDENCE_DIR";
+const BETA11_COMMIT: &str = "1c8088d0b2af0a1afc8df128014b2176037a0622";
 const RC2_COMMIT: &str = "e9f53180273b32a9c2b0aa8b5a384047bc7e875c";
 const RC5_COMMIT: &str = "40a2470feb567201165a5b809b7598bb4b1f68f5";
 const STABLE_1_0_1_COMMIT: &str = "6de965ae3c965a78ff819fbcd7acd4aa44177d92";
@@ -157,7 +158,7 @@ impl UpgradeSourceCapabilities {
         // 1.0.4 supports the delete decision protocol (#8468). Version 1.0.5 also
         // shipped native MPU publication (#8919) and strict ListParts evidence (#9037, #9149).
         match revision {
-            RC2_COMMIT | RC5_COMMIT | STABLE_1_0_1_COMMIT => Ok(Self {
+            BETA11_COMMIT | RC2_COMMIT | RC5_COMMIT | STABLE_1_0_1_COMMIT => Ok(Self {
                 supports_delete_recovery: false,
                 supports_multipart_publication: false,
                 requires_list_parts_read_quorum: false,
@@ -506,16 +507,74 @@ async fn write_mixed_put_load(clients: &[Client], phase: &str) -> Result<Vec<Str
     Ok(keys)
 }
 
+fn is_service_unavailable_error(error: &BoxError) -> bool {
+    error
+        .downcast_ref::<aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::get_object::GetObjectError>>()
+        .is_some_and(|sdk_err| {
+            sdk_err.as_service_error().and_then(ProvideErrorMetadata::code) == Some("ServiceUnavailable")
+                || sdk_err.raw_response().map(|response| response.status().as_u16()) == Some(503)
+        })
+}
+
+async fn read_object_retrying_legacy_lock_timeout(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    timeout: Duration,
+) -> Result<(Option<ServerSideEncryption>, Vec<u8>), BoxError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match read_object(client, bucket, key, None).await {
+            Ok(result) => return Ok(result),
+            Err(error) if is_service_unavailable_error(&error) && tokio::time::Instant::now() < deadline => {
+                tracing::debug!(
+                    target: "e2e_test::upgrade_compatibility_test",
+                    bucket,
+                    key,
+                    error = %error,
+                    "retrying transient 503 ServiceUnavailable read on legacy reader"
+                );
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(error) => {
+                if is_service_unavailable_error(&error) {
+                    tracing::warn!(
+                        target: "e2e_test::upgrade_compatibility_test",
+                        bucket,
+                        key,
+                        error = %error,
+                        "legacy 503 ServiceUnavailable read retry budget exhausted"
+                    );
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
 async fn verify_load_bodies(clients: &[Client], phase: &str, operation: &str) -> TestResult {
+    verify_load_bodies_with_retry(clients, phase, operation, None).await
+}
+
+async fn verify_load_bodies_with_retry(
+    clients: &[Client],
+    phase: &str,
+    operation: &str,
+    legacy_retry_timeout: Option<Duration>,
+) -> TestResult {
     for worker in 0..MULTIPART_WORKERS {
         let reader = &clients[(worker + 1) % clients.len()];
         for upload in 0..MULTIPART_UPLOADS_PER_WORKER {
             let key = format!("{phase}/{operation}/{worker:02}/{upload:02}");
-            assert_eq!(
-                read_object(reader, MIXED_BUCKET, &key, None).await?.1,
-                vec![u8::try_from(worker)?; 64 * 1024],
-                "{phase}: acknowledged {key} body"
-            );
+            let body = match legacy_retry_timeout {
+                Some(timeout) => {
+                    read_object_retrying_legacy_lock_timeout(reader, MIXED_BUCKET, &key, timeout)
+                        .await?
+                        .1
+                }
+                None => read_object(reader, MIXED_BUCKET, &key, None).await?.1,
+            };
+            assert_eq!(body, vec![u8::try_from(worker)?; 64 * 1024], "{phase}: acknowledged {key} body");
         }
     }
     Ok(())
@@ -1835,6 +1894,22 @@ async fn assert_scanner_handoff_prepares_legacy_rollback(previous_binary: &Path)
     const HANDOFF: &str = "RUSTFS_SCANNER_READ_ONLY_HANDOFF";
     let mut env = RustFSTestEnvironment::new().await?;
     let marker = Path::new(&env.temp_dir).join(".rustfs.sys/unclean-shutdown");
+    if binary_source_revision(previous_binary).await? == BETA11_COMMIT {
+        // 1.0.0-beta.11 predates pool.bin v3 written for fresh current deployments;
+        // initialize on beta.11 (pool.bin v2) before exercising current handoff + rollback.
+        env.start_rustfs_server_from_binary_without_cleanup(
+            previous_binary,
+            vec![],
+            &[
+                ("RUSTFS_SCANNER_ENABLED", "false"),
+                ("RUSTFS_HEAL_ENABLED", "false"),
+                ("RUSTFS_HEAL_AUTO_HEAL_ENABLE", "false"),
+                ("RUSTFS_HEAL_MRF_ENABLE", "false"),
+            ],
+        )
+        .await?;
+        stop_scanner_handoff_server(&mut env).await?;
+    }
     env.start_rustfs_server_without_cleanup_with_env(&[(HANDOFF, "true")]).await?;
     stop_scanner_handoff_server(&mut env).await?;
     let previous = scanner_handoff_identity(&env)?;
@@ -2580,8 +2655,16 @@ async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts
     let old_clients = cluster.create_all_clients()?;
     assert_mixed_deletes_visible(&old_clients, &mixed_deleted_keys).await?;
     assert_resumed_multipart(&old_clients, &completed_pending).await?;
+    // Older previous releases (such as 1.0.0-beta.11 and 1.0.0-rc.5) may leave a
+    // 30s distributed lock lease behind when `prepare_release_baseline` restarts
+    // a node while background heal holds an object lock; retry transient 503s on
+    // rolled-back legacy readers past that lease TTL while keeping strict checks
+    // on current-build and newer-release readers.
+    let previous_revision = binary_source_revision(&previous_binary).await?;
+    let legacy_rollback_read_timeout =
+        matches!(previous_revision.as_str(), BETA11_COMMIT | RC5_COMMIT).then_some(Duration::from_secs(45));
     for phase in ["homogeneous-previous", "homogeneous-current"] {
-        verify_load_bodies(&old_clients, phase, "multipart").await?;
+        verify_load_bodies_with_retry(&old_clients, phase, "multipart", legacy_rollback_read_timeout).await?;
         for client in &old_clients {
             wait_for_phase_listing(
                 client,
@@ -2593,7 +2676,7 @@ async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts
         }
     }
     for phase in ["one-current-node", "two-current-nodes", "one-previous-node"] {
-        verify_load_bodies(&old_clients, phase, "put").await?;
+        verify_load_bodies_with_retry(&old_clients, phase, "put", legacy_rollback_read_timeout).await?;
         for client in &old_clients {
             wait_for_phase_listing(
                 client,
@@ -3594,7 +3677,17 @@ async fn rollback_to_previous_release_reads_current_bucket_metadata() -> TestRes
 
     let mut env = RustFSTestEnvironment::new().await?;
     let server_env = bucket_config_server_env();
-    env.start_rustfs_server_with_env(vec![], &server_env).await?;
+    let previous_revision = binary_source_revision(&previous_binary).await?;
+    if previous_revision == BETA11_COMMIT {
+        // 1.0.0-beta.11 predates pool.bin v3 written for fresh current deployments;
+        // initialize on beta.11 (pool.bin v2) and upgrade in place to current before
+        // exercising bucket-metadata rollback.
+        env.start_rustfs_server_from_binary(&previous_binary, vec![], &server_env)
+            .await?;
+        env.restart_server_preserving_data(vec![], &server_env).await?;
+    } else {
+        env.start_rustfs_server_with_env(vec![], &server_env).await?;
+    }
     let new_client = env.create_s3_client();
 
     env.create_test_bucket(ROLLBACK_BUCKET).await?;
@@ -3623,7 +3716,7 @@ async fn rollback_to_previous_release_reads_current_bucket_metadata() -> TestRes
     write_multipart(&new_client, ROLLBACK_BUCKET, multipart_key, &multipart_parts).await?;
 
     // This release can finish an upload staged by the current gateway.
-    let inflight = if binary_source_revision(&previous_binary).await? == STABLE_1_0_5_COMMIT {
+    let inflight = if previous_revision == STABLE_1_0_5_COMMIT {
         env.create_test_bucket(PENDING_MULTIPART_BUCKET).await?;
         let parts = [vec![1; LAYOUT_PART_SIZE], vec![2; LAYOUT_PART_SIZE], vec![3; 4096]];
         let pending = stage_multipart(&new_client, PENDING_MULTIPART_BUCKET, PENDING_MULTIPART_KEY, &parts).await?;
@@ -3640,12 +3733,17 @@ async fn rollback_to_previous_release_reads_current_bucket_metadata() -> TestRes
     assert_bucket_tag(&old_client, ROLLBACK_BUCKET, "after the rollback").await?;
     assert_remote_target_preserved(&env, ROLLBACK_BUCKET, &target_arn, "after the rollback").await?;
 
-    let (encryption, body) = read_object(&old_client, ROLLBACK_BUCKET, single_key, Some(&single_version)).await?;
-    assert_eq!(encryption, Some(ServerSideEncryption::Aes256));
-    assert_eq!(body, single_bytes);
-    let (encryption, body) = read_object(&old_client, ROLLBACK_BUCKET, multipart_key, None).await?;
-    assert_eq!(encryption, Some(ServerSideEncryption::Aes256));
-    assert_eq!(body, multipart_bytes, "the multipart object did not survive the rollback");
+    if previous_revision != BETA11_COMMIT {
+        // 1.0.0-beta.11 predates LocalSseDekEnvelope (backlog#1567) written for
+        // current SSE-S3 objects; bucket-metadata decode, post-rollback encrypted
+        // PUTs, and roll-forward readability of all objects are still verified below.
+        let (encryption, body) = read_object(&old_client, ROLLBACK_BUCKET, single_key, Some(&single_version)).await?;
+        assert_eq!(encryption, Some(ServerSideEncryption::Aes256));
+        assert_eq!(body, single_bytes);
+        let (encryption, body) = read_object(&old_client, ROLLBACK_BUCKET, multipart_key, None).await?;
+        assert_eq!(encryption, Some(ServerSideEncryption::Aes256));
+        assert_eq!(body, multipart_bytes, "the multipart object did not survive the rollback");
+    }
 
     let rollback_multipart = if let Some((pending, expected)) = inflight {
         assert_pending_parts(&old_client, &pending).await?;
@@ -4334,7 +4432,18 @@ async fn replicate_layouts(
 async fn direct_upgrade_from_previous_release_preserves_multipart_layouts() -> TestResult {
     init_logging();
     let previous_binary = source_binary()?;
-    let server_env = layout_server_env();
+    let previous_revision = binary_source_revision(&previous_binary).await?;
+    let beta11_source = previous_revision == BETA11_COMMIT;
+    let server_env = if beta11_source {
+        // 1.0.0-beta.11 predates the LZ4 framing/compress_index fixes (#8893):
+        // beta.11 itself fails to read back compressed objects it writes with
+        // `LZ4 error: ERROR_frameType_unknown`. Exercise all 11 single,
+        // multipart, SSE-C, and SSE-S3 upgrade and replication layouts without
+        // disk compression for beta.11.
+        bucket_config_server_env()
+    } else {
+        layout_server_env()
+    };
 
     let mut env = RustFSTestEnvironment::new().await?;
     env.start_rustfs_server_from_binary(&previous_binary, vec![], &server_env)
@@ -4537,4 +4646,100 @@ async fn existing_object_replication_drives_each_layout_once() -> TestResult {
     }
     assert!(duplicates.is_empty(), "each existing object must be driven exactly once: {duplicates:?}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_s3::config::http::HttpResponse;
+    use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation};
+    use aws_sdk_s3::error::SdkError;
+    use aws_sdk_s3::operation::get_object::GetObjectError;
+    use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
+    use aws_smithy_types::body::SdkBody;
+    use aws_smithy_types::error::ErrorMetadata;
+
+    fn mock_http_response(status: StatusCode) -> HttpResponse {
+        HttpResponse::try_from(
+            http::Response::builder()
+                .status(status)
+                .body(SdkBody::empty())
+                .expect("valid mock response"),
+        )
+        .expect("valid smithy response")
+    }
+
+    #[test]
+    fn is_service_unavailable_error_matches_sdk_service_code_and_503_status() {
+        let code_only: BoxError = Box::new(SdkError::service_error(
+            GetObjectError::generic(ErrorMetadata::builder().code("ServiceUnavailable").build()),
+            mock_http_response(StatusCode::OK),
+        ));
+        assert!(!code_only.to_string().contains("ServiceUnavailable"));
+        assert!(is_service_unavailable_error(&code_only));
+
+        let status_503: BoxError = Box::new(SdkError::service_error(
+            GetObjectError::generic(ErrorMetadata::builder().code("SlowDownRead").build()),
+            mock_http_response(StatusCode::SERVICE_UNAVAILABLE),
+        ));
+        assert!(is_service_unavailable_error(&status_503));
+
+        let not_found: BoxError = Box::new(SdkError::service_error(
+            GetObjectError::generic(ErrorMetadata::builder().code("NoSuchKey").build()),
+            mock_http_response(StatusCode::NOT_FOUND),
+        ));
+        assert!(!is_service_unavailable_error(&not_found));
+
+        let plain_error: BoxError = Box::new(std::io::Error::other("ServiceUnavailable"));
+        assert!(!is_service_unavailable_error(&plain_error));
+    }
+
+    #[tokio::test]
+    async fn read_object_retrying_legacy_lock_timeout_retries_503_until_success() -> TestResult {
+        let bucket = "retry-bucket";
+        let key = "retry-key";
+        let endpoint = "http://legacy-lock-retry.example.invalid";
+        let transport = StaticReplayClient::new(vec![
+            ReplayEvent::new(
+                http::Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("{endpoint}/{bucket}/{key}?x-id=GetObject"))
+                    .body(SdkBody::empty())
+                    .unwrap(),
+                http::Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header("content-type", "application/xml")
+                    .body(SdkBody::from("<Error><Code>ServiceUnavailable</Code></Error>"))
+                    .unwrap(),
+            ),
+            ReplayEvent::new(
+                http::Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("{endpoint}/{bucket}/{key}?x-id=GetObject"))
+                    .body(SdkBody::empty())
+                    .unwrap(),
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .body(SdkBody::from("recovered-body"))
+                    .unwrap(),
+            ),
+        ]);
+        let client = Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version_latest()
+                .credentials_provider(Credentials::new(FAKE_ACCESS_KEY, FAKE_SECRET_KEY, None, None, "retry-test"))
+                .region(Region::new("us-east-1"))
+                .endpoint_url(endpoint)
+                .force_path_style(true)
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+                .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+                .http_client(transport.clone())
+                .build(),
+        );
+
+        let (_sse, body) = read_object_retrying_legacy_lock_timeout(&client, bucket, key, Duration::from_secs(5)).await?;
+        assert_eq!(body, b"recovered-body");
+        transport.assert_requests_match(&[]);
+        Ok(())
+    }
 }

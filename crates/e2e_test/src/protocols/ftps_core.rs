@@ -33,16 +33,17 @@
 
 use crate::common::rustfs_binary_path_with_features;
 use crate::protocols::test_env::{DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY, ProtocolTestEnvironment};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rcgen::generate_simple_self_signed;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme};
-use std::io::Cursor;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use suppaftp::types::Response;
-use suppaftp::{FtpError, RustlsConnector, RustlsFtpStream, Status};
+use suppaftp::{DataStream, FtpError, RustlsConnector, RustlsFtpStream, Status, TlsStream};
 use tokio::process::Command;
 use tracing::info;
 
@@ -96,7 +97,7 @@ impl ServerCertVerifier for AcceptAnyServerCertVerifier {
 /// Assumes the process-wide rustls crypto provider has already been installed
 /// (done once at the top of [`test_ftps_core_operations`]).
 fn ftps_connect_secure() -> Result<RustlsFtpStream> {
-    let config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertVerifier))
         .with_no_client_auth();
@@ -108,6 +109,23 @@ fn ftps_connect_secure() -> Result<RustlsFtpStream> {
     ftp_stream
         .into_secure(tls_connector, "127.0.0.1")
         .map_err(|e| anyhow::anyhow!("Failed to upgrade to TLS: {}", e))
+}
+
+fn upload_and_read_tls_tickets(ftp_stream: &mut RustlsFtpStream, filename: &str, payload: &[u8]) -> Result<()> {
+    let mut transfer = ftp_stream.put_with_stream(filename)?;
+    let DataStream::Ssl(data_stream) = transfer.get_mut() else {
+        anyhow::bail!("STOR did not open a protected data connection");
+    };
+    let tls = data_stream.mut_ref();
+    tls.sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+    tls.sock.set_write_timeout(Some(Duration::from_secs(5)))?;
+    tls.write_all(payload)?;
+    tls.conn.send_close_notify();
+    tls.flush()?;
+    // Read through rustls so the next upload can use the new post-handshake tickets.
+    anyhow::ensure!(tls.read(&mut [0])? == 0, "STOR returned unexpected data");
+    transfer.finish()?;
+    Ok(())
 }
 
 /// Extract the FTP reply status from a failed login, asserting the failure is a
@@ -228,10 +246,17 @@ pub async fn test_ftps_core_operations() -> Result<()> {
         ftp_stream.cwd(bucket_name)?;
         info!("PASS: cd to bucket '{}' successful", bucket_name);
 
-        info!("Testing FTPS: put file");
+        info!("Testing consecutive TLS 1.3 STOR transfers on one control connection");
         let filename = "test.txt";
         let content = "Hello, FTPS!";
-        ftp_stream.put_file(filename, &mut Cursor::new(content.as_bytes()))?;
+        for (index, payload) in ["first upload", "second upload", "third upload", content]
+            .into_iter()
+            .enumerate()
+        {
+            let transfer = index + 1;
+            upload_and_read_tls_tickets(&mut ftp_stream, filename, payload.as_bytes())
+                .with_context(|| format!("TLS 1.3 STOR transfer {transfer} on the same control connection"))?;
+        }
         info!("PASS: put file '{}' ({} bytes) successful", filename, content.len());
 
         info!("Testing FTPS: download file");

@@ -24,6 +24,7 @@ use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use futures::{
     FutureExt, StreamExt,
+    future::BoxFuture,
     stream::{self, BoxStream},
 };
 use lance_io::object_store::{ObjectStore as LanceObjectStore, ObjectStoreParams, ObjectStoreProvider};
@@ -148,95 +149,106 @@ impl ManagedObjectStore {
             .map_err(Into::into)
     }
 
-    async fn head_owned(&self, key: &CatalogObjectKey) -> Result<TableCatalogObjectMetadata, LanceManifestError> {
-        let permit = match self.control.get() {
-            Some(control) => Some(control.acquire_io().await?),
-            None => None,
-        };
-        let objects = self.objects.clone();
-        let access = self.access.clone();
-        let key = key.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            objects.head(&access, &key).await
+    fn head_owned<'a>(
+        &'a self,
+        key: &'a CatalogObjectKey,
+    ) -> BoxFuture<'a, Result<TableCatalogObjectMetadata, LanceManifestError>> {
+        Box::pin(async move {
+            let permit = match self.control.get() {
+                Some(control) => Some(control.acquire_io().await?),
+                None => None,
+            };
+            let objects = self.objects.clone();
+            let access = self.access.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                objects.head(&access, &key).await
+            })
+            .await
+            .map_err(owned_join_error)?
         })
-        .await
-        .map_err(owned_join_error)?
     }
 
-    async fn read_owned(
-        &self,
-        key: &CatalogObjectKey,
+    fn read_owned<'a>(
+        &'a self,
+        key: &'a CatalogObjectKey,
         range: Option<std::ops::Range<u64>>,
         revision: uuid::Uuid,
         size: u64,
-    ) -> Result<BudgetedRead, LanceManifestError> {
-        let reservation = self.control.get().map(|control| control.reserve_memory(size)).transpose()?;
-        let permit = match self.control.get() {
-            Some(control) => Some(control.acquire_io().await?),
-            None => None,
-        };
-        let objects = self.objects.clone();
-        let access = self.access.clone();
-        let key = key.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let object = objects.get(&access, &key, range, Some(revision)).await?;
-            Ok(BudgetedRead {
-                object,
-                _reservation: reservation,
+    ) -> BoxFuture<'a, Result<BudgetedRead, LanceManifestError>> {
+        Box::pin(async move {
+            let reservation = self.control.get().map(|control| control.reserve_memory(size)).transpose()?;
+            let permit = match self.control.get() {
+                Some(control) => Some(control.acquire_io().await?),
+                None => None,
+            };
+            let objects = self.objects.clone();
+            let access = self.access.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let object = objects.get(&access, &key, range, Some(revision)).await?;
+                Ok(BudgetedRead {
+                    object,
+                    _reservation: reservation,
+                })
             })
+            .await
+            .map_err(owned_join_error)?
         })
-        .await
-        .map_err(owned_join_error)?
     }
 
-    async fn create_owned(
-        &self,
-        key: &CatalogObjectKey,
+    fn create_owned<'a>(
+        &'a self,
+        key: &'a CatalogObjectKey,
         content: Bytes,
-    ) -> Result<TableCatalogObjectMetadata, LanceManifestError> {
-        let reservation = self
-            .control
-            .get()
-            .map(|control| control.reserve_memory(content.len() as u64))
-            .transpose()?;
-        let content = Bytes::from_owner(BudgetedBytes {
-            bytes: content,
-            _reservation: reservation,
-        });
-        let permit = match self.control.get() {
-            Some(control) => Some(control.acquire_io().await?),
-            None => None,
-        };
-        let objects = self.objects.clone();
-        let access = self.access.clone();
-        let key = key.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            objects.create_only(&access, &key, content).await
+    ) -> BoxFuture<'a, Result<TableCatalogObjectMetadata, LanceManifestError>> {
+        Box::pin(async move {
+            let reservation = self
+                .control
+                .get()
+                .map(|control| control.reserve_memory(content.len() as u64))
+                .transpose()?;
+            let content = Bytes::from_owner(BudgetedBytes {
+                bytes: content,
+                _reservation: reservation,
+            });
+            let permit = match self.control.get() {
+                Some(control) => Some(control.acquire_io().await?),
+                None => None,
+            };
+            let objects = self.objects.clone();
+            let access = self.access.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                objects.create_only(&access, &key, content).await
+            })
+            .await
+            .map_err(owned_join_error)?
         })
-        .await
-        .map_err(owned_join_error)?
     }
 
-    pub(super) async fn bind_data_reference(
-        &self,
-        reference: &super::files::ManifestObjectReference,
-    ) -> Result<(), LanceManifestError> {
-        self.access.check(reference.key.as_str(), ManagedObjectOperation::Head)?;
-        let metadata = self.head_owned(&reference.key).await?;
-        require_revision(metadata.body_revision)?;
-        if reference
-            .expected_size
-            .is_some_and(|expected| expected.get() != metadata.size)
-        {
-            return Err(LanceManifestError::LengthMismatch {
-                expected: reference.expected_size.map_or(0, |size| size.get()),
-                actual: metadata.size,
-            });
-        }
-        bind_data_identity(&self.data_references, Path::from(reference.key.as_str()), metadata)
+    pub(super) fn bind_data_reference<'a>(
+        &'a self,
+        reference: &'a super::files::ManifestObjectReference,
+    ) -> BoxFuture<'a, Result<(), LanceManifestError>> {
+        Box::pin(async move {
+            self.access.check(reference.key.as_str(), ManagedObjectOperation::Head)?;
+            let metadata = self.head_owned(&reference.key).await?;
+            require_revision(metadata.body_revision)?;
+            if reference
+                .expected_size
+                .is_some_and(|expected| expected.get() != metadata.size)
+            {
+                return Err(LanceManifestError::LengthMismatch {
+                    expected: reference.expected_size.map_or(0, |size| size.get()),
+                    actual: metadata.size,
+                });
+            }
+            bind_data_identity(&self.data_references, Path::from(reference.key.as_str()), metadata)
+        })
     }
 
     pub(super) fn bind_cached_data_reference(
@@ -267,18 +279,24 @@ impl ManagedObjectStore {
         )?)
     }
 
-    pub(super) async fn read_data_bytes(&self, key: &CatalogObjectKey, limit: u64) -> Result<Bytes, LanceManifestError> {
-        let path = Path::from(key.as_str());
-        let reference = self.data_reference(&path)?.ok_or(LanceManifestError::ReferenceMismatch {
-            reason: "auxiliary object has no validated manifest reference",
-        })?;
-        if reference.size > limit {
-            return Err(LanceManifestError::ReadLimitExceeded {
-                length: reference.size,
-                limit,
-            });
-        }
-        self.get_range(&path, 0..reference.size).await.map_err(Into::into)
+    pub(super) fn read_data_bytes<'a>(
+        &'a self,
+        key: &'a CatalogObjectKey,
+        limit: u64,
+    ) -> BoxFuture<'a, Result<Bytes, LanceManifestError>> {
+        Box::pin(async move {
+            let path = Path::from(key.as_str());
+            let reference = self.data_reference(&path)?.ok_or(LanceManifestError::ReferenceMismatch {
+                reason: "auxiliary object has no validated manifest reference",
+            })?;
+            if reference.size > limit {
+                return Err(LanceManifestError::ReadLimitExceeded {
+                    length: reference.size,
+                    limit,
+                });
+            }
+            self.get_range(&path, 0..reference.size).await.map_err(Into::into)
+        })
     }
 
     fn data_reference(&self, path: &Path) -> Result<Option<TableCatalogObjectMetadata>, LanceManifestError> {
@@ -305,120 +323,123 @@ impl ManagedObjectStore {
         Ok(CatalogObjectKey::try_new(path.to_string())?)
     }
 
-    async fn get_data(
-        &self,
-        location: &Path,
+    fn get_data<'a>(
+        &'a self,
+        location: &'a Path,
         options: GetOptions,
         expected: TableCatalogObjectMetadata,
-    ) -> object_store_lance::Result<GetResult> {
-        let key = CatalogObjectKey::try_new(location.to_string()).map_err(|source| object_error(source.into()))?;
-        let range = options
-            .range
-            .as_ref()
-            .map_or(Ok(0..expected.size), |range| range.as_range(expected.size));
-        let has_body = range.as_ref().is_ok_and(|range| !range.is_empty());
-        let conditional = options.if_match.is_some()
-            || options.if_none_match.is_some()
-            || options.if_modified_since.is_some()
-            || options.if_unmodified_since.is_some();
-        // Empty and conditional responses can finish before a revision-bound range read checks the object.
-        let actual = if options.head || !has_body || conditional || expected.etag.is_none() {
-            self.access
-                .check(key.as_str(), ManagedObjectOperation::Head)
-                .map_err(|source| object_error(source.into()))?;
-            let actual = self.head_owned(&key).await.map_err(object_error)?;
-            if actual.body_revision != expected.body_revision || actual.size != expected.size || actual.etag != expected.etag {
-                return Err(object_error(LanceManifestError::ReferenceMismatch {
-                    reason: "Dataset object differs from its bound identity",
-                }));
-            }
-            actual
-        } else {
-            expected
-        };
-        let revision = require_revision(actual.body_revision).map_err(object_error)?;
-        let meta = object_meta(location, &actual).map_err(object_error)?;
-        options.check_preconditions(&meta)?;
-        if options
-            .version
-            .as_ref()
-            .is_some_and(|version| Some(version) != meta.version.as_ref())
-        {
-            return Err(object_store_lance::Error::Precondition {
-                path: location.to_string(),
-                source: "Dataset body revision differs".into(),
-            });
-        }
-        let range = range.map_err(|source| object_store_lance::Error::Generic {
-            store: "RustFS managed Lance objects",
-            source: Box::new(source),
-        })?;
-        let stream_end = if options.head { range.start } else { range.end };
-        let objects = self.objects.clone();
-        let access = self.access.clone();
-        let permits = self.read_permits.clone();
-        let expected_etag = actual.etag;
-        let control = self.control.get().cloned();
-        let io_owner = match &control {
-            Some(control) => Some(Arc::new(control.acquire_io().await.map_err(|error| object_error(error.into()))?)),
-            None => None,
-        };
-        let stream = stream::try_unfold(range.start, move |start| {
-            let objects = objects.clone();
-            let access = access.clone();
-            let permits = permits.clone();
-            let key = key.clone();
-            let expected_etag = expected_etag.clone();
-            let control = control.clone();
-            let io_owner = io_owner.clone();
-            async move {
-                if start >= stream_end {
-                    return Ok(None);
-                }
-                let end = start.saturating_add(DATA_READ_CHUNK_BYTES).min(stream_end);
-                access
-                    .check(key.as_str(), ManagedObjectOperation::Range)
+    ) -> BoxFuture<'a, object_store_lance::Result<GetResult>> {
+        Box::pin(async move {
+            let key = CatalogObjectKey::try_new(location.to_string()).map_err(|source| object_error(source.into()))?;
+            let range = options
+                .range
+                .as_ref()
+                .map_or(Ok(0..expected.size), |range| range.as_range(expected.size));
+            let has_body = range.as_ref().is_ok_and(|range| !range.is_empty());
+            let conditional = options.if_match.is_some()
+                || options.if_none_match.is_some()
+                || options.if_modified_since.is_some()
+                || options.if_unmodified_since.is_some();
+            // Empty and conditional responses can finish before a revision-bound range read checks the object.
+            let actual = if options.head || !has_body || conditional || expected.etag.is_none() {
+                self.access
+                    .check(key.as_str(), ManagedObjectOperation::Head)
                     .map_err(|source| object_error(source.into()))?;
-                let _permit = permits.acquire_owned().await.map_err(|source| {
-                    object_error(LanceManifestError::Storage {
-                        operation: "acquire Dataset read permit",
-                        source: Box::new(source),
-                    })
-                })?;
-                let reservation = control
-                    .as_ref()
-                    .map(|control| control.reserve_memory(end - start))
-                    .transpose()
-                    .map_err(|error| object_error(error.into()))?;
-                let object = tokio::spawn(async move {
-                    let _io_owner = io_owner;
-                    let object = objects.get(&access, &key, Some(start..end), Some(revision)).await?;
-                    Ok::<_, LanceManifestError>(BudgetedRead {
-                        object,
-                        _reservation: reservation,
-                    })
-                })
-                .await
-                .map_err(|error| object_error(owned_join_error(error)))?
-                .map_err(object_error)?;
-                if object.body_revision != Some(revision)
-                    || object.etag != expected_etag
-                    || object.data.len() as u64 != end - start
+                let actual = self.head_owned(&key).await.map_err(object_error)?;
+                if actual.body_revision != expected.body_revision || actual.size != expected.size || actual.etag != expected.etag
                 {
                     return Err(object_error(LanceManifestError::ReferenceMismatch {
-                        reason: "Dataset range differs from the bound identity or requested length",
+                        reason: "Dataset object differs from its bound identity",
                     }));
                 }
-                Ok(Some((object.into_bytes(), end)))
+                actual
+            } else {
+                expected
+            };
+            let revision = require_revision(actual.body_revision).map_err(object_error)?;
+            let meta = object_meta(location, &actual).map_err(object_error)?;
+            options.check_preconditions(&meta)?;
+            if options
+                .version
+                .as_ref()
+                .is_some_and(|version| Some(version) != meta.version.as_ref())
+            {
+                return Err(object_store_lance::Error::Precondition {
+                    path: location.to_string(),
+                    source: "Dataset body revision differs".into(),
+                });
             }
-        })
-        .boxed();
-        Ok(GetResult {
-            payload: GetResultPayload::Stream(stream),
-            meta,
-            range,
-            attributes: Attributes::default(),
-            extensions: Default::default(),
+            let range = range.map_err(|source| object_store_lance::Error::Generic {
+                store: "RustFS managed Lance objects",
+                source: Box::new(source),
+            })?;
+            let stream_end = if options.head { range.start } else { range.end };
+            let objects = self.objects.clone();
+            let access = self.access.clone();
+            let permits = self.read_permits.clone();
+            let expected_etag = actual.etag;
+            let control = self.control.get().cloned();
+            let io_owner = match &control {
+                Some(control) => Some(Arc::new(control.acquire_io().await.map_err(|error| object_error(error.into()))?)),
+                None => None,
+            };
+            let stream = stream::try_unfold(range.start, move |start| {
+                let objects = objects.clone();
+                let access = access.clone();
+                let permits = permits.clone();
+                let key = key.clone();
+                let expected_etag = expected_etag.clone();
+                let control = control.clone();
+                let io_owner = io_owner.clone();
+                async move {
+                    if start >= stream_end {
+                        return Ok(None);
+                    }
+                    let end = start.saturating_add(DATA_READ_CHUNK_BYTES).min(stream_end);
+                    access
+                        .check(key.as_str(), ManagedObjectOperation::Range)
+                        .map_err(|source| object_error(source.into()))?;
+                    let _permit = permits.acquire_owned().await.map_err(|source| {
+                        object_error(LanceManifestError::Storage {
+                            operation: "acquire Dataset read permit",
+                            source: Box::new(source),
+                        })
+                    })?;
+                    let reservation = control
+                        .as_ref()
+                        .map(|control| control.reserve_memory(end - start))
+                        .transpose()
+                        .map_err(|error| object_error(error.into()))?;
+                    let object = tokio::spawn(async move {
+                        let _io_owner = io_owner;
+                        let object = objects.get(&access, &key, Some(start..end), Some(revision)).await?;
+                        Ok::<_, LanceManifestError>(BudgetedRead {
+                            object,
+                            _reservation: reservation,
+                        })
+                    })
+                    .await
+                    .map_err(|error| object_error(owned_join_error(error)))?
+                    .map_err(object_error)?;
+                    if object.body_revision != Some(revision)
+                        || object.etag != expected_etag
+                        || object.data.len() as u64 != end - start
+                    {
+                        return Err(object_error(LanceManifestError::ReferenceMismatch {
+                            reason: "Dataset range differs from the bound identity or requested length",
+                        }));
+                    }
+                    Ok(Some((object.into_bytes(), end)))
+                }
+            })
+            .boxed();
+            Ok(GetResult {
+                payload: GetResultPayload::Stream(stream),
+                meta,
+                range,
+                attributes: Attributes::default(),
+                extensions: Default::default(),
+            })
         })
     }
 
@@ -463,134 +484,148 @@ impl ManagedObjectStore {
         Ok(())
     }
 
-    pub(super) async fn create_candidate(
-        &self,
-        key: &CatalogObjectKey,
+    pub(super) fn create_candidate<'a>(
+        &'a self,
+        key: &'a CatalogObjectKey,
         content: Bytes,
-    ) -> Result<CatalogMetadataRef, LanceManifestError> {
-        self.access.check(key.as_str(), ManagedObjectOperation::CreateOnly)?;
-        self.check_length(content.len() as u64)?;
-        let created = self.create_owned(key, content.clone()).await?;
-        let revision = require_revision(created.body_revision)?;
-        if created.size != content.len() as u64 {
-            return Err(LanceManifestError::LengthMismatch {
-                expected: content.len() as u64,
-                actual: created.size,
-            });
-        }
-        let _permit = self
-            .read_permits
-            .acquire()
-            .await
-            .map_err(|source| LanceManifestError::Storage {
-                operation: "acquire manifest read permit",
-                source: Box::new(source),
-            })?;
-        self.access.check(key.as_str(), ManagedObjectOperation::Get)?;
-        let object = self.read_owned(key, None, revision, content.len() as u64).await?;
-        if object.body_revision != Some(revision) || object.data.as_slice() != content.as_ref() {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "candidate readback differs from its create-only result",
-            });
-        }
-        let reference = CatalogMetadataRef::from_read(key.clone(), &object)?;
-        self.bind_reference(&reference)?;
-        Ok(reference)
-    }
-
-    pub(super) async fn prepare_candidate(
-        &self,
-        key: &CatalogObjectKey,
-        content: Bytes,
-    ) -> Result<CatalogMetadataRef, LanceManifestError> {
-        self.access.check(key.as_str(), ManagedObjectOperation::CreateOnly)?;
-        self.check_length(content.len() as u64)?;
-        if let Some(reference) = self.registered_reference(&Path::from(key.as_str()))? {
-            let object = self.read_exact(&reference).await?;
-            if object.data.as_slice() != content.as_ref() {
-                return Err(LanceManifestError::CandidateAlreadyExists {
-                    key: key.as_str().to_string(),
+    ) -> BoxFuture<'a, Result<CatalogMetadataRef, LanceManifestError>> {
+        Box::pin(async move {
+            self.access.check(key.as_str(), ManagedObjectOperation::CreateOnly)?;
+            self.check_length(content.len() as u64)?;
+            let created = self.create_owned(key, content.clone()).await?;
+            let revision = require_revision(created.body_revision)?;
+            if created.size != content.len() as u64 {
+                return Err(LanceManifestError::LengthMismatch {
+                    expected: content.len() as u64,
+                    actual: created.size,
                 });
             }
-            return Ok(reference);
-        }
-        match self.create_candidate(key, content.clone()).await {
-            Ok(reference) => Ok(reference),
-            Err(LanceManifestError::CandidateAlreadyExists { .. }) => self.read_existing_candidate(key, &content).await,
-            Err(error) => Err(error),
-        }
+            let _permit = self
+                .read_permits
+                .acquire()
+                .await
+                .map_err(|source| LanceManifestError::Storage {
+                    operation: "acquire manifest read permit",
+                    source: Box::new(source),
+                })?;
+            self.access.check(key.as_str(), ManagedObjectOperation::Get)?;
+            let object = self.read_owned(key, None, revision, content.len() as u64).await?;
+            if object.body_revision != Some(revision) || object.data.as_slice() != content.as_ref() {
+                return Err(LanceManifestError::ReferenceMismatch {
+                    reason: "candidate readback differs from its create-only result",
+                });
+            }
+            let reference = CatalogMetadataRef::from_read(key.clone(), &object)?;
+            self.bind_reference(&reference)?;
+            Ok(reference)
+        })
     }
 
-    async fn read_existing_candidate(
-        &self,
-        key: &CatalogObjectKey,
-        content: &Bytes,
-    ) -> Result<CatalogMetadataRef, LanceManifestError> {
-        self.access.check(key.as_str(), ManagedObjectOperation::Head)?;
-        self.access.check(key.as_str(), ManagedObjectOperation::Get)?;
-        self.check_length(content.len() as u64)?;
-        let _permit = self
-            .read_permits
-            .acquire()
-            .await
-            .map_err(|source| LanceManifestError::Storage {
-                operation: "acquire candidate reconciliation permit",
-                source: Box::new(source),
-            })?;
-        let metadata = self.head_owned(key).await?;
-        if metadata.size != content.len() as u64 {
-            return Err(LanceManifestError::LengthMismatch {
-                expected: content.len() as u64,
-                actual: metadata.size,
-            });
-        }
-        let revision = require_revision(metadata.body_revision)?;
-        let object = self.read_owned(key, None, revision, content.len() as u64).await?;
-        if object.body_revision != Some(revision) || object.data.as_slice() != content.as_ref() || object.etag != metadata.etag {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "existing candidate differs from the exact attempted content",
-            });
-        }
-        let reference = CatalogMetadataRef::from_read(key.clone(), &object)?;
-        self.bind_reference(&reference)?;
-        Ok(reference)
+    pub(super) fn prepare_candidate<'a>(
+        &'a self,
+        key: &'a CatalogObjectKey,
+        content: Bytes,
+    ) -> BoxFuture<'a, Result<CatalogMetadataRef, LanceManifestError>> {
+        Box::pin(async move {
+            self.access.check(key.as_str(), ManagedObjectOperation::CreateOnly)?;
+            self.check_length(content.len() as u64)?;
+            if let Some(reference) = self.registered_reference(&Path::from(key.as_str()))? {
+                let object = self.read_exact(&reference).await?;
+                if object.data.as_slice() != content.as_ref() {
+                    return Err(LanceManifestError::CandidateAlreadyExists {
+                        key: key.as_str().to_string(),
+                    });
+                }
+                return Ok(reference);
+            }
+            match self.create_candidate(key, content.clone()).await {
+                Ok(reference) => Ok(reference),
+                Err(LanceManifestError::CandidateAlreadyExists { .. }) => self.read_existing_candidate(key, &content).await,
+                Err(error) => Err(error),
+            }
+        })
     }
 
-    pub(super) async fn read_exact(&self, reference: &CatalogMetadataRef) -> Result<BudgetedRead, LanceManifestError> {
-        self.bind_reference(reference)?;
-        let _permit = self
-            .read_permits
-            .acquire()
-            .await
-            .map_err(|source| LanceManifestError::Storage {
-                operation: "acquire manifest read permit",
-                source: Box::new(source),
-            })?;
-        self.access
-            .check(reference.object_key().as_str(), ManagedObjectOperation::Head)?;
-        let metadata = self.head_owned(reference.object_key()).await?;
-        check_metadata(reference, &metadata)?;
-        self.check_length(metadata.size)?;
-        let revision = require_revision(reference.body_revision().map(|value| value.as_uuid()))?;
-        let object = self
-            .read_owned(reference.object_key(), None, revision, reference.content_length())
-            .await?;
-        let actual = CatalogMetadataRef::from_read(reference.object_key().clone(), &object)?;
-        if actual.content_length() != reference.content_length() {
-            return Err(LanceManifestError::LengthMismatch {
-                expected: reference.content_length(),
-                actual: actual.content_length(),
-            });
-        }
-        if actual.content_sha256() != reference.content_sha256() {
-            return Err(LanceManifestError::DigestMismatch);
-        }
-        if actual.body_revision() != reference.body_revision() || actual.etag() != reference.etag() {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "body revision or ETag differs from the committed reference",
-            });
-        }
-        Ok(object)
+    fn read_existing_candidate<'a>(
+        &'a self,
+        key: &'a CatalogObjectKey,
+        content: &'a Bytes,
+    ) -> BoxFuture<'a, Result<CatalogMetadataRef, LanceManifestError>> {
+        Box::pin(async move {
+            self.access.check(key.as_str(), ManagedObjectOperation::Head)?;
+            self.access.check(key.as_str(), ManagedObjectOperation::Get)?;
+            self.check_length(content.len() as u64)?;
+            let _permit = self
+                .read_permits
+                .acquire()
+                .await
+                .map_err(|source| LanceManifestError::Storage {
+                    operation: "acquire candidate reconciliation permit",
+                    source: Box::new(source),
+                })?;
+            let metadata = self.head_owned(key).await?;
+            if metadata.size != content.len() as u64 {
+                return Err(LanceManifestError::LengthMismatch {
+                    expected: content.len() as u64,
+                    actual: metadata.size,
+                });
+            }
+            let revision = require_revision(metadata.body_revision)?;
+            let object = self.read_owned(key, None, revision, content.len() as u64).await?;
+            if object.body_revision != Some(revision)
+                || object.data.as_slice() != content.as_ref()
+                || object.etag != metadata.etag
+            {
+                return Err(LanceManifestError::ReferenceMismatch {
+                    reason: "existing candidate differs from the exact attempted content",
+                });
+            }
+            let reference = CatalogMetadataRef::from_read(key.clone(), &object)?;
+            self.bind_reference(&reference)?;
+            Ok(reference)
+        })
+    }
+
+    pub(super) fn read_exact<'a>(
+        &'a self,
+        reference: &'a CatalogMetadataRef,
+    ) -> BoxFuture<'a, Result<BudgetedRead, LanceManifestError>> {
+        Box::pin(async move {
+            self.bind_reference(reference)?;
+            let _permit = self
+                .read_permits
+                .acquire()
+                .await
+                .map_err(|source| LanceManifestError::Storage {
+                    operation: "acquire manifest read permit",
+                    source: Box::new(source),
+                })?;
+            self.access
+                .check(reference.object_key().as_str(), ManagedObjectOperation::Head)?;
+            let metadata = self.head_owned(reference.object_key()).await?;
+            check_metadata(reference, &metadata)?;
+            self.check_length(metadata.size)?;
+            let revision = require_revision(reference.body_revision().map(|value| value.as_uuid()))?;
+            let object = self
+                .read_owned(reference.object_key(), None, revision, reference.content_length())
+                .await?;
+            let actual = CatalogMetadataRef::from_read(reference.object_key().clone(), &object)?;
+            if actual.content_length() != reference.content_length() {
+                return Err(LanceManifestError::LengthMismatch {
+                    expected: reference.content_length(),
+                    actual: actual.content_length(),
+                });
+            }
+            if actual.content_sha256() != reference.content_sha256() {
+                return Err(LanceManifestError::DigestMismatch);
+            }
+            if actual.body_revision() != reference.body_revision() || actual.etag() != reference.etag() {
+                return Err(LanceManifestError::ReferenceMismatch {
+                    reason: "body revision or ETag differs from the committed reference",
+                });
+            }
+            Ok(object)
+        })
     }
 
     fn reference(&self, location: &Path) -> Result<CatalogMetadataRef, LanceManifestError> {
@@ -646,14 +681,19 @@ struct MultipartCleanupError {
     abort: object_store_lance::Error,
 }
 
-async fn abort_failed_upload(upload: &mut dyn MultipartUpload, primary: object_store_lance::Error) -> object_store_lance::Error {
-    match upload.abort().await {
-        Ok(()) => primary,
-        Err(abort) => object_store_lance::Error::Generic {
-            store: "RustFS managed Lance objects",
-            source: Box::new(MultipartCleanupError { primary, abort }),
-        },
-    }
+fn abort_failed_upload<'a>(
+    upload: &'a mut dyn MultipartUpload,
+    primary: object_store_lance::Error,
+) -> BoxFuture<'a, object_store_lance::Error> {
+    Box::pin(async move {
+        match upload.abort().await {
+            Ok(()) => primary,
+            Err(abort) => object_store_lance::Error::Generic {
+                store: "RustFS managed Lance objects",
+                source: Box::new(MultipartCleanupError { primary, abort }),
+            },
+        }
+    })
 }
 
 struct DatasetMultipart {
@@ -1232,22 +1272,24 @@ impl ManagedObjectStore {
         )?)
     }
 
-    pub(super) async fn discover_exact_candidate(
-        &self,
-        key: &CatalogObjectKey,
-    ) -> Result<Option<CatalogMetadataRef>, LanceManifestError> {
-        let metadata = match self.head_owned(key).await {
-            Ok(metadata) => metadata,
-            Err(LanceManifestError::ObjectNotFound { .. }) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        self.check_length(metadata.size)?;
-        let object = self
-            .read_owned(key, None, require_revision(metadata.body_revision)?, metadata.size)
-            .await?;
-        let reference = CatalogMetadataRef::from_read(key.clone(), &object)?;
-        check_metadata(&reference, &metadata)?;
-        self.bind_reference(&reference)?;
-        Ok(Some(reference))
+    pub(super) fn discover_exact_candidate<'a>(
+        &'a self,
+        key: &'a CatalogObjectKey,
+    ) -> BoxFuture<'a, Result<Option<CatalogMetadataRef>, LanceManifestError>> {
+        Box::pin(async move {
+            let metadata = match self.head_owned(key).await {
+                Ok(metadata) => metadata,
+                Err(LanceManifestError::ObjectNotFound { .. }) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            self.check_length(metadata.size)?;
+            let object = self
+                .read_owned(key, None, require_revision(metadata.body_revision)?, metadata.size)
+                .await?;
+            let reference = CatalogMetadataRef::from_read(key.clone(), &object)?;
+            check_metadata(&reference, &metadata)?;
+            self.bind_reference(&reference)?;
+            Ok(Some(reference))
+        })
     }
 }

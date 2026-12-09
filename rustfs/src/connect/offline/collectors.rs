@@ -186,29 +186,31 @@ pub struct OfflineDiagnostics {
 
 /// Collect all and only the Q07 offline L0/L1 fields after acquiring the
 /// stopped-runtime inventory lock.
-pub async fn collect_offline_diagnostics(
-    state_root: &Path,
-    cancel: &CancellationToken,
-) -> Result<OfflineDiagnostics, CollectorError> {
-    if cancel.is_cancelled() {
-        return Err(CollectorError::Cancelled);
-    }
-    let store = InventoryStateStore::from_state_root(state_root)?;
-    let _lock = store.try_runtime_lock()?;
-    let persisted = store.read_latest(chrono::Utc::now())?;
-    let system = collect_host_environment(COLLECT_TIMEOUT, cancel).await?;
+pub fn collect_offline_diagnostics<'a>(
+    state_root: &'a Path,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<OfflineDiagnostics, CollectorError>> {
+    Box::pin(async move {
+        if cancel.is_cancelled() {
+            return Err(CollectorError::Cancelled);
+        }
+        let store = InventoryStateStore::from_state_root(state_root)?;
+        let _lock = store.try_runtime_lock()?;
+        let persisted = store.read_latest(chrono::Utc::now())?;
+        let system = collect_host_environment(COLLECT_TIMEOUT, cancel).await?;
 
-    let mut entries = Vec::with_capacity(COLLECTORS.len());
-    for collector in COLLECTORS {
-        entries.push(ManifestEntry::from_value(
-            collector,
-            collector.value(&persisted.snapshot, &system),
-            cancel,
-        )?);
-    }
-    Ok(OfflineDiagnostics {
-        entries,
-        inventory_captured_at: persisted.captured_at,
-        inventory_age: persisted.age,
+        let mut entries = Vec::with_capacity(COLLECTORS.len());
+        for collector in COLLECTORS {
+            entries.push(ManifestEntry::from_value(
+                collector,
+                collector.value(&persisted.snapshot, &system),
+                cancel,
+            )?);
+        }
+        Ok(OfflineDiagnostics {
+            entries,
+            inventory_captured_at: persisted.captured_at,
+            inventory_age: persisted.age,
+        })
     })
 }

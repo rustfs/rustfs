@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::super::*;
+use futures::future::BoxFuture;
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::time::Duration as StdDuration;
@@ -68,172 +69,178 @@ impl<B: TableCatalogObjectBackend> PeriodicMaintenanceScheduler<B> {
         }
     }
 
-    pub(crate) async fn run_pass(
-        &mut self,
-        cancellation: &CancellationToken,
+    pub(crate) fn run_pass<'a>(
+        &'a mut self,
+        cancellation: &'a CancellationToken,
         admission_deadline: Instant,
-    ) -> TableCatalogStoreResult<()> {
-        if self.buckets.is_empty() {
-            return Ok(());
-        }
-        let mut visited = BTreeSet::new();
-        let mut unavailable_buckets = BTreeSet::new();
-        let mut reaped_buckets = BTreeSet::new();
-        let mut first_error = None;
-        for _ in 0..PERIODIC_MAINTENANCE_DISCOVERY_STEPS_PER_PASS {
-            if !admission_open(cancellation, admission_deadline) || visited.len() == PERIODIC_MAINTENANCE_TABLES_PER_PASS {
-                break;
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            if self.buckets.is_empty() {
+                return Ok(());
             }
-            let bucket_index = self.next_bucket;
-            self.next_bucket = (bucket_index + 1) % self.buckets.len();
-            if unavailable_buckets.contains(&bucket_index) {
-                continue;
-            }
-            let table = match self
-                .discover_next_table(bucket_index, &mut reaped_buckets, &mut first_error, cancellation, admission_deadline)
-                .await
-            {
-                Ok(Some(table)) => table,
-                Ok(None) => continue,
-                Err(error) => {
-                    if matches!(&error, TableCatalogStoreError::NotFound(_)) {
-                        // A namespace removed between pages must not pin this bucket's cursor forever.
-                        self.buckets[bucket_index].reset();
-                    }
-                    unavailable_buckets.insert(bucket_index);
-                    first_error.get_or_insert(error);
+            let mut visited = BTreeSet::new();
+            let mut unavailable_buckets = BTreeSet::new();
+            let mut reaped_buckets = BTreeSet::new();
+            let mut first_error = None;
+            for _ in 0..PERIODIC_MAINTENANCE_DISCOVERY_STEPS_PER_PASS {
+                if !admission_open(cancellation, admission_deadline) || visited.len() == PERIODIC_MAINTENANCE_TABLES_PER_PASS {
+                    break;
+                }
+                let bucket_index = self.next_bucket;
+                self.next_bucket = (bucket_index + 1) % self.buckets.len();
+                if unavailable_buckets.contains(&bucket_index) {
                     continue;
                 }
-            };
-            if !visited.insert((table.table_bucket.clone(), table.table_id.clone())) {
-                continue;
+                let table = match self
+                    .discover_next_table(bucket_index, &mut reaped_buckets, &mut first_error, cancellation, admission_deadline)
+                    .await
+                {
+                    Ok(Some(table)) => table,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        if matches!(&error, TableCatalogStoreError::NotFound(_)) {
+                            // A namespace removed between pages must not pin this bucket's cursor forever.
+                            self.buckets[bucket_index].reset();
+                        }
+                        unavailable_buckets.insert(bucket_index);
+                        first_error.get_or_insert(error);
+                        continue;
+                    }
+                };
+                if !visited.insert((table.table_bucket.clone(), table.table_id.clone())) {
+                    continue;
+                }
+                if let Err(error) = self.queue_if_eligible(&table, cancellation, admission_deadline).await {
+                    // A removed/renamed table or one unhealthy bucket must not starve other buckets.
+                    first_error.get_or_insert(error);
+                }
             }
-            if let Err(error) = self.queue_if_eligible(&table, cancellation, admission_deadline).await {
-                // A removed/renamed table or one unhealthy bucket must not starve other buckets.
-                first_error.get_or_insert(error);
+            match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
             }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        })
     }
 
-    async fn discover_next_table(
-        &mut self,
+    fn discover_next_table<'a>(
+        &'a mut self,
         bucket_index: usize,
-        reaped_buckets: &mut BTreeSet<usize>,
-        first_error: &mut Option<TableCatalogStoreError>,
-        cancellation: &CancellationToken,
+        reaped_buckets: &'a mut BTreeSet<usize>,
+        first_error: &'a mut Option<TableCatalogStoreError>,
+        cancellation: &'a CancellationToken,
         admission_deadline: Instant,
-    ) -> TableCatalogStoreResult<Option<TableEntry>> {
-        let cursor = &mut self.buckets[bucket_index];
-        if !admission_open(cancellation, admission_deadline) {
-            return Ok(None);
-        }
-        if self
-            .store
-            .get_table_bucket(&cursor.bucket)
-            .await?
-            .is_none_or(|bucket| bucket.state != TableCatalogEntryState::Active)
-        {
-            cursor.reset();
-            return Ok(None);
-        }
-        if reaped_buckets.insert(bucket_index)
-            && admission_open(cancellation, admission_deadline)
-            && let Err(error) = self
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<TableEntry>>> {
+        Box::pin(async move {
+            let cursor = &mut self.buckets[bucket_index];
+            if !admission_open(cancellation, admission_deadline) {
+                return Ok(None);
+            }
+            if self
                 .store
-                .reap_expired_rest_idempotency_receipts(
-                    &cursor.bucket,
-                    OffsetDateTime::now_utc().unix_timestamp(),
-                    PERIODIC_REST_IDEMPOTENCY_REAP_PER_BUCKET,
-                )
-                .await
-        {
-            first_error.get_or_insert(error);
-        }
-        if cursor.namespace.is_none() {
+                .get_table_bucket(&cursor.bucket)
+                .await?
+                .is_none_or(|bucket| bucket.state != TableCatalogEntryState::Active)
+            {
+                cursor.reset();
+                return Ok(None);
+            }
+            if reaped_buckets.insert(bucket_index)
+                && admission_open(cancellation, admission_deadline)
+                && let Err(error) = self
+                    .store
+                    .reap_expired_rest_idempotency_receipts(
+                        &cursor.bucket,
+                        OffsetDateTime::now_utc().unix_timestamp(),
+                        PERIODIC_REST_IDEMPOTENCY_REAP_PER_BUCKET,
+                    )
+                    .await
+            {
+                first_error.get_or_insert(error);
+            }
+            if cursor.namespace.is_none() {
+                if !admission_open(cancellation, admission_deadline) {
+                    return Ok(None);
+                }
+                let page = self
+                    .store
+                    .list_namespaces_page(&cursor.bucket, cursor.namespace_cursor.as_deref(), NonZeroUsize::MIN)
+                    .await?;
+                cursor.namespace_cursor = page.next_cursor;
+                cursor.namespace = page.entries.into_iter().next().map(|namespace| namespace.namespace);
+                cursor.table_cursor = None;
+            }
+            let Some(namespace) = cursor.namespace.as_deref() else {
+                return Ok(None);
+            };
             if !admission_open(cancellation, admission_deadline) {
                 return Ok(None);
             }
             let page = self
                 .store
-                .list_namespaces_page(&cursor.bucket, cursor.namespace_cursor.as_deref(), NonZeroUsize::MIN)
+                .list_tables_page(&cursor.bucket, namespace, cursor.table_cursor.as_deref(), NonZeroUsize::MIN)
                 .await?;
-            cursor.namespace_cursor = page.next_cursor;
-            cursor.namespace = page.entries.into_iter().next().map(|namespace| namespace.namespace);
-            cursor.table_cursor = None;
-        }
-        let Some(namespace) = cursor.namespace.as_deref() else {
-            return Ok(None);
-        };
-        if !admission_open(cancellation, admission_deadline) {
-            return Ok(None);
-        }
-        let page = self
-            .store
-            .list_tables_page(&cursor.bucket, namespace, cursor.table_cursor.as_deref(), NonZeroUsize::MIN)
-            .await?;
-        cursor.table_cursor = page.next_cursor;
-        if cursor.table_cursor.is_none() {
-            cursor.namespace = None;
-        }
-        // Object-backed discovery can return an empty page with a continuation.
-        Ok(page.entries.into_iter().next())
+            cursor.table_cursor = page.next_cursor;
+            if cursor.table_cursor.is_none() {
+                cursor.namespace = None;
+            }
+            // Object-backed discovery can return an empty page with a continuation.
+            Ok(page.entries.into_iter().next())
+        })
     }
 
-    async fn queue_if_eligible(
-        &self,
-        table: &TableEntry,
-        cancellation: &CancellationToken,
+    fn queue_if_eligible<'a>(
+        &'a self,
+        table: &'a TableEntry,
+        cancellation: &'a CancellationToken,
         admission_deadline: Instant,
-    ) -> TableCatalogStoreResult<()> {
-        if !admission_open(cancellation, admission_deadline) {
-            return Ok(());
-        }
-        let scheduler = self
-            .store
-            .get_table_maintenance_scheduler_report(&table.table_bucket, &table.namespace, &table.table)
-            .await?;
-        if scheduler.table_id != table.table_id {
-            return Err(TableCatalogStoreError::Conflict(
-                "table identity changed during periodic maintenance discovery".to_string(),
-            ));
-        }
-        if !scheduler.background_enabled || scheduler.worker_paused || scheduler.quarantine.active {
-            return Ok(());
-        }
-        if let Some(current) = scheduler.current_job.as_ref() {
-            if current.status != TableMetadataMaintenanceJobStatus::Successful {
-                // Periodic admission never renews an abandoned queue or resets a failed job's retry budget.
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            if !admission_open(cancellation, admission_deadline) {
                 return Ok(());
             }
-            let finished_at = current
-                .finished_at
-                .as_deref()
-                .and_then(|timestamp| OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339).ok())
-                .ok_or_else(|| {
-                    TableCatalogStoreError::Invalid(
-                        "periodic maintenance requires a valid successful job completion timestamp".to_string(),
-                    )
+            let scheduler = self
+                .store
+                .get_table_maintenance_scheduler_report(&table.table_bucket, &table.namespace, &table.table)
+                .await?;
+            if scheduler.table_id != table.table_id {
+                return Err(TableCatalogStoreError::Conflict(
+                    "table identity changed during periodic maintenance discovery".to_string(),
+                ));
+            }
+            if !scheduler.background_enabled || scheduler.worker_paused || scheduler.quarantine.active {
+                return Ok(());
+            }
+            if let Some(current) = scheduler.current_job.as_ref() {
+                if current.status != TableMetadataMaintenanceJobStatus::Successful {
+                    // Periodic admission never renews an abandoned queue or resets a failed job's retry budget.
+                    return Ok(());
+                }
+                let finished_at = current
+                    .finished_at
+                    .as_deref()
+                    .and_then(|timestamp| OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339).ok())
+                    .ok_or_else(|| {
+                        TableCatalogStoreError::Invalid(
+                            "periodic maintenance requires a valid successful job completion timestamp".to_string(),
+                        )
+                    })?;
+                let interval = time::Duration::try_from(self.interval)
+                    .map_err(|_| TableCatalogStoreError::Invalid("periodic maintenance interval is out of range".to_string()))?;
+                let next_admission = finished_at.checked_add(interval).ok_or_else(|| {
+                    TableCatalogStoreError::Invalid("periodic maintenance completion timestamp is out of range".to_string())
                 })?;
-            let interval = time::Duration::try_from(self.interval)
-                .map_err(|_| TableCatalogStoreError::Invalid("periodic maintenance interval is out of range".to_string()))?;
-            let next_admission = finished_at.checked_add(interval).ok_or_else(|| {
-                TableCatalogStoreError::Invalid("periodic maintenance completion timestamp is out of range".to_string())
-            })?;
-            if OffsetDateTime::now_utc() < next_admission {
+                if OffsetDateTime::now_utc() < next_admission {
+                    return Ok(());
+                }
+            }
+            if !admission_open(cancellation, admission_deadline) {
                 return Ok(());
             }
-        }
-        if !admission_open(cancellation, admission_deadline) {
-            return Ok(());
-        }
-        self.store
-            .queue_periodic_table_maintenance(table, self.scheduler_id.clone(), scheduler.current_job.as_ref())
-            .await?;
-        Ok(())
+            self.store
+                .queue_periodic_table_maintenance(table, self.scheduler_id.clone(), scheduler.current_job.as_ref())
+                .await?;
+            Ok(())
+        })
     }
 }
 
@@ -1561,395 +1568,409 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
         Ok(())
     }
 
-    pub(crate) async fn run_pass(
-        &mut self,
-        cancellation: &CancellationToken,
+    pub(crate) fn run_pass<'a>(
+        &'a mut self,
+        cancellation: &'a CancellationToken,
         deadline: Instant,
-    ) -> TableCatalogStoreResult<VectorMaintenancePassReport> {
-        #[cfg(test)]
-        {
-            self.observation_started = true;
-        }
-        let mut report = VectorMaintenancePassReport::default();
-        self.collect_ready(&mut report);
-        let budget = VectorMaintenanceDiscoveryBudget::new(cancellation.clone(), deadline, self.config.discovery_calls_per_pass);
-        if budget.stopped() {
-            return Ok(report);
-        }
-        self.source.check_admission(&self.identity).await?;
-        if budget.stopped() {
-            return Ok(report);
-        }
-        let page = self
-            .source
-            .next_targets(self.cursor.as_ref(), self.config.resources_per_pass, &budget)
-            .await?;
-        if page
-            .targets
-            .len()
-            .checked_add(page.failures.len())
-            .is_none_or(|count| count > self.config.resources_per_pass.get())
-            || page
-                .next_cursor
-                .as_ref()
-                .is_some_and(|cursor| cursor.active_buckets.len() > 32 || cursor.next_bucket > cursor.active_buckets.len())
-        {
-            return Err(TableCatalogStoreError::Invalid(
-                "Vector maintenance discovery exceeded its page bounds".into(),
-            ));
-        }
-        for failure in page.failures {
-            if failure.bucket.kind() != BucketKind::Vector {
+    ) -> BoxFuture<'a, TableCatalogStoreResult<VectorMaintenancePassReport>> {
+        Box::pin(async move {
+            #[cfg(test)]
+            {
+                self.observation_started = true;
+            }
+            let mut report = VectorMaintenancePassReport::default();
+            self.collect_ready(&mut report);
+            let budget =
+                VectorMaintenanceDiscoveryBudget::new(cancellation.clone(), deadline, self.config.discovery_calls_per_pass);
+            if budget.stopped() {
+                return Ok(report);
+            }
+            self.source.check_admission(&self.identity).await?;
+            if budget.stopped() {
+                return Ok(report);
+            }
+            let page = self
+                .source
+                .next_targets(self.cursor.as_ref(), self.config.resources_per_pass, &budget)
+                .await?;
+            if page
+                .targets
+                .len()
+                .checked_add(page.failures.len())
+                .is_none_or(|count| count > self.config.resources_per_pass.get())
+                || page
+                    .next_cursor
+                    .as_ref()
+                    .is_some_and(|cursor| cursor.active_buckets.len() > 32 || cursor.next_bucket > cursor.active_buckets.len())
+            {
                 return Err(TableCatalogStoreError::Invalid(
-                    "maintenance discovery failure belongs to another bucket scope".into(),
+                    "Vector maintenance discovery exceeded its page bounds".into(),
                 ));
             }
-            report.failed = report.failed.saturating_add(1);
-            report.first_error.get_or_insert(failure.category);
-        }
-        let mut complete_page = true;
-        let mut visited = Vec::with_capacity(self.config.resources_per_pass.get());
-        for target in page.targets {
-            if budget.stopped() {
-                complete_page = false;
-                break;
-            }
-            let resource = match &target {
-                VectorMaintenanceTarget::ExistingJob { resource, .. }
-                | VectorMaintenanceTarget::InspectRetirementRecovery { resource, .. }
-                | VectorMaintenanceTarget::Preparation { resource, .. }
-                | VectorMaintenanceTarget::PrepareRecovery { resource, .. }
-                | VectorMaintenanceTarget::PrepareGc { resource, .. } => resource,
-                VectorMaintenanceTarget::NewJob(spec) => &spec.resource,
-            };
-            let identity = resource.identity()?;
-            if visited.contains(&identity) {
-                return Err(TableCatalogStoreError::Invalid("duplicate resource in maintenance discovery page".into()));
-            }
-            visited.push(identity);
-            report.discovered = report.discovered.saturating_add(1);
-            match self.prepare_target(target, &budget).await {
-                Ok(Some(target)) => match self.queue.push(target) {
-                    Ok(true) => report.queued = report.queued.saturating_add(1),
-                    Ok(false) => report.skipped = report.skipped.saturating_add(1),
-                    Err(_) => {
-                        complete_page = false;
-                        report.skipped = report.skipped.saturating_add(1);
-                    }
-                },
-                Ok(None) => {
-                    report.skipped = report.skipped.saturating_add(1);
-                    if budget.stopped() {
-                        complete_page = false;
-                    }
-                }
-                Err(error) => {
-                    let category = prepare_target_failure_code(&error);
-                    tracing::warn!(
-                        error = %error,
-                        category = ?category,
-                        "Vector maintenance target preparation failed"
-                    );
-                    report.failed = report.failed.saturating_add(1);
-                    report.first_error.get_or_insert(category);
-                }
-            }
-        }
-        if complete_page {
-            let mut next_cursor = page.next_cursor;
-            if let Some(cursor) = &mut next_cursor {
-                let bytes = vector_discovery_cursor_bytes(cursor)?;
-                cursor.memory_owner = Some(self.budgets.try_reserve_memory(bytes).map_err(|_| {
-                    TableCatalogStoreError::Unavailable("Vector maintenance cursor memory is unavailable".into())
-                })?);
-            }
-            self.cursor = next_cursor;
-        }
-        if admission_open(cancellation, deadline) {
-            report.started = self.start_ready(cancellation).await?;
-        }
-        Ok(report)
-    }
-
-    async fn prepare_target(
-        &self,
-        target: VectorMaintenanceTarget,
-        budget: &VectorMaintenanceDiscoveryBudget,
-    ) -> TableCatalogStoreResult<Option<VectorMaintenanceQueuedTarget>> {
-        let (resource, job_id, spec) = match target {
-            VectorMaintenanceTarget::InspectRetirementRecovery {
-                resource,
-                job_id,
-                expected_revision,
-            } => {
-                resource.validate()?;
-                if job_id.is_nil() || expected_revision.is_nil() {
-                    return Err(TableCatalogStoreError::Invalid("invalid retirement inspection identity".into()));
-                }
-                return Ok(Some(VectorMaintenanceQueuedTarget {
-                    resource,
-                    action: VectorMaintenanceQueuedAction::InspectRetirementRecovery {
-                        job_id,
-                        expected_revision,
-                    },
-                }));
-            }
-            VectorMaintenanceTarget::PrepareRecovery {
-                resource,
-                kind,
-                expected_source,
-            } => {
-                resource.validate()?;
-                expected_source.validate()?;
-                if !matches!(
-                    kind,
-                    VectorMaintenanceKind::CommitRecovery
-                        | VectorMaintenanceKind::CreateRecovery
-                        | VectorMaintenanceKind::DeleteRecovery
-                ) {
-                    return Err(TableCatalogStoreError::Invalid("invalid maintenance recovery preparation kind".into()));
-                }
-                return Ok(Some(VectorMaintenanceQueuedTarget {
-                    resource,
-                    action: VectorMaintenanceQueuedAction::PrepareRecovery { kind, expected_source },
-                }));
-            }
-            VectorMaintenanceTarget::PrepareGc {
-                resource,
-                kind,
-                expected_head,
-            } => {
-                resource.validate()?;
-                expected_head.validate()?;
-                if !matches!(kind, VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc) {
-                    return Err(TableCatalogStoreError::Invalid("invalid maintenance GC preparation kind".into()));
-                }
-                return Ok(Some(VectorMaintenanceQueuedTarget {
-                    resource,
-                    action: VectorMaintenanceQueuedAction::PrepareGc { kind, expected_head },
-                }));
-            }
-            VectorMaintenanceTarget::Preparation {
-                resource,
-                kind,
-                expected,
-            } => {
-                resource.validate()?;
-                let _: CatalogMetadataRef = (&expected).try_into()?;
-                return Ok(Some(VectorMaintenanceQueuedTarget {
-                    resource,
-                    action: VectorMaintenanceQueuedAction::Preparation { kind, expected },
-                }));
-            }
-            VectorMaintenanceTarget::ExistingJob { resource, job_id } => (resource, job_id, None),
-            VectorMaintenanceTarget::NewJob(spec) => {
-                spec.validate()?;
-                if spec.execution_identity != self.identity || spec.policy != self.policy {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "maintenance plan differs from the installed identity or policy".into(),
+            for failure in page.failures {
+                if failure.bucket.kind() != BucketKind::Vector {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "maintenance discovery failure belongs to another bucket scope".into(),
                     ));
                 }
-                let spec = VectorMaintenanceJobSpec::from_semantic(*spec)?;
-                (spec.resource().clone(), spec.job_id(), Some(spec))
+                report.failed = report.failed.saturating_add(1);
+                report.first_error.get_or_insert(failure.category);
             }
-        };
-        if !budget.try_start_call() {
-            return Ok(None);
-        }
-        let store = ObjectTableCatalogStore::for_vector_scope(self.backend.clone(), resource.bucket().to_handle()?).await?;
-        let snapshot = if let Some(spec) = spec {
-            self.source.check_admission(&self.identity).await?;
-            if !budget.try_start_call() {
-                return Ok(None);
+            let mut complete_page = true;
+            let mut visited = Vec::with_capacity(self.config.resources_per_pass.get());
+            for target in page.targets {
+                if budget.stopped() {
+                    complete_page = false;
+                    break;
+                }
+                let resource = match &target {
+                    VectorMaintenanceTarget::ExistingJob { resource, .. }
+                    | VectorMaintenanceTarget::InspectRetirementRecovery { resource, .. }
+                    | VectorMaintenanceTarget::Preparation { resource, .. }
+                    | VectorMaintenanceTarget::PrepareRecovery { resource, .. }
+                    | VectorMaintenanceTarget::PrepareGc { resource, .. } => resource,
+                    VectorMaintenanceTarget::NewJob(spec) => &spec.resource,
+                };
+                let identity = resource.identity()?;
+                if visited.contains(&identity) {
+                    return Err(TableCatalogStoreError::Invalid("duplicate resource in maintenance discovery page".into()));
+                }
+                visited.push(identity);
+                report.discovered = report.discovered.saturating_add(1);
+                match self.prepare_target(target, &budget).await {
+                    Ok(Some(target)) => match self.queue.push(target) {
+                        Ok(true) => report.queued = report.queued.saturating_add(1),
+                        Ok(false) => report.skipped = report.skipped.saturating_add(1),
+                        Err(_) => {
+                            complete_page = false;
+                            report.skipped = report.skipped.saturating_add(1);
+                        }
+                    },
+                    Ok(None) => {
+                        report.skipped = report.skipped.saturating_add(1);
+                        if budget.stopped() {
+                            complete_page = false;
+                        }
+                    }
+                    Err(error) => {
+                        let category = prepare_target_failure_code(&error);
+                        tracing::warn!(
+                            error = %error,
+                            category = ?category,
+                            "Vector maintenance target preparation failed"
+                        );
+                        report.failed = report.failed.saturating_add(1);
+                        report.first_error.get_or_insert(category);
+                    }
+                }
             }
-            store.create_vector_maintenance_job(spec).await?
-        } else {
-            if !budget.try_start_call() {
-                return Ok(None);
+            if complete_page {
+                let mut next_cursor = page.next_cursor;
+                if let Some(cursor) = &mut next_cursor {
+                    let bytes = vector_discovery_cursor_bytes(cursor)?;
+                    cursor.memory_owner = Some(self.budgets.try_reserve_memory(bytes).map_err(|_| {
+                        TableCatalogStoreError::Unavailable("Vector maintenance cursor memory is unavailable".into())
+                    })?);
+                }
+                self.cursor = next_cursor;
             }
-            let Some(snapshot) = store.read_vector_maintenance_job(&resource.identity()?, job_id).await? else {
-                return Ok(None);
-            };
-            snapshot
-        };
-        if snapshot.job().resource() != &resource || snapshot.job().execution_identity() != &self.identity {
-            return Ok(None);
-        }
-        if matches!(
-            snapshot.job().state(),
-            VectorMaintenanceJobState::Succeeded
-                | VectorMaintenanceJobState::Failed
-                | VectorMaintenanceJobState::ManualReview
-                | VectorMaintenanceJobState::PartialRecovered
-                | VectorMaintenanceJobState::RecoveryRequired
-        ) {
-            return Ok(None);
-        }
-        let not_before = snapshot
-            .job()
-            .next_retry_at()
-            .as_ref()
-            .map(|value| {
-                OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
-                    .map_err(|_| TableCatalogStoreError::Invalid("invalid maintenance retry time".into()))
-            })
-            .transpose()?;
-        Ok(Some(VectorMaintenanceQueuedTarget {
-            resource,
-            action: VectorMaintenanceQueuedAction::Job {
-                job_id,
-                kind: *snapshot.job().kind(),
-                not_before,
-            },
-        }))
+            if admission_open(cancellation, deadline) {
+                report.started = self.start_ready(cancellation).await?;
+            }
+            Ok(report)
+        })
     }
 
-    pub(crate) async fn start_ready(&mut self, cancellation: &CancellationToken) -> TableCatalogStoreResult<u64> {
-        #[cfg(test)]
-        {
-            self.observation_started = true;
-        }
-        if cancellation.is_cancelled() || self.has_fatal_failure() {
-            return Ok(0);
-        }
-        self.source.check_admission(&self.identity).await?;
-        let mut started = 0u64;
-        let mut unavailable = Vec::new();
-        let attempts = self.queue.len().saturating_mul(2);
-        for _ in 0..attempts {
-            if cancellation.is_cancelled() {
-                break;
-            }
-            let lane = self.next_lane;
-            self.next_lane = match lane {
-                VectorMaintenanceLane::Compute => VectorMaintenanceLane::Control,
-                VectorMaintenanceLane::Control => VectorMaintenanceLane::Compute,
-            };
-            let Some(slot) = self.queue.pop_ready_excluding(lane, OffsetDateTime::now_utc(), &unavailable) else {
-                continue;
-            };
-            let resource = slot.target.resource.identity()?;
-            let permit = match self.budgets.try_admit(&resource, lane) {
-                Ok(permit) => permit,
-                Err(_) => {
-                    unavailable.push(slot.target.resource.clone());
-                    self.queue.restore(slot);
-                    continue;
-                }
-            };
-            let backend = self.backend.clone();
-            let context = VectorMaintenanceExecutionContext {
-                identity: self.identity.clone(),
-                source: self.source.clone(),
-                executor: self.executor.clone(),
-            };
-            let worker = self.worker.clone();
-            let control = VectorMaintenanceControl::new(
-                cancellation.child_token(),
-                Instant::now() + self.config.execution_admission_budget,
-                self.budgets.clone(),
-            );
-            #[cfg(test)]
-            let observation = self.completion_observer.as_ref().map(|observer| {
-                let (job_id, operation) = match &slot.target.action {
-                    VectorMaintenanceQueuedAction::Job { job_id, .. } => (Some(*job_id), VectorMaintenanceObservedOperation::Job),
-                    VectorMaintenanceQueuedAction::InspectRetirementRecovery { job_id, .. } => {
-                        (Some(*job_id), VectorMaintenanceObservedOperation::InspectRetirementRecovery)
+    fn prepare_target<'a>(
+        &'a self,
+        target: VectorMaintenanceTarget,
+        budget: &'a VectorMaintenanceDiscoveryBudget,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<VectorMaintenanceQueuedTarget>>> {
+        Box::pin(async move {
+            let (resource, job_id, spec) = match target {
+                VectorMaintenanceTarget::InspectRetirementRecovery {
+                    resource,
+                    job_id,
+                    expected_revision,
+                } => {
+                    resource.validate()?;
+                    if job_id.is_nil() || expected_revision.is_nil() {
+                        return Err(TableCatalogStoreError::Invalid("invalid retirement inspection identity".into()));
                     }
-                    VectorMaintenanceQueuedAction::PrepareRecovery { .. } => {
-                        (None, VectorMaintenanceObservedOperation::PrepareRecovery)
-                    }
-                    VectorMaintenanceQueuedAction::PrepareGc { .. } => (None, VectorMaintenanceObservedOperation::PrepareGc),
-                    VectorMaintenanceQueuedAction::Preparation {
-                        kind: VectorMaintenancePreparationKind::Current,
-                        ..
-                    } => (None, VectorMaintenanceObservedOperation::EnrollCurrent),
-                    VectorMaintenanceQueuedAction::Preparation {
-                        kind: VectorMaintenancePreparationKind::Deleted,
-                        ..
-                    } => (None, VectorMaintenanceObservedOperation::EnrollDeleted),
-                };
-                observer.begin(&slot.target.resource, job_id, slot.target.kind(), operation)
-            });
-            #[cfg(test)]
-            let task_observation = observation.clone();
-            let execution = async move {
-                let VectorMaintenanceQueueSlot { target, _memory, .. } = slot;
-                let result = async {
-                    control.check_admission()?;
-                    let store = ObjectTableCatalogStore::for_vector_scope(backend, target.resource.bucket().to_handle()?).await?;
-                    match target.action {
-                        VectorMaintenanceQueuedAction::InspectRetirementRecovery {
+                    return Ok(Some(VectorMaintenanceQueuedTarget {
+                        resource,
+                        action: VectorMaintenanceQueuedAction::InspectRetirementRecovery {
                             job_id,
                             expected_revision,
-                        } => {
-                            execute_vector_maintenance_action(
-                                store,
-                                VectorMaintenancePreparationAction::InspectRetirementRecovery {
-                                    resource: target.resource,
-                                    job_id,
-                                    expected_revision,
-                                },
-                                context,
-                                control,
-                            )
-                            .await
-                        }
-                        VectorMaintenanceQueuedAction::PrepareRecovery { kind, expected_source } => {
-                            execute_vector_maintenance_action(
-                                store,
-                                VectorMaintenancePreparationAction::PrepareRecovery {
-                                    resource: target.resource,
-                                    kind,
-                                    expected_source,
-                                },
-                                context,
-                                control,
-                            )
-                            .await
-                        }
-                        VectorMaintenanceQueuedAction::PrepareGc { kind, expected_head } => {
-                            execute_vector_maintenance_action(
-                                store,
-                                VectorMaintenancePreparationAction::PrepareGc {
-                                    resource: target.resource,
-                                    kind,
-                                    expected_head,
-                                },
-                                context,
-                                control,
-                            )
-                            .await
-                        }
+                        },
+                    }));
+                }
+                VectorMaintenanceTarget::PrepareRecovery {
+                    resource,
+                    kind,
+                    expected_source,
+                } => {
+                    resource.validate()?;
+                    expected_source.validate()?;
+                    if !matches!(
+                        kind,
+                        VectorMaintenanceKind::CommitRecovery
+                            | VectorMaintenanceKind::CreateRecovery
+                            | VectorMaintenanceKind::DeleteRecovery
+                    ) {
+                        return Err(TableCatalogStoreError::Invalid("invalid maintenance recovery preparation kind".into()));
+                    }
+                    return Ok(Some(VectorMaintenanceQueuedTarget {
+                        resource,
+                        action: VectorMaintenanceQueuedAction::PrepareRecovery { kind, expected_source },
+                    }));
+                }
+                VectorMaintenanceTarget::PrepareGc {
+                    resource,
+                    kind,
+                    expected_head,
+                } => {
+                    resource.validate()?;
+                    expected_head.validate()?;
+                    if !matches!(kind, VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc) {
+                        return Err(TableCatalogStoreError::Invalid("invalid maintenance GC preparation kind".into()));
+                    }
+                    return Ok(Some(VectorMaintenanceQueuedTarget {
+                        resource,
+                        action: VectorMaintenanceQueuedAction::PrepareGc { kind, expected_head },
+                    }));
+                }
+                VectorMaintenanceTarget::Preparation {
+                    resource,
+                    kind,
+                    expected,
+                } => {
+                    resource.validate()?;
+                    let _: CatalogMetadataRef = (&expected).try_into()?;
+                    return Ok(Some(VectorMaintenanceQueuedTarget {
+                        resource,
+                        action: VectorMaintenanceQueuedAction::Preparation { kind, expected },
+                    }));
+                }
+                VectorMaintenanceTarget::ExistingJob { resource, job_id } => (resource, job_id, None),
+                VectorMaintenanceTarget::NewJob(spec) => {
+                    spec.validate()?;
+                    if spec.execution_identity != self.identity || spec.policy != self.policy {
+                        return Err(TableCatalogStoreError::Conflict(
+                            "maintenance plan differs from the installed identity or policy".into(),
+                        ));
+                    }
+                    let spec = VectorMaintenanceJobSpec::from_semantic(*spec)?;
+                    (spec.resource().clone(), spec.job_id(), Some(spec))
+                }
+            };
+            if !budget.try_start_call() {
+                return Ok(None);
+            }
+            let store = ObjectTableCatalogStore::for_vector_scope(self.backend.clone(), resource.bucket().to_handle()?).await?;
+            let snapshot = if let Some(spec) = spec {
+                self.source.check_admission(&self.identity).await?;
+                if !budget.try_start_call() {
+                    return Ok(None);
+                }
+                store.create_vector_maintenance_job(spec).await?
+            } else {
+                if !budget.try_start_call() {
+                    return Ok(None);
+                }
+                let Some(snapshot) = store.read_vector_maintenance_job(&resource.identity()?, job_id).await? else {
+                    return Ok(None);
+                };
+                snapshot
+            };
+            if snapshot.job().resource() != &resource || snapshot.job().execution_identity() != &self.identity {
+                return Ok(None);
+            }
+            if matches!(
+                snapshot.job().state(),
+                VectorMaintenanceJobState::Succeeded
+                    | VectorMaintenanceJobState::Failed
+                    | VectorMaintenanceJobState::ManualReview
+                    | VectorMaintenanceJobState::PartialRecovered
+                    | VectorMaintenanceJobState::RecoveryRequired
+            ) {
+                return Ok(None);
+            }
+            let not_before = snapshot
+                .job()
+                .next_retry_at()
+                .as_ref()
+                .map(|value| {
+                    OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+                        .map_err(|_| TableCatalogStoreError::Invalid("invalid maintenance retry time".into()))
+                })
+                .transpose()?;
+            Ok(Some(VectorMaintenanceQueuedTarget {
+                resource,
+                action: VectorMaintenanceQueuedAction::Job {
+                    job_id,
+                    kind: *snapshot.job().kind(),
+                    not_before,
+                },
+            }))
+        })
+    }
+
+    pub(crate) fn start_ready<'a>(
+        &'a mut self,
+        cancellation: &'a CancellationToken,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<u64>> {
+        Box::pin(async move {
+            #[cfg(test)]
+            {
+                self.observation_started = true;
+            }
+            if cancellation.is_cancelled() || self.has_fatal_failure() {
+                return Ok(0);
+            }
+            self.source.check_admission(&self.identity).await?;
+            let mut started = 0u64;
+            let mut unavailable = Vec::new();
+            let attempts = self.queue.len().saturating_mul(2);
+            for _ in 0..attempts {
+                if cancellation.is_cancelled() {
+                    break;
+                }
+                let lane = self.next_lane;
+                self.next_lane = match lane {
+                    VectorMaintenanceLane::Compute => VectorMaintenanceLane::Control,
+                    VectorMaintenanceLane::Control => VectorMaintenanceLane::Compute,
+                };
+                let Some(slot) = self.queue.pop_ready_excluding(lane, OffsetDateTime::now_utc(), &unavailable) else {
+                    continue;
+                };
+                let resource = slot.target.resource.identity()?;
+                let permit = match self.budgets.try_admit(&resource, lane) {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        unavailable.push(slot.target.resource.clone());
+                        self.queue.restore(slot);
+                        continue;
+                    }
+                };
+                let backend = self.backend.clone();
+                let context = VectorMaintenanceExecutionContext {
+                    identity: self.identity.clone(),
+                    source: self.source.clone(),
+                    executor: self.executor.clone(),
+                };
+                let worker = self.worker.clone();
+                let control = VectorMaintenanceControl::new(
+                    cancellation.child_token(),
+                    Instant::now() + self.config.execution_admission_budget,
+                    self.budgets.clone(),
+                );
+                #[cfg(test)]
+                let observation = self.completion_observer.as_ref().map(|observer| {
+                    let (job_id, operation) = match &slot.target.action {
                         VectorMaintenanceQueuedAction::Job { job_id, .. } => {
-                            execute_vector_maintenance_job(store, target.resource, job_id, worker, context, control).await
+                            (Some(*job_id), VectorMaintenanceObservedOperation::Job)
                         }
-                        VectorMaintenanceQueuedAction::Preparation { kind, expected } => {
-                            execute_vector_maintenance_preparation(store, target.resource, kind, expected, context, control).await
+                        VectorMaintenanceQueuedAction::InspectRetirementRecovery { job_id, .. } => {
+                            (Some(*job_id), VectorMaintenanceObservedOperation::InspectRetirementRecovery)
+                        }
+                        VectorMaintenanceQueuedAction::PrepareRecovery { .. } => {
+                            (None, VectorMaintenanceObservedOperation::PrepareRecovery)
+                        }
+                        VectorMaintenanceQueuedAction::PrepareGc { .. } => (None, VectorMaintenanceObservedOperation::PrepareGc),
+                        VectorMaintenanceQueuedAction::Preparation {
+                            kind: VectorMaintenancePreparationKind::Current,
+                            ..
+                        } => (None, VectorMaintenanceObservedOperation::EnrollCurrent),
+                        VectorMaintenanceQueuedAction::Preparation {
+                            kind: VectorMaintenancePreparationKind::Deleted,
+                            ..
+                        } => (None, VectorMaintenanceObservedOperation::EnrollDeleted),
+                    };
+                    observer.begin(&slot.target.resource, job_id, slot.target.kind(), operation)
+                });
+                #[cfg(test)]
+                let task_observation = observation.clone();
+                let execution = async move {
+                    let VectorMaintenanceQueueSlot { target, _memory, .. } = slot;
+                    let result = async {
+                        control.check_admission()?;
+                        let store =
+                            ObjectTableCatalogStore::for_vector_scope(backend, target.resource.bucket().to_handle()?).await?;
+                        match target.action {
+                            VectorMaintenanceQueuedAction::InspectRetirementRecovery {
+                                job_id,
+                                expected_revision,
+                            } => {
+                                execute_vector_maintenance_action(
+                                    store,
+                                    VectorMaintenancePreparationAction::InspectRetirementRecovery {
+                                        resource: target.resource,
+                                        job_id,
+                                        expected_revision,
+                                    },
+                                    context,
+                                    control,
+                                )
+                                .await
+                            }
+                            VectorMaintenanceQueuedAction::PrepareRecovery { kind, expected_source } => {
+                                execute_vector_maintenance_action(
+                                    store,
+                                    VectorMaintenancePreparationAction::PrepareRecovery {
+                                        resource: target.resource,
+                                        kind,
+                                        expected_source,
+                                    },
+                                    context,
+                                    control,
+                                )
+                                .await
+                            }
+                            VectorMaintenanceQueuedAction::PrepareGc { kind, expected_head } => {
+                                execute_vector_maintenance_action(
+                                    store,
+                                    VectorMaintenancePreparationAction::PrepareGc {
+                                        resource: target.resource,
+                                        kind,
+                                        expected_head,
+                                    },
+                                    context,
+                                    control,
+                                )
+                                .await
+                            }
+                            VectorMaintenanceQueuedAction::Job { job_id, .. } => {
+                                execute_vector_maintenance_job(store, target.resource, job_id, worker, context, control).await
+                            }
+                            VectorMaintenanceQueuedAction::Preparation { kind, expected } => {
+                                execute_vector_maintenance_preparation(store, target.resource, kind, expected, context, control)
+                                    .await
+                            }
                         }
                     }
-                }
-                .await;
-                if matches!(
-                    &result,
-                    Ok(VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::Succeeded)
-                        | VectorMaintenanceWorkerResult::Prepared)
-                ) {
-                    permit.complete();
-                }
-                // The descriptor allocation also remains owned while dispatch uses its strings.
-                drop(_memory);
-                result
-            };
-            #[cfg(test)]
-            let execution = fault_observation::scope(task_observation, execution);
-            let task = tokio::spawn(execution);
-            #[cfg(test)]
-            let task = VectorMaintenanceObservedTask::new(task, observation);
-            self.in_flight.push(task);
-            started = started.saturating_add(1);
-        }
-        Ok(started)
+                    .await;
+                    if matches!(
+                        &result,
+                        Ok(VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::Succeeded)
+                            | VectorMaintenanceWorkerResult::Prepared)
+                    ) {
+                        permit.complete();
+                    }
+                    // The descriptor allocation also remains owned while dispatch uses its strings.
+                    drop(_memory);
+                    result
+                };
+                #[cfg(test)]
+                let execution = fault_observation::scope(task_observation, execution);
+                let task = tokio::spawn(execution);
+                #[cfg(test)]
+                let task = VectorMaintenanceObservedTask::new(task, observation);
+                self.in_flight.push(task);
+                started = started.saturating_add(1);
+            }
+            Ok(started)
+        })
     }
 
     pub(crate) fn has_in_flight(&self) -> bool {
@@ -1977,29 +1998,33 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
         })
     }
 
-    pub(crate) async fn join_next(&mut self) -> Option<VectorMaintenancePassReport> {
-        let result = self.in_flight.next().await?;
-        let mut report = VectorMaintenancePassReport::default();
-        self.record_completion(
-            &mut report,
-            result
-                .map_err(VectorMaintenanceExecutionError::Join)
-                .and_then(std::convert::identity),
-        );
-        Some(report)
-    }
-
-    pub(crate) async fn drain(&mut self) -> VectorMaintenancePassReport {
-        let mut report = VectorMaintenancePassReport::default();
-        while let Some(result) = self.in_flight.next().await {
+    pub(crate) fn join_next(&mut self) -> BoxFuture<'_, Option<VectorMaintenancePassReport>> {
+        Box::pin(async move {
+            let result = self.in_flight.next().await?;
+            let mut report = VectorMaintenancePassReport::default();
             self.record_completion(
                 &mut report,
                 result
                     .map_err(VectorMaintenanceExecutionError::Join)
                     .and_then(std::convert::identity),
             );
-        }
-        report
+            Some(report)
+        })
+    }
+
+    pub(crate) fn drain(&mut self) -> BoxFuture<'_, VectorMaintenancePassReport> {
+        Box::pin(async move {
+            let mut report = VectorMaintenancePassReport::default();
+            while let Some(result) = self.in_flight.next().await {
+                self.record_completion(
+                    &mut report,
+                    result
+                        .map_err(VectorMaintenanceExecutionError::Join)
+                        .and_then(std::convert::identity),
+                );
+            }
+            report
+        })
     }
 
     fn collect_ready(&mut self, report: &mut VectorMaintenancePassReport) {

@@ -25,6 +25,7 @@ use super::super::{
 use crate::bucket::retirement::MarkerRetirementContext;
 use crate::diagnostics::object_lock::ObjectLockAttempt;
 use crate::set_disk::{ObjectLockDiagGuard, is_object_lock_diag_enabled};
+use futures::FutureExt as _;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -111,7 +112,9 @@ fn is_delete_recovery_probe_unavailable(error: &DiskError) -> bool {
 // each dispatch caller's poll frame. Ordinary object writes do not use this
 // heal-only allocation boundary.
 #[inline(never)]
-fn pin_object_heal_future<F: std::future::Future>(build: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+fn pin_object_heal_future<'a, F: std::future::Future + Send + 'a>(
+    build: impl FnOnce() -> F,
+) -> futures::future::BoxFuture<'a, F::Output> {
     Box::pin(build())
 }
 
@@ -1540,7 +1543,8 @@ impl SetDisks {
         run: ExplicitVersionHeal<'a>,
         absence: &'a mut Option<HealedObjectAbsence>,
     ) -> futures::future::BoxFuture<'a, disk::error::Result<(HealResultItem, Option<DiskError>)>> {
-        Box::pin(self.heal_object_with_explicit_version_regen_with_read_lock(bucket, object, version_id, run, absence, None))
+        self.heal_object_with_explicit_version_regen_with_read_lock(bucket, object, version_id, run, absence, None)
+            .boxed()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3071,26 +3075,27 @@ impl SetDisks {
                         let retry_commit_fence = || commit_fence.is_none_or(|check| check()) && !active_lock_lost();
                         let retry_namespace_owner: Arc<dyn Send + Sync> =
                             Arc::new((namespace_owner.cloned(), upgraded_write_guard.clone(), _write_lock_guard.clone()));
-                        return Box::pin(self.heal_object_with_explicit_version_regen(
-                            bucket,
-                            object,
-                            version_id,
-                            ExplicitVersionHeal {
-                                opts: &retry_opts,
-                                allow_regeneration: false,
-                                capacity_store: if upgraded_write_guard.is_some() {
-                                    None
-                                } else {
-                                    capacity_store
+                        return self
+                            .heal_object_with_explicit_version_regen(
+                                bucket,
+                                object,
+                                version_id,
+                                ExplicitVersionHeal {
+                                    opts: &retry_opts,
+                                    allow_regeneration: false,
+                                    capacity_store: if upgraded_write_guard.is_some() {
+                                        None
+                                    } else {
+                                        capacity_store
+                                    },
+                                    commit_fence: Some(&retry_commit_fence),
+                                    namespace_owner: Some(&retry_namespace_owner),
+                                    use_shared_read_lock: false,
+                                    ..run
                                 },
-                                commit_fence: Some(&retry_commit_fence),
-                                namespace_owner: Some(&retry_namespace_owner),
-                                use_shared_read_lock: false,
-                                ..run
-                            },
-                            absence,
-                        ))
-                        .await;
+                                absence,
+                            )
+                            .await;
                     }
                 }
                 if err == DiskError::ErasureReadQuorum
@@ -4624,25 +4629,26 @@ impl SetDisks {
             scan_mode: HealScanMode::Deep,
             ..Default::default()
         };
-        let (_, error) = Box::pin(self.heal_object_with_explicit_version_regen(
-            bucket,
-            object,
-            &version,
-            ExplicitVersionHeal {
-                opts: &opts,
-                allow_regeneration: false,
-                allow_incomplete_overwrite_rollback: false,
-                preserve_unrepairable: true,
-                capacity_store: None,
-                commit_fence: Some(can_commit),
-                namespace_owner,
-                retirement: None,
-                use_shared_read_lock: false,
-                allow_unversioned_absence: false,
-            },
-            &mut None,
-        ))
-        .await?;
+        let (_, error) = self
+            .heal_object_with_explicit_version_regen(
+                bucket,
+                object,
+                &version,
+                ExplicitVersionHeal {
+                    opts: &opts,
+                    allow_regeneration: false,
+                    allow_incomplete_overwrite_rollback: false,
+                    preserve_unrepairable: true,
+                    capacity_store: None,
+                    commit_fence: Some(can_commit),
+                    namespace_owner,
+                    retirement: None,
+                    use_shared_read_lock: false,
+                    allow_unversioned_absence: false,
+                },
+                &mut None,
+            )
+            .await?;
         if let Some(error) = error {
             return Err(error);
         }
@@ -4707,6 +4713,7 @@ impl SetDisks {
         proof: AbsenceProofRequest<'_>,
         capacity_store: Option<&crate::store::ECStore>,
     ) -> Result<(HealResultItem, Option<Error>)> {
+        async move {
         *absence = None;
         if opts.read_repair && !opts.no_lock && !opts.dry_run && !opts.remove && !has_suffix(object, SLASH_SEPARATOR) {
             // Read repair may stage under a shared lock (including `.rustfs.sys`
@@ -5183,6 +5190,9 @@ impl SetDisks {
             bucket,
             object,
         ))
+        }
+        .boxed()
+        .await
     }
 }
 

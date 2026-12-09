@@ -27,14 +27,18 @@ pub(crate) const SITE_REMOVE_V2_ADMISSION_LOCK: &str = "config/site-replication/
 
 /// Acquire lifecycle read admission without moving the caller to another task.
 /// Notification context and cancellation/fault hooks belong to the calling task.
-pub(crate) async fn acquire_site_removal_read_admission(store: Arc<ECStore>) -> S3Result<rustfs_lock::NamespaceLockGuard> {
-    let lock = store
-        .new_ns_lock(crate::storage_api::site_replication::RUSTFS_META_BUCKET, SITE_REMOVE_V2_ADMISSION_LOCK)
-        .await
-        .map_err(ApiError::from)?;
-    lock.get_read_lock(crate::storage_api::site_replication::get_lock_acquire_timeout())
-        .await
-        .map_err(|error| S3Error::with_message(S3ErrorCode::SlowDown, format!("site removal admission unavailable: {error}")))
+pub(crate) fn acquire_site_removal_read_admission(
+    store: Arc<ECStore>,
+) -> BoxFuture<'static, S3Result<rustfs_lock::NamespaceLockGuard>> {
+    Box::pin(async move {
+        let lock = store
+            .new_ns_lock(crate::storage_api::site_replication::RUSTFS_META_BUCKET, SITE_REMOVE_V2_ADMISSION_LOCK)
+            .await
+            .map_err(ApiError::from)?;
+        lock.get_read_lock(crate::storage_api::site_replication::get_lock_acquire_timeout())
+            .await
+            .map_err(|error| S3Error::with_message(S3ErrorCode::SlowDown, format!("site removal admission unavailable: {error}")))
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

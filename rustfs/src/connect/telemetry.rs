@@ -94,100 +94,108 @@ impl TelemetryTransport {
         })
     }
 
-    pub(crate) async fn post<T: Serialize>(&self, collection: &str, value: &T) -> Result<TelemetryDelivery, TelemetryError> {
-        self.post_expect(collection, value, StatusCode::OK).await
+    pub(crate) fn post<'a, T: Serialize + Sync>(
+        &'a self,
+        collection: &'a str,
+        value: &'a T,
+    ) -> futures::future::BoxFuture<'a, Result<TelemetryDelivery, TelemetryError>> {
+        self.post_expect(collection, value, StatusCode::OK)
     }
 
-    pub(crate) async fn post_expect<T: Serialize>(
-        &self,
-        collection: &str,
-        value: &T,
+    pub(crate) fn post_expect<'a, T: Serialize + Sync>(
+        &'a self,
+        collection: &'a str,
+        value: &'a T,
         expected_status: StatusCode,
-    ) -> Result<TelemetryDelivery, TelemetryError> {
-        let mut authenticated = self.authenticated_client().await?;
-        let mut refreshed = false;
-        loop {
-            let url = self
-                .endpoint
-                .join(&format!("clusters/{}/{collection}", authenticated.cluster_uid))?;
-            let response = match authenticated.client.post(url).json(value).send().await {
-                Ok(response) => response,
-                Err(error) if error.is_timeout() || error.is_connect() || error.is_request() => {
-                    if let Some(failure) = classify_transport_failure(&error, self.config.proxy.is_some()) {
-                        return Err(match failure {
-                            TransportFailure::ProxyAuthentication => TelemetryError::ProxyAuthentication,
-                            TransportFailure::ProxyRejected => TelemetryError::ProxyRejected,
-                            TransportFailure::TlsPeer => TelemetryError::TlsPeer,
-                        });
+    ) -> futures::future::BoxFuture<'a, Result<TelemetryDelivery, TelemetryError>> {
+        Box::pin(async move {
+            let mut authenticated = self.authenticated_client().await?;
+            let mut refreshed = false;
+            loop {
+                let url = self
+                    .endpoint
+                    .join(&format!("clusters/{}/{collection}", authenticated.cluster_uid))?;
+                let response = match authenticated.client.post(url).json(value).send().await {
+                    Ok(response) => response,
+                    Err(error) if error.is_timeout() || error.is_connect() || error.is_request() => {
+                        if let Some(failure) = classify_transport_failure(&error, self.config.proxy.is_some()) {
+                            return Err(match failure {
+                                TransportFailure::ProxyAuthentication => TelemetryError::ProxyAuthentication,
+                                TransportFailure::ProxyRejected => TelemetryError::ProxyRejected,
+                                TransportFailure::TlsPeer => TelemetryError::TlsPeer,
+                            });
+                        }
+                        return Ok(TelemetryDelivery::Retry { retry_after: None });
                     }
+                    Err(error) => return Err(error.into()),
+                };
+                let status = response.status();
+                if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) && !refreshed {
+                    let current = self.authenticated_client().await?;
+                    if current.credential_fingerprint != authenticated.credential_fingerprint {
+                        authenticated = current;
+                        refreshed = true;
+                        continue;
+                    }
+                }
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    return Ok(TelemetryDelivery::Retry {
+                        retry_after: retry_after(response.headers(), Utc::now(), self.config.schedule.max_backoff),
+                    });
+                }
+                if status == StatusCode::REQUEST_TIMEOUT || status.is_server_error() {
                     return Ok(TelemetryDelivery::Retry { retry_after: None });
                 }
-                Err(error) => return Err(error.into()),
-            };
-            let status = response.status();
-            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) && !refreshed {
-                let current = self.authenticated_client().await?;
-                if current.credential_fingerprint != authenticated.credential_fingerprint {
-                    authenticated = current;
-                    refreshed = true;
-                    continue;
+                if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                    return Ok(TelemetryDelivery::AuthenticationStopped {
+                        status: status.as_u16(),
+                        reason: response_reason(response).await,
+                    });
                 }
-            }
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                return Ok(TelemetryDelivery::Retry {
-                    retry_after: retry_after(response.headers(), Utc::now(), self.config.schedule.max_backoff),
+                if status != expected_status {
+                    return Ok(TelemetryDelivery::Rejected {
+                        status: status.as_u16(),
+                        reason: response_reason(response).await,
+                    });
+                }
+                return Ok(TelemetryDelivery::Accepted {
+                    cluster_name: authenticated.cluster_name,
+                    body: bounded_body(response).await?,
                 });
             }
-            if status == StatusCode::REQUEST_TIMEOUT || status.is_server_error() {
-                return Ok(TelemetryDelivery::Retry { retry_after: None });
-            }
-            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                return Ok(TelemetryDelivery::AuthenticationStopped {
-                    status: status.as_u16(),
-                    reason: response_reason(response).await,
-                });
-            }
-            if status != expected_status {
-                return Ok(TelemetryDelivery::Rejected {
-                    status: status.as_u16(),
-                    reason: response_reason(response).await,
-                });
-            }
-            return Ok(TelemetryDelivery::Accepted {
-                cluster_name: authenticated.cluster_name,
-                body: bounded_body(response).await?,
-            });
-        }
+        })
     }
 
     pub(crate) fn presigned_client(&self, timeout: Duration) -> Result<Client, TelemetryError> {
         build_client(&self.roots, timeout, None, self.config.proxy.as_ref()).map_err(credential_recovery_error)
     }
 
-    async fn authenticated_client(&self) -> Result<AuthenticatedClient, TelemetryError> {
-        let lock = self.config.credential_store.lock().await?;
-        let (credential, identity, _) = ConnectClient::recover_valid_credential_locked(
-            &lock,
-            &self.config.identity_store,
-            &self.config.credential_store,
-            &self.root_store,
-            &self.roots,
-        )
-        .map_err(credential_recovery_error)?
-        .ok_or(TelemetryError::NotRegistered)?;
-        let now = Utc::now().timestamp();
-        if now < credential.not_before_unix || now >= credential.not_after_unix {
-            return Err(TelemetryError::CredentialExpired);
-        }
-        let (organization_uid, cluster_uid) = credential_parent(&credential)?;
-        let cluster_name = format!("organizations/{organization_uid}/clusters/{cluster_uid}");
-        let credential_fingerprint = certificate_fingerprint(&credential.certificate)?;
-        let client = self.client(&credential, &identity.to_pkcs8_pem()?)?;
-        Ok(AuthenticatedClient {
-            cluster_name,
-            cluster_uid: cluster_uid.to_owned(),
-            credential_fingerprint,
-            client,
+    fn authenticated_client(&self) -> futures::future::BoxFuture<'_, Result<AuthenticatedClient, TelemetryError>> {
+        Box::pin(async move {
+            let lock = self.config.credential_store.lock().await?;
+            let (credential, identity, _) = ConnectClient::recover_valid_credential_locked(
+                &lock,
+                &self.config.identity_store,
+                &self.config.credential_store,
+                &self.root_store,
+                &self.roots,
+            )
+            .map_err(credential_recovery_error)?
+            .ok_or(TelemetryError::NotRegistered)?;
+            let now = Utc::now().timestamp();
+            if now < credential.not_before_unix || now >= credential.not_after_unix {
+                return Err(TelemetryError::CredentialExpired);
+            }
+            let (organization_uid, cluster_uid) = credential_parent(&credential)?;
+            let cluster_name = format!("organizations/{organization_uid}/clusters/{cluster_uid}");
+            let credential_fingerprint = certificate_fingerprint(&credential.certificate)?;
+            let client = self.client(&credential, &identity.to_pkcs8_pem()?)?;
+            Ok(AuthenticatedClient {
+                cluster_name,
+                cluster_uid: cluster_uid.to_owned(),
+                credential_fingerprint,
+                client,
+            })
         })
     }
 
@@ -268,34 +276,38 @@ pub(crate) fn is_exact_utc_seconds(value: &str) -> bool {
     })
 }
 
-async fn response_reason(response: reqwest::Response) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Envelope {
-        #[serde(default)]
-        details: Vec<Detail>,
-    }
-    #[derive(Deserialize)]
-    struct Detail {
-        #[serde(default)]
-        reason: String,
-    }
+fn response_reason(response: reqwest::Response) -> futures::future::BoxFuture<'static, Option<String>> {
+    Box::pin(async move {
+        #[derive(Deserialize)]
+        struct Envelope {
+            #[serde(default)]
+            details: Vec<Detail>,
+        }
+        #[derive(Deserialize)]
+        struct Detail {
+            #[serde(default)]
+            reason: String,
+        }
 
-    serde_json::from_slice::<Envelope>(&bounded_body(response).await.ok()?)
-        .ok()?
-        .details
-        .into_iter()
-        .find_map(|detail| (!detail.reason.is_empty()).then_some(detail.reason))
+        serde_json::from_slice::<Envelope>(&bounded_body(response).await.ok()?)
+            .ok()?
+            .details
+            .into_iter()
+            .find_map(|detail| (!detail.reason.is_empty()).then_some(detail.reason))
+    })
 }
 
-async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, TelemetryError> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-            return Err(TelemetryError::ResponseTooLarge);
+fn bounded_body(mut response: reqwest::Response) -> futures::future::BoxFuture<'static, Result<Vec<u8>, TelemetryError>> {
+    Box::pin(async move {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                return Err(TelemetryError::ResponseTooLarge);
+            }
+            body.extend_from_slice(&chunk);
         }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+        Ok(body)
+    })
 }
 
 #[derive(Debug, thiserror::Error)]

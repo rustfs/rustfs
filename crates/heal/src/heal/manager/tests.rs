@@ -94,26 +94,27 @@ impl WorkloadAdmissionSnapshotProvider for FixedWorkloadProvider {
 }
 
 async fn process_manager_queue_once(manager: &HealManager) {
-    HealManager::process_heal_queue(HealQueueContext {
-        heal_queue: &manager.heal_queue,
-        active_heals: &manager.active_heals,
-        completed_heals: &manager.completed_heals,
-        displaced_terminals: &manager.displaced_terminals,
-        task_aliases: &manager.task_aliases,
-        retrying_heals: &manager.retrying_heals,
-        queued_pool_metadata: &manager.queued_pool_metadata,
-        mrf_repair_notice_targets: &manager.mrf_repair_notice_targets,
-        replacement_recovery_anchors: &manager.replacement_recovery_anchors,
-        root_recovery: &manager.root_recovery,
-        config: &manager.config,
-        statistics: &manager.statistics,
-        storage: &manager.storage,
-        notify: &manager.notify,
-        cancel_token: &manager.cancel_token,
-        workload_provider: &manager.workload_provider,
-        disposition_cache: &manager.disposition_cache,
-    })
-    .await;
+    manager
+        .process_heal_queue(HealQueueContext {
+            heal_queue: &manager.heal_queue,
+            active_heals: &manager.active_heals,
+            completed_heals: &manager.completed_heals,
+            displaced_terminals: &manager.displaced_terminals,
+            task_aliases: &manager.task_aliases,
+            retrying_heals: &manager.retrying_heals,
+            queued_pool_metadata: &manager.queued_pool_metadata,
+            mrf_repair_notice_targets: &manager.mrf_repair_notice_targets,
+            replacement_recovery_anchors: &manager.replacement_recovery_anchors,
+            root_recovery: &manager.root_recovery,
+            config: &manager.config,
+            statistics: &manager.statistics,
+            storage: &manager.storage,
+            notify: &manager.notify,
+            cancel_token: &manager.cancel_token,
+            workload_provider: &manager.workload_provider,
+            disposition_cache: &manager.disposition_cache,
+        })
+        .await;
 }
 
 struct MockStorage;
@@ -1022,7 +1023,7 @@ impl HealStorageAPI for MockStorage {
     }
 
     async fn bucket_incarnation_id(&self, bucket: &str) -> Result<Option<Uuid>> {
-        Ok(if bucket.starts_with("legacy-held-") {
+        Ok(if bucket.starts_with("legacy-held-") || bucket.starts_with("heal-quorum-cooldown-") {
             root_recovery::test_bucket_incarnation(bucket)
         } else {
             None
@@ -1157,6 +1158,9 @@ impl HealStorageAPI for MockStorage {
                 .heal_object_calls
                 .lock()
                 .expect("manager recovery object call lock should not poison") += 1;
+        }
+        if bucket == "heal-quorum-cooldown-regression" {
+            return Ok((HealResultItem::default(), Some(Error::Storage(EcstoreError::ErasureReadQuorum))));
         }
         if matches!(bucket, "retry-transition" | "completed-retention-retry-cancel") {
             return Ok((
@@ -1896,6 +1900,71 @@ async fn scheduler_bulkhead_starts_other_sets_and_retains_same_set_tail() {
         .lock()
         .await
         .retain(|bucket, _| !bucket.starts_with("scheduler-bulkhead-"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn heal_quorum_cooldown_dispatches_healthy_work_and_resumes_failed_set() {
+    let manager = HealManager::new_without_root_recovery_for_test(
+        Arc::new(MockStorage),
+        Some(HealConfig {
+            max_concurrent_heals: 8,
+            set_bulkhead_enable: false,
+            mainline_throttle_enable: false,
+            ..Default::default()
+        }),
+    );
+    let background_request = |bucket, object, set| {
+        let mut request = scoped_object_request(bucket, object, 0, set);
+        request.source = HealRequestSource::Mrf;
+        request.expected_mrf_bucket_incarnation_id = root_recovery::test_bucket_incarnation(bucket);
+        request
+    };
+    {
+        let mut queue = manager.heal_queue.lock().await;
+        for object in ["first", "second"] {
+            assert_eq!(
+                queue.push(background_request("heal-quorum-cooldown-regression", object, 0)),
+                QueuePushOutcome::Accepted
+            );
+        }
+    }
+    process_manager_queue_once(&manager).await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !manager
+            .read_quorum_cooling_sets(tokio::time::Instant::now())
+            .contains(&(0, 0))
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("two failed objects cool their set");
+
+    let cooled = background_request("heal-quorum-cooldown-regression", "third", 0);
+    let cooled_id = cooled.id.clone();
+    let healthy = background_request("heal-quorum-cooldown-healthy", "other", 1);
+    let healthy_id = healthy.id.clone();
+    {
+        let mut queue = manager.heal_queue.lock().await;
+        assert_eq!(queue.push(cooled), QueuePushOutcome::Accepted);
+        assert_eq!(queue.push(healthy), QueuePushOutcome::Accepted);
+    }
+    process_manager_queue_once(&manager).await;
+    {
+        let queue = manager.heal_queue.lock().await;
+        assert!(queue.requests().any(|request| request.id == cooled_id));
+        assert!(!queue.requests().any(|request| request.id == healthy_id));
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    process_manager_queue_once(&manager).await;
+    assert!(
+        !manager
+            .heal_queue
+            .lock()
+            .await
+            .requests()
+            .any(|request| request.id == cooled_id)
+    );
 }
 
 #[test]
