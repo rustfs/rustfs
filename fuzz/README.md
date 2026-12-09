@@ -51,6 +51,8 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
   - Exercises public SigV4 request canonicalization and signing APIs (`try_sign_v4`, `try_pre_sign_v4`) using bounded `Arbitrary` requests and raw corpus fixtures with fixed test credentials and timestamp. No-panic client signing is paired with separate server-side presigned header rejection tests and rejection-branch mutation verification.
 - `notify_xml`
   - Exercises `NotificationConfiguration::from_reader` and `NotificationConfiguration::validate` on raw XML bytes and bounded `Arbitrary` XML variants, asserting deterministic rejection of duplicate queues, invalid filters, and unsupported topic/lambda configurations.
+- `fuzz_delete_log_record`
+  - Exercises the persisted per-drive delete log frame decoder with checksummed segments, damaged frames, stale generations, and truncated tails.
 - `fuzz_filemeta_decode`
   - Exercises `FileMeta` load/marshal round-trip, `InlineData`, and `sorts_before` total order.
 - `fuzz_bitrot_framing`

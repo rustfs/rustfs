@@ -6899,6 +6899,68 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_log_records_commits_for_single_and_batch_keys() {
+        use crate::disk::local::{DurabilityMode, durability_mode_override};
+
+        let _durability = durability_mode_override::set(DurabilityMode::Strict);
+        let bucket = "delete-log-erasure";
+        crate::disk::local::force_delete_log_for_test(true);
+        let (dirs, store, disks) = fixture(bucket).await;
+        crate::disk::local::force_delete_log_for_test(false);
+
+        let keys = ["single", "batch-0", "batch-1", "batch-2"];
+        for key in keys {
+            store
+                .put_object(
+                    bucket,
+                    key,
+                    &mut PutObjReader::from_vec(vec![7; 4 * 1024 * 1024]),
+                    &ObjectOptions {
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("seed object with a data directory");
+        }
+        store
+            .delete_object(bucket, keys[0], ObjectOptions::default())
+            .await
+            .expect("single delete");
+
+        let objects = keys[1..]
+            .iter()
+            .map(|key| crate::storage_api_contracts::object::ObjectToDelete {
+                object_name: (*key).to_owned(),
+                ..Default::default()
+            })
+            .collect();
+        let (_, errors) = store.delete_objects(bucket, objects, ObjectOptions::default()).await;
+        assert!(errors.iter().all(Option::is_none), "batch delete: {errors:?}");
+
+        for (dir, disk) in dirs.iter().zip(&disks) {
+            let commits = crate::disk::local::committed_paths_for_test(dir.path()).expect("read durable delete log");
+            for key in keys {
+                let path = std::path::Path::new(bucket).join(key);
+                assert!(commits.contains(&path), "{key} must have its own durable commit");
+                assert!(
+                    matches!(
+                        disk.read_version("", bucket, key, "", &ReadOptions::default()).await,
+                        Err(DiskError::FileNotFound | DiskError::FileVersionNotFound)
+                    ),
+                    "{key} must have no visible metadata"
+                );
+                let discovery = disk
+                    .discover_delete_transactions(bucket, Some(key), None, 128)
+                    .await
+                    .expect("discover after cleanup");
+                assert!(discovery.transactions.is_empty(), "{key} must have finished cleanup");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn publish_delete_commits_batch_defers_cleanup_when_budget_is_exhausted_without_failing() {
         let bucket = "batch-commit-budget-zero";

@@ -54,6 +54,11 @@ only in the directory owned by the current transaction. The old reservation
 never authorizes deletion by itself. Foreign commit markers, malformed marker
 names, symlinks, unknown files, live versions, and UUID-prefix child objects
 remain protected. Snapshot release uses the same checked cleanup path.
+The fast path does not synchronize the rename of its own
+`reserve-delete-data.<T>` to `recovery-delete-data.<T>`, so after a crash a
+committed transaction can keep its reservation name. Recovery and cleanup
+accept either name only for the transaction that the durable receipt
+certifies.
 
 Ordinary heal applies the same boundary to orphan data directories. A UUID
 directory name alone is not evidence that a directory contains disposable
@@ -225,6 +230,20 @@ this is a deterministic interruption fixture, not a hardware power-loss test.
 Mixed-version stages verify that modern DELETE fails safely while older
 participants are online. They do not promise continuous DELETE availability or
 arbitrary downgrade while new recovery records exist.
+
+## Delete log (group commit)
+
+With `RUSTFS_DELETE_LOG_ENABLE=true` on Linux 5.8 or newer in `strict` or `file-sync` mode, each drive keeps an append-only log in `.rustfs.sys/delete-log/`. The fused fast path keeps the existing transaction directory, metadata changes, receipt, and cleanup. Versioned deletes sync surviving target metadata before publishing it.
+
+- An `INTENT` records the prepared journal, exact original `xl.meta`, target metadata, and data directory. It becomes durable before the first change to the key.
+- A `COMMIT` becomes durable before the drive reports its receipt and before the client sees success.
+- The leader syncs each batch’s records before publishing its checksummed extent in an alternating header slot. Acknowledgment follows the extent sync. Replay ignores bytes beyond the recorded extent and refuses damage inside it. A write or sync error stops the log.
+
+Startup replay materializes the existing recovery format before the drive serves requests. `INTENT` restores a prepared journal. `COMMIT` restores the committed target and leave outstanding cleanup to legacy recovery. Replay preserves matching legacy receipts and independent nested keys.
+
+A later mutation of a key whose delete still depends on the log persists the legacy state and appends `HANDOVER`. Volume deletion drains the bucket’s pending log records under the volume mutation guard. A failed key handover aborts the process so restart can replay. The checkpointer removes retired segments oldest first after `syncfs` makes their namespace state durable. Each segment removal is synchronized before deleting its successor. When log admission is saturated, new deletes use the existing barriers and admitted transactions can still finish.
+
+`RUSTFS_DELETE_LOG_SEGMENT_MIB` supports 1–64 MiB and defaults to 64 MiB. `RUSTFS_DELETE_LOG_GROUP_WAIT_MICROS` defaults to 0. Replay runs regardless of the feature setting. Drain the log by restarting with the writer disabled before downgrading to a binary without delete-log support. The drive refuses unrecognized segment versions. Drain experimental format 1 logs with the binary that wrote them before upgrading to format 2.
 
 ## Batch preparation and settlement deadlines
 

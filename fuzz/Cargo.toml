@@ -204,6 +204,14 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_delete_log_record"
+path = "fuzz_targets/fuzz_delete_log_record.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_filemeta_decode"
 path = "fuzz_targets/fuzz_filemeta_decode.rs"
 required-features = ["core"]

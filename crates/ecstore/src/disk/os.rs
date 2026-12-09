@@ -3543,13 +3543,18 @@ fn disk_namespace_mutation_lock_by_key(key: &[u8]) -> Arc<NamespaceMutationLock>
     DISK_NAMESPACE_MUTATION_LOCKS.get_or_create_by_key(key, || AsyncMutex::new(()))
 }
 
-static DISK_METADATA_MUTATION_LOCKS: LazyLock<ShardedPathLockRegistry<NamespaceMutationLock>> =
+static DISK_METADATA_MUTATION_LOCKS: LazyLock<ShardedPathLockRegistry<MetadataMutationLock>> =
     LazyLock::new(ShardedPathLockRegistry::new);
+
+struct MetadataMutationLock {
+    gate: Arc<NamespaceMutationLock>,
+    pending_deletes: Mutex<Vec<Arc<dyn LoggedDeleteHandover>>>,
+}
 
 /// Distinct handle for the per-object metadata mutation lock domain so callers
 /// cannot accidentally swap metadata and namespace lock handles across stages.
 #[derive(Clone)]
-pub(crate) struct MetadataMutationLockHandle(Arc<NamespaceMutationLock>);
+pub(crate) struct MetadataMutationLockHandle(Arc<MetadataMutationLock>);
 
 #[cfg(all(test, unix))]
 impl MetadataMutationLockHandle {
@@ -3570,7 +3575,10 @@ impl NamespaceMutationLockHandle {
 }
 
 pub(crate) fn lookup_metadata_mutation_lock(object: &Path) -> MetadataMutationLockHandle {
-    MetadataMutationLockHandle(DISK_METADATA_MUTATION_LOCKS.get_or_create(object, || AsyncMutex::new(())))
+    MetadataMutationLockHandle(DISK_METADATA_MUTATION_LOCKS.get_or_create(object, || MetadataMutationLock {
+        gate: Arc::new(AsyncMutex::new(())),
+        pending_deletes: Mutex::new(Vec::new()),
+    }))
 }
 
 pub(in crate::disk) fn lookup_namespace_mutation_lock(path: &Path) -> NamespaceMutationLockHandle {
@@ -3582,6 +3590,8 @@ pub(in crate::disk) fn lookup_namespace_mutation_lock(path: &Path) -> NamespaceM
 /// may retain it after cancellation of the async caller.
 pub(crate) struct MetadataMutationLease {
     _guard: OwnedMutexGuard<()>,
+    // Keep this entry in the weak registry while the gate is held.
+    _lock: MetadataMutationLockHandle,
     _owner: Option<Arc<dyn Send + Sync>>,
 }
 
@@ -3597,10 +3607,97 @@ pub(crate) async fn acquire_metadata_mutation_lease_with_lock(
     lock: &MetadataMutationLockHandle,
     owner: Option<Arc<dyn Send + Sync>>,
 ) -> Arc<MetadataMutationLease> {
-    Arc::new(MetadataMutationLease {
-        _guard: lock.0.clone().lock_owned().await,
+    acquire_metadata_mutation_lease_allowing(lock, owner, None).await
+}
+
+/// Like `acquire_metadata_mutation_lease_with_lock`, but the logged delete
+/// `allowed` (the caller's own) keeps depending on the delete log. Any other
+/// logged delete of the object is handed over before the lease is returned.
+pub(crate) async fn acquire_metadata_mutation_lease_allowing(
+    lock: &MetadataMutationLockHandle,
+    owner: Option<Arc<dyn Send + Sync>>,
+    allowed: Option<uuid::Uuid>,
+) -> Arc<MetadataMutationLease> {
+    let lease = Arc::new(MetadataMutationLease {
+        _guard: Arc::clone(&lock.0.gate).lock_owned().await,
+        _lock: lock.clone(),
         _owner: owner,
-    })
+    });
+    let pending = logged_deletes(lock, allowed);
+    let Some(first) = pending.first() else {
+        return lease;
+    };
+    let queue = disk_blocking_queue_for_path(first.path());
+    let transaction = first.transaction();
+    let handover_lease = Arc::clone(&lease);
+    let lock = lock.clone();
+    // Keep the metadata lock and its parent owner in the queued job even if
+    // the async waiter disappears. A tag is removed only after its handover.
+    if let Err(error) = queue
+        .run_fsync_cancellable(move |_| {
+            let _lease = handover_lease;
+            for delete in pending {
+                let transaction = delete.transaction();
+                if let Err(error) = delete.handover() {
+                    abort_delete_log_handover(transaction, &error);
+                }
+                unregister_logged_delete(&lock, transaction);
+            }
+            Ok(())
+        })
+        .await
+    {
+        abort_delete_log_handover(transaction, &error);
+    }
+    lease
+}
+
+const EVENT_DELETE_LOG_HANDOVER: &str = "delete_log_handover";
+const LOG_COMPONENT_ECSTORE: &str = "ecstore";
+const LOG_SUBSYSTEM_DISK_OS: &str = "disk_os";
+
+fn abort_delete_log_handover(transaction: uuid::Uuid, error: &io::Error) -> ! {
+    tracing::error!(
+        event = EVENT_DELETE_LOG_HANDOVER,
+        component = LOG_COMPONENT_ECSTORE,
+        subsystem = LOG_SUBSYSTEM_DISK_OS,
+        result = "aborting",
+        %transaction,
+        error_kind = ?error.kind(),
+        raw_os_error = ?error.raw_os_error(),
+        "Delete log handover failed"
+    );
+    // Replay on restart restores a state the legacy protocol can settle.
+    std::process::abort();
+}
+
+/// A delete whose durability still depends on its disk's delete log.
+pub(crate) trait LoggedDeleteHandover: Send + Sync {
+    fn path(&self) -> &Path;
+    fn transaction(&self) -> uuid::Uuid;
+    /// Make its state durable without the log (blocking).
+    fn handover(&self) -> io::Result<()>;
+}
+
+pub(crate) fn register_logged_delete(lock: &MetadataMutationLockHandle, pending: Arc<dyn LoggedDeleteHandover>) {
+    lock.0.pending_deletes.lock().push(pending);
+}
+
+pub(crate) fn unregister_logged_delete(lock: &MetadataMutationLockHandle, transaction: uuid::Uuid) {
+    lock.0
+        .pending_deletes
+        .lock()
+        .retain(|pending| pending.transaction() != transaction);
+}
+
+fn logged_deletes(lock: &MetadataMutationLockHandle, allowed: Option<uuid::Uuid>) -> Vec<Arc<dyn LoggedDeleteHandover>> {
+    lock.0
+        .pending_deletes
+        .lock()
+        .iter()
+        .filter(|pending| Some(pending.transaction()) != allowed)
+        .cloned()
+        .collect()
 }
 
 /// Keeps a namespace transaction serialized even when its async waiter is
@@ -9996,6 +10093,91 @@ mod tests {
     use std::time::Duration;
     use tempfile::tempdir;
     use tracing_subscriber::fmt::MakeWriter;
+
+    #[tokio::test]
+    async fn cancelled_metadata_handover_keeps_lease_until_all_records_are_durable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Handover {
+            path: PathBuf,
+            transaction: uuid::Uuid,
+            gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+            completed: AtomicUsize,
+        }
+
+        impl LoggedDeleteHandover for Handover {
+            fn path(&self) -> &Path {
+                &self.path
+            }
+
+            fn transaction(&self) -> uuid::Uuid {
+                self.transaction
+            }
+
+            fn handover(&self) -> io::Result<()> {
+                if let Some((entered, release)) = self.gate.lock().expect("handover gate").take() {
+                    let _ = entered.send(());
+                    let _ = release.blocking_recv();
+                }
+                self.completed.fetch_add(1, Ordering::Release);
+                Ok(())
+            }
+        }
+
+        let root = tempdir().expect("drive");
+        let queue = register_disk_blocking_queue(root.path(), root.path());
+        let path = root.path().join("bucket/key");
+        let lock = lookup_metadata_mutation_lock(&path);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let first = Arc::new(Handover {
+            path: path.clone(),
+            transaction: uuid::Uuid::new_v4(),
+            gate: Mutex::new(Some((entered_tx, release_rx))),
+            completed: AtomicUsize::new(0),
+        });
+        register_logged_delete(&lock, first.clone());
+        drop(acquire_metadata_mutation_lease_allowing(&lock, None, Some(first.transaction)).await);
+        assert_eq!(first.completed.load(Ordering::Acquire), 0, "the delete can continue its own transaction");
+        let second = Arc::new(Handover {
+            path,
+            transaction: uuid::Uuid::new_v4(),
+            gate: Mutex::new(None),
+            completed: AtomicUsize::new(0),
+        });
+        register_logged_delete(&lock, second.clone());
+
+        let owner = Arc::new(());
+        let weak_owner = Arc::downgrade(&owner);
+        let waiting_lock = lock.clone();
+        let waiting = tokio::spawn(async move { acquire_metadata_mutation_lease_with_lock(&waiting_lock, Some(owner)).await });
+        tokio::time::timeout(Duration::from_secs(10), entered_rx)
+            .await
+            .expect("the blocking handover started")
+            .expect("receive handover entry");
+        waiting.abort();
+        assert!(matches!(waiting.await, Err(err) if err.is_cancelled()));
+        assert!(
+            Arc::clone(&lock.0.gate).try_lock_owned().is_err(),
+            "another mutation cannot overtake a detached handover"
+        );
+        assert!(weak_owner.upgrade().is_some(), "the worker retains the caller's parent owner");
+        assert_eq!(logged_deletes(&lock, None).len(), 2, "pending records survive cancellation");
+        release_tx.send(()).expect("release handover");
+        let next = tokio::time::timeout(Duration::from_secs(10), acquire_metadata_mutation_lease_with_lock(&lock, None))
+            .await
+            .expect("the next mutation can acquire the lease after both handovers");
+        assert_eq!(first.completed.load(Ordering::Acquire), 1);
+        assert_eq!(second.completed.load(Ordering::Acquire), 1);
+        assert!(logged_deletes(&lock, None).is_empty());
+        drop(lock);
+        let same_key = lookup_metadata_mutation_lock(&root.path().join("bucket/key"));
+        assert!(
+            Arc::clone(&same_key.0.gate).try_lock_owned().is_err(),
+            "an active lease keeps the same entry in the weak registry"
+        );
+        drop((next, queue));
+    }
 
     #[tokio::test]
     async fn rename_staging_leases_are_ordered_and_deduplicated() {

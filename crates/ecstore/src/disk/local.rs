@@ -20,7 +20,14 @@ mod read_path_tests;
 use self::commit::lock_rename_commit_directories;
 
 mod commit;
+mod delete_log;
+#[cfg(all(test, unix))]
+pub(crate) use delete_log::committed_paths_for_test;
+#[cfg(feature = "fuzzing")]
+pub(crate) use delete_log::fuzz_decode as fuzz_decode_delete_log;
 pub(super) mod delete_recovery;
+#[cfg(all(test, unix))]
+pub(crate) use delete_log::force_enable_for_test as force_delete_log_for_test;
 pub(crate) use delete_recovery::DiscoverySession;
 mod delete_reserve;
 #[cfg(all(unix, test))]
@@ -8764,6 +8771,9 @@ pub struct LocalDisk {
     publication_root: os::PublicationRoot,
     publication_history: Option<os::NativePublicationRegistration>,
     delete_reserve: Arc<delete_reserve::DeleteReserve>,
+    /// Group-committed delete log (`RUSTFS_DELETE_LOG_ENABLE`); `None` keeps
+    /// the per-object barriers.
+    delete_log: Option<Arc<delete_log::DeleteLog>>,
     multipart_proof_authority: parking_lot::RwLock<Option<crate::disk::multipart_source::ProofVerificationContext>>,
     missing_abort_fences: Arc<multipart_source_state::MissingAbortFenceSet>,
     pub(crate) usage_watch_binding: Arc<super::usage_watch::DiskUsageWatchBinding>,
@@ -9491,31 +9501,6 @@ impl LocalDisk {
         .await
         .map_err(DiskError::from)?;
 
-        let startup_cleanup_ready = Arc::new(AtomicU32::new(u32::from(!cleanup)));
-        let startup_cleanup_notify = Arc::new(Notify::new());
-
-        if cleanup
-            && let Err(err) = Self::cleanup_tmp_on_startup(
-                &io_root,
-                &publication_root,
-                startup_cleanup_ready.clone(),
-                startup_cleanup_notify.clone(),
-            )
-            .await
-        {
-            startup_cleanup_ready.store(1, Ordering::Release);
-            startup_cleanup_notify.notify_waiters();
-            warn!(
-                event = EVENT_DISK_LOCAL_STARTUP_CLEANUP,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
-                root = ?root,
-                state = "failed",
-                error = ?err,
-                "Local disk startup cleanup failed"
-            );
-        }
-
         // Use optimized path resolution instead of absolutize_virtually
         let format_path = root.join(RUSTFS_META_BUCKET).join(super::FORMAT_CONFIG_FILE);
         let io_format_path = io_root.join(RUSTFS_META_BUCKET).join(super::FORMAT_CONFIG_FILE);
@@ -9560,6 +9545,48 @@ impl LocalDisk {
                     disk_ids: cohort.clone(),
                 });
             }
+        }
+
+        // Replay only after the disk format and slot have been checked,
+        // before startup cleanup or requests can touch the namespace.
+        let (log_root, log_enabled) = (io_root.clone(), delete_log::enabled());
+        let log_publication_root = publication_root.clone();
+        let lease = os::acquire_namespace_mutation_lease_with_owner(&io_root, None).await;
+        let delete_log = os::run_blocking_namespace_operation_with_sync(lease, true, move || {
+            // The async caller can be cancelled before the worker opens its own
+            // handle. Keep the descriptor behind log_root alive until then.
+            let _publication_root = log_publication_root;
+            delete_log::DeleteLog::open(&log_root, log_enabled)
+        })
+        .await
+        .inspect_err(|err| {
+            log_startup_disk_io_error("delete_log_replay", &root, err);
+        })
+        .map_err(map_startup_root_io_error)?;
+
+        let startup_cleanup_ready = Arc::new(AtomicU32::new(u32::from(!cleanup)));
+        let startup_cleanup_notify = Arc::new(Notify::new());
+
+        if cleanup
+            && let Err(err) = Self::cleanup_tmp_on_startup(
+                &io_root,
+                &publication_root,
+                startup_cleanup_ready.clone(),
+                startup_cleanup_notify.clone(),
+            )
+            .await
+        {
+            startup_cleanup_ready.store(1, Ordering::Release);
+            startup_cleanup_notify.notify_waiters();
+            warn!(
+                event = EVENT_DISK_LOCAL_STARTUP_CLEANUP,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                root = ?root,
+                state = "failed",
+                error = ?err,
+                "Local disk startup cleanup failed"
+            );
         }
 
         let format_info = FormatInfo {
@@ -9635,6 +9662,7 @@ impl LocalDisk {
         super::dir_listing_cache::register_disk_root(&[root.as_path(), io_root.as_path()]);
         let mut disk = Self {
             delete_reserve,
+            delete_log,
             multipart_index,
             root: root.clone(),
             publication_root,
@@ -12943,6 +12971,27 @@ impl LocalDisk {
                 namespace_owner.clone(),
             )
             .await;
+        }
+
+        // With the delete log on, DeleteObjects keys take the fused fast path
+        // of DeleteObject (one version, no generation guard), so they log too.
+        if self.delete_log.is_some()
+            && expected_current.is_none()
+            && let [fi] = fis
+            && let Some(rollback_dir) = opts.old_data_dir
+            && let Some(()) = self
+                .try_fused_recoverable_delete_version_with_paths(
+                    volume,
+                    path,
+                    fi,
+                    opts,
+                    rollback_dir,
+                    namespace_owner.clone(),
+                    None,
+                )
+                .await?
+        {
+            return Ok(());
         }
 
         let (data, _) = match self
@@ -19518,7 +19567,7 @@ impl DiskAPI for LocalDisk {
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_volume(&self, volume: &str, force_delete: bool) -> Result<()> {
         let p = self.io_get_bucket_path(volume)?;
-        let _volume_mutation_guard = os::disk_volume_mutation_lock(&self.root, volume).write_owned().await;
+        let volume_mutation_guard = Arc::new(os::disk_volume_mutation_lock(&self.root, volume).write_owned().await);
 
         // Fence any in-flight native `make_volume` worker for this volume: wait for
         // an already-executing `mkdir` to finish so removal below deletes it, and
@@ -19528,6 +19577,26 @@ impl DiskAPI for LocalDisk {
         let delete_fence_guard = spawn_blocking_with_resource_ownership(move || VolumeDeleteFenceGuard::enter(volume_fence))
             .await
             .map_err(|_| DiskError::Io(IoError::other("volume delete fence task failed")))?;
+
+        if let Some(log) = &self.delete_log {
+            let bucket_dir = p
+                .strip_prefix(self.io_root())
+                .map_err(|_| DiskError::InvalidPath)?
+                .to_path_buf();
+            let log = Arc::clone(log);
+            // The fsync worker retains the guard even if the caller is
+            // cancelled. The volume lock precedes the namespace lease; do
+            // not take an object metadata lock from the volume write side.
+            let lease = os::acquire_namespace_mutation_lease_with_queue(
+                &p,
+                self.blocking_queue.clone(),
+                Some(volume_mutation_guard.clone()),
+            )
+            .await;
+            os::run_blocking_namespace_operation_with_sync(lease, true, move || log.handover_bucket(&bucket_dir))
+                .await
+                .map_err(to_file_error)?;
+        }
 
         // A streaming reader's snapshot lease defers the physical cleanup of
         // data dirs whose version delete already committed. Those remnants are
@@ -19550,7 +19619,7 @@ impl DiskAPI for LocalDisk {
         let mount_lease = Arc::clone(&self.mount_lease);
         let res = tokio::spawn(async move {
             let _usage_owner = usage_owner;
-            let _volume_mutation_guard = _volume_mutation_guard;
+            let _volume_mutation_guard = volume_mutation_guard;
             let _delete_fence_guard = delete_fence_guard;
             let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([physical_path.as_path()]);
             let result = if force_delete {

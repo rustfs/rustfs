@@ -6475,8 +6475,8 @@ dependencies = [
 name = "rustfs-rio"
 version = "1.1.0"
 dependencies = [
- "aes-gcm",
  "arc-swap",
+ "aws-lc-rs",
  "base64-simd",
  "bytes",
  "crc-fast",
