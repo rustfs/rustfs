@@ -2219,7 +2219,7 @@ fn run_server<'a>(
                 );
                 let prefix_volumes: Vec<String> = prefix_pools.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
                 instance_ctx.replace_endpoints(prefix_pools.clone());
-                if let Err(err) = crate::storage_api::startup::storage::refresh_local_disks_for_topology_reload(
+                if let Err(err) = crate::storage_api::startup::storage::stage_prefix_local_disks_preserving_rpc_map(
                     &instance_ctx,
                     prefix_pools.clone(),
                 )
@@ -2254,6 +2254,7 @@ fn run_server<'a>(
             }
         };
 
+        crate::pool_reload::clear_startup_peer_drift_error(&server_ctx);
         crate::pool_reload::reconcile_startup_maintenance_state(&server_ctx, &store).await;
         if !staged_rolling_prefix {
             crate::pool_reload::notify_peers_rolling_expansion_committed(&server_ctx, &active_endpoint_pools).await;

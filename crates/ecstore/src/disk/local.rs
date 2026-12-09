@@ -17163,6 +17163,14 @@ impl DiskAPI for LocalDisk {
                             continue;
                         }
                         resp.results[i] = CHECK_PART_FILE_NOT_FOUND;
+                    } else if matches!(
+                        e,
+                        DiskError::FaultyDisk | DiskError::UnformattedDisk | DiskError::DiskNotFound | DiskError::Timeout
+                    ) {
+                        // Propagate drive/mount faults directly so DiskStore health tracking
+                        // isolates the failing drive and heal maps the error to offline
+                        // (`CHECK_PART_DISK_NOT_FOUND`) instead of swallowing it as `CHECK_PART_UNKNOWN`.
+                        return Err(e);
                     } else {
                         error!(
                             event = EVENT_DISK_LOCAL_CHECK_PARTS,

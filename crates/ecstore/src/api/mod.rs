@@ -823,7 +823,7 @@ pub mod storage {
         analyze_topology_transition, find_local_disk_by_ref, find_local_disk_by_ref_for_rpc,
         find_local_disk_by_ref_for_scanner_rpc, init_local_disks, init_local_disks_with_instance_ctx, init_lock_clients,
         prewarm_local_disk_id_map, prewarm_local_disk_id_map_with_instance_ctx, refresh_local_disks_for_topology_reload,
-        refresh_lock_clients, summarize_endpoint_pools, summarize_pool_geometry,
+        refresh_lock_clients, stage_prefix_local_disks_preserving_rpc_map, summarize_endpoint_pools, summarize_pool_geometry,
     };
     pub use crate::store::{HealObjectAbsenceProof, HealObjectStorageResult};
 }

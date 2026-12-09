@@ -1948,19 +1948,27 @@ impl PeerHealthState {
 ///
 /// Healthy slow disks and single-disk I/O faults do not trigger host-level degradation
 /// (`HOST_TIMEOUT_MIN_DISTINCT_DISKS = 2`), so multipart uploads preserve their full
-/// per-disk slow-disk tolerance while avoiding 30s hangs against partitioned hosts.
+/// per-disk slow-disk tolerance while avoiding 30s hangs against partitioned hosts or
+/// individually faulted drives (including `Nx1` topologies).
 struct PeerHealthAwareWriter {
     inner: Option<FileWriter>,
     health: Arc<DiskHealthTracker>,
+    faulty_wait: StdMutex<Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
     degraded_wait: StdMutex<Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
     aborted_kind: Option<io::ErrorKind>,
 }
 
 impl PeerHealthAwareWriter {
-    fn new(inner: FileWriter, health: Arc<DiskHealthTracker>, degraded_token: CancellationToken) -> Self {
+    fn new(
+        inner: FileWriter,
+        health: Arc<DiskHealthTracker>,
+        faulty_token: CancellationToken,
+        degraded_token: CancellationToken,
+    ) -> Self {
         Self {
             inner: Some(inner),
             health,
+            faulty_wait: StdMutex::new(Box::pin(faulty_token.cancelled_owned())),
             degraded_wait: StdMutex::new(Box::pin(degraded_token.cancelled_owned())),
             aborted_kind: None,
         }
@@ -1968,8 +1976,8 @@ impl PeerHealthAwareWriter {
 
     fn aborted_error(kind: io::ErrorKind) -> io::Error {
         match kind {
-            io::ErrorKind::BrokenPipe => io::Error::new(kind, "remote disk marked faulty during write stream"),
-            _ => io::Error::new(io::ErrorKind::TimedOut, "remote peer host degraded during write stream"),
+            io::ErrorKind::BrokenPipe => io::Error::new(io::ErrorKind::BrokenPipe, DiskError::FaultyDisk),
+            _ => io::Error::new(io::ErrorKind::TimedOut, DiskError::Timeout),
         }
     }
 
@@ -1978,6 +1986,12 @@ impl PeerHealthAwareWriter {
             return Some(Self::aborted_error(kind));
         }
         if self.health.is_faulty() {
+            self.inner = None;
+            self.aborted_kind = Some(io::ErrorKind::BrokenPipe);
+            return Some(Self::aborted_error(io::ErrorKind::BrokenPipe));
+        }
+        let faulty_wait = self.faulty_wait.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if faulty_wait.as_mut().poll(cx).is_ready() {
             self.inner = None;
             self.aborted_kind = Some(io::ErrorKind::BrokenPipe);
             return Some(Self::aborted_error(io::ErrorKind::BrokenPipe));
@@ -2055,7 +2069,10 @@ impl AsyncWrite for PeerHealthAwareWriter {
 }
 
 const HOST_TIMEOUT_CORRELATION_WINDOW: Duration = Duration::from_secs(15);
-const HOST_TIMEOUT_DEGRADATION_TTL: Duration = Duration::from_secs(5);
+// Keep degradation TTL > HOST_TIMEOUT_REPROBE_INTERVAL (2s) + a 5s unary probe timeout
+// so a sustained partition never hits a mid-partition gap where `is_degraded()` clears
+// before the periodic re-probe times out and extends `degraded_until`.
+const HOST_TIMEOUT_DEGRADATION_TTL: Duration = Duration::from_secs(10);
 const HOST_TIMEOUT_REPROBE_INTERVAL: Duration = Duration::from_secs(2);
 const HOST_TIMEOUT_MIN_DISTINCT_DISKS: usize = 2;
 const QUORUM_RECOVERY_PROBE_FAIL_COOLDOWN: Duration = Duration::from_secs(2);
@@ -2784,6 +2801,10 @@ impl RemoteDisk {
     }
 
     async fn open_write_with_retry(&self, request: WriteStreamRequest) -> Result<FileWriter> {
+        let faulty_token = self.health.faulty_token();
+        if faulty_token.is_cancelled() {
+            return Err(DiskError::FaultyDisk);
+        }
         let degraded_token = self.peer_health.degraded_token();
         if degraded_token.is_cancelled() {
             return Err(DiskError::Timeout);
@@ -2799,6 +2820,7 @@ impl RemoteDisk {
         loop {
             let open_res = tokio::select! {
                 biased;
+                _ = faulty_token.cancelled() => return Err(DiskError::FaultyDisk),
                 _ = degraded_token.cancelled() => return Err(DiskError::Timeout),
                 res = self.data_transport.open_write(request.clone()) => res,
             };
@@ -2810,7 +2832,12 @@ impl RemoteDisk {
                     {
                         crate::cluster::rpc::runtime_sources::record_remote_disk_open_write_retry_success(classification);
                     }
-                    return Ok(Box::new(PeerHealthAwareWriter::new(writer, Arc::clone(&self.health), degraded_token)));
+                    return Ok(Box::new(PeerHealthAwareWriter::new(
+                        writer,
+                        Arc::clone(&self.health),
+                        faulty_token,
+                        degraded_token,
+                    )));
                 }
                 Err(err) if attempt < REMOTE_DISK_OPEN_WRITE_MAX_ATTEMPTS && Self::is_retryable_open_write_error(&err) => {
                     if let Some(classification) = err.internode_http_error_kind() {
@@ -2829,6 +2856,7 @@ impl RemoteDisk {
                     );
                     tokio::select! {
                         biased;
+                        _ = faulty_token.cancelled() => return Err(DiskError::FaultyDisk),
                         _ = degraded_token.cancelled() => return Err(DiskError::Timeout),
                         _ = tokio::time::sleep(REMOTE_DISK_OPEN_WRITE_RETRY_BACKOFF) => {}
                     }
@@ -14120,7 +14148,8 @@ mod tests {
             shutdown_gate: Some(rx),
             dropped: Arc::clone(&dropped),
         });
-        let mut writer = PeerHealthAwareWriter::new(inner, disk_health, peer_health.degraded_token());
+        let mut writer =
+            PeerHealthAwareWriter::new(inner, Arc::clone(&disk_health), disk_health.faulty_token(), peer_health.degraded_token());
         writer
             .write_all(b"part-payload")
             .await
@@ -14138,11 +14167,91 @@ mod tests {
             .expect("shutdown should abort promptly on peer degradation")
             .expect_err("shutdown should return TimedOut when peer degrades");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            matches!(DiskError::from(err), DiskError::Timeout),
+            "degraded-peer write abort must downcast to typed DiskError::Timeout for 503 quorum reduction"
+        );
         assert!(dropped.load(Ordering::Acquire), "underlying stream writer should be dropped on abort");
 
         // Subsequent polls after abort must continue returning TimedOut rather than hanging.
         let follow_up = writer.shutdown().await.expect_err("follow-up shutdown should remain failed");
         assert_eq!(follow_up.kind(), io::ErrorKind::TimedOut);
+        assert!(matches!(DiskError::from(follow_up), DiskError::Timeout));
+    }
+
+    #[tokio::test]
+    async fn test_peer_health_aware_writer_wakes_and_aborts_on_single_disk_faulty_transition() {
+        let peer_health = Arc::new(PeerHealthState::default());
+        let disk_health = Arc::new(DiskHealthTracker::new());
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let inner: FileWriter = Box::new(PendingShutdownTestWriter {
+            shutdown_gate: Some(rx),
+            dropped: Arc::clone(&dropped),
+        });
+        let mut writer =
+            PeerHealthAwareWriter::new(inner, Arc::clone(&disk_health), disk_health.faulty_token(), peer_health.degraded_token());
+        writer
+            .write_all(b"single-disk-payload")
+            .await
+            .expect("buffered write should succeed");
+
+        let disk_health_bg = Arc::clone(&disk_health);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            disk_health_bg.set_faulty();
+        });
+
+        let err = tokio::time::timeout(Duration::from_secs(2), writer.shutdown())
+            .await
+            .expect("shutdown should wake and abort promptly when DiskHealthTracker marks drive faulty")
+            .expect_err("shutdown should return BrokenPipe when drive faults");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(
+            matches!(DiskError::from(err), DiskError::FaultyDisk),
+            "faulty-disk write abort must downcast to typed DiskError::FaultyDisk"
+        );
+        assert!(dropped.load(Ordering::Acquire), "underlying stream writer should be dropped on abort");
+
+        // Verify quorum reduction classifies majority FaultyDisk aborts as ErasureWriteQuorum
+        // (HTTP 503 storage_write_quorum) rather than raw DiskError::Io (HTTP 500).
+        let quorum_errs = vec![
+            None,
+            None,
+            Some(DiskError::from(PeerHealthAwareWriter::aborted_error(io::ErrorKind::BrokenPipe))),
+            Some(DiskError::from(PeerHealthAwareWriter::aborted_error(io::ErrorKind::BrokenPipe))),
+            Some(DiskError::from(PeerHealthAwareWriter::aborted_error(io::ErrorKind::BrokenPipe))),
+            Some(DiskError::from(PeerHealthAwareWriter::aborted_error(io::ErrorKind::BrokenPipe))),
+        ];
+        assert_eq!(
+            crate::disk::error_reduce::reduce_write_quorum_errs(
+                &quorum_errs,
+                crate::disk::error_reduce::OBJECT_OP_IGNORED_ERRS,
+                4,
+            ),
+            Some(DiskError::ErasureWriteQuorum)
+        );
+        // And verify majority HostDegraded aborts reduce to typed DiskError::Timeout (HTTP 503 storage_timeout).
+        let timeout_errs = vec![
+            None,
+            None,
+            Some(DiskError::from(PeerHealthAwareWriter::aborted_error(io::ErrorKind::TimedOut))),
+            Some(DiskError::from(PeerHealthAwareWriter::aborted_error(io::ErrorKind::TimedOut))),
+            Some(DiskError::from(PeerHealthAwareWriter::aborted_error(io::ErrorKind::TimedOut))),
+            Some(DiskError::from(PeerHealthAwareWriter::aborted_error(io::ErrorKind::TimedOut))),
+        ];
+        assert_eq!(
+            crate::disk::error_reduce::reduce_write_quorum_errs(
+                &timeout_errs,
+                crate::disk::error_reduce::OBJECT_OP_IGNORED_ERRS,
+                4,
+            ),
+            Some(DiskError::Timeout)
+        );
+
+        // Once the drive recovers, DiskHealthTracker issues a fresh uncancelled faulty_token.
+        disk_health.set_ok();
+        assert!(!disk_health.faulty_token().is_cancelled());
     }
 
     #[tokio::test]
@@ -14155,7 +14264,8 @@ mod tests {
             shutdown_gate: Some(rx),
             dropped: Arc::clone(&dropped),
         });
-        let mut writer = PeerHealthAwareWriter::new(inner, disk_health, peer_health.degraded_token());
+        let mut writer =
+            PeerHealthAwareWriter::new(inner, Arc::clone(&disk_health), disk_health.faulty_token(), peer_health.degraded_token());
         writer.write_all(b"slow-healthy-part").await.expect("write should succeed");
 
         // A single slow/timed-out sibling disk does not degrade the host; shutdown completes.

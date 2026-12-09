@@ -908,6 +908,7 @@ pub(crate) struct PoolReloadRuntime {
     startup_peer_drift_error: SyncRwLock<Option<String>>,
     bootstrap_endpoints: SyncRwLock<Option<EndpointServerPools>>,
     staged_rolling_expansion: SyncRwLock<Option<StagedRollingExpansion>>,
+    rolling_expansion_observed: AtomicBool,
     rolling_activate_notify: tokio::sync::Notify,
 }
 
@@ -2087,6 +2088,7 @@ pub(crate) fn register_runtime(
         startup_peer_drift_error: SyncRwLock::new(None),
         bootstrap_endpoints: SyncRwLock::new(None),
         staged_rolling_expansion: SyncRwLock::new(None),
+        rolling_expansion_observed: AtomicBool::new(false),
         rolling_activate_notify: tokio::sync::Notify::new(),
     });
 
@@ -2467,7 +2469,11 @@ fn local_probe_response(runtime: &PoolReloadRuntime) -> BoxFuture<'_, PeerProbeR
                 .server_ctx
                 .bootstrap_target()
                 .is_some_and(|target| target.is_startup_formats_ready());
-        let startup_drift_detected = runtime.startup_peer_drift_error.read().clone();
+        let startup_drift_detected = if store_opt.is_some() {
+            None
+        } else {
+            runtime.startup_peer_drift_error.read().clone()
+        };
 
         PeerProbeResponse {
             version: crate::version::get_version(),
@@ -5856,6 +5862,12 @@ pub(crate) fn handle_peer_pool_reload_signal<'a>(
                         || !probe_req.sender_active_pool_topologies.is_empty())
                 {
                     let sender_label = probe_req.sender_host.as_deref().unwrap_or("peer");
+                    let sender_is_rolling_prefix = runtime.rolling_expansion_observed.load(Ordering::Acquire)
+                        && !probe_req.sender_active_pool_topologies.is_empty()
+                        && probe_req.sender_active_pool_topologies.len() < resp.active_pool_topologies.len()
+                        && resp
+                            .active_pool_topologies
+                            .starts_with(&probe_req.sender_active_pool_topologies);
                     let drift = compare_startup_peer_topology(
                         sender_label,
                         &resp.active_pool_topologies,
@@ -5868,7 +5880,7 @@ pub(crate) fn handle_peer_pool_reload_signal<'a>(
                         probe_req.sender_effective_rrs_parity,
                         probe_req.sender_erasure_set_drive_count,
                         false,
-                        false,
+                        sender_is_rolling_prefix,
                     );
                     if !drift.is_empty() {
                         let msg = drift.join("; ");
@@ -6319,6 +6331,14 @@ fn classify_startup_topology_plan(
     }
 }
 
+/// Clear any transient pre-store `startup_peer_drift_error` once `ECStore` has
+/// initialized so a ready node never echoes stale startup drift on future probes.
+pub(crate) fn clear_startup_peer_drift_error(slot: &Arc<ServerContextSlot>) {
+    if let Ok(runtime) = resolve_runtime(Some(slot)) {
+        *runtime.startup_peer_drift_error.write() = None;
+    }
+}
+
 /// Update `active_volumes` to reflect the staged rolling-expansion prefix while
 /// preserving the full target topology inside `staged_rolling_expansion`.
 pub(crate) fn stage_rolling_expansion_prefix_volumes(slot: &Arc<ServerContextSlot>, prefix_volumes: Vec<String>) {
@@ -6405,6 +6425,7 @@ pub(crate) fn spawn_staged_rolling_expansion_watcher(slot: &Arc<ServerContextSlo
                         .await
                         {
                             Ok((_, new_gen, prev_pools, new_pools, _)) => {
+                                *runtime.bootstrap_endpoints.write() = Some(staged.target_endpoints.clone());
                                 *runtime.staged_rolling_expansion.write() = None;
                                 info!(
                                     event = EVENT_POOL_HOT_RELOAD,
@@ -6596,6 +6617,16 @@ pub(crate) fn verify_startup_peer_topology_agreement_pre_store<'a>(
                     .enumerate()
                     .all(|(idx, pool)| idx >= existing_count || !pool.endpoints.as_ref().iter().any(|ep| ep.is_local))
             });
+
+            if reached_responses.values().any(|resp| {
+                resp.store_ready
+                    && !resp.maintenance_active
+                    && !resp.active_pool_topologies.is_empty()
+                    && resp.active_pool_topologies.len() < local_topologies.len()
+                    && local_topologies.starts_with(&resp.active_pool_topologies)
+            }) {
+                runtime.rolling_expansion_observed.store(true, Ordering::Release);
+            }
 
             let mut drift_errors = Vec::new();
             for (host, resp) in &reached_responses {
@@ -6821,6 +6852,7 @@ RUSTFS_REGION="us-west-2"
             startup_peer_drift_error: SyncRwLock::new(None),
             bootstrap_endpoints: SyncRwLock::new(None),
             staged_rolling_expansion: SyncRwLock::new(None),
+            rolling_expansion_observed: AtomicBool::new(false),
             rolling_activate_notify: tokio::sync::Notify::new(),
         };
 
@@ -7007,6 +7039,7 @@ RUSTFS_REGION="us-west-2"
             startup_peer_drift_error: SyncRwLock::new(None),
             bootstrap_endpoints: SyncRwLock::new(None),
             staged_rolling_expansion: SyncRwLock::new(None),
+            rolling_expansion_observed: AtomicBool::new(false),
             rolling_activate_notify: tokio::sync::Notify::new(),
         });
         {
@@ -7514,6 +7547,7 @@ RUSTFS_REGION="us-west-2"
                     startup_peer_drift_error: SyncRwLock::new(None),
                     bootstrap_endpoints: SyncRwLock::new(None),
                     staged_rolling_expansion: SyncRwLock::new(None),
+                    rolling_expansion_observed: AtomicBool::new(false),
                     rolling_activate_notify: tokio::sync::Notify::new(),
                 });
                 {
@@ -7881,6 +7915,96 @@ RUSTFS_REGION="us-west-2"
             vec!["http://pool-0-{0...2}:9000/data/rustfs{0...1}".to_string()],
             "rolling_wakeup must never mutate active_volumes directly"
         );
+
+        unregister_runtime(&slot);
+    }
+
+    #[tokio::test]
+    async fn inbound_probe_from_restarting_prefix_peer_does_not_poison_rolling_expansion() {
+        use crate::storage_api::site_replication::{Endpoint, Endpoints, PoolEndpoints};
+
+        let make_pool = |pool_idx: i32, host_prefix: &str, local_host: &str| -> PoolEndpoints {
+            let mut eps = Vec::new();
+            for h in 0..3 {
+                let host = format!("{host_prefix}-{h}");
+                for d in 0..2 {
+                    let mut ep =
+                        Endpoint::try_from(format!("http://{host}:9000/data/rustfs{d}").as_str()).expect("valid test endpoint");
+                    ep.is_local = host == local_host;
+                    ep.pool_idx = pool_idx;
+                    ep.set_idx = 0;
+                    ep.disk_idx = (h * 2 + d) as i32;
+                    eps.push(ep);
+                }
+            }
+            PoolEndpoints {
+                legacy: false,
+                set_count: 1,
+                cmd_line: format!("http://{host_prefix}-{{0...2}}:9000/data/rustfs{{0...1}}"),
+                drives_per_set: 6,
+                endpoints: Endpoints::from(eps),
+                platform: String::new(),
+            }
+        };
+
+        let slot = ServerContextSlot::new();
+        let expanded_vols = vec![
+            "http://pool-0-{0...2}:9000/data/rustfs{0...1}".to_string(),
+            "http://pool-1-{0...2}:9000/data/rustfs{0...1}".to_string(),
+        ];
+        register_runtime(
+            slot.clone(),
+            "127.0.0.1:9000".parse().expect("valid addr"),
+            "127.0.0.1:9000".to_string(),
+            expanded_vols,
+            CancellationToken::new(),
+            PoolReloadHooks::default(),
+        );
+        let runtime = resolve_runtime(Some(&slot)).expect("runtime registered");
+
+        let pool0 = make_pool(0, "pool-0", "pool-0-0");
+        let pool1 = make_pool(1, "pool-1", "pool-0-0");
+        let expanded_eps = EndpointServerPools::from(vec![pool0.clone(), pool1]);
+        let prefix_eps = EndpointServerPools::from(vec![pool0]);
+        let prefix_fp = build_pool_topology_fingerprints(&prefix_eps, None, None).expect("prefix fp");
+        *runtime.bootstrap_endpoints.write() = Some(expanded_eps);
+
+        // Mark that this node observed live rolling expansion peers serving the prefix.
+        runtime.rolling_expansion_observed.store(true, Ordering::Release);
+
+        // An un-upgraded 1-pool peer restarts concurrently and sends PEER_OP_PROBE([pool-0]).
+        let probe_req = PeerProbeRequest {
+            config_file_path: None,
+            sender_host: Some("pool-0-1:9000".to_string()),
+            sender_effective_standard_parity: Some(prefix_fp[0].standard_parity),
+            sender_effective_rrs_parity: Some(prefix_fp[0].rrs_parity),
+            sender_erasure_set_drive_count: None,
+            sender_active_pool_topologies: prefix_fp.clone(),
+        };
+        let payload = serde_json::to_string(&probe_req).expect("serialize probe");
+        let resp = handle_peer_pool_reload_signal(Some(&slot), PEER_OP_PROBE, &payload, false)
+            .await
+            .into_inner();
+        assert!(resp.success);
+        assert!(
+            runtime.startup_peer_drift_error.read().is_none(),
+            "restarting 1-pool predecessor must not poison rolling-expansion node: {:?}",
+            *runtime.startup_peer_drift_error.read()
+        );
+
+        // However, if a peer sends mismatched EC parity during rolling expansion, drift IS recorded.
+        let mut bad_ec_req = probe_req;
+        bad_ec_req.sender_effective_standard_parity = Some(prefix_fp[0].standard_parity + 1);
+        let bad_payload = serde_json::to_string(&bad_ec_req).expect("serialize bad probe");
+        let _ = handle_peer_pool_reload_signal(Some(&slot), PEER_OP_PROBE, &bad_payload, false).await;
+        assert!(
+            runtime.startup_peer_drift_error.read().is_some(),
+            "genuine EC parity drift must still be caught during rolling expansion"
+        );
+
+        // Clearing startup drift upon store readiness removes any sticky error.
+        clear_startup_peer_drift_error(&slot);
+        assert!(runtime.startup_peer_drift_error.read().is_none());
 
         unregister_runtime(&slot);
     }
