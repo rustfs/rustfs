@@ -68,11 +68,13 @@ members = [
     "crates/signer", # client signer
     "crates/sse", # S3 server-side encryption key resolution and metadata
     "crates/storage-api", # Storage API contracts
+    "crates/table-catalog", # S3 Tables (Iceberg REST) and S3 Vectors catalog engine
     "crates/test-utils", # Shared test bootstrap helpers (dev-dependency only)
     "crates/targets", # Target-specific configurations and utilities
     "crates/trusted-proxies", # Trusted proxies management
     "crates/tls-runtime", # Project-wide TLS runtime foundation
     "crates/utils", # Utility functions and helpers
+    "crates/vector-lance", # Lance S3 Vectors storage engine
     "crates/io-metrics", # I/O metrics collection for performance analysis
     "crates/io-core", # Buffered Bytes, mmap-then-copy, and aligned pread I/O helpers
     "crates/zip", # ZIP file handling and compression
@@ -162,11 +164,13 @@ rustfs-extension-schema = { path = "crates/extension-schema", version = "1.1.0" 
 rustfs-signer = { path = "crates/signer", version = "1.1.0" }
 rustfs-sse = { path = "crates/sse", version = "1.1.0" }
 rustfs-storage-api = { path = "crates/storage-api", version = "1.1.0" }
+rustfs-table-catalog = { path = "crates/table-catalog", version = "1.1.0" }
 rustfs-trusted-proxies = { path = "crates/trusted-proxies", version = "1.1.0" }
 rustfs-targets = { path = "crates/targets", version = "1.1.0" }
 rustfs-test-utils = { path = "crates/test-utils", version = "1.1.0" }
 rustfs-tls-runtime = { path = "crates/tls-runtime", version = "1.1.0" }
 rustfs-utils = { path = "crates/utils", version = "1.1.0" }
+rustfs-vector-lance = { path = "crates/vector-lance", version = "1.1.0" }
 rustfs-zip = { path = "./crates/zip", version = "1.1.0" }
 rustfs-dst-runtime = { path = "vendor/rustfs-dst-runtime", default-features = false }
 rustfs-dst-faults = { path = "vendor/rustfs-dst-faults", default-features = false }
@@ -318,7 +322,7 @@ crossbeam-queue = "0.3.14"
 crossbeam-channel = "0.5.17"
 crossbeam-deque = "0.8.8"
 crossbeam-utils = "0.8.23"
-datafusion = { default-features = false, version = "=54.2.0" }
+datafusion = { default-features = false, version = "=55.3.0" }
 ed25519-dalek = "3.0.0"
 faster-hex = "2.1.0"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
@@ -333,12 +337,12 @@ hex-simd = "0.8.0"
 highway = { version = "1.3.0" }
 hostname = "0.4.2"
 ipnetwork = { version = "0.21.1" }
-lance = { version = "=14.0.2", default-features = false }
-lance-core = { version = "=14.0.2", default-features = false }
-lance-file = { version = "=14.0.2", default-features = false }
-lance-index = { version = "=14.0.2", default-features = false }
-lance-io = { version = "=14.0.2", default-features = false }
-lance-table = { version = "=14.0.2", default-features = false }
+lance = { version = "=15.0.0", default-features = false }
+lance-core = { version = "=15.0.0", default-features = false }
+lance-file = { version = "=15.0.0", default-features = false }
+lance-index = { version = "=15.0.0", default-features = false }
+lance-io = { version = "=15.0.0", default-features = false }
+lance-table = { version = "=15.0.0", default-features = false }
 lazy_static = "1.5.1"
 libc = "0.2.191"
 cxx = "1"
