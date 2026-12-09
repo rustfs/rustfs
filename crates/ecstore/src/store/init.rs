@@ -701,6 +701,37 @@ impl ECStore {
             Err(err) => return Err(err),
         }
 
+        // On wide clusters (>=256 drives), let the pool-0 elected writer create
+        // `erasure-ec-lock.json` first while followers poll the shared-read path,
+        // avoiding a 256-node exclusive write-lock storm on first boot (BUG-NEW-29).
+        let total_drives: usize = self
+            .pools
+            .iter()
+            .map(|pool| pool.disk_set.iter().map(|set| set.set_drive_count).sum::<usize>())
+            .sum();
+        let is_pool0_leader = self
+            .pools
+            .first()
+            .is_some_and(|pool| pool_first_endpoint_is_local(&pool.endpoints));
+        if total_drives >= 256 && !is_pool0_leader {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while tokio::time::Instant::now() < deadline {
+                let jitter_ms = (Uuid::new_v4().as_u128() as u64) % 500;
+                sleep(Duration::from_millis(500 + jitter_ms)).await;
+                match crate::config::com::read_config_preserve_empty(self.clone(), storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE)
+                    .await
+                {
+                    Ok(bytes) => {
+                        let existing = parse_and_validate(&bytes)?;
+                        self.ctx.set_locked_erasure_policy(existing);
+                        return Ok(existing);
+                    }
+                    Err(Error::ConfigNotFound) => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
         // First boot (lock absent): acquire distributed write lock on Pool 0,
         // re-check in case a peer just created it, otherwise persist once.
         let store_for_write = self.clone();
@@ -893,7 +924,7 @@ impl ECStore {
                 let mut times = 0_u32;
                 let mut interval = 1;
                 loop {
-                    match init_format::connect_load_init_formats_with_instance_ctx(
+                    let retry_err = match init_format::connect_load_init_formats_with_instance_ctx(
                         &instance_ctx,
                         pool_first_is_local,
                         &mut disks,
@@ -909,21 +940,34 @@ impl ECStore {
                         Err(e) if format_load_retry_exhausted(&e, times) => {
                             break Err(Error::other(format!("store init failed to load formats after {times} retries: {e}")));
                         }
-                        // Retrying so just drop the error
-                        Err(_) => {}
-                    }
+                        // Retrying so capture error summary for periodic visibility
+                        Err(e) => e,
+                    };
                     times = times.saturating_add(1);
                     if interval < 16 {
                         interval *= 2;
                     }
-                    debug!(
-                        event = EVENT_STORE_FORMAT_RETRY,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_STORE_INIT,
-                        retry_count = times,
-                        retry_delay_secs = interval,
-                        "Retrying storage format load"
-                    );
+                    if disks.len() >= 256 && times.is_multiple_of(3) {
+                        info!(
+                            event = EVENT_STORE_FORMAT_RETRY,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_STORE_INIT,
+                            retry_count = times,
+                            retry_delay_secs = interval,
+                            error = %retry_err,
+                            "Retrying storage format load"
+                        );
+                    } else {
+                        debug!(
+                            event = EVENT_STORE_FORMAT_RETRY,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_STORE_INIT,
+                            retry_count = times,
+                            retry_delay_secs = interval,
+                            error = %retry_err,
+                            "Retrying storage format load"
+                        );
+                    }
                     // Spread retries across peers on large clusters so followers do not hammer
                     // the elected bootstrap creator in lockstep waves.
                     let jitter_ms = if disks.len() >= 256 {
