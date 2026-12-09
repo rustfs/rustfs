@@ -441,8 +441,11 @@ impl Sets {
     }
 
     async fn monitor_and_connect_endpoints_task(sets: Weak<Sets>, mut rx: Receiver<()>) {
+        let large_cluster = sets.upgrade().is_some_and(|s| s.disk_set.len() >= 32);
         let startup_delay = tokio::time::sleep(if cfg!(any(test, feature = "test-util")) {
             Duration::from_secs(5)
+        } else if large_cluster {
+            Duration::from_secs(15)
         } else {
             Duration::from_secs(1)
         });
@@ -466,7 +469,7 @@ impl Sets {
         current.connect_disks().await;
         drop(current);
 
-        let mut interval = tokio::time::interval(if cfg!(any(test, feature = "test-util")) {
+        let mut interval = tokio::time::interval(if cfg!(any(test, feature = "test-util")) || large_cluster {
             Duration::from_secs(15)
         } else {
             Duration::from_secs(2)

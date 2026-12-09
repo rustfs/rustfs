@@ -1790,6 +1790,11 @@ impl ECStore {
     }
 
     fn list_read_fanout(&self) -> usize {
+        let total_sets: usize = self.pools.iter().map(|pool| pool.disk_set.len()).sum();
+        if total_sets > 32 {
+            let max_set_width = self.pools.iter().map(|pool| pool.set_drive_count).max().unwrap_or(0);
+            return 16usize.saturating_mul(max_set_width);
+        }
         self.pools.iter().fold(0usize, |total, pool| {
             total.saturating_add(pool.disk_set.len().saturating_mul(pool.set_drive_count))
         })
@@ -1951,6 +1956,161 @@ impl ECStore {
                 "store list_merged finished"
             );
             return Ok(outcome);
+        }
+
+        let all_sets: Vec<&Arc<SetDisks>> = self.pools.iter().flat_map(|sets| sets.disk_set.iter()).collect();
+        const LIST_MERGED_MAX_CONCURRENT_SETS: usize = 16;
+        if all_sets.len() > 32 {
+            // Large-cluster bounded-wave k-way merge (BUG-NEW-17):
+            // Avoid opening 256 sets x 16 drives = 4,096 concurrent HTTP/1.1 walk_dir streams
+            // simultaneously. Merge sets in waves of <=16 (<=256 concurrent streams), closing all
+            // wave sockets before the next wave, then perform a final in-memory k-way merge.
+            let mut wave_buffers: Vec<Vec<MetaCacheEntry>> = Vec::new();
+            let mut wave_outcomes: Vec<Result<ListPathRawOutcome>> = Vec::new();
+            let mut all_errs: Vec<Option<StorageError>> = Vec::with_capacity(all_sets.len());
+            let mut any_limit_reached = false;
+            let wave_entry_cap = if opts.limit > 0 && !list_path_folds_common_prefixes(&opts) {
+                Some((opts.limit as usize).saturating_add(16))
+            } else {
+                None
+            };
+
+            for chunk in all_sets.chunks(LIST_MERGED_MAX_CONCURRENT_SETS) {
+                if rx.is_cancelled() {
+                    break;
+                }
+                let wave_cancel = rx.child_token();
+                let mut futures = Vec::with_capacity(chunk.len());
+                let mut inputs = Vec::with_capacity(chunk.len());
+                let mut completions = Vec::with_capacity(chunk.len());
+                for set in chunk {
+                    let (send, recv) = list_merged_entry_channel();
+                    let (complete, completion) = oneshot::channel();
+                    inputs.push(recv);
+                    completions.push(Some(completion));
+                    let set_opts = opts.clone();
+                    let rx_clone = wave_cancel.clone();
+                    futures.push(async move {
+                        let result = if set_opts.authoritative {
+                            set.list_versions_authoritatively(rx_clone, set_opts, send).await
+                        } else {
+                            set.list_path(rx_clone, set_opts, send).await
+                        };
+                        let terminal = match &result {
+                            Err(StorageError::FileNotFound | StorageError::VolumeNotFound) => Ok(ListPathRawOutcome::default()),
+                            result => result.clone(),
+                        };
+                        let _ = complete.send(terminal);
+                        result
+                    });
+                }
+
+                let (wave_tx, mut wave_rx) = mpsc::channel::<MetaCacheEntry>(64);
+                let merge_cancel = wave_cancel.clone();
+                let merge_task = AbortOnDropHandle::new(tokio::spawn(
+                    async move {
+                        let result = merge_entry_channels_with_cuts(merge_cancel.clone(), inputs, completions, wave_tx, 1).await;
+                        if result.is_err() || result.as_ref().is_ok_and(|cut| cut.is_some()) {
+                            merge_cancel.cancel();
+                        }
+                        result
+                    }
+                    .instrument(tracing::Span::current()),
+                ));
+                let drain_cancel = wave_cancel.clone();
+                let drain_task = AbortOnDropHandle::new(tokio::spawn(async move {
+                    let mut collected = Vec::new();
+                    let mut capped = false;
+                    while let Some(entry) = wave_rx.recv().await {
+                        collected.push(entry);
+                        if wave_entry_cap.is_some_and(|cap| collected.len() >= cap) {
+                            capped = true;
+                            drain_cancel.cancel();
+                            break;
+                        }
+                    }
+                    (collected, capped)
+                }));
+
+                let results = join_all(futures).await;
+                let scan_cut = merge_task.await.map_err(Error::from)??;
+                let (collected, capped) = drain_task.await.map_err(Error::from)?;
+                let mut wave_limit_reached = scan_cut.is_some() || capped;
+                for result in results {
+                    match result {
+                        Ok(set_outcome) => {
+                            wave_limit_reached |= set_outcome.limit_reached;
+                            all_errs.push(None);
+                        }
+                        Err(StorageError::OperationCanceled) if capped => {
+                            all_errs.push(None);
+                        }
+                        Err(err) => all_errs.push(Some(err)),
+                    }
+                }
+                any_limit_reached |= wave_limit_reached;
+                let wave_cut = if scan_cut.is_some() {
+                    scan_cut
+                } else if capped {
+                    collected.last().map(|entry| entry.name.clone())
+                } else {
+                    None
+                };
+                wave_buffers.push(collected);
+                wave_outcomes.push(Ok(ListPathRawOutcome {
+                    limit_reached: wave_limit_reached,
+                    scan_cut: wave_cut,
+                }));
+            }
+
+            if is_all_not_found(&all_errs) {
+                return Ok(ListPathRawOutcome::default());
+            }
+            if let Some(err) = all_errs.iter().flatten().next() {
+                return Err(err.clone());
+            }
+
+            let mut final_inputs = Vec::with_capacity(wave_buffers.len());
+            let mut final_completions = Vec::with_capacity(wave_buffers.len());
+            let mut feeders = Vec::with_capacity(wave_buffers.len());
+            for (entries, outcome) in wave_buffers.into_iter().zip(wave_outcomes.into_iter()) {
+                let (tx, rcv) = list_merged_entry_channel();
+                let (comp_tx, comp_rx) = oneshot::channel();
+                final_inputs.push(rcv);
+                final_completions.push(Some(comp_rx));
+                let feeder_cancel = rx.clone();
+                feeders.push(async move {
+                    for entry in entries {
+                        if feeder_cancel.is_cancelled() || tx.send(entry).await.is_err() {
+                            break;
+                        }
+                    }
+                    drop(tx);
+                    let _ = comp_tx.send(outcome);
+                });
+            }
+            let final_cancel = rx.clone();
+            let final_merge = AbortOnDropHandle::new(tokio::spawn(
+                async move {
+                    let result =
+                        merge_entry_channels_with_cuts(final_cancel.clone(), final_inputs, final_completions, sender, 1).await;
+                    if result.is_err() || result.as_ref().is_ok_and(|cut| cut.is_some()) {
+                        final_cancel.cancel();
+                    }
+                    result
+                }
+                .instrument(tracing::Span::current()),
+            ));
+            let _ = join_all(feeders).await;
+            let final_scan_cut = final_merge.await.map_err(Error::from)??;
+            rustfs_io_metrics::record_stage_duration(
+                "store_list_objects_list_merged",
+                merge_started.elapsed().as_secs_f64() * 1000.0,
+            );
+            return Ok(ListPathRawOutcome {
+                limit_reached: any_limit_reached || final_scan_cut.is_some(),
+                scan_cut: final_scan_cut,
+            });
         }
 
         let mut futures = Vec::new();

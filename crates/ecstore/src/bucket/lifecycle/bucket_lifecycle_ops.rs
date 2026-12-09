@@ -2503,10 +2503,52 @@ fn expiry_worker_count(parallelism: std::num::NonZeroUsize) -> usize {
         .unwrap_or(parallelism.get().min(16))
 }
 
+fn cluster_total_drives_for_ilm_recovery(api: &ECStore) -> usize {
+    api.pools
+        .iter()
+        .map(|pool| pool.set_count.saturating_mul(pool.set_drive_count))
+        .sum()
+}
+
+fn should_run_cluster_ilm_recovery(api: &ECStore) -> bool {
+    if cluster_total_drives_for_ilm_recovery(api) < 256 {
+        return true;
+    }
+    api.pools
+        .first()
+        .is_some_and(|pool| pool.endpoints.endpoints.as_ref().first().is_some_and(|ep| ep.is_local))
+}
+
 pub async fn init_background_expiry(api: Arc<ECStore>) {
     let workers = expiry_worker_count(api.ctx.worker_parallelism());
 
     ExpiryState::resize_workers(workers, api.clone()).await;
+    if !should_run_cluster_ilm_recovery(&api) {
+        debug!(
+            event = EVENT_LIFECYCLE_WORKER_STATE,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+            "Deferring cluster-wide ILM recovery scanners to the elected pool-0 leader node"
+        );
+        return;
+    }
+    if cluster_total_drives_for_ilm_recovery(&api) >= 256 {
+        // Delay global `.rustfs.sys/ilm/` sweeps on large clusters so metadata and IAM
+        // startup complete without competing against 256-set walk_dir traffic.
+        let cancel_token = api.ctx.background_cancel_token().unwrap_or_default();
+        tokio::spawn(async move {
+            select! {
+                _ = cancel_token.cancelled() => return,
+                _ = tokio::time::sleep(StdDuration::from_secs(30)) => {}
+            }
+            let _ = spawn_tier_free_version_recovery_once(api.clone(), &TIER_FREE_VERSION_RECOVERY_STARTED);
+            spawn_tier_delete_journal_recovery_once(api.clone());
+            spawn_transition_transaction_recovery_once(api.clone());
+            spawn_recovery_disposition_maintenance_once(api.clone());
+            spawn_manual_transition_job_recovery_once(api);
+        });
+        return;
+    }
     let _ = spawn_tier_free_version_recovery_once(api.clone(), &TIER_FREE_VERSION_RECOVERY_STARTED);
     spawn_tier_delete_journal_recovery_once(api.clone());
     spawn_transition_transaction_recovery_once(api.clone());
