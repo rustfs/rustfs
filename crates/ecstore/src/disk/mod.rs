@@ -3835,6 +3835,11 @@ pub fn conv_part_err_to_int(err: &Option<Error>) -> usize {
             | DiskError::DiskOngoingReq
             | DiskError::RemoteClientUnavailable(_),
         ) => CHECK_PART_DISK_NOT_FOUND,
+        Some(DiskError::Io(io_err))
+            if error_conv::is_hardware_or_mount_io_error(io_err) || error_conv::is_timeout_io_error(io_err) =>
+        {
+            CHECK_PART_DISK_NOT_FOUND
+        }
         None => CHECK_PART_SUCCESS,
         _ => {
             tracing::warn!(
@@ -4289,6 +4294,18 @@ mod tests {
             CHECK_PART_FILE_NOT_FOUND
         );
         assert_eq!(conv_part_err_to_int(&Some(Error::from(DiskError::FileCorrupt))), CHECK_PART_FILE_CORRUPT);
+        #[cfg(unix)]
+        assert_eq!(
+            conv_part_err_to_int(&Some(Error::from(DiskError::Io(std::io::Error::from_raw_os_error(libc::EIO))))),
+            CHECK_PART_DISK_NOT_FOUND
+        );
+        assert_eq!(
+            conv_part_err_to_int(&Some(Error::from(DiskError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "disk timeout"
+            ))))),
+            CHECK_PART_DISK_NOT_FOUND
+        );
         assert_eq!(conv_part_err_to_int(&Some(Error::from(DiskError::Unexpected))), CHECK_PART_UNKNOWN);
     }
 
