@@ -96,6 +96,10 @@ pub(crate) fn parse_list_multipart_uploads_params(
         None => MAX_MULTIPART_UPLOADS_LIST as usize,
     };
 
+    // S3 treats an empty key-marker as absent and ignores any upload-id-marker
+    // supplied alongside it.
+    let key_marker = key_marker.filter(|marker| !marker.is_empty());
+
     if let Some(key_marker) = &key_marker
         && !key_marker.starts_with(prefix.as_str())
     {
@@ -171,6 +175,12 @@ mod tests {
         assert_eq!(parsed.prefix, "");
         assert_eq!(parsed.key_marker, None);
         assert_eq!(parsed.max_uploads, MAX_MULTIPART_UPLOADS_LIST as usize);
+    }
+
+    #[test]
+    fn test_parse_list_multipart_uploads_params_treats_an_empty_key_marker_as_absent() {
+        let parsed = parse_list_multipart_uploads_params(None, Some(String::new()), None).expect("expected valid params");
+        assert_eq!(parsed.key_marker, None);
     }
 
     #[test]

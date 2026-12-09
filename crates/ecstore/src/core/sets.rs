@@ -1112,14 +1112,11 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for Sets {
             source_truncated |= page.is_truncated;
         }
 
-        let page = paginate_multipart_listing(
-            uploads,
-            common_prefixes.into_iter().collect(),
-            key_marker.as_deref(),
-            key_marker.as_ref().and(upload_id_marker.as_deref()),
-            max_uploads,
-            source_truncated,
-        );
+        // The per-set pages are already filtered by the request markers; filtering
+        // them again here would apply upload-ID ordering to creation-time-ordered
+        // pages for a timestamp-less marker and drop uploads made after it.
+        let page =
+            paginate_multipart_listing(uploads, common_prefixes.into_iter().collect(), None, None, max_uploads, source_truncated);
 
         Ok(ListMultipartsInfo {
             key_marker,
