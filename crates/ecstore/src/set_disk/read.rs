@@ -1529,7 +1529,7 @@ impl SetDisks {
             parts_metadata.len() / 2
         };
         match reduce_read_quorum_errs(errs, OBJECT_OP_IGNORED_ERRS, expected_rquorum) {
-            Some(DiskError::ErasureReadQuorum) => true,
+            Some(DiskError::ErasureReadQuorum | DiskError::Timeout | DiskError::FaultyDisk | DiskError::FaultyRemoteDisk) => true,
             Some(_) => false,
             None => {
                 if default_parity_count == 0 {
@@ -13482,8 +13482,8 @@ mod dangling_read_tests {
         );
 
         // 5. Issue #9887 signature: 3x3 EC:3 with 5 healthy + 1 FileNotFound + 3 Timeout => MUST rescue.
-        let mut parts_3x3_9887 = parts_3x3_ok.clone();
-        let mut errs_3x3_9887 = errs_3x3_ok.clone();
+        let mut parts_3x3_9887 = parts_3x3_ok;
+        let mut errs_3x3_9887 = errs_3x3_ok;
         parts_3x3_9887[0] = FileInfo::default();
         errs_3x3_9887[0] = Some(DiskError::FileNotFound);
         assert!(
@@ -13510,6 +13510,24 @@ mod dangling_read_tests {
         assert!(
             SetDisks::metadata_would_fail_read_quorum(&parts_sub, &errs_sub, 3),
             "sub-half-quorum ErasureReadQuorum with bypassed disks must trigger quorum rescue"
+        );
+
+        // 7. Sub-half-quorum where Timeout itself reaches expected_rquorum (3 healthy + 1 FileNotFound + 5 Timeout)
+        // causes reduce_read_quorum_errs to return Some(DiskError::Timeout) => MUST still trigger quorum rescue.
+        let errs_sub_timeout = vec![
+            None,
+            None,
+            None,
+            Some(DiskError::FileNotFound),
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+        ];
+        assert!(
+            SetDisks::metadata_would_fail_read_quorum(&parts_sub, &errs_sub_timeout, 3),
+            "sub-half-quorum Timeout majority with bypassed disks must trigger quorum rescue"
         );
     }
 }
