@@ -15,6 +15,7 @@
 use crate::admin::auth::authorize_admin_envelope;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::app::RequestEnvelope;
+use futures::future::BoxFuture;
 use http::StatusCode;
 use matchit::Params;
 use rustfs_policy::policy::action::{Action, AdminAction};
@@ -23,13 +24,15 @@ use tracing::info;
 
 /// The pre-check keeps these endpoints' historical `AccessDenied` missing-credentials
 /// response; the shared gate reports `InvalidRequest` "get cred failed".
-pub(super) async fn authorize_profile_envelope(envelope: &RequestEnvelope) -> S3Result<()> {
-    if envelope.credentials().is_none() {
-        return Err(s3_error!(AccessDenied, "Signature is required"));
-    }
+pub(super) fn authorize_profile_envelope(envelope: &RequestEnvelope) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if envelope.credentials().is_none() {
+            return Err(s3_error!(AccessDenied, "Signature is required"));
+        }
 
-    authorize_admin_envelope(envelope, vec![Action::AdminAction(AdminAction::ProfilingAdminAction)]).await?;
-    Ok(())
+        authorize_admin_envelope(envelope, vec![Action::AdminAction(AdminAction::ProfilingAdminAction)]).await?;
+        Ok(())
+    })
 }
 
 pub(super) fn profile_not_implemented_response(message: String) -> AdminResponse {

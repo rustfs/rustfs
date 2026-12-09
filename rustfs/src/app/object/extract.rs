@@ -255,22 +255,25 @@ fn should_drain_extract_body_on_early_error(err: &S3Error, polled: bool, remaini
         && !is_extract_body_or_digest_error(err.code().as_str())
 }
 
-async fn drain_extract_upload_chunks(mut chunks: super::request_body::UploadChunks) {
-    let _ = tokio::time::timeout(EXTRACT_EARLY_ERROR_DRAIN_TIMEOUT, async move {
-        let mut drained = 0u64;
-        while let Some(chunk) = chunks.next().await {
-            match chunk {
-                Ok(bytes) => {
-                    drained = drained.saturating_add(bytes.len() as u64);
-                    if drained > EXTRACT_EARLY_ERROR_DRAIN_MAX_BYTES {
-                        break;
+fn drain_extract_upload_chunks(mut chunks: super::request_body::UploadChunks) -> futures::future::BoxFuture<'static, ()> {
+    async move {
+        let _ = tokio::time::timeout(EXTRACT_EARLY_ERROR_DRAIN_TIMEOUT, async move {
+            let mut drained = 0u64;
+            while let Some(chunk) = chunks.next().await {
+                match chunk {
+                    Ok(bytes) => {
+                        drained = drained.saturating_add(bytes.len() as u64);
+                        if drained > EXTRACT_EARLY_ERROR_DRAIN_MAX_BYTES {
+                            break;
+                        }
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
-        }
-    })
-    .await;
+        })
+        .await;
+    }
+    .boxed()
 }
 
 /// Resolves the authoritative archive payload size using the same aws-chunked
@@ -640,24 +643,27 @@ impl AsyncRead for ExtractStagedBody {
     }
 }
 
-async fn stage_extract_member_body<R>(body: &mut R, size: usize) -> S3Result<ExtractStagedBody>
+fn stage_extract_member_body<'a, R>(body: &'a mut R, size: usize) -> futures::future::BoxFuture<'a, S3Result<ExtractStagedBody>>
 where
-    R: AsyncRead + Unpin,
+    R: AsyncRead + Send + Unpin + 'a,
 {
-    if size == 0 {
-        return Ok(ExtractStagedBody::empty());
-    }
+    async move {
+        if size == 0 {
+            return Ok(ExtractStagedBody::empty());
+        }
 
-    let pool = get_concurrency_manager().bytes_pool();
-    let mut buffer = pool
-        .try_acquire_buffer(size)
-        .unwrap_or_else(|| rustfs_io_core::PooledBuffer::unpooled(size));
-    super::put::read_small_put_body_into(body, &mut *buffer, size)
-        .await
-        .map_err(with_archive_error_message)?;
-    Ok(ExtractStagedBody {
-        reader: Some(super::put::PooledBufferReader::new(buffer, size)),
-    })
+        let pool = get_concurrency_manager().bytes_pool();
+        let mut buffer = pool
+            .try_acquire_buffer(size)
+            .unwrap_or_else(|| rustfs_io_core::PooledBuffer::unpooled(size));
+        super::put::read_small_put_body_into(body, &mut *buffer, size)
+            .await
+            .map_err(with_archive_error_message)?;
+        Ok(ExtractStagedBody {
+            reader: Some(super::put::PooledBufferReader::new(buffer, size)),
+        })
+    }
+    .boxed()
 }
 
 fn checked_extract_hash_map_allocation<K, V>(map: &HashMap<K, V>) -> Option<usize> {
@@ -729,34 +735,37 @@ fn try_acquire_extract_staging_permit(manager: &ConcurrencyManager, staging_weig
     })
 }
 
-async fn build_admitted_extract_archive_decoder<R>(
-    manager: &ConcurrencyManager,
-    key: &str,
+fn build_admitted_extract_archive_decoder<'a, R>(
+    manager: &'a ConcurrencyManager,
+    key: &'a str,
     tracked_archive: R,
-) -> S3Result<ExtractArchiveDecoderReader<Box<dyn AsyncRead + Send + Unpin>>>
+) -> futures::future::BoxFuture<'a, S3Result<ExtractArchiveDecoderReader<Box<dyn AsyncRead + Send + Unpin>>>>
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
-    // Admission precedes stream inspection so saturation cannot allocate or
-    // drive another codec. The returned reader owns the permit through archive
-    // finalization and transport-length validation.
-    let permit = manager.try_acquire_snowball_archive_decoder().ok_or_else(|| {
-        S3Error::with_message(
-            S3ErrorCode::SlowDown,
-            "Snowball archive decoder limit reached, please reduce your request rate",
-        )
-    })?;
-    let (detected_archive_format, sniffed_archive) =
-        CompressionFormat::sniff(tracked_archive).await.map_err(|err| match err {
-            ZipError::InspectStream(source) => map_extract_archive_error(source),
-            _ => s3_error!(InvalidArgument, "Failed to detect archive compression"),
+    async move {
+        // Admission precedes stream inspection so saturation cannot allocate or
+        // drive another codec. The returned reader owns the permit through archive
+        // finalization and transport-length validation.
+        let permit = manager.try_acquire_snowball_archive_decoder().ok_or_else(|| {
+            S3Error::with_message(
+                S3ErrorCode::SlowDown,
+                "Snowball archive decoder limit reached, please reduce your request rate",
+            )
         })?;
-    let archive_format = resolve_extract_archive_format(key, detected_archive_format);
-    let decoder = archive_format.get_decoder(sniffed_archive).map_err(|e| {
-        error!(error = ?e, "Archive decoder creation failed");
-        s3_error!(InvalidArgument, "get_decoder err")
-    })?;
-    Ok(ExtractArchiveDecoderReader::new(decoder, permit))
+        let (detected_archive_format, sniffed_archive) =
+            CompressionFormat::sniff(tracked_archive).await.map_err(|err| match err {
+                ZipError::InspectStream(source) => map_extract_archive_error(source),
+                _ => s3_error!(InvalidArgument, "Failed to detect archive compression"),
+            })?;
+        let archive_format = resolve_extract_archive_format(key, detected_archive_format);
+        let decoder = archive_format.get_decoder(sniffed_archive).map_err(|e| {
+            error!(error = ?e, "Archive decoder creation failed");
+            s3_error!(InvalidArgument, "get_decoder err")
+        })?;
+        Ok(ExtractArchiveDecoderReader::new(decoder, permit))
+    }
+    .boxed()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -877,174 +886,193 @@ struct ExtractCommitOutcome {
     error: Option<ExtractCommitError>,
 }
 
-async fn run_extract_owned_task<T, F>(task: F) -> S3Result<T>
+fn run_extract_owned_task<T, F>(task: F) -> futures::future::BoxFuture<'static, S3Result<T>>
 where
     T: Send + 'static,
     F: std::future::Future<Output = T> + Send + 'static,
 {
-    spawn_traced_join(task)
-        .await
-        .map_err(|error| S3Error::with_message(S3ErrorCode::InternalError, format!("Snowball commit owner task failed: {error}")))
+    let handle = spawn_traced_join(task);
+    async move {
+        handle.await.map_err(|error| {
+            S3Error::with_message(S3ErrorCode::InternalError, format!("Snowball commit owner task failed: {error}"))
+        })
+    }
+    .boxed()
 }
 
-async fn complete_extract_member_post_commit(
+fn complete_extract_member_post_commit(
     context: Arc<ExtractCommitContext>,
     key: String,
     opts: ObjectOptions,
     replication: ReplicateDecision,
     obj_info: ObjectInfo,
     backfilled_old_current_size: Option<OldCurrentSize>,
-) -> ExtractCommitSuccess {
-    let extract_versioned = opts.versioned;
-    let post_commit_error = match quota_accounting_object_size(&obj_info, context.quota_enabled) {
-        Ok(committed_size) => {
-            record_committed_usage(
-                &context.bucket,
-                &obj_info,
-                None,
-                backfilled_old_current_size,
-                committed_size,
-                extract_versioned,
+) -> futures::future::BoxFuture<'static, ExtractCommitSuccess> {
+    async move {
+        let extract_versioned = opts.versioned;
+        let post_commit_error = match quota_accounting_object_size(&obj_info, context.quota_enabled) {
+            Ok(committed_size) => {
+                record_committed_usage(
+                    &context.bucket,
+                    &obj_info,
+                    None,
+                    backfilled_old_current_size,
+                    committed_size,
+                    extract_versioned,
+                )
+                .await;
+                None
+            }
+            Err(err) => Some(err),
+        };
+        let _ = invalidate_object_data_cache_after_put_success(&context.cache_adapter, &context.bucket, &key).await;
+
+        if replication.replicate_any() {
+            schedule_object_replication(
+                obj_info.clone(),
+                context.store.clone(),
+                replication,
+                opts.expected_bucket_incarnation_id,
             )
             .await;
-            None
         }
-        Err(err) => Some(err),
-    };
-    let _ = invalidate_object_data_cache_after_put_success(&context.cache_adapter, &context.bucket, &key).await;
 
-    if replication.replicate_any() {
-        schedule_object_replication(obj_info.clone(), context.store.clone(), replication, opts.expected_bucket_incarnation_id)
-            .await;
+        let actual_version_id = extract_notification_version_id(obj_info.version_id, opts.versioned, opts.version_suspended);
+        let mut event_object = convert_ecstore_object_info(obj_info);
+        event_object.version_id = (!actual_version_id.is_empty()).then_some(actual_version_id.clone());
+        let event = rustfs_notify::EventArgs {
+            bucket_incarnation_id: opts.expected_bucket_incarnation_id,
+            bucket_removed_targets: None,
+            event_name: put_event_name_for_post_object(false),
+            bucket_name: context.bucket.clone(),
+            object: event_object,
+            req_params: context.req_params.clone(),
+            resp_elements: build_owned_event_resp_elements(&HeaderMap::new(), &context.request_context.request_id),
+            version_id: actual_version_id,
+            host: context.host.clone(),
+            port: context.port,
+            user_agent: context.user_agent.clone(),
+        };
+
+        ExtractCommitSuccess {
+            event,
+            post_commit_error,
+        }
     }
-
-    let actual_version_id = extract_notification_version_id(obj_info.version_id, opts.versioned, opts.version_suspended);
-    let mut event_object = convert_ecstore_object_info(obj_info);
-    event_object.version_id = (!actual_version_id.is_empty()).then_some(actual_version_id.clone());
-    let event = rustfs_notify::EventArgs {
-        bucket_incarnation_id: opts.expected_bucket_incarnation_id,
-        bucket_removed_targets: None,
-        event_name: put_event_name_for_post_object(false),
-        bucket_name: context.bucket.clone(),
-        object: event_object,
-        req_params: context.req_params.clone(),
-        resp_elements: build_owned_event_resp_elements(&HeaderMap::new(), &context.request_context.request_id),
-        version_id: actual_version_id,
-        host: context.host.clone(),
-        port: context.port,
-        user_agent: context.user_agent.clone(),
-    };
-
-    ExtractCommitSuccess {
-        event,
-        post_commit_error,
-    }
+    .boxed()
 }
 
-async fn commit_extract_member_inner<R>(
+fn commit_extract_member_inner<R>(
     context: Arc<ExtractCommitContext>,
     member: ExtractPreparedMember<R>,
     foreground_permit: Option<OwnedSemaphorePermit>,
-) -> Result<ExtractCommitSuccess, ExtractCommitError>
+) -> futures::future::BoxFuture<'static, Result<ExtractCommitSuccess, ExtractCommitError>>
 where
     R: AsyncRead + Send + Sync + Unpin + 'static,
 {
-    let ExtractPreparedMember {
-        archive_seq: _,
-        key,
-        size,
-        actual_size,
-        body,
-        write_plan,
-        mut opts,
-        table_data_plane_publication_guards,
-        replication,
-        producer_identity,
-        staging_permit,
-        member_permit,
-    } = member;
-    let hrd = HashReader::from_stream(body, size, actual_size, None, None, false).map_err(ApiError::from)?;
-    let hrd = write_plan.apply(hrd, actual_size).map_err(ApiError::from)?;
-    let (hrd, member_read_failed) = track_extract_member_read_errors(hrd).map_err(ApiError::from)?;
-    let mut reader = PutObjReader::new(hrd);
-    if let Some(guards) = table_data_plane_publication_guards.as_ref() {
-        guards.add_lock_loss_fences(&mut opts);
-    }
-    let _ = invalidate_object_data_cache_before_mutation(&context.cache_adapter, &context.bucket, &key).await;
-
-    let (obj_info, backfilled_old_current_size) = match Box::pin(context.store.put_object_with_old_current_size(
-        &context.bucket,
-        &key,
-        &mut reader,
-        &opts,
-    ))
-    .await
-    {
-        Ok(result) => result,
-        Err(error) => {
-            let is_quota_exceeded = matches!(error, StorageError::QuotaExceeded { .. });
-            let error: S3Error = ApiError::from(error).into();
-            return Err(classify_extract_member_write_error(error, &member_read_failed, is_quota_exceeded));
+    async move {
+        let ExtractPreparedMember {
+            archive_seq: _,
+            key,
+            size,
+            actual_size,
+            body,
+            write_plan,
+            mut opts,
+            table_data_plane_publication_guards,
+            replication,
+            producer_identity,
+            staging_permit,
+            member_permit,
+        } = member;
+        let hrd = HashReader::from_stream(body, size, actual_size, None, None, false).map_err(ApiError::from)?;
+        let hrd = write_plan.apply(hrd, actual_size).map_err(ApiError::from)?;
+        let (hrd, member_read_failed) = track_extract_member_read_errors(hrd).map_err(ApiError::from)?;
+        let mut reader = PutObjReader::new(hrd);
+        if let Some(guards) = table_data_plane_publication_guards.as_ref() {
+            guards.add_lock_loss_fences(&mut opts);
         }
-    };
-    drop(reader);
-    drop(staging_permit);
-    drop(foreground_permit);
+        let _ = invalidate_object_data_cache_before_mutation(&context.cache_adapter, &context.bucket, &key).await;
 
-    // The independently owned commit publishes the authoritative mutation to
-    // the scanner before its post-store awaits, then retains the lifecycle slot
-    // through quota, cache, replication, and event construction.
-    if !context.wrote_any_entry.swap(true, Ordering::AcqRel) {
-        rustfs_scanner::record_dirty_usage_bucket_from_producer(&context.bucket, producer_identity);
+        let (obj_info, backfilled_old_current_size) = match context
+            .store
+            .put_object_with_old_current_size(&context.bucket, &key, &mut reader, &opts)
+            .boxed()
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                let is_quota_exceeded = matches!(error, StorageError::QuotaExceeded { .. });
+                let error: S3Error = ApiError::from(error).into();
+                return Err(classify_extract_member_write_error(error, &member_read_failed, is_quota_exceeded));
+            }
+        };
+        drop(reader);
+        drop(staging_permit);
+        drop(foreground_permit);
+
+        // The independently owned commit publishes the authoritative mutation to
+        // the scanner before its post-store awaits, then retains the lifecycle slot
+        // through quota, cache, replication, and event construction.
+        if !context.wrote_any_entry.swap(true, Ordering::AcqRel) {
+            rustfs_scanner::record_dirty_usage_bucket_from_producer(&context.bucket, producer_identity);
+        }
+        let success =
+            complete_extract_member_post_commit(context, key, opts, replication, obj_info, backfilled_old_current_size).await;
+        drop(member_permit);
+        Ok(success)
     }
-    let success =
-        complete_extract_member_post_commit(context, key, opts, replication, obj_info, backfilled_old_current_size).await;
-    drop(member_permit);
-    Ok(success)
+    .boxed()
 }
 
-async fn commit_extract_member<R>(context: Arc<ExtractCommitContext>, member: ExtractPreparedMember<R>) -> ExtractCommitOutcome
+fn commit_extract_member<R>(
+    context: Arc<ExtractCommitContext>,
+    member: ExtractPreparedMember<R>,
+) -> futures::future::BoxFuture<'static, ExtractCommitOutcome>
 where
     R: AsyncRead + Send + Sync + Unpin + 'static,
 {
-    let archive_seq = member.archive_seq;
-    let manager = get_concurrency_manager();
-    let foreground_permit = match manager.admit_snowball_foreground_write(member.actual_size).await {
-        Ok(ForegroundWriteAdmission::Disabled) => None,
-        Ok(ForegroundWriteAdmission::Admitted(permit)) => Some(permit),
-        Ok(ForegroundWriteAdmission::Rejected(_)) => {
-            return ExtractCommitOutcome {
+    async move {
+        let archive_seq = member.archive_seq;
+        let manager = get_concurrency_manager();
+        let foreground_permit = match manager.admit_snowball_foreground_write(member.actual_size).await {
+            Ok(ForegroundWriteAdmission::Disabled) => None,
+            Ok(ForegroundWriteAdmission::Admitted(permit)) => Some(permit),
+            Ok(ForegroundWriteAdmission::Rejected(_)) => {
+                return ExtractCommitOutcome {
+                    archive_seq,
+                    event: None,
+                    error: Some(ExtractCommitError::StorageWrite(S3Error::with_message(
+                        S3ErrorCode::SlowDown,
+                        "foreground write concurrency limit reached, please reduce your request rate",
+                    ))),
+                };
+            }
+            Err(_) => {
+                return ExtractCommitOutcome {
+                    archive_seq,
+                    event: None,
+                    error: Some(ExtractCommitError::Fatal(S3Error::with_message(
+                        S3ErrorCode::InternalError,
+                        "Snowball foreground write admission closed",
+                    ))),
+                };
+            }
+        };
+        match commit_extract_member_inner(context, member, foreground_permit).await {
+            Ok(success) => ExtractCommitOutcome {
+                archive_seq,
+                event: Some(success.event),
+                error: success.post_commit_error.map(ExtractCommitError::Fatal),
+            },
+            Err(error) => ExtractCommitOutcome {
                 archive_seq,
                 event: None,
-                error: Some(ExtractCommitError::StorageWrite(S3Error::with_message(
-                    S3ErrorCode::SlowDown,
-                    "foreground write concurrency limit reached, please reduce your request rate",
-                ))),
-            };
+                error: Some(error),
+            },
         }
-        Err(_) => {
-            return ExtractCommitOutcome {
-                archive_seq,
-                event: None,
-                error: Some(ExtractCommitError::Fatal(S3Error::with_message(
-                    S3ErrorCode::InternalError,
-                    "Snowball foreground write admission closed",
-                ))),
-            };
-        }
-    };
-    match Box::pin(commit_extract_member_inner(context, member, foreground_permit)).await {
-        Ok(success) => ExtractCommitOutcome {
-            archive_seq,
-            event: Some(success.event),
-            error: success.post_commit_error.map(ExtractCommitError::Fatal),
-        },
-        Err(error) => ExtractCommitOutcome {
-            archive_seq,
-            event: None,
-            error: Some(error),
-        },
     }
+    .boxed()
 }
 
 fn ordered_extract_outcomes(
@@ -1102,84 +1130,102 @@ fn finish_extract_outcomes(
     }
 }
 
-async fn run_extract_outcomes_owner<F>(context: Arc<ExtractCommitContext>, ignore_errors: bool, commits: F) -> S3Result<()>
+fn run_extract_outcomes_owner<F>(
+    context: Arc<ExtractCommitContext>,
+    ignore_errors: bool,
+    commits: F,
+) -> futures::future::BoxFuture<'static, S3Result<()>>
 where
     F: std::future::Future<Output = Vec<ExtractCommitOutcome>> + Send + 'static,
 {
-    run_extract_owned_task(async move {
-        let outcomes = commits.await;
-        finish_extract_outcomes(outcomes, &context, ignore_errors)
-    })
-    .await?
-}
-
-async fn drain_extract_commits<F>(mut commits: FuturesUnordered<F>) -> Vec<ExtractCommitOutcome>
-where
-    F: std::future::Future<Output = ExtractCommitOutcome>,
-{
-    let mut outcomes = Vec::with_capacity(commits.len());
-    while let Some(outcome) = commits.next().await {
-        outcomes.push(outcome);
+    async move {
+        run_extract_owned_task(async move {
+            let outcomes = commits.await;
+            finish_extract_outcomes(outcomes, &context, ignore_errors)
+        })
+        .await?
     }
-    outcomes
+    .boxed()
 }
 
-async fn run_extract_commits<T, F, Fut>(members: impl IntoIterator<Item = T>, mut commit: F) -> Vec<ExtractCommitOutcome>
+fn drain_extract_commits<'a, F>(mut commits: FuturesUnordered<F>) -> futures::future::BoxFuture<'a, Vec<ExtractCommitOutcome>>
+where
+    F: std::future::Future<Output = ExtractCommitOutcome> + Send + 'a,
+{
+    async move {
+        let mut outcomes = Vec::with_capacity(commits.len());
+        while let Some(outcome) = commits.next().await {
+            outcomes.push(outcome);
+        }
+        outcomes
+    }
+    .boxed()
+}
+
+fn run_extract_commits<'a, T, F, Fut>(
+    members: impl IntoIterator<Item = T>,
+    mut commit: F,
+) -> futures::future::BoxFuture<'a, Vec<ExtractCommitOutcome>>
 where
     F: FnMut(T) -> Fut,
-    Fut: std::future::Future<Output = ExtractCommitOutcome>,
+    Fut: std::future::Future<Output = ExtractCommitOutcome> + Send + 'a,
 {
     let commits = FuturesUnordered::new();
     for member in members {
         commits.push(commit(member));
     }
-    drain_extract_commits(commits).await
+    drain_extract_commits(commits)
 }
 
-async fn flush_extract_batch(
-    batch: &mut Vec<ExtractPreparedMember>,
-    batch_state: &mut ExtractBatchState,
-    context: &Arc<ExtractCommitContext>,
+fn flush_extract_batch<'a>(
+    batch: &'a mut Vec<ExtractPreparedMember>,
+    batch_state: &'a mut ExtractBatchState,
+    context: &'a Arc<ExtractCommitContext>,
     ignore_errors: bool,
-) -> S3Result<()> {
-    if batch.is_empty() {
+) -> futures::future::BoxFuture<'a, S3Result<()>> {
+    async move {
+        if batch.is_empty() {
+            batch_state.clear();
+            return Ok(());
+        }
+
+        let members = batch.split_off(0);
         batch_state.clear();
-        return Ok(());
+        let commit_context = context.clone();
+        run_extract_outcomes_owner(
+            context.clone(),
+            ignore_errors,
+            async move { run_extract_commits(members, |member| commit_extract_member(commit_context.clone(), member)).await }
+                .boxed(),
+        )
+        .await
     }
-
-    let members = batch.split_off(0);
-    batch_state.clear();
-    let commit_context = context.clone();
-    run_extract_outcomes_owner(
-        context.clone(),
-        ignore_errors,
-        Box::pin(
-            async move { run_extract_commits(members, |member| commit_extract_member(commit_context.clone(), member)).await },
-        ),
-    )
-    .await
+    .boxed()
 }
 
-async fn acquire_extract_member_lifecycle_permit(
-    batch: &mut Vec<ExtractPreparedMember>,
-    batch_state: &mut ExtractBatchState,
-    context: &Arc<ExtractCommitContext>,
+fn acquire_extract_member_lifecycle_permit<'a>(
+    batch: &'a mut Vec<ExtractPreparedMember>,
+    batch_state: &'a mut ExtractBatchState,
+    context: &'a Arc<ExtractCommitContext>,
     ignore_errors: bool,
-) -> S3Result<OwnedSemaphorePermit> {
-    let manager = get_concurrency_manager();
-    if let Some(permit) = manager.try_acquire_snowball_member_commit() {
-        return Ok(permit);
-    }
-    if !batch.is_empty() {
-        flush_extract_batch(batch, batch_state, context, ignore_errors).await?;
+) -> futures::future::BoxFuture<'a, S3Result<OwnedSemaphorePermit>> {
+    async move {
+        let manager = get_concurrency_manager();
         if let Some(permit) = manager.try_acquire_snowball_member_commit() {
             return Ok(permit);
         }
+        if !batch.is_empty() {
+            flush_extract_batch(batch, batch_state, context, ignore_errors).await?;
+            if let Some(permit) = manager.try_acquire_snowball_member_commit() {
+                return Ok(permit);
+            }
+        }
+        manager
+            .acquire_snowball_member_commit()
+            .await
+            .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "Snowball member lifecycle admission closed"))
     }
-    manager
-        .acquire_snowball_member_commit()
-        .await
-        .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "Snowball member lifecycle admission closed"))
+    .boxed()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1780,23 +1826,26 @@ impl ExtractPaxOverrides {
     }
 }
 
-async fn overlay_extract_pax_extensions<R>(
-    entry: &mut tokio_tar::Entry<Archive<R>>,
-    overrides: &mut ExtractPaxOverrides,
-) -> S3Result<()>
+fn overlay_extract_pax_extensions<'a, R>(
+    entry: &'a mut tokio_tar::Entry<Archive<R>>,
+    overrides: &'a mut ExtractPaxOverrides,
+) -> futures::future::BoxFuture<'a, S3Result<()>>
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
-    let Some(extensions) = entry.pax_extensions().await.map_err(map_extract_archive_error)? else {
-        return Ok(());
-    };
+    async move {
+        let Some(extensions) = entry.pax_extensions().await.map_err(map_extract_archive_error)? else {
+            return Ok(());
+        };
 
-    for ext in extensions {
-        let ext = ext.map_err(map_extract_archive_error)?;
-        let key = ext.key().map_err(map_extract_pax_text_error)?;
-        overrides.overlay_record(key, ext.value_bytes())?;
+        for ext in extensions {
+            let ext = ext.map_err(map_extract_archive_error)?;
+            let key = ext.key().map_err(map_extract_pax_text_error)?;
+            overrides.overlay_record(key, ext.value_bytes())?;
+        }
+        Ok(())
     }
-    Ok(())
+    .boxed()
 }
 
 #[derive(Debug, Default)]
@@ -1835,22 +1884,25 @@ fn extract_member_iam_requirements(
 
 // Version and replica controls require authorization even when the archive does not set a time.
 // An mtime-only member can still be uploaded with server time when the caller lacks that permission.
-async fn authorized_extract_member_mod_time<R: AuthorizationRequest + ?Sized>(
-    req: &mut R,
+fn authorized_extract_member_mod_time<'a, R: AuthorizationRequest + Send + ?Sized>(
+    req: &'a mut R,
     replication_required: bool,
     archive_time: Option<OffsetDateTime>,
-) -> S3Result<Option<OffsetDateTime>> {
-    if !replication_required {
-        if archive_time.is_none() {
-            return Ok(None);
+) -> futures::future::BoxFuture<'a, S3Result<Option<OffsetDateTime>>> {
+    async move {
+        if !replication_required {
+            if archive_time.is_none() {
+                return Ok(None);
+            }
+            req_info_mut(req)?.suppress_denial_log = true;
         }
-        req_info_mut(req)?.suppress_denial_log = true;
+        match authorize_request(req, Action::S3Action(S3Action::ReplicateObjectAction)).await {
+            Ok(()) => Ok(archive_time),
+            Err(err) if !replication_required && err.code() == &S3ErrorCode::AccessDenied => Ok(None),
+            Err(err) => Err(with_archive_error_message(err)),
+        }
     }
-    match authorize_request(req, Action::S3Action(S3Action::ReplicateObjectAction)).await {
-        Ok(()) => Ok(archive_time),
-        Err(err) if !replication_required && err.code() == &S3ErrorCode::AccessDenied => Ok(None),
-        Err(err) => Err(with_archive_error_message(err)),
-    }
+    .boxed()
 }
 
 fn apply_extract_pax_overrides(
@@ -2036,56 +2088,62 @@ fn apply_extract_pax_overrides(
     })
 }
 
-async fn count_extract_entry_pax_metadata<R>(
-    entry: &mut tokio_tar::Entry<Archive<R>>,
-    total_pax_metadata_size: &mut u64,
-    total_pax_metadata_records: &mut usize,
+fn count_extract_entry_pax_metadata<'a, R>(
+    entry: &'a mut tokio_tar::Entry<Archive<R>>,
+    total_pax_metadata_size: &'a mut u64,
+    total_pax_metadata_records: &'a mut usize,
     limits: ArchiveLimits,
-) -> Result<(), ExtractEntryError>
+) -> futures::future::BoxFuture<'a, Result<(), ExtractEntryError>>
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
-    let Some(extensions) = entry
-        .pax_extensions()
-        .await
-        .map_err(|err| ExtractEntryError::Fatal(map_extract_archive_error(err)))?
-    else {
-        return Ok(());
-    };
+    async move {
+        let Some(extensions) = entry
+            .pax_extensions()
+            .await
+            .map_err(|err| ExtractEntryError::Fatal(map_extract_archive_error(err)))?
+        else {
+            return Ok(());
+        };
 
-    let mut entry_pax_metadata_size = 0u64;
-    let mut entry_pax_metadata_records = 0usize;
-    for ext in extensions {
-        let ext = ext.map_err(|err| ExtractEntryError::Fatal(map_extract_archive_error(err)))?;
-        record_extract_pax_metadata_record(&mut entry_pax_metadata_records, total_pax_metadata_records, limits)?;
-        record_extract_pax_metadata_bytes(
-            &mut entry_pax_metadata_size,
-            total_pax_metadata_size,
-            ext.key_bytes().len(),
-            ext.value_bytes().len(),
-            limits,
-        )?;
+        let mut entry_pax_metadata_size = 0u64;
+        let mut entry_pax_metadata_records = 0usize;
+        for ext in extensions {
+            let ext = ext.map_err(|err| ExtractEntryError::Fatal(map_extract_archive_error(err)))?;
+            record_extract_pax_metadata_record(&mut entry_pax_metadata_records, total_pax_metadata_records, limits)?;
+            record_extract_pax_metadata_bytes(
+                &mut entry_pax_metadata_size,
+                total_pax_metadata_size,
+                ext.key_bytes().len(),
+                ext.value_bytes().len(),
+                limits,
+            )?;
+        }
+        Ok(())
     }
-    Ok(())
+    .boxed()
 }
 
-async fn apply_extract_entry_pax_extensions<R>(
-    entry: &mut tokio_tar::Entry<Archive<R>>,
-    bucket: &str,
-    object_name: &str,
-    object_lock_config_state: &metadata_sys::ObjectLockConfigState,
-    metadata: &mut HashMap<String, String>,
-    opts: &mut ObjectOptions,
-) -> Result<ExtractEntryPaxAuthorization, ExtractEntryError>
+fn apply_extract_entry_pax_extensions<'a, R>(
+    entry: &'a mut tokio_tar::Entry<Archive<R>>,
+    bucket: &'a str,
+    object_name: &'a str,
+    object_lock_config_state: &'a metadata_sys::ObjectLockConfigState,
+    metadata: &'a mut HashMap<String, String>,
+    opts: &'a mut ObjectOptions,
+) -> futures::future::BoxFuture<'a, Result<ExtractEntryPaxAuthorization, ExtractEntryError>>
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
-    let mut overrides = ExtractPaxOverrides::default();
-    overlay_extract_pax_extensions(entry, &mut overrides)
-        .await
-        .map_err(ExtractEntryError::Recoverable)?;
-    apply_extract_pax_overrides(&overrides, bucket, object_name, object_lock_config_state, metadata, opts)
-        .map_err(ExtractEntryError::Recoverable)
+    async move {
+        let mut overrides = ExtractPaxOverrides::default();
+        overlay_extract_pax_extensions(entry, &mut overrides)
+            .await
+            .map_err(ExtractEntryError::Recoverable)?;
+        apply_extract_pax_overrides(&overrides, bucket, object_name, object_lock_config_state, metadata, opts)
+            .map_err(ExtractEntryError::Recoverable)
+    }
+    .boxed()
 }
 
 #[cfg(test)]
@@ -2225,48 +2283,61 @@ fn validate_put_object_extract_entry_path(path: &str, limits: ArchiveLimits) -> 
 }
 
 impl DefaultObjectUsecase {
-    #[instrument(name = "execute_put_object_extract", level = "debug", skip(self, envelope, input))]
-    #[hotpath::measure(impl_type = "DefaultObjectUsecase")]
-    pub(crate) async fn execute_put_object_extract_owned(
+    pub(crate) fn execute_put_object_extract_owned(
         &self,
         envelope: RequestEnvelope,
         input: PutObjectWriteInput,
-    ) -> S3Result<PutObjectWriteOutput> {
-        // The legacy edge has no verified replay binding for individual members.
-        if envelope.post_object().is_some() && !envelope.is_gateway_post() {
-            return Err(s3_error!(NotImplemented, "POST archive extraction is not supported"));
+    ) -> futures::future::BoxFuture<'_, S3Result<PutObjectWriteOutput>> {
+        #[hotpath::measure(impl_type = "DefaultObjectUsecase")]
+        async fn execute_put_object_extract_owned<Fut>(fut: Fut) -> S3Result<PutObjectWriteOutput>
+        where
+            Fut: std::future::Future<Output = S3Result<PutObjectWriteOutput>>,
+        {
+            fut.await
         }
-        let input = if envelope.is_gateway_post() {
-            let mut input = input;
-            let archive = input
-                .post_archive
-                .take()
-                .ok_or_else(|| s3_error!(NotImplemented, "POST archive extraction is not supported"))?;
-            if input.body.is_some()
-                || input.content_length.is_some()
-                || input.frame_trailers.is_some()
-                || input.trailing_headers.is_some()
-            {
-                return Err(s3_error!(InvalidRequest, "POST archive replay is ambiguous"));
-            }
-            let (body, length) = archive.into_replay(&envelope, &input.bucket, &input.key)?;
-            input.body = Some(body);
-            input.content_length = Some(length);
-            input
-        } else {
-            if input.post_archive.is_some() {
-                return Err(s3_error!(InvalidRequest, "POST archive replay requires its original request"));
-            }
-            input
-        };
-        (Box::pin(self.execute_put_object_extract_inner(envelope, input)) as futures::future::BoxFuture<'_, _>).await
+
+        tracing::Instrument::instrument(
+            execute_put_object_extract_owned(async move {
+                // The legacy edge has no verified replay binding for individual members.
+                if envelope.post_object().is_some() && !envelope.is_gateway_post() {
+                    return Err(s3_error!(NotImplemented, "POST archive extraction is not supported"));
+                }
+                let input = if envelope.is_gateway_post() {
+                    let mut input = input;
+                    let archive = input
+                        .post_archive
+                        .take()
+                        .ok_or_else(|| s3_error!(NotImplemented, "POST archive extraction is not supported"))?;
+                    if input.body.is_some()
+                        || input.content_length.is_some()
+                        || input.frame_trailers.is_some()
+                        || input.trailing_headers.is_some()
+                    {
+                        return Err(s3_error!(InvalidRequest, "POST archive replay is ambiguous"));
+                    }
+                    let (body, length) = archive.into_replay(&envelope, &input.bucket, &input.key)?;
+                    input.body = Some(body);
+                    input.content_length = Some(length);
+                    input
+                } else {
+                    if input.post_archive.is_some() {
+                        return Err(s3_error!(InvalidRequest, "POST archive replay requires its original request"));
+                    }
+                    input
+                };
+                self.execute_put_object_extract_inner(envelope, input).await
+            }),
+            tracing::debug_span!("execute_put_object_extract"),
+        )
+        .boxed()
     }
 
-    async fn execute_put_object_extract_inner(
+    fn execute_put_object_extract_inner(
         &self,
         envelope: RequestEnvelope,
         input: PutObjectWriteInput,
-    ) -> S3Result<PutObjectWriteOutput> {
+    ) -> futures::future::BoxFuture<'_, S3Result<PutObjectWriteOutput>> {
+        async move {
         let helper = OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectCreatedPut, S3Operation::PutObject)
             .suppress_event();
         let request_context = helper.request_context_or_from_view(&envelope.audit_view());
@@ -2647,7 +2718,7 @@ impl DefaultObjectUsecase {
                 has_explicit_object_lock_retention,
             ));
             let mut opts = extract_try!(
-                Box::pin(put_opts_with_replication_authorization(
+                put_opts_with_replication_authorization(
                     &bucket,
                     &fpath,
                     // The DTO version is applied with any PAX override below, then
@@ -2657,7 +2728,8 @@ impl DefaultObjectUsecase {
                     &member_request_headers,
                     metadata.clone(),
                     replication_authorized,
-                ))
+                )
+                .boxed()
                 .await
                 .map_err(ApiError::from)
             );
@@ -2795,7 +2867,7 @@ impl DefaultObjectUsecase {
                 &mut opts,
             ));
             if let Some(material) = extract_try!(
-                Box::pin(sse_encryption(EncryptionRequest {
+                sse_encryption(EncryptionRequest {
                     bucket: &bucket,
                     key: &fpath,
                     server_side_encryption: effective_sse.clone(),
@@ -2806,7 +2878,8 @@ impl DefaultObjectUsecase {
                     sse_customer_key_md5: sse_customer_key_md5.clone(),
                     content_size: actual_size,
                     principal: extract_principal.as_ref(),
-                }))
+                })
+                .boxed()
                 .await
             ) {
                 write_plan = write_plan.with_encryption(material.write_encryption(None));
@@ -2832,14 +2905,15 @@ impl DefaultObjectUsecase {
 
             // One immutable decision drives both the pending metadata and the
             // post-commit schedule, matching the regular PUT contract.
-            let replication = Box::pin(must_replicate_object(
+            let replication = must_replicate_object(
                 &bucket,
                 &fpath,
                 &opts.user_defined,
                 "".to_string(),
                 opts.delete_marker_replication_status(),
                 opts.replication_request,
-            ))
+            )
+            .boxed()
             .await;
             if replication.replicate_any() {
                 insert_str(&mut opts.user_defined, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
@@ -3052,6 +3126,8 @@ impl DefaultObjectUsecase {
         let _ = helper.complete_owned(&result, http::StatusCode::OK, &HeaderMap::new());
         put_request_guard.finish_ok();
         result
+        }
+        .boxed()
     }
 }
 

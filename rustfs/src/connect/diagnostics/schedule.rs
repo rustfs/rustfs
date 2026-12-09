@@ -245,20 +245,24 @@ impl StateStore {
         }
     }
 
-    async fn read(&self) -> Result<ScheduleState, DiagnosticScheduleError> {
-        let _guard = self.gate.lock().await;
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || read_state(&path))
-            .await
-            .map_err(|error| DiagnosticScheduleError::StateIo(io::Error::other(error)))?
+    fn read(&self) -> futures::future::BoxFuture<'_, Result<ScheduleState, DiagnosticScheduleError>> {
+        Box::pin(async move {
+            let _guard = self.gate.lock().await;
+            let path = self.path.clone();
+            tokio::task::spawn_blocking(move || read_state(&path))
+                .await
+                .map_err(|error| DiagnosticScheduleError::StateIo(io::Error::other(error)))?
+        })
     }
 
-    async fn write(&self, state: ScheduleState) -> Result<(), DiagnosticScheduleError> {
-        let _guard = self.gate.lock().await;
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || write_state(&path, &state))
-            .await
-            .map_err(|error| DiagnosticScheduleError::StateIo(io::Error::other(error)))?
+    fn write(&self, state: ScheduleState) -> futures::future::BoxFuture<'_, Result<(), DiagnosticScheduleError>> {
+        Box::pin(async move {
+            let _guard = self.gate.lock().await;
+            let path = self.path.clone();
+            tokio::task::spawn_blocking(move || write_state(&path, &state))
+                .await
+                .map_err(|error| DiagnosticScheduleError::StateIo(io::Error::other(error)))?
+        })
     }
 }
 
@@ -280,8 +284,10 @@ impl DiagnosticScheduleRuntime {
         self.receipts.clone()
     }
 
-    pub async fn shutdown(self) {
-        let _ = self.task.await;
+    pub fn shutdown(self) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async move {
+            let _ = self.task.await;
+        })
     }
 }
 
@@ -304,29 +310,33 @@ pub fn spawn_environment_schedule(
 }
 
 /// Run the only diagnostic producer currently compiled into RustFS once.
-pub async fn run_local_environment_once(
-    inventory: &InventorySnapshot,
-    cancel: &CancellationToken,
-) -> Result<EnvironmentInventory, DiagnosticScheduleError> {
-    let request =
-        EnvironmentCollectionRequest::negotiate(ENVIRONMENT_SCHEMA_VERSION, ENVIRONMENT_CAPABILITY, Duration::from_secs(30))
-            .map_err(|_| DiagnosticScheduleError::CollectionFailed)?;
-    collect_environment(inventory, request, cancel)
-        .await
-        .map_err(|error| match error {
-            crate::connect::EnvironmentError::Cancelled => DiagnosticScheduleError::Cancelled,
-            _ => DiagnosticScheduleError::CollectionFailed,
-        })
+pub fn run_local_environment_once<'a>(
+    inventory: &'a InventorySnapshot,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<EnvironmentInventory, DiagnosticScheduleError>> {
+    Box::pin(async move {
+        let request =
+            EnvironmentCollectionRequest::negotiate(ENVIRONMENT_SCHEMA_VERSION, ENVIRONMENT_CAPABILITY, Duration::from_secs(30))
+                .map_err(|_| DiagnosticScheduleError::CollectionFailed)?;
+        collect_environment(inventory, request, cancel)
+            .await
+            .map_err(|error| match error {
+                crate::connect::EnvironmentError::Cancelled => DiagnosticScheduleError::Cancelled,
+                _ => DiagnosticScheduleError::CollectionFailed,
+            })
+    })
 }
 
-async fn run_environment_with_inventory(
-    inventory: &InventoryStateStore,
-    cancel: &CancellationToken,
-) -> Result<EnvironmentInventory, DiagnosticScheduleError> {
-    let persisted = inventory
-        .read_latest(Utc::now())
-        .map_err(|_| DiagnosticScheduleError::InventoryUnavailable)?;
-    run_local_environment_once(&persisted.snapshot, cancel).await
+fn run_environment_with_inventory<'a>(
+    inventory: &'a InventoryStateStore,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<EnvironmentInventory, DiagnosticScheduleError>> {
+    Box::pin(async move {
+        let persisted = inventory
+            .read_latest(Utc::now())
+            .map_err(|_| DiagnosticScheduleError::InventoryUnavailable)?;
+        run_local_environment_once(&persisted.snapshot, cancel).await
+    })
 }
 
 fn spawn_schedule(
@@ -352,239 +362,246 @@ fn spawn_schedule(
     }
 }
 
-async fn run_collection_schedule(
-    store: &StateStore,
-    policies: &mut watch::Receiver<DiagnosticCollectionPolicy>,
-    shutdown: &CancellationToken,
-    runner: &Runner,
-    status: &watch::Sender<DiagnosticScheduleStatus>,
-    receipts: &watch::Sender<Option<DiagnosticReceipt>>,
-) -> Result<(), DiagnosticScheduleError> {
-    let mut state = store.read().await?;
-    if state.last_receipt.is_some() {
-        let _ = receipts.send(state.last_receipt.clone());
-    }
-    if let Some(started_at) = state.active_interval_started_at.take() {
-        let receipt = receipt(
-            state.policy_revision.unwrap_or_default(),
-            ENVIRONMENT_TOOL_ID,
-            started_at,
-            ReceiptOutcome::Failed,
-            1,
-            Some("producer_restarted_during_collection".to_owned()),
-            None,
-        );
-        state.last_receipt = Some(receipt.clone());
-        store.write(state.clone()).await?;
-        let _ = status.send(DiagnosticScheduleStatus::Receipt(receipt));
-        let _ = receipts.send(state.last_receipt.clone());
-    }
-
-    // The runtime's initial stopped value is not a received revocation. Keep the
-    // durable interval fenced until heartbeat supplies a policy to evaluate.
-    while *policies.borrow() == DiagnosticCollectionPolicy::stopped() {
-        let _ = status.send(DiagnosticScheduleStatus::Waiting);
-        if wait_for_policy(policies, shutdown).await {
-            return Ok(());
+fn run_collection_schedule<'a>(
+    store: &'a StateStore,
+    policies: &'a mut watch::Receiver<DiagnosticCollectionPolicy>,
+    shutdown: &'a CancellationToken,
+    runner: &'a Runner,
+    status: &'a watch::Sender<DiagnosticScheduleStatus>,
+    receipts: &'a watch::Sender<Option<DiagnosticReceipt>>,
+) -> futures::future::BoxFuture<'a, Result<(), DiagnosticScheduleError>> {
+    Box::pin(async move {
+        let mut state = store.read().await?;
+        if state.last_receipt.is_some() {
+            let _ = receipts.send(state.last_receipt.clone());
         }
-    }
-
-    loop {
-        if shutdown.is_cancelled() {
-            break;
-        }
-        let policy = policies.borrow_and_update().clone();
-        if let Err(error) = policy.validate()
-            && policy.should_run()
-        {
-            return Err(error);
-        }
-        if !policy.should_run() {
-            state.next_due_at = None;
-            state.active_interval_started_at = None;
+        if let Some(started_at) = state.active_interval_started_at.take() {
+            let receipt = receipt(
+                state.policy_revision.unwrap_or_default(),
+                ENVIRONMENT_TOOL_ID,
+                started_at,
+                ReceiptOutcome::Failed,
+                1,
+                Some("producer_restarted_during_collection".to_owned()),
+                None,
+            );
+            state.last_receipt = Some(receipt.clone());
             store.write(state.clone()).await?;
+            let _ = status.send(DiagnosticScheduleStatus::Receipt(receipt));
+            let _ = receipts.send(state.last_receipt.clone());
+        }
+
+        // The runtime's initial stopped value is not a received revocation. Keep the
+        // durable interval fenced until heartbeat supplies a policy to evaluate.
+        while *policies.borrow() == DiagnosticCollectionPolicy::stopped() {
             let _ = status.send(DiagnosticScheduleStatus::Waiting);
             if wait_for_policy(policies, shutdown).await {
+                return Ok(());
+            }
+        }
+
+        loop {
+            if shutdown.is_cancelled() {
                 break;
             }
-            continue;
-        }
-        let fingerprint = policy.fingerprint()?;
-        match state.policy_revision {
-            Some(revision) if revision > policy.revision => {
+            let policy = policies.borrow_and_update().clone();
+            if let Err(error) = policy.validate()
+                && policy.should_run()
+            {
+                return Err(error);
+            }
+            if !policy.should_run() {
+                state.next_due_at = None;
+                state.active_interval_started_at = None;
+                store.write(state.clone()).await?;
+                let _ = status.send(DiagnosticScheduleStatus::Waiting);
                 if wait_for_policy(policies, shutdown).await {
                     break;
                 }
                 continue;
             }
-            Some(revision) if revision == policy.revision && state.policy_fingerprint.as_deref() != Some(&fingerprint) => {
-                return Err(DiagnosticScheduleError::StateCorrupt);
-            }
-            Some(revision) if revision == policy.revision => {}
-            _ => {
-                state.policy_revision = Some(policy.revision);
-                state.policy_fingerprint = Some(fingerprint);
-                state.next_due_at = Some(now_string());
-                store.write(state.clone()).await?;
-            }
-        }
-        let due = state
-            .next_due_at
-            .as_deref()
-            .ok_or(DiagnosticScheduleError::StateCorrupt)
-            .and_then(parse_time)?;
-        let expiry = policy.consent_expiry()?;
-        if due >= expiry {
-            state.next_due_at = None;
-            store.write(state.clone()).await?;
-            if wait_for_policy(policies, shutdown).await {
-                break;
-            }
-            continue;
-        }
-        let now = Utc::now();
-        if due > now {
-            let wait = (due - now).to_std().map_err(|_| DiagnosticScheduleError::Policy)?;
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => break,
-                changed = policies.changed() => if changed.is_err() { break; },
-                () = tokio::time::sleep(wait) => {},
-            }
-            continue;
-        }
-        let tool_id = match policy.tool_ids.as_slice() {
-            [tool_id] if tool_id == ENVIRONMENT_TOOL_ID => tool_id.clone(),
-            _ => return Err(DiagnosticScheduleError::Policy),
-        };
-        let interval_started_at = due.to_rfc3339_opts(SecondsFormat::Secs, true);
-        state.active_interval_started_at = Some(interval_started_at.clone());
-        state.next_due_at = Some(
-            (due + chrono::Duration::seconds(policy.interval_seconds.ok_or(DiagnosticScheduleError::Policy)? as i64))
-                .to_rfc3339_opts(SecondsFormat::Secs, true),
-        );
-        store.write(state.clone()).await?;
-
-        let mut attempt = 1;
-        let mut retry = INITIAL_RETRY;
-        let receipt = loop {
-            let _ = status.send(DiagnosticScheduleStatus::Running {
-                policy_revision: policy.revision,
-                tool_id: tool_id.clone(),
-                attempt,
-            });
-            let cancel = shutdown.child_token();
-            let run = runner(cancel.clone());
-            let result = tokio::select! {
-                biased;
-                () = shutdown.cancelled() => {
-                    cancel.cancel();
-                    Err(DiagnosticScheduleError::Cancelled)
-                }
-                changed = policies.changed() => {
-                    let _ = changed;
-                    cancel.cancel();
-                    Err(DiagnosticScheduleError::Cancelled)
-                }
-                () = tokio::time::sleep_until(tokio::time::Instant::now() + expiry.signed_duration_since(Utc::now()).to_std().unwrap_or_default()) => {
-                    cancel.cancel();
-                    Err(DiagnosticScheduleError::Cancelled)
-                }
-                result = run => result,
-            };
-            match result {
-                Ok(bytes) if bytes.len() <= MAX_RESULT_BYTES => {
-                    break receipt(
-                        policy.revision,
-                        &tool_id,
-                        interval_started_at.clone(),
-                        ReceiptOutcome::Succeeded,
-                        attempt,
-                        None,
-                        Some(&bytes),
-                    );
-                }
-                Ok(_) => {
-                    break receipt(
-                        policy.revision,
-                        &tool_id,
-                        interval_started_at.clone(),
-                        ReceiptOutcome::Failed,
-                        attempt,
-                        Some(DiagnosticScheduleError::ResultTooLarge.to_string()),
-                        None,
-                    );
-                }
-                Err(DiagnosticScheduleError::Cancelled) => {
-                    break receipt(
-                        policy.revision,
-                        &tool_id,
-                        interval_started_at.clone(),
-                        ReceiptOutcome::Cancelled,
-                        attempt,
-                        Some(DiagnosticScheduleError::Cancelled.to_string()),
-                        None,
-                    );
-                }
-                Err(_error) if attempt < MAX_ATTEMPTS => {
-                    tokio::select! {
-                        biased;
-                        () = shutdown.cancelled() => {
-                            break receipt(
-                                policy.revision,
-                                &tool_id,
-                                interval_started_at.clone(),
-                                ReceiptOutcome::Cancelled,
-                                attempt,
-                                Some(DiagnosticScheduleError::Cancelled.to_string()),
-                                None,
-                            );
-                        }
-                        changed = policies.changed() => {
-                            let _ = changed;
-                            break receipt(
-                                policy.revision,
-                                &tool_id,
-                                interval_started_at.clone(),
-                                ReceiptOutcome::Cancelled,
-                                attempt,
-                                Some(DiagnosticScheduleError::Cancelled.to_string()),
-                                None,
-                            );
-                        }
-                        () = tokio::time::sleep(retry) => {}
+            let fingerprint = policy.fingerprint()?;
+            match state.policy_revision {
+                Some(revision) if revision > policy.revision => {
+                    if wait_for_policy(policies, shutdown).await {
+                        break;
                     }
-                    attempt += 1;
-                    retry = retry.saturating_mul(2).min(MAX_RETRY);
+                    continue;
                 }
-                Err(error) => {
-                    break receipt(
-                        policy.revision,
-                        &tool_id,
-                        interval_started_at.clone(),
-                        ReceiptOutcome::Failed,
-                        attempt,
-                        Some(error.to_string()),
-                        None,
-                    );
+                Some(revision) if revision == policy.revision && state.policy_fingerprint.as_deref() != Some(&fingerprint) => {
+                    return Err(DiagnosticScheduleError::StateCorrupt);
+                }
+                Some(revision) if revision == policy.revision => {}
+                _ => {
+                    state.policy_revision = Some(policy.revision);
+                    state.policy_fingerprint = Some(fingerprint);
+                    state.next_due_at = Some(now_string());
+                    store.write(state.clone()).await?;
                 }
             }
-        };
-        state.active_interval_started_at = None;
-        state.last_receipt = Some(receipt.clone());
-        store.write(state.clone()).await?;
-        let _ = status.send(DiagnosticScheduleStatus::Receipt(receipt));
-        let _ = receipts.send(state.last_receipt.clone());
-    }
-    Ok(())
+            let due = state
+                .next_due_at
+                .as_deref()
+                .ok_or(DiagnosticScheduleError::StateCorrupt)
+                .and_then(parse_time)?;
+            let expiry = policy.consent_expiry()?;
+            if due >= expiry {
+                state.next_due_at = None;
+                store.write(state.clone()).await?;
+                if wait_for_policy(policies, shutdown).await {
+                    break;
+                }
+                continue;
+            }
+            let now = Utc::now();
+            if due > now {
+                let wait = (due - now).to_std().map_err(|_| DiagnosticScheduleError::Policy)?;
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    changed = policies.changed() => if changed.is_err() { break; },
+                    () = tokio::time::sleep(wait) => {},
+                }
+                continue;
+            }
+            let tool_id = match policy.tool_ids.as_slice() {
+                [tool_id] if tool_id == ENVIRONMENT_TOOL_ID => tool_id.clone(),
+                _ => return Err(DiagnosticScheduleError::Policy),
+            };
+            let interval_started_at = due.to_rfc3339_opts(SecondsFormat::Secs, true);
+            state.active_interval_started_at = Some(interval_started_at.clone());
+            state.next_due_at = Some(
+                (due + chrono::Duration::seconds(policy.interval_seconds.ok_or(DiagnosticScheduleError::Policy)? as i64))
+                    .to_rfc3339_opts(SecondsFormat::Secs, true),
+            );
+            store.write(state.clone()).await?;
+
+            let mut attempt = 1;
+            let mut retry = INITIAL_RETRY;
+            let receipt = loop {
+                let _ = status.send(DiagnosticScheduleStatus::Running {
+                    policy_revision: policy.revision,
+                    tool_id: tool_id.clone(),
+                    attempt,
+                });
+                let cancel = shutdown.child_token();
+                let run = runner(cancel.clone());
+                let result = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => {
+                        cancel.cancel();
+                        Err(DiagnosticScheduleError::Cancelled)
+                    }
+                    changed = policies.changed() => {
+                        let _ = changed;
+                        cancel.cancel();
+                        Err(DiagnosticScheduleError::Cancelled)
+                    }
+                    () = tokio::time::sleep_until(tokio::time::Instant::now() + expiry.signed_duration_since(Utc::now()).to_std().unwrap_or_default()) => {
+                        cancel.cancel();
+                        Err(DiagnosticScheduleError::Cancelled)
+                    }
+                    result = run => result,
+                };
+                match result {
+                    Ok(bytes) if bytes.len() <= MAX_RESULT_BYTES => {
+                        break receipt(
+                            policy.revision,
+                            &tool_id,
+                            interval_started_at.clone(),
+                            ReceiptOutcome::Succeeded,
+                            attempt,
+                            None,
+                            Some(&bytes),
+                        );
+                    }
+                    Ok(_) => {
+                        break receipt(
+                            policy.revision,
+                            &tool_id,
+                            interval_started_at.clone(),
+                            ReceiptOutcome::Failed,
+                            attempt,
+                            Some(DiagnosticScheduleError::ResultTooLarge.to_string()),
+                            None,
+                        );
+                    }
+                    Err(DiagnosticScheduleError::Cancelled) => {
+                        break receipt(
+                            policy.revision,
+                            &tool_id,
+                            interval_started_at.clone(),
+                            ReceiptOutcome::Cancelled,
+                            attempt,
+                            Some(DiagnosticScheduleError::Cancelled.to_string()),
+                            None,
+                        );
+                    }
+                    Err(_error) if attempt < MAX_ATTEMPTS => {
+                        tokio::select! {
+                            biased;
+                            () = shutdown.cancelled() => {
+                                break receipt(
+                                    policy.revision,
+                                    &tool_id,
+                                    interval_started_at.clone(),
+                                    ReceiptOutcome::Cancelled,
+                                    attempt,
+                                    Some(DiagnosticScheduleError::Cancelled.to_string()),
+                                    None,
+                                );
+                            }
+                            changed = policies.changed() => {
+                                let _ = changed;
+                                break receipt(
+                                    policy.revision,
+                                    &tool_id,
+                                    interval_started_at.clone(),
+                                    ReceiptOutcome::Cancelled,
+                                    attempt,
+                                    Some(DiagnosticScheduleError::Cancelled.to_string()),
+                                    None,
+                                );
+                            }
+                            () = tokio::time::sleep(retry) => {}
+                        }
+                        attempt += 1;
+                        retry = retry.saturating_mul(2).min(MAX_RETRY);
+                    }
+                    Err(error) => {
+                        break receipt(
+                            policy.revision,
+                            &tool_id,
+                            interval_started_at.clone(),
+                            ReceiptOutcome::Failed,
+                            attempt,
+                            Some(error.to_string()),
+                            None,
+                        );
+                    }
+                }
+            };
+            state.active_interval_started_at = None;
+            state.last_receipt = Some(receipt.clone());
+            store.write(state.clone()).await?;
+            let _ = status.send(DiagnosticScheduleStatus::Receipt(receipt));
+            let _ = receipts.send(state.last_receipt.clone());
+        }
+        Ok(())
+    })
 }
 
-async fn wait_for_policy(policies: &mut watch::Receiver<DiagnosticCollectionPolicy>, shutdown: &CancellationToken) -> bool {
-    tokio::select! {
-        biased;
-        () = shutdown.cancelled() => true,
-        result = policies.changed() => result.is_err(),
-    }
+fn wait_for_policy<'a>(
+    policies: &'a mut watch::Receiver<DiagnosticCollectionPolicy>,
+    shutdown: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, bool> {
+    Box::pin(async move {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => true,
+            result = policies.changed() => result.is_err(),
+        }
+    })
 }
 
 fn receipt(

@@ -14,6 +14,8 @@
 
 use crate::runtime_sources::{AppContext, current_action_credentials, current_ready_iam_handle};
 use facts::{AuthzFacts, AuthzPrincipal, AuthzTarget};
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use http::HeaderMap;
 use http::HeaderValue;
 use http::Method;
@@ -149,8 +151,10 @@ pub(crate) fn keystone_is_owner(credentials: &Credentials) -> bool {
 }
 
 // check_key_valid checks the key is valid or not. return the user's credentials and if the user is the owner.
-pub async fn check_key_valid(session_token: &str, access_key: &str) -> OwnedResult<(Credentials, bool)> {
-    check_key_valid_with_context(session_token, access_key, None).await
+// Admin-only entry point: erase its future type so admin handlers see a concrete `BoxFuture`, while
+// `check_key_valid_with_context` keeps its S3 SigV4 root-key fast path zero-alloc.
+pub fn check_key_valid<'a>(session_token: &'a str, access_key: &'a str) -> BoxFuture<'a, OwnedResult<(Credentials, bool)>> {
+    check_key_valid_with_context(session_token, access_key, None).boxed()
 }
 
 fn has_root_access(sys_cred: &Credentials, cred: &Credentials) -> bool {
@@ -272,6 +276,7 @@ pub async fn check_key_valid_with_context(
 
         let (u, ok) = iam_store
             .check_key(access_key)
+            .boxed()
             .await
             .map_err(|e| owned_error!(InternalError, "check claims failed1 {e}"))?;
 

@@ -69,14 +69,16 @@ pub async fn get_hourly_lifecycle_config(bucket: &str) -> Result<Arc<HourlyLifec
 }
 
 /// Reads the authoritative hourly sidecar when starting a bucket scan.
-pub async fn read_hourly_lifecycle_config(bucket: &str) -> Result<Arc<HourlyLifecycleConfiguration>> {
-    let sys = get_bucket_metadata_sys()?.read().await.clone();
-    let (metadata, _) = sys.get_config(bucket).await?;
-    let incarnation = metadata.bucket_incarnation_id;
-    if !metadata.bucket_incarnation_sidecar || incarnation.is_nil() {
-        return Ok(Arc::new(empty_config(incarnation)));
-    }
-    read_config(sys.object_store(), bucket, incarnation).await.map(Arc::new)
+pub fn read_hourly_lifecycle_config(bucket: &str) -> BoxFuture<'_, Result<Arc<HourlyLifecycleConfiguration>>> {
+    Box::pin(async move {
+        let sys = get_bucket_metadata_sys()?.read().await.clone();
+        let (metadata, _) = sys.get_config(bucket).await?;
+        let incarnation = metadata.bucket_incarnation_id;
+        if !metadata.bucket_incarnation_sidecar || incarnation.is_nil() {
+            return Ok(Arc::new(empty_config(incarnation)));
+        }
+        read_config(sys.object_store(), bucket, incarnation).await.map(Arc::new)
+    })
 }
 
 pub(crate) async fn get_hourly_lifecycle_config_in(

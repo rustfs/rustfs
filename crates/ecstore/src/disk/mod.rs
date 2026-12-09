@@ -15,6 +15,7 @@
 // #730: disk abstractions still carry staged health and direct-I/O migration paths.
 
 pub(crate) mod cleanup_runtime;
+pub(crate) mod dir_listing_cache;
 pub mod disk_store;
 #[cfg(feature = "dst")]
 pub mod dst_sim;
@@ -2022,9 +2023,27 @@ impl Disk {
         }
     }
 
-    pub(crate) async fn probe_quorum_recovery_if_faulty(&self) -> bool {
+    pub(crate) fn is_quorum_recovery_bypassed(&self) -> bool {
         match self {
-            Disk::Remote(remote_disk) => remote_disk.probe_quorum_recovery_if_faulty().await,
+            Disk::Remote(remote_disk) => remote_disk.is_quorum_recovery_bypassed(),
+            Disk::Local(_) => false,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => false,
+        }
+    }
+
+    pub(crate) fn remote_peer_addr(&self) -> Option<&str> {
+        match self {
+            Disk::Remote(remote_disk) => Some(remote_disk.peer_addr()),
+            Disk::Local(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
+        }
+    }
+
+    pub(crate) async fn probe_quorum_recovery_if_bypassed(&self) -> bool {
+        match self {
+            Disk::Remote(remote_disk) => remote_disk.probe_quorum_recovery_if_bypassed().await,
             Disk::Local(_) => false,
             #[cfg(feature = "dst")]
             Disk::Sim(_) => false,
@@ -2690,6 +2709,8 @@ pub struct UpdateMetadataOpts {
     pub replace_user_metadata: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition_reconcile: Option<Box<TransitionStateReconcileCondition>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audited_replica_patch: Option<Box<rustfs_filemeta::ReplicaMetadataPatch>>,
 }
 
 /// An exact-copy precondition for the single-version tier repair protocol.

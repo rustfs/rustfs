@@ -19,6 +19,7 @@
 //! The persisted blob is not encrypted; it shares the trust boundary of
 //! `bucket-targets.json` and `tier-config.bin`.
 
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use url::Url;
@@ -36,10 +37,10 @@ pub(super) fn decode_stored_config(
         .transpose()
 }
 
-pub(crate) async fn get_config(
+pub(crate) fn get_config(
     bucket: &str,
-) -> Result<Option<(OnDemandMigrationConfig, time::OffsetDateTime)>, super::storage_api::StorageError> {
-    decode_stored_config(super::storage_api::get_on_demand_migration_config(bucket).await?)
+) -> BoxFuture<'_, Result<Option<(OnDemandMigrationConfig, time::OffsetDateTime)>, super::storage_api::StorageError>> {
+    Box::pin(async move { decode_stored_config(super::storage_api::get_on_demand_migration_config(bucket).await?) })
 }
 
 /// The only wire version this build reads and writes.

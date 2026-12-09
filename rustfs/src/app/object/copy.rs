@@ -114,22 +114,37 @@ fn copy_namespace_lock_object(key: &str, backslash_is_separator: bool) -> String
     fold_object_name_path_separators(&encode_dir_object(key), backslash_is_separator).into_owned()
 }
 
-async fn acquire_self_copy_namespace_lock<S>(
-    store: &S,
-    bucket: &str,
-    object: &str,
-) -> S3Result<crate::app::storage_api::object_usecase::WriteCommitGuard>
+fn acquire_self_copy_namespace_lock<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    object: &'a str,
+) -> futures::future::BoxFuture<'a, S3Result<crate::app::storage_api::object_usecase::WriteCommitGuard>>
 where
-    S: NamespaceLocking<Error = EcstoreError, NamespaceLock = rustfs_lock::NamespaceLockWrapper> + ?Sized,
+    S: NamespaceLocking<Error = EcstoreError, NamespaceLock = rustfs_lock::NamespaceLockWrapper> + Sync + ?Sized,
 {
-    let object = encode_dir_object(object);
-    let lock = store.new_ns_lock(bucket, &object).await.map_err(ApiError::from)?;
-    crate::app::storage_api::object_usecase::WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
-        .await
-        .map_err(|err| ApiError::from(copy_namespace_lock_error(bucket, &object, "write", err)).into())
+    async move {
+        let object = encode_dir_object(object);
+        let lock = store.new_ns_lock(bucket, &object).await.map_err(ApiError::from)?;
+        crate::app::storage_api::object_usecase::WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
+            .await
+            .map_err(|err| ApiError::from(copy_namespace_lock_error(bucket, &object, "write", err)).into())
+    }
+    .boxed()
 }
 
 #[inline(never)]
+/// CopyObject copies a whole object: S3 refuses a range rather than ignore it.
+/// A part of an object is copied with UploadPartCopy.
+fn reject_copy_object_range(headers: &HeaderMap) -> S3Result<()> {
+    if headers.contains_key(http::header::RANGE) {
+        return Err(s3_error!(InvalidArgument, "RANGE is not supported in Copy!"));
+    }
+    if headers.contains_key("x-amz-copy-source-range") {
+        return Err(s3_error!(InvalidArgument, "Illegal copy header"));
+    }
+    Ok(())
+}
+
 fn apply_hoisted_copy_headers(input: &mut CopyObjectWriteInput, headers: &HeaderMap) -> S3Result<()> {
     if input.server_side_encryption.is_none() {
         input.server_side_encryption = extract_server_side_encryption_from_headers(headers)?;
@@ -201,110 +216,112 @@ where
 }
 
 #[inline(never)]
-fn open_copy_source_boxed<'a>(
+fn open_copy_source<'a>(
     envelope: &'a mut RequestEnvelope,
     params: CopySourceOpenParams<'a>,
 ) -> BoxedFuture<'a, S3Result<OpenedCopySource>> {
-    Box::pin(open_copy_source(envelope, params))
-}
-
-async fn open_copy_source(envelope: &mut RequestEnvelope, params: CopySourceOpenParams<'_>) -> S3Result<OpenedCopySource> {
-    let CopySourceOpenParams {
-        store,
-        src_bucket,
-        src_key,
-        requested_src_version_id,
-        src_get_opts,
-        src_headers,
-        replacement_tags,
-        copy_source_if_match,
-        copy_source_if_none_match,
-        copy_source_dates,
-        copy_principal,
-    } = params;
-
-    let prepared_source =
-        make_boxed_future(|| store.prepare_get_object_reader(src_bucket, src_key, None, src_headers, src_get_opts))
-            .await
-            .map_err(map_get_object_reader_error)?;
-
-    let effective_tags = {
-        let prepared_info = prepared_source.object_info();
-        if prepared_info.delete_marker {
-            let error = if src_get_opts.version_id.is_none() {
-                StorageError::ObjectNotFound(src_bucket.to_owned(), src_key.to_owned())
-            } else {
-                StorageError::MethodNotAllowed
-            };
-            return Err(map_get_object_reader_error(error).into());
-        }
-
-        let copies_tags = replacement_tags.is_none();
-        let effective_tags = replacement_tags.unwrap_or_else(|| (*prepared_info.user_tags).clone());
-        make_boxed_future(|| {
-            crate::app::storage_api::object_usecase::access::authorize_copy_object_tags(
-                envelope,
-                CopySourceObject {
-                    bucket: src_bucket,
-                    key: src_key,
-                    version_id: requested_src_version_id,
-                },
-                copies_tags,
-                &prepared_info.user_tags,
-                &effective_tags,
-            )
-        })
-        .await?;
-
-        // A copy reads the source plaintext, so it needs the source key's decrypt permission
-        // before opening the source reader (which resolves/unwraps the DEK inside ecstore
-        // without a request principal). Matching UploadPartCopy and SelectObjectContent, run
-        // this against the prepared metadata snapshot before `into_reader_for_copy`.
-        make_boxed_future(|| authorize_sse_kms_object_read(copy_principal, &prepared_info.user_defined)).await?;
-
-        // Compare the same ETag that HEAD returned, after authorizing the source key.
-        let response_etag = if copy_source_if_match.is_some() || copy_source_if_none_match.is_some() {
-            make_boxed_future(|| {
-                crate::storage::sse::read_response_etag(
-                    src_bucket,
-                    src_key,
-                    &prepared_info.user_defined,
-                    prepared_info.etag.as_deref(),
-                )
-            })
-            .await
-        } else {
-            None
-        };
-        if !copy_source_dates.permits_copy(
+    async move {
+        let CopySourceOpenParams {
+            store,
+            src_bucket,
+            src_key,
+            requested_src_version_id,
+            src_get_opts,
+            src_headers,
+            replacement_tags,
             copy_source_if_match,
             copy_source_if_none_match,
-            response_etag.as_deref().or(prepared_info.etag.as_deref()),
-            prepared_info.mod_time,
-        ) {
-            return Err(s3_error!(PreconditionFailed));
-        }
-        effective_tags
-    };
+            copy_source_dates,
+            copy_principal,
+        } = params;
 
-    let (gr, source_cancellation_guard) = open_prepared_copy_reader(move || prepared_source.into_reader_for_copy()).await?;
-    Ok((gr, source_cancellation_guard, effective_tags))
+        let prepared_source =
+            make_boxed_future(|| store.prepare_get_object_reader(src_bucket, src_key, None, src_headers, src_get_opts))
+                .await
+                .map_err(map_get_object_reader_error)?;
+
+        let effective_tags = {
+            let prepared_info = prepared_source.object_info();
+            if prepared_info.delete_marker {
+                let error = if src_get_opts.version_id.is_none() {
+                    StorageError::ObjectNotFound(src_bucket.to_owned(), src_key.to_owned())
+                } else {
+                    StorageError::MethodNotAllowed
+                };
+                return Err(map_get_object_reader_error(error).into());
+            }
+
+            let copies_tags = replacement_tags.is_none();
+            let effective_tags = replacement_tags.unwrap_or_else(|| (*prepared_info.user_tags).clone());
+            make_boxed_future(|| {
+                crate::app::storage_api::object_usecase::access::authorize_copy_object_tags(
+                    envelope,
+                    CopySourceObject {
+                        bucket: src_bucket,
+                        key: src_key,
+                        version_id: requested_src_version_id,
+                    },
+                    copies_tags,
+                    &prepared_info.user_tags,
+                    &effective_tags,
+                )
+            })
+            .await?;
+
+            // A copy reads the source plaintext, so it needs the source key's decrypt permission
+            // before opening the source reader (which resolves/unwraps the DEK inside ecstore
+            // without a request principal). Matching UploadPartCopy and SelectObjectContent, run
+            // this against the prepared metadata snapshot before `into_reader_for_copy`.
+            make_boxed_future(|| authorize_sse_kms_object_read(copy_principal, &prepared_info.user_defined)).await?;
+
+            // Compare the same ETag that HEAD returned, after authorizing the source key.
+            let response_etag = if copy_source_if_match.is_some() || copy_source_if_none_match.is_some() {
+                make_boxed_future(|| {
+                    crate::storage::sse::read_response_etag(
+                        src_bucket,
+                        src_key,
+                        &prepared_info.user_defined,
+                        prepared_info.etag.as_deref(),
+                    )
+                })
+                .await
+            } else {
+                None
+            };
+            if !copy_source_dates.permits_copy(
+                copy_source_if_match,
+                copy_source_if_none_match,
+                response_etag.as_deref().or(prepared_info.etag.as_deref()),
+                prepared_info.mod_time,
+            ) {
+                return Err(s3_error!(PreconditionFailed));
+            }
+            effective_tags
+        };
+
+        let (gr, source_cancellation_guard) = open_prepared_copy_reader(move || prepared_source.into_reader_for_copy()).await?;
+        Ok((gr, source_cancellation_guard, effective_tags))
+    }
+    .boxed()
 }
 
 type CopyReader = (GetObjectReader, tokio_util::sync::DropGuard);
 
 /// Open the source on a fresh task so the deep EC reader does not share the
 /// request's polling stack. Dropping the request also cancels a pending open.
-pub(crate) async fn open_prepared_copy_reader<F>(make: impl FnOnce() -> F) -> S3Result<CopyReader>
+pub(crate) fn open_prepared_copy_reader<F>(make: impl FnOnce() -> F) -> BoxedFuture<'static, S3Result<CopyReader>>
 where
     F: std::future::Future<Output = Result<CopyReader, StorageError>> + Send + 'static,
 {
     let handle = spawn_traced_join(make_boxed_future(make));
-    let reader = tokio_util::task::AbortOnDropHandle::new(handle)
-        .await
-        .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("copy source reader task failed: {err}")))?
-        .map_err(map_get_object_reader_error)?;
-    Ok(reader)
+    async move {
+        let reader = tokio_util::task::AbortOnDropHandle::new(handle)
+            .await
+            .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("copy source reader task failed: {err}")))?
+            .map_err(map_get_object_reader_error)?;
+        Ok(reader)
+    }
+    .boxed()
 }
 
 impl DefaultObjectUsecase {
@@ -328,21 +345,23 @@ impl DefaultObjectUsecase {
         &self,
         envelope: RequestEnvelope,
         input: CopyObjectWriteInput,
-    ) -> impl std::future::Future<Output = S3Result<CopyObjectWriteOutput>> + Send + Unpin + '_ {
-        Box::pin(self.execute_copy_object_body(envelope, input))
+    ) -> futures::future::BoxFuture<'_, S3Result<CopyObjectWriteOutput>> {
+        self.execute_copy_object_body(envelope, input)
     }
-
-    async fn execute_copy_object_body(
+    #[inline(never)]
+    fn execute_copy_object_body(
         &self,
         mut envelope: RequestEnvelope,
         mut input: CopyObjectWriteInput,
-    ) -> S3Result<CopyObjectWriteOutput> {
+    ) -> futures::future::BoxFuture<'_, S3Result<CopyObjectWriteOutput>> {
+        async move {
         reject_presigned_put_max_content_length_for_other_operation(
             envelope.headers(),
             envelope.uri().query(),
             envelope.verified_presigned().is_some(),
         )?;
         reject_non_wildcard_write_if_none_match(input.specific_if_none_match, envelope.headers())?;
+        reject_copy_object_range(envelope.headers())?;
         apply_hoisted_copy_headers(&mut input, envelope.headers())?;
         if let Some(context) = &self.context {
             let _ = context.object_store();
@@ -514,14 +533,15 @@ impl DefaultObjectUsecase {
         };
         apply_copy_source_bucket_generation_guard(&envelope, &src_bucket, &mut src_get_opts)?;
 
-        let mut dst_opts = Box::pin(copy_dst_opts_with_replication_authorization(
+        let mut dst_opts = copy_dst_opts_with_replication_authorization(
             &bucket,
             &key,
             dest_version_id.clone(),
             envelope.headers(),
             HashMap::new(),
             replication_request_authorized(&envelope),
-        ))
+        )
+        .boxed()
         .await
         .map_err(ApiError::from)?;
         apply_bucket_generation_guard(&envelope, &bucket, &mut dst_opts)?;
@@ -549,14 +569,16 @@ impl DefaultObjectUsecase {
             current_source_incarnation_id,
             destination_bucket_lifecycle_guard_storage,
             current_destination_incarnation_id,
-        ) = Box::pin(store.acquire_copy_bucket_incarnation_fences(
-            &src_bucket,
-            src_get_opts.expected_bucket_incarnation_id,
-            &bucket,
-            dst_opts.expected_bucket_incarnation_id,
-        ))
-        .await
-        .map_err(ApiError::from)?;
+        ) = store
+            .acquire_copy_bucket_incarnation_fences(
+                &src_bucket,
+                src_get_opts.expected_bucket_incarnation_id,
+                &bucket,
+                dst_opts.expected_bucket_incarnation_id,
+            )
+            .boxed()
+            .await
+            .map_err(ApiError::from)?;
         let destination_bucket_lifecycle_guard = destination_bucket_lifecycle_guard_storage
             .as_ref()
             .unwrap_or(&source_bucket_lifecycle_guard);
@@ -580,11 +602,13 @@ impl DefaultObjectUsecase {
         // Bucket metadata uses the bucket name as its namespace-lock key. Load
         // every copy-time bucket snapshot before a same-object key can collide
         // with that key (for example, copying `bucket/bucket` onto itself).
-        let bucket_sse_config = Box::pin(load_bucket_default_sse_config(&bucket)).await?;
-        let object_lock_config_state = Box::pin(load_bucket_object_lock_config_state(&bucket)).await?;
+        let bucket_sse_config = load_bucket_default_sse_config(&bucket).boxed().await?;
+        let object_lock_config_state = load_bucket_object_lock_config_state(&bucket).boxed().await?;
         if self_copy_lock && dst_lock_object == bucket {
             dst_opts.object_lock_config_snapshot = Some(
-                Box::pin(store.object_lock_config_snapshot(&bucket))
+                store
+                    .object_lock_config_snapshot(&bucket)
+                    .boxed()
                     .await
                     .map_err(ApiError::from)?,
             );
@@ -594,7 +618,7 @@ impl DefaultObjectUsecase {
         // stream retains its read guard until EOF; taking the write lock later in ECStore
         // would self-deadlock before the copy can consume that stream.
         let _self_copy_lock_guard = if self_copy_lock {
-            let guard = Box::pin(acquire_self_copy_namespace_lock(store.as_ref(), &bucket, &key)).await?;
+            let guard = acquire_self_copy_namespace_lock(store.as_ref(), &bucket, &key).await?;
             src_opts.no_lock = true;
             src_get_opts.no_lock = true;
             dst_opts.no_lock = true;
@@ -615,7 +639,8 @@ impl DefaultObjectUsecase {
                 && object_lock_checks_required_for_state(&object_lock_config_state));
         let previous_current_sizes: Option<Option<(u64, Result<u64, StorageError>)>> = if copy_prelookup_required {
             let mut current_opts: ObjectOptions = internal_object_info_lookup_opts(
-                Box::pin(get_opts(&bucket, &key, dest_version_id.clone(), None, envelope.headers()))
+                get_opts(&bucket, &key, dest_version_id.clone(), None, envelope.headers())
+                    .boxed()
                     .await
                     .map_err(ApiError::from)?,
             );
@@ -672,7 +697,7 @@ impl DefaultObjectUsecase {
             .into());
         }
 
-        let (gr, _source_cancellation_guard, effective_tags) = open_copy_source_boxed(
+        let (gr, _source_cancellation_guard, effective_tags) = open_copy_source(
             &mut envelope,
             CopySourceOpenParams {
                 store: &store,
@@ -940,12 +965,14 @@ impl DefaultObjectUsecase {
 
         src_info.user_defined = Arc::new(user_defined);
 
-        let quota_check = Box::pin(self.check_bucket_quota(
-            &bucket,
-            QuotaOperation::CopyObject,
-            u64::try_from(actual_size).map_err(|_| S3Error::new(S3ErrorCode::UnexpectedContent))?,
-        ))
-        .await?;
+        let quota_check = self
+            .check_bucket_quota(
+                &bucket,
+                QuotaOperation::CopyObject,
+                u64::try_from(actual_size).map_err(|_| S3Error::new(S3ErrorCode::UnexpectedContent))?,
+            )
+            .boxed()
+            .await?;
         let quota_enabled = quota_check.as_ref().is_some_and(|result| result.quota_limit.is_some());
         if let Some(quota_check) = quota_check.as_ref() {
             apply_quota_admission(&mut dst_opts, quota_check)?;
@@ -1001,11 +1028,12 @@ impl DefaultObjectUsecase {
                     .await;
                 }
 
-                Box::pin(maybe_enqueue_transition_immediate(
+                maybe_enqueue_transition_immediate(
                     &oi,
                     LcEventSrc::S3CopyObject,
                     dst_opts.expected_bucket_incarnation_id,
-                ))
+                )
+                .boxed()
                 .await;
                 let _ = invalidate_object_data_cache_after_copy_success(&cache_adapter, &bucket, &key).await;
 
@@ -1106,6 +1134,8 @@ impl DefaultObjectUsecase {
         let result = Ok(output);
         let _ = helper.complete_owned(&result, StatusCode::OK, &HeaderMap::new());
         result
+        }
+        .boxed()
     }
 }
 
@@ -1263,6 +1293,25 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+    }
+
+    #[tokio::test]
+    async fn copy_object_refuses_a_range_before_store_lookup() {
+        for (header, message) in [
+            ("range", "RANGE is not supported in Copy!"),
+            ("x-amz-copy-source-range", "Illegal copy header"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header, HeaderValue::from_static("bytes=0-3"));
+            let usecase = DefaultObjectUsecase::without_context();
+            let error = Box::pin(
+                usecase.execute_copy_object_owned(copy_envelope(headers), copy_input("dst-bucket", "src-key", "dst-key", None)),
+            )
+            .await
+            .expect_err("CopyObject must refuse a range");
+            assert_eq!(error.code(), &S3ErrorCode::InvalidArgument, "{header}");
+            assert_eq!(error.message(), Some(message), "{header}");
+        }
     }
 
     #[tokio::test]

@@ -16,6 +16,8 @@ use crate::storage::storage_api::s3_api_consumer::multipart::contract::multipart
 use rustfs_s3_types::{S3Error, S3ErrorCode};
 
 const MAX_MULTIPART_UPLOADS_LIST: i32 = 1000;
+const MAX_MULTIPART_PARTS_LIST: i32 = 1000;
+const LIST_PARTS_DEFAULT_MAX: usize = 1000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ListPartsParams {
@@ -30,33 +32,68 @@ pub(crate) struct ListMultipartUploadsParams {
     pub max_uploads: usize,
 }
 
+/// The strict pagination contract used by GetObjectAttributes.
 pub(crate) fn parse_list_parts_params(
     part_number_marker: Option<i32>,
     max_parts: Option<i32>,
 ) -> Result<ListPartsParams, S3Error> {
+    parse_list_parts_params_with_bounds(part_number_marker, max_parts, ListPartsBounds::Strict)
+}
+
+/// AWS `ListParts` accepts `max-parts=0` (an empty, complete page) and clamps
+/// any larger value to 1000; only negative values are rejected. Boundary
+/// behavior was confirmed against live S3 on 2026-12-08.
+pub(crate) fn parse_list_parts_params_with_aws_bounds(
+    part_number_marker: Option<i32>,
+    max_parts: Option<i32>,
+) -> Result<ListPartsParams, S3Error> {
+    parse_list_parts_params_with_bounds(part_number_marker, max_parts, ListPartsBounds::Aws)
+}
+
+enum ListPartsBounds {
+    Strict,
+    Aws,
+}
+
+fn parse_list_parts_params_with_bounds(
+    part_number_marker: Option<i32>,
+    max_parts: Option<i32>,
+    bounds: ListPartsBounds,
+) -> Result<ListPartsParams, S3Error> {
     let part_number_marker = match part_number_marker {
-        Some(marker) => {
-            if marker < 0 {
-                return Err(S3Error::with_message(
-                    S3ErrorCode::InvalidArgument,
-                    "part-number-marker must be non-negative".to_string(),
-                ));
-            }
-            Some(marker as usize)
+        Some(marker) if marker < 0 => {
+            let message = match bounds {
+                ListPartsBounds::Aws => "Argument part-number-marker must be an integer between 0 and 2147483647",
+                ListPartsBounds::Strict => "part-number-marker must be non-negative",
+            };
+            return Err(S3Error::with_message(S3ErrorCode::InvalidArgument, message.to_string()));
         }
+        Some(marker) => Some(marker as usize),
         None => None,
     };
-    let max_parts = match max_parts {
-        Some(parts) => {
-            if !(1..=1000).contains(&parts) {
+    let max_parts = match bounds {
+        ListPartsBounds::Aws => match max_parts {
+            Some(parts) if parts < 0 => {
                 return Err(S3Error::with_message(
                     S3ErrorCode::InvalidArgument,
-                    "max-parts must be between 1 and 1000".to_string(),
+                    "Argument max-parts must be an integer between 0 and 2147483647".to_string(),
                 ));
             }
-            parts as usize
-        }
-        None => 1000,
+            Some(parts) => usize::try_from(parts.min(MAX_MULTIPART_PARTS_LIST)).unwrap_or(LIST_PARTS_DEFAULT_MAX),
+            None => LIST_PARTS_DEFAULT_MAX,
+        },
+        ListPartsBounds::Strict => match max_parts {
+            Some(parts) => {
+                if !(1..=MAX_MULTIPART_PARTS_LIST).contains(&parts) {
+                    return Err(S3Error::with_message(
+                        S3ErrorCode::InvalidArgument,
+                        "max-parts must be between 1 and 1000".to_string(),
+                    ));
+                }
+                parts as usize
+            }
+            None => LIST_PARTS_DEFAULT_MAX,
+        },
     };
 
     Ok(ListPartsParams {
@@ -96,6 +133,10 @@ pub(crate) fn parse_list_multipart_uploads_params(
         None => MAX_MULTIPART_UPLOADS_LIST as usize,
     };
 
+    // S3 treats an empty key-marker as absent and ignores any upload-id-marker
+    // supplied alongside it.
+    let key_marker = key_marker.filter(|marker| !marker.is_empty());
+
     if let Some(key_marker) = &key_marker
         && !key_marker.starts_with(prefix.as_str())
     {
@@ -112,7 +153,8 @@ pub(crate) fn parse_list_multipart_uploads_params(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_MULTIPART_UPLOADS_LIST, parse_list_multipart_uploads_params, parse_list_parts_params, parse_upload_part_number,
+        MAX_MULTIPART_UPLOADS_LIST, parse_list_multipart_uploads_params, parse_list_parts_params,
+        parse_list_parts_params_with_aws_bounds, parse_upload_part_number,
     };
     use rustfs_s3_types::S3ErrorCode;
 
@@ -144,6 +186,42 @@ mod tests {
     }
 
     #[test]
+    fn test_aws_bounds_accepts_zero_and_clamps_large_max_parts() {
+        assert_eq!(
+            parse_list_parts_params_with_aws_bounds(None, Some(0))
+                .expect("aws accepts an empty page")
+                .max_parts,
+            0
+        );
+        assert_eq!(
+            parse_list_parts_params_with_aws_bounds(None, Some(1001))
+                .expect("aws clamps to the page maximum")
+                .max_parts,
+            1000
+        );
+        assert_eq!(
+            parse_list_parts_params_with_aws_bounds(None, Some(i32::MAX))
+                .expect("aws clamps to the page maximum")
+                .max_parts,
+            1000
+        );
+    }
+
+    #[test]
+    fn test_aws_bounds_rejects_negative_values_with_the_aws_messages() {
+        let err = parse_list_parts_params_with_aws_bounds(Some(-1), None).expect_err("expected invalid marker");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+        assert_eq!(
+            err.message(),
+            Some("Argument part-number-marker must be an integer between 0 and 2147483647")
+        );
+
+        let err = parse_list_parts_params_with_aws_bounds(None, Some(-1)).expect_err("expected invalid max_parts");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidArgument);
+        assert_eq!(err.message(), Some("Argument max-parts must be an integer between 0 and 2147483647"));
+    }
+
+    #[test]
     fn test_parse_upload_part_number_accepts_s3_range() {
         assert_eq!(parse_upload_part_number(1).expect("part 1 should be valid"), 1);
         assert_eq!(parse_upload_part_number(10000).expect("part 10000 should be valid"), 10000);
@@ -171,6 +249,12 @@ mod tests {
         assert_eq!(parsed.prefix, "");
         assert_eq!(parsed.key_marker, None);
         assert_eq!(parsed.max_uploads, MAX_MULTIPART_UPLOADS_LIST as usize);
+    }
+
+    #[test]
+    fn test_parse_list_multipart_uploads_params_treats_an_empty_key_marker_as_absent() {
+        let parsed = parse_list_multipart_uploads_params(None, Some(String::new()), None).expect("expected valid params");
+        assert_eq!(parsed.key_marker, None);
     }
 
     #[test]

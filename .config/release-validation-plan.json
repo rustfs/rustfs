@@ -114,7 +114,7 @@
     }
   ],
   "upgrade_sources": {
-    "basis": "The three previous-release sources pinned in .github/workflows/e2e-upgrade.yml are exercised today (source.version / source.asset / source.sha256). No other N-1/N-2 compatibility is claimed, and these digests are not inferred from tags.",
+    "basis": "The four previous-release sources pinned in .github/workflows/e2e-upgrade.yml are exercised today (source.version / source.asset / source.sha256). No other N-1/N-2 compatibility is claimed, and these digests are not inferred from tags.",
     "sources": [
       {
         "version": "1.0.5",
@@ -133,6 +133,12 @@
         "role": "N-2",
         "artifact_name": "rustfs-linux-x86_64-gnu-v1.0.0-rc.5.zip",
         "artifact_sha256": "3ee8df71e8edcfada533be452c4135868f697bc515460ae97b027313eade7a3d"
+      },
+      {
+        "version": "1.0.0-beta.11",
+        "role": "legacy beta upgrade baseline",
+        "artifact_name": "rustfs-linux-x86_64-gnu-v1.0.0-beta.11.zip",
+        "artifact_sha256": "ae77d173c520d523b7fd48fea93e8f8c4ad0c496b16cb47f14660677621424d5"
       }
     ],
     "rollback_supported": false,

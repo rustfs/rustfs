@@ -32,51 +32,55 @@ pub(crate) fn site_replication_bucket_mutation_lock_path(bucket: &str) -> String
     format!("{SITE_REPLICATION_BUCKET_MUTATION_LOCK_PREFIX}/{bucket}.lock")
 }
 
-pub(crate) async fn with_site_replication_bucket_mutation_lock<F, Fut, T>(
+pub(crate) fn with_site_replication_bucket_mutation_lock<F, Fut, T>(
     store: Arc<ECStore>,
     bucket: &str,
     operation: F,
-) -> S3Result<T>
+) -> BoxFuture<'_, S3Result<T>>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    let mutation_store = store.clone();
-    let mutation_path = site_replication_bucket_mutation_lock_path(bucket);
-    with_config_object_read_lock(
-        store,
-        SITE_REPLICATION_BUCKET_MUTATION_ADMISSION_LOCK_PATH.to_string(),
-        move || async move {
-            with_config_object_write_lock(mutation_store, mutation_path, move |_write_guard| operation())
-                .await
-                .map_err(|err| S3Error::from(ApiError::from(err)))
-        },
-    )
-    .await
-    .map_err(|err| S3Error::from(ApiError::from(err)))?
+    Box::pin(async move {
+        let mutation_store = store.clone();
+        let mutation_path = site_replication_bucket_mutation_lock_path(bucket);
+        with_config_object_read_lock(
+            store,
+            SITE_REPLICATION_BUCKET_MUTATION_ADMISSION_LOCK_PATH.to_string(),
+            move || async move {
+                with_config_object_write_lock(mutation_store, mutation_path, move |_write_guard| operation())
+                    .await
+                    .map_err(|err| S3Error::from(ApiError::from(err)))
+            },
+        )
+        .await
+        .map_err(|err| S3Error::from(ApiError::from(err)))?
+    })
 }
 
 /// Exclude every local bucket namespace mutation from an add's local preflight
 /// snapshot until its topology commit. Peer bootstrap callbacks do not enter
 /// this public-mutation admission path, so they can finish while the writer is
 /// held; post-commit fan-out and backfill must run after it is released.
-pub(crate) async fn with_site_replication_bucket_mutation_admission_lock<F, Fut, T>(
+pub(crate) fn with_site_replication_bucket_mutation_admission_lock<F, Fut, T>(
     store: Arc<ECStore>,
     operation: F,
-) -> S3Result<T>
+) -> BoxFuture<'static, S3Result<T>>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = S3Result<T>> + Send + 'static,
     T: Send + 'static,
 {
-    with_config_object_write_lock(
-        store,
-        SITE_REPLICATION_BUCKET_MUTATION_ADMISSION_LOCK_PATH.to_string(),
-        move |_write_guard| operation(),
-    )
-    .await
-    .map_err(|err| S3Error::from(ApiError::from(err)))?
+    Box::pin(async move {
+        with_config_object_write_lock(
+            store,
+            SITE_REPLICATION_BUCKET_MUTATION_ADMISSION_LOCK_PATH.to_string(),
+            move |_write_guard| operation(),
+        )
+        .await
+        .map_err(|err| S3Error::from(ApiError::from(err)))?
+    })
 }
 
 #[derive(Debug, Default)]
@@ -383,83 +387,87 @@ pub(crate) fn encode_service_account_replication_policy(
 /// plan builder used to drop every user for lack of a secret, so a status
 /// change or secret rotation committed while a peer was unreachable never
 /// reached it — backlog#2289).
-pub(crate) async fn build_sr_iam_credentials() -> S3Result<SiteReplicationIamCredentials> {
-    let mut credentials = SiteReplicationIamCredentials::default();
-    let Some(iam_sys) = current_iam_handle() else {
-        return Ok(credentials);
-    };
+pub(crate) fn build_sr_iam_credentials() -> BoxFuture<'static, S3Result<SiteReplicationIamCredentials>> {
+    Box::pin(async move {
+        let mut credentials = SiteReplicationIamCredentials::default();
+        let Some(iam_sys) = current_iam_handle() else {
+            return Ok(credentials);
+        };
 
-    let mut users = HashMap::new();
-    iam_sys.load_users(UserType::Reg, &mut users).await.map_err(ApiError::from)?;
-    for (access_key, identity) in users {
-        if identity.credentials.is_temp() || identity.credentials.is_service_account() {
-            continue;
-        }
-        credentials.users.insert(
-            access_key,
-            SiteReplicationUserCredential {
-                secret_key: identity.credentials.secret_key,
-                status: if identity.credentials.status == "off" {
-                    AccountStatus::Disabled
-                } else {
-                    AccountStatus::Enabled
-                },
-                updated_at: identity.update_at,
-            },
-        );
-    }
-
-    let mut service_accounts = HashMap::new();
-    iam_sys
-        .load_users(UserType::Svc, &mut service_accounts)
-        .await
-        .map_err(ApiError::from)?;
-    let mut service_accounts: Vec<_> = service_accounts.into_iter().collect();
-    service_accounts.sort_by(|(a, _), (b, _)| a.cmp(b));
-    for (access_key, identity) in service_accounts {
-        // The replicator account is installed by join / rotate, never by a snapshot.
-        if access_key == SITE_REPLICATOR_SERVICE_ACCOUNT || !identity.credentials.is_service_account() {
-            continue;
-        }
-        let claims = iam_sys.get_claims_for_svc_acc(&access_key).await.map_err(ApiError::from)?;
-        let (account, session_policy) = iam_sys.get_service_account(&access_key).await.map_err(ApiError::from)?;
-        let session_policy = session_policy
-            .map(|policy| serde_json::to_string(&policy))
-            .transpose()
-            .map_err(|err| {
-                S3Error::with_message(
-                    S3ErrorCode::InternalError,
-                    format!("marshal service account session policy failed: {err:?}"),
-                )
-            })?;
-        let (session_policy, envelope) = encode_service_account_replication_policy(&claims, session_policy.as_deref())?;
-        credentials.service_accounts.push(SiteReplicationServiceAccountSnapshot {
-            create: SRSvcAccCreate {
-                parent: identity.credentials.parent_user,
+        let mut users = HashMap::new();
+        iam_sys.load_users(UserType::Reg, &mut users).await.map_err(ApiError::from)?;
+        for (access_key, identity) in users {
+            if identity.credentials.is_temp() || identity.credentials.is_service_account() {
+                continue;
+            }
+            credentials.users.insert(
                 access_key,
-                secret_key: identity.credentials.secret_key,
-                groups: identity.credentials.groups.unwrap_or_default(),
-                claims,
-                session_policy,
-                status: identity.credentials.status,
-                name: account.name.unwrap_or_default(),
-                description: account.description.unwrap_or_default(),
-                expiration: account.expiration,
-                api_version: Some(SITE_REPL_API_VERSION.to_string()),
-            },
-            envelope,
-            updated_at: identity.update_at,
-        });
-    }
+                SiteReplicationUserCredential {
+                    secret_key: identity.credentials.secret_key,
+                    status: if identity.credentials.status == "off" {
+                        AccountStatus::Disabled
+                    } else {
+                        AccountStatus::Enabled
+                    },
+                    updated_at: identity.update_at,
+                },
+            );
+        }
 
-    Ok(credentials)
+        let mut service_accounts = HashMap::new();
+        iam_sys
+            .load_users(UserType::Svc, &mut service_accounts)
+            .await
+            .map_err(ApiError::from)?;
+        let mut service_accounts: Vec<_> = service_accounts.into_iter().collect();
+        service_accounts.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (access_key, identity) in service_accounts {
+            // The replicator account is installed by join / rotate, never by a snapshot.
+            if access_key == SITE_REPLICATOR_SERVICE_ACCOUNT || !identity.credentials.is_service_account() {
+                continue;
+            }
+            let claims = iam_sys.get_claims_for_svc_acc(&access_key).await.map_err(ApiError::from)?;
+            let (account, session_policy) = iam_sys.get_service_account(&access_key).await.map_err(ApiError::from)?;
+            let session_policy = session_policy
+                .map(|policy| serde_json::to_string(&policy))
+                .transpose()
+                .map_err(|err| {
+                    S3Error::with_message(
+                        S3ErrorCode::InternalError,
+                        format!("marshal service account session policy failed: {err:?}"),
+                    )
+                })?;
+            let (session_policy, envelope) = encode_service_account_replication_policy(&claims, session_policy.as_deref())?;
+            credentials.service_accounts.push(SiteReplicationServiceAccountSnapshot {
+                create: SRSvcAccCreate {
+                    parent: identity.credentials.parent_user,
+                    access_key,
+                    secret_key: identity.credentials.secret_key,
+                    groups: identity.credentials.groups.unwrap_or_default(),
+                    claims,
+                    session_policy,
+                    status: identity.credentials.status,
+                    name: account.name.unwrap_or_default(),
+                    description: account.description.unwrap_or_default(),
+                    expiration: account.expiration,
+                    api_version: Some(SITE_REPL_API_VERSION.to_string()),
+                },
+                envelope,
+                updated_at: identity.update_at,
+            });
+        }
+
+        Ok(credentials)
+    })
 }
 
 /// The bootstrap plan for peer delivery: `info` (secret-free) plus the IAM
 /// credentials read at this moment.
-pub(crate) async fn build_site_replication_bootstrap_plan(info: &SRInfo) -> S3Result<SiteReplicationBootstrapPlan> {
-    let credentials = build_sr_iam_credentials().await?;
-    site_replication_bootstrap_plan(info, &credentials)
+pub(crate) fn build_site_replication_bootstrap_plan(info: &SRInfo) -> BoxFuture<'_, S3Result<SiteReplicationBootstrapPlan>> {
+    Box::pin(async move {
+        let credentials = build_sr_iam_credentials().await?;
+        site_replication_bootstrap_plan(info, &credentials)
+    })
 }
 
 pub(crate) fn site_replication_bootstrap_plan(
@@ -634,102 +642,111 @@ fn retry_bucket_metadata_is_redundant(item: &SRBucketMeta) -> bool {
     }
 }
 
-pub(crate) async fn site_replication_bucket_retry_plan(
+pub(crate) fn site_replication_bucket_retry_plan(
     bucket: &str,
     replicate_ilm_expiry: bool,
-) -> S3Result<SiteReplicationBootstrapPlan> {
-    let Some(store) = current_object_store_handle() else {
-        return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-    };
-    let bucket_info = match store.get_bucket_info(bucket, &BucketOptions::default()).await {
-        Ok(bucket_info) => bucket_info,
-        Err(err) if is_err_bucket_not_found(&err) => return Ok(SiteReplicationBootstrapPlan::default()),
-        Err(err) => return Err(ApiError::from(err).into()),
-    };
-    let lock_enabled = bucket_info.object_locking;
-    let metadata = metadata_sys::get(bucket).await.map_err(ApiError::from)?;
-    let mut bucket_info = SRBucketInfo {
-        bucket: bucket.to_string(),
-        created_at: bucket_info.created,
-        location: current_region().map(|region| region.to_string()).unwrap_or_default(),
-        api_version: Some(SITE_REPL_API_VERSION.to_string()),
-        ..Default::default()
-    };
-    populate_sr_bucket_info_from_metadata(&mut bucket_info, &metadata).await;
-    if lock_enabled && bucket_info.object_lock_config.is_none() {
-        bucket_info.object_lock_config = Some(String::new());
-    }
-    site_replication_bucket_retry_plan_from_info(&bucket_info, replicate_ilm_expiry)
+) -> BoxFuture<'_, S3Result<SiteReplicationBootstrapPlan>> {
+    Box::pin(async move {
+        let Some(store) = current_object_store_handle() else {
+            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
+        };
+        let bucket_info = match store.get_bucket_info(bucket, &BucketOptions::default()).await {
+            Ok(bucket_info) => bucket_info,
+            Err(err) if is_err_bucket_not_found(&err) => return Ok(SiteReplicationBootstrapPlan::default()),
+            Err(err) => return Err(ApiError::from(err).into()),
+        };
+        let lock_enabled = bucket_info.object_locking;
+        let metadata = metadata_sys::get(bucket).await.map_err(ApiError::from)?;
+        let mut bucket_info = SRBucketInfo {
+            bucket: bucket.to_string(),
+            created_at: bucket_info.created,
+            location: current_region().map(|region| region.to_string()).unwrap_or_default(),
+            api_version: Some(SITE_REPL_API_VERSION.to_string()),
+            ..Default::default()
+        };
+        populate_sr_bucket_info_from_metadata(&mut bucket_info, &metadata).await;
+        if lock_enabled && bucket_info.object_lock_config.is_none() {
+            bucket_info.object_lock_config = Some(String::new());
+        }
+        site_replication_bucket_retry_plan_from_info(&bucket_info, replicate_ilm_expiry)
+    })
 }
 
-pub async fn site_replication_make_bucket_hook(bucket: &str, lock_enabled: bool) -> S3Result<()> {
-    let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.read().await;
-    let runtime = {
-        // The bucket-op lock is what orders this against add/remove. The
-        // state is only read here (through the runtime snapshot), and the
-        // bucket setup below writes bucket metadata, never the state object —
-        // holding the state transaction across it would put local metadata
-        // IO inside a distributed lock for nothing.
-        let Some(runtime) = runtime_site_replication_targets().await? else {
-            return Ok(());
+pub fn site_replication_make_bucket_hook(bucket: &str, lock_enabled: bool) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.read().await;
+        let runtime = {
+            // The bucket-op lock is what orders this against add/remove. The
+            // state is only read here (through the runtime snapshot), and the
+            // bucket setup below writes bucket metadata, never the state object —
+            // holding the state transaction across it would put local metadata
+            // IO inside a distributed lock for nothing.
+            let Some(runtime) = runtime_site_replication_targets().await? else {
+                return Ok(());
+            };
+
+            ensure_site_replication_bucket_versioning(bucket).await?;
+            ensure_site_replication_bucket_setup_with_runtime(bucket, &runtime).await?;
+            runtime
         };
 
-        ensure_site_replication_bucket_versioning(bucket).await?;
-        ensure_site_replication_bucket_setup_with_runtime(bucket, &runtime).await?;
-        runtime
-    };
-
-    broadcast_site_replication_make_bucket(bucket, lock_enabled, Some(&runtime), None).await
+        broadcast_site_replication_make_bucket(bucket, lock_enabled, Some(&runtime), None).await
+    })
 }
 
-pub(crate) async fn broadcast_site_replication_json_using_runtime<T: Serialize>(
-    runtime: Option<&SiteReplicationRuntime>,
-    path: &str,
-    body: &T,
-) -> S3Result<()> {
-    match runtime {
-        Some(runtime) => broadcast_site_replication_json_with_runtime(runtime, path, body).await,
-        None => broadcast_site_replication_json(path, body).await,
-    }
+pub(crate) fn broadcast_site_replication_json_using_runtime<'a, T: Serialize + Sync>(
+    runtime: Option<&'a SiteReplicationRuntime>,
+    path: &'a str,
+    body: &'a T,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        match runtime {
+            Some(runtime) => broadcast_site_replication_json_with_runtime(runtime, path, body).await,
+            None => broadcast_site_replication_json(path, body).await,
+        }
+    })
 }
 
-pub(crate) async fn broadcast_site_replication_make_bucket(
-    bucket: &str,
+pub(crate) fn broadcast_site_replication_make_bucket<'a>(
+    bucket: &'a str,
     lock_enabled: bool,
-    runtime: Option<&SiteReplicationRuntime>,
-    bootstrap_token: Option<&str>,
-) -> S3Result<()> {
-    let created_at = current_object_store_handle()
-        .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()))?
-        .get_bucket_info(bucket, &BucketOptions::default())
-        .await
-        .map_err(ApiError::from)?
-        .created
-        .unwrap_or_else(OffsetDateTime::now_utc)
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default();
+    runtime: Option<&'a SiteReplicationRuntime>,
+    bootstrap_token: Option<&'a str>,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let created_at = current_object_store_handle()
+            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()))?
+            .get_bucket_info(bucket, &BucketOptions::default())
+            .await
+            .map_err(ApiError::from)?
+            .created
+            .unwrap_or_else(OffsetDateTime::now_utc)
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
 
-    let path = make_with_versioning_bucket_op_path(bucket, Some(&created_at), lock_enabled);
-    let path = if let Some(token) = bootstrap_token {
-        with_site_replication_bootstrap_token(&path, token)
-    } else {
-        path
-    };
-    // Both steps run to completion on their own: the broadcast attempts every
-    // peer and reports the first failure (backlog#2293), so stopping here on
-    // that error would skip `configure-replication` for the peers whose
-    // `make` just succeeded — and nothing records a retry for that gap. The
-    // failed peer's retry events cover both steps independently.
-    let make_result = broadcast_site_replication_json_using_runtime(runtime, &path, &serde_json::json!({})).await;
+        let path = make_with_versioning_bucket_op_path(bucket, Some(&created_at), lock_enabled);
+        let path = if let Some(token) = bootstrap_token {
+            with_site_replication_bootstrap_token(&path, token)
+        } else {
+            path
+        };
+        // Both steps run to completion on their own: the broadcast attempts every
+        // peer and reports the first failure (backlog#2293), so stopping here on
+        // that error would skip `configure-replication` for the peers whose
+        // `make` just succeeded — and nothing records a retry for that gap. The
+        // failed peer's retry events cover both steps independently.
+        let make_result = broadcast_site_replication_json_using_runtime(runtime, &path, &serde_json::json!({})).await;
 
-    let configure_path = bootstrap_bucket_op_path(bucket, "configure-replication");
-    let configure_path = if let Some(token) = bootstrap_token {
-        with_site_replication_bootstrap_token(&configure_path, token)
-    } else {
-        configure_path
-    };
-    let configure_result = broadcast_site_replication_json_using_runtime(runtime, &configure_path, &serde_json::json!({})).await;
-    make_result.and(configure_result)
+        let configure_path = bootstrap_bucket_op_path(bucket, "configure-replication");
+        let configure_path = if let Some(token) = bootstrap_token {
+            with_site_replication_bootstrap_token(&configure_path, token)
+        } else {
+            configure_path
+        };
+        let configure_result =
+            broadcast_site_replication_json_using_runtime(runtime, &configure_path, &serde_json::json!({})).await;
+        make_result.and(configure_result)
+    })
 }
 
 const SITE_REPLICATION_DELETE_INTENT_PENDING: &str =
@@ -766,137 +783,142 @@ fn site_replication_delete_bucket_path(bucket: &str, force_delete: bool) -> Stri
 /// Reserve every destructive peer delivery before the local namespace is
 /// changed. The state transaction either persists the complete set or writes
 /// nothing, so a full/unreadable queue fails the S3 delete closed.
-pub(crate) async fn prepare_site_replication_delete_bucket(
+pub(crate) fn prepare_site_replication_delete_bucket(
     bucket: &str,
     force_delete: bool,
-) -> S3Result<Option<SiteReplicationDeleteBucketIntent>> {
-    let path = site_replication_delete_bucket_path(bucket, force_delete);
-    let reservation_path = path.clone();
-    update_site_replication_state_when_changed(move |state| {
-        if !state.enabled() {
-            return Ok(StateCommit::Unchanged(None));
-        }
-        let local_peer = current_local_runtime_peer(state);
-        let peers = state
-            .peers
-            .values()
-            .filter(|peer| {
-                peer.deployment_id != local_peer.deployment_id && !same_identity_endpoint(&peer.endpoint, &local_peer.endpoint)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        if peers.is_empty() {
-            return Ok(StateCommit::Unchanged(None));
-        }
-
-        let mut reservations = Vec::with_capacity(peers.len());
-        let mut displaced = Vec::new();
-        for peer in peers {
-            let previous = state
-                .retry_queue
-                .iter()
-                .find(|event| retry_event_matches(event, &peer, &reservation_path))
-                .cloned();
-            displaced.extend(upsert_site_replication_retry_event(
-                &mut state.retry_queue,
-                &peer,
-                &reservation_path,
-                SITE_REPLICATION_DELETE_INTENT_PENDING,
-                None,
-            )?);
-            let observed = state
-                .retry_queue
-                .iter()
-                .find(|event| retry_event_matches(event, &peer, &reservation_path))
+) -> BoxFuture<'_, S3Result<Option<SiteReplicationDeleteBucketIntent>>> {
+    Box::pin(async move {
+        let path = site_replication_delete_bucket_path(bucket, force_delete);
+        let reservation_path = path.clone();
+        update_site_replication_state_when_changed(move |state| {
+            if !state.enabled() {
+                return Ok(StateCommit::Unchanged(None));
+            }
+            let local_peer = current_local_runtime_peer(state);
+            let peers = state
+                .peers
+                .values()
+                .filter(|peer| {
+                    peer.deployment_id != local_peer.deployment_id
+                        && !same_identity_endpoint(&peer.endpoint, &local_peer.endpoint)
+                })
                 .cloned()
-                .ok_or_else(|| {
-                    S3Error::with_message(
-                        S3ErrorCode::InternalError,
-                        "site replication delete reservation disappeared before commit".to_string(),
-                    )
-                })?;
-            reservations.push(SiteReplicationDeleteBucketReservation {
-                peer,
-                previous,
-                observed,
-            });
-        }
-        Ok(StateCommit::Changed(Some(SiteReplicationDeleteBucketIntent {
-            path: reservation_path,
-            reservations,
-            displaced,
-        })))
+                .collect::<Vec<_>>();
+            if peers.is_empty() {
+                return Ok(StateCommit::Unchanged(None));
+            }
+
+            let mut reservations = Vec::with_capacity(peers.len());
+            let mut displaced = Vec::new();
+            for peer in peers {
+                let previous = state
+                    .retry_queue
+                    .iter()
+                    .find(|event| retry_event_matches(event, &peer, &reservation_path))
+                    .cloned();
+                displaced.extend(upsert_site_replication_retry_event(
+                    &mut state.retry_queue,
+                    &peer,
+                    &reservation_path,
+                    SITE_REPLICATION_DELETE_INTENT_PENDING,
+                    None,
+                )?);
+                let observed = state
+                    .retry_queue
+                    .iter()
+                    .find(|event| retry_event_matches(event, &peer, &reservation_path))
+                    .cloned()
+                    .ok_or_else(|| {
+                        S3Error::with_message(
+                            S3ErrorCode::InternalError,
+                            "site replication delete reservation disappeared before commit".to_string(),
+                        )
+                    })?;
+                reservations.push(SiteReplicationDeleteBucketReservation {
+                    peer,
+                    previous,
+                    observed,
+                });
+            }
+            Ok(StateCommit::Changed(Some(SiteReplicationDeleteBucketIntent {
+                path: reservation_path,
+                reservations,
+                displaced,
+            })))
+        })
+        .await
     })
-    .await
 }
 
 /// Roll back a reservation when the local storage delete definitively failed.
 /// A concurrently revised reservation is preserved; it belongs to a newer
 /// observation and this operation has no authority to settle it.
-pub(crate) async fn cancel_site_replication_delete_bucket(intent: SiteReplicationDeleteBucketIntent) {
-    let path = intent.path.clone();
-    let result = update_site_replication_state_when_changed(move |state| {
-        let mut changed = false;
-        for reservation in intent.reservations {
-            let Some(index) = state.retry_queue.iter().position(|event| {
-                retry_event_matches(event, &reservation.peer, &reservation.observed.path)
-                    && event.id == reservation.observed.id
-                    && event.updated_at == reservation.observed.updated_at
-            }) else {
-                continue;
-            };
-            if let Some(previous) = reservation.previous {
-                state.retry_queue[index] = previous;
+pub(crate) fn cancel_site_replication_delete_bucket(intent: SiteReplicationDeleteBucketIntent) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let path = intent.path.clone();
+        let result = update_site_replication_state_when_changed(move |state| {
+            let mut changed = false;
+            for reservation in intent.reservations {
+                let Some(index) = state.retry_queue.iter().position(|event| {
+                    retry_event_matches(event, &reservation.peer, &reservation.observed.path)
+                        && event.id == reservation.observed.id
+                        && event.updated_at == reservation.observed.updated_at
+                }) else {
+                    continue;
+                };
+                if let Some(previous) = reservation.previous {
+                    state.retry_queue[index] = previous;
+                } else {
+                    state.retry_queue.remove(index);
+                }
+                changed = true;
+            }
+
+            let mut restored_all = true;
+            for displaced in intent.displaced {
+                let duplicate = state.retry_queue.iter().any(|event| {
+                    event.id == displaced.id
+                        || (event.peer_deployment_id == displaced.peer_deployment_id && event.path == displaced.path)
+                });
+                if duplicate {
+                    continue;
+                }
+                if state.retry_queue.len() >= SITE_REPLICATION_RETRY_QUEUE_LIMIT {
+                    restored_all = false;
+                    continue;
+                }
+                state.retry_queue.push(displaced);
+                changed = true;
+            }
+            Ok(if changed {
+                StateCommit::Changed(restored_all)
             } else {
-                state.retry_queue.remove(index);
-            }
-            changed = true;
-        }
-
-        let mut restored_all = true;
-        for displaced in intent.displaced {
-            let duplicate = state.retry_queue.iter().any(|event| {
-                event.id == displaced.id
-                    || (event.peer_deployment_id == displaced.peer_deployment_id && event.path == displaced.path)
-            });
-            if duplicate {
-                continue;
-            }
-            if state.retry_queue.len() >= SITE_REPLICATION_RETRY_QUEUE_LIMIT {
-                restored_all = false;
-                continue;
-            }
-            state.retry_queue.push(displaced);
-            changed = true;
-        }
-        Ok(if changed {
-            StateCommit::Changed(restored_all)
-        } else {
-            StateCommit::Unchanged(restored_all)
+                StateCommit::Unchanged(restored_all)
+            })
         })
-    })
-    .await;
+        .await;
 
-    match result {
-        Ok(true) => {}
-        Ok(false) => warn!(
-            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-            path,
-            result = "delete_intent_cancel_incomplete",
-            "admin site replication state"
-        ),
-        Err(err) => warn!(
-            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-            path,
-            result = "delete_intent_cancel_failed",
-            error = ?err,
-            "admin site replication state"
-        ),
-    }
+        match result {
+            Ok(true) => {}
+            Ok(false) => warn!(
+                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                path,
+                result = "delete_intent_cancel_incomplete",
+                "admin site replication state"
+            ),
+            Err(err) => warn!(
+                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                path,
+                result = "delete_intent_cancel_failed",
+                error = ?err,
+                "admin site replication state"
+            ),
+        }
+    })
 }
 
 async fn broadcast_site_replication_delete_bucket(intent: &SiteReplicationDeleteBucketIntent) -> S3Result<()> {
@@ -1017,39 +1039,41 @@ tokio::task_local! {
     pub(crate) static BUCKET_META_HOOK_CALLS: std::cell::RefCell<Vec<BucketMetaHookCall>>;
 }
 
-pub async fn site_replication_bucket_meta_hook(mut item: SRBucketMeta) -> S3Result<()> {
-    #[cfg(test)]
-    let _ = BUCKET_META_HOOK_CALLS.try_with(|calls| {
-        calls.borrow_mut().push(BucketMetaHookCall {
-            bucket: item.bucket.clone(),
-            item_type: item.r#type.clone(),
-            replication_config: item.replication_config.clone(),
-            scanner_generation: rustfs_scanner::scanner_dirty_usage_bucket_generation(&item.bucket),
-            scanner_maintenance_generation: rustfs_scanner::scanner_maintenance_generation(),
+pub fn site_replication_bucket_meta_hook(mut item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>> {
+    Box::pin(async move {
+        #[cfg(test)]
+        let _ = BUCKET_META_HOOK_CALLS.try_with(|calls| {
+            calls.borrow_mut().push(BucketMetaHookCall {
+                bucket: item.bucket.clone(),
+                item_type: item.r#type.clone(),
+                replication_config: item.replication_config.clone(),
+                scanner_generation: rustfs_scanner::scanner_dirty_usage_bucket_generation(&item.bucket),
+                scanner_maintenance_generation: rustfs_scanner::scanner_maintenance_generation(),
+            });
         });
-    });
-    let Some(runtime) = runtime_site_replication_targets().await? else {
-        return Ok(());
-    };
-    if item.r#type == "lc-config" && !site_replication_state_replicates_ilm_expiry(&runtime.state) {
-        return Ok(());
-    }
-    if item.r#type == "lc-config" {
-        // Only the expiry subset travels (MinIO peers install incoming rules
-        // verbatim, so transition rules must never leave this site). An empty
-        // subset becomes a delete, which the receiver merges with the empty
-        // set — local transition rules there survive.
-        item.expiry_lc_config = item
-            .expiry_lc_config
-            .and_then(|raw| lifecycle_expiry_subset_xml(raw.as_bytes()))
-            .map(|data| String::from_utf8_lossy(&data).into_owned());
-    }
-    broadcast_site_replication_json_with_runtime(
-        &runtime,
-        "/rustfs/admin/v3/site-replication/peer/bucket-meta",
-        &encode_bucket_meta_wire_item(item),
-    )
-    .await
+        let Some(runtime) = runtime_site_replication_targets().await? else {
+            return Ok(());
+        };
+        if item.r#type == "lc-config" && !site_replication_state_replicates_ilm_expiry(&runtime.state) {
+            return Ok(());
+        }
+        if item.r#type == "lc-config" {
+            // Only the expiry subset travels (MinIO peers install incoming rules
+            // verbatim, so transition rules must never leave this site). An empty
+            // subset becomes a delete, which the receiver merges with the empty
+            // set — local transition rules there survive.
+            item.expiry_lc_config = item
+                .expiry_lc_config
+                .and_then(|raw| lifecycle_expiry_subset_xml(raw.as_bytes()))
+                .map(|data| String::from_utf8_lossy(&data).into_owned());
+        }
+        broadcast_site_replication_json_with_runtime(
+            &runtime,
+            "/rustfs/admin/v3/site-replication/peer/bucket-meta",
+            &encode_bucket_meta_wire_item(item),
+        )
+        .await
+    })
 }
 
 /// Broadcast one IAM change to every peer. Unlike the generic JSON broadcast
@@ -1057,53 +1081,55 @@ pub async fn site_replication_bucket_meta_hook(mut item: SRBucketMeta) -> S3Resu
 /// transport construction included — through the deletion-aware recorder: a
 /// deletion body that failed to reach a peer must be persisted for the retry
 /// drain, or the peer keeps the deleted entity forever (backlog#2071).
-pub async fn site_replication_iam_change_hook(item: SRIAMItem) -> S3Result<()> {
-    let Some(runtime) = runtime_site_replication_targets().await? else {
-        return Ok(());
-    };
-    // A local revoke must out-rank a stale grant a peer delivers later, so its
-    // mark is committed before the broadcast (backlog#2291). The broadcast
-    // still goes out when the mark cannot be persisted: the peers' own records
-    // remain the primary gate, the mark only covers the deleted case.
-    if let Err(err) = record_iam_deletion_marks_for_item(&item).await {
-        warn!(
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-            item_type = %item.r#type,
-            result = "iam_deletion_mark_not_recorded",
-            error = ?err,
-            "failed to record local IAM deletion mark before broadcast"
-        );
-    }
-    let mut first_error: Option<S3Error> = None;
-    for peer in runtime.state.peers.values() {
-        if peer.deployment_id == runtime.local_peer.deployment_id
-            || same_identity_endpoint(&peer.endpoint, &runtime.local_peer.endpoint)
-        {
-            continue;
+pub fn site_replication_iam_change_hook(item: SRIAMItem) -> BoxFuture<'static, S3Result<()>> {
+    Box::pin(async move {
+        let Some(runtime) = runtime_site_replication_targets().await? else {
+            return Ok(());
+        };
+        // A local revoke must out-rank a stale grant a peer delivers later, so its
+        // mark is committed before the broadcast (backlog#2291). The broadcast
+        // still goes out when the mark cannot be persisted: the peers' own records
+        // remain the primary gate, the mark only covers the deleted case.
+        if let Err(err) = record_iam_deletion_marks_for_item(&item).await {
+            warn!(
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                item_type = %item.r#type,
+                result = "iam_deletion_mark_not_recorded",
+                error = ?err,
+                "failed to record local IAM deletion mark before broadcast"
+            );
         }
-        let sent = async {
-            let transport = PeerTransport::for_runtime_peer(peer).await?;
-            PeerAdminRequest::put(
-                &transport.connection,
-                SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH,
-                &runtime.state.service_account_access_key,
-            )
-            .with_client(&transport.client)
-            .send(&runtime.service_account_secret_key, &item)
-            .await
-        }
-        .await;
-        match sent {
-            Ok(_) => dequeue_site_replication_retry_event(peer, SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH).await,
-            Err(err) => {
-                record_failed_site_replication_iam_delivery(peer, &item, &err).await;
-                first_error.get_or_insert(err);
+        let mut first_error: Option<S3Error> = None;
+        for peer in runtime.state.peers.values() {
+            if peer.deployment_id == runtime.local_peer.deployment_id
+                || same_identity_endpoint(&peer.endpoint, &runtime.local_peer.endpoint)
+            {
+                continue;
+            }
+            let sent = async {
+                let transport = PeerTransport::for_runtime_peer(peer).await?;
+                PeerAdminRequest::put(
+                    &transport.connection,
+                    SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH,
+                    &runtime.state.service_account_access_key,
+                )
+                .with_client(&transport.client)
+                .send(&runtime.service_account_secret_key, &item)
+                .await
+            }
+            .await;
+            match sent {
+                Ok(_) => dequeue_site_replication_retry_event(peer, SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH).await,
+                Err(err) => {
+                    record_failed_site_replication_iam_delivery(peer, &item, &err).await;
+                    first_error.get_or_insert(err);
+                }
             }
         }
-    }
-    first_error.map_or(Ok(()), Err)
+        first_error.map_or(Ok(()), Err)
+    })
 }
 
 pub(crate) fn raw_config_to_string(raw: &[u8]) -> Option<String> {
@@ -1148,134 +1174,138 @@ pub(crate) fn maybe_time(value: OffsetDateTime) -> Option<OffsetDateTime> {
     (value != OffsetDateTime::UNIX_EPOCH).then_some(value)
 }
 
-async fn populate_sr_bucket_info_from_metadata(entry: &mut SRBucketInfo, metadata: &BucketMetadata) {
-    entry.policy = raw_config_to_string(&metadata.policy_config_json).and_then(|raw| serde_json::from_str(&raw).ok());
-    entry.versioning = raw_config_to_base64(&metadata.versioning_config_xml);
-    entry.tags = raw_config_to_base64(&metadata.tagging_config_xml);
-    entry.object_lock_config = raw_config_to_base64(&metadata.object_lock_config_xml);
-    entry.sse_config = raw_config_to_base64(&metadata.encryption_config_xml);
-    entry.replication_config = raw_config_to_base64(&metadata.replication_config_xml);
-    entry.quota_config = raw_config_to_base64(&metadata.quota_config_json);
-    // Expiry subset only: this entry feeds both the bootstrap/repair plan
-    // (peers must not receive transition rules) and cross-site consistency
-    // views (transition rules are site-local and would read as false
-    // mismatches). A deleted expiry state is a `None` value with the
-    // deletion's axis so repair can converge peers that missed the live
-    // delete.
-    let expiry_statement = lifecycle_expiry_statement(metadata);
-    entry.expiry_lc_config = expiry_statement.as_ref().and_then(|(subset, _)| subset.clone());
-    entry.cors_config = raw_config_to_base64(&metadata.cors_config_xml);
-    entry.policy_updated_at = maybe_time(metadata.policy_config_updated_at);
-    entry.tag_config_updated_at = maybe_time(metadata.tagging_config_updated_at);
-    entry.object_lock_config_updated_at = maybe_time(metadata.object_lock_config_updated_at);
-    entry.sse_config_updated_at = maybe_time(metadata.encryption_config_updated_at);
-    entry.versioning_config_updated_at = maybe_time(metadata.versioning_config_updated_at);
-    entry.replication_config_updated_at = maybe_time(metadata.replication_config_updated_at);
-    entry.quota_config_updated_at = maybe_time(metadata.quota_config_updated_at);
-    // The expiry axis, not the whole-config write time: local transition-only
-    // edits inflate the latter, and a repair item stamped with it could
-    // out-rank a newer real expiry edit on a third site.
-    entry.expiry_lc_config_updated_at = expiry_statement.map(|(_, axis)| axis);
-    entry.cors_config_updated_at = maybe_time(metadata.cors_config_updated_at);
-    entry.replication_targets_online =
-        Some(site_replication_targets_online(&entry.bucket, &metadata.replication_config_xml).await);
+fn populate_sr_bucket_info_from_metadata<'a>(entry: &'a mut SRBucketInfo, metadata: &'a BucketMetadata) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        entry.policy = raw_config_to_string(&metadata.policy_config_json).and_then(|raw| serde_json::from_str(&raw).ok());
+        entry.versioning = raw_config_to_base64(&metadata.versioning_config_xml);
+        entry.tags = raw_config_to_base64(&metadata.tagging_config_xml);
+        entry.object_lock_config = raw_config_to_base64(&metadata.object_lock_config_xml);
+        entry.sse_config = raw_config_to_base64(&metadata.encryption_config_xml);
+        entry.replication_config = raw_config_to_base64(&metadata.replication_config_xml);
+        entry.quota_config = raw_config_to_base64(&metadata.quota_config_json);
+        // Expiry subset only: this entry feeds both the bootstrap/repair plan
+        // (peers must not receive transition rules) and cross-site consistency
+        // views (transition rules are site-local and would read as false
+        // mismatches). A deleted expiry state is a `None` value with the
+        // deletion's axis so repair can converge peers that missed the live
+        // delete.
+        let expiry_statement = lifecycle_expiry_statement(metadata);
+        entry.expiry_lc_config = expiry_statement.as_ref().and_then(|(subset, _)| subset.clone());
+        entry.cors_config = raw_config_to_base64(&metadata.cors_config_xml);
+        entry.policy_updated_at = maybe_time(metadata.policy_config_updated_at);
+        entry.tag_config_updated_at = maybe_time(metadata.tagging_config_updated_at);
+        entry.object_lock_config_updated_at = maybe_time(metadata.object_lock_config_updated_at);
+        entry.sse_config_updated_at = maybe_time(metadata.encryption_config_updated_at);
+        entry.versioning_config_updated_at = maybe_time(metadata.versioning_config_updated_at);
+        entry.replication_config_updated_at = maybe_time(metadata.replication_config_updated_at);
+        entry.quota_config_updated_at = maybe_time(metadata.quota_config_updated_at);
+        // The expiry axis, not the whole-config write time: local transition-only
+        // edits inflate the latter, and a repair item stamped with it could
+        // out-rank a newer real expiry edit on a third site.
+        entry.expiry_lc_config_updated_at = expiry_statement.map(|(_, axis)| axis);
+        entry.cors_config_updated_at = maybe_time(metadata.cors_config_updated_at);
+        entry.replication_targets_online =
+            Some(site_replication_targets_online(&entry.bucket, &metadata.replication_config_xml).await);
+    })
 }
 
-pub(crate) async fn build_sr_info(state: &SiteReplicationState, local_peer: &PeerInfo) -> S3Result<SRInfo> {
-    let Some(store) = current_object_store_handle() else {
-        return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-    };
+pub(crate) fn build_sr_info<'a>(state: &'a SiteReplicationState, local_peer: &'a PeerInfo) -> BoxFuture<'a, S3Result<SRInfo>> {
+    Box::pin(async move {
+        let Some(store) = current_object_store_handle() else {
+            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
+        };
 
-    let mut info = SRInfo {
-        enabled: state.enabled(),
-        name: local_peer.name.clone(),
-        deployment_id: local_peer.deployment_id.clone(),
-        state: SRStateInfo {
+        let mut info = SRInfo {
+            enabled: state.enabled(),
             name: local_peer.name.clone(),
-            peers: state.peers.clone(),
-            updated_at: state.updated_at,
-            api_version: Some(SITE_REPL_API_VERSION.to_string()),
-        },
-        api_version: Some(SITE_REPL_API_VERSION.to_string()),
-        ..Default::default()
-    };
-
-    let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
-    for bucket in buckets {
-        if crate::storage_api::site_replication::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
-            continue;
-        }
-        let metadata = metadata_sys::get(&bucket.name).await.ok();
-        let mut entry = SRBucketInfo {
-            bucket: bucket.name.clone(),
-            created_at: bucket.created,
-            location: current_region().map(|region| region.to_string()).unwrap_or_default(),
+            deployment_id: local_peer.deployment_id.clone(),
+            state: SRStateInfo {
+                name: local_peer.name.clone(),
+                peers: state.peers.clone(),
+                updated_at: state.updated_at,
+                api_version: Some(SITE_REPL_API_VERSION.to_string()),
+            },
             api_version: Some(SITE_REPL_API_VERSION.to_string()),
             ..Default::default()
         };
 
-        if let Some(metadata) = metadata {
-            populate_sr_bucket_info_from_metadata(&mut entry, &metadata).await;
+        let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
+        for bucket in buckets {
+            if crate::storage_api::site_replication::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+                continue;
+            }
+            let metadata = metadata_sys::get(&bucket.name).await.ok();
+            let mut entry = SRBucketInfo {
+                bucket: bucket.name.clone(),
+                created_at: bucket.created,
+                location: current_region().map(|region| region.to_string()).unwrap_or_default(),
+                api_version: Some(SITE_REPL_API_VERSION.to_string()),
+                ..Default::default()
+            };
+
+            if let Some(metadata) = metadata {
+                populate_sr_bucket_info_from_metadata(&mut entry, &metadata).await;
+            }
+
+            info.buckets.insert(bucket.name, entry);
         }
 
-        info.buckets.insert(bucket.name, entry);
-    }
+        if let Some(iam_sys) = current_iam_handle() {
+            for (name, policy_doc) in iam_sys.list_policy_docs("").await.map_err(ApiError::from)? {
+                info.policies.insert(
+                    name,
+                    SRIAMPolicy {
+                        policy: serde_json::to_value(policy_doc.policy).ok(),
+                        updated_at: policy_doc.update_date,
+                        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+                    },
+                );
+            }
 
-    if let Some(iam_sys) = current_iam_handle() {
-        for (name, policy_doc) in iam_sys.list_policy_docs("").await.map_err(ApiError::from)? {
-            info.policies.insert(
-                name,
-                SRIAMPolicy {
-                    policy: serde_json::to_value(policy_doc.policy).ok(),
-                    updated_at: policy_doc.update_date,
-                    api_version: Some(SITE_REPL_API_VERSION.to_string()),
-                },
-            );
+            let users = iam_sys.list_users().await.map_err(ApiError::from)?;
+            for (name, user) in users {
+                info.user_info_map.insert(name, user);
+            }
+
+            let groups = iam_sys.list_groups_load().await.map_err(ApiError::from)?;
+            for group in groups {
+                let desc = iam_sys.get_group_description(&group).await.map_err(ApiError::from)?;
+                info.group_desc_map.insert(group.clone(), desc);
+            }
+
+            let mut user_policies = HashMap::<String, MappedPolicy>::new();
+            iam_sys
+                .load_mapped_policies(UserType::Reg, false, &mut user_policies)
+                .await
+                .map_err(ApiError::from)?;
+            for (name, mapping) in user_policies {
+                info.user_policies
+                    .insert(name.clone(), mapped_policy_to_sr_mapping(name, false, UserType::Reg, mapping));
+            }
+
+            let mut group_policies = HashMap::<String, MappedPolicy>::new();
+            iam_sys
+                .load_mapped_policies(UserType::None, true, &mut group_policies)
+                .await
+                .map_err(ApiError::from)?;
+            for (name, mapping) in group_policies {
+                info.group_policies
+                    .insert(name.clone(), mapped_policy_to_sr_mapping(name, true, UserType::None, mapping));
+            }
         }
 
-        let users = iam_sys.list_users().await.map_err(ApiError::from)?;
-        for (name, user) in users {
-            info.user_info_map.insert(name, user);
+        for (name, bucket_info) in &info.buckets {
+            if let Some(raw) = bucket_info
+                .replication_config
+                .as_ref()
+                .and_then(|value| serde_json::from_str::<Value>(value).ok())
+            {
+                info.replication_cfg.insert(name.clone(), raw);
+            }
         }
 
-        let groups = iam_sys.list_groups_load().await.map_err(ApiError::from)?;
-        for group in groups {
-            let desc = iam_sys.get_group_description(&group).await.map_err(ApiError::from)?;
-            info.group_desc_map.insert(group.clone(), desc);
-        }
-
-        let mut user_policies = HashMap::<String, MappedPolicy>::new();
-        iam_sys
-            .load_mapped_policies(UserType::Reg, false, &mut user_policies)
-            .await
-            .map_err(ApiError::from)?;
-        for (name, mapping) in user_policies {
-            info.user_policies
-                .insert(name.clone(), mapped_policy_to_sr_mapping(name, false, UserType::Reg, mapping));
-        }
-
-        let mut group_policies = HashMap::<String, MappedPolicy>::new();
-        iam_sys
-            .load_mapped_policies(UserType::None, true, &mut group_policies)
-            .await
-            .map_err(ApiError::from)?;
-        for (name, mapping) in group_policies {
-            info.group_policies
-                .insert(name.clone(), mapped_policy_to_sr_mapping(name, true, UserType::None, mapping));
-        }
-    }
-
-    for (name, bucket_info) in &info.buckets {
-        if let Some(raw) = bucket_info
-            .replication_config
-            .as_ref()
-            .and_then(|value| serde_json::from_str::<Value>(value).ok())
-        {
-            info.replication_cfg.insert(name.clone(), raw);
-        }
-    }
-
-    Ok(info)
+        Ok(info)
+    })
 }
 
 pub(crate) fn mapped_policy_to_sr_mapping(
@@ -1487,22 +1517,24 @@ fn is_site_replication_owned_target(
 /// a client for it and `replicate_object` drops every object against that ARN. Reads the
 /// already-resolved client map rather than rebuilding clients, so it stays cheap enough for
 /// the status path.
-pub(crate) async fn site_replication_targets_online(bucket: &str, replication_config_xml: &[u8]) -> bool {
-    let Ok(config) = deserialize::<PersistedReplicationConfiguration>(replication_config_xml) else {
-        return true;
-    };
+pub(crate) fn site_replication_targets_online<'a>(bucket: &'a str, replication_config_xml: &'a [u8]) -> BoxFuture<'a, bool> {
+    Box::pin(async move {
+        let Ok(config) = deserialize::<PersistedReplicationConfiguration>(replication_config_xml) else {
+            return true;
+        };
 
-    for rule in config.rules.iter().filter(|rule| is_derived_site_replication_rule(rule)) {
-        if BucketTargetSys::get()
-            .get_remote_target_client_by_arn(bucket, &rule.destination.bucket)
-            .await
-            .is_none()
-        {
-            return false;
+        for rule in config.rules.iter().filter(|rule| is_derived_site_replication_rule(rule)) {
+            if BucketTargetSys::get()
+                .get_remote_target_client_by_arn(bucket, &rule.destination.bucket)
+                .await
+                .is_none()
+            {
+                return false;
+            }
         }
-    }
 
-    true
+        true
+    })
 }
 
 /// True when the rule carries the expiry semantics that `replicateILMExpiry`
@@ -1713,210 +1745,229 @@ pub(crate) fn build_site_replication_config(
 /// item 2). Best effort like the S3 path: the write is durable and the
 /// refresh loop is the fallback, so an unreachable node must not fail the
 /// operation that already committed.
-pub(crate) async fn reload_bucket_metadata_on_peers(bucket: &str, operation: &'static str, scanner_maintenance_change: bool) {
-    if scanner_maintenance_change {
-        rustfs_scanner::record_scanner_maintenance_change(bucket);
-    }
-    let Some(notification_sys) = crate::admin::runtime_sources::current_notification_system() else {
-        return;
-    };
-    let result = if scanner_maintenance_change {
-        notification_sys.load_bucket_metadata_for_scanner_maintenance(bucket).await
-    } else {
-        notification_sys.load_bucket_metadata(bucket).await
-    };
-    if let Err(err) = result {
-        warn!(
-            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-            bucket = %bucket,
-            operation,
-            result = "peer_metadata_reload_failed",
-            error = %err,
-            "admin site replication state"
-        );
-    }
+pub(crate) fn reload_bucket_metadata_on_peers<'a>(
+    bucket: &'a str,
+    operation: &'static str,
+    scanner_maintenance_change: bool,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        if scanner_maintenance_change {
+            rustfs_scanner::record_scanner_maintenance_change(bucket);
+        }
+        let Some(notification_sys) = crate::admin::runtime_sources::current_notification_system() else {
+            return;
+        };
+        let result = if scanner_maintenance_change {
+            notification_sys.load_bucket_metadata_for_scanner_maintenance(bucket).await
+        } else {
+            notification_sys.load_bucket_metadata(bucket).await
+        };
+        if let Err(err) = result {
+            warn!(
+                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                bucket = %bucket,
+                operation,
+                result = "peer_metadata_reload_failed",
+                error = %err,
+                "admin site replication state"
+            );
+        }
+    })
 }
 
 /// Returns whether the bucket targets were rewritten.
-pub(crate) async fn ensure_site_replication_bucket_targets_with_runtime(
-    bucket: &str,
-    state: &SiteReplicationState,
-    local_peer: &PeerInfo,
-    config: Option<&PersistedReplicationConfiguration>,
-    service_account_secret_key: &str,
+pub(crate) fn ensure_site_replication_bucket_targets_with_runtime<'a>(
+    bucket: &'a str,
+    state: &'a SiteReplicationState,
+    local_peer: &'a PeerInfo,
+    config: Option<&'a PersistedReplicationConfiguration>,
+    service_account_secret_key: &'a str,
     expected_incarnation_id: Uuid,
-) -> S3Result<bool> {
-    let transaction = metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(bucket, expected_incarnation_id)
+) -> BoxFuture<'a, S3Result<bool>> {
+    Box::pin(async move {
+        let transaction = metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(bucket, expected_incarnation_id)
+            .await
+            .map_err(ApiError::from)?;
+        validate_site_replication_bucket_runtime(state, &load_site_replication_state().await?)?;
+        ensure_site_replication_bucket_targets_under_transaction(
+            bucket,
+            state,
+            local_peer,
+            config,
+            service_account_secret_key,
+            &transaction,
+        )
         .await
-        .map_err(ApiError::from)?;
-    validate_site_replication_bucket_runtime(state, &load_site_replication_state().await?)?;
-    ensure_site_replication_bucket_targets_under_transaction(
-        bucket,
-        state,
-        local_peer,
-        config,
-        service_account_secret_key,
-        &transaction,
-    )
-    .await
+    })
 }
 
-async fn ensure_site_replication_bucket_targets_under_transaction(
-    bucket: &str,
-    state: &SiteReplicationState,
-    local_peer: &PeerInfo,
-    config: Option<&PersistedReplicationConfiguration>,
-    service_account_secret_key: &str,
-    transaction: &metadata_sys::BucketMetadataMutationGuard,
-) -> S3Result<bool> {
-    let existing = match metadata_sys::list_bucket_targets(bucket).await {
-        Ok(targets) => targets,
-        Err(StorageError::ConfigNotFound) => BucketTargets::default(),
-        Err(err) => return Err(ApiError::from(err).into()),
-    };
-    let existing_json = serde_json::to_vec(&existing)
-        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize bucket targets failed: {e}")))?;
+fn ensure_site_replication_bucket_targets_under_transaction<'a>(
+    bucket: &'a str,
+    state: &'a SiteReplicationState,
+    local_peer: &'a PeerInfo,
+    config: Option<&'a PersistedReplicationConfiguration>,
+    service_account_secret_key: &'a str,
+    transaction: &'a metadata_sys::BucketMetadataMutationGuard,
+) -> BoxFuture<'a, S3Result<bool>> {
+    Box::pin(async move {
+        let existing = match metadata_sys::list_bucket_targets(bucket).await {
+            Ok(targets) => targets,
+            Err(StorageError::ConfigNotFound) => BucketTargets::default(),
+            Err(err) => return Err(ApiError::from(err).into()),
+        };
+        let existing_json = serde_json::to_vec(&existing)
+            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize bucket targets failed: {e}")))?;
 
-    let updated =
-        reconcile_site_replication_bucket_targets(existing, bucket, state, local_peer, config, service_account_secret_key)?;
-    if updated.targets.is_empty() {
-        return Ok(false);
-    }
+        let updated =
+            reconcile_site_replication_bucket_targets(existing, bucket, state, local_peer, config, service_account_secret_key)?;
+        if updated.targets.is_empty() {
+            return Ok(false);
+        }
 
-    let json_targets = serde_json::to_vec(&updated)
-        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize bucket targets failed: {e}")))?;
-    // Rewriting identical targets would churn bucket metadata and rebuild every remote S3
-    // client — noticeable now that startup reconciles all buckets, not just the one bucket
-    // an operation touched.
-    if json_targets == existing_json {
-        return Ok(false);
-    }
-    metadata_sys::update_under_transaction_lock(transaction, bucket, BUCKET_TARGETS_FILE, json_targets)
-        .await
-        .map_err(ApiError::from)?;
-    Ok(true)
+        let json_targets = serde_json::to_vec(&updated)
+            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize bucket targets failed: {e}")))?;
+        // Rewriting identical targets would churn bucket metadata and rebuild every remote S3
+        // client — noticeable now that startup reconciles all buckets, not just the one bucket
+        // an operation touched.
+        if json_targets == existing_json {
+            return Ok(false);
+        }
+        metadata_sys::update_under_transaction_lock(transaction, bucket, BUCKET_TARGETS_FILE, json_targets)
+            .await
+            .map_err(ApiError::from)?;
+        Ok(true)
+    })
 }
 
-pub(crate) async fn bucket_replication_config_for_target_refresh(
+pub(crate) fn bucket_replication_config_for_target_refresh(
     bucket: &str,
-) -> S3Result<Option<PersistedReplicationConfiguration>> {
-    match metadata_sys::get_replication_config(bucket).await {
-        Ok((config, _)) => Ok(Some(config)),
-        Err(StorageError::ConfigNotFound) => Ok(None),
-        Err(err) => Err(ApiError::from(err).into()),
-    }
+) -> BoxFuture<'_, S3Result<Option<PersistedReplicationConfiguration>>> {
+    Box::pin(async move {
+        match metadata_sys::get_replication_config(bucket).await {
+            Ok((config, _)) => Ok(Some(config)),
+            Err(StorageError::ConfigNotFound) => Ok(None),
+            Err(err) => Err(ApiError::from(err).into()),
+        }
+    })
 }
 
 /// Returns whether the replication configuration was rewritten.
-async fn ensure_site_replication_bucket_replication_config_under_transaction(
-    bucket: &str,
-    state: &SiteReplicationState,
-    local_peer: &PeerInfo,
-    service_account_secret_key: &str,
-    transaction: &metadata_sys::BucketMetadataMutationGuard,
-) -> S3Result<bool> {
-    let existing = match metadata_sys::get_replication_config(bucket).await {
-        Ok((existing, _)) => Some(existing),
-        Err(StorageError::ConfigNotFound) => None,
-        Err(err) => return Err(ApiError::from(err).into()),
-    };
+fn ensure_site_replication_bucket_replication_config_under_transaction<'a>(
+    bucket: &'a str,
+    state: &'a SiteReplicationState,
+    local_peer: &'a PeerInfo,
+    service_account_secret_key: &'a str,
+    transaction: &'a metadata_sys::BucketMetadataMutationGuard,
+) -> BoxFuture<'a, S3Result<bool>> {
+    Box::pin(async move {
+        let existing = match metadata_sys::get_replication_config(bucket).await {
+            Ok((existing, _)) => Some(existing),
+            Err(StorageError::ConfigNotFound) => None,
+            Err(err) => return Err(ApiError::from(err).into()),
+        };
 
-    let Some(desired) = build_site_replication_config(bucket, state, local_peer, service_account_secret_key, existing.as_ref())?
-    else {
-        return Ok(false);
-    };
+        let Some(desired) =
+            build_site_replication_config(bucket, state, local_peer, service_account_secret_key, existing.as_ref())?
+        else {
+            return Ok(false);
+        };
 
-    // Derived rules are state owned by this site: rebuild them from the current peer
-    // set on every pass instead of preserving whatever is on disk. A rule left over
-    // from a removed peer — or one whose destination ARN names this very deployment,
-    // which no bucket target can ever satisfy — must not survive, otherwise objects
-    // are queued against an ARN that resolves to nothing.
-    let (existing_role, existing_rules) = existing
-        .map(|config| (config.role, config.rules))
-        .unwrap_or_else(|| (String::new(), Vec::new()));
-    let mut rules: Vec<PersistedReplicationRule> = existing_rules
-        .iter()
-        .filter(|rule| !is_derived_site_replication_rule(rule))
-        .cloned()
-        .collect();
-    rules.extend(desired.rules);
-    // Operator priorities are the operator's policy; only the derived rules
-    // take free slots, by the same function as the config merges so a merged
-    // write and this pass agree byte for byte.
-    assign_site_replication_rule_priorities(&mut rules, is_derived_site_replication_rule);
+        // Derived rules are state owned by this site: rebuild them from the current peer
+        // set on every pass instead of preserving whatever is on disk. A rule left over
+        // from a removed peer — or one whose destination ARN names this very deployment,
+        // which no bucket target can ever satisfy — must not survive, otherwise objects
+        // are queued against an ARN that resolves to nothing.
+        let (existing_role, existing_rules) = existing
+            .map(|config| (config.role, config.rules))
+            .unwrap_or_else(|| (String::new(), Vec::new()));
+        let mut rules: Vec<PersistedReplicationRule> = existing_rules
+            .iter()
+            .filter(|rule| !is_derived_site_replication_rule(rule))
+            .cloned()
+            .collect();
+        rules.extend(desired.rules);
+        // Operator priorities are the operator's policy; only the derived rules
+        // take free slots, by the same function as the config merges so a merged
+        // write and this pass agree byte for byte.
+        assign_site_replication_rule_priorities(&mut rules, is_derived_site_replication_rule);
 
-    // Only a `role` naming a current peer is ours to drop — an operator-authored role is
-    // part of the bucket's S3-visible configuration, and repairing a reverse rule must not
-    // quietly rewrite it. Same rule as `merge_incoming_replication_config`.
-    let role = if is_site_replication_role(&existing_role, &remote_peer_deployment_ids(state, local_peer)) {
-        String::new()
-    } else {
-        existing_role.clone()
-    };
+        // Only a `role` naming a current peer is ours to drop — an operator-authored role is
+        // part of the bucket's S3-visible configuration, and repairing a reverse rule must not
+        // quietly rewrite it. Same rule as `merge_incoming_replication_config`.
+        let role = if is_site_replication_role(&existing_role, &remote_peer_deployment_ids(state, local_peer)) {
+            String::new()
+        } else {
+            existing_role.clone()
+        };
 
-    if rules == existing_rules && role == existing_role {
-        return Ok(false);
-    }
+        if rules == existing_rules && role == existing_role {
+            return Ok(false);
+        }
 
-    let data = serialize(&PersistedReplicationConfiguration { role, rules })
-        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize replication failed: {e}")))?;
-    metadata_sys::update_under_transaction_lock(transaction, bucket, BUCKET_REPLICATION_CONFIG, data)
-        .await
-        .map_err(ApiError::from)?;
+        let data = serialize(&PersistedReplicationConfiguration { role, rules })
+            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize replication failed: {e}")))?;
+        metadata_sys::update_under_transaction_lock(transaction, bucket, BUCKET_REPLICATION_CONFIG, data)
+            .await
+            .map_err(ApiError::from)?;
 
-    Ok(true)
+        Ok(true)
+    })
 }
 
-pub(crate) async fn ensure_site_replication_bucket_setup_with_runtime(
-    bucket: &str,
-    runtime: &SiteReplicationRuntime,
-) -> S3Result<()> {
-    let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(bucket)
-        .await
-        .map_err(ApiError::from)?;
-    ensure_site_replication_bucket_setup_with_runtime_for_incarnation(bucket, runtime, expected_incarnation_id).await
+pub(crate) fn ensure_site_replication_bucket_setup_with_runtime<'a>(
+    bucket: &'a str,
+    runtime: &'a SiteReplicationRuntime,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(bucket)
+            .await
+            .map_err(ApiError::from)?;
+        ensure_site_replication_bucket_setup_with_runtime_for_incarnation(bucket, runtime, expected_incarnation_id).await
+    })
 }
 
-pub(crate) async fn ensure_site_replication_bucket_setup_with_runtime_for_incarnation(
-    bucket: &str,
-    runtime: &SiteReplicationRuntime,
+pub(crate) fn ensure_site_replication_bucket_setup_with_runtime_for_incarnation<'a>(
+    bucket: &'a str,
+    runtime: &'a SiteReplicationRuntime,
     expected_incarnation_id: Uuid,
-) -> S3Result<()> {
-    // Bucket transaction -> short state read -> metadata writes. A removal
-    // commits topology first and then waits on this same transaction for cleanup.
-    // An old runtime either finishes before cleanup or observes the new topology.
-    let targets_guard = lock_bucket_targets_metadata(bucket).await;
-    let transaction = metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(bucket, expected_incarnation_id)
-        .await
-        .map_err(ApiError::from)?;
-    let current = load_site_replication_state().await?;
-    validate_site_replication_bucket_runtime(&runtime.state, &current)?;
-    let config = bucket_replication_config_for_target_refresh(bucket).await?;
-    let targets_written = ensure_site_replication_bucket_targets_under_transaction(
-        bucket,
-        &runtime.state,
-        &runtime.local_peer,
-        config.as_ref(),
-        &runtime.service_account_secret_key,
-        &transaction,
-    )
-    .await?;
-    let config_written = ensure_site_replication_bucket_replication_config_under_transaction(
-        bucket,
-        &runtime.state,
-        &runtime.local_peer,
-        &runtime.service_account_secret_key,
-        &transaction,
-    )
-    .await?;
-    drop(transaction);
-    drop(targets_guard);
-    if targets_written || config_written {
-        reload_bucket_metadata_on_peers(bucket, "site_replication_bucket_setup", config_written).await;
-    }
-    Ok(())
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        // Bucket transaction -> short state read -> metadata writes. A removal
+        // commits topology first and then waits on this same transaction for cleanup.
+        // An old runtime either finishes before cleanup or observes the new topology.
+        let targets_guard = lock_bucket_targets_metadata(bucket).await;
+        let transaction = metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(bucket, expected_incarnation_id)
+            .await
+            .map_err(ApiError::from)?;
+        let current = load_site_replication_state().await?;
+        validate_site_replication_bucket_runtime(&runtime.state, &current)?;
+        let config = bucket_replication_config_for_target_refresh(bucket).await?;
+        let targets_written = ensure_site_replication_bucket_targets_under_transaction(
+            bucket,
+            &runtime.state,
+            &runtime.local_peer,
+            config.as_ref(),
+            &runtime.service_account_secret_key,
+            &transaction,
+        )
+        .await?;
+        let config_written = ensure_site_replication_bucket_replication_config_under_transaction(
+            bucket,
+            &runtime.state,
+            &runtime.local_peer,
+            &runtime.service_account_secret_key,
+            &transaction,
+        )
+        .await?;
+        drop(transaction);
+        drop(targets_guard);
+        if targets_written || config_written {
+            reload_bucket_metadata_on_peers(bucket, "site_replication_bucket_setup", config_written).await;
+        }
+        Ok(())
+    })
 }
 
 fn validate_site_replication_bucket_runtime(snapshot: &SiteReplicationState, current: &SiteReplicationState) -> S3Result<()> {
@@ -1937,20 +1988,22 @@ pub(crate) fn bucket_versioning_xml() -> S3Result<Vec<u8>> {
     serialize(&config).map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize versioning failed: {e}")))
 }
 
-pub(crate) async fn ensure_site_replication_bucket_versioning(bucket: &str) -> S3Result<()> {
-    let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(bucket)
-        .await
-        .map_err(ApiError::from)?;
-    match metadata_sys::get_versioning_config(bucket).await {
-        Ok((config, _)) if config.enabled() => return Ok(()),
-        Ok(_) | Err(StorageError::ConfigNotFound) => {}
-        Err(err) => return Err(ApiError::from(err).into()),
-    }
+pub(crate) fn ensure_site_replication_bucket_versioning(bucket: &str) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(bucket)
+            .await
+            .map_err(ApiError::from)?;
+        match metadata_sys::get_versioning_config(bucket).await {
+            Ok((config, _)) if config.enabled() => return Ok(()),
+            Ok(_) | Err(StorageError::ConfigNotFound) => {}
+            Err(err) => return Err(ApiError::from(err).into()),
+        }
 
-    metadata_sys::update_if_incarnation(bucket, BUCKET_VERSIONING_CONFIG, bucket_versioning_xml()?, expected_incarnation_id)
-        .await
-        .map_err(ApiError::from)?;
-    reload_bucket_metadata_on_peers(bucket, "site_replication_bucket_versioning", false).await;
+        metadata_sys::update_if_incarnation(bucket, BUCKET_VERSIONING_CONFIG, bucket_versioning_xml()?, expected_incarnation_id)
+            .await
+            .map_err(ApiError::from)?;
+        reload_bucket_metadata_on_peers(bucket, "site_replication_bucket_versioning", false).await;
 
-    Ok(())
+        Ok(())
+    })
 }

@@ -75,6 +75,7 @@ pub(super) async fn authorize(context: &RequestContext<'_>, request: &AuthzReque
 enum Permission<'a> {
     Caller,
     HourlyLifecycle,
+    ReplicaRepair,
     Admin { action: Action, bucket: Option<&'a str> },
 }
 
@@ -104,6 +105,27 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         // The handler evaluates the complete S3 policy, including bucket-policy
         // grants and explicit denials, and binds the result to the bucket incarnation.
         return Ok(Permission::HourlyLifecycle);
+    }
+    let replica_repair = match request.operation {
+        ops::get_v3_replication_legacy_metadata::NAME => Some(("admin:ReplicationDiff", ResourceShape::Service)),
+        ops::post_v3_replication_legacy_metadata::NAME => Some(("admin:RepairReplicationMetadata", ResourceShape::Service)),
+        ops::post_v3_replication_replica_metadata_by_bucket::NAME => {
+            Some(("admin:RepairReplicationMetadata", ResourceShape::Bucket))
+        }
+        ops::post_v3_replication_replica_tags_by_bucket::NAME => Some(("s3:ReplicateTags", ResourceShape::Bucket)),
+        _ => None,
+    };
+    if let Some((action, shape)) = replica_repair {
+        if request.action != action
+            || request.resource != shape
+            || (shape == ResourceShape::Bucket && request.bucket.is_none())
+            || request.subject.is_some()
+        {
+            return Err(s3_error!(AccessDenied, "unexpected replica repair authorization requirement"));
+        }
+        // The handler authorizes the object and version from the signed
+        // request. A service- or bucket-level policy check cannot substitute.
+        return Ok(Permission::ReplicaRepair);
     }
     let (action, shape) = match request.operation {
         ops::delete_v3_bucket_etag_by_bucket::NAME
@@ -185,6 +207,33 @@ mod tests {
             assert_eq!(permission(&request).unwrap(), Permission::HourlyLifecycle);
             request.action = wrong_action;
             assert_eq!(permission(&request).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+            assert_eq!(permission(&route(operation, auth, None)).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+        }
+    }
+
+    #[test]
+    fn replica_repair_keeps_version_authority_with_the_signed_handlers() {
+        use ops::{
+            get_v3_replication_legacy_metadata as preview, post_v3_replication_legacy_metadata as source,
+            post_v3_replication_replica_metadata_by_bucket as metadata, post_v3_replication_replica_tags_by_bucket as tags,
+        };
+
+        let bucket = BucketName::new("destination").expect("valid bucket name");
+        for (operation, auth, bucket) in [
+            (preview::NAME, preview::AUTH, None),
+            (source::NAME, source::AUTH, None),
+            (metadata::NAME, metadata::AUTH, Some(&bucket)),
+            (tags::NAME, tags::AUTH, Some(&bucket)),
+        ] {
+            let mut request = route(operation, auth, bucket);
+            assert_eq!(permission(&request).unwrap(), Permission::ReplicaRepair);
+            request.action = "admin:Heal";
+            assert_eq!(permission(&request).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+            request.action = auth.action;
+            request.subject = Some(&Subject::Caller);
+            assert_eq!(permission(&request).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+        }
+        for (operation, auth) in [(metadata::NAME, metadata::AUTH), (tags::NAME, tags::AUTH)] {
             assert_eq!(permission(&route(operation, auth, None)).unwrap_err().code(), &S3ErrorCode::AccessDenied);
         }
     }

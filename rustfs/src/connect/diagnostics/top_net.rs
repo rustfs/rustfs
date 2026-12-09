@@ -37,44 +37,46 @@ pub struct TopNetData {
     pub window_millis: u64,
 }
 
-pub async fn capture_top_net(
-    request: &TopCaptureRequest,
-    cancel: &CancellationToken,
-) -> Result<TopResult<TopNetData>, TopCaptureError> {
-    request.validate_capture(TOOL_ID)?;
-    if cancel.is_cancelled() {
-        return request.cancelled(TOOL_ID);
-    }
-    let Some(_permit) = request.acquire(cancel).await? else {
-        return request.cancelled(TOOL_ID);
-    };
-    let mut networks = match Networks::new() {
-        Ok(networks) => networks,
-        Err(sysinfo::Error::Unsupported) => return request.failed(TOOL_ID, 0, TopReasonCode::SourceUnavailable),
-        Err(_) => return request.failed(TOOL_ID, 0, TopReasonCode::CollectionFailed),
-    };
-    networks.refresh(true);
-    if networks.is_empty() {
-        return request.failed(TOOL_ID, 0, TopReasonCode::SourceUnavailable);
-    }
-    if !request.wait_window(TOOL_ID, cancel).await? {
-        return request.cancelled(TOOL_ID);
-    }
-    // Report the authorized window; see capture_top_disk.
-    let window_millis = u64::try_from(request.window.as_millis()).map_err(|_| TopCaptureError::Limits)?;
-    let observed = rustfs_obs::metrics::stats_collector::collect_host_network_stats(&mut networks);
-    evaluate_network_window(
-        request,
-        NetworkCounterSnapshot {
-            received_bytes: 0,
-            sent_bytes: 0,
-        },
-        NetworkCounterSnapshot {
-            received_bytes: observed.total_received,
-            sent_bytes: observed.total_transmitted,
-        },
-        window_millis,
-    )
+pub fn capture_top_net<'a>(
+    request: &'a TopCaptureRequest,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<TopResult<TopNetData>, TopCaptureError>> {
+    Box::pin(async move {
+        request.validate_capture(TOOL_ID)?;
+        if cancel.is_cancelled() {
+            return request.cancelled(TOOL_ID);
+        }
+        let Some(_permit) = request.acquire(cancel).await? else {
+            return request.cancelled(TOOL_ID);
+        };
+        let mut networks = match Networks::new() {
+            Ok(networks) => networks,
+            Err(sysinfo::Error::Unsupported) => return request.failed(TOOL_ID, 0, TopReasonCode::SourceUnavailable),
+            Err(_) => return request.failed(TOOL_ID, 0, TopReasonCode::CollectionFailed),
+        };
+        networks.refresh(true);
+        if networks.is_empty() {
+            return request.failed(TOOL_ID, 0, TopReasonCode::SourceUnavailable);
+        }
+        if !request.wait_window(TOOL_ID, cancel).await? {
+            return request.cancelled(TOOL_ID);
+        }
+        // Report the authorized window; see capture_top_disk.
+        let window_millis = u64::try_from(request.window.as_millis()).map_err(|_| TopCaptureError::Limits)?;
+        let observed = rustfs_obs::metrics::stats_collector::collect_host_network_stats(&mut networks);
+        evaluate_network_window(
+            request,
+            NetworkCounterSnapshot {
+                received_bytes: 0,
+                sent_bytes: 0,
+            },
+            NetworkCounterSnapshot {
+                received_bytes: observed.total_received,
+                sent_bytes: observed.total_transmitted,
+            },
+            window_millis,
+        )
+    })
 }
 
 pub fn evaluate_network_window(

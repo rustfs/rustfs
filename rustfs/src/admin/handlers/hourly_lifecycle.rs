@@ -19,7 +19,7 @@ use crate::storage::authorization::{
     authorize_bucket_config_mutation, authorize_bucket_request, bucket_config_mutation_incarnation,
 };
 use crate::storage::req_info::ReqInfo;
-use futures::future::join_all;
+use futures::future::{BoxFuture, join_all};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_MATCH};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use matchit::Params;
@@ -92,34 +92,36 @@ impl Operation for PutHourlyLifecycle {
     }
 }
 
-async fn authorize(req: &mut AdminRequest, bucket: &str, action: S3Action) -> S3Result<Uuid> {
-    let credentials = req
-        .credentials()
-        .ok_or_else(|| s3_error!(AccessDenied, "authentication required"))?;
-    let (cred, is_owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
-    check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
-    crate::license::license_check().map_err(|err| match err.kind() {
-        std::io::ErrorKind::PermissionDenied => s3_error!(AccessDenied, "{err}"),
-        _ => s3_error!(InternalError, "License validation failed"),
-    })?;
-    req.install_req_info(ReqInfo {
-        cred: Some(cred),
-        is_owner,
-        region: current_region(),
-        ..Default::default()
-    });
-    let server = req
-        .envelope()
-        .server_context()
-        .cloned()
-        .ok_or_else(|| s3_error!(InternalError, "server context is unavailable"))?;
-    let action = Action::S3Action(action);
-    // Capturing an incarnation may upgrade legacy bucket metadata. Authorize
-    // first, then repeat the decision with the bucket incarnation bound.
-    authorize_bucket_request(req.envelope_mut(), bucket, action).await?;
-    authorize_bucket_config_mutation(&server, req.envelope_mut(), bucket, action).await?;
-    bucket_config_mutation_incarnation(req.envelope(), bucket)?
-        .ok_or_else(|| s3_error!(InternalError, "bucket incarnation is unavailable"))
+fn authorize<'a>(req: &'a mut AdminRequest, bucket: &'a str, action: S3Action) -> BoxFuture<'a, S3Result<Uuid>> {
+    Box::pin(async move {
+        let credentials = req
+            .credentials()
+            .ok_or_else(|| s3_error!(AccessDenied, "authentication required"))?;
+        let (cred, is_owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
+        check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
+        crate::license::license_check().map_err(|err| match err.kind() {
+            std::io::ErrorKind::PermissionDenied => s3_error!(AccessDenied, "{err}"),
+            _ => s3_error!(InternalError, "License validation failed"),
+        })?;
+        req.install_req_info(ReqInfo {
+            cred: Some(cred),
+            is_owner,
+            region: current_region(),
+            ..Default::default()
+        });
+        let server = req
+            .envelope()
+            .server_context()
+            .cloned()
+            .ok_or_else(|| s3_error!(InternalError, "server context is unavailable"))?;
+        let action = Action::S3Action(action);
+        // Capturing an incarnation may upgrade legacy bucket metadata. Authorize
+        // first, then repeat the decision with the bucket incarnation bound.
+        authorize_bucket_request(req.envelope_mut(), bucket, action).await?;
+        authorize_bucket_config_mutation(&server, req.envelope_mut(), bucket, action).await?;
+        bucket_config_mutation_incarnation(req.envelope(), bucket)?
+            .ok_or_else(|| s3_error!(InternalError, "bucket incarnation is unavailable"))
+    })
 }
 
 fn conditional_update_revision(headers: &HeaderMap, query: Option<&str>) -> S3Result<Uuid> {
@@ -187,30 +189,36 @@ fn fleet_unavailable() -> S3Error {
     error
 }
 
-async fn require_hourly_lifecycle_support(context: &AppContext, store: &ECStore, server: &ServerContextSlot) -> S3Result<()> {
-    let endpoints = store.instance_endpoints().ok_or_else(fleet_unavailable)?;
-    let remote_nodes: Vec<_> = endpoints.get_nodes().into_iter().filter(|node| !node.is_local).collect();
-    if remote_nodes.is_empty() {
-        return Ok(());
-    }
-    let fingerprint = server.heal_topology_fingerprint().get().ok_or_else(fleet_unavailable)?;
-    let notification = context.notification_system().handle().ok_or_else(fleet_unavailable)?;
-    let clients = remote_nodes
-        .iter()
-        .map(|node| {
-            notification
-                .peer_client_for_grid_host(&node.grid_host)
-                .ok_or_else(fleet_unavailable)
-        })
-        .collect::<S3Result<Vec<_>>>()?;
-    let probes = clients.into_iter().map(|peer| {
-        let fingerprint = fingerprint.clone();
-        async move { peer.probe_hourly_lifecycle(fingerprint).await }
-    });
-    if join_all(probes).await.into_iter().any(|probe| probe.is_err()) {
-        return Err(fleet_unavailable());
-    }
-    Ok(())
+fn require_hourly_lifecycle_support<'a>(
+    context: &'a AppContext,
+    store: &'a ECStore,
+    server: &'a ServerContextSlot,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let endpoints = store.instance_endpoints().ok_or_else(fleet_unavailable)?;
+        let remote_nodes: Vec<_> = endpoints.get_nodes().into_iter().filter(|node| !node.is_local).collect();
+        if remote_nodes.is_empty() {
+            return Ok(());
+        }
+        let fingerprint = server.heal_topology_fingerprint().get().ok_or_else(fleet_unavailable)?;
+        let notification = context.notification_system().handle().ok_or_else(fleet_unavailable)?;
+        let clients = remote_nodes
+            .iter()
+            .map(|node| {
+                notification
+                    .peer_client_for_grid_host(&node.grid_host)
+                    .ok_or_else(fleet_unavailable)
+            })
+            .collect::<S3Result<Vec<_>>>()?;
+        let probes = clients.into_iter().map(|peer| {
+            let fingerprint = fingerprint.clone();
+            async move { peer.probe_hourly_lifecycle(fingerprint).await }
+        });
+        if join_all(probes).await.into_iter().any(|probe| probe.is_err()) {
+            return Err(fleet_unavailable());
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

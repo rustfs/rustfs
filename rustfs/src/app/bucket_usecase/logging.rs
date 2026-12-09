@@ -20,55 +20,78 @@ use super::{
 };
 use crate::app::RequestEnvelope;
 use crate::app::storage_api::bucket_usecase::bucket::metadata::BUCKET_LOGGING_CONFIG;
+use futures::{FutureExt as _, future::BoxFuture};
 use rustfs_gateway_types::persistence::PersistedBucketLoggingStatus;
 use rustfs_s3_types::S3Result;
 
 impl DefaultBucketUsecase {
-    pub(crate) async fn execute_delete_bucket_logging(&self, envelope: RequestEnvelope, bucket: &str) -> S3Result<()> {
-        RequestEnvelope::audit_only_operation(
-            envelope,
-            S3Operation::DeleteBucketLogging,
-            StatusCode::NO_CONTENT,
-            |envelope| async move {
-                let incarnation = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                let request_context = envelope.request_context().cloned();
-                self.ensure_config_bucket(bucket).await?;
-                delete_bucket_config_for_incarnation(bucket, BUCKET_LOGGING_CONFIG, incarnation)
-                    .await
-                    .map_err(ApiError::from)?;
-                notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket logging", request_context, false).await;
-                Ok(())
-            },
-        )
-        .await
-    }
-
-    pub(crate) async fn execute_put_bucket_logging(
-        &self,
+    pub(crate) fn execute_delete_bucket_logging<'a>(
+        &'a self,
         envelope: RequestEnvelope,
-        bucket: &str,
-        serialize_configuration: impl FnOnce() -> S3Result<Vec<u8>> + Send,
-    ) -> S3Result<()> {
-        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketLogging, StatusCode::OK, |envelope| async move {
-            let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-            self.ensure_config_bucket(bucket).await?;
-
-            let data = serialize_configuration()?;
-            update_bucket_config_for_incarnation(bucket, BUCKET_LOGGING_CONFIG, data, expected_incarnation_id)
-                .await
-                .map_err(ApiError::from)?;
-            Ok(())
-        })
-        .await
+        bucket: &'a str,
+    ) -> BoxFuture<'a, S3Result<()>> {
+        async move {
+            RequestEnvelope::audit_only_operation(
+                envelope,
+                S3Operation::DeleteBucketLogging,
+                StatusCode::NO_CONTENT,
+                |envelope| {
+                    async move {
+                        let incarnation = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                        let request_context = envelope.request_context().cloned();
+                        self.ensure_config_bucket(bucket).await?;
+                        delete_bucket_config_for_incarnation(bucket, BUCKET_LOGGING_CONFIG, incarnation)
+                            .await
+                            .map_err(ApiError::from)?;
+                        notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket logging", request_context, false).await;
+                        Ok(())
+                    }
+                    .boxed()
+                },
+            )
+            .await
+        }
+        .boxed()
     }
 
-    pub(crate) async fn execute_get_bucket_logging(&self, bucket: &str) -> S3Result<PersistedBucketLoggingStatus> {
-        self.ensure_config_bucket(bucket).await?;
-        match metadata_sys::get_logging_config(bucket).await {
-            Ok((config, _)) => Ok(config),
-            Err(StorageError::ConfigNotFound) => Ok(PersistedBucketLoggingStatus::default()),
-            Err(err) => Err(ApiError::from(err).into()),
+    pub(crate) fn execute_put_bucket_logging<'a>(
+        &'a self,
+        envelope: RequestEnvelope,
+        bucket: &'a str,
+        serialize_configuration: impl FnOnce() -> S3Result<Vec<u8>> + Send + 'a,
+    ) -> BoxFuture<'a, S3Result<()>> {
+        async move {
+            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketLogging, StatusCode::OK, |envelope| {
+                async move {
+                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                    self.ensure_config_bucket(bucket).await?;
+
+                    let data = serialize_configuration()?;
+                    update_bucket_config_for_incarnation(bucket, BUCKET_LOGGING_CONFIG, data, expected_incarnation_id)
+                        .await
+                        .map_err(ApiError::from)?;
+                    Ok(())
+                }
+                .boxed()
+            })
+            .await
         }
+        .boxed()
+    }
+
+    pub(crate) fn execute_get_bucket_logging<'a>(
+        &'a self,
+        bucket: &'a str,
+    ) -> BoxFuture<'a, S3Result<PersistedBucketLoggingStatus>> {
+        async move {
+            self.ensure_config_bucket(bucket).await?;
+            match metadata_sys::get_logging_config(bucket).await {
+                Ok((config, _)) => Ok(config),
+                Err(StorageError::ConfigNotFound) => Ok(PersistedBucketLoggingStatus::default()),
+                Err(err) => Err(ApiError::from(err).into()),
+            }
+        }
+        .boxed()
     }
 }
 

@@ -563,114 +563,118 @@ pub enum TelemetryArtifactError {
 ///
 /// Reaching `max_spans` stops capture immediately and increments the drop count
 /// for every already queued observation that could be counted without waiting.
-pub async fn record_trace(
+pub fn record_trace(
     mut source: mpsc::Receiver<ObservedTelemetrySpan>,
     consent: LocalTelemetryConsent,
     limits: TraceRecordLimits,
     cancel: &CancellationToken,
-) -> Result<TraceRecordCapture, TelemetryProducerError> {
-    let limits = limits.validate()?;
-    if cancel.is_cancelled() {
-        return Err(TelemetryProducerError::Cancelled);
-    }
-    let deadline = consent.capture_deadline(limits.duration)?;
-    let _lease = acquire_telemetry_lease()?;
-    let mut spans = Vec::with_capacity(limits.max_spans.min(64));
-    let mut dropped_span_count = 0u64;
-    let mut completion = TraceRecordCompletion::Complete;
+) -> futures::future::BoxFuture<'_, Result<TraceRecordCapture, TelemetryProducerError>> {
+    Box::pin(async move {
+        let limits = limits.validate()?;
+        if cancel.is_cancelled() {
+            return Err(TelemetryProducerError::Cancelled);
+        }
+        let deadline = consent.capture_deadline(limits.duration)?;
+        let _lease = acquire_telemetry_lease()?;
+        let mut spans = Vec::with_capacity(limits.max_spans.min(64));
+        let mut dropped_span_count = 0u64;
+        let mut completion = TraceRecordCompletion::Complete;
 
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(TelemetryProducerError::Cancelled),
-            _ = tokio::time::sleep_until(deadline.into()) => break,
-            observed = source.recv() => {
-                let Some(observed) = observed else {
-                    if spans.is_empty() {
-                        return Err(TelemetryProducerError::SourceUnavailable);
-                    }
-                    completion = TraceRecordCompletion::SourceUnavailable;
-                    break;
-                };
-                if spans.len() == limits.max_spans {
-                    completion = TraceRecordCompletion::LimitExceeded;
-                    dropped_span_count = dropped_span_count.saturating_add(1).min(MAX_SAFE_INTEGER);
-                    while source.try_recv().is_ok() {
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(TelemetryProducerError::Cancelled),
+                _ = tokio::time::sleep_until(deadline.into()) => break,
+                observed = source.recv() => {
+                    let Some(observed) = observed else {
+                        if spans.is_empty() {
+                            return Err(TelemetryProducerError::SourceUnavailable);
+                        }
+                        completion = TraceRecordCompletion::SourceUnavailable;
+                        break;
+                    };
+                    if spans.len() == limits.max_spans {
+                        completion = TraceRecordCompletion::LimitExceeded;
                         dropped_span_count = dropped_span_count.saturating_add(1).min(MAX_SAFE_INTEGER);
+                        while source.try_recv().is_ok() {
+                            dropped_span_count = dropped_span_count.saturating_add(1).min(MAX_SAFE_INTEGER);
+                        }
+                        break;
                     }
-                    break;
+                    spans.push(to_contract_span(observed)?);
                 }
-                spans.push(to_contract_span(observed)?);
             }
         }
-    }
 
-    let result = RecordedTrace {
-        spans,
-        dropped_span_count,
-    };
-    ensure_result_size(&result)?;
-    Ok(TraceRecordCapture {
-        data: result,
-        completion,
+        let result = RecordedTrace {
+            spans,
+            dropped_span_count,
+        };
+        ensure_result_size(&result)?;
+        Ok(TraceRecordCapture {
+            data: result,
+            completion,
+        })
     })
 }
 
 /// Capture the process-local, pre-classified S3 and internode RPC trace source.
-pub async fn record_trace_bus(
+pub fn record_trace_bus(
     consent: LocalTelemetryConsent,
     limits: TraceRecordLimits,
     cancel: &CancellationToken,
-) -> Result<TraceRecordCapture, TelemetryProducerError> {
-    let limits = limits.validate()?;
-    if cancel.is_cancelled() {
-        return Err(TelemetryProducerError::Cancelled);
-    }
-    let deadline = consent.capture_deadline(limits.duration)?;
-    let _lease = acquire_telemetry_lease()?;
-    let mut subscription = subscribe_telemetry_trace_events();
-    let mut spans = Vec::with_capacity(limits.max_spans.min(64));
-    let mut dropped_span_count = 0u64;
-    let mut completion = TraceRecordCompletion::Complete;
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(TelemetryProducerError::Cancelled),
-            _ = tokio::time::sleep_until(deadline.into()) => break,
-            received = subscription.recv() => match received {
-                Ok(event) => {
-                    if spans.len() == limits.max_spans {
+) -> futures::future::BoxFuture<'_, Result<TraceRecordCapture, TelemetryProducerError>> {
+    Box::pin(async move {
+        let limits = limits.validate()?;
+        if cancel.is_cancelled() {
+            return Err(TelemetryProducerError::Cancelled);
+        }
+        let deadline = consent.capture_deadline(limits.duration)?;
+        let _lease = acquire_telemetry_lease()?;
+        let mut subscription = subscribe_telemetry_trace_events();
+        let mut spans = Vec::with_capacity(limits.max_spans.min(64));
+        let mut dropped_span_count = 0u64;
+        let mut completion = TraceRecordCompletion::Complete;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(TelemetryProducerError::Cancelled),
+                _ = tokio::time::sleep_until(deadline.into()) => break,
+                received = subscription.recv() => match received {
+                    Ok(event) => {
+                        if spans.len() == limits.max_spans {
+                            completion = TraceRecordCompletion::LimitExceeded;
+                            dropped_span_count = dropped_span_count.saturating_add(1).min(MAX_SAFE_INTEGER);
+                            drain_telemetry_drops(&mut subscription, &mut dropped_span_count);
+                            break;
+                        }
+                        spans.push(to_contract_span(observe_trace_bus_event(&event))?);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(dropped)) => {
                         completion = TraceRecordCompletion::LimitExceeded;
-                        dropped_span_count = dropped_span_count.saturating_add(1).min(MAX_SAFE_INTEGER);
-                        drain_telemetry_drops(&mut subscription, &mut dropped_span_count);
+                        dropped_span_count = dropped_span_count.saturating_add(dropped).min(MAX_SAFE_INTEGER);
                         break;
                     }
-                    spans.push(to_contract_span(observe_trace_bus_event(&event))?);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(dropped)) => {
-                    completion = TraceRecordCompletion::LimitExceeded;
-                    dropped_span_count = dropped_span_count.saturating_add(dropped).min(MAX_SAFE_INTEGER);
-                    break;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    if spans.is_empty() {
-                        return Err(TelemetryProducerError::SourceUnavailable);
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        if spans.is_empty() {
+                            return Err(TelemetryProducerError::SourceUnavailable);
+                        }
+                        completion = TraceRecordCompletion::SourceUnavailable;
+                        break;
                     }
-                    completion = TraceRecordCompletion::SourceUnavailable;
-                    break;
                 }
             }
         }
-    }
 
-    let result = RecordedTrace {
-        spans,
-        dropped_span_count,
-    };
-    ensure_result_size(&result)?;
-    Ok(TraceRecordCapture {
-        data: result,
-        completion,
+        let result = RecordedTrace {
+            spans,
+            dropped_span_count,
+        };
+        ensure_result_size(&result)?;
+        Ok(TraceRecordCapture {
+            data: result,
+            completion,
+        })
     })
 }
 

@@ -30,6 +30,7 @@ use crate::disk::{
 };
 use crate::runtime::sources as runtime_sources;
 use bytes::Bytes;
+use futures::FutureExt as _;
 use metrics::counter;
 use rustfs_filemeta::{FileInfo, ObjectPartInfo, RawFileInfo};
 use rustfs_io_metrics::walk_metrics::LocalWalkGuard;
@@ -301,6 +302,22 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ObservedLocalWalkWriter<'_, W> {
 enum TimeoutHealthAction {
     MarkFailure,
     IgnoreFailure,
+}
+
+#[derive(Clone, Copy)]
+enum DiskOperationTimeout {
+    PerStage(Duration),
+    Deadline(time::Instant),
+}
+
+impl DiskOperationTimeout {
+    fn deadline(self) -> Option<time::Instant> {
+        match self {
+            Self::PerStage(duration) if duration.is_zero() => None,
+            Self::PerStage(duration) => time::Instant::now().checked_add(duration),
+            Self::Deadline(deadline) => Some(deadline),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -592,10 +609,9 @@ impl LocalDiskWrapper {
             "delete_version",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(
-                    self.disk
-                        .delete_version_with_namespace_owner(volume, path, fi, force_del_marker, opts, namespace_owner),
-                )
+                self.disk
+                    .delete_version_with_namespace_owner(volume, path, fi, force_del_marker, opts, namespace_owner)
+                    .boxed()
             },
             get_max_timeout_duration(),
         )
@@ -612,7 +628,7 @@ impl LocalDiskWrapper {
         self.track_cleanup_mutation(
             "delete",
             DiskMetricMutation::Delete,
-            || async { Box::pin(self.cleanup_delete(volume, path, opts, namespace_owner)).await },
+            || async { self.cleanup_delete(volume, path, opts, namespace_owner).boxed().await },
             get_max_timeout_duration(),
         )
         .await
@@ -631,11 +647,10 @@ impl LocalDiskWrapper {
             DiskMetricMutation::Delete,
             || async {
                 // Preserve the old DiskAPI future's boxing boundary.
-                Box::pin(
-                    self.disk
-                        .undo_write_with_namespace_owner(volume, path, fi, opts, namespace_owner),
-                )
-                .await
+                self.disk
+                    .undo_write_with_namespace_owner(volume, path, fi, opts, namespace_owner)
+                    .boxed()
+                    .await
             },
             get_max_timeout_duration(),
         )
@@ -722,15 +737,11 @@ impl LocalDiskWrapper {
                 DiskMetricMutation::Write,
                 || async {
                     // Preserve the former DiskAPI future's single boxing boundary.
-                    let observed = Box::pin(self.disk.rename_data_observed(
-                        source.0,
-                        source.1,
-                        fi,
-                        destination.0,
-                        destination.1,
-                        namespace_owner,
-                    ))
-                    .await;
+                    let observed = self
+                        .disk
+                        .rename_data_observed(source.0, source.1, fi, destination.0, destination.1, namespace_owner)
+                        .boxed()
+                        .await;
                     rejected_before_publication = observed.rejected_before_publication();
                     observed.result
                 },
@@ -2323,6 +2334,88 @@ impl LocalDiskWrapper {
         .await
     }
 
+    async fn discover_raw_delete_transactions_page(
+        &self,
+        volume: &str,
+        cursor: Option<super::DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<super::DeleteRecoveryPage> {
+        self.check_scanner_handle()?;
+        let reservation = self.disk.reserve_public_delete_discovery(volume, cursor, limit)?;
+        let cancel = current_disk_io_context().map_or_else(CancellationToken::new, |context| context.cancellation.child_token());
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let retired = self.retirement_token();
+        let timeout = get_max_timeout_duration();
+        #[cfg(test)]
+        let effective_timeout = if timeout.is_zero() {
+            Duration::ZERO
+        } else {
+            self.metrics
+                .operation_timeout_override
+                .lock()
+                .expect("test timeout lock")
+                .map_or(timeout, |injected| timeout.min(injected))
+        };
+        #[cfg(not(test))]
+        let effective_timeout = timeout;
+
+        // A queued bucket lease must not occupy the only background disk slot.
+        let started = Instant::now();
+        let lease_fut = async {
+            tokio::select! {
+                biased;
+                _ = retired.cancelled() => Err(DiskError::DiskNotFound),
+                _ = cancel.cancelled() => Err(DiskError::Timeout),
+                lease = self.disk.lock_delete_discovery_bucket(volume) => lease,
+            }
+        };
+        let deadline = DiskOperationTimeout::PerStage(effective_timeout).deadline();
+        let lease = if let Some(deadline) = deadline {
+            match time::timeout_at(deadline, lease_fut).await {
+                Ok(Ok(lease)) => lease,
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    self.metrics.record_operation_call("discover_delete_transactions");
+                    self.metrics
+                        .record_operation_latency("discover_delete_transactions", started.elapsed());
+                    self.metrics.record_timeout_error();
+                    counter!(
+                        "rustfs_drive_op_timeout_total",
+                        "endpoint" => self.endpoint().to_string(),
+                        "op" => "discover_delete_transactions".to_string()
+                    )
+                    .increment(1);
+                    return Err(DiskError::Timeout);
+                }
+            }
+        } else {
+            lease_fut.await?
+        };
+
+        let disk = Arc::clone(&self.disk);
+        let volume = volume.to_owned();
+        let timeout = deadline.map_or(DiskOperationTimeout::PerStage(Duration::ZERO), DiskOperationTimeout::Deadline);
+        let page = super::with_background_disk_io(
+            cancel.clone(),
+            self.with_native_resources(self.track_admitted_disk_operation(
+                "discover_delete_transactions",
+                |permit| async move {
+                    super::io_admission::spawn_blocking_with_disk_io_permit(permit, move || {
+                        let _lease = lease;
+                        disk.advance_public_delete_discovery(&volume, reservation, limit, &cancel, &retired)
+                    })
+                    .await
+                    .map_err(DiskError::other)?
+                },
+                timeout,
+                TimeoutHealthAction::IgnoreFailure,
+                DiskMetricMutation::None,
+            )),
+        )
+        .await??;
+        page.finish()
+    }
+
     pub fn get_object_path_if_local(&self, volume: &str, path: &str) -> crate::disk::error::Result<std::path::PathBuf> {
         self.disk.get_object_path(volume, path)
     }
@@ -3016,11 +3109,12 @@ impl LocalDiskWrapper {
             "settle_delete_transaction",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(async {
+                async {
                     self.disk
                         .delete_recovery_settle(volume, object, transaction, expected_fingerprint, action, namespace_owner)
                         .await
-                })
+                }
+                .boxed()
             },
             crate::disk::get_delete_recovery_timeout()?,
         )
@@ -3070,11 +3164,12 @@ impl LocalDiskWrapper {
             "settle_delete_transaction",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(async {
+                async {
                     self.disk
                         .try_publish_prepared_delete_local_with_budget(volume, object, transaction, namespace_owner, work_budget)
                         .await
-                })
+                }
+                .boxed()
             },
             crate::disk::get_delete_recovery_timeout()?,
         )
@@ -3096,7 +3191,7 @@ impl LocalDiskWrapper {
             "settle_delete_transaction",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(async {
+                async {
                     self.disk
                         .try_finish_and_finalize_prepared_delete_local_with_budget(
                             volume,
@@ -3108,7 +3203,8 @@ impl LocalDiskWrapper {
                             published_state,
                         )
                         .await
-                })
+                }
+                .boxed()
             },
             crate::disk::get_delete_recovery_timeout()?,
         )
@@ -3126,11 +3222,12 @@ impl LocalDiskWrapper {
             "settle_delete_transaction",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(async {
+                async {
                     self.disk
                         .try_publish_prepared_delete_batch_local_with_budget(volume, items, namespace_owner, work_budget)
                         .await
-                })
+                }
+                .boxed()
             },
             crate::disk::get_delete_recovery_timeout()?,
         )
@@ -3149,7 +3246,7 @@ impl LocalDiskWrapper {
             "settle_delete_transaction",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(async {
+                async {
                     self.disk
                         .try_finish_and_finalize_prepared_delete_batch_local_with_budget(
                             volume,
@@ -3159,7 +3256,8 @@ impl LocalDiskWrapper {
                             published_states,
                         )
                         .await
-                })
+                }
+                .boxed()
             },
             crate::disk::get_delete_recovery_timeout()?,
         )
@@ -3297,7 +3395,7 @@ impl LocalDiskWrapper {
         self.with_native_resources(self.track_admitted_disk_operation(
             op,
             operation,
-            timeout_duration,
+            DiskOperationTimeout::PerStage(timeout_duration),
             timeout_health_action,
             mutation,
         ))
@@ -3308,7 +3406,7 @@ impl LocalDiskWrapper {
         &self,
         op: &'static str,
         operation: F,
-        timeout_duration: Duration,
+        timeout: DiskOperationTimeout,
         timeout_health_action: TimeoutHealthAction,
         mutation: DiskMetricMutation,
     ) -> Result<T>
@@ -3335,14 +3433,20 @@ impl LocalDiskWrapper {
         let started = Instant::now();
 
         #[cfg(test)]
-        let timeout_duration = if timeout_duration == Duration::ZERO {
-            Duration::ZERO
+        let timeout = if let DiskOperationTimeout::PerStage(duration) = timeout {
+            if duration.is_zero() {
+                timeout
+            } else {
+                DiskOperationTimeout::PerStage(
+                    self.metrics
+                        .operation_timeout_override
+                        .lock()
+                        .expect("test timeout lock")
+                        .map_or(duration, |injected| duration.min(injected)),
+                )
+            }
         } else {
-            self.metrics
-                .operation_timeout_override
-                .lock()
-                .expect("test timeout lock")
-                .map_or(timeout_duration, |injected| timeout_duration.min(injected))
+            timeout
         };
 
         // Bound concurrent blocking operations per local drive so a hung XFS mount
@@ -3352,7 +3456,7 @@ impl LocalDiskWrapper {
             Ok(permit) => Some(permit),
             Err(tokio::sync::TryAcquireError::Closed) => return Err(DiskError::FaultyDisk),
             Err(tokio::sync::TryAcquireError::NoPermits) => {
-                let overall_deadline = (timeout_duration != Duration::ZERO).then(|| time::Instant::now() + timeout_duration);
+                let overall_deadline = timeout.deadline();
                 let mut last_completed = completed_before;
                 loop {
                     let remaining_budget =
@@ -3436,27 +3540,17 @@ impl LocalDiskWrapper {
             operation.await
         };
 
-        if timeout_duration == Duration::ZERO {
-            let result = run_operation.await;
-            slot_guard.completed = true;
-            self.metrics.record_operation_latency(op, started.elapsed());
-            self.record_result_error_metrics(&result);
-            if result.is_ok() {
-                super::remote_io_admission::record_progress();
-                self.health.record_operation_success(&self.endpoint(), "operation_success");
-                self.metrics.record_mutation_success(mutation);
-            } else if let Err(ref err) = result
-                && is_drive_domain_error_progress(err)
-            {
-                self.health.record_domain_progress();
-            }
-            return result;
-        }
-        // Execute the stale check, admission, and operation with timeout
-        let result = tokio::time::timeout(timeout_duration, run_operation).await;
+        // Raw discovery carries its original deadline through both admission
+        // stages. Other operations retain their existing per-stage budgets.
+        let result = match timeout {
+            DiskOperationTimeout::PerStage(duration) if duration.is_zero() => Some(run_operation.await),
+            DiskOperationTimeout::PerStage(duration) => time::timeout(duration, run_operation).await.ok(),
+            DiskOperationTimeout::Deadline(deadline) if deadline <= time::Instant::now() => None,
+            DiskOperationTimeout::Deadline(deadline) => time::timeout_at(deadline, run_operation).await.ok(),
+        };
 
         match result {
-            Ok(operation_result) => {
+            Some(operation_result) => {
                 slot_guard.completed = true;
                 self.metrics.record_operation_latency(op, started.elapsed());
                 self.record_result_error_metrics(&operation_result);
@@ -3472,7 +3566,7 @@ impl LocalDiskWrapper {
                 }
                 operation_result
             }
-            Err(_) => {
+            None => {
                 self.metrics.record_operation_latency(op, started.elapsed());
                 self.metrics.record_timeout_error();
                 // Timeout occurred; mark disk as potentially faulty only if no sibling I/O
@@ -3497,7 +3591,10 @@ impl LocalDiskWrapper {
                     subsystem = LOG_SUBSYSTEM_DISK,
                     endpoint = %self.endpoint(),
                     op,
-                    timeout_ms = timeout_duration.as_millis(),
+                    timeout_ms = match timeout {
+                        DiskOperationTimeout::PerStage(duration) => duration.as_millis(),
+                        DiskOperationTimeout::Deadline(_) => started.elapsed().as_millis(),
+                    },
                     reason = "operation_timeout",
                     "Disk operation timed out"
                 );
@@ -3637,6 +3734,9 @@ impl DiskAPI for LocalDiskWrapper {
         cursor: Option<crate::disk::DeleteRecoveryCursor>,
         limit: u32,
     ) -> Result<crate::disk::DeleteRecoveryPage> {
+        if object.is_none() {
+            return self.discover_raw_delete_transactions_page(volume, cursor, limit).await;
+        }
         self.track_disk_health_with_op(
             "discover_delete_transactions",
             || async {
@@ -4883,6 +4983,151 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    #[tokio::test]
+    async fn raw_delete_recovery_page_obeys_background_disk_admission() {
+        let root = tempfile::tempdir().expect("disk root");
+        let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
+        let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local disk"));
+        let wrapper = LocalDiskWrapper::new(disk, false);
+        wrapper.make_volume("bucket").await.expect("create bucket");
+        for object in ["key-a", "key-b"] {
+            let tx_dir = root.path().join("bucket").join(object).join(Uuid::new_v4().to_string());
+            tokio::fs::create_dir_all(&tx_dir).await.expect("create hidden tx dir");
+            tokio::fs::write(tx_dir.join(crate::disk::STORAGE_FORMAT_FILE_BACKUP), b"legacy backup")
+                .await
+                .expect("write hidden backup");
+        }
+        let first_page = wrapper
+            .discover_delete_transactions("bucket", None, None, 1)
+            .await
+            .expect("first page succeeds");
+        assert_eq!(first_page.transactions.len(), 1);
+        let cursor = first_page.next.expect("continuation cursor");
+        {
+            let lease = wrapper
+                .disk
+                .lock_delete_discovery_bucket("bucket")
+                .await
+                .expect("hold bucket discovery lease");
+            let mut pending = Box::pin(wrapper.discover_delete_transactions("bucket", None, Some(cursor.clone()), 1));
+            assert!(
+                futures::poll!(&mut pending).is_pending(),
+                "the first continuation waits for the bucket lease"
+            );
+            let too_large = wrapper.discover_delete_transactions("bucket", None, Some(cursor.clone()), 257);
+            let duplicate = wrapper.discover_delete_transactions("bucket", None, Some(cursor.clone()), 1);
+            let missing = wrapper.discover_delete_transactions(
+                "bucket",
+                None,
+                Some(crate::disk::DeleteRecoveryCursor { token: Uuid::new_v4() }),
+                1,
+            );
+            let (too_large, duplicate, missing) =
+                tokio::time::timeout(Duration::from_millis(100), async { tokio::join!(too_large, duplicate, missing) })
+                    .await
+                    .expect("cursor rejection must not wait for the held bucket lease");
+            assert!(matches!(too_large, Err(DiskError::InvalidPath)));
+            assert!(matches!(duplicate, Err(DiskError::DiskOngoingReq)));
+            assert!(matches!(missing, Err(DiskError::FileNotFound)));
+            assert_eq!(wrapper.metrics_snapshot().total_errors_timeout, 0);
+            drop(pending);
+            drop(lease);
+        }
+
+        let held = crate::disk::with_background_disk_io(CancellationToken::new(), wrapper.acquire_disk_io_permit())
+            .await
+            .expect("acquire existing background slot");
+        assert!(held.is_some());
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                wrapper.discover_delete_transactions("bucket", None, Some(cursor.clone()), 1),
+            )
+            .await
+            .is_err(),
+            "a raw page waits for background admission without consuming its cursor"
+        );
+        {
+            let _short_timeout = wrapper.override_operation_timeout_for_test(Duration::from_millis(40));
+            let err = wrapper
+                .discover_delete_transactions("bucket", None, Some(cursor.clone()), 1)
+                .await
+                .expect_err("background admission stall honors disk operation timeout");
+            assert!(matches!(err, DiskError::Timeout));
+            assert_eq!(wrapper.metrics_snapshot().total_errors_timeout, 1);
+            assert!(!wrapper.is_faulty(), "background admission timeout must not mark disk faulty");
+        }
+        let parent_cancel = CancellationToken::new();
+        let cancelled = crate::disk::with_background_disk_io(
+            parent_cancel.clone(),
+            wrapper.discover_delete_transactions("bucket", None, Some(cursor.clone()), 1),
+        );
+        tokio::pin!(cancelled);
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        parent_cancel.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), cancelled)
+                .await
+                .expect("parent cancellation wakes the pending admission")
+                .is_err()
+        );
+        drop(held);
+
+        let mut seen: std::collections::BTreeSet<_> = first_page.transactions.into_iter().map(|tx| tx.object).collect();
+        let mut next_cursor = Some(cursor);
+        while let Some(active_cursor) = next_cursor {
+            let page = tokio::time::timeout(
+                Duration::from_secs(2),
+                wrapper.discover_delete_transactions("bucket", None, Some(active_cursor), 1),
+            )
+            .await
+            .expect("raw page resumes")
+            .expect("cursor survives stalled admission");
+            seen.extend(page.transactions.into_iter().map(|tx| tx.object));
+            next_cursor = page.next;
+        }
+        assert_eq!(seen.len(), 2, "all transactions discovered across preserved cursor");
+    }
+
+    #[tokio::test]
+    async fn raw_delete_recovery_deadline_includes_waiting_for_drive_slot() {
+        let root = tempfile::tempdir().expect("disk root");
+        let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
+        let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local disk"));
+        let wrapper = LocalDiskWrapper::new(disk, false);
+        wrapper.make_volume("bucket").await.expect("create bucket");
+
+        let disk_slots = wrapper
+            .in_flight_ops_gate
+            .clone()
+            .acquire_many_owned(u32::try_from(LOCAL_DISK_MAX_IN_FLIGHT_OPS).expect("drive slot count"))
+            .await
+            .expect("hold every drive operation slot");
+        let background = crate::disk::with_background_disk_io(CancellationToken::new(), wrapper.acquire_disk_io_permit())
+            .await
+            .expect("hold background admission");
+        assert!(background.is_some());
+        let budget = Duration::from_millis(500);
+        let _override = wrapper.override_operation_timeout_for_test(budget);
+
+        tokio::time::pause();
+        let start = time::Instant::now();
+        let discover = wrapper.discover_delete_transactions("bucket", None, None, 1);
+        tokio::pin!(discover);
+        assert!(futures::poll!(&mut discover).is_pending(), "discovery is waiting for a drive slot");
+        time::advance(Duration::from_millis(300)).await;
+        drop(disk_slots);
+        assert!(futures::poll!(&mut discover).is_pending(), "the background permit is still held");
+        assert!(matches!(discover.await, Err(DiskError::Timeout)));
+        assert!(
+            (budget..budget + Duration::from_millis(20)).contains(&start.elapsed()),
+            "waiting for a drive slot must spend the same deadline: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(wrapper.metrics_snapshot().total_errors_timeout, 1);
+        assert!(!wrapper.is_faulty(), "a raw discovery admission timeout does not mark the drive faulty");
     }
 
     #[tokio::test]

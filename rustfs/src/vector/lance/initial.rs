@@ -4,6 +4,7 @@
 use std::num::NonZeroU32;
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use lance_table::io::commit::write_manifest_file_to_path;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -20,32 +21,34 @@ pub(crate) struct InitialManifestPlan {
     pub reference: CatalogMetadataRef,
 }
 
-pub(crate) async fn plan_initial_manifest(
-    resource: &CatalogResourceIdentity,
-    index: &VectorIndexManifestSpec,
-    create_id: &CatalogCommitId,
-) -> Result<InitialManifestPlan, LanceManifestError> {
-    let id = Uuid::parse_str(create_id.as_str()).map_err(|_| LanceManifestError::ReferenceMismatch {
-        reason: "initial manifest create ID must be a canonical non-nil UUID",
-    })?;
-    if id.is_nil() || id.to_string() != create_id.as_str() {
-        return Err(LanceManifestError::ReferenceMismatch {
+pub(crate) fn plan_initial_manifest<'a>(
+    resource: &'a CatalogResourceIdentity,
+    index: &'a VectorIndexManifestSpec,
+    create_id: &'a CatalogCommitId,
+) -> BoxFuture<'a, Result<InitialManifestPlan, LanceManifestError>> {
+    Box::pin(async move {
+        let id = Uuid::parse_str(create_id.as_str()).map_err(|_| LanceManifestError::ReferenceMismatch {
             reason: "initial manifest create ID must be a canonical non-nil UUID",
-        });
-    }
-    let mut manifest = empty_manifest(index.dimension, 1, manifest_metadata(resource, index)?)?;
-    let bytes = encode_manifest(&mut manifest, None, None, write_manifest_file_to_path).await?;
-    let key = CatalogObjectKey::try_new(format!("{}_versions/{}/1.manifest", resource.dataset_prefix(), create_id.as_str()))?;
-    let reference = CatalogMetadataRef::from_read(
-        key,
-        &TableCatalogObject {
-            data: bytes.to_vec(),
-            body_revision: None,
-            etag: None,
-            mod_time: None,
-        },
-    )?;
-    Ok(InitialManifestPlan { bytes, reference })
+        })?;
+        if id.is_nil() || id.to_string() != create_id.as_str() {
+            return Err(LanceManifestError::ReferenceMismatch {
+                reason: "initial manifest create ID must be a canonical non-nil UUID",
+            });
+        }
+        let mut manifest = empty_manifest(index.dimension, 1, manifest_metadata(resource, index)?)?;
+        let bytes = encode_manifest(&mut manifest, None, None, write_manifest_file_to_path).await?;
+        let key = CatalogObjectKey::try_new(format!("{}_versions/{}/1.manifest", resource.dataset_prefix(), create_id.as_str()))?;
+        let reference = CatalogMetadataRef::from_read(
+            key,
+            &TableCatalogObject {
+                data: bytes.to_vec(),
+                body_revision: None,
+                etag: None,
+                mod_time: None,
+            },
+        )?;
+        Ok(InitialManifestPlan { bytes, reference })
+    })
 }
 
 impl InitialManifestPlan {

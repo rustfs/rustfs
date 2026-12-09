@@ -145,7 +145,7 @@ def imports(rel):
 LISTING_ANCHOR = "    pub async fn execute_list_objects_v2("
 bu_state, bu_files = state("bucket usecase", f"{APP}/bucket_usecase.rs", f"{APP}/bucket_usecase", LISTING_ANCHOR)
 mu_state, mu_files = state("multipart usecase", f"{APP}/multipart_usecase.rs", f"{APP}/multipart_usecase",
-                           "pub async fn execute_complete_multipart_upload(")
+                           "async fn execute_complete_multipart_upload(")
 
 # Bucket usecase: the TRACE hot span either moves into listing.rs (unsplit) or
 # already lives in a real split file.

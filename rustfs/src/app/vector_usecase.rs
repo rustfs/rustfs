@@ -37,6 +37,7 @@ use crate::{
     },
 };
 use admission::VerifiedVectorRequest;
+use futures::{FutureExt as _, future::BoxFuture};
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
 use target::RequestTarget;
 use uuid::Uuid;
@@ -94,395 +95,425 @@ impl DefaultVectorUsecase {
         DefaultBucketUsecase::with_context(self.server.installed_app_context())
     }
 
-    async fn admit(&self, verified: VerifiedVectorRequest) -> Result<AuthorizedVectorRequest, ProtocolError> {
-        let operation = verified.request().operation();
-        let current = verified.current_envelope().await;
-        let audit_envelope = match &current {
-            Ok(envelope) => envelope.fork_for_authorization(),
-            Err(_) => verified
-                .revoked_identity_audit_envelope()
-                .map_err(|error| protocol_error_for_operation(operation, error))?,
-        };
-        let helper = crate::app::storage_api::vector_usecase::OperationHelper::audit_only_named_from_view(
-            &audit_envelope.audit_view(),
-            operation.name(),
-        );
-        let envelope = match current {
-            Ok(envelope) => envelope,
-            Err(error) => {
-                let error = protocol_error_for_operation(operation, error);
-                complete_audit(helper, Some(&error));
-                return Err(error);
-            }
-        };
-        match self.admit_inner(verified, &envelope).await {
-            Ok(mut authorization) => {
-                authorization.audit = Some(helper);
-                Ok(authorization)
-            }
-            Err(error) => {
-                let error = protocol_error_for_operation(operation, error);
-                complete_audit(helper, Some(&error));
-                Err(error)
+    fn admit(&self, verified: VerifiedVectorRequest) -> BoxFuture<'_, Result<AuthorizedVectorRequest, ProtocolError>> {
+        async move {
+            let operation = verified.request().operation();
+            let current = verified.current_envelope().await;
+            let audit_envelope = match &current {
+                Ok(envelope) => envelope.fork_for_authorization(),
+                Err(_) => verified
+                    .revoked_identity_audit_envelope()
+                    .map_err(|error| protocol_error_for_operation(operation, error))?,
+            };
+            let helper = crate::app::storage_api::vector_usecase::OperationHelper::audit_only_named_from_view(
+                &audit_envelope.audit_view(),
+                operation.name(),
+            );
+            let envelope = match current {
+                Ok(envelope) => envelope,
+                Err(error) => {
+                    let error = protocol_error_for_operation(operation, error);
+                    complete_audit(helper, Some(&error));
+                    return Err(error);
+                }
+            };
+            match self.admit_inner(verified, &envelope).await {
+                Ok(mut authorization) => {
+                    authorization.audit = Some(helper);
+                    Ok(authorization)
+                }
+                Err(error) => {
+                    let error = protocol_error_for_operation(operation, error);
+                    complete_audit(helper, Some(&error));
+                    Err(error)
+                }
             }
         }
+        .boxed()
     }
 
-    async fn authorize_missing_bucket(
-        &self,
-        verified: &VerifiedVectorRequest,
-        envelope: &RequestEnvelope,
-        target: &RequestTarget,
-        bucket_name: &str,
-    ) -> Result<(), ProtocolError> {
-        let request = verified.request();
-        let handle = BucketHandle::try_from_parts(
-            BucketKind::Vector,
-            AccountNamespaceId::empty(),
-            self.region.clone(),
-            BucketPublicName::try_new(bucket_name.to_owned()).map_err(|_| denied())?,
-            StorageBucketId::try_new("rustfs-v-00000000000000000000000000000000".into()).map_err(|_| unavailable())?,
-            BucketIncarnation::try_new(Uuid::new_v4()).map_err(|_| unavailable())?,
-        )
-        .map_err(|_| denied())?;
-        let facts = BucketAuthorizationFacts {
-            handle,
-            tags: BTreeMap::new(),
-            policy: None,
-            encryption: VectorEffectiveEncryptionV1::Unencrypted,
-        };
-        match target {
-            RequestTarget::Bucket(_) => {
-                verified
-                    .authorize_with_envelope(envelope, request, &VectorTarget::Bucket(&facts))
-                    .await
-            }
-            RequestTarget::NewIndex { index, .. } => {
-                verified
-                    .authorize_with_envelope(
-                        envelope,
-                        request,
-                        &VectorTarget::NewIndex {
-                            bucket: &facts,
-                            index_name: index,
-                        },
-                    )
-                    .await
-            }
-            RequestTarget::Index { index, .. } => {
-                let resource = CatalogResourceIdentity::try_new(
-                    facts.handle.clone(),
-                    ManagedTableId::try_new(Uuid::new_v4().to_string()).map_err(|_| unavailable())?,
-                    CatalogFormat::Lance,
-                )
-                .map_err(|_| unavailable())?;
-                let definition = VectorIndexDefinitionV1 {
-                    version: 1,
-                    effective_encryption: VectorEffectiveEncryptionV1::Unencrypted,
-                    tags: BTreeMap::new(),
-                };
-                verified
-                    .authorize_with_envelope(
-                        envelope,
-                        request,
-                        &VectorTarget::Index {
-                            bucket: &facts,
-                            index_name: index,
-                            resource: &resource,
-                            definition: &definition,
-                        },
-                    )
-                    .await
-            }
-            _ => Err(denied()),
-        }
-    }
-
-    async fn authorize_missing_index(
-        &self,
-        verified: &VerifiedVectorRequest,
-        envelope: &RequestEnvelope,
-        target: &RequestTarget,
-        usecase: &DefaultBucketUsecase,
-        handle: &BucketHandle,
-        index: &CatalogName,
-    ) -> Result<(), ProtocolError> {
-        let request = verified.request();
-        let bucket_name = handle.public_name().as_str();
-        let guard = match usecase.acquire_bucket_handle_guard(handle).await {
-            Ok(guard) => guard,
-            Err(error) => {
-                let mapped = bucket_error(error);
-                if mapped.code() == ErrorCode::NotFound {
-                    return self.authorize_missing_bucket(verified, envelope, target, bucket_name).await;
-                }
-                return Err(mapped);
-            }
-        };
-        let snapshot = match usecase.read_managed_bucket_metadata(handle, &guard).await {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                let mapped = bucket_error(error);
-                if mapped.code() == ErrorCode::NotFound {
-                    return self.authorize_missing_bucket(verified, envelope, target, bucket_name).await;
-                }
-                return Err(mapped);
-            }
-        };
-        let facts = bucket::authorization_facts(handle, &snapshot)?;
-        let resource = CatalogResourceIdentity::try_new(
-            handle.clone(),
-            ManagedTableId::try_new(Uuid::new_v4().to_string()).map_err(|_| unavailable())?,
-            CatalogFormat::Lance,
-        )
-        .map_err(|_| unavailable())?;
-        let definition = VectorIndexDefinitionV1 {
-            version: 1,
-            effective_encryption: facts.encryption.clone(),
-            tags: BTreeMap::new(),
-        };
-        verified
-            .authorize_with_envelope(
-                envelope,
-                request,
-                &VectorTarget::Index {
-                    bucket: &facts,
-                    index_name: index,
-                    resource: &resource,
-                    definition: &definition,
-                },
+    fn authorize_missing_bucket<'a>(
+        &'a self,
+        verified: &'a VerifiedVectorRequest,
+        envelope: &'a RequestEnvelope,
+        target: &'a RequestTarget,
+        bucket_name: &'a str,
+    ) -> BoxFuture<'a, Result<(), ProtocolError>> {
+        async move {
+            let request = verified.request();
+            let handle = BucketHandle::try_from_parts(
+                BucketKind::Vector,
+                AccountNamespaceId::empty(),
+                self.region.clone(),
+                BucketPublicName::try_new(bucket_name.to_owned()).map_err(|_| denied())?,
+                StorageBucketId::try_new("rustfs-v-00000000000000000000000000000000".into()).map_err(|_| unavailable())?,
+                BucketIncarnation::try_new(Uuid::new_v4()).map_err(|_| unavailable())?,
             )
-            .await
-    }
-
-    async fn admit_inner(
-        &self,
-        verified: VerifiedVectorRequest,
-        envelope: &RequestEnvelope,
-    ) -> Result<AuthorizedVectorRequest, ProtocolError> {
-        let request = verified.request();
-        let operation = request.operation();
-        let target = RequestTarget::resolve(request, &self.region)?;
-        let reader = Arc::new(dataset::CandidateReader::default());
-        let mut catalog = None;
-        let mut resource = None;
-        let bucket = match &target {
-            RequestTarget::Service => {
-                verified
-                    .authorize_with_envelope(envelope, request, &VectorTarget::Service)
-                    .await?;
-                None
-            }
-            RequestTarget::NewBucket(public_name) => {
-                verified
-                    .authorize_with_envelope(envelope, request, &VectorTarget::NewBucket { public_name })
-                    .await?;
-                None
-            }
-            RequestTarget::Bucket(name)
-            | RequestTarget::NewIndex { bucket: name, .. }
-            | RequestTarget::Index { bucket: name, .. } => {
-                let usecase = self.buckets();
-                let handle = match usecase
-                    .resolve_bucket_handle(
-                        BucketKind::Vector,
-                        &AccountNamespaceId::try_new(String::new()).map_err(|_| unavailable())?,
-                        &self.region,
-                        &BucketPublicName::try_new(name.clone()).map_err(|_| denied())?,
-                    )
-                    .await
-                {
-                    Ok(handle) => handle,
-                    Err(error) => {
-                        let mapped = bucket_error(error);
-                        if mapped.code() == ErrorCode::NotFound {
-                            self.authorize_missing_bucket(&verified, envelope, &target, name).await?;
-                        }
-                        return Err(mapped);
-                    }
-                };
-                match &target {
-                    RequestTarget::Index { index, .. } => {
-                        let store = match self.catalog(&handle, reader.clone()).await {
-                            Ok(store) => store,
-                            Err(mapped) => {
-                                if mapped.code() == ErrorCode::NotFound {
-                                    self.authorize_missing_index(&verified, envelope, &target, &usecase, &handle, index)
-                                        .await?;
-                                }
-                                return Err(mapped);
-                            }
-                        };
-                        let (operation, entry) = match store.begin_vector_operation(&handle, &index_namespace()?, index).await {
-                            Ok(opened) => opened,
-                            Err(error) => {
-                                let mapped = catalog_error(error);
-                                if mapped.code() == ErrorCode::NotFound {
-                                    self.authorize_missing_index(&verified, envelope, &target, &usecase, &handle, index)
-                                        .await?;
-                                }
-                                return Err(mapped);
-                            }
-                        };
-                        let guard = operation.lifecycle_guard().map_err(catalog_error)?;
-                        let snapshot = match usecase.read_managed_bucket_metadata(&handle, &guard).await {
-                            Ok(snapshot) => snapshot,
-                            Err(error) => {
-                                let mapped = bucket_error(error);
-                                if mapped.code() == ErrorCode::NotFound {
-                                    self.authorize_missing_bucket(&verified, envelope, &target, name).await?;
-                                }
-                                return Err(mapped);
-                            }
-                        };
-                        let facts = bucket::authorization_facts(&handle, &snapshot)?;
-                        verified
-                            .authorize_with_envelope(
-                                envelope,
-                                request,
-                                &VectorTarget::Index {
-                                    bucket: &facts,
-                                    index_name: index,
-                                    resource: operation.resource_identity(),
-                                    definition: entry.definition(),
-                                },
-                            )
-                            .await?;
-                        operation.check_held().map_err(catalog_error)?;
-                        resource = Some(operation.resource_identity().clone());
-                        catalog = Some(store);
-                    }
-                    RequestTarget::Bucket(_) | RequestTarget::NewIndex { .. } => {
-                        let guard = match usecase.acquire_bucket_handle_guard(&handle).await {
-                            Ok(guard) => guard,
-                            Err(error) => {
-                                let mapped = bucket_error(error);
-                                if mapped.code() == ErrorCode::NotFound {
-                                    self.authorize_missing_bucket(&verified, envelope, &target, name).await?;
-                                }
-                                return Err(mapped);
-                            }
-                        };
-                        let snapshot = match usecase.read_managed_bucket_metadata(&handle, &guard).await {
-                            Ok(snapshot) => snapshot,
-                            Err(error) => {
-                                let mapped = bucket_error(error);
-                                if mapped.code() == ErrorCode::NotFound {
-                                    self.authorize_missing_bucket(&verified, envelope, &target, name).await?;
-                                }
-                                return Err(mapped);
-                            }
-                        };
-                        let facts = bucket::authorization_facts(&handle, &snapshot)?;
-                        let target = match &target {
-                            RequestTarget::NewIndex { index, .. } => VectorTarget::NewIndex {
+            .map_err(|_| denied())?;
+            let facts = BucketAuthorizationFacts {
+                handle,
+                tags: BTreeMap::new(),
+                policy: None,
+                encryption: VectorEffectiveEncryptionV1::Unencrypted,
+            };
+            match target {
+                RequestTarget::Bucket(_) => {
+                    verified
+                        .authorize_with_envelope(envelope, request, &VectorTarget::Bucket(&facts))
+                        .await
+                }
+                RequestTarget::NewIndex { index, .. } => {
+                    verified
+                        .authorize_with_envelope(
+                            envelope,
+                            request,
+                            &VectorTarget::NewIndex {
                                 bucket: &facts,
                                 index_name: index,
                             },
-                            _ => VectorTarget::Bucket(&facts),
-                        };
-                        verified.authorize_with_envelope(envelope, request, &target).await?;
-                    }
-                    _ => return Err(denied()),
+                        )
+                        .await
                 }
-                Some(handle)
+                RequestTarget::Index { index, .. } => {
+                    let resource = CatalogResourceIdentity::try_new(
+                        facts.handle.clone(),
+                        ManagedTableId::try_new(Uuid::new_v4().to_string()).map_err(|_| unavailable())?,
+                        CatalogFormat::Lance,
+                    )
+                    .map_err(|_| unavailable())?;
+                    let definition = VectorIndexDefinitionV1 {
+                        version: 1,
+                        effective_encryption: VectorEffectiveEncryptionV1::Unencrypted,
+                        tags: BTreeMap::new(),
+                    };
+                    verified
+                        .authorize_with_envelope(
+                            envelope,
+                            request,
+                            &VectorTarget::Index {
+                                bucket: &facts,
+                                index_name: index,
+                                resource: &resource,
+                                definition: &definition,
+                            },
+                        )
+                        .await
+                }
+                _ => Err(denied()),
             }
-        };
-        if matches!(target, RequestTarget::NewIndex { .. })
-            && let Some(bucket) = &bucket
-        {
-            catalog = Some(self.catalog(bucket, reader.clone()).await?);
         }
-        let bound = BoundVectorRequest::new(request.clone(), resource.clone());
-        let request_id = VectorRequestId::try_new(Uuid::new_v4()).map_err(|error| service_error(operation, error))?;
-        Ok(AuthorizedVectorRequest {
-            verified,
-            target,
-            bucket,
-            catalog,
-            resource,
-            bound,
-            reader,
-            request_id,
-            audit: None,
-        })
+        .boxed()
     }
 
-    async fn catalog(&self, bucket: &BucketHandle, reader: Arc<dataset::CandidateReader>) -> Result<Arc<Catalog>, ProtocolError> {
-        let app = self.server.installed_app_context().ok_or_else(unavailable)?;
-        Ok(Arc::new(
-            Catalog::for_vector_scope(Backend::new_with_managed_candidate_reader(app.object_store(), reader), bucket.clone())
+    fn authorize_missing_index<'a>(
+        &'a self,
+        verified: &'a VerifiedVectorRequest,
+        envelope: &'a RequestEnvelope,
+        target: &'a RequestTarget,
+        usecase: &'a DefaultBucketUsecase,
+        handle: &'a BucketHandle,
+        index: &'a CatalogName,
+    ) -> BoxFuture<'a, Result<(), ProtocolError>> {
+        async move {
+            let request = verified.request();
+            let bucket_name = handle.public_name().as_str();
+            let guard = match usecase.acquire_bucket_handle_guard(handle).await {
+                Ok(guard) => guard,
+                Err(error) => {
+                    let mapped = bucket_error(error);
+                    if mapped.code() == ErrorCode::NotFound {
+                        return self.authorize_missing_bucket(verified, envelope, target, bucket_name).await;
+                    }
+                    return Err(mapped);
+                }
+            };
+            let snapshot = match usecase.read_managed_bucket_metadata(handle, &guard).await {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    let mapped = bucket_error(error);
+                    if mapped.code() == ErrorCode::NotFound {
+                        return self.authorize_missing_bucket(verified, envelope, target, bucket_name).await;
+                    }
+                    return Err(mapped);
+                }
+            };
+            let facts = bucket::authorization_facts(handle, &snapshot)?;
+            let resource = CatalogResourceIdentity::try_new(
+                handle.clone(),
+                ManagedTableId::try_new(Uuid::new_v4().to_string()).map_err(|_| unavailable())?,
+                CatalogFormat::Lance,
+            )
+            .map_err(|_| unavailable())?;
+            let definition = VectorIndexDefinitionV1 {
+                version: 1,
+                effective_encryption: facts.encryption.clone(),
+                tags: BTreeMap::new(),
+            };
+            verified
+                .authorize_with_envelope(
+                    envelope,
+                    request,
+                    &VectorTarget::Index {
+                        bucket: &facts,
+                        index_name: index,
+                        resource: &resource,
+                        definition: &definition,
+                    },
+                )
                 .await
-                .map_err(catalog_error)?,
-        ))
+        }
+        .boxed()
     }
 
-    async fn execute_authorized(
+    fn admit_inner<'a>(
+        &'a self,
+        verified: VerifiedVectorRequest,
+        envelope: &'a RequestEnvelope,
+    ) -> BoxFuture<'a, Result<AuthorizedVectorRequest, ProtocolError>> {
+        async move {
+            let request = verified.request();
+            let operation = request.operation();
+            let target = RequestTarget::resolve(request, &self.region)?;
+            let reader = Arc::new(dataset::CandidateReader::default());
+            let mut catalog = None;
+            let mut resource = None;
+            let bucket = match &target {
+                RequestTarget::Service => {
+                    verified
+                        .authorize_with_envelope(envelope, request, &VectorTarget::Service)
+                        .await?;
+                    None
+                }
+                RequestTarget::NewBucket(public_name) => {
+                    verified
+                        .authorize_with_envelope(envelope, request, &VectorTarget::NewBucket { public_name })
+                        .await?;
+                    None
+                }
+                RequestTarget::Bucket(name)
+                | RequestTarget::NewIndex { bucket: name, .. }
+                | RequestTarget::Index { bucket: name, .. } => {
+                    let usecase = self.buckets();
+                    let handle = match usecase
+                        .resolve_bucket_handle(
+                            BucketKind::Vector,
+                            &AccountNamespaceId::try_new(String::new()).map_err(|_| unavailable())?,
+                            &self.region,
+                            &BucketPublicName::try_new(name.clone()).map_err(|_| denied())?,
+                        )
+                        .await
+                    {
+                        Ok(handle) => handle,
+                        Err(error) => {
+                            let mapped = bucket_error(error);
+                            if mapped.code() == ErrorCode::NotFound {
+                                self.authorize_missing_bucket(&verified, envelope, &target, name).await?;
+                            }
+                            return Err(mapped);
+                        }
+                    };
+                    match &target {
+                        RequestTarget::Index { index, .. } => {
+                            let store = match self.catalog(&handle, reader.clone()).await {
+                                Ok(store) => store,
+                                Err(mapped) => {
+                                    if mapped.code() == ErrorCode::NotFound {
+                                        self.authorize_missing_index(&verified, envelope, &target, &usecase, &handle, index)
+                                            .await?;
+                                    }
+                                    return Err(mapped);
+                                }
+                            };
+                            let (operation, entry) = match store.begin_vector_operation(&handle, &index_namespace()?, index).await
+                            {
+                                Ok(opened) => opened,
+                                Err(error) => {
+                                    let mapped = catalog_error(error);
+                                    if mapped.code() == ErrorCode::NotFound {
+                                        self.authorize_missing_index(&verified, envelope, &target, &usecase, &handle, index)
+                                            .await?;
+                                    }
+                                    return Err(mapped);
+                                }
+                            };
+                            let guard = operation.lifecycle_guard().map_err(catalog_error)?;
+                            let snapshot = match usecase.read_managed_bucket_metadata(&handle, &guard).await {
+                                Ok(snapshot) => snapshot,
+                                Err(error) => {
+                                    let mapped = bucket_error(error);
+                                    if mapped.code() == ErrorCode::NotFound {
+                                        self.authorize_missing_bucket(&verified, envelope, &target, name).await?;
+                                    }
+                                    return Err(mapped);
+                                }
+                            };
+                            let facts = bucket::authorization_facts(&handle, &snapshot)?;
+                            verified
+                                .authorize_with_envelope(
+                                    envelope,
+                                    request,
+                                    &VectorTarget::Index {
+                                        bucket: &facts,
+                                        index_name: index,
+                                        resource: operation.resource_identity(),
+                                        definition: entry.definition(),
+                                    },
+                                )
+                                .await?;
+                            operation.check_held().map_err(catalog_error)?;
+                            resource = Some(operation.resource_identity().clone());
+                            catalog = Some(store);
+                        }
+                        RequestTarget::Bucket(_) | RequestTarget::NewIndex { .. } => {
+                            let guard = match usecase.acquire_bucket_handle_guard(&handle).await {
+                                Ok(guard) => guard,
+                                Err(error) => {
+                                    let mapped = bucket_error(error);
+                                    if mapped.code() == ErrorCode::NotFound {
+                                        self.authorize_missing_bucket(&verified, envelope, &target, name).await?;
+                                    }
+                                    return Err(mapped);
+                                }
+                            };
+                            let snapshot = match usecase.read_managed_bucket_metadata(&handle, &guard).await {
+                                Ok(snapshot) => snapshot,
+                                Err(error) => {
+                                    let mapped = bucket_error(error);
+                                    if mapped.code() == ErrorCode::NotFound {
+                                        self.authorize_missing_bucket(&verified, envelope, &target, name).await?;
+                                    }
+                                    return Err(mapped);
+                                }
+                            };
+                            let facts = bucket::authorization_facts(&handle, &snapshot)?;
+                            let target = match &target {
+                                RequestTarget::NewIndex { index, .. } => VectorTarget::NewIndex {
+                                    bucket: &facts,
+                                    index_name: index,
+                                },
+                                _ => VectorTarget::Bucket(&facts),
+                            };
+                            verified.authorize_with_envelope(envelope, request, &target).await?;
+                        }
+                        _ => return Err(denied()),
+                    }
+                    Some(handle)
+                }
+            };
+            if matches!(target, RequestTarget::NewIndex { .. })
+                && let Some(bucket) = &bucket
+            {
+                catalog = Some(self.catalog(bucket, reader.clone()).await?);
+            }
+            let bound = BoundVectorRequest::new(request.clone(), resource.clone());
+            let request_id = VectorRequestId::try_new(Uuid::new_v4()).map_err(|error| service_error(operation, error))?;
+            Ok(AuthorizedVectorRequest {
+                verified,
+                target,
+                bucket,
+                catalog,
+                resource,
+                bound,
+                reader,
+                request_id,
+                audit: None,
+            })
+        }
+        .boxed()
+    }
+
+    fn catalog<'a>(
+        &'a self,
+        bucket: &'a BucketHandle,
+        reader: Arc<dataset::CandidateReader>,
+    ) -> BoxFuture<'a, Result<Arc<Catalog>, ProtocolError>> {
+        async move {
+            let app = self.server.installed_app_context().ok_or_else(unavailable)?;
+            Ok(Arc::new(
+                Catalog::for_vector_scope(Backend::new_with_managed_candidate_reader(app.object_store(), reader), bucket.clone())
+                    .await
+                    .map_err(catalog_error)?,
+            ))
+        }
+        .boxed()
+    }
+
+    fn execute_authorized(
         &self,
         authorization: AuthorizedVectorRequest,
         request: Request,
-    ) -> Result<Response, ProtocolError> {
-        let owner = self.clone();
-        crate::app::storage_api::vector_usecase::run_owned_mutation(async move {
-            let mut authorization = authorization;
-            let helper = authorization.audit.take().ok_or_else(|| OwnedExecutionError(unavailable()))?;
-            let result = owner.execute_owned(authorization, request).await;
-            complete_audit(helper, result.as_ref().err());
-            result.map_err(OwnedExecutionError)
-        })
-        .await
-        .map_err(|error| error.0)
+    ) -> BoxFuture<'_, Result<Response, ProtocolError>> {
+        async move {
+            let owner = self.clone();
+            crate::app::storage_api::vector_usecase::run_owned_mutation(async move {
+                let mut authorization = authorization;
+                let helper = authorization.audit.take().ok_or_else(|| OwnedExecutionError(unavailable()))?;
+                let result = owner.execute_owned(authorization, request).await;
+                complete_audit(helper, result.as_ref().err());
+                result.map_err(OwnedExecutionError)
+            })
+            .await
+            .map_err(|error| error.0)
+        }
+        .boxed()
     }
 
-    async fn execute_owned(&self, authorization: AuthorizedVectorRequest, request: Request) -> Result<Response, ProtocolError> {
-        let operation = request.operation();
-        let result = async {
-            authorization
-                .bound
-                .require_same(&request, authorization.resource.as_ref())
-                .map_err(access_error)?;
-            match &authorization.target {
-                RequestTarget::Index { index, .. } | RequestTarget::NewIndex { index, .. } => {
-                    let catalog = authorization.catalog.as_ref().ok_or_else(unavailable)?.clone();
-                    if matches!(request, Request::CreateIndex(_)) {
-                        self.initialize_index_catalog(&authorization, index).await?;
+    fn execute_owned(
+        &self,
+        authorization: AuthorizedVectorRequest,
+        request: Request,
+    ) -> BoxFuture<'_, Result<Response, ProtocolError>> {
+        async move {
+            let operation = request.operation();
+            let result = async {
+                authorization
+                    .bound
+                    .require_same(&request, authorization.resource.as_ref())
+                    .map_err(access_error)?;
+                match &authorization.target {
+                    RequestTarget::Index { index, .. } | RequestTarget::NewIndex { index, .. } => {
+                        let catalog = authorization.catalog.as_ref().ok_or_else(unavailable)?.clone();
+                        if matches!(request, Request::CreateIndex(_)) {
+                            self.initialize_index_catalog(&authorization, index).await?;
+                        }
+                        let context = dataset::IndexRequest {
+                            owner: self,
+                            authorization: &authorization,
+                            index,
+                        };
+                        let execution = VectorService::new(catalog, self.limits, self.max_write_attempts)
+                            .with_numeric_proof_cache(self.numeric_proof_cache.clone())
+                            .execute(&context)
+                            .await;
+                        #[cfg(test)]
+                        if let Err(error) = &execution {
+                            crate::vector::fault_test::observe_sdk_request_failure(
+                                crate::vector::fault_test::SdkRequestFailureContext {
+                                    instance_id: self.server.installed_app_context().map(|app| app.object_store().id),
+                                    resource: authorization.resource.as_ref(),
+                                    request_id: authorization.request_id.as_uuid(),
+                                    http_request_id: authorization.verified.fault_http_request_id(),
+                                    account: authorization.verified.fault_account(),
+                                },
+                                error,
+                            );
+                        }
+                        match execution.map_err(|error| service_error_for_operation(operation, error))? {
+                            VectorExecution::Complete(response) => Ok(response),
+                            VectorExecution::QueryVectors(prepared) => Ok(Response::QueryVectors(
+                                prepared
+                                    .into_output()
+                                    .map_err(|error| service_error_for_operation(operation, error))?,
+                            )),
+                        }
                     }
-                    let context = dataset::IndexRequest {
-                        owner: self,
-                        authorization: &authorization,
-                        index,
-                    };
-                    let execution = VectorService::new(catalog, self.limits, self.max_write_attempts)
-                        .with_numeric_proof_cache(self.numeric_proof_cache.clone())
-                        .execute(&context)
-                        .await;
-                    #[cfg(test)]
-                    if let Err(error) = &execution {
-                        crate::vector::fault_test::observe_sdk_request_failure(
-                            crate::vector::fault_test::SdkRequestFailureContext {
-                                instance_id: self.server.installed_app_context().map(|app| app.object_store().id),
-                                resource: authorization.resource.as_ref(),
-                                request_id: authorization.request_id.as_uuid(),
-                                http_request_id: authorization.verified.fault_http_request_id(),
-                                account: authorization.verified.fault_account(),
-                            },
-                            error,
-                        );
-                    }
-                    match execution.map_err(|error| service_error_for_operation(operation, error))? {
-                        VectorExecution::Complete(response) => Ok(response),
-                        VectorExecution::QueryVectors(prepared) => Ok(Response::QueryVectors(
-                            prepared
-                                .into_output()
-                                .map_err(|error| service_error_for_operation(operation, error))?,
-                        )),
-                    }
+                    _ => self.execute_bucket(authorization, &request).await,
                 }
-                _ => self.execute_bucket(authorization, &request).await,
             }
+            .await;
+            result.map_err(|error| protocol_error_for_operation(operation, error))
         }
-        .await;
-        result.map_err(|error| protocol_error_for_operation(operation, error))
+        .boxed()
     }
 }
 
@@ -636,7 +667,7 @@ impl VectorGatewayService for DefaultVectorUsecase {
         authorization: Self::Authorization,
         request: Request,
     ) -> rustfs_gateway::BoxFuture<'a, Result<Response, ProtocolError>> {
-        Box::pin(self.execute_authorized(authorization, request))
+        self.execute_authorized(authorization, request)
     }
 }
 

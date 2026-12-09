@@ -36,50 +36,55 @@ impl DefaultBucketUsecase {
     /// # Errors
     ///
     /// `InvalidArgument` for a negative `max-keys`; `NoSuchBucket`; otherwise the store's error.
-    #[instrument(level = "debug", skip(self, envelope, input))]
-    pub async fn execute_list_object_versions(
-        &self,
+    pub fn execute_list_object_versions<'a>(
+        &'a self,
         envelope: RequestEnvelope,
         input: gateway_dto::ListObjectVersionsInput,
-    ) -> S3Result<gateway_dto::ListObjectVersionsOutput> {
-        let bucket = input.bucket.as_str().to_owned();
-        let params = parse_list_object_versions_params(
-            input.prefix,
-            input.delimiter,
-            input.key_marker,
-            input.version_id_marker.map(|marker| marker.as_str().to_owned()),
-            input.max_keys,
-        )?;
-        let store = get_validated_store(&bucket).await?;
-        let info = match envelope.table_list_access() {
-            Some(access) => {
-                table_list_isolation::list_object_versions(
-                    store.clone(),
-                    access,
-                    table_list_isolation::ListObjectVersionsRequest {
-                        bucket: &bucket,
-                        prefix: &params.prefix,
-                        key_marker: params.key_marker.as_deref(),
-                        version_id_marker: params.version_id_marker.as_deref(),
-                        delimiter: params.delimiter.as_deref(),
-                        max_keys: params.max_keys,
-                    },
-                )
-                .await?
-            }
-            None => store
-                .list_object_versions(
-                    &bucket,
-                    &params.prefix,
-                    params.key_marker.clone(),
-                    params.version_id_marker.clone(),
-                    params.delimiter.clone(),
-                    params.max_keys,
-                )
-                .await
-                .map_err(ApiError::from)?,
-        };
-        list_object_versions_output(info, &bucket, params, input.encoding_type)
+    ) -> BoxFuture<'a, S3Result<gateway_dto::ListObjectVersionsOutput>> {
+        tracing::Instrument::instrument(
+            async move {
+                let bucket = input.bucket.as_str().to_owned();
+                let params = parse_list_object_versions_params(
+                    input.prefix,
+                    input.delimiter,
+                    input.key_marker,
+                    input.version_id_marker.map(|marker| marker.as_str().to_owned()),
+                    input.max_keys,
+                )?;
+                let store = get_validated_store(&bucket).await?;
+                let info = match envelope.table_list_access() {
+                    Some(access) => {
+                        table_list_isolation::list_object_versions(
+                            store.clone(),
+                            access,
+                            table_list_isolation::ListObjectVersionsRequest {
+                                bucket: &bucket,
+                                prefix: &params.prefix,
+                                key_marker: params.key_marker.as_deref(),
+                                version_id_marker: params.version_id_marker.as_deref(),
+                                delimiter: params.delimiter.as_deref(),
+                                max_keys: params.max_keys,
+                            },
+                        )
+                        .await?
+                    }
+                    None => store
+                        .list_object_versions(
+                            &bucket,
+                            &params.prefix,
+                            params.key_marker.clone(),
+                            params.version_id_marker.clone(),
+                            params.delimiter.clone(),
+                            params.max_keys,
+                        )
+                        .await
+                        .map_err(ApiError::from)?,
+                };
+                list_object_versions_output(info, &bucket, params, input.encoding_type)
+            },
+            tracing::debug_span!("execute_list_object_versions"),
+        )
+        .boxed()
     }
 }
 

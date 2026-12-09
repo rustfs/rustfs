@@ -34,6 +34,7 @@ use crate::{
     services::metrics_realtime::{CollectMetricsOpts, MetricType},
 };
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use rmp_serde::{Deserializer, Serializer};
 use rustfs_config::{HEAL_SUB_SYS, SCANNER_SUB_SYS};
 use rustfs_madmin::{
@@ -80,6 +81,12 @@ use tonic::Request;
 use tonic::service::interceptor::InterceptedService;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+pub type PeerRestClientPair = (Vec<Option<PeerRestClient>>, Vec<Option<PeerRestClient>>);
+pub type PeerRestClientTopologyInit = (Vec<Option<PeerRestClient>>, Vec<Option<PeerRestClient>>, Vec<String>);
+pub type AuthenticatedNodeClient = NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>;
+type AuthenticatedTierMutationControlClient =
+    TierMutationControlServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>;
 
 pub const SERVICE_SIGNAL_REFRESH_CONFIG: u64 = 1;
 pub const SERVICE_SIGNAL_RELOAD_DYNAMIC: u64 = 2;
@@ -951,14 +958,16 @@ impl PeerRestClient {
         }
     }
 
-    async fn acquire_usage_watch_send_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        timeout(
-            SCANNER_SCOPED_DIRTY_USAGE_STAGE_TIMEOUT,
-            self.scanner_usage_watch_admission.clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| Error::other("usage watch sender admission timed out"))?
-        .map_err(|_| Error::other("usage watch sender admission is closed"))
+    fn acquire_usage_watch_send_permit(&self) -> BoxFuture<'_, Result<tokio::sync::OwnedSemaphorePermit>> {
+        Box::pin(async move {
+            timeout(
+                SCANNER_SCOPED_DIRTY_USAGE_STAGE_TIMEOUT,
+                self.scanner_usage_watch_admission.clone().acquire_owned(),
+            )
+            .await
+            .map_err(|_| Error::other("usage watch sender admission timed out"))?
+            .map_err(|_| Error::other("usage watch sender admission is closed"))
+        })
     }
 
     fn parse_topology_host(peer_host_port: &str, grid_host: &str) -> Result<XHost> {
@@ -1037,106 +1046,119 @@ impl PeerRestClient {
         (remote, all, remote_topology_hosts)
     }
 
-    pub async fn new_clients(eps: EndpointServerPools) -> (Vec<Option<Self>>, Vec<Option<Self>>) {
-        let (remote, all, _) = Self::new_clients_with_topology(eps).await;
-        (remote, all)
+    pub fn new_clients(eps: EndpointServerPools) -> BoxFuture<'static, PeerRestClientPair> {
+        Box::pin(async move {
+            let (remote, all, _) = Self::new_clients_with_topology(eps).await;
+            (remote, all)
+        })
     }
 
-    pub async fn new_clients_with_topology(eps: EndpointServerPools) -> (Vec<Option<Self>>, Vec<Option<Self>>, Vec<String>) {
-        if !runtime_sources::setup_is_dist_erasure().await {
-            return (Vec::new(), Vec::new(), Vec::new());
-        }
-
-        let (remote, all, remote_topology_hosts) = Self::build_clients_from_slots(eps.peer_grid_host_slots_sorted());
-
-        if all.len() != remote.len() + 1 {
-            warn!(
-                all_hosts = all.len(),
-                remote_slots = remote.len(),
-                "Expected number of all hosts to be remote slots + local node"
-            );
-        }
-
-        (remote, all, remote_topology_hosts)
-    }
-
-    pub async fn get_client(&self) -> Result<NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>> {
-        if self.offline.load(Ordering::Acquire) {
-            let _ = self.mark_offline_and_spawn_recovery();
-            return Err(Error::RemoteClientUnavailable(format!("peer {} is temporarily offline", self.grid_host)));
-        }
-
-        let dial_result =
-            node_service_time_out_client(&self.grid_host, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
-                .await
-                .map_err(|err| Error::RemoteClientUnavailable(format!("can not get client, err: {err}")));
-        match dial_result {
-            Ok(client) => Ok(client),
-            Err(storage_err) => {
-                if Self::is_network_like_error(&storage_err) && self.mark_offline_and_spawn_recovery() {
-                    self.evict_connection().await;
-                }
-                Err(storage_err)
+    pub fn new_clients_with_topology(eps: EndpointServerPools) -> BoxFuture<'static, PeerRestClientTopologyInit> {
+        Box::pin(async move {
+            if !runtime_sources::setup_is_dist_erasure().await {
+                return (Vec::new(), Vec::new(), Vec::new());
             }
-        }
+
+            let (remote, all, remote_topology_hosts) = Self::build_clients_from_slots(eps.peer_grid_host_slots_sorted());
+
+            if all.len() != remote.len() + 1 {
+                warn!(
+                    all_hosts = all.len(),
+                    remote_slots = remote.len(),
+                    "Expected number of all hosts to be remote slots + local node"
+                );
+            }
+
+            (remote, all, remote_topology_hosts)
+        })
     }
 
-    async fn get_heal_control_client(
+    pub fn get_client(&self) -> BoxFuture<'_, Result<AuthenticatedNodeClient>> {
+        Box::pin(async move {
+            if self.offline.load(Ordering::Acquire) {
+                let _ = self.mark_offline_and_spawn_recovery();
+                return Err(Error::RemoteClientUnavailable(format!("peer {} is temporarily offline", self.grid_host)));
+            }
+
+            let dial_result =
+                node_service_time_out_client(&self.grid_host, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
+                    .await
+                    .map_err(|err| Error::RemoteClientUnavailable(format!("can not get client, err: {err}")));
+            match dial_result {
+                Ok(client) => Ok(client),
+                Err(storage_err) => {
+                    if Self::is_network_like_error(&storage_err) && self.mark_offline_and_spawn_recovery() {
+                        self.evict_connection().await;
+                    }
+                    Err(storage_err)
+                }
+            }
+        })
+    }
+
+    fn get_heal_control_client(
         &self,
-    ) -> Result<
-        rustfs_protos::proto_gen::node_service::heal_control_service_client::HealControlServiceClient<
-            InterceptedService<AuthenticatedChannel, TonicInterceptor>,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            rustfs_protos::proto_gen::node_service::heal_control_service_client::HealControlServiceClient<
+                InterceptedService<AuthenticatedChannel, TonicInterceptor>,
+            >,
         >,
     > {
-        if self.offline.load(Ordering::Acquire) {
-            let _ = self.mark_offline_and_spawn_recovery();
-            return Err(Error::RemoteClientUnavailable(format!("peer {} is temporarily offline", self.grid_host)));
-        }
-
-        let dial_result =
-            heal_control_time_out_client(&self.grid_host, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
-                .await
-                .map_err(|err| Error::RemoteClientUnavailable(format!("can not get heal control client, err: {err}")));
-        match dial_result {
-            Ok(client) => Ok(client),
-            Err(storage_err) => {
-                if Self::is_network_like_error(&storage_err) && self.mark_offline_and_spawn_recovery() {
-                    self.evict_connection().await;
-                }
-                Err(storage_err)
+        Box::pin(async move {
+            if self.offline.load(Ordering::Acquire) {
+                let _ = self.mark_offline_and_spawn_recovery();
+                return Err(Error::RemoteClientUnavailable(format!("peer {} is temporarily offline", self.grid_host)));
             }
-        }
+
+            let dial_result =
+                heal_control_time_out_client(&self.grid_host, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
+                    .await
+                    .map_err(|err| Error::RemoteClientUnavailable(format!("can not get heal control client, err: {err}")));
+            match dial_result {
+                Ok(client) => Ok(client),
+                Err(storage_err) => {
+                    if Self::is_network_like_error(&storage_err) && self.mark_offline_and_spawn_recovery() {
+                        self.evict_connection().await;
+                    }
+                    Err(storage_err)
+                }
+            }
+        })
     }
 
-    async fn get_tier_mutation_control_client(
-        &self,
-    ) -> Result<TierMutationControlServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>> {
-        if self.offline.load(Ordering::Acquire) {
-            let _ = self.mark_offline_and_spawn_recovery();
-            return Err(Error::RemoteClientUnavailable(format!("peer {} is temporarily offline", self.grid_host)));
-        }
-
-        let dial_result = tier_mutation_control_time_out_client(
-            &self.grid_host,
-            TonicInterceptor::Signature(gen_tonic_signature_interceptor()),
-        )
-        .await
-        .map_err(|err| Error::RemoteClientUnavailable(format!("can not get tier mutation control client, err: {err}")));
-        match dial_result {
-            Ok(client) => Ok(client),
-            Err(storage_err) => {
-                if Self::is_network_like_error(&storage_err) && self.mark_offline_and_spawn_recovery() {
-                    self.evict_connection().await;
-                }
-                Err(storage_err)
+    fn get_tier_mutation_control_client(&self) -> BoxFuture<'_, Result<AuthenticatedTierMutationControlClient>> {
+        Box::pin(async move {
+            if self.offline.load(Ordering::Acquire) {
+                let _ = self.mark_offline_and_spawn_recovery();
+                return Err(Error::RemoteClientUnavailable(format!("peer {} is temporarily offline", self.grid_host)));
             }
-        }
+
+            let dial_result = tier_mutation_control_time_out_client(
+                &self.grid_host,
+                TonicInterceptor::Signature(gen_tonic_signature_interceptor()),
+            )
+            .await
+            .map_err(|err| Error::RemoteClientUnavailable(format!("can not get tier mutation control client, err: {err}")));
+            match dial_result {
+                Ok(client) => Ok(client),
+                Err(storage_err) => {
+                    if Self::is_network_like_error(&storage_err) && self.mark_offline_and_spawn_recovery() {
+                        self.evict_connection().await;
+                    }
+                    Err(storage_err)
+                }
+            }
+        })
     }
 
     /// Evict the connection to this peer from the global cache.
     /// This should be called when communication with this peer fails.
-    pub async fn evict_connection(&self) {
-        evict_failed_connection(&self.grid_host).await;
+    pub fn evict_connection(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            evict_failed_connection(&self.grid_host).await;
+        })
     }
 
     /// Prepare this client for an immediate fresh-connection retry.
@@ -1148,19 +1170,23 @@ impl PeerRestClient {
     /// is not enough to make an in-call retry actually re-dial: the gate still
     /// short-circuits it. This drops the cached channel AND clears the gate so
     /// the very next `get_client` re-dials. See rustfs/backlog#1049 (P1-B).
-    pub async fn prepare_retry(&self) {
-        self.evict_connection().await;
-        self.offline.store(false, Ordering::Release);
+    pub fn prepare_retry(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.evict_connection().await;
+            self.offline.store(false, Ordering::Release);
+        })
     }
 
     /// Prepare a retry without allowing connection-cache cleanup to extend the
     /// caller's probe deadline. The offline gate is cleared even when eviction
     /// times out so a cancelled cleanup cannot strand the peer in fast-fail
     /// mode; a later request can perform a fresh eviction if needed.
-    pub async fn prepare_retry_with_timeout(&self, timeout_duration: Duration) -> bool {
-        let evicted = timeout(timeout_duration, self.evict_connection()).await.is_ok();
-        self.offline.store(false, Ordering::Release);
-        evicted
+    pub fn prepare_retry_with_timeout(&self, timeout_duration: Duration) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let evicted = timeout(timeout_duration, self.evict_connection()).await.is_ok();
+            self.offline.store(false, Ordering::Release);
+            evicted
+        })
     }
 
     /// Whether this failure means the peer is unreachable, so it should be
@@ -1271,115 +1297,127 @@ impl PeerRestClient {
         rx
     }
 
-    async fn perform_connectivity_check(addr: &str, timeout_duration: Duration) -> Result<()> {
-        let url = url::Url::parse(addr).map_err(|e| Error::other(format!("Invalid URL: {e}")))?;
-        let Some(host) = url.host_str() else {
-            return Err(Error::other("No host in URL".to_string()));
-        };
+    fn perform_connectivity_check(addr: &str, timeout_duration: Duration) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let url = url::Url::parse(addr).map_err(|e| Error::other(format!("Invalid URL: {e}")))?;
+            let Some(host) = url.host_str() else {
+                return Err(Error::other("No host in URL".to_string()));
+            };
 
-        let port = url.port_or_known_default().unwrap_or(80);
-        match tokio::time::timeout(timeout_duration, TcpStream::connect((host, port))).await {
-            Ok(Ok(stream)) => {
-                drop(stream);
-                Ok(())
+            let port = url.port_or_known_default().unwrap_or(80);
+            match tokio::time::timeout(timeout_duration, TcpStream::connect((host, port))).await {
+                Ok(Ok(stream)) => {
+                    drop(stream);
+                    Ok(())
+                }
+                _ => Err(Error::other(format!("Cannot connect to {host}:{port}"))),
             }
-            _ => Err(Error::other(format!("Cannot connect to {host}:{port}"))),
-        }
+        })
     }
 
-    async fn finalize_result<T>(&self, result: Result<T>) -> Result<T> {
-        if let Err(err) = &result
-            && Self::is_network_like_error(err)
-            && self.mark_offline_and_spawn_recovery()
-        {
-            self.evict_connection().await;
-        }
+    fn finalize_result<T: Send + 'static>(&self, result: Result<T>) -> BoxFuture<'_, Result<T>> {
+        Box::pin(async move {
+            if let Err(err) = &result
+                && Self::is_network_like_error(err)
+                && self.mark_offline_and_spawn_recovery()
+            {
+                self.evict_connection().await;
+            }
 
-        result
+            result
+        })
     }
 }
 
 impl PeerRestClient {
-    pub async fn local_storage_info(&self) -> Result<rustfs_madmin::StorageInfo> {
-        self.local_storage_info_with_metrics(true).await
+    pub fn local_storage_info(&self) -> BoxFuture<'_, Result<rustfs_madmin::StorageInfo>> {
+        Box::pin(async move { self.local_storage_info_with_metrics(true).await })
     }
 
     /// Collect fresh local inventory from this peer, optionally including disk metrics.
     ///
     /// # Errors
     /// Returns the existing transport, control-plane or inventory decoding error.
-    pub async fn local_storage_info_with_metrics(&self, include_metrics: bool) -> Result<rustfs_madmin::StorageInfo> {
-        self.finalize_result(self.local_storage_info_inner(include_metrics).await)
-            .await
+    pub fn local_storage_info_with_metrics(&self, include_metrics: bool) -> BoxFuture<'_, Result<rustfs_madmin::StorageInfo>> {
+        Box::pin(async move {
+            self.finalize_result(self.local_storage_info_inner(include_metrics).await)
+                .await
+        })
     }
 
-    async fn local_storage_info_inner(&self, include_metrics: bool) -> Result<rustfs_madmin::StorageInfo> {
-        let mut client = self.get_client().await?;
-        let request = Request::new(LocalStorageInfoRequest {
-            metrics: include_metrics,
-        });
+    fn local_storage_info_inner(&self, include_metrics: bool) -> BoxFuture<'_, Result<rustfs_madmin::StorageInfo>> {
+        Box::pin(async move {
+            let mut client = self.get_client().await?;
+            let request = Request::new(LocalStorageInfoRequest {
+                metrics: include_metrics,
+            });
 
-        let response = client.local_storage_info(request).await?.into_inner();
-        if !response.success {
-            return Err(control_plane_failure(
-                "local_storage_info",
-                None,
-                response.error_code,
-                response.error_info,
-            ));
-        }
-        let data = response.storage_info;
-
-        let mut buf = Deserializer::new(Cursor::new(data));
-        let storage_info: rustfs_madmin::StorageInfo = Deserialize::deserialize(&mut buf)?;
-
-        Ok(storage_info)
-    }
-
-    pub async fn server_info(&self) -> Result<ServerProperties> {
-        self.finalize_result(self.server_info_inner().await).await
-    }
-
-    async fn server_info_inner(&self) -> Result<ServerProperties> {
-        let mut client = self.get_client().await?;
-        let request = Request::new(ServerInfoRequest { metrics: true });
-
-        let response = client.server_info(request).await?.into_inner();
-        if !response.success {
-            if let Some(msg) = response.error_info {
-                return Err(Error::other(msg));
+            let response = client.local_storage_info(request).await?.into_inner();
+            if !response.success {
+                return Err(control_plane_failure(
+                    "local_storage_info",
+                    None,
+                    response.error_code,
+                    response.error_info,
+                ));
             }
-            return Err(peer_failure_without_details("server_info", None));
-        }
-        let data = response.server_properties;
+            let data = response.storage_info;
 
-        let mut buf = Deserializer::new(Cursor::new(data));
-        let storage_properties: ServerProperties = Deserialize::deserialize(&mut buf)?;
+            let mut buf = Deserializer::new(Cursor::new(data));
+            let storage_info: rustfs_madmin::StorageInfo = Deserialize::deserialize(&mut buf)?;
 
-        Ok(storage_properties)
+            Ok(storage_info)
+        })
     }
 
-    pub async fn get_cpus(&self) -> Result<Cpus> {
-        self.finalize_result(self.get_cpus_inner().await).await
+    pub fn server_info(&self) -> BoxFuture<'_, Result<ServerProperties>> {
+        Box::pin(async move { self.finalize_result(self.server_info_inner().await).await })
     }
 
-    async fn get_cpus_inner(&self) -> Result<Cpus> {
-        let mut client = self.get_client().await?;
-        let request = Request::new(GetCpusRequest {});
+    fn server_info_inner(&self) -> BoxFuture<'_, Result<ServerProperties>> {
+        Box::pin(async move {
+            let mut client = self.get_client().await?;
+            let request = Request::new(ServerInfoRequest { metrics: true });
 
-        let response = client.get_cpus(request).await?.into_inner();
-        if !response.success {
-            if let Some(msg) = response.error_info {
-                return Err(Error::other(msg));
+            let response = client.server_info(request).await?.into_inner();
+            if !response.success {
+                if let Some(msg) = response.error_info {
+                    return Err(Error::other(msg));
+                }
+                return Err(peer_failure_without_details("server_info", None));
             }
-            return Err(peer_failure_without_details("get_cpus", None));
-        }
-        let data = response.cpus;
+            let data = response.server_properties;
 
-        let mut buf = Deserializer::new(Cursor::new(data));
-        let cpus: Cpus = Deserialize::deserialize(&mut buf)?;
+            let mut buf = Deserializer::new(Cursor::new(data));
+            let storage_properties: ServerProperties = Deserialize::deserialize(&mut buf)?;
 
-        Ok(cpus)
+            Ok(storage_properties)
+        })
+    }
+
+    pub fn get_cpus(&self) -> BoxFuture<'_, Result<Cpus>> {
+        Box::pin(async move { self.finalize_result(self.get_cpus_inner().await).await })
+    }
+
+    fn get_cpus_inner(&self) -> BoxFuture<'_, Result<Cpus>> {
+        Box::pin(async move {
+            let mut client = self.get_client().await?;
+            let request = Request::new(GetCpusRequest {});
+
+            let response = client.get_cpus(request).await?.into_inner();
+            if !response.success {
+                if let Some(msg) = response.error_info {
+                    return Err(Error::other(msg));
+                }
+                return Err(peer_failure_without_details("get_cpus", None));
+            }
+            let data = response.cpus;
+
+            let mut buf = Deserializer::new(Cursor::new(data));
+            let cpus: Cpus = Deserialize::deserialize(&mut buf)?;
+
+            Ok(cpus)
+        })
     }
 
     /// This peer's own rolling-day transition counters, per remote tier.
@@ -1388,744 +1426,822 @@ impl PeerRestClient {
     /// unrepresentable clock is rejected here rather than merged, so a corrupt
     /// answer makes the node non-reporting instead of silently shifting a
     /// cluster total.
-    pub async fn tier_daily_stats(&self) -> Result<DailyAllTierStats> {
-        self.finalize_result(self.tier_daily_stats_inner().await).await
+    pub fn tier_daily_stats(&self) -> BoxFuture<'_, Result<DailyAllTierStats>> {
+        Box::pin(async move { self.finalize_result(self.tier_daily_stats_inner().await).await })
     }
 
-    async fn tier_daily_stats_inner(&self) -> Result<DailyAllTierStats> {
-        let mut client = self.get_client().await?;
-        let request = Request::new(TierDailyStatsRequest {});
+    fn tier_daily_stats_inner(&self) -> BoxFuture<'_, Result<DailyAllTierStats>> {
+        Box::pin(async move {
+            let mut client = self.get_client().await?;
+            let request = Request::new(TierDailyStatsRequest {});
 
-        let response = client.tier_daily_stats(request).await?.into_inner();
-        if !response.success {
-            if let Some(msg) = response.error_info {
-                return Err(Error::other(msg));
-            }
-            return Err(peer_failure_without_details("tier_daily_stats", None));
-        }
-
-        let mut buf = Deserializer::new(Cursor::new(response.tier_daily_stats));
-        let wire: HashMap<String, TierDailyStatsWire> = Deserialize::deserialize(&mut buf)?;
-
-        wire.into_iter()
-            .map(|(tier, stats)| {
-                LastDayTierStats::from_wire(stats)
-                    .map(|stats| (tier, stats))
-                    .map_err(Error::from)
-            })
-            .collect()
-    }
-
-    pub async fn get_net_info(&self) -> Result<NetInfo> {
-        self.finalize_result(self.get_net_info_inner().await).await
-    }
-
-    async fn get_net_info_inner(&self) -> Result<NetInfo> {
-        let mut client = self.get_client().await?;
-        let request = Request::new(GetNetInfoRequest {});
-
-        let response = client.get_net_info(request).await?.into_inner();
-        if !response.success {
-            if let Some(msg) = response.error_info {
-                return Err(Error::other(msg));
-            }
-            return Err(peer_failure_without_details("get_net_info", None));
-        }
-        let data = response.net_info;
-
-        let mut buf = Deserializer::new(Cursor::new(data));
-        let net_info: NetInfo = Deserialize::deserialize(&mut buf)?;
-
-        Ok(net_info)
-    }
-
-    pub async fn get_partitions(&self) -> Result<Partitions> {
-        self.finalize_result(self.get_partitions_inner().await).await
-    }
-
-    async fn get_partitions_inner(&self) -> Result<Partitions> {
-        let mut client = self.get_client().await?;
-        let request = Request::new(GetPartitionsRequest {});
-
-        let response = client.get_partitions(request).await?.into_inner();
-        if !response.success {
-            if let Some(msg) = response.error_info {
-                return Err(Error::other(msg));
-            }
-            return Err(peer_failure_without_details("get_partitions", None));
-        }
-        let data = response.partitions;
-
-        let mut buf = Deserializer::new(Cursor::new(data));
-        let partitions: Partitions = Deserialize::deserialize(&mut buf)?;
-
-        Ok(partitions)
-    }
-
-    pub async fn get_os_info(&self) -> Result<OsInfo> {
-        self.finalize_result(self.get_os_info_inner().await).await
-    }
-
-    async fn get_os_info_inner(&self) -> Result<OsInfo> {
-        let mut client = self.get_client().await?;
-        let request = Request::new(GetOsInfoRequest {});
-
-        let response = client.get_os_info(request).await?.into_inner();
-        if !response.success {
-            if let Some(msg) = response.error_info {
-                return Err(Error::other(msg));
-            }
-            return Err(peer_failure_without_details("get_os_info", None));
-        }
-        let data = response.os_info;
-
-        let mut buf = Deserializer::new(Cursor::new(data));
-        let os_info: OsInfo = Deserialize::deserialize(&mut buf)?;
-
-        Ok(os_info)
-    }
-
-    pub async fn get_se_linux_info(&self) -> Result<SysServices> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let request = Request::new(GetSeLinuxInfoRequest {});
-
-                let response = client.get_se_linux_info(request).await?.into_inner();
-                if !response.success {
-                    if let Some(msg) = response.error_info {
-                        return Err(Error::other(msg));
-                    }
-                    return Err(peer_failure_without_details("get_se_linux_info", None));
+            let response = client.tier_daily_stats(request).await?.into_inner();
+            if !response.success {
+                if let Some(msg) = response.error_info {
+                    return Err(Error::other(msg));
                 }
-                let data = response.sys_services;
-
-                let mut buf = Deserializer::new(Cursor::new(data));
-                let sys_services: SysServices = Deserialize::deserialize(&mut buf)?;
-
-                Ok(sys_services)
+                return Err(peer_failure_without_details("tier_daily_stats", None));
             }
-            .await,
-        )
-        .await
-    }
 
-    pub async fn get_sys_config(&self) -> Result<SysConfig> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let request = Request::new(GetSysConfigRequest {});
+            let mut buf = Deserializer::new(Cursor::new(response.tier_daily_stats));
+            let wire: HashMap<String, TierDailyStatsWire> = Deserialize::deserialize(&mut buf)?;
 
-                let response = client.get_sys_config(request).await?.into_inner();
-                if !response.success {
-                    if let Some(msg) = response.error_info {
-                        return Err(Error::other(msg));
-                    }
-                    return Err(peer_failure_without_details("get_sys_config", None));
-                }
-                let data = response.sys_config;
-
-                let mut buf = Deserializer::new(Cursor::new(data));
-                let sys_config: SysConfig = Deserialize::deserialize(&mut buf)?;
-
-                Ok(sys_config)
-            }
-            .await,
-        )
-        .await
-    }
-
-    pub async fn get_sys_errors(&self) -> Result<SysErrors> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let request = Request::new(GetSysErrorsRequest {});
-
-                let response = client.get_sys_errors(request).await?.into_inner();
-                if !response.success {
-                    if let Some(msg) = response.error_info {
-                        return Err(Error::other(msg));
-                    }
-                    return Err(peer_failure_without_details("get_sys_errors", None));
-                }
-                let data = response.sys_errors;
-
-                let mut buf = Deserializer::new(Cursor::new(data));
-                let sys_errors: SysErrors = Deserialize::deserialize(&mut buf)?;
-
-                Ok(sys_errors)
-            }
-            .await,
-        )
-        .await
-    }
-
-    pub async fn get_mem_info(&self) -> Result<MemInfo> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let request = Request::new(GetMemInfoRequest {});
-
-                let response = client.get_mem_info(request).await?.into_inner();
-                if !response.success {
-                    if let Some(msg) = response.error_info {
-                        return Err(Error::other(msg));
-                    }
-                    return Err(peer_failure_without_details("get_mem_info", None));
-                }
-                let data = response.mem_info;
-
-                let mut buf = Deserializer::new(Cursor::new(data));
-                let mem_info: MemInfo = Deserialize::deserialize(&mut buf)?;
-
-                Ok(mem_info)
-            }
-            .await,
-        )
-        .await
-    }
-
-    pub async fn get_metrics(&self, t: MetricType, opts: &CollectMetricsOpts) -> Result<RealtimeMetrics> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let mut buf_t = Vec::new();
-                t.serialize(&mut Serializer::new(&mut buf_t))?;
-                let mut buf_o = Vec::new();
-                opts.serialize(&mut Serializer::new(&mut buf_o))?;
-                let request = Request::new(GetMetricsRequest {
-                    metric_type: buf_t.into(),
-                    opts: buf_o.into(),
-                });
-
-                let response = client.get_metrics(request).await?.into_inner();
-                if !response.success {
-                    if let Some(msg) = response.error_info {
-                        return Err(Error::other(msg));
-                    }
-                    return Err(peer_failure_without_details("get_metrics", None));
-                }
-                let data = response.realtime_metrics;
-
-                let mut buf = Deserializer::new(Cursor::new(data));
-                let realtime_metrics: RealtimeMetrics = Deserialize::deserialize(&mut buf)?;
-
-                Ok(realtime_metrics)
-            }
-            .await,
-        )
-        .await
-    }
-
-    pub async fn get_live_events(&self, after_sequence: u64, limit: u32) -> Result<PeerLiveEventsBatch> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let request = Request::new(GetLiveEventsRequest { after_sequence, limit });
-
-                let response = client.get_live_events(request).await?.into_inner();
-                if !response.success {
-                    if let Some(msg) = response.error_info {
-                        return Err(Error::other(msg));
-                    }
-                    return Err(peer_failure_without_details("get_live_events", None));
-                }
-
-                Ok(PeerLiveEventsBatch {
-                    events: response.events.to_vec(),
-                    next_sequence: response.next_sequence,
-                    truncated: response.truncated,
+            wire.into_iter()
+                .map(|(tier, stats)| {
+                    LastDayTierStats::from_wire(stats)
+                        .map(|stats| (tier, stats))
+                        .map_err(Error::from)
                 })
-            }
-            .await,
-        )
-        .await
+                .collect()
+        })
     }
 
-    pub async fn get_proc_info(&self) -> Result<ProcInfo> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let request = Request::new(GetProcInfoRequest {});
+    pub fn get_net_info(&self) -> BoxFuture<'_, Result<NetInfo>> {
+        Box::pin(async move { self.finalize_result(self.get_net_info_inner().await).await })
+    }
 
-                let response = client.get_proc_info(request).await?.into_inner();
-                if !response.success {
-                    if let Some(msg) = response.error_info {
-                        return Err(Error::other(msg));
-                    }
-                    return Err(peer_failure_without_details("get_proc_info", None));
+    fn get_net_info_inner(&self) -> BoxFuture<'_, Result<NetInfo>> {
+        Box::pin(async move {
+            let mut client = self.get_client().await?;
+            let request = Request::new(GetNetInfoRequest {});
+
+            let response = client.get_net_info(request).await?.into_inner();
+            if !response.success {
+                if let Some(msg) = response.error_info {
+                    return Err(Error::other(msg));
                 }
-                let data = response.proc_info;
-
-                let mut buf = Deserializer::new(Cursor::new(data));
-                let proc_info: ProcInfo = Deserialize::deserialize(&mut buf)?;
-
-                Ok(proc_info)
+                return Err(peer_failure_without_details("get_net_info", None));
             }
-            .await,
-        )
-        .await
+            let data = response.net_info;
+
+            let mut buf = Deserializer::new(Cursor::new(data));
+            let net_info: NetInfo = Deserialize::deserialize(&mut buf)?;
+
+            Ok(net_info)
+        })
     }
 
-    pub async fn start_profiling(&self, profiler: &str) -> Result<()> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let request = Request::new(StartProfilingRequest {
-                    profiler: profiler.to_string(),
-                });
+    pub fn get_partitions(&self) -> BoxFuture<'_, Result<Partitions>> {
+        Box::pin(async move { self.finalize_result(self.get_partitions_inner().await).await })
+    }
 
-                let response = client.start_profiling(request).await?.into_inner();
-                if !response.success {
-                    if let Some(msg) = response.error_info {
-                        return Err(Error::other(msg));
-                    }
-                    return Err(peer_failure_without_details("start_profiling", None));
+    fn get_partitions_inner(&self) -> BoxFuture<'_, Result<Partitions>> {
+        Box::pin(async move {
+            let mut client = self.get_client().await?;
+            let request = Request::new(GetPartitionsRequest {});
+
+            let response = client.get_partitions(request).await?.into_inner();
+            if !response.success {
+                if let Some(msg) = response.error_info {
+                    return Err(Error::other(msg));
                 }
-                Ok(())
+                return Err(peer_failure_without_details("get_partitions", None));
             }
-            .await,
-        )
-        .await
+            let data = response.partitions;
+
+            let mut buf = Deserializer::new(Cursor::new(data));
+            let partitions: Partitions = Deserialize::deserialize(&mut buf)?;
+
+            Ok(partitions)
+        })
     }
 
-    pub async fn download_profile_data(&self) -> Result<()> {
-        warn!("download_profile_data is not implemented in PeerRestClient");
-        Err(Error::NotImplemented)
+    pub fn get_os_info(&self) -> BoxFuture<'_, Result<OsInfo>> {
+        Box::pin(async move { self.finalize_result(self.get_os_info_inner().await).await })
     }
 
-    pub async fn get_bucket_stats(&self, bucket: &str) -> Result<BucketStats> {
-        let response = self
-            .finalize_result(
+    fn get_os_info_inner(&self) -> BoxFuture<'_, Result<OsInfo>> {
+        Box::pin(async move {
+            let mut client = self.get_client().await?;
+            let request = Request::new(GetOsInfoRequest {});
+
+            let response = client.get_os_info(request).await?.into_inner();
+            if !response.success {
+                if let Some(msg) = response.error_info {
+                    return Err(Error::other(msg));
+                }
+                return Err(peer_failure_without_details("get_os_info", None));
+            }
+            let data = response.os_info;
+
+            let mut buf = Deserializer::new(Cursor::new(data));
+            let os_info: OsInfo = Deserialize::deserialize(&mut buf)?;
+
+            Ok(os_info)
+        })
+    }
+
+    pub fn get_se_linux_info(&self) -> BoxFuture<'_, Result<SysServices>> {
+        Box::pin(async move {
+            self.finalize_result(
                 async {
-                    let mut client = self
-                        .get_client()
-                        .await?
-                        .max_decoding_message_size(REPLICATION_STATS_MAX_MESSAGE_SIZE);
-                    let response = client
-                        .get_bucket_stats(Request::new(GetBucketStatsDataRequest {
-                            bucket: bucket.to_string(),
-                        }))
-                        .await?
-                        .into_inner();
-                    Ok(response)
+                    let mut client = self.get_client().await?;
+                    let request = Request::new(GetSeLinuxInfoRequest {});
+
+                    let response = client.get_se_linux_info(request).await?.into_inner();
+                    if !response.success {
+                        if let Some(msg) = response.error_info {
+                            return Err(Error::other(msg));
+                        }
+                        return Err(peer_failure_without_details("get_se_linux_info", None));
+                    }
+                    let data = response.sys_services;
+
+                    let mut buf = Deserializer::new(Cursor::new(data));
+                    let sys_services: SysServices = Deserialize::deserialize(&mut buf)?;
+
+                    Ok(sys_services)
                 }
                 .await,
             )
-            .await?;
-        decode_bucket_stats_response(response)
+            .await
+        })
     }
 
-    pub async fn get_sr_metrics(&self) -> Result<()> {
-        warn!("get_sr_metrics is not implemented in PeerRestClient");
-        Err(Error::NotImplemented)
+    pub fn get_sys_config(&self) -> BoxFuture<'_, Result<SysConfig>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let request = Request::new(GetSysConfigRequest {});
+
+                    let response = client.get_sys_config(request).await?.into_inner();
+                    if !response.success {
+                        if let Some(msg) = response.error_info {
+                            return Err(Error::other(msg));
+                        }
+                        return Err(peer_failure_without_details("get_sys_config", None));
+                    }
+                    let data = response.sys_config;
+
+                    let mut buf = Deserializer::new(Cursor::new(data));
+                    let sys_config: SysConfig = Deserialize::deserialize(&mut buf)?;
+
+                    Ok(sys_config)
+                }
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn get_all_bucket_stats(&self) -> Result<()> {
-        warn!("get_all_bucket_stats is not implemented in PeerRestClient");
-        Err(Error::NotImplemented)
+    pub fn get_sys_errors(&self) -> BoxFuture<'_, Result<SysErrors>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let request = Request::new(GetSysErrorsRequest {});
+
+                    let response = client.get_sys_errors(request).await?.into_inner();
+                    if !response.success {
+                        if let Some(msg) = response.error_info {
+                            return Err(Error::other(msg));
+                        }
+                        return Err(peer_failure_without_details("get_sys_errors", None));
+                    }
+                    let data = response.sys_errors;
+
+                    let mut buf = Deserializer::new(Cursor::new(data));
+                    let sys_errors: SysErrors = Deserialize::deserialize(&mut buf)?;
+
+                    Ok(sys_errors)
+                }
+                .await,
+            )
+            .await
+        })
+    }
+
+    pub fn get_mem_info(&self) -> BoxFuture<'_, Result<MemInfo>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let request = Request::new(GetMemInfoRequest {});
+
+                    let response = client.get_mem_info(request).await?.into_inner();
+                    if !response.success {
+                        if let Some(msg) = response.error_info {
+                            return Err(Error::other(msg));
+                        }
+                        return Err(peer_failure_without_details("get_mem_info", None));
+                    }
+                    let data = response.mem_info;
+
+                    let mut buf = Deserializer::new(Cursor::new(data));
+                    let mem_info: MemInfo = Deserialize::deserialize(&mut buf)?;
+
+                    Ok(mem_info)
+                }
+                .await,
+            )
+            .await
+        })
+    }
+
+    pub fn get_metrics<'a>(&'a self, t: MetricType, opts: &'a CollectMetricsOpts) -> BoxFuture<'a, Result<RealtimeMetrics>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let mut buf_t = Vec::new();
+                    t.serialize(&mut Serializer::new(&mut buf_t))?;
+                    let mut buf_o = Vec::new();
+                    opts.serialize(&mut Serializer::new(&mut buf_o))?;
+                    let request = Request::new(GetMetricsRequest {
+                        metric_type: buf_t.into(),
+                        opts: buf_o.into(),
+                    });
+
+                    let response = client.get_metrics(request).await?.into_inner();
+                    if !response.success {
+                        if let Some(msg) = response.error_info {
+                            return Err(Error::other(msg));
+                        }
+                        return Err(peer_failure_without_details("get_metrics", None));
+                    }
+                    let data = response.realtime_metrics;
+
+                    let mut buf = Deserializer::new(Cursor::new(data));
+                    let realtime_metrics: RealtimeMetrics = Deserialize::deserialize(&mut buf)?;
+
+                    Ok(realtime_metrics)
+                }
+                .await,
+            )
+            .await
+        })
+    }
+
+    pub fn get_live_events(&self, after_sequence: u64, limit: u32) -> BoxFuture<'_, Result<PeerLiveEventsBatch>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let request = Request::new(GetLiveEventsRequest { after_sequence, limit });
+
+                    let response = client.get_live_events(request).await?.into_inner();
+                    if !response.success {
+                        if let Some(msg) = response.error_info {
+                            return Err(Error::other(msg));
+                        }
+                        return Err(peer_failure_without_details("get_live_events", None));
+                    }
+
+                    Ok(PeerLiveEventsBatch {
+                        events: response.events.to_vec(),
+                        next_sequence: response.next_sequence,
+                        truncated: response.truncated,
+                    })
+                }
+                .await,
+            )
+            .await
+        })
+    }
+
+    pub fn get_proc_info(&self) -> BoxFuture<'_, Result<ProcInfo>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let request = Request::new(GetProcInfoRequest {});
+
+                    let response = client.get_proc_info(request).await?.into_inner();
+                    if !response.success {
+                        if let Some(msg) = response.error_info {
+                            return Err(Error::other(msg));
+                        }
+                        return Err(peer_failure_without_details("get_proc_info", None));
+                    }
+                    let data = response.proc_info;
+
+                    let mut buf = Deserializer::new(Cursor::new(data));
+                    let proc_info: ProcInfo = Deserialize::deserialize(&mut buf)?;
+
+                    Ok(proc_info)
+                }
+                .await,
+            )
+            .await
+        })
+    }
+
+    pub fn start_profiling<'a>(&'a self, profiler: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let request = Request::new(StartProfilingRequest {
+                        profiler: profiler.to_string(),
+                    });
+
+                    let response = client.start_profiling(request).await?.into_inner();
+                    if !response.success {
+                        if let Some(msg) = response.error_info {
+                            return Err(Error::other(msg));
+                        }
+                        return Err(peer_failure_without_details("start_profiling", None));
+                    }
+                    Ok(())
+                }
+                .await,
+            )
+            .await
+        })
+    }
+
+    pub fn download_profile_data(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            warn!("download_profile_data is not implemented in PeerRestClient");
+            Err(Error::NotImplemented)
+        })
+    }
+
+    pub fn get_bucket_stats<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<BucketStats>> {
+        Box::pin(async move {
+            let response = self
+                .finalize_result(
+                    async {
+                        let mut client = self
+                            .get_client()
+                            .await?
+                            .max_decoding_message_size(REPLICATION_STATS_MAX_MESSAGE_SIZE);
+                        let response = client
+                            .get_bucket_stats(Request::new(GetBucketStatsDataRequest {
+                                bucket: bucket.to_string(),
+                            }))
+                            .await?
+                            .into_inner();
+                        Ok(response)
+                    }
+                    .await,
+                )
+                .await?;
+            decode_bucket_stats_response(response)
+        })
+    }
+
+    pub fn get_sr_metrics(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            warn!("get_sr_metrics is not implemented in PeerRestClient");
+            Err(Error::NotImplemented)
+        })
+    }
+
+    pub fn get_all_bucket_stats(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            warn!("get_all_bucket_stats is not implemented in PeerRestClient");
+            Err(Error::NotImplemented)
+        })
     }
 
     /// Routes one authorized MRF operation without retrying ambiguous mutations.
     /// `None` means the selected node predates this protocol; it is never an empty result.
-    pub async fn mrf_lifecycle(
+    pub fn mrf_lifecycle(
         &self,
         topology: String,
         node_id: String,
         command: Vec<u8>,
         timeout: std::time::Duration,
-    ) -> Result<Option<Vec<u8>>> {
-        use rustfs_protos::proto_gen::node_service::MrfLifecycleRequest;
-        use rustfs_protos::{MRF_LIFECYCLE_MAX_COMMAND_BYTES, MRF_LIFECYCLE_MAX_MESSAGE_BYTES, MRF_LIFECYCLE_PROTOCOL_VERSION};
-        if command.len() > MRF_LIFECYCLE_MAX_COMMAND_BYTES {
-            return Err(Error::other("MRF command exceeds size limit"));
-        }
-        let payload = MrfLifecycleRequest {
-            protocol_version: MRF_LIFECYCLE_PROTOCOL_VERSION,
-            topology_fingerprint: topology,
-            node_id,
-            command: command.into(),
-            challenge: Uuid::new_v4().as_bytes().to_vec().into(),
-        };
-        let mut request = Request::new(payload.clone());
-        request.set_timeout(timeout);
-        set_tonic_mutation_body_digest(&mut request)?;
-        let mut client = self
-            .get_client()
-            .await?
-            .max_decoding_message_size(MRF_LIFECYCLE_MAX_MESSAGE_BYTES)
-            .max_encoding_message_size(MRF_LIFECYCLE_MAX_MESSAGE_BYTES);
-        let response = match client.mrf_lifecycle(request).await {
-            Ok(response) => response.into_inner(),
-            // RUSTFS_COMPAT_TODO(backlog-3177): old peers lack MRF management. Remove after every supported peer implements this RPC.
-            Err(status) if status.code() == tonic::Code::Unimplemented => return Ok(None),
-            Err(status) => return Err(status.into()),
-        };
-        let canonical = rustfs_protos::canonical_mrf_lifecycle_response_body(&payload, &response)
-            .map_err(|_| Error::other("MRF response is too large to authenticate"))?;
-        verify_tonic_rpc_response_proof(&canonical, &response.response_proof)
-            .map_err(|_| Error::other("MRF response authentication failed"))?;
-        if response.protocol_version != MRF_LIFECYCLE_PROTOCOL_VERSION {
-            return Err(Error::other("unsupported MRF response protocol"));
-        }
-        Ok(Some(response.result.to_vec()))
-    }
-
-    pub async fn background_heal_status(&self) -> Result<Option<Vec<u8>>> {
-        self.finalize_result(
-            async {
-                let mut client = self
-                    .get_client()
-                    .await?
-                    .max_decoding_message_size(BACKGROUND_HEAL_STATUS_MAX_MESSAGE_SIZE);
-                let response = match client
-                    .background_heal_status(Request::new(BackgroundHealStatusRequest {
-                        protocol_version: rustfs_protos::BACKGROUND_HEAL_STATUS_PROTOCOL_VERSION,
-                    }))
-                    .await
-                {
-                    Ok(response) => response.into_inner(),
-                    Err(status) if status.code() == tonic::Code::Unimplemented => {
-                        // RUSTFS_COMPAT_TODO(heal-status-rpc-v1): accept old peers without node heal snapshots. Remove after the minimum supported RustFS peer version implements BackgroundHealStatus.
-                        return Ok(None);
-                    }
-                    Err(status) => return Err(status.into()),
-                };
-                if !response.success {
-                    return Err(match (response.error_code, response.error_info) {
-                        (None, None) => Error::other("peer background heal status failed without an error"),
-                        (error_code, error_info) => control_plane_failure("background_heal_status", None, error_code, error_info),
-                    });
-                }
-                Ok(Some(response.bg_heal_state.to_vec()))
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            use rustfs_protos::proto_gen::node_service::MrfLifecycleRequest;
+            use rustfs_protos::{
+                MRF_LIFECYCLE_MAX_COMMAND_BYTES, MRF_LIFECYCLE_MAX_MESSAGE_BYTES, MRF_LIFECYCLE_PROTOCOL_VERSION,
+            };
+            if command.len() > MRF_LIFECYCLE_MAX_COMMAND_BYTES {
+                return Err(Error::other("MRF command exceeds size limit"));
             }
-            .await,
-        )
-        .await
+            let payload = MrfLifecycleRequest {
+                protocol_version: MRF_LIFECYCLE_PROTOCOL_VERSION,
+                topology_fingerprint: topology,
+                node_id,
+                command: command.into(),
+                challenge: Uuid::new_v4().as_bytes().to_vec().into(),
+            };
+            let mut request = Request::new(payload.clone());
+            request.set_timeout(timeout);
+            set_tonic_mutation_body_digest(&mut request)?;
+            let mut client = self
+                .get_client()
+                .await?
+                .max_decoding_message_size(MRF_LIFECYCLE_MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(MRF_LIFECYCLE_MAX_MESSAGE_BYTES);
+            let response = match client.mrf_lifecycle(request).await {
+                Ok(response) => response.into_inner(),
+                // RUSTFS_COMPAT_TODO(backlog-3177): old peers lack MRF management. Remove after every supported peer implements this RPC.
+                Err(status) if status.code() == tonic::Code::Unimplemented => return Ok(None),
+                Err(status) => return Err(status.into()),
+            };
+            let canonical = rustfs_protos::canonical_mrf_lifecycle_response_body(&payload, &response)
+                .map_err(|_| Error::other("MRF response is too large to authenticate"))?;
+            verify_tonic_rpc_response_proof(&canonical, &response.response_proof)
+                .map_err(|_| Error::other("MRF response authentication failed"))?;
+            if response.protocol_version != MRF_LIFECYCLE_PROTOCOL_VERSION {
+                return Err(Error::other("unsupported MRF response protocol"));
+            }
+            Ok(Some(response.result.to_vec()))
+        })
     }
 
-    pub async fn replacement_recovery_status(&self) -> Result<Option<Vec<u8>>> {
-        self.finalize_result(
-            async {
-                let mut client = self
-                    .get_client()
-                    .await?
-                    .max_decoding_message_size(REPLACEMENT_RECOVERY_STATUS_MAX_MESSAGE_SIZE);
-                let response = match client
-                    .replacement_recovery_status(Request::new(ReplacementRecoveryStatusRequest {
-                        protocol_version: rustfs_protos::REPLACEMENT_RECOVERY_STATUS_PROTOCOL_VERSION,
-                    }))
-                    .await
-                {
-                    Ok(response) => response.into_inner(),
-                    Err(status) if status.code() == tonic::Code::Unimplemented => {
-                        // RUSTFS_COMPAT_TODO(replacement-recovery-status-v1): old peers cannot prove replacement completion during rolling upgrades. Remove after the minimum supported RustFS peer version implements ReplacementRecoveryStatus.
-                        return Ok(None);
-                    }
-                    Err(status) => return Err(status.into()),
-                };
-                if !response.success {
-                    return Err(match (response.error_code, response.error_info) {
-                        (None, None) => Error::other("peer replacement recovery status failed without an error"),
-                        (error_code, error_info) => {
-                            control_plane_failure("replacement_recovery_status", None, error_code, error_info)
+    pub fn background_heal_status(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self
+                        .get_client()
+                        .await?
+                        .max_decoding_message_size(BACKGROUND_HEAL_STATUS_MAX_MESSAGE_SIZE);
+                    let response = match client
+                        .background_heal_status(Request::new(BackgroundHealStatusRequest {
+                            protocol_version: rustfs_protos::BACKGROUND_HEAL_STATUS_PROTOCOL_VERSION,
+                        }))
+                        .await
+                    {
+                        Ok(response) => response.into_inner(),
+                        Err(status) if status.code() == tonic::Code::Unimplemented => {
+                            // RUSTFS_COMPAT_TODO(heal-status-rpc-v1): accept old peers without node heal snapshots. Remove after the minimum supported RustFS peer version implements BackgroundHealStatus.
+                            return Ok(None);
                         }
-                    });
+                        Err(status) => return Err(status.into()),
+                    };
+                    if !response.success {
+                        return Err(match (response.error_code, response.error_info) {
+                            (None, None) => Error::other("peer background heal status failed without an error"),
+                            (error_code, error_info) => {
+                                control_plane_failure("background_heal_status", None, error_code, error_info)
+                            }
+                        });
+                    }
+                    Ok(Some(response.bg_heal_state.to_vec()))
                 }
-                Ok(Some(response.recovery_status.to_vec()))
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
+    }
+
+    pub fn replacement_recovery_status(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self
+                        .get_client()
+                        .await?
+                        .max_decoding_message_size(REPLACEMENT_RECOVERY_STATUS_MAX_MESSAGE_SIZE);
+                    let response = match client
+                        .replacement_recovery_status(Request::new(ReplacementRecoveryStatusRequest {
+                            protocol_version: rustfs_protos::REPLACEMENT_RECOVERY_STATUS_PROTOCOL_VERSION,
+                        }))
+                        .await
+                    {
+                        Ok(response) => response.into_inner(),
+                        Err(status) if status.code() == tonic::Code::Unimplemented => {
+                            // RUSTFS_COMPAT_TODO(replacement-recovery-status-v1): old peers cannot prove replacement completion during rolling upgrades. Remove after the minimum supported RustFS peer version implements ReplacementRecoveryStatus.
+                            return Ok(None);
+                        }
+                        Err(status) => return Err(status.into()),
+                    };
+                    if !response.success {
+                        return Err(match (response.error_code, response.error_info) {
+                            (None, None) => Error::other("peer replacement recovery status failed without an error"),
+                            (error_code, error_info) => {
+                                control_plane_failure("replacement_recovery_status", None, error_code, error_info)
+                            }
+                        });
+                    }
+                    Ok(Some(response.recovery_status.to_vec()))
+                }
+                .await,
+            )
+            .await
+        })
     }
 
     /// Ask the peer how it currently sees the drives served by `host`.
     ///
     /// `Ok(None)` means the peer predates the RPC and cannot answer.
-    pub async fn peer_drive_admission(&self, host: &str) -> Result<Option<Vec<PeerDriveAdmissionView>>> {
-        self.finalize_result(
-            async {
-                let mut client = self
-                    .get_client()
-                    .await?
-                    .max_decoding_message_size(PEER_DRIVE_ADMISSION_MAX_MESSAGE_SIZE);
-                let response = match client
-                    .peer_drive_admission(Request::new(PeerDriveAdmissionRequest { host: host.to_string() }))
-                    .await
-                {
-                    Ok(response) => response.into_inner(),
-                    Err(status) if status.code() == tonic::Code::Unimplemented => {
-                        // RUSTFS_COMPAT_TODO(peer-drive-admission-v1): old peers cannot report how they see a restarting node, so its startup re-admission gate skips them. Remove after the minimum supported RustFS peer version implements PeerDriveAdmission.
-                        return Ok(None);
+    pub fn peer_drive_admission<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Result<Option<Vec<PeerDriveAdmissionView>>>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self
+                        .get_client()
+                        .await?
+                        .max_decoding_message_size(PEER_DRIVE_ADMISSION_MAX_MESSAGE_SIZE);
+                    let response = match client
+                        .peer_drive_admission(Request::new(PeerDriveAdmissionRequest { host: host.to_string() }))
+                        .await
+                    {
+                        Ok(response) => response.into_inner(),
+                        Err(status) if status.code() == tonic::Code::Unimplemented => {
+                            // RUSTFS_COMPAT_TODO(peer-drive-admission-v1): old peers cannot report how they see a restarting node, so its startup re-admission gate skips them. Remove after the minimum supported RustFS peer version implements PeerDriveAdmission.
+                            return Ok(None);
+                        }
+                        Err(status) => return Err(status.into()),
+                    };
+                    if !response.success {
+                        return Err(match (response.error_code, response.error_info) {
+                            (None, None) => Error::other("peer drive admission failed without an error"),
+                            (error_code, error_info) => {
+                                control_plane_failure("peer_drive_admission", None, error_code, error_info)
+                            }
+                        });
                     }
-                    Err(status) => return Err(status.into()),
-                };
-                if !response.success {
-                    return Err(match (response.error_code, response.error_info) {
-                        (None, None) => Error::other("peer drive admission failed without an error"),
-                        (error_code, error_info) => control_plane_failure("peer_drive_admission", None, error_code, error_info),
-                    });
+                    Ok(Some(
+                        response
+                            .drives
+                            .into_iter()
+                            .map(|drive| PeerDriveAdmissionView {
+                                pool_index: drive.pool_index,
+                                set_index: drive.set_index,
+                                disk_index: drive.disk_index,
+                                online: drive.online,
+                            })
+                            .collect(),
+                    ))
                 }
-                Ok(Some(
-                    response
-                        .drives
-                        .into_iter()
-                        .map(|drive| PeerDriveAdmissionView {
-                            pool_index: drive.pool_index,
-                            set_index: drive.set_index,
-                            disk_index: drive.disk_index,
-                            online: drive.online,
-                        })
-                        .collect(),
-                ))
-            }
-            .await,
-        )
-        .await
-    }
-
-    pub async fn prepare_tier_mutation(&self, mutation_id: Uuid, canonical_payload: Bytes) -> Result<PeerTierMutationOutcome> {
-        self.tier_mutation_control(TierMutationRpcPhase::Prepare, mutation_id, canonical_payload)
+                .await,
+            )
             .await
+        })
     }
 
-    pub async fn commit_tier_mutation(&self, mutation_id: Uuid, canonical_payload: Bytes) -> Result<PeerTierMutationOutcome> {
-        self.tier_mutation_control(TierMutationRpcPhase::Commit, mutation_id, canonical_payload)
-            .await
+    pub fn prepare_tier_mutation(
+        &self,
+        mutation_id: Uuid,
+        canonical_payload: Bytes,
+    ) -> BoxFuture<'_, Result<PeerTierMutationOutcome>> {
+        Box::pin(async move {
+            self.tier_mutation_control(TierMutationRpcPhase::Prepare, mutation_id, canonical_payload)
+                .await
+        })
     }
 
-    pub async fn abort_tier_mutation(
+    pub fn commit_tier_mutation(
+        &self,
+        mutation_id: Uuid,
+        canonical_payload: Bytes,
+    ) -> BoxFuture<'_, Result<PeerTierMutationOutcome>> {
+        Box::pin(async move {
+            self.tier_mutation_control(TierMutationRpcPhase::Commit, mutation_id, canonical_payload)
+                .await
+        })
+    }
+
+    pub fn abort_tier_mutation(
         &self,
         mutation_id: Uuid,
         canonical_prepare_payload: Bytes,
-    ) -> Result<PeerTierMutationOutcome> {
-        self.tier_mutation_control(TierMutationRpcPhase::Abort, mutation_id, canonical_prepare_payload)
-            .await
+    ) -> BoxFuture<'_, Result<PeerTierMutationOutcome>> {
+        Box::pin(async move {
+            self.tier_mutation_control(TierMutationRpcPhase::Abort, mutation_id, canonical_prepare_payload)
+                .await
+        })
     }
 
-    async fn tier_mutation_control(
+    fn tier_mutation_control(
         &self,
         phase: TierMutationRpcPhase,
         mutation_id: Uuid,
         canonical_payload: Bytes,
-    ) -> Result<PeerTierMutationOutcome> {
-        validate_tier_mutation_payload_len(phase, canonical_payload.len())?;
-        let version = rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION;
-        self.finalize_result(
-            async {
-                let mut client = self
-                    .get_tier_mutation_control_client()
-                    .await?
-                    .max_encoding_message_size(rustfs_protos::TIER_MUTATION_RPC_MAX_MESSAGE_SIZE)
-                    .max_decoding_message_size(rustfs_protos::TIER_MUTATION_RPC_MAX_MESSAGE_SIZE);
-                let canonical_body =
-                    rustfs_protos::canonical_tier_mutation_rpc_body(version, phase, mutation_id, canonical_payload.as_ref())
-                        .map_err(|_| Error::other("tier mutation request length cannot be represented"))?;
-                let mutation_id_text = mutation_id.to_string();
-                let response = match phase {
-                    TierMutationRpcPhase::Prepare => {
-                        let mut request = Request::new(TierMutationPrepareRequest {
-                            version,
-                            mutation_id: mutation_id_text.clone(),
-                            canonical_payload: canonical_payload.clone(),
-                        });
-                        set_tonic_canonical_body_digest(&mut request, &canonical_body)?;
-                        client
-                            .prepare_tier_mutation(request)
-                            .await
-                            .map_err(|status| tier_mutation_control_status_error(phase, version, status))?
-                            .into_inner()
+    ) -> BoxFuture<'_, Result<PeerTierMutationOutcome>> {
+        Box::pin(async move {
+            validate_tier_mutation_payload_len(phase, canonical_payload.len())?;
+            let version = rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION;
+            self.finalize_result(
+                async {
+                    let mut client = self
+                        .get_tier_mutation_control_client()
+                        .await?
+                        .max_encoding_message_size(rustfs_protos::TIER_MUTATION_RPC_MAX_MESSAGE_SIZE)
+                        .max_decoding_message_size(rustfs_protos::TIER_MUTATION_RPC_MAX_MESSAGE_SIZE);
+                    let canonical_body =
+                        rustfs_protos::canonical_tier_mutation_rpc_body(version, phase, mutation_id, canonical_payload.as_ref())
+                            .map_err(|_| Error::other("tier mutation request length cannot be represented"))?;
+                    let mutation_id_text = mutation_id.to_string();
+                    let response = match phase {
+                        TierMutationRpcPhase::Prepare => {
+                            let mut request = Request::new(TierMutationPrepareRequest {
+                                version,
+                                mutation_id: mutation_id_text.clone(),
+                                canonical_payload: canonical_payload.clone(),
+                            });
+                            set_tonic_canonical_body_digest(&mut request, &canonical_body)?;
+                            client
+                                .prepare_tier_mutation(request)
+                                .await
+                                .map_err(|status| tier_mutation_control_status_error(phase, version, status))?
+                                .into_inner()
+                        }
+                        TierMutationRpcPhase::Commit => {
+                            let mut request = Request::new(TierMutationCommitRequest {
+                                version,
+                                mutation_id: mutation_id_text.clone(),
+                                canonical_payload: canonical_payload.clone(),
+                            });
+                            set_tonic_canonical_body_digest(&mut request, &canonical_body)?;
+                            client
+                                .commit_tier_mutation(request)
+                                .await
+                                .map_err(|status| tier_mutation_control_status_error(phase, version, status))?
+                                .into_inner()
+                        }
+                        TierMutationRpcPhase::Abort => {
+                            let mut request = Request::new(TierMutationAbortRequest {
+                                version,
+                                mutation_id: mutation_id_text,
+                                canonical_payload: canonical_payload.clone(),
+                            });
+                            set_tonic_canonical_body_digest(&mut request, &canonical_body)?;
+                            client
+                                .abort_tier_mutation(request)
+                                .await
+                                .map_err(|status| tier_mutation_control_status_error(phase, version, status))?
+                                .into_inner()
+                        }
+                        _ => return Err(Error::other("tier mutation rpc phase is unsupported")),
+                    };
+                    validate_tier_mutation_response_proof(version, phase, mutation_id, &canonical_payload, &response)?;
+                    if !response.success {
+                        return Err(tier_mutation_failed_response_error(version, response.failure_class, response.error_info));
                     }
-                    TierMutationRpcPhase::Commit => {
-                        let mut request = Request::new(TierMutationCommitRequest {
-                            version,
-                            mutation_id: mutation_id_text.clone(),
-                            canonical_payload: canonical_payload.clone(),
-                        });
-                        set_tonic_canonical_body_digest(&mut request, &canonical_body)?;
-                        client
-                            .commit_tier_mutation(request)
-                            .await
-                            .map_err(|status| tier_mutation_control_status_error(phase, version, status))?
-                            .into_inner()
+                    if version == rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION
+                        && response.failure_class != TierMutationFailureClass::Unspecified as i32
+                    {
+                        return Err(Error::other("successful peer tier mutation response carried a failure class"));
                     }
-                    TierMutationRpcPhase::Abort => {
-                        let mut request = Request::new(TierMutationAbortRequest {
-                            version,
-                            mutation_id: mutation_id_text,
-                            canonical_payload: canonical_payload.clone(),
-                        });
-                        set_tonic_canonical_body_digest(&mut request, &canonical_body)?;
-                        client
-                            .abort_tier_mutation(request)
-                            .await
-                            .map_err(|status| tier_mutation_control_status_error(phase, version, status))?
-                            .into_inner()
-                    }
-                    _ => return Err(Error::other("tier mutation rpc phase is unsupported")),
-                };
-                validate_tier_mutation_response_proof(version, phase, mutation_id, &canonical_payload, &response)?;
-                if !response.success {
-                    return Err(tier_mutation_failed_response_error(version, response.failure_class, response.error_info));
+                    let state = decode_tier_mutation_peer_state(response.state)?;
+                    Ok(PeerTierMutationOutcome {
+                        state,
+                        applied: response.applied,
+                    })
                 }
-                if version == rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION
-                    && response.failure_class != TierMutationFailureClass::Unspecified as i32
-                {
-                    return Err(Error::other("successful peer tier mutation response carried a failure class"));
-                }
-                let state = decode_tier_mutation_peer_state(response.state)?;
-                Ok(PeerTierMutationOutcome {
-                    state,
-                    applied: response.applied,
-                })
-            }
-            .await,
-        )
-        .await
-    }
-
-    pub async fn heal_control(&self, version: u32, topology_fingerprint: String, command: Vec<u8>) -> Result<Vec<u8>> {
-        if topology_fingerprint.len() > HEAL_CONTROL_FINGERPRINT_MAX_SIZE {
-            return Err(Error::other("heal control topology fingerprint exceeds size limit"));
-        }
-        if command.len() > HEAL_CONTROL_PAYLOAD_MAX_SIZE {
-            return Err(Error::other("heal control command exceeds size limit"));
-        }
-        let capability_probe = rustfs_protos::is_heal_control_capability_probe(&command);
-        let mut reconnect_attempted = false;
-        let mut replay_scope_refresh_attempted = false;
-        loop {
-            let result = self
-                .heal_control_once(version, &topology_fingerprint, &command, capability_probe)
-                .await;
-            let Some(action) = result
-                .as_ref()
-                .err()
-                .and_then(|err| heal_control_retry_action(err, reconnect_attempted, replay_scope_refresh_attempted))
-            else {
-                return self.finalize_result(result).await;
-            };
-            match action {
-                HealControlRetryAction::Reconnect => reconnect_attempted = true,
-                HealControlRetryAction::RefreshReplayScope => replay_scope_refresh_attempted = true,
-            }
-            self.prepare_heal_control_retry(action).await;
-        }
-    }
-
-    async fn prepare_heal_control_retry(&self, action: HealControlRetryAction) {
-        if action == HealControlRetryAction::RefreshReplayScope
-            && let Err(err) = clear_peer_replay_state_for_addr(&self.grid_host)
-        {
-            debug!(
-                peer = %self.grid_host,
-                error = %err,
-                "could not clear heal control replay state before retry"
-            );
-        }
-        // A restart can leave both the local offline gate and the peer replay
-        // epoch stale. Clear the gate on either recovery step so the next
-        // bounded attempt reaches a fresh channel instead of fast-failing.
-        self.prepare_retry().await;
-    }
-
-    async fn heal_control_once(
-        &self,
-        version: u32,
-        topology_fingerprint: &str,
-        command: &[u8],
-        capability_probe: bool,
-    ) -> Result<Vec<u8>> {
-        let mut client = self
-            .get_heal_control_client()
-            .await?
-            .max_encoding_message_size(rustfs_protos::HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE)
-            .max_decoding_message_size(rustfs_protos::HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE);
-        let canonical_body = rustfs_protos::canonical_heal_control_request_body(version, topology_fingerprint, command)
-            .map_err(|_| Error::other("heal control request length cannot be represented"))?;
-        let mut request = Request::new(HealControlRequest {
-            version,
-            topology_fingerprint: topology_fingerprint.to_string(),
-            command: command.to_vec().into(),
-        });
-        request.set_timeout(rustfs_protos::heal_control_execution_timeout());
-        set_tonic_canonical_body_digest(&mut request, &canonical_body)?;
-        let response = client
-            .heal_control(request)
+                .await,
+            )
             .await
-            .map_err(heal_control_status_error)?
-            .into_inner();
-        if !response.success {
-            return Err(Error::other(
-                response
-                    .error_info
-                    .unwrap_or_else(|| "peer heal control failed without an error".to_string()),
-            ));
-        }
-        if !capability_probe {
-            let canonical_response =
-                rustfs_protos::canonical_heal_control_response_body(version, topology_fingerprint, command, &response.result)
-                    .map_err(|_| Error::other("heal control response length cannot be represented"))?;
-            validate_heal_control_response_proof(&canonical_response, &response.response_proof)?;
-        }
-        Ok(response.result.to_vec())
+        })
+    }
+
+    pub fn heal_control(&self, version: u32, topology_fingerprint: String, command: Vec<u8>) -> BoxFuture<'_, Result<Vec<u8>>> {
+        Box::pin(async move {
+            if topology_fingerprint.len() > HEAL_CONTROL_FINGERPRINT_MAX_SIZE {
+                return Err(Error::other("heal control topology fingerprint exceeds size limit"));
+            }
+            if command.len() > HEAL_CONTROL_PAYLOAD_MAX_SIZE {
+                return Err(Error::other("heal control command exceeds size limit"));
+            }
+            let capability_probe = rustfs_protos::is_heal_control_capability_probe(&command);
+            let mut reconnect_attempted = false;
+            let mut replay_scope_refresh_attempted = false;
+            loop {
+                let result = self
+                    .heal_control_once(version, &topology_fingerprint, &command, capability_probe)
+                    .await;
+                let Some(action) = result
+                    .as_ref()
+                    .err()
+                    .and_then(|err| heal_control_retry_action(err, reconnect_attempted, replay_scope_refresh_attempted))
+                else {
+                    return self.finalize_result(result).await;
+                };
+                match action {
+                    HealControlRetryAction::Reconnect => reconnect_attempted = true,
+                    HealControlRetryAction::RefreshReplayScope => replay_scope_refresh_attempted = true,
+                }
+                self.prepare_heal_control_retry(action).await;
+            }
+        })
+    }
+
+    fn prepare_heal_control_retry(&self, action: HealControlRetryAction) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if action == HealControlRetryAction::RefreshReplayScope
+                && let Err(err) = clear_peer_replay_state_for_addr(&self.grid_host)
+            {
+                debug!(
+                    peer = %self.grid_host,
+                    error = %err,
+                    "could not clear heal control replay state before retry"
+                );
+            }
+            // A restart can leave both the local offline gate and the peer replay
+            // epoch stale. Clear the gate on either recovery step so the next
+            // bounded attempt reaches a fresh channel instead of fast-failing.
+            self.prepare_retry().await;
+        })
+    }
+
+    fn heal_control_once<'a>(
+        &'a self,
+        version: u32,
+        topology_fingerprint: &'a str,
+        command: &'a [u8],
+        capability_probe: bool,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            let mut client = self
+                .get_heal_control_client()
+                .await?
+                .max_encoding_message_size(rustfs_protos::HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE)
+                .max_decoding_message_size(rustfs_protos::HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE);
+            let canonical_body = rustfs_protos::canonical_heal_control_request_body(version, topology_fingerprint, command)
+                .map_err(|_| Error::other("heal control request length cannot be represented"))?;
+            let mut request = Request::new(HealControlRequest {
+                version,
+                topology_fingerprint: topology_fingerprint.to_string(),
+                command: command.to_vec().into(),
+            });
+            request.set_timeout(rustfs_protos::heal_control_execution_timeout());
+            set_tonic_canonical_body_digest(&mut request, &canonical_body)?;
+            let response = client
+                .heal_control(request)
+                .await
+                .map_err(heal_control_status_error)?
+                .into_inner();
+            if !response.success {
+                return Err(Error::other(
+                    response
+                        .error_info
+                        .unwrap_or_else(|| "peer heal control failed without an error".to_string()),
+                ));
+            }
+            if !capability_probe {
+                let canonical_response =
+                    rustfs_protos::canonical_heal_control_response_body(version, topology_fingerprint, command, &response.result)
+                        .map_err(|_| Error::other("heal control response length cannot be represented"))?;
+                validate_heal_control_response_proof(&canonical_response, &response.response_proof)?;
+            }
+            Ok(response.result.to_vec())
+        })
     }
 
     /// Confirms that a peer supports the current heal-control coordination
     /// contract and has the same storage
     /// topology. Every non-success response is an error so old or divergent
     /// peers cannot be mistaken for compatible ones.
-    pub async fn probe_heal_control(&self, topology_fingerprint: String) -> Result<()> {
-        let nonce = uuid::Uuid::new_v4();
-        let probe = rustfs_protos::heal_control_capability_probe(nonce.as_bytes());
-        let canonical_ack = rustfs_protos::canonical_heal_control_capability_ack(
-            rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION,
-            &topology_fingerprint,
-            &probe,
-        )
-        .map_err(|_| Error::other("heal control capability acknowledgement length cannot be represented"))?;
-        let proof = self
-            .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
-            .await?;
-        validate_heal_control_capability_proof(&canonical_ack, &proof)
+    pub fn probe_heal_control(&self, topology_fingerprint: String) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let nonce = uuid::Uuid::new_v4();
+            let probe = rustfs_protos::heal_control_capability_probe(nonce.as_bytes());
+            let canonical_ack = rustfs_protos::canonical_heal_control_capability_ack(
+                rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION,
+                &topology_fingerprint,
+                &probe,
+            )
+            .map_err(|_| Error::other("heal control capability acknowledgement length cannot be represented"))?;
+            let proof = self
+                .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
+                .await?;
+            validate_heal_control_capability_proof(&canonical_ack, &proof)
+        })
     }
 
-    pub async fn probe_remote_version_state(&self, topology_fingerprint: String) -> Result<(String, Uuid)> {
-        let probe = rustfs_protos::remote_version_state_capability_probe(Uuid::new_v4().as_bytes());
-        let result = self
-            .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
-            .await?;
-        let epoch = decode_remote_version_state_capability(&self.topology_member, &result)?;
-        Ok((self.topology_member.clone(), epoch))
+    pub fn probe_remote_version_state(&self, topology_fingerprint: String) -> BoxFuture<'_, Result<(String, Uuid)>> {
+        Box::pin(async move {
+            let probe = rustfs_protos::remote_version_state_capability_probe(Uuid::new_v4().as_bytes());
+            let result = self
+                .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
+                .await?;
+            let epoch = decode_remote_version_state_capability(&self.topology_member, &result)?;
+            Ok((self.topology_member.clone(), epoch))
+        })
     }
 
-    pub async fn probe_restore_copyback_capability(&self, topology_fingerprint: String) -> Result<(String, Uuid)> {
-        let probe = rustfs_protos::restore_copyback_capability_probe(Uuid::new_v4().as_bytes());
-        let result = self
-            .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
-            .await?;
-        let epoch = decode_remote_version_state_capability(&self.topology_member, &result)?;
-        Ok((self.topology_member.clone(), epoch))
+    pub fn probe_restore_copyback_capability(&self, topology_fingerprint: String) -> BoxFuture<'_, Result<(String, Uuid)>> {
+        Box::pin(async move {
+            let probe = rustfs_protos::restore_copyback_capability_probe(Uuid::new_v4().as_bytes());
+            let result = self
+                .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
+                .await?;
+            let epoch = decode_remote_version_state_capability(&self.topology_member, &result)?;
+            Ok((self.topology_member.clone(), epoch))
+        })
     }
 
-    pub async fn probe_cross_pool_fence(&self, topology_fingerprint: String) -> Result<(String, u32, Uuid)> {
-        let mut probe = rustfs_protos::CROSS_POOL_FENCE_CAPABILITY_PROBE_PREFIX.to_vec();
-        probe.extend_from_slice(Uuid::new_v4().as_bytes());
-        let result = self
-            .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
-            .await?;
-        let (supported_version, epoch) = decode_cross_pool_fence_capability(&self.topology_member, &result)?;
-        Ok((self.topology_member.clone(), supported_version, epoch))
+    pub fn probe_cross_pool_fence(&self, topology_fingerprint: String) -> BoxFuture<'_, Result<(String, u32, Uuid)>> {
+        Box::pin(async move {
+            let mut probe = rustfs_protos::CROSS_POOL_FENCE_CAPABILITY_PROBE_PREFIX.to_vec();
+            probe.extend_from_slice(Uuid::new_v4().as_bytes());
+            let result = self
+                .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
+                .await?;
+            let (supported_version, epoch) = decode_cross_pool_fence_capability(&self.topology_member, &result)?;
+            Ok((self.topology_member.clone(), supported_version, epoch))
+        })
     }
 
     /// Reports one peer's reader support without authorizing a lifecycle writer or rollback.
-    pub async fn probe_mrf_lifecycle_reader(&self, topology_fingerprint: String) -> Result<(String, u8, Uuid)> {
-        let probe = rustfs_protos::mrf_lifecycle_reader_capability_probe(Uuid::new_v4().as_bytes());
-        let result = self
-            .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
-            .await?;
-        let (maximum_format_version, epoch) = decode_mrf_lifecycle_reader_capability(&self.topology_member, &result)?;
-        Ok((self.topology_member.clone(), maximum_format_version, epoch))
+    pub fn probe_mrf_lifecycle_reader(&self, topology_fingerprint: String) -> BoxFuture<'_, Result<(String, u8, Uuid)>> {
+        Box::pin(async move {
+            let probe = rustfs_protos::mrf_lifecycle_reader_capability_probe(Uuid::new_v4().as_bytes());
+            let result = self
+                .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
+                .await?;
+            let (maximum_format_version, epoch) = decode_mrf_lifecycle_reader_capability(&self.topology_member, &result)?;
+            Ok((self.topology_member.clone(), maximum_format_version, epoch))
+        })
     }
 
     /// Verifies this peer can interpret hourly lifecycle rules on the given topology.
@@ -2133,325 +2249,370 @@ impl PeerRestClient {
     /// # Errors
     /// Returns an error for an unreachable peer, unsupported protocol, mismatched
     /// topology/member identity, or unverified response.
-    pub async fn probe_hourly_lifecycle(&self, topology_fingerprint: String) -> Result<()> {
-        let probe = rustfs_protos::hourly_lifecycle_capability_probe(Uuid::new_v4().as_bytes());
-        let result = self
-            .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
-            .await?;
-        decode_remote_version_state_capability(&self.topology_member, &result)?;
-        Ok(())
-    }
-
-    pub async fn probe_ilm_recovery_export(&self, topology_fingerprint: String) -> Result<(String, Uuid)> {
-        let probe = rustfs_protos::ilm_recovery_export_capability_probe(Uuid::new_v4().as_bytes());
-        let result = self
-            .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
-            .await?;
-        let epoch = decode_remote_version_state_capability(&self.topology_member, &result)?;
-        Ok((self.topology_member.clone(), epoch))
-    }
-
-    pub async fn probe_transition_transaction_compaction(&self, topology_fingerprint: String) -> Result<(String, Uuid)> {
-        let probe = rustfs_protos::transition_transaction_compaction_capability_probe(Uuid::new_v4().as_bytes());
-        let result = self
-            .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
-            .await?;
-        let epoch = decode_remote_version_state_capability(&self.topology_member, &result)?;
-        Ok((self.topology_member.clone(), epoch))
-    }
-
-    pub async fn load_bucket_metadata(&self, bucket: &str, scanner_maintenance_change: bool) -> Result<()> {
-        let result = tokio::time::timeout(BUCKET_METADATA_RELOAD_TIMEOUT, async {
-            let result = self.load_bucket_metadata_once(bucket, scanner_maintenance_change).await;
-            if let Err(err) = &result
-                && Self::is_network_like_error(err)
-            {
-                self.prepare_retry().await;
-                return self.load_bucket_metadata_once(bucket, scanner_maintenance_change).await;
-            }
-            result
+    pub fn probe_hourly_lifecycle(&self, topology_fingerprint: String) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let probe = rustfs_protos::hourly_lifecycle_capability_probe(Uuid::new_v4().as_bytes());
+            let result = self
+                .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
+                .await?;
+            decode_remote_version_state_capability(&self.topology_member, &result)?;
+            Ok(())
         })
-        .await;
-        self.settle_bucket_metadata_reload(bucket, result).await
     }
 
-    async fn settle_bucket_metadata_reload(
-        &self,
-        bucket: &str,
+    pub fn probe_ilm_recovery_export(&self, topology_fingerprint: String) -> BoxFuture<'_, Result<(String, Uuid)>> {
+        Box::pin(async move {
+            let probe = rustfs_protos::ilm_recovery_export_capability_probe(Uuid::new_v4().as_bytes());
+            let result = self
+                .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
+                .await?;
+            let epoch = decode_remote_version_state_capability(&self.topology_member, &result)?;
+            Ok((self.topology_member.clone(), epoch))
+        })
+    }
+
+    pub fn probe_transition_transaction_compaction(&self, topology_fingerprint: String) -> BoxFuture<'_, Result<(String, Uuid)>> {
+        Box::pin(async move {
+            let probe = rustfs_protos::transition_transaction_compaction_capability_probe(Uuid::new_v4().as_bytes());
+            let result = self
+                .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
+                .await?;
+            let epoch = decode_remote_version_state_capability(&self.topology_member, &result)?;
+            Ok((self.topology_member.clone(), epoch))
+        })
+    }
+
+    pub fn load_bucket_metadata<'a>(&'a self, bucket: &'a str, scanner_maintenance_change: bool) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let result = tokio::time::timeout(BUCKET_METADATA_RELOAD_TIMEOUT, async {
+                let result = self.load_bucket_metadata_once(bucket, scanner_maintenance_change).await;
+                if let Err(err) = &result
+                    && Self::is_network_like_error(err)
+                {
+                    self.prepare_retry().await;
+                    return self.load_bucket_metadata_once(bucket, scanner_maintenance_change).await;
+                }
+                result
+            })
+            .await;
+            self.settle_bucket_metadata_reload(bucket, result).await
+        })
+    }
+
+    fn settle_bucket_metadata_reload<'a>(
+        &'a self,
+        bucket: &'a str,
         result: std::result::Result<Result<()>, tokio::time::error::Elapsed>,
-    ) -> Result<()> {
-        match result {
-            Ok(result) => self.finalize_result(result).await,
-            // A local operation deadline does not establish that the peer is
-            // unreachable. In particular, it must not gate IAM revocations.
-            Err(_) => Err(Error::other(format!("load_bucket_metadata({bucket}) timed out"))),
-        }
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            match result {
+                Ok(result) => self.finalize_result(result).await,
+                // A local operation deadline does not establish that the peer is
+                // unreachable. In particular, it must not gate IAM revocations.
+                Err(_) => Err(Error::other(format!("load_bucket_metadata({bucket}) timed out"))),
+            }
+        })
     }
 
-    async fn load_bucket_metadata_once(&self, bucket: &str, scanner_maintenance_change: bool) -> Result<()> {
-        let mut client = self.get_client().await?;
-        let mut request = Request::new(LoadBucketMetadataRequest {
-            bucket: bucket.to_string(),
-            scanner_maintenance_change,
-        });
-        set_tonic_mutation_body_digest(&mut request)?;
-        request.set_timeout(BUCKET_METADATA_RELOAD_TIMEOUT);
+    fn load_bucket_metadata_once<'a>(&'a self, bucket: &'a str, scanner_maintenance_change: bool) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut client = self.get_client().await?;
+            let mut request = Request::new(LoadBucketMetadataRequest {
+                bucket: bucket.to_string(),
+                scanner_maintenance_change,
+            });
+            set_tonic_mutation_body_digest(&mut request)?;
+            request.set_timeout(BUCKET_METADATA_RELOAD_TIMEOUT);
 
-        let response = client.load_bucket_metadata(request).await?.into_inner();
-        if !response.success {
-            return Err(control_plane_failure(
-                "load_bucket_metadata",
-                Some(bucket),
-                response.error_code,
-                response.error_info,
-            ));
-        }
-        Ok(())
+            let response = client.load_bucket_metadata(request).await?.into_inner();
+            if !response.success {
+                return Err(control_plane_failure(
+                    "load_bucket_metadata",
+                    Some(bucket),
+                    response.error_code,
+                    response.error_info,
+                ));
+            }
+            Ok(())
+        })
     }
 
     /// Sends a bucket engine message to this peer. The request body is bound
     /// to the signed request by its canonical digest. No retry: the caller
     /// knows whether its operation is idempotent. Engine failures come back
     /// in the response (`success == false`); transport failures as errors.
-    pub async fn engine_call(&self, request: EngineCallRequest, timeout: Duration) -> Result<EngineCallResponse> {
-        let result = tokio::time::timeout(timeout, async {
-            let mut client = self.get_client().await?;
-            let mut request = Request::new(request);
-            set_tonic_mutation_body_digest(&mut request)?;
-            request.set_timeout(timeout);
-            Ok(client.engine_call(request).await?.into_inner())
+    pub fn engine_call(&self, request: EngineCallRequest, timeout: Duration) -> BoxFuture<'_, Result<EngineCallResponse>> {
+        Box::pin(async move {
+            let result = tokio::time::timeout(timeout, async {
+                let mut client = self.get_client().await?;
+                let mut request = Request::new(request);
+                set_tonic_mutation_body_digest(&mut request)?;
+                request.set_timeout(timeout);
+                Ok(client.engine_call(request).await?.into_inner())
+            })
+            .await
+            .unwrap_or_else(|_| Err(Error::other("engine call timed out")));
+            self.finalize_result(result).await
         })
-        .await
-        .unwrap_or_else(|_| Err(Error::other("engine call timed out")));
-        self.finalize_result(result).await
     }
 
-    pub async fn delete_bucket_metadata(&self, bucket: &str) -> Result<()> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(DeleteBucketMetadataRequest {
-                    bucket: bucket.to_string(),
-                });
-                set_tonic_mutation_body_digest(&mut request)?;
+    pub fn delete_bucket_metadata<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(DeleteBucketMetadataRequest {
+                        bucket: bucket.to_string(),
+                    });
+                    set_tonic_mutation_body_digest(&mut request)?;
 
-                let response = client.delete_bucket_metadata(request).await?.into_inner();
-                if !response.success {
-                    if let Some(msg) = response.error_info {
-                        return Err(Error::other(msg));
+                    let response = client.delete_bucket_metadata(request).await?.into_inner();
+                    if !response.success {
+                        if let Some(msg) = response.error_info {
+                            return Err(Error::other(msg));
+                        }
+                        return Err(peer_failure_without_details("delete_bucket_metadata", Some(bucket)));
                     }
-                    return Err(peer_failure_without_details("delete_bucket_metadata", Some(bucket)));
+                    Ok(())
                 }
-                Ok(())
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn delete_policy(&self, policy: &str) -> Result<()> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(DeletePolicyRequest {
-                    policy_name: policy.to_string(),
-                });
-                set_tonic_mutation_body_digest(&mut request)?;
+    pub fn delete_policy<'a>(&'a self, policy: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(DeletePolicyRequest {
+                        policy_name: policy.to_string(),
+                    });
+                    set_tonic_mutation_body_digest(&mut request)?;
 
-                let response = client.delete_policy(request).await?.into_inner();
-                if !response.success {
-                    return Err(control_plane_failure("delete_policy", None, response.error_code, response.error_info));
+                    let response = client.delete_policy(request).await?.into_inner();
+                    if !response.success {
+                        return Err(control_plane_failure("delete_policy", None, response.error_code, response.error_info));
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn load_policy(&self, policy: &str) -> Result<()> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(LoadPolicyRequest {
-                    policy_name: policy.to_string(),
-                });
-                set_tonic_mutation_body_digest(&mut request)?;
+    pub fn load_policy<'a>(&'a self, policy: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(LoadPolicyRequest {
+                        policy_name: policy.to_string(),
+                    });
+                    set_tonic_mutation_body_digest(&mut request)?;
 
-                let response = client.load_policy(request).await?.into_inner();
-                if !response.success {
-                    return Err(control_plane_failure("load_policy", None, response.error_code, response.error_info));
+                    let response = client.load_policy(request).await?.into_inner();
+                    if !response.success {
+                        return Err(control_plane_failure("load_policy", None, response.error_code, response.error_info));
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn load_policy_mapping(&self, user_or_group: &str, user_type: u64, is_group: bool) -> Result<()> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(LoadPolicyMappingRequest {
-                    user_or_group: user_or_group.to_string(),
-                    user_type,
-                    is_group,
-                });
-                set_tonic_mutation_body_digest(&mut request)?;
+    pub fn load_policy_mapping<'a>(
+        &'a self,
+        user_or_group: &'a str,
+        user_type: u64,
+        is_group: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(LoadPolicyMappingRequest {
+                        user_or_group: user_or_group.to_string(),
+                        user_type,
+                        is_group,
+                    });
+                    set_tonic_mutation_body_digest(&mut request)?;
 
-                let response = client.load_policy_mapping(request).await?.into_inner();
-                if !response.success {
-                    return Err(control_plane_failure(
-                        "load_policy_mapping",
-                        None,
-                        response.error_code,
-                        response.error_info,
-                    ));
+                    let response = client.load_policy_mapping(request).await?.into_inner();
+                    if !response.success {
+                        return Err(control_plane_failure(
+                            "load_policy_mapping",
+                            None,
+                            response.error_code,
+                            response.error_info,
+                        ));
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn delete_user(&self, access_key: &str) -> Result<()> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(DeleteUserRequest {
-                    access_key: access_key.to_string(),
-                });
-                set_tonic_mutation_body_digest(&mut request)?;
+    pub fn delete_user<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(DeleteUserRequest {
+                        access_key: access_key.to_string(),
+                    });
+                    set_tonic_mutation_body_digest(&mut request)?;
 
-                let response = client.delete_user(request).await?.into_inner();
-                if !response.success {
-                    return Err(control_plane_failure("delete_user", None, response.error_code, response.error_info));
+                    let response = client.delete_user(request).await?.into_inner();
+                    if !response.success {
+                        return Err(control_plane_failure("delete_user", None, response.error_code, response.error_info));
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn delete_service_account(&self, access_key: &str) -> Result<()> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(DeleteServiceAccountRequest {
-                    access_key: access_key.to_string(),
-                });
-                set_tonic_mutation_body_digest(&mut request)?;
+    pub fn delete_service_account<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(DeleteServiceAccountRequest {
+                        access_key: access_key.to_string(),
+                    });
+                    set_tonic_mutation_body_digest(&mut request)?;
 
-                let response = client.delete_service_account(request).await?.into_inner();
-                if !response.success {
-                    return Err(control_plane_failure(
-                        "delete_service_account",
-                        None,
-                        response.error_code,
-                        response.error_info,
-                    ));
+                    let response = client.delete_service_account(request).await?.into_inner();
+                    if !response.success {
+                        return Err(control_plane_failure(
+                            "delete_service_account",
+                            None,
+                            response.error_code,
+                            response.error_info,
+                        ));
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn load_user(&self, access_key: &str, temp: bool) -> Result<()> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(LoadUserRequest {
-                    access_key: access_key.to_string(),
-                    temp,
-                });
-                set_tonic_mutation_body_digest(&mut request)?;
+    pub fn load_user<'a>(&'a self, access_key: &'a str, temp: bool) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(LoadUserRequest {
+                        access_key: access_key.to_string(),
+                        temp,
+                    });
+                    set_tonic_mutation_body_digest(&mut request)?;
 
-                let response = client.load_user(request).await?.into_inner();
-                if !response.success {
-                    return Err(control_plane_failure("load_user", None, response.error_code, response.error_info));
+                    let response = client.load_user(request).await?.into_inner();
+                    if !response.success {
+                        return Err(control_plane_failure("load_user", None, response.error_code, response.error_info));
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn load_service_account(&self, access_key: &str) -> Result<()> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(LoadServiceAccountRequest {
-                    access_key: access_key.to_string(),
-                });
-                set_tonic_mutation_body_digest(&mut request)?;
+    pub fn load_service_account<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(LoadServiceAccountRequest {
+                        access_key: access_key.to_string(),
+                    });
+                    set_tonic_mutation_body_digest(&mut request)?;
 
-                let response = client.load_service_account(request).await?.into_inner();
-                if !response.success {
-                    return Err(control_plane_failure(
-                        "load_service_account",
-                        None,
-                        response.error_code,
-                        response.error_info,
-                    ));
+                    let response = client.load_service_account(request).await?.into_inner();
+                    if !response.success {
+                        return Err(control_plane_failure(
+                            "load_service_account",
+                            None,
+                            response.error_code,
+                            response.error_info,
+                        ));
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn load_group(&self, group: &str) -> Result<()> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(LoadGroupRequest {
-                    group: group.to_string(),
-                });
-                set_tonic_mutation_body_digest(&mut request)?;
+    pub fn load_group<'a>(&'a self, group: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(LoadGroupRequest {
+                        group: group.to_string(),
+                    });
+                    set_tonic_mutation_body_digest(&mut request)?;
 
-                let response = client.load_group(request).await?.into_inner();
-                if !response.success {
-                    return Err(control_plane_failure("load_group", None, response.error_code, response.error_info));
+                    let response = client.load_group(request).await?.into_inner();
+                    if !response.success {
+                        return Err(control_plane_failure("load_group", None, response.error_code, response.error_info));
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn reload_site_replication_config(&self) -> Result<()> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(ReloadSiteReplicationConfigRequest {});
-                set_tonic_mutation_body_digest(&mut request)?;
+    pub fn reload_site_replication_config(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(ReloadSiteReplicationConfigRequest {});
+                    set_tonic_mutation_body_digest(&mut request)?;
 
-                let response = client.reload_site_replication_config(request).await?.into_inner();
-                if !response.success {
-                    return Err(control_plane_failure(
-                        "reload_site_replication_config",
-                        None,
-                        response.error_code,
-                        response.error_info,
-                    ));
+                    let response = client.reload_site_replication_config(request).await?.into_inner();
+                    if !response.success {
+                        return Err(control_plane_failure(
+                            "reload_site_replication_config",
+                            None,
+                            response.error_code,
+                            response.error_info,
+                        ));
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn signal_service(&self, sig: u64, sub_sys: &str, dry_run: bool, _exec_at: SystemTime) -> Result<()> {
-        self.signal_service_checked(sig, sub_sys, dry_run).await.map(|_| ())
+    pub fn signal_service<'a>(
+        &'a self,
+        sig: u64,
+        sub_sys: &'a str,
+        dry_run: bool,
+        _exec_at: SystemTime,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.signal_service_checked(sig, sub_sys, dry_run).await.map(|_| ()) })
     }
 
     /// Report the KMS configuration fingerprint the peer is currently running.
@@ -2460,152 +2621,347 @@ impl PeerRestClient {
     /// own configuration. `None` means the peer has no KMS configuration. The
     /// fingerprint is advisory and feeds cluster status reporting only, so the
     /// response is not proof-signed.
-    pub async fn kms_config_fingerprint(&self) -> Result<Option<String>> {
-        self.signal_service_checked(SERVICE_SIGNAL_RELOAD_DYNAMIC, KMS_SIGNAL_SUBSYSTEM, true)
-            .await
-            .map(|response| response.config_fingerprint)
+    pub fn kms_config_fingerprint(&self) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async move {
+            self.signal_service_checked(SERVICE_SIGNAL_RELOAD_DYNAMIC, KMS_SIGNAL_SUBSYSTEM, true)
+                .await
+                .map(|response| response.config_fingerprint)
+        })
     }
 
     /// Send an authenticated, body-bound pool topology maintenance / hot-reload
     /// coordination signal (`probe`, `sync_maintenance`, `prepare`, `commit`, `abort`)
     /// to this peer and return its optional JSON response payload.
-    pub async fn pool_reload_signal(&self, op: &str, payload_json: &str, dry_run: bool) -> Result<Option<String>> {
-        let mut extra_vars = HashMap::new();
-        extra_vars.insert(PEER_REST_POOL_RELOAD_OP.to_string(), op.to_string());
-        extra_vars.insert(PEER_REST_POOL_RELOAD_PAYLOAD.to_string(), payload_json.to_string());
-        super::http_auth::with_v2_only_rpc_signing(self.signal_service_checked_with_vars(
-            SERVICE_SIGNAL_RELOAD_DYNAMIC,
-            POOL_RELOAD_SIGNAL_SUBSYSTEM,
-            dry_run,
-            extra_vars,
-        ))
-        .await
-        .map(|response| response.config_fingerprint)
-    }
-
-    async fn signal_service_checked(&self, sig: u64, sub_sys: &str, dry_run: bool) -> Result<SignalServiceResponse> {
-        self.signal_service_checked_with_vars(sig, sub_sys, dry_run, HashMap::new())
-            .await
-    }
-
-    async fn signal_service_checked_with_vars(
-        &self,
-        sig: u64,
-        sub_sys: &str,
+    pub fn pool_reload_signal<'a>(
+        &'a self,
+        op: &'a str,
+        payload_json: &'a str,
         dry_run: bool,
-        mut vars: HashMap<String, String>,
-    ) -> Result<SignalServiceResponse> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                vars.insert(PEER_RESTSIGNAL.to_string(), sig.to_string());
-                vars.insert(PEER_RESTSUB_SYS.to_string(), sub_sys.to_string());
-                vars.insert(PEER_RESTDRY_RUN.to_string(), dry_run.to_string());
-                let mut request = Request::new(SignalServiceRequest {
-                    vars: Some(Mss { value: vars }),
-                });
-                set_tonic_mutation_body_digest(&mut request)?;
-
-                let response = client.signal_service(request).await?.into_inner();
-                if !response.success {
-                    if let Some(msg) = response.error_info {
-                        return Err(Error::other(msg));
-                    }
-                    return Err(peer_failure_without_details("signal_service", None));
-                }
-                validate_signal_service_protocol(sig, sub_sys, response.protocol_version)?;
-                Ok(response)
-            }
-            .await,
-        )
-        .await
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            let mut extra_vars = HashMap::new();
+            extra_vars.insert(PEER_REST_POOL_RELOAD_OP.to_string(), op.to_string());
+            extra_vars.insert(PEER_REST_POOL_RELOAD_PAYLOAD.to_string(), payload_json.to_string());
+            super::http_auth::with_v2_only_rpc_signing(self.signal_service_checked_with_vars(
+                SERVICE_SIGNAL_RELOAD_DYNAMIC,
+                POOL_RELOAD_SIGNAL_SUBSYSTEM,
+                dry_run,
+                extra_vars,
+            ))
+            .await
+            .map(|response| response.config_fingerprint)
+        })
     }
 
-    async fn scanner_activity_request_with_protocol(
+    fn signal_service_checked<'a>(
+        &'a self,
+        sig: u64,
+        sub_sys: &'a str,
+        dry_run: bool,
+    ) -> BoxFuture<'a, Result<SignalServiceResponse>> {
+        Box::pin(async move {
+            self.signal_service_checked_with_vars(sig, sub_sys, dry_run, HashMap::new())
+                .await
+        })
+    }
+
+    fn signal_service_checked_with_vars<'a>(
+        &'a self,
+        sig: u64,
+        sub_sys: &'a str,
+        dry_run: bool,
+        vars: HashMap<String, String>,
+    ) -> BoxFuture<'a, Result<SignalServiceResponse>> {
+        Box::pin(async move {
+            let mut vars = vars;
+
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    vars.insert(PEER_RESTSIGNAL.to_string(), sig.to_string());
+                    vars.insert(PEER_RESTSUB_SYS.to_string(), sub_sys.to_string());
+                    vars.insert(PEER_RESTDRY_RUN.to_string(), dry_run.to_string());
+                    let mut request = Request::new(SignalServiceRequest {
+                        vars: Some(Mss { value: vars }),
+                    });
+                    set_tonic_mutation_body_digest(&mut request)?;
+
+                    let response = client.signal_service(request).await?.into_inner();
+                    if !response.success {
+                        if let Some(msg) = response.error_info {
+                            return Err(Error::other(msg));
+                        }
+                        return Err(peer_failure_without_details("signal_service", None));
+                    }
+                    validate_signal_service_protocol(sig, sub_sys, response.protocol_version)?;
+                    Ok(response)
+                }
+                .await,
+            )
+            .await
+        })
+    }
+
+    fn scanner_activity_request_with_protocol(
         &self,
         acknowledge_instance_id: String,
         acknowledge_dirty_usage_generation: u64,
         protocol_version: u32,
-    ) -> Result<ScannerPeerActivity> {
-        self.finalize_result(
-            async {
-                let challenge = Uuid::new_v4();
-                let mut client = self
-                    .get_client()
-                    .await?
-                    .max_decoding_message_size(SCANNER_ACTIVITY_MAX_MESSAGE_SIZE)
-                    .max_encoding_message_size(SCANNER_ACTIVITY_MAX_MESSAGE_SIZE);
-                let mut request = Request::new(ScannerActivityRequest {
-                    challenge: challenge.as_bytes().to_vec().into(),
-                    protocol_version,
-                    acknowledge_instance_id,
-                    acknowledge_dirty_usage_generation,
-                });
-                let canonical = rustfs_protos::canonical_scanner_activity_request_body(request.get_ref())
-                    .map_err(|_| Error::other("scanner activity request is too large to authenticate"))?;
-                set_tonic_canonical_body_digest(&mut request, &canonical)?;
-                let response = client.scanner_activity(request).await?.into_inner();
-                decode_scanner_activity(response, challenge.as_bytes())
-            }
-            .await,
-        )
-        .await
+    ) -> BoxFuture<'_, Result<ScannerPeerActivity>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let challenge = Uuid::new_v4();
+                    let mut client = self
+                        .get_client()
+                        .await?
+                        .max_decoding_message_size(SCANNER_ACTIVITY_MAX_MESSAGE_SIZE)
+                        .max_encoding_message_size(SCANNER_ACTIVITY_MAX_MESSAGE_SIZE);
+                    let mut request = Request::new(ScannerActivityRequest {
+                        challenge: challenge.as_bytes().to_vec().into(),
+                        protocol_version,
+                        acknowledge_instance_id,
+                        acknowledge_dirty_usage_generation,
+                    });
+                    let canonical = rustfs_protos::canonical_scanner_activity_request_body(request.get_ref())
+                        .map_err(|_| Error::other("scanner activity request is too large to authenticate"))?;
+                    set_tonic_canonical_body_digest(&mut request, &canonical)?;
+                    let response = client.scanner_activity(request).await?.into_inner();
+                    decode_scanner_activity(response, challenge.as_bytes())
+                }
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn scanner_activity(&self) -> Result<ScannerPeerActivity> {
-        let result = self
-            .scanner_activity_request_with_protocol(String::new(), 0, SCANNER_ACTIVITY_PROTOCOL_VERSION)
-            .await;
-        if result.as_ref().err().is_some_and(scanner_activity_protocol_unsupported) {
-            let previous = self
-                .scanner_activity_request_with_protocol(String::new(), 0, SCANNER_ACTIVITY_V7_PROTOCOL_VERSION)
+    pub fn scanner_activity(&self) -> BoxFuture<'_, Result<ScannerPeerActivity>> {
+        Box::pin(async move {
+            let result = self
+                .scanner_activity_request_with_protocol(String::new(), 0, SCANNER_ACTIVITY_PROTOCOL_VERSION)
                 .await;
-            if previous.as_ref().err().is_some_and(scanner_activity_protocol_unsupported) {
-                self.scanner_activity_request_with_protocol(String::new(), 0, SCANNER_ACTIVITY_V6_PROTOCOL_VERSION)
-                    .await
+            if result.as_ref().err().is_some_and(scanner_activity_protocol_unsupported) {
+                let previous = self
+                    .scanner_activity_request_with_protocol(String::new(), 0, SCANNER_ACTIVITY_V7_PROTOCOL_VERSION)
+                    .await;
+                if previous.as_ref().err().is_some_and(scanner_activity_protocol_unsupported) {
+                    self.scanner_activity_request_with_protocol(String::new(), 0, SCANNER_ACTIVITY_V6_PROTOCOL_VERSION)
+                        .await
+                } else {
+                    previous
+                }
             } else {
-                previous
+                result
             }
-        } else {
-            result
-        }
+        })
     }
 
-    pub async fn scanner_dirty_usage_snapshot(&self) -> Result<ScannerPeerDirtyUsageSnapshot> {
-        self.finalize_result(
-            async {
-                let challenge = Uuid::new_v4();
-                let mut client = self
-                    .get_client()
-                    .await?
-                    .max_decoding_message_size(SCANNER_DIRTY_USAGE_SNAPSHOT_RPC_MAX_MESSAGE_SIZE)
-                    .max_encoding_message_size(SCANNER_DIRTY_USAGE_SNAPSHOT_RPC_MAX_MESSAGE_SIZE);
-                let mut request = Request::new(ScannerDirtyUsageSnapshotRequest {
-                    challenge: challenge.as_bytes().to_vec().into(),
-                    protocol_version: SCANNER_DIRTY_USAGE_SNAPSHOT_PROTOCOL_VERSION,
-                });
-                let canonical = rustfs_protos::canonical_scanner_dirty_usage_snapshot_request_body(request.get_ref())
-                    .map_err(|_| Error::other("scanner dirty usage snapshot request is too large to authenticate"))?;
-                set_tonic_canonical_body_digest(&mut request, &canonical)?;
-                let response = client.scanner_dirty_usage_snapshot(request).await?.into_inner();
-                decode_scanner_dirty_usage_snapshot(response, challenge.as_bytes())
-            }
-            .await,
-        )
-        .await
+    pub fn scanner_dirty_usage_snapshot(&self) -> BoxFuture<'_, Result<ScannerPeerDirtyUsageSnapshot>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let challenge = Uuid::new_v4();
+                    let mut client = self
+                        .get_client()
+                        .await?
+                        .max_decoding_message_size(SCANNER_DIRTY_USAGE_SNAPSHOT_RPC_MAX_MESSAGE_SIZE)
+                        .max_encoding_message_size(SCANNER_DIRTY_USAGE_SNAPSHOT_RPC_MAX_MESSAGE_SIZE);
+                    let mut request = Request::new(ScannerDirtyUsageSnapshotRequest {
+                        challenge: challenge.as_bytes().to_vec().into(),
+                        protocol_version: SCANNER_DIRTY_USAGE_SNAPSHOT_PROTOCOL_VERSION,
+                    });
+                    let canonical = rustfs_protos::canonical_scanner_dirty_usage_snapshot_request_body(request.get_ref())
+                        .map_err(|_| Error::other("scanner dirty usage snapshot request is too large to authenticate"))?;
+                    set_tonic_canonical_body_digest(&mut request, &canonical)?;
+                    let response = client.scanner_dirty_usage_snapshot(request).await?.into_inner();
+                    decode_scanner_dirty_usage_snapshot(response, challenge.as_bytes())
+                }
+                .await,
+            )
+            .await
+        })
     }
 
     /// Probe only: scoped ACK production requires a durable per-bucket proof.
-    pub async fn scanner_scoped_dirty_usage_capability(
+    pub fn scanner_scoped_dirty_usage_capability(
         &self,
         owner_id: String,
         instance_id: String,
         entries: Vec<ScannerScopedDirtyUsageAckEntry>,
-    ) -> Result<bool> {
-        use rustfs_protos::scoped_dirty_usage::*;
-        let payloads = scanner_scoped_dirty_usage_ack_payloads(owner_id, instance_id, true, entries)?;
-        self.finalize_result(
-            async {
+    ) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            use rustfs_protos::scoped_dirty_usage::*;
+            let payloads = scanner_scoped_dirty_usage_ack_payloads(owner_id, instance_id, true, entries)?;
+            self.finalize_result(
+                async {
+                    let mut client = super::client::scanner_control_time_out_client(
+                        &self.grid_host,
+                        TonicInterceptor::Signature(gen_tonic_signature_interceptor()),
+                    )
+                    .await?;
+                    for payload in payloads {
+                        let canonical =
+                            canonical_scoped_dirty_usage_request(&payload).map_err(|err| Error::other(err.to_string()))?;
+                        let mut request = Request::new(payload.clone());
+                        set_tonic_canonical_body_digest(&mut request, &canonical)?;
+                        let response = client.scanner_scoped_dirty_usage_ack(request).await?.into_inner();
+                        let body = canonical_scoped_dirty_usage_response(&canonical, &response)
+                            .map_err(|_| Error::other("scoped dirty usage capability response is too large"))?;
+                        verify_tonic_rpc_response_proof(&body, response.response_proof.as_ref())?;
+                        if !scanner_scoped_dirty_usage_ack_response_matches(&payload, &response) {
+                            return Err(Error::other("scoped dirty usage capability response does not match request"));
+                        }
+                        if !response.supported {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                .await,
+            )
+            .await
+        })
+    }
+
+    /// Independently negotiated bucket watches; an old peer returns an error
+    /// and callers retain the global-generation fallback for that bucket.
+    pub fn scanner_usage_watch(
+        &self,
+        owner_id: Uuid,
+        entries: Vec<crate::runtime::usage_watch::ScannerUsageWatchRequest>,
+    ) -> BoxFuture<'_, Result<Vec<crate::runtime::usage_watch::ScannerUsageWatchObservation>>> {
+        Box::pin(async move {
+            let mut entries = entries;
+
+            use crate::runtime::usage_watch::{
+                SCANNER_USAGE_WATCH_COVERAGE_VERSION, SCANNER_USAGE_WATCH_LEASE_MS, ScannerUsageWatchKnown,
+                ScannerUsageWatchObservation,
+            };
+            use rustfs_protos::proto_gen::node_service::{ScannerUsageWatchEntry, ScannerUsageWatchRequest};
+            use rustfs_protos::usage_watch::*;
+            entries.sort_by(|left, right| left.bucket.cmp(&right.bucket));
+            if owner_id.is_nil() || entries.windows(2).any(|pair| pair[0].bucket == pair[1].bucket) {
+                return Err(Error::other("usage watch request contains duplicate buckets or an invalid owner"));
+            }
+            // Local queue pressure is not a network failure. Keep admission errors
+            // outside finalize_result so they cannot mark a healthy peer offline.
+            let _send_permit = self.acquire_usage_watch_send_permit().await?;
+            self.finalize_result(
+                async {
+                    let mut client = super::client::scanner_control_time_out_client(
+                        &self.grid_host,
+                        TonicInterceptor::Signature(gen_tonic_signature_interceptor()),
+                    )
+                    .await?;
+                    let mut observations = Vec::with_capacity(entries.len());
+                    for batch in entries.chunks(USAGE_WATCH_MAX_ENTRIES) {
+                        let payload = ScannerUsageWatchRequest {
+                            challenge: Uuid::new_v4().as_bytes().to_vec().into(),
+                            protocol_version: USAGE_WATCH_PROTOCOL_VERSION,
+                            owner_id: owner_id.to_string(),
+                            entries: batch
+                                .iter()
+                                .map(|entry| ScannerUsageWatchEntry {
+                                    bucket: entry.bucket.clone(),
+                                    bucket_incarnation: entry.bucket_incarnation.as_bytes().to_vec().into(),
+                                    watch_id: entry.watch_id.map_or_else(Bytes::new, |id| id.as_bytes().to_vec().into()),
+                                    release: entry.release,
+                                    session_id: entry.session_id.map_or_else(Bytes::new, |id| id.as_bytes().to_vec().into()),
+                                })
+                                .collect(),
+                        };
+                        let canonical =
+                            canonical_usage_watch_request(&payload).map_err(|error| Error::other(error.to_string()))?;
+                        let mut request = Request::new(payload.clone());
+                        set_tonic_canonical_body_digest(&mut request, &canonical)?;
+                        let started = std::time::Instant::now();
+                        let response = timeout(SCANNER_SCOPED_DIRTY_USAGE_STAGE_TIMEOUT, client.scanner_usage_watch(request))
+                            .await
+                            .map_err(|_| Error::other("usage watch request timed out"))??
+                            .into_inner();
+                        let budget_used = u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX)
+                            .saturating_add(250);
+                        validate_scanner_usage_watch_response(&payload, &response)?;
+                        let session = Uuid::from_slice(response.session_id.as_ref())
+                            .map_err(|_| Error::other("invalid usage watch session"))?;
+                        if response.protocol_version != USAGE_WATCH_PROTOCOL_VERSION
+                            || response.owner_id != payload.owner_id
+                            || session.is_nil()
+                            || response.entries.len() != payload.entries.len()
+                        {
+                            return Err(Error::other("usage watch response does not match request"));
+                        }
+                        for (requested, entry) in batch.iter().zip(response.entries) {
+                            if entry.bucket != requested.bucket {
+                                return Err(Error::other("usage watch response bucket order differs"));
+                            }
+                            let known = if entry.known {
+                                let token = Uuid::from_slice(entry.watch_id.as_ref())
+                                    .map_err(|_| Error::other("invalid usage watch token"))?;
+                                if token.is_nil()
+                                    || entry.bucket_incarnation.as_ref() != requested.bucket_incarnation.as_bytes()
+                                    || requested.watch_id.is_some_and(|expected| expected != token)
+                                    || entry.revision == 0
+                                    || entry.revision == u64::MAX
+                                    || entry.inflight == u64::MAX
+                                    || entry.coverage_version != SCANNER_USAGE_WATCH_COVERAGE_VERSION
+                                    || entry.coverage_epoch == 0
+                                    || entry.lease_remaining_ms == 0
+                                    || entry.lease_remaining_ms > SCANNER_USAGE_WATCH_LEASE_MS
+                                {
+                                    return Err(Error::other("usage watch response contains an invalid proof"));
+                                }
+                                let lease_remaining_ms = entry.lease_remaining_ms.saturating_sub(budget_used);
+                                (lease_remaining_ms != 0).then_some(ScannerUsageWatchKnown {
+                                    owner_id,
+                                    session_id: session,
+                                    watch_id: token,
+                                    bucket_incarnation: requested.bucket_incarnation,
+                                    revision: entry.revision,
+                                    inflight: entry.inflight,
+                                    coverage_version: entry.coverage_version,
+                                    coverage_epoch: entry.coverage_epoch,
+                                    lease_remaining_ms,
+                                })
+                            } else {
+                                if !entry.watch_id.is_empty()
+                                    || !entry.bucket_incarnation.is_empty()
+                                    || entry.revision != 0
+                                    || entry.inflight != 0
+                                    || entry.coverage_version != 0
+                                    || entry.coverage_epoch != 0
+                                    || entry.lease_remaining_ms != 0
+                                {
+                                    return Err(Error::other("Unknown usage watch entry contains proof fields"));
+                                }
+                                None
+                            };
+                            observations.push(ScannerUsageWatchObservation {
+                                bucket: entry.bucket,
+                                known,
+                            });
+                        }
+                    }
+                    Ok(observations)
+                }
+                .await,
+            )
+            .await
+        })
+    }
+
+    pub fn acknowledge_scanner_scoped_dirty_usage(
+        &self,
+        owner_id: String,
+        instance_id: String,
+        entries: Vec<ScannerScopedDirtyUsageAckEntry>,
+    ) -> BoxFuture<'_, Result<ScannerPeerActivity>> {
+        Box::pin(async move {
+            use rustfs_protos::scoped_dirty_usage::*;
+            let expected_generation = entries.iter().map(|entry| entry.generation).max().unwrap_or(0);
+            let payloads = scanner_scoped_dirty_usage_ack_payloads(owner_id, instance_id.clone(), false, entries)?;
+            let ack_attempt = async {
                 let mut client = super::client::scanner_control_time_out_client(
                     &self.grid_host,
                     TonicInterceptor::Signature(gen_tonic_signature_interceptor()),
@@ -2618,291 +2974,144 @@ impl PeerRestClient {
                     set_tonic_canonical_body_digest(&mut request, &canonical)?;
                     let response = client.scanner_scoped_dirty_usage_ack(request).await?.into_inner();
                     let body = canonical_scoped_dirty_usage_response(&canonical, &response)
-                        .map_err(|_| Error::other("scoped dirty usage capability response is too large"))?;
+                        .map_err(|_| Error::other("scoped dirty usage acknowledgement response is too large"))?;
                     verify_tonic_rpc_response_proof(&body, response.response_proof.as_ref())?;
-                    if !scanner_scoped_dirty_usage_ack_response_matches(&payload, &response) {
-                        return Err(Error::other("scoped dirty usage capability response does not match request"));
-                    }
-                    if !response.supported {
-                        return Ok(false);
+                    if !scanner_scoped_dirty_usage_ack_response_matches(&payload, &response) || !response.supported {
+                        return Err(Error::other("scoped dirty usage acknowledgement response does not match request"));
                     }
                 }
-                Ok(true)
-            }
-            .await,
-        )
-        .await
-    }
-
-    /// Independently negotiated bucket watches; an old peer returns an error
-    /// and callers retain the global-generation fallback for that bucket.
-    pub async fn scanner_usage_watch(
-        &self,
-        owner_id: Uuid,
-        mut entries: Vec<crate::runtime::usage_watch::ScannerUsageWatchRequest>,
-    ) -> Result<Vec<crate::runtime::usage_watch::ScannerUsageWatchObservation>> {
-        use crate::runtime::usage_watch::{
-            SCANNER_USAGE_WATCH_COVERAGE_VERSION, SCANNER_USAGE_WATCH_LEASE_MS, ScannerUsageWatchKnown,
-            ScannerUsageWatchObservation,
-        };
-        use rustfs_protos::proto_gen::node_service::{ScannerUsageWatchEntry, ScannerUsageWatchRequest};
-        use rustfs_protos::usage_watch::*;
-        entries.sort_by(|left, right| left.bucket.cmp(&right.bucket));
-        if owner_id.is_nil() || entries.windows(2).any(|pair| pair[0].bucket == pair[1].bucket) {
-            return Err(Error::other("usage watch request contains duplicate buckets or an invalid owner"));
-        }
-        // Local queue pressure is not a network failure. Keep admission errors
-        // outside finalize_result so they cannot mark a healthy peer offline.
-        let _send_permit = self.acquire_usage_watch_send_permit().await?;
-        self.finalize_result(
-            async {
-                let mut client = super::client::scanner_control_time_out_client(
-                    &self.grid_host,
-                    TonicInterceptor::Signature(gen_tonic_signature_interceptor()),
-                )
-                .await?;
-                let mut observations = Vec::with_capacity(entries.len());
-                for batch in entries.chunks(USAGE_WATCH_MAX_ENTRIES) {
-                    let payload = ScannerUsageWatchRequest {
-                        challenge: Uuid::new_v4().as_bytes().to_vec().into(),
-                        protocol_version: USAGE_WATCH_PROTOCOL_VERSION,
-                        owner_id: owner_id.to_string(),
-                        entries: batch
-                            .iter()
-                            .map(|entry| ScannerUsageWatchEntry {
-                                bucket: entry.bucket.clone(),
-                                bucket_incarnation: entry.bucket_incarnation.as_bytes().to_vec().into(),
-                                watch_id: entry.watch_id.map_or_else(Bytes::new, |id| id.as_bytes().to_vec().into()),
-                                release: entry.release,
-                                session_id: entry.session_id.map_or_else(Bytes::new, |id| id.as_bytes().to_vec().into()),
-                            })
-                            .collect(),
-                    };
-                    let canonical = canonical_usage_watch_request(&payload).map_err(|error| Error::other(error.to_string()))?;
-                    let mut request = Request::new(payload.clone());
-                    set_tonic_canonical_body_digest(&mut request, &canonical)?;
-                    let started = std::time::Instant::now();
-                    let response = timeout(SCANNER_SCOPED_DIRTY_USAGE_STAGE_TIMEOUT, client.scanner_usage_watch(request))
-                        .await
-                        .map_err(|_| Error::other("usage watch request timed out"))??
-                        .into_inner();
-                    let budget_used = u64::try_from(started.elapsed().as_millis())
-                        .unwrap_or(u64::MAX)
-                        .saturating_add(250);
-                    validate_scanner_usage_watch_response(&payload, &response)?;
-                    let session = Uuid::from_slice(response.session_id.as_ref())
-                        .map_err(|_| Error::other("invalid usage watch session"))?;
-                    if response.protocol_version != USAGE_WATCH_PROTOCOL_VERSION
-                        || response.owner_id != payload.owner_id
-                        || session.is_nil()
-                        || response.entries.len() != payload.entries.len()
-                    {
-                        return Err(Error::other("usage watch response does not match request"));
-                    }
-                    for (requested, entry) in batch.iter().zip(response.entries) {
-                        if entry.bucket != requested.bucket {
-                            return Err(Error::other("usage watch response bucket order differs"));
-                        }
-                        let known = if entry.known {
-                            let token = Uuid::from_slice(entry.watch_id.as_ref())
-                                .map_err(|_| Error::other("invalid usage watch token"))?;
-                            if token.is_nil()
-                                || entry.bucket_incarnation.as_ref() != requested.bucket_incarnation.as_bytes()
-                                || requested.watch_id.is_some_and(|expected| expected != token)
-                                || entry.revision == 0
-                                || entry.revision == u64::MAX
-                                || entry.inflight == u64::MAX
-                                || entry.coverage_version != SCANNER_USAGE_WATCH_COVERAGE_VERSION
-                                || entry.coverage_epoch == 0
-                                || entry.lease_remaining_ms == 0
-                                || entry.lease_remaining_ms > SCANNER_USAGE_WATCH_LEASE_MS
-                            {
-                                return Err(Error::other("usage watch response contains an invalid proof"));
-                            }
-                            let lease_remaining_ms = entry.lease_remaining_ms.saturating_sub(budget_used);
-                            (lease_remaining_ms != 0).then_some(ScannerUsageWatchKnown {
-                                owner_id,
-                                session_id: session,
-                                watch_id: token,
-                                bucket_incarnation: requested.bucket_incarnation,
-                                revision: entry.revision,
-                                inflight: entry.inflight,
-                                coverage_version: entry.coverage_version,
-                                coverage_epoch: entry.coverage_epoch,
-                                lease_remaining_ms,
-                            })
-                        } else {
-                            if !entry.watch_id.is_empty()
-                                || !entry.bucket_incarnation.is_empty()
-                                || entry.revision != 0
-                                || entry.inflight != 0
-                                || entry.coverage_version != 0
-                                || entry.coverage_epoch != 0
-                                || entry.lease_remaining_ms != 0
-                            {
-                                return Err(Error::other("Unknown usage watch entry contains proof fields"));
-                            }
-                            None
-                        };
-                        observations.push(ScannerUsageWatchObservation {
-                            bucket: entry.bucket,
-                            known,
-                        });
-                    }
-                }
-                Ok(observations)
-            }
-            .await,
-        )
-        .await
-    }
-
-    pub async fn acknowledge_scanner_scoped_dirty_usage(
-        &self,
-        owner_id: String,
-        instance_id: String,
-        entries: Vec<ScannerScopedDirtyUsageAckEntry>,
-    ) -> Result<ScannerPeerActivity> {
-        use rustfs_protos::scoped_dirty_usage::*;
-        let expected_generation = entries.iter().map(|entry| entry.generation).max().unwrap_or(0);
-        let payloads = scanner_scoped_dirty_usage_ack_payloads(owner_id, instance_id.clone(), false, entries)?;
-        let ack_attempt = async {
-            let mut client = super::client::scanner_control_time_out_client(
-                &self.grid_host,
-                TonicInterceptor::Signature(gen_tonic_signature_interceptor()),
-            )
-            .await?;
-            for payload in payloads {
-                let canonical = canonical_scoped_dirty_usage_request(&payload).map_err(|err| Error::other(err.to_string()))?;
-                let mut request = Request::new(payload.clone());
-                set_tonic_canonical_body_digest(&mut request, &canonical)?;
-                let response = client.scanner_scoped_dirty_usage_ack(request).await?.into_inner();
-                let body = canonical_scoped_dirty_usage_response(&canonical, &response)
-                    .map_err(|_| Error::other("scoped dirty usage acknowledgement response is too large"))?;
-                verify_tonic_rpc_response_proof(&body, response.response_proof.as_ref())?;
-                if !scanner_scoped_dirty_usage_ack_response_matches(&payload, &response) || !response.supported {
-                    return Err(Error::other("scoped dirty usage acknowledgement response does not match request"));
-                }
-            }
-            Ok(())
-        };
-        let result = match timeout(SCANNER_SCOPED_DIRTY_USAGE_STAGE_TIMEOUT, ack_attempt).await {
-            Ok(result) => self.finalize_result(result).await,
-            Err(_) => {
-                self.prepare_retry_with_timeout(SCANNER_SCOPED_DIRTY_USAGE_STAGE_TIMEOUT)
-                    .await;
-                Err(Error::other("scoped dirty usage acknowledgement deadline elapsed"))
-            }
-        };
-
-        match result {
-            Ok(()) => {
-                let activity = self.scanner_scoped_dirty_usage_activity_confirmation().await?;
-                if activity.instance_id == instance_id {
-                    Ok(activity)
-                } else {
-                    Err(Error::other(
-                        "scoped dirty usage acknowledgement peer restarted before activity confirmation",
-                    ))
-                }
-            }
-            Err(err) => {
-                if Self::is_network_like_error(&err) {
+                Ok(())
+            };
+            let result = match timeout(SCANNER_SCOPED_DIRTY_USAGE_STAGE_TIMEOUT, ack_attempt).await {
+                Ok(result) => self.finalize_result(result).await,
+                Err(_) => {
                     self.prepare_retry_with_timeout(SCANNER_SCOPED_DIRTY_USAGE_STAGE_TIMEOUT)
                         .await;
+                    Err(Error::other("scoped dirty usage acknowledgement deadline elapsed"))
                 }
-                match self.scanner_scoped_dirty_usage_activity_confirmation().await {
-                    Ok(activity) if scanner_scoped_dirty_usage_ack_reconciled(&activity, &instance_id, expected_generation) => {
+            };
+
+            match result {
+                Ok(()) => {
+                    let activity = self.scanner_scoped_dirty_usage_activity_confirmation().await?;
+                    if activity.instance_id == instance_id {
                         Ok(activity)
+                    } else {
+                        Err(Error::other(
+                            "scoped dirty usage acknowledgement peer restarted before activity confirmation",
+                        ))
                     }
-                    _ => Err(err),
+                }
+                Err(err) => {
+                    if Self::is_network_like_error(&err) {
+                        self.prepare_retry_with_timeout(SCANNER_SCOPED_DIRTY_USAGE_STAGE_TIMEOUT)
+                            .await;
+                    }
+                    match self.scanner_scoped_dirty_usage_activity_confirmation().await {
+                        Ok(activity)
+                            if scanner_scoped_dirty_usage_ack_reconciled(&activity, &instance_id, expected_generation) =>
+                        {
+                            Ok(activity)
+                        }
+                        _ => Err(err),
+                    }
                 }
             }
-        }
+        })
     }
 
-    async fn scanner_scoped_dirty_usage_activity_confirmation(&self) -> Result<ScannerPeerActivity> {
-        timeout(SCANNER_SCOPED_DIRTY_USAGE_STAGE_TIMEOUT, self.scanner_activity())
-            .await
-            .map_err(|_| Error::other("scoped dirty usage activity confirmation timed out"))?
+    fn scanner_scoped_dirty_usage_activity_confirmation(&self) -> BoxFuture<'_, Result<ScannerPeerActivity>> {
+        Box::pin(async move {
+            timeout(SCANNER_SCOPED_DIRTY_USAGE_STAGE_TIMEOUT, self.scanner_activity())
+                .await
+                .map_err(|_| Error::other("scoped dirty usage activity confirmation timed out"))?
+        })
     }
 
-    pub async fn acknowledge_scanner_dirty_usage(&self, instance_id: String, generation: u64) -> Result<ScannerPeerActivity> {
-        let result = self
-            .scanner_activity_request_with_protocol(instance_id.clone(), generation, SCANNER_ACTIVITY_PROTOCOL_VERSION)
-            .await;
-        if result.as_ref().err().is_some_and(scanner_activity_protocol_unsupported) {
-            let previous = self
-                .scanner_activity_request_with_protocol(instance_id.clone(), generation, SCANNER_ACTIVITY_V7_PROTOCOL_VERSION)
+    pub fn acknowledge_scanner_dirty_usage(
+        &self,
+        instance_id: String,
+        generation: u64,
+    ) -> BoxFuture<'_, Result<ScannerPeerActivity>> {
+        Box::pin(async move {
+            let result = self
+                .scanner_activity_request_with_protocol(instance_id.clone(), generation, SCANNER_ACTIVITY_PROTOCOL_VERSION)
                 .await;
-            if previous.as_ref().err().is_some_and(scanner_activity_protocol_unsupported) {
-                self.scanner_activity_request_with_protocol(instance_id, generation, SCANNER_ACTIVITY_V6_PROTOCOL_VERSION)
-                    .await
+            if result.as_ref().err().is_some_and(scanner_activity_protocol_unsupported) {
+                let previous = self
+                    .scanner_activity_request_with_protocol(instance_id.clone(), generation, SCANNER_ACTIVITY_V7_PROTOCOL_VERSION)
+                    .await;
+                if previous.as_ref().err().is_some_and(scanner_activity_protocol_unsupported) {
+                    self.scanner_activity_request_with_protocol(instance_id, generation, SCANNER_ACTIVITY_V6_PROTOCOL_VERSION)
+                        .await
+                } else {
+                    previous
+                }
             } else {
-                previous
+                result
             }
-        } else {
-            result
-        }
+        })
     }
 
     /// Acquire a bounded, storage-owned read admission on the peer that
     /// produced the final activity generation. Older peers do not implement
     /// the lease form and are rejected rather than downgraded.
-    pub async fn acquire_scanner_publication_lease(
-        &self,
-        expected_session_id: &str,
+    pub fn acquire_scanner_publication_lease<'a>(
+        &'a self,
+        expected_session_id: &'a str,
         expected_generation: u64,
         observational_only: bool,
-    ) -> Result<ScannerPublicationLease> {
-        let request_started = std::time::Instant::now();
-        self.finalize_result(
-            async {
-                let challenge = Uuid::new_v4();
-                let mut client = self
-                    .get_client()
-                    .await?
-                    .max_decoding_message_size(SCANNER_ACTIVITY_MAX_MESSAGE_SIZE)
-                    .max_encoding_message_size(SCANNER_ACTIVITY_MAX_MESSAGE_SIZE);
-                let mut request = Request::new(ScannerPublicationLeaseRequest {
-                    challenge: challenge.as_bytes().to_vec().into(),
-                    expected_movement_generation: expected_generation,
-                    ttl_ms: crate::store::SCANNER_PUBLICATION_LEASE_TTL_MS,
-                    expected_session_id: expected_session_id.to_string(),
-                    token: Bytes::new(),
-                    observational_only,
-                });
-                let canonical = rustfs_protos::canonical_scanner_publication_lease_request_body(request.get_ref())
-                    .map_err(|_| Error::other("scanner publication lease request is too large to authenticate"))?;
-                set_tonic_canonical_body_digest(&mut request, &canonical)?;
-                let response = client.acquire_scanner_publication_lease(request).await?.into_inner();
-                let response_body =
-                    rustfs_protos::canonical_scanner_publication_lease_response_body(challenge.as_bytes(), &response)
-                        .map_err(|_| Error::other("scanner publication lease response is too large to authenticate"))?;
-                verify_tonic_rpc_response_proof(&response_body, &response.response_proof)
-                    .map_err(|_| Error::other("peer returned an invalid scanner publication lease proof"))?;
-                let (token, owner_id) = validate_scanner_publication_lease_response_fields(
-                    &response,
-                    expected_session_id,
-                    expected_generation,
-                    observational_only,
-                )?;
-                Ok(ScannerPublicationLease {
-                    token,
-                    movement_generation: response.movement_generation,
-                    observational_only,
-                    owner_id,
-                    session_id: response.session_id,
-                    expires_at: scanner_publication_lease_deadline(
-                        request_started,
-                        std::time::Instant::now(),
-                        response.lease_ttl_ms,
-                    )?,
-                })
-            }
-            .await,
-        )
-        .await
+    ) -> BoxFuture<'a, Result<ScannerPublicationLease>> {
+        Box::pin(async move {
+            let request_started = std::time::Instant::now();
+            self.finalize_result(
+                async {
+                    let challenge = Uuid::new_v4();
+                    let mut client = self
+                        .get_client()
+                        .await?
+                        .max_decoding_message_size(SCANNER_ACTIVITY_MAX_MESSAGE_SIZE)
+                        .max_encoding_message_size(SCANNER_ACTIVITY_MAX_MESSAGE_SIZE);
+                    let mut request = Request::new(ScannerPublicationLeaseRequest {
+                        challenge: challenge.as_bytes().to_vec().into(),
+                        expected_movement_generation: expected_generation,
+                        ttl_ms: crate::store::SCANNER_PUBLICATION_LEASE_TTL_MS,
+                        expected_session_id: expected_session_id.to_string(),
+                        token: Bytes::new(),
+                        observational_only,
+                    });
+                    let canonical = rustfs_protos::canonical_scanner_publication_lease_request_body(request.get_ref())
+                        .map_err(|_| Error::other("scanner publication lease request is too large to authenticate"))?;
+                    set_tonic_canonical_body_digest(&mut request, &canonical)?;
+                    let response = client.acquire_scanner_publication_lease(request).await?.into_inner();
+                    let response_body =
+                        rustfs_protos::canonical_scanner_publication_lease_response_body(challenge.as_bytes(), &response)
+                            .map_err(|_| Error::other("scanner publication lease response is too large to authenticate"))?;
+                    verify_tonic_rpc_response_proof(&response_body, &response.response_proof)
+                        .map_err(|_| Error::other("peer returned an invalid scanner publication lease proof"))?;
+                    let (token, owner_id) = validate_scanner_publication_lease_response_fields(
+                        &response,
+                        expected_session_id,
+                        expected_generation,
+                        observational_only,
+                    )?;
+                    Ok(ScannerPublicationLease {
+                        token,
+                        movement_generation: response.movement_generation,
+                        observational_only,
+                        owner_id,
+                        session_id: response.session_id,
+                        expires_at: scanner_publication_lease_deadline(
+                            request_started,
+                            std::time::Instant::now(),
+                            response.lease_ttl_ms,
+                        )?,
+                    })
+                }
+                .await,
+            )
+            .await
+        })
     }
 
     /// Revalidate the exact token immediately before the coordinator commits
@@ -2910,323 +3119,353 @@ impl PeerRestClient {
     /// guard in its token table; a restart drops that table and changes the
     /// activity session, so this proof fails closed instead of accepting an
     /// ABA generation value.
-    pub async fn validate_scanner_publication_lease(&self, lease: &ScannerPublicationLease) -> Result<()> {
-        self.finalize_result(
-            async {
-                let challenge = Uuid::new_v4();
-                let mut client = self
-                    .get_client()
-                    .await?
-                    .max_decoding_message_size(SCANNER_ACTIVITY_MAX_MESSAGE_SIZE)
-                    .max_encoding_message_size(SCANNER_ACTIVITY_MAX_MESSAGE_SIZE);
-                let mut request = Request::new(ScannerPublicationLeaseRequest {
-                    challenge: challenge.as_bytes().to_vec().into(),
-                    expected_movement_generation: lease.movement_generation,
-                    ttl_ms: crate::store::SCANNER_PUBLICATION_LEASE_TTL_MS,
-                    expected_session_id: lease.session_id.clone(),
-                    token: lease.token.as_bytes().to_vec().into(),
-                    observational_only: lease.observational_only,
-                });
-                let canonical = rustfs_protos::canonical_scanner_publication_lease_request_body(request.get_ref())
-                    .map_err(|_| Error::other("scanner publication lease validation request is too large to authenticate"))?;
-                set_tonic_canonical_body_digest(&mut request, &canonical)?;
-                let response = client.acquire_scanner_publication_lease(request).await?.into_inner();
-                let response_body =
-                    rustfs_protos::canonical_scanner_publication_lease_response_body(challenge.as_bytes(), &response).map_err(
-                        |_| Error::other("scanner publication lease validation response is too large to authenticate"),
+    pub fn validate_scanner_publication_lease<'a>(&'a self, lease: &'a ScannerPublicationLease) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let challenge = Uuid::new_v4();
+                    let mut client = self
+                        .get_client()
+                        .await?
+                        .max_decoding_message_size(SCANNER_ACTIVITY_MAX_MESSAGE_SIZE)
+                        .max_encoding_message_size(SCANNER_ACTIVITY_MAX_MESSAGE_SIZE);
+                    let mut request = Request::new(ScannerPublicationLeaseRequest {
+                        challenge: challenge.as_bytes().to_vec().into(),
+                        expected_movement_generation: lease.movement_generation,
+                        ttl_ms: crate::store::SCANNER_PUBLICATION_LEASE_TTL_MS,
+                        expected_session_id: lease.session_id.clone(),
+                        token: lease.token.as_bytes().to_vec().into(),
+                        observational_only: lease.observational_only,
+                    });
+                    let canonical = rustfs_protos::canonical_scanner_publication_lease_request_body(request.get_ref())
+                        .map_err(|_| Error::other("scanner publication lease validation request is too large to authenticate"))?;
+                    set_tonic_canonical_body_digest(&mut request, &canonical)?;
+                    let response = client.acquire_scanner_publication_lease(request).await?.into_inner();
+                    let response_body =
+                        rustfs_protos::canonical_scanner_publication_lease_response_body(challenge.as_bytes(), &response)
+                            .map_err(|_| {
+                                Error::other("scanner publication lease validation response is too large to authenticate")
+                            })?;
+                    verify_tonic_rpc_response_proof(&response_body, &response.response_proof)
+                        .map_err(|_| Error::other("peer returned an invalid scanner publication lease validation proof"))?;
+                    let (token, owner_id) = validate_scanner_publication_lease_response_fields(
+                        &response,
+                        &lease.session_id,
+                        lease.movement_generation,
+                        lease.observational_only,
                     )?;
-                verify_tonic_rpc_response_proof(&response_body, &response.response_proof)
-                    .map_err(|_| Error::other("peer returned an invalid scanner publication lease validation proof"))?;
-                let (token, owner_id) = validate_scanner_publication_lease_response_fields(
-                    &response,
-                    &lease.session_id,
-                    lease.movement_generation,
-                    lease.observational_only,
-                )?;
-                if token != lease.token {
-                    return Err(Error::other("peer returned a different scanner publication lease token"));
-                }
-                if owner_id != lease.owner_id {
-                    return Err(Error::other("peer returned a different scanner publication lease owner"));
-                }
-                Ok(())
-            }
-            .await,
-        )
-        .await
-    }
-
-    pub async fn release_scanner_publication_lease(&self, lease: &ScannerPublicationLease) -> Result<()> {
-        self.finalize_result(
-            async {
-                let challenge = Uuid::new_v4();
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(ScannerPublicationLeaseReleaseRequest {
-                    challenge: challenge.as_bytes().to_vec().into(),
-                    token: lease.token.as_bytes().to_vec().into(),
-                    owner_id: lease.owner_id.clone(),
-                    session_id: lease.session_id.clone(),
-                });
-                let canonical = rustfs_protos::canonical_scanner_publication_lease_release_request_body(request.get_ref())
-                    .map_err(|_| Error::other("scanner publication lease release request is too large to authenticate"))?;
-                set_tonic_canonical_body_digest(&mut request, &canonical)?;
-                let request_body = request.get_ref().clone();
-                let response = client.release_scanner_publication_lease(request).await?.into_inner();
-                let response_body = rustfs_protos::canonical_scanner_publication_lease_release_response_body(
-                    challenge.as_bytes(),
-                    &request_body,
-                    &response,
-                )
-                .map_err(|_| Error::other("scanner publication lease release response is too large to authenticate"))?;
-                verify_tonic_rpc_response_proof(&response_body, &response.response_proof)
-                    .map_err(|_| Error::other("peer returned an invalid scanner publication lease release proof"))?;
-                if response.success {
+                    if token != lease.token {
+                        return Err(Error::other("peer returned a different scanner publication lease token"));
+                    }
+                    if owner_id != lease.owner_id {
+                        return Err(Error::other("peer returned a different scanner publication lease owner"));
+                    }
                     Ok(())
-                } else {
-                    Err(Error::other(
-                        response
-                            .error
-                            .map(|error| error.error_info)
-                            .unwrap_or_else(|| "peer rejected scanner publication lease release".to_string()),
-                    ))
                 }
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn get_metacache_listing(&self) -> Result<()> {
-        warn!("get_metacache_listing is not implemented in PeerRestClient");
-        Err(Error::NotImplemented)
-    }
-
-    pub async fn update_metacache_listing(&self) -> Result<()> {
-        warn!("update_metacache_listing is not implemented in PeerRestClient");
-        Err(Error::NotImplemented)
-    }
-
-    pub async fn reload_pool_meta(&self) -> Result<()> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(ReloadPoolMetaRequest {});
-                set_tonic_mutation_body_digest(&mut request)?;
-
-                let response = client.reload_pool_meta(request).await?.into_inner();
-                if !response.success {
-                    return Err(control_plane_failure("reload_pool_meta", None, response.error_code, response.error_info));
+    pub fn release_scanner_publication_lease<'a>(&'a self, lease: &'a ScannerPublicationLease) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let challenge = Uuid::new_v4();
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(ScannerPublicationLeaseReleaseRequest {
+                        challenge: challenge.as_bytes().to_vec().into(),
+                        token: lease.token.as_bytes().to_vec().into(),
+                        owner_id: lease.owner_id.clone(),
+                        session_id: lease.session_id.clone(),
+                    });
+                    let canonical = rustfs_protos::canonical_scanner_publication_lease_release_request_body(request.get_ref())
+                        .map_err(|_| Error::other("scanner publication lease release request is too large to authenticate"))?;
+                    set_tonic_canonical_body_digest(&mut request, &canonical)?;
+                    let request_body = request.get_ref().clone();
+                    let response = client.release_scanner_publication_lease(request).await?.into_inner();
+                    let response_body = rustfs_protos::canonical_scanner_publication_lease_release_response_body(
+                        challenge.as_bytes(),
+                        &request_body,
+                        &response,
+                    )
+                    .map_err(|_| Error::other("scanner publication lease release response is too large to authenticate"))?;
+                    verify_tonic_rpc_response_proof(&response_body, &response.response_proof)
+                        .map_err(|_| Error::other("peer returned an invalid scanner publication lease release proof"))?;
+                    if response.success {
+                        Ok(())
+                    } else {
+                        Err(Error::other(
+                            response
+                                .error
+                                .map(|error| error.error_info)
+                                .unwrap_or_else(|| "peer rejected scanner publication lease release".to_string()),
+                        ))
+                    }
                 }
-
-                Ok(())
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn stop_rebalance(&self, expected_rebalance_id: Option<&str>) -> Result<()> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(StopRebalanceRequest {
-                    expected_rebalance_id: expected_rebalance_id.unwrap_or_default().to_string(),
-                });
-                set_tonic_mutation_body_digest(&mut request)?;
+    pub fn get_metacache_listing(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            warn!("get_metacache_listing is not implemented in PeerRestClient");
+            Err(Error::NotImplemented)
+        })
+    }
 
-                let response = client.stop_rebalance(request).await?.into_inner();
-                if !response.success {
-                    return Err(control_plane_failure("stop_rebalance", None, response.error_code, response.error_info));
+    pub fn update_metacache_listing(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            warn!("update_metacache_listing is not implemented in PeerRestClient");
+            Err(Error::NotImplemented)
+        })
+    }
+
+    pub fn reload_pool_meta(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(ReloadPoolMetaRequest {});
+                    set_tonic_mutation_body_digest(&mut request)?;
+
+                    let response = client.reload_pool_meta(request).await?.into_inner();
+                    if !response.success {
+                        return Err(control_plane_failure("reload_pool_meta", None, response.error_code, response.error_info));
+                    }
+
+                    Ok(())
                 }
-
-                Ok(())
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn load_rebalance_meta(&self, start_rebalance: bool) -> Result<()> {
-        self.finalize_result(
-            async {
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(LoadRebalanceMetaRequest { start_rebalance });
-                set_tonic_mutation_body_digest(&mut request)?;
+    pub fn stop_rebalance<'a>(&'a self, expected_rebalance_id: Option<&'a str>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(StopRebalanceRequest {
+                        expected_rebalance_id: expected_rebalance_id.unwrap_or_default().to_string(),
+                    });
+                    set_tonic_mutation_body_digest(&mut request)?;
 
-                let response = client.load_rebalance_meta(request).await?.into_inner();
+                    let response = client.stop_rebalance(request).await?.into_inner();
+                    if !response.success {
+                        return Err(control_plane_failure("stop_rebalance", None, response.error_code, response.error_info));
+                    }
 
-                debug!(
-                    event = "peer_rebalance_meta",
-                    component = "ecstore",
-                    subsystem = "peer_rest_client",
-                    action = "load_rebalance_meta",
-                    result = "response_received",
-                    peer = %self.grid_host,
-                    success = response.success,
-                    start_rebalance = start_rebalance,
-                    "peer rebalance metadata response"
-                );
-                if !response.success {
-                    return Err(control_plane_failure(
-                        "load_rebalance_meta",
-                        None,
-                        response.error_code,
-                        response.error_info,
-                    ));
+                    Ok(())
                 }
-
-                Ok(())
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn start_decommission(&self, pool_indices: Vec<usize>) -> Result<()> {
-        self.finalize_result(
-            async {
-                let pool_indices = pool_indices
-                    .into_iter()
-                    .map(|idx| {
-                        u32::try_from(idx).map_err(|_| Error::other(format!("decommission pool index {idx} exceeds RPC range")))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(StartDecommissionRequest { pool_indices });
-                set_tonic_mutation_body_digest(&mut request)?;
+    pub fn load_rebalance_meta(&self, start_rebalance: bool) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(LoadRebalanceMetaRequest { start_rebalance });
+                    set_tonic_mutation_body_digest(&mut request)?;
 
-                let response = client.start_decommission(request).await?.into_inner();
-                if !response.success {
-                    return Err(control_plane_failure(
-                        "start_decommission",
-                        None,
-                        response.error_code,
-                        response.error_info,
-                    ));
+                    let response = client.load_rebalance_meta(request).await?.into_inner();
+
+                    debug!(
+                        event = "peer_rebalance_meta",
+                        component = "ecstore",
+                        subsystem = "peer_rest_client",
+                        action = "load_rebalance_meta",
+                        result = "response_received",
+                        peer = %self.grid_host,
+                        success = response.success,
+                        start_rebalance = start_rebalance,
+                        "peer rebalance metadata response"
+                    );
+                    if !response.success {
+                        return Err(control_plane_failure(
+                            "load_rebalance_meta",
+                            None,
+                            response.error_code,
+                            response.error_info,
+                        ));
+                    }
+
+                    Ok(())
                 }
-
-                Ok(())
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn decommission_cancel(&self, pool_index: usize) -> Result<()> {
-        self.finalize_result(
-            async {
-                let pool_index = u32::try_from(pool_index)
-                    .map_err(|_| Error::other(format!("decommission pool index {pool_index} exceeds RPC range")))?;
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(CancelDecommissionRequest { pool_index });
-                set_tonic_mutation_body_digest(&mut request)?;
+    pub fn start_decommission(&self, pool_indices: Vec<usize>) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let pool_indices = pool_indices
+                        .into_iter()
+                        .map(|idx| {
+                            u32::try_from(idx)
+                                .map_err(|_| Error::other(format!("decommission pool index {idx} exceeds RPC range")))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(StartDecommissionRequest { pool_indices });
+                    set_tonic_mutation_body_digest(&mut request)?;
 
-                let response = client.cancel_decommission(request).await?.into_inner();
-                if !response.success {
-                    return Err(control_plane_failure(
-                        "decommission_cancel",
-                        None,
-                        response.error_code,
-                        response.error_info,
-                    ));
+                    let response = client.start_decommission(request).await?.into_inner();
+                    if !response.success {
+                        return Err(control_plane_failure(
+                            "start_decommission",
+                            None,
+                            response.error_code,
+                            response.error_info,
+                        ));
+                    }
+
+                    Ok(())
                 }
-
-                Ok(())
-            }
-            .await,
-        )
-        .await
+                .await,
+            )
+            .await
+        })
     }
 
-    pub async fn clear_decommission(&self, pool_index: usize) -> Result<()> {
-        self.finalize_result(
-            async {
-                let pool_index = u32::try_from(pool_index)
-                    .map_err(|_| Error::other(format!("decommission pool index {pool_index} exceeds RPC range")))?;
-                let mut client = self.get_client().await?;
-                let mut request = Request::new(ClearDecommissionRequest { pool_index });
-                set_tonic_mutation_body_digest(&mut request)?;
+    pub fn decommission_cancel(&self, pool_index: usize) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let pool_index = u32::try_from(pool_index)
+                        .map_err(|_| Error::other(format!("decommission pool index {pool_index} exceeds RPC range")))?;
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(CancelDecommissionRequest { pool_index });
+                    set_tonic_mutation_body_digest(&mut request)?;
 
-                let response = client.clear_decommission(request).await?.into_inner();
-                if !response.success {
-                    return Err(control_plane_failure(
-                        "clear_decommission",
-                        None,
-                        response.error_code,
-                        response.error_info,
-                    ));
+                    let response = client.cancel_decommission(request).await?.into_inner();
+                    if !response.success {
+                        return Err(control_plane_failure(
+                            "decommission_cancel",
+                            None,
+                            response.error_code,
+                            response.error_info,
+                        ));
+                    }
+
+                    Ok(())
                 }
+                .await,
+            )
+            .await
+        })
+    }
 
-                Ok(())
+    pub fn clear_decommission(&self, pool_index: usize) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.finalize_result(
+                async {
+                    let pool_index = u32::try_from(pool_index)
+                        .map_err(|_| Error::other(format!("decommission pool index {pool_index} exceeds RPC range")))?;
+                    let mut client = self.get_client().await?;
+                    let mut request = Request::new(ClearDecommissionRequest { pool_index });
+                    set_tonic_mutation_body_digest(&mut request)?;
+
+                    let response = client.clear_decommission(request).await?.into_inner();
+                    if !response.success {
+                        return Err(control_plane_failure(
+                            "clear_decommission",
+                            None,
+                            response.error_code,
+                            response.error_info,
+                        ));
+                    }
+
+                    Ok(())
+                }
+                .await,
+            )
+            .await
+        })
+    }
+
+    pub fn load_transition_tier_config(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            match self.load_transition_tier_config_outcome().await {
+                TierConfigReloadOutcome::Success => Ok(()),
+                // Only a reconnect-class failure says anything about the channel.
+                // `finalize_result` marks the peer offline and evicts its connection
+                // whenever the message looks network-like, and a peer that answered
+                // and rejected the apply can easily report one ("release RPC failed:
+                // transport error"). Routing those through here would gate a healthy,
+                // responding peer out of every unrelated RPC.
+                TierConfigReloadOutcome::TransientReconnect(err) => self.finalize_result(Err(err)).await,
+                TierConfigReloadOutcome::TransientRetrySameChannel(err) | TierConfigReloadOutcome::Terminal(err) => Err(err),
             }
-            .await,
-        )
-        .await
+        })
     }
 
-    pub async fn load_transition_tier_config(&self) -> Result<()> {
-        match self.load_transition_tier_config_outcome().await {
-            TierConfigReloadOutcome::Success => Ok(()),
-            // Only a reconnect-class failure says anything about the channel.
-            // `finalize_result` marks the peer offline and evicts its connection
-            // whenever the message looks network-like, and a peer that answered
-            // and rejected the apply can easily report one ("release RPC failed:
-            // transport error"). Routing those through here would gate a healthy,
-            // responding peer out of every unrelated RPC.
-            TierConfigReloadOutcome::TransientReconnect(err) => self.finalize_result(Err(err)).await,
-            TierConfigReloadOutcome::TransientRetrySameChannel(err) | TierConfigReloadOutcome::Terminal(err) => Err(err),
-        }
-    }
-
-    pub(crate) async fn load_transition_tier_config_outcome(&self) -> TierConfigReloadOutcome {
-        let outcome = self.load_transition_tier_config_single_attempt_outcome().await;
-        if outcome.is_transient() {
-            return self.load_transition_tier_config_once_outcome().await;
-        }
-        outcome
-    }
-
-    pub(crate) async fn load_transition_tier_config_single_attempt_outcome(&self) -> TierConfigReloadOutcome {
-        let outcome = self.load_transition_tier_config_once_outcome().await;
-        if outcome.requires_reconnect() {
-            self.prepare_retry().await;
-        }
-        outcome
-    }
-
-    pub(crate) async fn load_transition_tier_config_once_outcome(&self) -> TierConfigReloadOutcome {
-        let mut client = match self.get_client().await {
-            Ok(client) => client,
-            Err(err) => return tier_config_reload_connection_outcome(err),
-        };
-        let mut request = Request::new(LoadTransitionTierConfigRequest {});
-        if let Err(err) = set_tonic_mutation_body_digest(&mut request) {
-            return TierConfigReloadOutcome::Terminal(Error::other(err));
-        }
-        request.set_timeout(rustfs_protos::heal_control_execution_timeout());
-
-        let response = match client.load_transition_tier_config(request).await {
-            Ok(response) => response.into_inner(),
-            Err(status) if status_is_replay_capability_changed(&status) => {
-                // A restart can revoke the pinned capability. A signed read-only probe
-                // lets the peer prove its new epoch without bypassing the mutation guard.
-                let mut probe = Request::new(PingRequest {
-                    version: 1,
-                    body: Bytes::new(),
-                });
-                probe.set_timeout(rustfs_protos::heal_control_execution_timeout());
-                return match client.ping(probe).await {
-                    Ok(_) => TierConfigReloadOutcome::TransientRetrySameChannel(status.into()),
-                    Err(probe_status) => tier_config_reload_status_outcome(probe_status),
-                };
+    pub(crate) fn load_transition_tier_config_outcome(&self) -> BoxFuture<'_, TierConfigReloadOutcome> {
+        Box::pin(async move {
+            let outcome = self.load_transition_tier_config_single_attempt_outcome().await;
+            if outcome.is_transient() {
+                return self.load_transition_tier_config_once_outcome().await;
             }
-            Err(status) => return tier_config_reload_status_outcome(status),
-        };
-        if !response.success {
-            return tier_config_reload_remote_failure(response.error_code, response.error_info);
-        }
+            outcome
+        })
+    }
 
-        TierConfigReloadOutcome::Success
+    pub(crate) fn load_transition_tier_config_single_attempt_outcome(&self) -> BoxFuture<'_, TierConfigReloadOutcome> {
+        Box::pin(async move {
+            let outcome = self.load_transition_tier_config_once_outcome().await;
+            if outcome.requires_reconnect() {
+                self.prepare_retry().await;
+            }
+            outcome
+        })
+    }
+
+    pub(crate) fn load_transition_tier_config_once_outcome(&self) -> BoxFuture<'_, TierConfigReloadOutcome> {
+        Box::pin(async move {
+            let mut client = match self.get_client().await {
+                Ok(client) => client,
+                Err(err) => return tier_config_reload_connection_outcome(err),
+            };
+            let mut request = Request::new(LoadTransitionTierConfigRequest {});
+            if let Err(err) = set_tonic_mutation_body_digest(&mut request) {
+                return TierConfigReloadOutcome::Terminal(Error::other(err));
+            }
+            request.set_timeout(rustfs_protos::heal_control_execution_timeout());
+
+            let response = match client.load_transition_tier_config(request).await {
+                Ok(response) => response.into_inner(),
+                Err(status) if status_is_replay_capability_changed(&status) => {
+                    // A restart can revoke the pinned capability. A signed read-only probe
+                    // lets the peer prove its new epoch without bypassing the mutation guard.
+                    let mut probe = Request::new(PingRequest {
+                        version: 1,
+                        body: Bytes::new(),
+                    });
+                    probe.set_timeout(rustfs_protos::heal_control_execution_timeout());
+                    return match client.ping(probe).await {
+                        Ok(_) => TierConfigReloadOutcome::TransientRetrySameChannel(status.into()),
+                        Err(probe_status) => tier_config_reload_status_outcome(probe_status),
+                    };
+                }
+                Err(status) => return tier_config_reload_status_outcome(status),
+            };
+            if !response.success {
+                return tier_config_reload_remote_failure(response.error_code, response.error_info);
+            }
+
+            TierConfigReloadOutcome::Success
+        })
     }
 }
 

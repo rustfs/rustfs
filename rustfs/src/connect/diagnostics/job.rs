@@ -580,104 +580,108 @@ impl DiagnosticJobEnvelope {
     }
 }
 
-pub async fn execute_diagnostic_job(
+pub fn execute_diagnostic_job<'a>(
     job: VerifiedDiagnosticJob,
-    identity: &DeviceIdentity,
+    identity: &'a DeviceIdentity,
     provenance: ProfileProvenance,
-    cancel: &CancellationToken,
-) -> Result<DiagnosticJobExecution, DiagnosticJobError> {
-    if cancel.is_cancelled() {
-        return Err(DiagnosticJobError::Cancelled);
-    }
-    let nonce = job.nonce;
-    let envelope = job.envelope;
-    match envelope.kind()? {
-        DiagnosticJobKind::Health => execute_health_job(envelope, nonce, identity, provenance, cancel).await,
-        DiagnosticJobKind::ProfileCpu => execute_profile_cpu_job(envelope, nonce, identity, provenance, cancel).await,
-        DiagnosticJobKind::ProfileThreads => execute_profile_threads_job(envelope, nonce, identity, provenance, cancel).await,
-        DiagnosticJobKind::ProfileMemory => execute_profile_memory_job(envelope, nonce, identity, provenance, cancel).await,
-        DiagnosticJobKind::PerformanceDrive => {
-            let Some(scratch_root) = runtime_drive_scratch_root() else {
-                return Ok(failed_drive_execution(&envelope.job_id, "SOURCE_UNAVAILABLE"));
-            };
-            if !ensure_drive_scratch_root(&scratch_root) {
-                return Ok(failed_drive_execution(&envelope.job_id, "SOURCE_UNAVAILABLE"));
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<DiagnosticJobExecution, DiagnosticJobError>> {
+    Box::pin(async move {
+        if cancel.is_cancelled() {
+            return Err(DiagnosticJobError::Cancelled);
+        }
+        let nonce = job.nonce;
+        let envelope = job.envelope;
+        match envelope.kind()? {
+            DiagnosticJobKind::Health => execute_health_job(envelope, nonce, identity, provenance, cancel).await,
+            DiagnosticJobKind::ProfileCpu => execute_profile_cpu_job(envelope, nonce, identity, provenance, cancel).await,
+            DiagnosticJobKind::ProfileThreads => execute_profile_threads_job(envelope, nonce, identity, provenance, cancel).await,
+            DiagnosticJobKind::ProfileMemory => execute_profile_memory_job(envelope, nonce, identity, provenance, cancel).await,
+            DiagnosticJobKind::PerformanceDrive => {
+                let Some(scratch_root) = runtime_drive_scratch_root() else {
+                    return Ok(failed_drive_execution(&envelope.job_id, "SOURCE_UNAVAILABLE"));
+                };
+                if !ensure_drive_scratch_root(&scratch_root) {
+                    return Ok(failed_drive_execution(&envelope.job_id, "SOURCE_UNAVAILABLE"));
+                }
+                execute_performance_drive_job(envelope, nonce, identity, provenance, &scratch_root, cancel).await
             }
-            execute_performance_drive_job(envelope, nonce, identity, provenance, &scratch_root, cancel).await
+            DiagnosticJobKind::PerformanceNetwork => {
+                execute_performance_network_job(envelope, nonce, identity, provenance, cancel).await
+            }
+            DiagnosticJobKind::TopDisk => execute_top_disk_job(envelope, nonce, identity, provenance, cancel).await,
+            DiagnosticJobKind::TopApi => execute_top_api_job(envelope, nonce, identity, provenance, cancel).await,
+            DiagnosticJobKind::TopLocks => execute_top_locks_job(envelope, nonce, identity, provenance, cancel).await,
+            DiagnosticJobKind::TopRpc => execute_top_rpc_job(envelope, nonce, identity, provenance, cancel).await,
         }
-        DiagnosticJobKind::PerformanceNetwork => {
-            execute_performance_network_job(envelope, nonce, identity, provenance, cancel).await
-        }
-        DiagnosticJobKind::TopDisk => execute_top_disk_job(envelope, nonce, identity, provenance, cancel).await,
-        DiagnosticJobKind::TopApi => execute_top_api_job(envelope, nonce, identity, provenance, cancel).await,
-        DiagnosticJobKind::TopLocks => execute_top_locks_job(envelope, nonce, identity, provenance, cancel).await,
-        DiagnosticJobKind::TopRpc => execute_top_rpc_job(envelope, nonce, identity, provenance, cancel).await,
-    }
+    })
 }
 
-async fn execute_health_job(
+fn execute_health_job<'a>(
     envelope: DiagnosticJobEnvelope,
     nonce: [u8; 32],
-    identity: &DeviceIdentity,
+    identity: &'a DeviceIdentity,
     provenance: ProfileProvenance,
-    cancel: &CancellationToken,
-) -> Result<DiagnosticJobExecution, DiagnosticJobError> {
-    let expire = parse_time(&envelope.expire_time)?;
-    let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
-    let request = HealthServiceRequest {
-        organization_name: envelope.organization_name,
-        cluster_name: envelope.cluster_name,
-        device_name: envelope.device_name,
-        run_uid: envelope.job_id.clone(),
-        artifact_uid: envelope.parameters.artifact_uid,
-        schema_version: envelope.schema_version,
-        capability: HEALTH_SERVICE_CAPABILITY.to_owned(),
-        consent: LocalHealthConsent {
-            consent_uid: envelope.parameters.consent_uid,
-            policy_revision: envelope.parameters.consent_policy_revision,
-            expires_at_unix: consent_expire.timestamp(),
-            active: true,
-        },
-        produced_at_unix: Utc::now().timestamp(),
-        expires_at_unix: expire.timestamp(),
-        nonce,
-        max_evidence_age_seconds: envelope
-            .parameters
-            .max_evidence_age_seconds
-            .ok_or(DiagnosticJobError::LimitExceeded)?,
-        provenance,
-    };
-    let timeout = Duration::from_secs(envelope.limits.timeout_seconds);
-    let health_cancel = cancel.child_token();
-    let collected = tokio::time::timeout(timeout, collect_runtime_health(&request, identity, &health_cancel)).await;
-    let export = match collected {
-        Ok(Ok(export)) => export,
-        Ok(Err(HealthError::SourceUnavailable)) => {
-            return Ok(DiagnosticJobExecution {
-                job_id: envelope.job_id,
-                outcome: "FAILED".to_owned(),
-                reason: "SOURCE_UNAVAILABLE".to_owned(),
-                artifact_uid: None,
-                artifact_sha256: None,
-                artifact_bytes: None,
-            });
-        }
-        Ok(Err(error)) => return Err(health_failure(error)),
-        Err(_) => {
-            health_cancel.cancel();
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<DiagnosticJobExecution, DiagnosticJobError>> {
+    Box::pin(async move {
+        let expire = parse_time(&envelope.expire_time)?;
+        let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
+        let request = HealthServiceRequest {
+            organization_name: envelope.organization_name,
+            cluster_name: envelope.cluster_name,
+            device_name: envelope.device_name,
+            run_uid: envelope.job_id.clone(),
+            artifact_uid: envelope.parameters.artifact_uid,
+            schema_version: envelope.schema_version,
+            capability: HEALTH_SERVICE_CAPABILITY.to_owned(),
+            consent: LocalHealthConsent {
+                consent_uid: envelope.parameters.consent_uid,
+                policy_revision: envelope.parameters.consent_policy_revision,
+                expires_at_unix: consent_expire.timestamp(),
+                active: true,
+            },
+            produced_at_unix: Utc::now().timestamp(),
+            expires_at_unix: expire.timestamp(),
+            nonce,
+            max_evidence_age_seconds: envelope
+                .parameters
+                .max_evidence_age_seconds
+                .ok_or(DiagnosticJobError::LimitExceeded)?,
+            provenance,
+        };
+        let timeout = Duration::from_secs(envelope.limits.timeout_seconds);
+        let health_cancel = cancel.child_token();
+        let collected = tokio::time::timeout(timeout, collect_runtime_health(&request, identity, &health_cancel)).await;
+        let export = match collected {
+            Ok(Ok(export)) => export,
+            Ok(Err(HealthError::SourceUnavailable)) => {
+                return Ok(DiagnosticJobExecution {
+                    job_id: envelope.job_id,
+                    outcome: "FAILED".to_owned(),
+                    reason: "SOURCE_UNAVAILABLE".to_owned(),
+                    artifact_uid: None,
+                    artifact_sha256: None,
+                    artifact_bytes: None,
+                });
+            }
+            Ok(Err(error)) => return Err(health_failure(error)),
+            Err(_) => {
+                health_cancel.cancel();
+                return Err(DiagnosticJobError::LimitExceeded);
+            }
+        };
+        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
             return Err(DiagnosticJobError::LimitExceeded);
         }
-    };
-    if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-        return Err(DiagnosticJobError::LimitExceeded);
-    }
-    Ok(DiagnosticJobExecution {
-        job_id: envelope.job_id,
-        outcome: export.outcome.as_str().to_owned(),
-        reason: export.reason_code.as_str().to_owned(),
-        artifact_uid: Some(export.artifact_uid),
-        artifact_sha256: Some(export.archive_sha256),
-        artifact_bytes: Some(export.archive_bytes),
+        Ok(DiagnosticJobExecution {
+            job_id: envelope.job_id,
+            outcome: export.outcome.as_str().to_owned(),
+            reason: export.reason_code.as_str().to_owned(),
+            artifact_uid: Some(export.artifact_uid),
+            artifact_sha256: Some(export.archive_sha256),
+            artifact_bytes: Some(export.archive_bytes),
+        })
     })
 }
 
@@ -749,579 +753,597 @@ fn failed_drive_execution(job_id: &str, reason: &str) -> DiagnosticJobExecution 
     }
 }
 
-async fn execute_performance_drive_job(
+fn execute_performance_drive_job<'a>(
     envelope: DiagnosticJobEnvelope,
     nonce: [u8; 32],
-    identity: &DeviceIdentity,
+    identity: &'a DeviceIdentity,
     provenance: ProfileProvenance,
-    scratch_root: &Path,
-    cancel: &CancellationToken,
-) -> Result<DiagnosticJobExecution, DiagnosticJobError> {
-    let expire = parse_time(&envelope.expire_time)?;
-    let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
-    let request = DrivePerformanceRequest {
-        organization_name: envelope.organization_name,
-        cluster_name: envelope.cluster_name,
-        device_name: envelope.device_name,
-        run_uid: envelope.job_id.clone(),
-        artifact_uid: envelope.parameters.artifact_uid,
-        schema_version: envelope.schema_version,
-        capability: DRIVE_CAPABILITY.to_owned(),
-        consent: LocalDriveConsent {
-            consent_uid: envelope.parameters.consent_uid,
-            policy_revision: envelope.parameters.consent_policy_revision,
-            expires_at_unix: consent_expire.timestamp(),
-            confirmed: true,
-        },
-        produced_at_unix: Utc::now().timestamp(),
-        expires_at_unix: expire.timestamp(),
-        nonce,
-        duration: Duration::from_millis(envelope.parameters.duration_millis),
-        target_alias: DRIVE_TARGET_ALIAS.to_owned(),
-        scratch_root: scratch_root.to_path_buf(),
-        scratch_bytes: envelope.parameters.scratch_bytes.ok_or(DiagnosticJobError::LimitExceeded)?,
-        block_bytes: envelope.parameters.block_bytes.ok_or(DiagnosticJobError::LimitExceeded)?,
-        provenance: DriveProvenance::new(
-            provenance.source_commit(),
-            provenance.executable_sha256(),
-            provenance.rustfs_version(),
-            provenance.build_features().to_vec(),
-        ),
-    };
-    let measurement = measure_drive(&request, cancel).await.map_err(drive_capture_failure)?;
-    let outcome = measurement.result.outcome();
-    let reason = measurement.result.reason_code();
-    if outcome != DriveOutcome::Succeeded {
-        return Ok(DiagnosticJobExecution {
+    scratch_root: &'a Path,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<DiagnosticJobExecution, DiagnosticJobError>> {
+    Box::pin(async move {
+        let expire = parse_time(&envelope.expire_time)?;
+        let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
+        let request = DrivePerformanceRequest {
+            organization_name: envelope.organization_name,
+            cluster_name: envelope.cluster_name,
+            device_name: envelope.device_name,
+            run_uid: envelope.job_id.clone(),
+            artifact_uid: envelope.parameters.artifact_uid,
+            schema_version: envelope.schema_version,
+            capability: DRIVE_CAPABILITY.to_owned(),
+            consent: LocalDriveConsent {
+                consent_uid: envelope.parameters.consent_uid,
+                policy_revision: envelope.parameters.consent_policy_revision,
+                expires_at_unix: consent_expire.timestamp(),
+                confirmed: true,
+            },
+            produced_at_unix: Utc::now().timestamp(),
+            expires_at_unix: expire.timestamp(),
+            nonce,
+            duration: Duration::from_millis(envelope.parameters.duration_millis),
+            target_alias: DRIVE_TARGET_ALIAS.to_owned(),
+            scratch_root: scratch_root.to_path_buf(),
+            scratch_bytes: envelope.parameters.scratch_bytes.ok_or(DiagnosticJobError::LimitExceeded)?,
+            block_bytes: envelope.parameters.block_bytes.ok_or(DiagnosticJobError::LimitExceeded)?,
+            provenance: DriveProvenance::new(
+                provenance.source_commit(),
+                provenance.executable_sha256(),
+                provenance.rustfs_version(),
+                provenance.build_features().to_vec(),
+            ),
+        };
+        let measurement = measure_drive(&request, cancel).await.map_err(drive_capture_failure)?;
+        let outcome = measurement.result.outcome();
+        let reason = measurement.result.reason_code();
+        if outcome != DriveOutcome::Succeeded {
+            return Ok(DiagnosticJobExecution {
+                job_id: envelope.job_id,
+                outcome: outcome.as_str().to_owned(),
+                reason: reason.as_str().to_owned(),
+                artifact_uid: None,
+                artifact_sha256: None,
+                artifact_bytes: None,
+            });
+        }
+        let export = sign_drive_export(&request, &measurement, identity, cancel).map_err(drive_export_failure)?;
+        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
+            return Err(DiagnosticJobError::LimitExceeded);
+        }
+        Ok(DiagnosticJobExecution {
             job_id: envelope.job_id,
             outcome: outcome.as_str().to_owned(),
             reason: reason.as_str().to_owned(),
-            artifact_uid: None,
-            artifact_sha256: None,
-            artifact_bytes: None,
-        });
-    }
-    let export = sign_drive_export(&request, &measurement, identity, cancel).map_err(drive_export_failure)?;
-    if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-        return Err(DiagnosticJobError::LimitExceeded);
-    }
-    Ok(DiagnosticJobExecution {
-        job_id: envelope.job_id,
-        outcome: outcome.as_str().to_owned(),
-        reason: reason.as_str().to_owned(),
-        artifact_uid: Some(export.artifact_uid),
-        artifact_sha256: Some(export.archive_sha256),
-        artifact_bytes: Some(export.archive_bytes),
+            artifact_uid: Some(export.artifact_uid),
+            artifact_sha256: Some(export.archive_sha256),
+            artifact_bytes: Some(export.archive_bytes),
+        })
     })
 }
 
-async fn execute_performance_network_job(
+fn execute_performance_network_job<'a>(
     envelope: DiagnosticJobEnvelope,
     nonce: [u8; 32],
-    identity: &DeviceIdentity,
+    identity: &'a DeviceIdentity,
     provenance: ProfileProvenance,
-    cancel: &CancellationToken,
-) -> Result<DiagnosticJobExecution, DiagnosticJobError> {
-    let Some(peer_aliases) = runtime_network_peer_aliases() else {
-        return Ok(DiagnosticJobExecution {
-            job_id: envelope.job_id,
-            outcome: "FAILED".to_owned(),
-            reason: "SOURCE_UNAVAILABLE".to_owned(),
-            artifact_uid: None,
-            artifact_sha256: None,
-            artifact_bytes: None,
-        });
-    };
-    let traffic_bytes = envelope.parameters.traffic_bytes.ok_or(DiagnosticJobError::LimitExceeded)?;
-    let peer_count = u64::try_from(peer_aliases.len()).map_err(|_| DiagnosticJobError::LimitExceeded)?;
-    let traffic_bytes_per_peer = traffic_bytes
-        .checked_div(peer_count)
-        .filter(|value| *value > 0)
-        .ok_or(DiagnosticJobError::LimitExceeded)?;
-    let expire = parse_time(&envelope.expire_time)?;
-    let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
-    let request = NetworkPerformanceRequest {
-        organization_name: envelope.organization_name,
-        cluster_name: envelope.cluster_name,
-        device_name: envelope.device_name,
-        run_uid: envelope.job_id.clone(),
-        artifact_uid: envelope.parameters.artifact_uid,
-        schema_version: envelope.schema_version,
-        capability: NETWORK_CAPABILITY.to_owned(),
-        consent: LocalNetworkConsent {
-            consent_uid: envelope.parameters.consent_uid,
-            policy_revision: envelope.parameters.consent_policy_revision,
-            expires_at_unix: consent_expire.timestamp(),
-            confirmed: true,
-        },
-        produced_at_unix: Utc::now().timestamp(),
-        expires_at_unix: expire.timestamp(),
-        nonce,
-        duration: Duration::from_millis(envelope.parameters.duration_millis),
-        peer_aliases,
-        traffic_bytes_per_peer,
-        provenance: NetworkProvenance::new(
-            provenance.source_commit(),
-            provenance.executable_sha256(),
-            provenance.rustfs_version(),
-            provenance.build_features().to_vec(),
-        ),
-    };
-    let measurement = measure_network(&request, cancel).await.map_err(network_capture_failure)?;
-    let measured_outcome = measurement.result.outcome();
-    let measured_reason = measurement.result.reason_code();
-    let outcome = measured_outcome.as_str().to_owned();
-    let reason = measured_reason.as_str().to_owned();
-    if !matches!(measured_outcome, NetworkOutcome::Succeeded | NetworkOutcome::Partial) {
-        let (outcome, reason) = match (measured_outcome, measured_reason) {
-            (NetworkOutcome::Unsupported, NetworkReasonCode::SourceUnavailable) => {
-                ("FAILED".to_owned(), "SOURCE_UNAVAILABLE".to_owned())
-            }
-            (NetworkOutcome::Unsupported, _) => ("FAILED".to_owned(), "COLLECTION_FAILED".to_owned()),
-            _ => (outcome, reason),
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<DiagnosticJobExecution, DiagnosticJobError>> {
+    Box::pin(async move {
+        let Some(peer_aliases) = runtime_network_peer_aliases() else {
+            return Ok(DiagnosticJobExecution {
+                job_id: envelope.job_id,
+                outcome: "FAILED".to_owned(),
+                reason: "SOURCE_UNAVAILABLE".to_owned(),
+                artifact_uid: None,
+                artifact_sha256: None,
+                artifact_bytes: None,
+            });
         };
-        return Ok(DiagnosticJobExecution {
+        let traffic_bytes = envelope.parameters.traffic_bytes.ok_or(DiagnosticJobError::LimitExceeded)?;
+        let peer_count = u64::try_from(peer_aliases.len()).map_err(|_| DiagnosticJobError::LimitExceeded)?;
+        let traffic_bytes_per_peer = traffic_bytes
+            .checked_div(peer_count)
+            .filter(|value| *value > 0)
+            .ok_or(DiagnosticJobError::LimitExceeded)?;
+        let expire = parse_time(&envelope.expire_time)?;
+        let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
+        let request = NetworkPerformanceRequest {
+            organization_name: envelope.organization_name,
+            cluster_name: envelope.cluster_name,
+            device_name: envelope.device_name,
+            run_uid: envelope.job_id.clone(),
+            artifact_uid: envelope.parameters.artifact_uid,
+            schema_version: envelope.schema_version,
+            capability: NETWORK_CAPABILITY.to_owned(),
+            consent: LocalNetworkConsent {
+                consent_uid: envelope.parameters.consent_uid,
+                policy_revision: envelope.parameters.consent_policy_revision,
+                expires_at_unix: consent_expire.timestamp(),
+                confirmed: true,
+            },
+            produced_at_unix: Utc::now().timestamp(),
+            expires_at_unix: expire.timestamp(),
+            nonce,
+            duration: Duration::from_millis(envelope.parameters.duration_millis),
+            peer_aliases,
+            traffic_bytes_per_peer,
+            provenance: NetworkProvenance::new(
+                provenance.source_commit(),
+                provenance.executable_sha256(),
+                provenance.rustfs_version(),
+                provenance.build_features().to_vec(),
+            ),
+        };
+        let measurement = measure_network(&request, cancel).await.map_err(network_capture_failure)?;
+        let measured_outcome = measurement.result.outcome();
+        let measured_reason = measurement.result.reason_code();
+        let outcome = measured_outcome.as_str().to_owned();
+        let reason = measured_reason.as_str().to_owned();
+        if !matches!(measured_outcome, NetworkOutcome::Succeeded | NetworkOutcome::Partial) {
+            let (outcome, reason) = match (measured_outcome, measured_reason) {
+                (NetworkOutcome::Unsupported, NetworkReasonCode::SourceUnavailable) => {
+                    ("FAILED".to_owned(), "SOURCE_UNAVAILABLE".to_owned())
+                }
+                (NetworkOutcome::Unsupported, _) => ("FAILED".to_owned(), "COLLECTION_FAILED".to_owned()),
+                _ => (outcome, reason),
+            };
+            return Ok(DiagnosticJobExecution {
+                job_id: envelope.job_id,
+                outcome,
+                reason,
+                artifact_uid: None,
+                artifact_sha256: None,
+                artifact_bytes: None,
+            });
+        }
+        let export = sign_network_export(&request, &measurement, identity, cancel).map_err(network_export_failure)?;
+        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
+            return Err(DiagnosticJobError::LimitExceeded);
+        }
+        Ok(DiagnosticJobExecution {
             job_id: envelope.job_id,
             outcome,
             reason,
-            artifact_uid: None,
-            artifact_sha256: None,
-            artifact_bytes: None,
-        });
-    }
-    let export = sign_network_export(&request, &measurement, identity, cancel).map_err(network_export_failure)?;
-    if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-        return Err(DiagnosticJobError::LimitExceeded);
-    }
-    Ok(DiagnosticJobExecution {
-        job_id: envelope.job_id,
-        outcome,
-        reason,
-        artifact_uid: Some(export.artifact_uid),
-        artifact_sha256: Some(export.archive_sha256),
-        artifact_bytes: Some(export.archive_bytes),
+            artifact_uid: Some(export.artifact_uid),
+            artifact_sha256: Some(export.archive_sha256),
+            artifact_bytes: Some(export.archive_bytes),
+        })
     })
 }
 
-async fn execute_profile_memory_job(
+fn execute_profile_memory_job<'a>(
     envelope: DiagnosticJobEnvelope,
     nonce: [u8; 32],
-    identity: &DeviceIdentity,
+    identity: &'a DeviceIdentity,
     provenance: ProfileProvenance,
-    cancel: &CancellationToken,
-) -> Result<DiagnosticJobExecution, DiagnosticJobError> {
-    let expire = parse_time(&envelope.expire_time)?;
-    let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
-    let request = ProfileCaptureRequest {
-        organization_name: envelope.organization_name,
-        cluster_name: envelope.cluster_name,
-        device_name: envelope.device_name,
-        run_uid: envelope.job_id.clone(),
-        artifact_uid: envelope.parameters.artifact_uid,
-        schema_version: envelope.schema_version,
-        // The service capability gates dispatch; schema-v1 exports retain the
-        // original allocation-aggregate capability and signed artifact format.
-        capability: super::MEMORY_PROFILE_CAPABILITY.to_owned(),
-        consent: LocalProfileConsent {
-            consent_uid: envelope.parameters.consent_uid,
-            policy_revision: envelope.parameters.consent_policy_revision,
-            expires_at_unix: consent_expire.timestamp(),
-            confirmed: true,
-        },
-        produced_at_unix: Utc::now().timestamp(),
-        expires_at_unix: expire.timestamp(),
-        nonce,
-        duration: Duration::from_millis(envelope.parameters.duration_millis),
-        sample_period: Duration::from_micros(envelope.parameters.sample_period_micros),
-        provenance,
-    };
-    let export = super::export_memory_profile(&request, identity, cancel)
-        .await
-        .map_err(capture_failure)?;
-    if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-        return Err(DiagnosticJobError::LimitExceeded);
-    }
-    Ok(DiagnosticJobExecution {
-        job_id: envelope.job_id,
-        outcome: "SUCCEEDED".to_owned(),
-        reason: "COMPLETE".to_owned(),
-        artifact_uid: Some(export.artifact_uid),
-        artifact_sha256: Some(export.archive_sha256),
-        artifact_bytes: Some(export.archive_bytes),
-    })
-}
-
-async fn execute_profile_threads_job(
-    envelope: DiagnosticJobEnvelope,
-    nonce: [u8; 32],
-    identity: &DeviceIdentity,
-    provenance: ProfileProvenance,
-    cancel: &CancellationToken,
-) -> Result<DiagnosticJobExecution, DiagnosticJobError> {
-    let expire = parse_time(&envelope.expire_time)?;
-    let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
-    let request = ProfileCaptureRequest {
-        organization_name: envelope.organization_name,
-        cluster_name: envelope.cluster_name,
-        device_name: envelope.device_name,
-        run_uid: envelope.job_id.clone(),
-        artifact_uid: envelope.parameters.artifact_uid.clone(),
-        schema_version: envelope.schema_version,
-        capability: THREAD_PROFILE_CAPABILITY.to_owned(),
-        consent: LocalProfileConsent {
-            consent_uid: envelope.parameters.consent_uid,
-            policy_revision: envelope.parameters.consent_policy_revision,
-            expires_at_unix: consent_expire.timestamp(),
-            confirmed: true,
-        },
-        produced_at_unix: Utc::now().timestamp(),
-        expires_at_unix: expire.timestamp(),
-        nonce,
-        duration: Duration::from_millis(envelope.parameters.duration_millis),
-        sample_period: Duration::from_micros(envelope.parameters.sample_period_micros),
-        provenance,
-    };
-    let scope = envelope.parameters.thread_scope.ok_or(DiagnosticJobError::Invalid)?;
-    let metrics = tokio::runtime::Handle::current().metrics();
-    let timeout = Duration::from_secs(envelope.limits.timeout_seconds);
-    let owned_request = request.clone();
-    let owned_cancel = cancel.clone();
-    let result = tokio::task::spawn_blocking(move || match scope {
-        ThreadProfileScope::NativeThreads => capture_thread_profile(&owned_request, scope, &owned_cancel),
-        ThreadProfileScope::TokioRuntime => {
-            super::profile_threads::capture_runtime_profile(&owned_request, &metrics, timeout, &owned_cancel)
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<DiagnosticJobExecution, DiagnosticJobError>> {
+    Box::pin(async move {
+        let expire = parse_time(&envelope.expire_time)?;
+        let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
+        let request = ProfileCaptureRequest {
+            organization_name: envelope.organization_name,
+            cluster_name: envelope.cluster_name,
+            device_name: envelope.device_name,
+            run_uid: envelope.job_id.clone(),
+            artifact_uid: envelope.parameters.artifact_uid,
+            schema_version: envelope.schema_version,
+            // The service capability gates dispatch; schema-v1 exports retain the
+            // original allocation-aggregate capability and signed artifact format.
+            capability: super::MEMORY_PROFILE_CAPABILITY.to_owned(),
+            consent: LocalProfileConsent {
+                consent_uid: envelope.parameters.consent_uid,
+                policy_revision: envelope.parameters.consent_policy_revision,
+                expires_at_unix: consent_expire.timestamp(),
+                confirmed: true,
+            },
+            produced_at_unix: Utc::now().timestamp(),
+            expires_at_unix: expire.timestamp(),
+            nonce,
+            duration: Duration::from_millis(envelope.parameters.duration_millis),
+            sample_period: Duration::from_micros(envelope.parameters.sample_period_micros),
+            provenance,
+        };
+        let export = super::export_memory_profile(&request, identity, cancel)
+            .await
+            .map_err(capture_failure)?;
+        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
+            return Err(DiagnosticJobError::LimitExceeded);
         }
+        Ok(DiagnosticJobExecution {
+            job_id: envelope.job_id,
+            outcome: "SUCCEEDED".to_owned(),
+            reason: "COMPLETE".to_owned(),
+            artifact_uid: Some(export.artifact_uid),
+            artifact_sha256: Some(export.archive_sha256),
+            artifact_bytes: Some(export.archive_bytes),
+        })
     })
-    .await
-    .map_err(|_| DiagnosticJobError::CollectionFailed)?
-    .map_err(capture_failure)?;
-    if result.outcome() == ProfileOutcome::Unsupported {
-        return Ok(DiagnosticJobExecution {
+}
+
+fn execute_profile_threads_job<'a>(
+    envelope: DiagnosticJobEnvelope,
+    nonce: [u8; 32],
+    identity: &'a DeviceIdentity,
+    provenance: ProfileProvenance,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<DiagnosticJobExecution, DiagnosticJobError>> {
+    Box::pin(async move {
+        let expire = parse_time(&envelope.expire_time)?;
+        let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
+        let request = ProfileCaptureRequest {
+            organization_name: envelope.organization_name,
+            cluster_name: envelope.cluster_name,
+            device_name: envelope.device_name,
+            run_uid: envelope.job_id.clone(),
+            artifact_uid: envelope.parameters.artifact_uid.clone(),
+            schema_version: envelope.schema_version,
+            capability: THREAD_PROFILE_CAPABILITY.to_owned(),
+            consent: LocalProfileConsent {
+                consent_uid: envelope.parameters.consent_uid,
+                policy_revision: envelope.parameters.consent_policy_revision,
+                expires_at_unix: consent_expire.timestamp(),
+                confirmed: true,
+            },
+            produced_at_unix: Utc::now().timestamp(),
+            expires_at_unix: expire.timestamp(),
+            nonce,
+            duration: Duration::from_millis(envelope.parameters.duration_millis),
+            sample_period: Duration::from_micros(envelope.parameters.sample_period_micros),
+            provenance,
+        };
+        let scope = envelope.parameters.thread_scope.ok_or(DiagnosticJobError::Invalid)?;
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let timeout = Duration::from_secs(envelope.limits.timeout_seconds);
+        let owned_request = request.clone();
+        let owned_cancel = cancel.clone();
+        let result = tokio::task::spawn_blocking(move || match scope {
+            ThreadProfileScope::NativeThreads => capture_thread_profile(&owned_request, scope, &owned_cancel),
+            ThreadProfileScope::TokioRuntime => {
+                super::profile_threads::capture_runtime_profile(&owned_request, &metrics, timeout, &owned_cancel)
+            }
+        })
+        .await
+        .map_err(|_| DiagnosticJobError::CollectionFailed)?
+        .map_err(capture_failure)?;
+        if result.outcome() == ProfileOutcome::Unsupported {
+            return Ok(DiagnosticJobExecution {
+                job_id: envelope.job_id,
+                outcome: result.outcome().as_str().to_owned(),
+                reason: result.reason_code().as_str().to_owned(),
+                artifact_uid: None,
+                artifact_sha256: None,
+                artifact_bytes: None,
+            });
+        }
+        let export = encode_signed_profile_export(&request, &result, identity, cancel).map_err(export_failure)?;
+        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
+            return Err(DiagnosticJobError::LimitExceeded);
+        }
+        Ok(DiagnosticJobExecution {
             job_id: envelope.job_id,
             outcome: result.outcome().as_str().to_owned(),
             reason: result.reason_code().as_str().to_owned(),
-            artifact_uid: None,
-            artifact_sha256: None,
-            artifact_bytes: None,
-        });
-    }
-    let export = encode_signed_profile_export(&request, &result, identity, cancel).map_err(export_failure)?;
-    if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-        return Err(DiagnosticJobError::LimitExceeded);
-    }
-    Ok(DiagnosticJobExecution {
-        job_id: envelope.job_id,
-        outcome: result.outcome().as_str().to_owned(),
-        reason: result.reason_code().as_str().to_owned(),
-        artifact_uid: Some(export.artifact_uid),
-        artifact_sha256: Some(export.archive_sha256),
-        artifact_bytes: Some(export.archive_bytes),
+            artifact_uid: Some(export.artifact_uid),
+            artifact_sha256: Some(export.archive_sha256),
+            artifact_bytes: Some(export.archive_bytes),
+        })
     })
 }
 
-async fn execute_profile_cpu_job(
+fn execute_profile_cpu_job<'a>(
     envelope: DiagnosticJobEnvelope,
     nonce: [u8; 32],
-    identity: &DeviceIdentity,
+    identity: &'a DeviceIdentity,
     provenance: ProfileProvenance,
-    cancel: &CancellationToken,
-) -> Result<DiagnosticJobExecution, DiagnosticJobError> {
-    let expire = parse_time(&envelope.expire_time)?;
-    let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
-    let request = ProfileCaptureRequest {
-        organization_name: envelope.organization_name,
-        cluster_name: envelope.cluster_name,
-        device_name: envelope.device_name,
-        run_uid: envelope.job_id.clone(),
-        artifact_uid: envelope.parameters.artifact_uid.clone(),
-        schema_version: envelope.schema_version,
-        capability: CPU_PROFILE_CAPABILITY.to_owned(),
-        consent: LocalProfileConsent {
-            consent_uid: envelope.parameters.consent_uid,
-            policy_revision: envelope.parameters.consent_policy_revision,
-            expires_at_unix: consent_expire.timestamp(),
-            confirmed: true,
-        },
-        produced_at_unix: Utc::now().timestamp(),
-        expires_at_unix: expire.timestamp(),
-        nonce,
-        duration: Duration::from_millis(envelope.parameters.duration_millis),
-        sample_period: Duration::from_micros(envelope.parameters.sample_period_micros),
-        provenance,
-    };
-    let result = capture_cpu_profile(&request, cancel).await.map_err(capture_failure)?;
-    let export = encode_signed_profile_export(&request, &result, identity, cancel).map_err(export_failure)?;
-    if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-        return Err(DiagnosticJobError::LimitExceeded);
-    }
-    let outcome = result.outcome().as_str();
-    let reason = result.reason_code().as_str();
-    Ok(DiagnosticJobExecution {
-        job_id: envelope.job_id,
-        outcome: outcome.to_owned(),
-        reason: reason.to_owned(),
-        artifact_uid: Some(export.artifact_uid),
-        artifact_sha256: Some(export.archive_sha256),
-        artifact_bytes: Some(export.archive_bytes),
-    })
-}
-
-async fn execute_top_api_job(
-    envelope: DiagnosticJobEnvelope,
-    nonce: [u8; 32],
-    identity: &DeviceIdentity,
-    provenance: ProfileProvenance,
-    cancel: &CancellationToken,
-) -> Result<DiagnosticJobExecution, DiagnosticJobError> {
-    let expire = parse_time(&envelope.expire_time)?;
-    let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
-    let request = TopCaptureRequest {
-        scope: TopCaptureScope {
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<DiagnosticJobExecution, DiagnosticJobError>> {
+    Box::pin(async move {
+        let expire = parse_time(&envelope.expire_time)?;
+        let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
+        let request = ProfileCaptureRequest {
             organization_name: envelope.organization_name,
             cluster_name: envelope.cluster_name,
             device_name: envelope.device_name,
             run_uid: envelope.job_id.clone(),
-            artifact_uid: envelope.parameters.artifact_uid,
-            policy_revision: envelope.parameters.consent_policy_revision,
-            run_expires_at_unix: expire.timestamp(),
-            executable_sha256: provenance.executable_sha256().to_owned(),
-            build_features: provenance.build_features().to_vec(),
-            consent: LocalTopConsent {
-                uid: envelope.parameters.consent_uid,
-                tool_id: TOP_API_JOB_TYPE.to_owned(),
-                classification: TOP_CLASSIFICATION.to_owned(),
-                active: true,
+            artifact_uid: envelope.parameters.artifact_uid.clone(),
+            schema_version: envelope.schema_version,
+            capability: CPU_PROFILE_CAPABILITY.to_owned(),
+            consent: LocalProfileConsent {
+                consent_uid: envelope.parameters.consent_uid,
+                policy_revision: envelope.parameters.consent_policy_revision,
                 expires_at_unix: consent_expire.timestamp(),
+                confirmed: true,
             },
-        },
-        limits: TopCaptureLimits {
-            max_duration_millis: envelope.parameters.duration_millis,
-            max_working_memory_bytes: envelope.limits.max_memory_bytes,
-            max_cpu_millis: envelope.limits.max_cpu_millis,
-            ..TopCaptureLimits::default()
-        },
-        window: Duration::from_millis(envelope.parameters.duration_millis),
-        export_validity: MAX_TOP_EXPORT_VALIDITY,
-    };
-    let result = capture_top_api(&request, TopApiOperation::GetObject, cancel)
-        .await
-        .map_err(top_capture_failure)?;
-    let outcome = result.outcome.as_str().to_owned();
-    let reason = result.reason_code.as_str().to_owned();
-    if !matches!(result.outcome, TopOutcome::Succeeded | TopOutcome::Partial) {
-        return Ok(DiagnosticJobExecution {
+            produced_at_unix: Utc::now().timestamp(),
+            expires_at_unix: expire.timestamp(),
+            nonce,
+            duration: Duration::from_millis(envelope.parameters.duration_millis),
+            sample_period: Duration::from_micros(envelope.parameters.sample_period_micros),
+            provenance,
+        };
+        let result = capture_cpu_profile(&request, cancel).await.map_err(capture_failure)?;
+        let export = encode_signed_profile_export(&request, &result, identity, cancel).map_err(export_failure)?;
+        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
+            return Err(DiagnosticJobError::LimitExceeded);
+        }
+        let outcome = result.outcome().as_str();
+        let reason = result.reason_code().as_str();
+        Ok(DiagnosticJobExecution {
             job_id: envelope.job_id,
-            outcome,
-            reason,
-            artifact_uid: None,
-            artifact_sha256: None,
-            artifact_bytes: None,
-        });
-    }
-    let export = sign_top_export_with_nonce(&request, &result, identity, cancel, nonce).map_err(top_export_failure)?;
-    if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-        return Err(DiagnosticJobError::LimitExceeded);
-    }
-    Ok(DiagnosticJobExecution {
-        job_id: envelope.job_id,
-        outcome,
-        reason,
-        artifact_uid: Some(export.artifact_uid),
-        artifact_sha256: Some(export.archive_sha256),
-        artifact_bytes: Some(export.archive_bytes),
+            outcome: outcome.to_owned(),
+            reason: reason.to_owned(),
+            artifact_uid: Some(export.artifact_uid),
+            artifact_sha256: Some(export.archive_sha256),
+            artifact_bytes: Some(export.archive_bytes),
+        })
     })
 }
 
-async fn execute_top_disk_job(
+fn execute_top_api_job<'a>(
     envelope: DiagnosticJobEnvelope,
     nonce: [u8; 32],
-    identity: &DeviceIdentity,
+    identity: &'a DeviceIdentity,
     provenance: ProfileProvenance,
-    cancel: &CancellationToken,
-) -> Result<DiagnosticJobExecution, DiagnosticJobError> {
-    let expire = parse_time(&envelope.expire_time)?;
-    let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
-    let request = TopCaptureRequest {
-        scope: TopCaptureScope {
-            organization_name: envelope.organization_name,
-            cluster_name: envelope.cluster_name,
-            device_name: envelope.device_name,
-            run_uid: envelope.job_id.clone(),
-            artifact_uid: envelope.parameters.artifact_uid,
-            policy_revision: envelope.parameters.consent_policy_revision,
-            run_expires_at_unix: expire.timestamp(),
-            executable_sha256: provenance.executable_sha256().to_owned(),
-            build_features: provenance.build_features().to_vec(),
-            consent: LocalTopConsent {
-                uid: envelope.parameters.consent_uid,
-                tool_id: TOP_DISK_JOB_TYPE.to_owned(),
-                classification: TOP_CLASSIFICATION.to_owned(),
-                active: true,
-                expires_at_unix: consent_expire.timestamp(),
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<DiagnosticJobExecution, DiagnosticJobError>> {
+    Box::pin(async move {
+        let expire = parse_time(&envelope.expire_time)?;
+        let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
+        let request = TopCaptureRequest {
+            scope: TopCaptureScope {
+                organization_name: envelope.organization_name,
+                cluster_name: envelope.cluster_name,
+                device_name: envelope.device_name,
+                run_uid: envelope.job_id.clone(),
+                artifact_uid: envelope.parameters.artifact_uid,
+                policy_revision: envelope.parameters.consent_policy_revision,
+                run_expires_at_unix: expire.timestamp(),
+                executable_sha256: provenance.executable_sha256().to_owned(),
+                build_features: provenance.build_features().to_vec(),
+                consent: LocalTopConsent {
+                    uid: envelope.parameters.consent_uid,
+                    tool_id: TOP_API_JOB_TYPE.to_owned(),
+                    classification: TOP_CLASSIFICATION.to_owned(),
+                    active: true,
+                    expires_at_unix: consent_expire.timestamp(),
+                },
             },
-        },
-        limits: TopCaptureLimits {
-            // Measured sampling time includes scheduling overhead within the signed job timeout.
-            max_duration_millis: envelope.limits.timeout_seconds * 1_000,
-            max_working_memory_bytes: envelope.limits.max_memory_bytes,
-            max_cpu_millis: envelope.limits.max_cpu_millis,
-            ..TopCaptureLimits::default()
-        },
-        window: Duration::from_millis(envelope.parameters.duration_millis),
-        export_validity: MAX_TOP_EXPORT_VALIDITY,
-    };
-    let result = capture_top_disk(&request, cancel).await.map_err(top_capture_failure)?;
-    let outcome = result.outcome.as_str().to_owned();
-    let reason = result.reason_code.as_str().to_owned();
-    if !matches!(result.outcome, TopOutcome::Succeeded | TopOutcome::Partial) {
-        return Ok(DiagnosticJobExecution {
+            limits: TopCaptureLimits {
+                max_duration_millis: envelope.parameters.duration_millis,
+                max_working_memory_bytes: envelope.limits.max_memory_bytes,
+                max_cpu_millis: envelope.limits.max_cpu_millis,
+                ..TopCaptureLimits::default()
+            },
+            window: Duration::from_millis(envelope.parameters.duration_millis),
+            export_validity: MAX_TOP_EXPORT_VALIDITY,
+        };
+        let result = capture_top_api(&request, TopApiOperation::GetObject, cancel)
+            .await
+            .map_err(top_capture_failure)?;
+        let outcome = result.outcome.as_str().to_owned();
+        let reason = result.reason_code.as_str().to_owned();
+        if !matches!(result.outcome, TopOutcome::Succeeded | TopOutcome::Partial) {
+            return Ok(DiagnosticJobExecution {
+                job_id: envelope.job_id,
+                outcome,
+                reason,
+                artifact_uid: None,
+                artifact_sha256: None,
+                artifact_bytes: None,
+            });
+        }
+        let export = sign_top_export_with_nonce(&request, &result, identity, cancel, nonce).map_err(top_export_failure)?;
+        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
+            return Err(DiagnosticJobError::LimitExceeded);
+        }
+        Ok(DiagnosticJobExecution {
             job_id: envelope.job_id,
             outcome,
             reason,
-            artifact_uid: None,
-            artifact_sha256: None,
-            artifact_bytes: None,
-        });
-    }
-    let export = sign_top_export_with_nonce(&request, &result, identity, cancel, nonce).map_err(top_export_failure)?;
-    if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-        return Err(DiagnosticJobError::LimitExceeded);
-    }
-    Ok(DiagnosticJobExecution {
-        job_id: envelope.job_id,
-        outcome,
-        reason,
-        artifact_uid: Some(export.artifact_uid),
-        artifact_sha256: Some(export.archive_sha256),
-        artifact_bytes: Some(export.archive_bytes),
+            artifact_uid: Some(export.artifact_uid),
+            artifact_sha256: Some(export.archive_sha256),
+            artifact_bytes: Some(export.archive_bytes),
+        })
     })
 }
 
-async fn execute_top_locks_job(
+fn execute_top_disk_job<'a>(
     envelope: DiagnosticJobEnvelope,
     nonce: [u8; 32],
-    identity: &DeviceIdentity,
+    identity: &'a DeviceIdentity,
     provenance: ProfileProvenance,
-    cancel: &CancellationToken,
-) -> Result<DiagnosticJobExecution, DiagnosticJobError> {
-    let expire = parse_time(&envelope.expire_time)?;
-    let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
-    let request = TopCaptureRequest {
-        scope: TopCaptureScope {
-            organization_name: envelope.organization_name,
-            cluster_name: envelope.cluster_name,
-            device_name: envelope.device_name,
-            run_uid: envelope.job_id.clone(),
-            artifact_uid: envelope.parameters.artifact_uid,
-            policy_revision: envelope.parameters.consent_policy_revision,
-            run_expires_at_unix: expire.timestamp(),
-            executable_sha256: provenance.executable_sha256().to_owned(),
-            build_features: provenance.build_features().to_vec(),
-            consent: LocalTopConsent {
-                uid: envelope.parameters.consent_uid,
-                tool_id: TOP_LOCKS_JOB_TYPE.to_owned(),
-                classification: TOP_CLASSIFICATION.to_owned(),
-                active: true,
-                expires_at_unix: consent_expire.timestamp(),
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<DiagnosticJobExecution, DiagnosticJobError>> {
+    Box::pin(async move {
+        let expire = parse_time(&envelope.expire_time)?;
+        let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
+        let request = TopCaptureRequest {
+            scope: TopCaptureScope {
+                organization_name: envelope.organization_name,
+                cluster_name: envelope.cluster_name,
+                device_name: envelope.device_name,
+                run_uid: envelope.job_id.clone(),
+                artifact_uid: envelope.parameters.artifact_uid,
+                policy_revision: envelope.parameters.consent_policy_revision,
+                run_expires_at_unix: expire.timestamp(),
+                executable_sha256: provenance.executable_sha256().to_owned(),
+                build_features: provenance.build_features().to_vec(),
+                consent: LocalTopConsent {
+                    uid: envelope.parameters.consent_uid,
+                    tool_id: TOP_DISK_JOB_TYPE.to_owned(),
+                    classification: TOP_CLASSIFICATION.to_owned(),
+                    active: true,
+                    expires_at_unix: consent_expire.timestamp(),
+                },
             },
-        },
-        limits: TopCaptureLimits {
-            max_duration_millis: envelope.parameters.duration_millis,
-            max_working_memory_bytes: envelope.limits.max_memory_bytes,
-            max_cpu_millis: envelope.limits.max_cpu_millis,
-            ..TopCaptureLimits::default()
-        },
-        window: Duration::from_millis(envelope.parameters.duration_millis),
-        export_validity: MAX_TOP_EXPORT_VALIDITY,
-    };
-    let result = capture_top_locks(&request, cancel).await.map_err(top_capture_failure)?;
-    let outcome = result.outcome.as_str().to_owned();
-    let reason = result.reason_code.as_str().to_owned();
-    if !matches!(result.outcome, TopOutcome::Succeeded | TopOutcome::Partial) {
-        return Ok(DiagnosticJobExecution {
+            limits: TopCaptureLimits {
+                // Measured sampling time includes scheduling overhead within the signed job timeout.
+                max_duration_millis: envelope.limits.timeout_seconds * 1_000,
+                max_working_memory_bytes: envelope.limits.max_memory_bytes,
+                max_cpu_millis: envelope.limits.max_cpu_millis,
+                ..TopCaptureLimits::default()
+            },
+            window: Duration::from_millis(envelope.parameters.duration_millis),
+            export_validity: MAX_TOP_EXPORT_VALIDITY,
+        };
+        let result = capture_top_disk(&request, cancel).await.map_err(top_capture_failure)?;
+        let outcome = result.outcome.as_str().to_owned();
+        let reason = result.reason_code.as_str().to_owned();
+        if !matches!(result.outcome, TopOutcome::Succeeded | TopOutcome::Partial) {
+            return Ok(DiagnosticJobExecution {
+                job_id: envelope.job_id,
+                outcome,
+                reason,
+                artifact_uid: None,
+                artifact_sha256: None,
+                artifact_bytes: None,
+            });
+        }
+        let export = sign_top_export_with_nonce(&request, &result, identity, cancel, nonce).map_err(top_export_failure)?;
+        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
+            return Err(DiagnosticJobError::LimitExceeded);
+        }
+        Ok(DiagnosticJobExecution {
             job_id: envelope.job_id,
             outcome,
             reason,
-            artifact_uid: None,
-            artifact_sha256: None,
-            artifact_bytes: None,
-        });
-    }
-    let export = sign_top_export_with_nonce(&request, &result, identity, cancel, nonce).map_err(top_export_failure)?;
-    if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-        return Err(DiagnosticJobError::LimitExceeded);
-    }
-    Ok(DiagnosticJobExecution {
-        job_id: envelope.job_id,
-        outcome,
-        reason,
-        artifact_uid: Some(export.artifact_uid),
-        artifact_sha256: Some(export.archive_sha256),
-        artifact_bytes: Some(export.archive_bytes),
+            artifact_uid: Some(export.artifact_uid),
+            artifact_sha256: Some(export.archive_sha256),
+            artifact_bytes: Some(export.archive_bytes),
+        })
     })
 }
 
-async fn execute_top_rpc_job(
+fn execute_top_locks_job<'a>(
     envelope: DiagnosticJobEnvelope,
     nonce: [u8; 32],
-    identity: &DeviceIdentity,
+    identity: &'a DeviceIdentity,
     provenance: ProfileProvenance,
-    cancel: &CancellationToken,
-) -> Result<DiagnosticJobExecution, DiagnosticJobError> {
-    let expire = parse_time(&envelope.expire_time)?;
-    let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
-    let request = TopCaptureRequest {
-        scope: TopCaptureScope {
-            organization_name: envelope.organization_name,
-            cluster_name: envelope.cluster_name,
-            device_name: envelope.device_name,
-            run_uid: envelope.job_id.clone(),
-            artifact_uid: envelope.parameters.artifact_uid,
-            policy_revision: envelope.parameters.consent_policy_revision,
-            run_expires_at_unix: expire.timestamp(),
-            executable_sha256: provenance.executable_sha256().to_owned(),
-            build_features: provenance.build_features().to_vec(),
-            consent: LocalTopConsent {
-                uid: envelope.parameters.consent_uid,
-                tool_id: TOP_RPC_JOB_TYPE.to_owned(),
-                classification: TOP_CLASSIFICATION.to_owned(),
-                active: true,
-                expires_at_unix: consent_expire.timestamp(),
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<DiagnosticJobExecution, DiagnosticJobError>> {
+    Box::pin(async move {
+        let expire = parse_time(&envelope.expire_time)?;
+        let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
+        let request = TopCaptureRequest {
+            scope: TopCaptureScope {
+                organization_name: envelope.organization_name,
+                cluster_name: envelope.cluster_name,
+                device_name: envelope.device_name,
+                run_uid: envelope.job_id.clone(),
+                artifact_uid: envelope.parameters.artifact_uid,
+                policy_revision: envelope.parameters.consent_policy_revision,
+                run_expires_at_unix: expire.timestamp(),
+                executable_sha256: provenance.executable_sha256().to_owned(),
+                build_features: provenance.build_features().to_vec(),
+                consent: LocalTopConsent {
+                    uid: envelope.parameters.consent_uid,
+                    tool_id: TOP_LOCKS_JOB_TYPE.to_owned(),
+                    classification: TOP_CLASSIFICATION.to_owned(),
+                    active: true,
+                    expires_at_unix: consent_expire.timestamp(),
+                },
             },
-        },
-        limits: TopCaptureLimits {
-            max_duration_millis: envelope.parameters.duration_millis,
-            max_working_memory_bytes: envelope.limits.max_memory_bytes,
-            max_cpu_millis: envelope.limits.max_cpu_millis,
-            ..TopCaptureLimits::default()
-        },
-        window: Duration::from_millis(envelope.parameters.duration_millis),
-        export_validity: MAX_TOP_EXPORT_VALIDITY,
-    };
-    let result = capture_top_rpc(&request, cancel).await.map_err(top_capture_failure)?;
-    let outcome = result.outcome.as_str().to_owned();
-    let reason = result.reason_code.as_str().to_owned();
-    if !matches!(result.outcome, TopOutcome::Succeeded | TopOutcome::Partial) {
-        return Ok(DiagnosticJobExecution {
+            limits: TopCaptureLimits {
+                max_duration_millis: envelope.parameters.duration_millis,
+                max_working_memory_bytes: envelope.limits.max_memory_bytes,
+                max_cpu_millis: envelope.limits.max_cpu_millis,
+                ..TopCaptureLimits::default()
+            },
+            window: Duration::from_millis(envelope.parameters.duration_millis),
+            export_validity: MAX_TOP_EXPORT_VALIDITY,
+        };
+        let result = capture_top_locks(&request, cancel).await.map_err(top_capture_failure)?;
+        let outcome = result.outcome.as_str().to_owned();
+        let reason = result.reason_code.as_str().to_owned();
+        if !matches!(result.outcome, TopOutcome::Succeeded | TopOutcome::Partial) {
+            return Ok(DiagnosticJobExecution {
+                job_id: envelope.job_id,
+                outcome,
+                reason,
+                artifact_uid: None,
+                artifact_sha256: None,
+                artifact_bytes: None,
+            });
+        }
+        let export = sign_top_export_with_nonce(&request, &result, identity, cancel, nonce).map_err(top_export_failure)?;
+        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
+            return Err(DiagnosticJobError::LimitExceeded);
+        }
+        Ok(DiagnosticJobExecution {
             job_id: envelope.job_id,
             outcome,
             reason,
-            artifact_uid: None,
-            artifact_sha256: None,
-            artifact_bytes: None,
-        });
-    }
-    let export = sign_top_export_with_nonce(&request, &result, identity, cancel, nonce).map_err(top_export_failure)?;
-    if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-        return Err(DiagnosticJobError::LimitExceeded);
-    }
-    Ok(DiagnosticJobExecution {
-        job_id: envelope.job_id,
-        outcome,
-        reason,
-        artifact_uid: Some(export.artifact_uid),
-        artifact_sha256: Some(export.archive_sha256),
-        artifact_bytes: Some(export.archive_bytes),
+            artifact_uid: Some(export.artifact_uid),
+            artifact_sha256: Some(export.archive_sha256),
+            artifact_bytes: Some(export.archive_bytes),
+        })
+    })
+}
+
+fn execute_top_rpc_job<'a>(
+    envelope: DiagnosticJobEnvelope,
+    nonce: [u8; 32],
+    identity: &'a DeviceIdentity,
+    provenance: ProfileProvenance,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<DiagnosticJobExecution, DiagnosticJobError>> {
+    Box::pin(async move {
+        let expire = parse_time(&envelope.expire_time)?;
+        let consent_expire = parse_time(&envelope.parameters.consent_expires_at)?;
+        let request = TopCaptureRequest {
+            scope: TopCaptureScope {
+                organization_name: envelope.organization_name,
+                cluster_name: envelope.cluster_name,
+                device_name: envelope.device_name,
+                run_uid: envelope.job_id.clone(),
+                artifact_uid: envelope.parameters.artifact_uid,
+                policy_revision: envelope.parameters.consent_policy_revision,
+                run_expires_at_unix: expire.timestamp(),
+                executable_sha256: provenance.executable_sha256().to_owned(),
+                build_features: provenance.build_features().to_vec(),
+                consent: LocalTopConsent {
+                    uid: envelope.parameters.consent_uid,
+                    tool_id: TOP_RPC_JOB_TYPE.to_owned(),
+                    classification: TOP_CLASSIFICATION.to_owned(),
+                    active: true,
+                    expires_at_unix: consent_expire.timestamp(),
+                },
+            },
+            limits: TopCaptureLimits {
+                max_duration_millis: envelope.parameters.duration_millis,
+                max_working_memory_bytes: envelope.limits.max_memory_bytes,
+                max_cpu_millis: envelope.limits.max_cpu_millis,
+                ..TopCaptureLimits::default()
+            },
+            window: Duration::from_millis(envelope.parameters.duration_millis),
+            export_validity: MAX_TOP_EXPORT_VALIDITY,
+        };
+        let result = capture_top_rpc(&request, cancel).await.map_err(top_capture_failure)?;
+        let outcome = result.outcome.as_str().to_owned();
+        let reason = result.reason_code.as_str().to_owned();
+        if !matches!(result.outcome, TopOutcome::Succeeded | TopOutcome::Partial) {
+            return Ok(DiagnosticJobExecution {
+                job_id: envelope.job_id,
+                outcome,
+                reason,
+                artifact_uid: None,
+                artifact_sha256: None,
+                artifact_bytes: None,
+            });
+        }
+        let export = sign_top_export_with_nonce(&request, &result, identity, cancel, nonce).map_err(top_export_failure)?;
+        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
+            return Err(DiagnosticJobError::LimitExceeded);
+        }
+        Ok(DiagnosticJobExecution {
+            job_id: envelope.job_id,
+            outcome,
+            reason,
+            artifact_uid: Some(export.artifact_uid),
+            artifact_sha256: Some(export.archive_sha256),
+            artifact_bytes: Some(export.archive_bytes),
+        })
     })
 }
 

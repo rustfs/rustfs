@@ -29,6 +29,7 @@ use crate::{
     notify_iam_delete_policy, notify_iam_delete_user, notify_iam_load_group, notify_iam_load_policy,
     notify_iam_load_policy_mapping, notify_iam_load_service_account, notify_iam_load_user,
 };
+use futures::future::BoxFuture;
 use rustfs_credentials::{Credentials, EMBEDDED_POLICY_TYPE, INHERITED_POLICY_TYPE};
 use rustfs_madmin::AddOrUpdateUserReq;
 use rustfs_madmin::GroupDesc;
@@ -148,6 +149,9 @@ fn get_policy_plugin_state() -> &'static arc_swap::ArcSwap<PolicyPluginState> {
         state
     })
 }
+
+pub type SecretKeyRotationResult = Result<(OffsetDateTime, rustfs_madmin::AccountStatus, usize)>;
+pub type ServiceAccountWithClaimsResult = Result<(Credentials, OffsetDateTime, HashMap<String, Value>)>;
 
 #[derive(Clone)]
 pub struct IamSys<T> {
@@ -502,24 +506,24 @@ impl PreparedIamAuth {
 
 impl<T: Store> IamSys<T> {
     /// For the authenticated, explicitly configured broker handler only.
-    pub async fn read_active_plugin_delegation_for_broker(
-        &self,
-        id: &str,
+    pub fn read_active_plugin_delegation_for_broker<'a>(
+        &'a self,
+        id: &'a str,
         now: u64,
-    ) -> std::result::Result<crate::delegation::Delegation, crate::delegation::DelegationError> {
-        crate::delegation::read_active_for_broker(&self.store.api, id, now).await
+    ) -> BoxFuture<'a, std::result::Result<crate::delegation::Delegation, crate::delegation::DelegationError>> {
+        Box::pin(async move { crate::delegation::read_active_for_broker(&self.store.api, id, now).await })
     }
     /// Bind a registration request to the actual signing secret and durable owner revision.
     /// Call before reading the request body; do not obtain a new snapshot on publication failure.
     ///
     /// # Errors
     /// Rejects missing, stale or non-regular signing authority and unavailable/corrupt storage.
-    pub async fn prepare_plugin_delegation_owner(
-        &self,
-        access_key: &str,
-        signing_secret: &str,
-    ) -> std::result::Result<crate::delegation::RegistrationOwner, crate::delegation::DelegationError> {
-        crate::delegation::prepare_owner(&self.store.api, access_key, signing_secret).await
+    pub fn prepare_plugin_delegation_owner<'a>(
+        &'a self,
+        access_key: &'a str,
+        signing_secret: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<crate::delegation::RegistrationOwner, crate::delegation::DelegationError>> {
+        Box::pin(async move { crate::delegation::prepare_owner(&self.store.api, access_key, signing_secret).await })
     }
     /// Publish restrictions only while the request-bound owner snapshot remains current.
     /// Consumes the snapshot; failure requires a new authenticated request, never rebinding by name.
@@ -527,37 +531,37 @@ impl<T: Store> IamSys<T> {
     ///
     /// # Errors
     /// Rejects invalid restrictions, changed owner snapshots, and unavailable/corrupt persistence.
-    pub async fn create_plugin_delegation(
+    pub fn create_plugin_delegation(
         &self,
         owner: crate::delegation::RegistrationOwner,
         restrictions: crate::delegation::Restrictions,
         now: u64,
-    ) -> std::result::Result<crate::delegation::Delegation, crate::delegation::DelegationError> {
-        crate::delegation::create(&self.store.api, owner, restrictions, now).await
+    ) -> BoxFuture<'_, std::result::Result<crate::delegation::Delegation, crate::delegation::DelegationError>> {
+        Box::pin(async move { crate::delegation::create(&self.store.api, owner, restrictions, now).await })
     }
-    pub async fn revoke_plugin_delegation(
-        &self,
-        owner: &str,
-        id: &str,
-    ) -> std::result::Result<(), crate::delegation::DelegationError> {
-        crate::delegation::revoke(&self.store.api, owner, id).await
+    pub fn revoke_plugin_delegation<'a>(
+        &'a self,
+        owner: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<(), crate::delegation::DelegationError>> {
+        Box::pin(async move { crate::delegation::revoke(&self.store.api, owner, id).await })
     }
-    pub async fn read_active_plugin_delegation(
-        &self,
-        owner: &str,
-        id: &str,
+    pub fn read_active_plugin_delegation<'a>(
+        &'a self,
+        owner: &'a str,
+        id: &'a str,
         now: u64,
-    ) -> std::result::Result<crate::delegation::Delegation, crate::delegation::DelegationError> {
-        crate::delegation::read_active(&self.store.api, owner, id, now).await
+    ) -> BoxFuture<'a, std::result::Result<crate::delegation::Delegation, crate::delegation::DelegationError>> {
+        Box::pin(async move { crate::delegation::read_active(&self.store.api, owner, id, now).await })
     }
     /// Reads an owned delegation record for historical lookups, including expired or explicitly revoked records.
     /// Owner identity writes invalidate ownership even for historical lookups.
-    pub async fn read_owned_plugin_delegation(
-        &self,
-        owner: &str,
-        id: &str,
-    ) -> std::result::Result<crate::delegation::Delegation, crate::delegation::DelegationError> {
-        crate::delegation::read_owned(&self.store.api, owner, id).await
+    pub fn read_owned_plugin_delegation<'a>(
+        &'a self,
+        owner: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<crate::delegation::Delegation, crate::delegation::DelegationError>> {
+        Box::pin(async move { crate::delegation::read_owned(&self.store.api, owner, id).await })
     }
 
     /// Create a new IamSys instance with the given IamCache store
@@ -637,82 +641,87 @@ where
         (**get_policy_plugin_state().load()).clone()
     }
 
-    pub async fn load_group(&self, name: &str) -> Result<()> {
-        self.store.group_notification_handler(name).await
+    pub fn load_group<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.store.group_notification_handler(name).await })
     }
 
-    pub async fn load_groups(&self, m: &mut HashMap<String, GroupInfo>) -> Result<()> {
-        self.store.api.load_groups(m).await
+    pub fn load_groups<'a>(&'a self, m: &'a mut HashMap<String, GroupInfo>) -> BoxFuture<'a, Result<()>> {
+        self.store.api.load_groups(m)
     }
 
-    pub async fn load_policy(&self, name: &str) -> Result<()> {
-        self.store.policy_notification_handler(name).await
+    pub fn load_policy<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.store.policy_notification_handler(name).await })
     }
 
-    pub async fn load_policy_mapping(&self, name: &str, user_type: UserType, is_group: bool) -> Result<()> {
-        self.store
-            .policy_mapping_notification_handler(name, user_type, is_group)
-            .await
-    }
-
-    pub async fn load_user(&self, name: &str, user_type: UserType) -> Result<()> {
-        self.store.user_notification_handler(name, user_type).await
-    }
-
-    pub async fn load_users(&self, user_type: UserType, m: &mut HashMap<String, UserIdentity>) -> Result<()> {
-        self.store.api.load_users(user_type, m).await?;
-        Ok(())
-    }
-
-    pub async fn load_service_account(&self, name: &str) -> Result<()> {
-        self.store.user_notification_handler(name, UserType::Svc).await
-    }
-
-    pub async fn delete_policy(&self, name: &str, notify: bool) -> Result<()> {
-        for k in get_default_policies().keys() {
-            if k == name {
-                return Err(Error::other("system policy can not be deleted"));
-            }
-        }
-
-        self.store.delete_policy(name, notify).await?;
-
-        if !notify || self.has_watcher() {
-            return Ok(());
-        }
-
-        for r in notify_iam_delete_policy(name).await {
-            if let Some(err) = r.err {
-                warn!("notify delete_policy failed: {}", err);
-            }
-        }
-
-        Ok(())
-    }
-
-    pub async fn info_policy(&self, name: &str) -> Result<rustfs_madmin::PolicyInfo> {
-        let d = self.store.get_policy_doc(name).await?;
-        let pdata = d.policy.to_export_value()?;
-
-        Ok(rustfs_madmin::PolicyInfo {
-            policy_name: name.to_string(),
-            policy: pdata,
-            create_date: d.create_date,
-            update_date: d.update_date,
+    pub fn load_policy_mapping<'a>(&'a self, name: &'a str, user_type: UserType, is_group: bool) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.store
+                .policy_mapping_notification_handler(name, user_type, is_group)
+                .await
         })
     }
 
-    pub async fn load_mapped_policies(
-        &self,
-        user_type: UserType,
-        is_group: bool,
-        m: &mut HashMap<String, MappedPolicy>,
-    ) -> Result<()> {
-        self.store.api.load_mapped_policies(user_type, is_group, m).await
+    pub fn load_user<'a>(&'a self, name: &'a str, user_type: UserType) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.store.user_notification_handler(name, user_type).await })
     }
 
-    pub async fn list_policies(&self, bucket_name: &str) -> Result<HashMap<String, Policy>> {
-        self.store.list_policies(bucket_name).await
+    pub fn load_users<'a>(&'a self, user_type: UserType, m: &'a mut HashMap<String, UserIdentity>) -> BoxFuture<'a, Result<()>> {
+        self.store.api.load_users(user_type, m)
+    }
+
+    pub fn load_service_account<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.store.user_notification_handler(name, UserType::Svc).await })
+    }
+
+    pub fn delete_policy<'a>(&'a self, name: &'a str, notify: bool) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            for k in get_default_policies().keys() {
+                if k == name {
+                    return Err(Error::other("system policy can not be deleted"));
+                }
+            }
+
+            self.store.delete_policy(name, notify).await?;
+
+            if !notify || self.has_watcher() {
+                return Ok(());
+            }
+
+            for r in notify_iam_delete_policy(name).await {
+                if let Some(err) = r.err {
+                    warn!("notify delete_policy failed: {}", err);
+                }
+            }
+
+            Ok(())
+        })
+    }
+
+    pub fn info_policy<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<rustfs_madmin::PolicyInfo>> {
+        Box::pin(async move {
+            let d = self.store.get_policy_doc(name).await?;
+            let pdata = d.policy.to_export_value()?;
+
+            Ok::<_, Error>(rustfs_madmin::PolicyInfo {
+                policy_name: name.to_string(),
+                policy: pdata,
+                create_date: d.create_date,
+                update_date: d.update_date,
+            })
+        })
+    }
+
+    pub fn load_mapped_policies<'a>(
+        &'a self,
+        user_type: UserType,
+        is_group: bool,
+        m: &'a mut HashMap<String, MappedPolicy>,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.store.api.load_mapped_policies(user_type, is_group, m)
+    }
+
+    pub fn list_policies<'a>(&'a self, bucket_name: &'a str) -> BoxFuture<'a, Result<HashMap<String, Policy>>> {
+        Box::pin(async move { self.store.list_policies(bucket_name).await })
     }
 
     /// Backward-compatible misspelling retained until the next breaking release.
@@ -720,62 +729,73 @@ where
         since = "1.0.0",
         note = "use list_policies instead; this alias will be removed in the next breaking release"
     )]
-    pub async fn list_polices(&self, bucket_name: &str) -> Result<HashMap<String, Policy>> {
-        self.list_policies(bucket_name).await
+    pub fn list_polices<'a>(&'a self, bucket_name: &'a str) -> BoxFuture<'a, Result<HashMap<String, Policy>>> {
+        self.list_policies(bucket_name)
     }
 
-    pub async fn list_policy_docs(&self, bucket_name: &str) -> Result<HashMap<String, PolicyDoc>> {
-        self.store.list_policy_docs(bucket_name).await
+    pub fn list_policy_docs<'a>(&'a self, bucket_name: &'a str) -> BoxFuture<'a, Result<HashMap<String, PolicyDoc>>> {
+        Box::pin(async move { self.store.list_policy_docs(bucket_name).await })
     }
 
-    pub async fn set_policy(&self, name: &str, policy: Policy) -> Result<OffsetDateTime> {
-        self.set_policy_at(name, policy, OffsetDateTime::now_utc()).await
+    pub fn set_policy<'a>(&'a self, name: &'a str, policy: Policy) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move { self.set_policy_at(name, policy, OffsetDateTime::now_utc()).await })
     }
 
     /// [`Self::set_policy`] stamping the document with `updated_at` (a
     /// replicated edit's source time) instead of the local clock; see
     /// `IamCache::set_policy_at` (backlog#2291).
-    pub async fn set_policy_at(&self, name: &str, policy: Policy, updated_at: OffsetDateTime) -> Result<OffsetDateTime> {
-        if name.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX) {
-            return Err(IamError::InvalidArgument);
-        }
-        let updated_at = self.store.set_policy_at(name, policy, updated_at).await?;
+    pub fn set_policy_at<'a>(
+        &'a self,
+        name: &'a str,
+        policy: Policy,
+        updated_at: OffsetDateTime,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            if name.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX) {
+                return Err(IamError::InvalidArgument);
+            }
+            let updated_at = self.store.set_policy_at(name, policy, updated_at).await?;
 
-        if !self.has_watcher() {
-            for r in notify_iam_load_policy(name).await {
-                if let Some(err) = r.err {
-                    warn!("notify load_policy failed: {}", err);
+            if !self.has_watcher() {
+                for r in notify_iam_load_policy(name).await {
+                    if let Some(err) = r.err {
+                        warn!("notify load_policy failed: {}", err);
+                    }
                 }
             }
-        }
 
-        Ok(updated_at)
+            Ok(updated_at)
+        })
     }
 
-    pub async fn get_role_policy(&self, arn_str: &str) -> Result<(ARN, String)> {
-        let Some(arn) = ARN::parse(arn_str).ok() else {
-            return Err(Error::other("Invalid ARN"));
-        };
+    pub fn get_role_policy<'a>(&'a self, arn_str: &'a str) -> BoxFuture<'a, Result<(ARN, String)>> {
+        Box::pin(async move {
+            let Some(arn) = ARN::parse(arn_str).ok() else {
+                return Err(Error::other("Invalid ARN"));
+            };
 
-        let Some(policy) = self.roles_map.get(&arn) else {
-            return Err(Error::other("No such role"));
-        };
+            let Some(policy) = self.roles_map.get(&arn) else {
+                return Err(Error::other("No such role"));
+            };
 
-        Ok((arn, policy.clone()))
+            Ok((arn, policy.clone()))
+        })
     }
 
-    pub async fn delete_user(&self, name: &str, notify: bool) -> Result<()> {
-        self.store.delete_user(name, UserType::Reg).await?;
+    pub fn delete_user<'a>(&'a self, name: &'a str, notify: bool) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.store.delete_user(name, UserType::Reg).await?;
 
-        if notify && !self.has_watcher() {
-            for r in notify_iam_delete_user(name).await {
-                if let Some(err) = r.err {
-                    warn!("notify delete_user failed: {}", err);
+            if notify && !self.has_watcher() {
+                for r in notify_iam_delete_user(name).await {
+                    if let Some(err) = r.err {
+                        warn!("notify delete_user failed: {}", err);
+                    }
                 }
             }
-        }
 
-        Ok(())
+            Ok::<_, Error>(())
+        })
     }
 
     /// Delete a single temporary/STS account by its access key.
@@ -785,58 +805,62 @@ where
     /// in-memory cache and the backing store, immediately invalidating the
     /// associated session token. This is the primitive used by the admin
     /// `revoke-tokens` endpoint to revoke STS credentials for a parent user.
-    pub async fn delete_temp_account(&self, access_key: &str, notify: bool) -> Result<()> {
-        if !notify || self.has_watcher() {
-            return self.store.delete_user(access_key, UserType::Sts).await;
-        }
+    pub fn delete_temp_account<'a>(&'a self, access_key: &'a str, notify: bool) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if !notify || self.has_watcher() {
+                return self.store.delete_user(access_key, UserType::Sts).await;
+            }
 
-        let runtime = tokio::runtime::Handle::try_current().map_err(Error::other)?;
-        #[cfg(test)]
-        let notification_probe = crate::LOAD_USER_NOTIFICATION_PROBE.try_with(Arc::clone).ok();
-        #[cfg(test)]
-        let notification_available = notification_probe.is_some() || crate::runtime_sources::notification_sys().is_some();
-        #[cfg(not(test))]
-        let notification_available = crate::runtime_sources::notification_sys().is_some();
-        if !notification_available {
-            return Err(Error::other("IAM peer notification system is unavailable"));
-        }
+            let runtime = tokio::runtime::Handle::try_current().map_err(Error::other)?;
+            #[cfg(test)]
+            let notification_probe = crate::LOAD_USER_NOTIFICATION_PROBE.try_with(Arc::clone).ok();
+            #[cfg(test)]
+            let notification_available = notification_probe.is_some() || crate::runtime_sources::notification_sys().is_some();
+            #[cfg(not(test))]
+            let notification_available = crate::runtime_sources::notification_sys().is_some();
+            if !notification_available {
+                return Err(Error::other("IAM peer notification system is unavailable"));
+            }
 
-        let store = Arc::clone(&self.store);
-        let access_key = access_key.to_string();
+            let store = Arc::clone(&self.store);
+            let access_key = access_key.to_string();
 
-        let operation = async move {
-            store.delete_user(&access_key, UserType::Sts).await?;
+            let operation = async move {
+                store.delete_user(&access_key, UserType::Sts).await?;
 
-            let mut delay = STS_INVALIDATION_RETRY_INITIAL_DELAY;
-            for attempt in 1..=STS_INVALIDATION_MAX_ATTEMPTS {
-                let attempt_error =
-                    match tokio::time::timeout(STS_INVALIDATION_ATTEMPT_TIMEOUT, notify_iam_load_user(&access_key, true)).await {
-                        Ok(results) => results.into_iter().find_map(|result| result.err).map(Error::other),
-                        Err(_) => Some(Error::other("peer STS invalidation timed out")),
+                let mut delay = STS_INVALIDATION_RETRY_INITIAL_DELAY;
+                for attempt in 1..=STS_INVALIDATION_MAX_ATTEMPTS {
+                    let attempt_error =
+                        match tokio::time::timeout(STS_INVALIDATION_ATTEMPT_TIMEOUT, notify_iam_load_user(&access_key, true))
+                            .await
+                        {
+                            Ok(results) => results.into_iter().find_map(|result| result.err).map(Error::other),
+                            Err(_) => Some(Error::other("peer STS invalidation timed out")),
+                        };
+                    let Some(err) = attempt_error else {
+                        return Ok(());
                     };
-                let Some(err) = attempt_error else {
-                    return Ok(());
-                };
-                if attempt == STS_INVALIDATION_MAX_ATTEMPTS {
-                    return Err(Error::other(err));
+                    if attempt == STS_INVALIDATION_MAX_ATTEMPTS {
+                        return Err(Error::other(err));
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = delay.saturating_mul(2);
                 }
-                tokio::time::sleep(delay).await;
-                delay = delay.saturating_mul(2);
-            }
-            unreachable!("STS invalidation retry loop always returns")
-        };
+                unreachable!("STS invalidation retry loop always returns")
+            };
 
-        #[cfg(test)]
-        let task = runtime.spawn(async move {
-            if let Some(probe) = notification_probe {
-                return crate::LOAD_USER_NOTIFICATION_PROBE.scope(probe, operation).await;
-            }
-            operation.await
-        });
-        #[cfg(not(test))]
-        let task = runtime.spawn(operation);
+            #[cfg(test)]
+            let task = runtime.spawn(async move {
+                if let Some(probe) = notification_probe {
+                    return crate::LOAD_USER_NOTIFICATION_PROBE.scope(probe, operation).await;
+                }
+                operation.await
+            });
+            #[cfg(not(test))]
+            let task = runtime.spawn(operation);
 
-        task.await.map_err(Error::other)?
+            task.await.map_err(Error::other)?
+        })
     }
 
     /// Revoke a set of STS access keys, returning how many were deleted.
@@ -854,35 +878,37 @@ where
     /// provider-filtered variant (`admin/handlers/idp_compat.rs`) because it
     /// injects the revoke closure for testing; both funnel into
     /// [`Self::delete_temp_account`].
-    pub async fn revoke_sts_accounts(&self, access_keys: Vec<String>) -> Result<usize> {
-        use futures::StreamExt as _;
+    pub fn revoke_sts_accounts(&self, access_keys: Vec<String>) -> BoxFuture<'_, Result<usize>> {
+        Box::pin(async move {
+            use futures::StreamExt as _;
 
-        let results = futures::stream::iter(access_keys)
-            .map(|access_key| async move {
-                let _permit = STS_REVOCATION_PERMITS.acquire().await.map_err(Error::other)?;
-                self.delete_temp_account(&access_key, true).await
-            })
-            .buffer_unordered(STS_REVOCATION_BATCH_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await;
+            let results = futures::stream::iter(access_keys)
+                .map(|access_key| async move {
+                    let _permit = STS_REVOCATION_PERMITS.acquire().await.map_err(Error::other)?;
+                    self.delete_temp_account(&access_key, true).await
+                })
+                .buffer_unordered(STS_REVOCATION_BATCH_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
 
-        let mut revoked = 0usize;
-        let mut first_error = None;
-        for result in results {
-            match result {
-                Ok(()) => revoked += 1,
-                Err(err) => {
-                    if first_error.is_none() {
-                        first_error = Some(err);
+            let mut revoked = 0usize;
+            let mut first_error = None;
+            for result in results {
+                match result {
+                    Ok(()) => revoked += 1,
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
                     }
                 }
             }
-        }
 
-        match first_error {
-            Some(err) => Err(err),
-            None => Ok(revoked),
-        }
+            match first_error {
+                Some(err) => Err(err),
+                None => Ok(revoked),
+            }
+        })
     }
 
     /// Revoke every STS session minted from `parent_access_key`.
@@ -890,14 +916,16 @@ where
     /// Called after that identity's secret key changes: a session issued under
     /// the old secret must not outlive it. Returns the number of sessions
     /// revoked; zero is a normal result for an identity with no live sessions.
-    pub async fn revoke_sts_sessions_for_parent(&self, parent_access_key: &str) -> Result<usize> {
-        let sessions = self.list_sts_accounts(parent_access_key).await?;
-        if sessions.is_empty() {
-            return Ok(0);
-        }
+    pub fn revoke_sts_sessions_for_parent<'a>(&'a self, parent_access_key: &'a str) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async move {
+            let sessions = self.list_sts_accounts(parent_access_key).await?;
+            if sessions.is_empty() {
+                return Ok(0);
+            }
 
-        let access_keys = sessions.into_iter().map(|cred| cred.access_key).collect();
-        self.revoke_sts_accounts(access_keys).await
+            let access_keys = sessions.into_iter().map(|cred| cred.access_key).collect();
+            self.revoke_sts_accounts(access_keys).await
+        })
     }
 
     #[cfg(test)]
@@ -950,24 +978,34 @@ where
         });
     }
 
-    pub async fn current_policies(&self, name: &str) -> String {
-        self.store.merge_policies(name).await.0
+    pub fn current_policies<'a>(&'a self, name: &'a str) -> BoxFuture<'a, String> {
+        Box::pin(async move { self.store.merge_policies(name).await.0 })
     }
 
-    pub async fn list_bucket_users(&self, bucket_name: &str) -> Result<HashMap<String, rustfs_madmin::UserInfo>> {
-        self.store.get_bucket_users(bucket_name).await
+    pub fn list_bucket_users<'a>(
+        &'a self,
+        bucket_name: &'a str,
+    ) -> BoxFuture<'a, Result<HashMap<String, rustfs_madmin::UserInfo>>> {
+        Box::pin(async move { self.store.get_bucket_users(bucket_name).await })
     }
 
-    pub async fn list_users(&self) -> Result<HashMap<String, rustfs_madmin::UserInfo>> {
-        self.store.get_users().await
+    pub fn list_users(&self) -> BoxFuture<'_, Result<HashMap<String, rustfs_madmin::UserInfo>>> {
+        Box::pin(async move { self.store.get_users().await })
     }
 
-    pub async fn set_temp_user(&self, name: &str, cred: &Credentials, policy_name: Option<&str>) -> Result<OffsetDateTime> {
-        let updated_at = self.store.set_temp_user(name, cred, policy_name).await?;
+    pub fn set_temp_user<'a>(
+        &'a self,
+        name: &'a str,
+        cred: &'a Credentials,
+        policy_name: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            let updated_at = self.store.set_temp_user(name, cred, policy_name).await?;
 
-        self.notify_for_user(&cred.access_key, true).await;
+            self.notify_for_user(&cred.access_key, true).await;
 
-        Ok(updated_at)
+            Ok::<_, Error>(updated_at)
+        })
     }
 
     /// Publish a SigV4-derived session only while its authenticated parent is
@@ -975,19 +1013,21 @@ where
     /// a rotation racing publication invalidates even a child absent from its sweep.
     /// Canceling the caller does not cancel an admitted storage write or release
     /// its parent lock before publication completes.
-    pub async fn set_temp_user_from_parent(
-        &self,
-        cred: &Credentials,
-        authenticated_parent: &Credentials,
-    ) -> Result<OffsetDateTime> {
-        let runtime = tokio::runtime::Handle::try_current().map_err(Error::other)?;
-        let iam = self.clone();
-        let cred = cred.clone();
-        let authenticated_parent = authenticated_parent.clone();
-        runtime
-            .spawn(async move { iam.set_temp_user_from_parent_inner(&cred, &authenticated_parent).await })
-            .await
-            .map_err(Error::other)?
+    pub fn set_temp_user_from_parent<'a>(
+        &'a self,
+        cred: &'a Credentials,
+        authenticated_parent: &'a Credentials,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            let runtime = tokio::runtime::Handle::try_current().map_err(Error::other)?;
+            let iam = self.clone();
+            let cred = cred.clone();
+            let authenticated_parent = authenticated_parent.clone();
+            runtime
+                .spawn(async move { iam.set_temp_user_from_parent_inner(&cred, &authenticated_parent).await })
+                .await
+                .map_err(Error::other)?
+        })
     }
 
     async fn set_temp_user_from_parent_inner(
@@ -1032,79 +1072,93 @@ where
         Ok(updated_at)
     }
 
-    pub async fn is_temp_user(&self, name: &str) -> Result<(bool, String)> {
-        let cache = self.store.cache.snapshot();
-        let Some(u) = cache.users.get(name).or_else(|| cache.sts_accounts.get(name)) else {
-            return Err(IamError::NoSuchUser(name.to_string()));
-        };
-        if u.credentials.is_temp() {
-            Ok((true, u.credentials.parent_user.clone()))
-        } else {
-            Ok((false, String::new()))
-        }
+    pub fn is_temp_user<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(bool, String)>> {
+        Box::pin(async move {
+            let cache = self.store.cache.snapshot();
+            let Some(u) = cache.users.get(name).or_else(|| cache.sts_accounts.get(name)) else {
+                return Err(IamError::NoSuchUser(name.to_string()));
+            };
+            if u.credentials.is_temp() {
+                Ok((true, u.credentials.parent_user.clone()))
+            } else {
+                Ok((false, String::new()))
+            }
+        })
     }
-    pub async fn is_service_account(&self, name: &str) -> Result<(bool, String)> {
-        let cache = self.store.cache.snapshot();
-        let Some(u) = cache.users.get(name).or_else(|| cache.sts_accounts.get(name)) else {
-            return Err(IamError::NoSuchUser(name.to_string()));
-        };
+    pub fn is_service_account<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(bool, String)>> {
+        Box::pin(async move {
+            let cache = self.store.cache.snapshot();
+            let Some(u) = cache.users.get(name).or_else(|| cache.sts_accounts.get(name)) else {
+                return Err(IamError::NoSuchUser(name.to_string()));
+            };
 
-        if u.credentials.is_service_account() {
-            Ok((true, u.credentials.parent_user.clone()))
-        } else {
-            Ok((false, String::new()))
-        }
+            if u.credentials.is_service_account() {
+                Ok((true, u.credentials.parent_user.clone()))
+            } else {
+                Ok((false, String::new()))
+            }
+        })
     }
 
-    pub async fn get_user_info(&self, name: &str) -> Result<rustfs_madmin::UserInfo> {
-        self.store.get_user_info(name).await
+    pub fn get_user_info<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<rustfs_madmin::UserInfo>> {
+        Box::pin(async move { self.store.get_user_info(name).await })
     }
 
-    pub async fn set_user_status(&self, name: &str, status: rustfs_madmin::AccountStatus) -> Result<OffsetDateTime> {
-        self.set_user_status_at(name, status, OffsetDateTime::now_utc()).await
+    pub fn set_user_status<'a>(
+        &'a self,
+        name: &'a str,
+        status: rustfs_madmin::AccountStatus,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move { self.set_user_status_at(name, status, OffsetDateTime::now_utc()).await })
     }
 
     /// [`Self::set_user_status`] stamping the identity with `updated_at` (a
     /// replicated edit's source time) instead of the local clock (backlog#2291).
-    pub async fn set_user_status_at(
-        &self,
-        name: &str,
+    pub fn set_user_status_at<'a>(
+        &'a self,
+        name: &'a str,
         status: rustfs_madmin::AccountStatus,
         updated_at: OffsetDateTime,
-    ) -> Result<OffsetDateTime> {
-        let updated_at = self.store.set_user_status_at(name, status, updated_at).await?;
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            let updated_at = self.store.set_user_status_at(name, status, updated_at).await?;
 
-        self.notify_for_user(name, false).await;
+            self.notify_for_user(name, false).await;
 
-        Ok(updated_at)
+            Ok::<_, Error>(updated_at)
+        })
     }
 
-    pub async fn new_service_account(
-        &self,
-        parent_user: &str,
+    pub fn new_service_account<'a>(
+        &'a self,
+        parent_user: &'a str,
         groups: Option<Vec<String>>,
         opts: NewServiceAccountOpts,
-    ) -> Result<(Credentials, OffsetDateTime)> {
-        self.new_service_account_at(parent_user, groups, opts, OffsetDateTime::now_utc())
-            .await
+    ) -> BoxFuture<'a, Result<(Credentials, OffsetDateTime)>> {
+        Box::pin(async move {
+            self.new_service_account_at(parent_user, groups, opts, OffsetDateTime::now_utc())
+                .await
+        })
     }
 
     /// [`Self::new_service_account`] stamping the identity with `updated_at`
     /// (a replicated edit's source time) instead of the local clock
     /// (backlog#2291).
-    pub async fn new_service_account_at(
-        &self,
-        parent_user: &str,
+    pub fn new_service_account_at<'a>(
+        &'a self,
+        parent_user: &'a str,
         groups: Option<Vec<String>>,
         opts: NewServiceAccountOpts,
         updated_at: OffsetDateTime,
-    ) -> Result<(Credentials, OffsetDateTime)> {
-        let cred = Self::service_account_credentials(parent_user, groups, opts)?;
-        let create_at = self.store.add_service_account_at(cred.clone(), updated_at).await?;
+    ) -> BoxFuture<'a, Result<(Credentials, OffsetDateTime)>> {
+        Box::pin(async move {
+            let cred = Self::service_account_credentials(parent_user, groups, opts)?;
+            let create_at = self.store.add_service_account_at(cred.clone(), updated_at).await?;
 
-        self.notify_for_service_account(&cred.access_key).await;
+            self.notify_for_service_account(&cred.access_key).await;
 
-        Ok((cred, create_at))
+            Ok::<_, Error>((cred, create_at))
+        })
     }
 
     fn service_account_credentials(
@@ -1214,63 +1268,74 @@ where
         Ok(cred)
     }
 
-    pub async fn update_service_account(&self, name: &str, opts: UpdateServiceAccountOpts) -> Result<OffsetDateTime> {
-        self.update_service_account_at(name, opts, OffsetDateTime::now_utc()).await
+    pub fn update_service_account<'a>(
+        &'a self,
+        name: &'a str,
+        opts: UpdateServiceAccountOpts,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move { self.update_service_account_at(name, opts, OffsetDateTime::now_utc()).await })
     }
 
     /// [`Self::update_service_account`] stamping the identity with
     /// `updated_at` (a replicated edit's source time) instead of the local
     /// clock (backlog#2291).
-    pub async fn update_service_account_at(
-        &self,
-        name: &str,
+    pub fn update_service_account_at<'a>(
+        &'a self,
+        name: &'a str,
         opts: UpdateServiceAccountOpts,
         updated_at: OffsetDateTime,
-    ) -> Result<OffsetDateTime> {
-        if name == SITE_REPLICATOR_SERVICE_ACCOUNT && !opts.allow_site_replicator_account {
-            return Err(IamError::IAMActionNotAllowed);
-        }
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            if name == SITE_REPLICATOR_SERVICE_ACCOUNT && !opts.allow_site_replicator_account {
+                return Err(IamError::IAMActionNotAllowed);
+            }
 
-        let updated_at = self.store.update_service_account_at(name, opts, updated_at).await?;
+            let updated_at = self.store.update_service_account_at(name, opts, updated_at).await?;
 
-        self.notify_for_service_account(name).await;
+            self.notify_for_service_account(name).await;
 
-        Ok(updated_at)
+            Ok(updated_at)
+        })
     }
 
-    pub async fn list_service_accounts(&self, access_key: &str) -> Result<Vec<Credentials>> {
-        self.store.list_service_accounts(access_key).await
+    pub fn list_service_accounts<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<Vec<Credentials>>> {
+        Box::pin(async move { self.store.list_service_accounts(access_key).await })
     }
 
-    pub async fn list_temp_accounts(&self, access_key: &str) -> Result<Vec<UserIdentity>> {
-        self.store.list_temp_accounts(access_key).await
+    pub fn list_temp_accounts<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<Vec<UserIdentity>>> {
+        Box::pin(async move { self.store.list_temp_accounts(access_key).await })
     }
 
-    pub async fn list_sts_accounts(&self, access_key: &str) -> Result<Vec<Credentials>> {
-        self.store.list_sts_accounts(access_key).await
+    pub fn list_sts_accounts<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<Vec<Credentials>>> {
+        Box::pin(async move { self.store.list_sts_accounts(access_key).await })
     }
 
-    pub async fn get_service_account(&self, access_key: &str) -> Result<(Credentials, Option<Policy>)> {
-        let (mut da, policy) = self.get_service_account_internal(access_key).await?;
+    pub fn get_service_account<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<(Credentials, Option<Policy>)>> {
+        Box::pin(async move {
+            let (mut da, policy) = self.get_service_account_internal(access_key).await?;
 
-        da.credentials.secret_key.clear();
-        da.credentials.session_token.clear();
+            da.credentials.secret_key.clear();
+            da.credentials.session_token.clear();
 
-        Ok((da.credentials, policy))
+            Ok::<_, Error>((da.credentials, policy))
+        })
     }
 
-    pub async fn get_site_replicator_service_account_secret(&self, access_key: &str) -> Result<String> {
-        if access_key != SITE_REPLICATOR_SERVICE_ACCOUNT {
-            return Err(IamError::NoSuchServiceAccount(access_key.to_string()));
-        }
+    pub fn get_site_replicator_service_account_secret<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            if access_key != SITE_REPLICATOR_SERVICE_ACCOUNT {
+                return Err(IamError::NoSuchServiceAccount(access_key.to_string()));
+            }
 
-        let (user, claims) = self.get_account_with_claims_allow_missing_exp(access_key).await?;
-        if !user.credentials.is_service_account() || !claims.get(SITE_REPLICATOR_CLAIM).and_then(Value::as_bool).unwrap_or(false)
-        {
-            return Err(IamError::NoSuchServiceAccount(access_key.to_string()));
-        }
+            let (user, claims) = self.get_account_with_claims_allow_missing_exp(access_key).await?;
+            if !user.credentials.is_service_account()
+                || !claims.get(SITE_REPLICATOR_CLAIM).and_then(Value::as_bool).unwrap_or(false)
+            {
+                return Err(IamError::NoSuchServiceAccount(access_key.to_string()));
+            }
 
-        Ok(user.credentials.secret_key)
+            Ok(user.credentials.secret_key)
+        })
     }
 
     async fn get_service_account_internal(&self, access_key: &str) -> Result<(UserIdentity, Option<Policy>)> {
@@ -1325,25 +1390,27 @@ where
         Ok((acc, m))
     }
 
-    pub async fn get_temporary_account(&self, access_key: &str) -> Result<(Credentials, Option<Policy>)> {
-        let (mut sa, policy) = match self.get_temp_account(access_key).await {
-            Ok(res) => res,
-            Err(err) => {
-                if is_err_no_such_temp_account(&err) {
-                    // TODO: load_user
-                    match self.get_temp_account(access_key).await {
-                        Ok(res) => res,
-                        Err(err) => return Err(err),
-                    };
+    pub fn get_temporary_account<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<(Credentials, Option<Policy>)>> {
+        Box::pin(async move {
+            let (mut sa, policy) = match self.get_temp_account(access_key).await {
+                Ok(res) => res,
+                Err(err) => {
+                    if is_err_no_such_temp_account(&err) {
+                        // TODO: load_user
+                        match self.get_temp_account(access_key).await {
+                            Ok(res) => res,
+                            Err(err) => return Err(err),
+                        };
+                    }
+
+                    return Err(err);
                 }
+            };
+            sa.credentials.secret_key.clear();
+            sa.credentials.session_token.clear();
 
-                return Err(err);
-            }
-        };
-        sa.credentials.secret_key.clear();
-        sa.credentials.session_token.clear();
-
-        Ok((sa.credentials, policy))
+            Ok((sa.credentials, policy))
+        })
     }
 
     async fn get_temp_account(&self, access_key: &str) -> Result<(UserIdentity, Option<Policy>)> {
@@ -1375,82 +1442,99 @@ where
         Ok((sa, None))
     }
 
-    pub async fn get_claims_for_svc_acc(&self, access_key: &str) -> Result<HashMap<String, Value>> {
-        let Some(u) = self.store.get_user(access_key).await else {
-            return Err(IamError::NoSuchServiceAccount(access_key.to_string()));
-        };
+    pub fn get_claims_for_svc_acc<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<HashMap<String, Value>>> {
+        Box::pin(async move {
+            let Some(u) = self.store.get_user(access_key).await else {
+                return Err(IamError::NoSuchServiceAccount(access_key.to_string()));
+            };
 
-        if !u.credentials.is_service_account() {
-            return Err(IamError::NoSuchServiceAccount(access_key.to_string()));
-        }
-
-        crate::manager::extract_jwt_claims_allow_missing_exp(&u)
-    }
-
-    pub async fn get_service_account_revision(&self, access_key: &str) -> Result<Option<(Credentials, String)>> {
-        let Some((mut identity, revision)) = self.store.service_account_revision(access_key).await? else {
-            return Ok(None);
-        };
-        identity.credentials.secret_key.clear();
-        identity.credentials.session_token.clear();
-        Ok(Some((identity.credentials, revision)))
-    }
-
-    pub async fn delete_service_account(&self, access_key: &str, notify: bool) -> Result<()> {
-        self.delete_service_account_with_revision(access_key, notify).await?;
-        Ok(())
-    }
-
-    pub async fn delete_service_account_if_revision(
-        &self,
-        access_key: &str,
-        expected_parent: &str,
-        expected_revision: &str,
-        notify: bool,
-    ) -> Result<OffsetDateTime> {
-        let deleted_at = self
-            .store
-            .delete_service_account_matching_revision(access_key, expected_parent, expected_revision)
-            .await?;
-
-        if notify && !self.has_watcher() {
-            for result in notify_iam_load_service_account(access_key).await {
-                if let Some(err) = result.err {
-                    warn!("notify deleted service account failed: {}", err);
-                }
-            }
-        }
-
-        Ok(deleted_at)
-    }
-
-    pub async fn delete_service_account_with_revision(&self, access_key: &str, notify: bool) -> Result<Option<OffsetDateTime>> {
-        if let Some(u) = self.store.get_user(access_key).await {
             if !u.credentials.is_service_account() {
+                return Err(IamError::NoSuchServiceAccount(access_key.to_string()));
+            }
+
+            crate::manager::extract_jwt_claims_allow_missing_exp(&u)
+        })
+    }
+
+    pub fn get_service_account_revision<'a>(
+        &'a self,
+        access_key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(Credentials, String)>>> {
+        Box::pin(async move {
+            let Some((mut identity, revision)) = self.store.service_account_revision(access_key).await? else {
                 return Ok(None);
-            }
-        } else {
-            // Cache misses records created on peers or corrupt/undecryptable on-disk records.
-            // Keep confirmed absence and unsupported mocks returning Ok(None) while letting
-            // unrestricted admin cleanup remove corrupt records.
-            match self.store.service_account_revision(access_key).await {
-                Ok(None) | Err(IamError::IamSysNotInitialized) => return Ok(None),
-                Err(IamError::InvalidArgument) => return Err(IamError::InvalidArgument),
-                Ok(Some(_)) | Err(_) => {}
-            }
-        }
+            };
+            identity.credentials.secret_key.clear();
+            identity.credentials.session_token.clear();
+            Ok::<_, Error>(Some((identity.credentials, revision)))
+        })
+    }
 
-        let deleted_at = self.store.delete_service_account_with_revision(access_key).await?;
+    pub fn delete_service_account<'a>(&'a self, access_key: &'a str, notify: bool) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.delete_service_account_with_revision(access_key, notify).await?;
+            Ok::<_, Error>(())
+        })
+    }
 
-        if notify && !self.has_watcher() {
-            for result in notify_iam_load_service_account(access_key).await {
-                if let Some(err) = result.err {
-                    warn!("notify deleted service account failed: {}", err);
+    pub fn delete_service_account_if_revision<'a>(
+        &'a self,
+        access_key: &'a str,
+        expected_parent: &'a str,
+        expected_revision: &'a str,
+        notify: bool,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            let deleted_at = self
+                .store
+                .delete_service_account_matching_revision(access_key, expected_parent, expected_revision)
+                .await?;
+
+            if notify && !self.has_watcher() {
+                for result in notify_iam_load_service_account(access_key).await {
+                    if let Some(err) = result.err {
+                        warn!("notify deleted service account failed: {}", err);
+                    }
                 }
             }
-        }
 
-        Ok(Some(deleted_at))
+            Ok::<_, Error>(deleted_at)
+        })
+    }
+
+    pub fn delete_service_account_with_revision<'a>(
+        &'a self,
+        access_key: &'a str,
+        notify: bool,
+    ) -> BoxFuture<'a, Result<Option<OffsetDateTime>>> {
+        Box::pin(async move {
+            if let Some(u) = self.store.get_user(access_key).await {
+                if !u.credentials.is_service_account() {
+                    return Ok(None);
+                }
+            } else {
+                // Cache misses records created on peers or corrupt/undecryptable on-disk records.
+                // Keep confirmed absence and unsupported mocks returning Ok(None) while letting
+                // unrestricted admin cleanup remove corrupt records.
+                match self.store.service_account_revision(access_key).await {
+                    Ok(None) | Err(IamError::IamSysNotInitialized) => return Ok(None),
+                    Err(IamError::InvalidArgument) => return Err(IamError::InvalidArgument),
+                    Ok(Some(_)) | Err(_) => {}
+                }
+            }
+
+            let deleted_at = self.store.delete_service_account_with_revision(access_key).await?;
+
+            if notify && !self.has_watcher() {
+                for result in notify_iam_load_service_account(access_key).await {
+                    if let Some(err) = result.err {
+                        warn!("notify deleted service account failed: {}", err);
+                    }
+                }
+            }
+
+            Ok(Some(deleted_at))
+        })
     }
 
     async fn notify_for_group(&self, group: &str) {
@@ -1469,27 +1553,33 @@ where
         });
     }
 
-    pub async fn create_user(&self, access_key: &str, args: &AddOrUpdateUserReq) -> Result<OffsetDateTime> {
-        self.create_user_at(access_key, args, OffsetDateTime::now_utc()).await
+    pub fn create_user<'a>(&'a self, access_key: &'a str, args: &'a AddOrUpdateUserReq) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move { self.create_user_at(access_key, args, OffsetDateTime::now_utc()).await })
     }
 
     /// [`Self::create_user`] stamping the identity with `updated_at` (a
     /// replicated edit's source time) instead of the local clock (backlog#2291).
     /// Once admitted, persistence and session revocation continue if the caller
     /// stops waiting. A revocation error can follow a persisted secret change.
-    pub async fn create_user_at(
-        &self,
-        access_key: &str,
-        args: &AddOrUpdateUserReq,
+    pub fn create_user_at<'a>(
+        &'a self,
+        access_key: &'a str,
+        args: &'a AddOrUpdateUserReq,
         updated_at: OffsetDateTime,
-    ) -> Result<OffsetDateTime> {
-        self.upsert_regular_user(access_key, args, updated_at, true).await
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move { self.upsert_regular_user(access_key, args, updated_at, true).await })
     }
 
     /// Create a regular user, or update its credentials without changing the stored account status.
-    pub async fn create_user_preserving_status(&self, access_key: &str, args: &AddOrUpdateUserReq) -> Result<OffsetDateTime> {
-        self.upsert_regular_user(access_key, args, OffsetDateTime::now_utc(), false)
-            .await
+    pub fn create_user_preserving_status<'a>(
+        &'a self,
+        access_key: &'a str,
+        args: &'a AddOrUpdateUserReq,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            self.upsert_regular_user(access_key, args, OffsetDateTime::now_utc(), false)
+                .await
+        })
     }
 
     async fn upsert_regular_user(
@@ -1558,39 +1648,43 @@ where
         Ok(updated_at)
     }
 
-    pub async fn set_user_secret_key(
-        &self,
-        access_key: &str,
-        secret_key: &str,
-    ) -> Result<(OffsetDateTime, rustfs_madmin::AccountStatus)> {
-        self.rotate_user_secret_key(access_key, secret_key)
-            .await
-            .map(|(updated_at, status, _revoked)| (updated_at, status))
+    pub fn set_user_secret_key<'a>(
+        &'a self,
+        access_key: &'a str,
+        secret_key: &'a str,
+    ) -> BoxFuture<'a, Result<(OffsetDateTime, rustfs_madmin::AccountStatus)>> {
+        Box::pin(async move {
+            self.rotate_user_secret_key(access_key, secret_key)
+                .await
+                .map(|(updated_at, status, _revoked)| (updated_at, status))
+        })
     }
 
     /// Rotate a secret and revoke its STS sessions under one parent mutation lock.
     /// A revocation error is returned after the new secret has been persisted;
     /// callers must not report the rotation as fully completed in that case.
     /// An admitted rotation continues through revocation after caller cancellation.
-    pub async fn rotate_user_secret_key(
-        &self,
-        access_key: &str,
-        secret_key: &str,
-    ) -> Result<(OffsetDateTime, rustfs_madmin::AccountStatus, usize)> {
-        self.rotate_user_secret_key_checked(access_key, secret_key, None, None).await
+    pub fn rotate_user_secret_key<'a>(
+        &'a self,
+        access_key: &'a str,
+        secret_key: &'a str,
+    ) -> BoxFuture<'a, SecretKeyRotationResult> {
+        Box::pin(async move { self.rotate_user_secret_key_checked(access_key, secret_key, None, None).await })
     }
 
     /// Change an enabled regular user's secret only if the supplied current
     /// secret still matches under the parent mutation lock. Status and policies are kept.
     /// Persistence and revocation continue after caller cancellation.
-    pub async fn change_own_secret_key(
-        &self,
-        access_key: &str,
-        expected_secret: &str,
-        secret_key: &str,
-    ) -> Result<(OffsetDateTime, rustfs_madmin::AccountStatus, usize)> {
-        self.rotate_user_secret_key_checked(access_key, secret_key, Some(expected_secret), None)
-            .await
+    pub fn change_own_secret_key<'a>(
+        &'a self,
+        access_key: &'a str,
+        expected_secret: &'a str,
+        secret_key: &'a str,
+    ) -> BoxFuture<'a, SecretKeyRotationResult> {
+        Box::pin(async move {
+            self.rotate_user_secret_key_checked(access_key, secret_key, Some(expected_secret), None)
+                .await
+        })
     }
 
     /// Change a local IAM password using an authenticated STS session and its parent password.
@@ -1602,15 +1696,17 @@ where
     /// # Errors
     /// Returns `IAMActionNotAllowed` for inactive sessions, parent mismatches, or an
     /// incorrect current password. Storage and revocation errors are propagated.
-    pub async fn change_own_secret_key_from_session(
-        &self,
-        access_key: &str,
-        expected_secret: &str,
-        secret_key: &str,
-        session: &Credentials,
-    ) -> Result<(OffsetDateTime, rustfs_madmin::AccountStatus, usize)> {
-        self.rotate_user_secret_key_checked(access_key, secret_key, Some(expected_secret), Some(session))
-            .await
+    pub fn change_own_secret_key_from_session<'a>(
+        &'a self,
+        access_key: &'a str,
+        expected_secret: &'a str,
+        secret_key: &'a str,
+        session: &'a Credentials,
+    ) -> BoxFuture<'a, SecretKeyRotationResult> {
+        Box::pin(async move {
+            self.rotate_user_secret_key_checked(access_key, secret_key, Some(expected_secret), Some(session))
+                .await
+        })
     }
 
     async fn rotate_user_secret_key_checked(
@@ -1670,40 +1766,46 @@ where
     }
 
     /// Add SSH public key for a user (for SFTP authentication)
-    pub async fn add_user_ssh_public_key(&self, access_key: &str, public_key: &str) -> Result<()> {
-        if !is_access_key_valid(access_key) {
-            return Err(IamError::InvalidAccessKeyLength);
-        }
+    pub fn add_user_ssh_public_key<'a>(&'a self, access_key: &'a str, public_key: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if !is_access_key_valid(access_key) {
+                return Err(IamError::InvalidAccessKeyLength);
+            }
 
-        if public_key.is_empty() {
-            return Err(IamError::InvalidArgument);
-        }
+            if public_key.is_empty() {
+                return Err(IamError::InvalidArgument);
+            }
 
-        self.store.add_user_ssh_public_key(access_key, public_key).await
+            self.store.add_user_ssh_public_key(access_key, public_key).await
+        })
     }
 
-    pub async fn check_key(&self, access_key: &str) -> Result<(Option<UserIdentity>, bool)> {
-        if let Some(sys_cred) = effective_root_credentials()
-            && bool::from(sys_cred.access_key.as_bytes().ct_eq(access_key.as_bytes()))
-        {
-            return Ok((Some(UserIdentity::new(sys_cred)), true));
-        }
-
-        let identity = match self.store.get_user(access_key).await {
-            Some(user) => user,
-            None => {
-                self.store.load_user(access_key).await?;
-                let Some(user) = self.store.get_user(access_key).await else { return Ok((None, false)) };
-                user
+    pub fn check_key<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<(Option<UserIdentity>, bool)>> {
+        Box::pin(async move {
+            if let Some(sys_cred) = effective_root_credentials()
+                && bool::from(sys_cred.access_key.as_bytes().ct_eq(access_key.as_bytes()))
+            {
+                return Ok((Some(UserIdentity::new(sys_cred)), true));
             }
-        };
-        let valid = identity.credentials.is_valid();
-        if !self.sts_generation_is_current(&identity).await? {
-            // Some signature resolvers deliberately ignore the status flag. Do not
-            // return any key material for a revoked generation.
-            return Ok((None, false));
-        }
-        Ok((Some(identity), valid))
+
+            let identity = match self.store.get_user(access_key).await {
+                Some(user) => user,
+                None => {
+                    self.store.load_user(access_key).await?;
+                    let Some(user) = self.store.get_user(access_key).await else {
+                        return Ok((None, false));
+                    };
+                    user
+                }
+            };
+            let valid = identity.credentials.is_valid();
+            if !self.sts_generation_is_current(&identity).await? {
+                // Some signature resolvers deliberately ignore the status flag. Do not
+                // return any key material for a revoked generation.
+                return Ok((None, false));
+            }
+            Ok::<_, Error>((Some(identity), valid))
+        })
     }
 
     async fn sts_generation_is_current(&self, identity: &UserIdentity) -> Result<bool> {
@@ -1745,147 +1847,175 @@ where
         self.store.user_group_memberships(name)
     }
 
-    pub async fn get_user(&self, access_key: &str) -> Option<UserIdentity> {
-        match self.check_key(access_key).await {
-            Ok((u, _)) => u,
-            _ => None,
-        }
+    pub fn get_user<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Option<UserIdentity>> {
+        Box::pin(async move {
+            match self.check_key(access_key).await {
+                Ok((u, _)) => u,
+                _ => None,
+            }
+        })
     }
 
-    pub async fn add_users_to_group(&self, group: &str, users: Vec<String>) -> Result<OffsetDateTime> {
-        self.add_users_to_group_at(group, users, OffsetDateTime::now_utc()).await
+    pub fn add_users_to_group<'a>(&'a self, group: &'a str, users: Vec<String>) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move { self.add_users_to_group_at(group, users, OffsetDateTime::now_utc()).await })
     }
 
     /// [`Self::add_users_to_group`] stamping the group with `updated_at` (a
     /// replicated edit's source time) instead of the local clock (backlog#2291).
-    pub async fn add_users_to_group_at(
-        &self,
-        group: &str,
+    pub fn add_users_to_group_at<'a>(
+        &'a self,
+        group: &'a str,
         users: Vec<String>,
         updated_at: OffsetDateTime,
-    ) -> Result<OffsetDateTime> {
-        if contains_reserved_chars(group) || group.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX) {
-            return Err(IamError::GroupNameContainsReservedChars);
-        }
-        let updated_at = self.store.add_users_to_group_at(group, users, updated_at).await?;
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            if contains_reserved_chars(group) || group.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX) {
+                return Err(IamError::GroupNameContainsReservedChars);
+            }
+            let updated_at = self.store.add_users_to_group_at(group, users, updated_at).await?;
 
-        self.notify_for_group(group).await;
+            self.notify_for_group(group).await;
 
-        Ok(updated_at)
+            Ok(updated_at)
+        })
     }
 
-    pub async fn remove_users_from_group(&self, group: &str, users: Vec<String>) -> Result<OffsetDateTime> {
-        self.remove_users_from_group_at(group, users, OffsetDateTime::now_utc()).await
+    pub fn remove_users_from_group<'a>(&'a self, group: &'a str, users: Vec<String>) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move { self.remove_users_from_group_at(group, users, OffsetDateTime::now_utc()).await })
     }
 
     /// [`Self::remove_users_from_group`] stamping the group with `updated_at`
     /// (a replicated edit's source time) instead of the local clock
     /// (backlog#2291).
-    pub async fn remove_users_from_group_at(
-        &self,
-        group: &str,
+    pub fn remove_users_from_group_at<'a>(
+        &'a self,
+        group: &'a str,
         users: Vec<String>,
         updated_at: OffsetDateTime,
-    ) -> Result<OffsetDateTime> {
-        let updated_at = self.store.remove_users_from_group_at(group, users, updated_at).await?;
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            let updated_at = self.store.remove_users_from_group_at(group, users, updated_at).await?;
 
-        self.notify_for_group(group).await;
+            self.notify_for_group(group).await;
 
-        Ok(updated_at)
+            Ok::<_, Error>(updated_at)
+        })
     }
 
-    pub async fn set_group_status(&self, group: &str, enable: bool) -> Result<OffsetDateTime> {
-        self.set_group_status_at(group, enable, OffsetDateTime::now_utc()).await
+    pub fn set_group_status<'a>(&'a self, group: &'a str, enable: bool) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move { self.set_group_status_at(group, enable, OffsetDateTime::now_utc()).await })
     }
 
     /// [`Self::set_group_status`] stamping the group with `updated_at` (a
     /// replicated edit's source time) instead of the local clock (backlog#2291).
-    pub async fn set_group_status_at(&self, group: &str, enable: bool, updated_at: OffsetDateTime) -> Result<OffsetDateTime> {
-        let updated_at = self.store.set_group_status_at(group, enable, updated_at).await?;
+    pub fn set_group_status_at<'a>(
+        &'a self,
+        group: &'a str,
+        enable: bool,
+        updated_at: OffsetDateTime,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            let updated_at = self.store.set_group_status_at(group, enable, updated_at).await?;
 
-        self.notify_for_group(group).await;
+            self.notify_for_group(group).await;
 
-        Ok(updated_at)
+            Ok::<_, Error>(updated_at)
+        })
     }
-    pub async fn get_group_description(&self, group: &str) -> Result<GroupDesc> {
-        self.store.get_group_description(group).await
+    pub fn get_group_description<'a>(&'a self, group: &'a str) -> BoxFuture<'a, Result<GroupDesc>> {
+        Box::pin(async move { self.store.get_group_description(group).await })
     }
 
     /// The stored group record itself (see `IamCache::get_group_info`).
-    pub async fn get_group_info(&self, group: &str) -> Option<GroupInfo> {
-        self.store.get_group_info(group).await
+    pub fn get_group_info<'a>(&'a self, group: &'a str) -> BoxFuture<'a, Option<GroupInfo>> {
+        Box::pin(async move { self.store.get_group_info(group).await })
     }
 
     /// The stored policy document, `Error::NoSuchPolicy` when absent.
-    pub async fn get_policy_doc(&self, name: &str) -> Result<PolicyDoc> {
-        self.store.get_policy_doc(name).await
+    pub fn get_policy_doc<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<PolicyDoc>> {
+        Box::pin(async move { self.store.get_policy_doc(name).await })
     }
 
     /// Whether `name` is a stored policy; see `IamCache::policy_exists`.
-    pub async fn policy_exists(&self, name: &str) -> Result<bool> {
-        self.store.policy_exists(name).await
+    pub fn policy_exists<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move { self.store.policy_exists(name).await })
     }
 
     /// The stored mapping record for one user or group (see
     /// `IamCache::get_mapped_policy_record`).
-    pub async fn get_mapped_policy_record(&self, name: &str, user_type: UserType, is_group: bool) -> Option<MappedPolicy> {
-        self.store.get_mapped_policy_record(name, user_type, is_group).await
+    pub fn get_mapped_policy_record<'a>(
+        &'a self,
+        name: &'a str,
+        user_type: UserType,
+        is_group: bool,
+    ) -> BoxFuture<'a, Option<MappedPolicy>> {
+        Box::pin(async move { self.store.get_mapped_policy_record(name, user_type, is_group).await })
     }
 
-    pub async fn list_groups_load(&self) -> Result<Vec<String>> {
-        self.store.update_groups().await
+    pub fn list_groups_load(&self) -> BoxFuture<'_, Result<Vec<String>>> {
+        Box::pin(async move { self.store.update_groups().await })
     }
 
-    pub async fn list_groups(&self) -> Result<Vec<String>> {
-        self.store.list_groups().await
+    pub fn list_groups(&self) -> BoxFuture<'_, Result<Vec<String>>> {
+        Box::pin(async move { self.store.list_groups().await })
     }
 
-    pub async fn policy_db_set(&self, name: &str, user_type: UserType, is_group: bool, policy: &str) -> Result<OffsetDateTime> {
-        self.policy_db_set_at(name, user_type, is_group, policy, OffsetDateTime::now_utc())
-            .await
+    pub fn policy_db_set<'a>(
+        &'a self,
+        name: &'a str,
+        user_type: UserType,
+        is_group: bool,
+        policy: &'a str,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            self.policy_db_set_at(name, user_type, is_group, policy, OffsetDateTime::now_utc())
+                .await
+        })
     }
 
     /// [`Self::policy_db_set`] stamping the mapping with `updated_at` (a
     /// replicated edit's source time) instead of the local clock (backlog#2291).
-    pub async fn policy_db_set_at(
-        &self,
-        name: &str,
+    pub fn policy_db_set_at<'a>(
+        &'a self,
+        name: &'a str,
         user_type: UserType,
         is_group: bool,
-        policy: &str,
+        policy: &'a str,
         updated_at: OffsetDateTime,
-    ) -> Result<OffsetDateTime> {
-        let updated_at = self
-            .store
-            .policy_db_set_at(name, user_type, is_group, policy, updated_at)
-            .await?;
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            let updated_at = self
+                .store
+                .policy_db_set_at(name, user_type, is_group, policy, updated_at)
+                .await?;
 
-        if !self.has_watcher() {
-            for r in notify_iam_load_policy_mapping(name, user_type.to_u64(), is_group).await {
-                if let Some(err) = r.err {
-                    warn!("notify load_policy failed: {}", err);
+            if !self.has_watcher() {
+                for r in notify_iam_load_policy_mapping(name, user_type.to_u64(), is_group).await {
+                    if let Some(err) = r.err {
+                        warn!("notify load_policy failed: {}", err);
+                    }
                 }
             }
-        }
 
-        Ok(updated_at)
+            Ok::<_, Error>(updated_at)
+        })
     }
 
-    pub async fn policy_db_get(&self, name: &str, groups: &Option<Vec<String>>) -> Result<Vec<String>> {
-        self.store.policy_db_get(name, groups).await
+    pub fn policy_db_get<'a>(&'a self, name: &'a str, groups: &'a Option<Vec<String>>) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move { self.store.policy_db_get(name, groups).await })
     }
 
     /// Resolve STS policies while preserving whether an explicit identity mapping supplied them.
-    pub async fn sts_policy_db_get_with_identity_mapping(
-        &self,
-        name: &str,
-        groups: &Option<Vec<String>>,
-    ) -> Result<(Vec<String>, bool)> {
-        self.store.sts_policy_db_get_with_identity_mapping(name, groups).await
+    pub fn sts_policy_db_get_with_identity_mapping<'a>(
+        &'a self,
+        name: &'a str,
+        groups: &'a Option<Vec<String>>,
+    ) -> BoxFuture<'a, Result<(Vec<String>, bool)>> {
+        Box::pin(async move { self.store.sts_policy_db_get_with_identity_mapping(name, groups).await })
     }
 
-    pub async fn sts_policy_db_get(&self, name: &str, groups: &Option<Vec<String>>) -> Result<Vec<String>> {
-        self.store.sts_policy_db_get(name, groups).await
+    pub fn sts_policy_db_get<'a>(&'a self, name: &'a str, groups: &'a Option<Vec<String>>) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move { self.store.sts_policy_db_get(name, groups).await })
     }
 
     /// Check whether a policy name from a JWT claim is safe to resolve against the IAM store.
@@ -1963,95 +2093,103 @@ where
     ///
     /// Returns an error if the caller lacks either grant, the target is missing
     /// or ineligible, the caller has been revoked, or the key cannot be saved.
-    pub async fn new_service_account_for_user(
-        &self,
-        target: &str,
+    pub fn new_service_account_for_user<'a>(
+        &'a self,
+        target: &'a str,
         opts: NewServiceAccountOpts,
-        caller: &Credentials,
-        conditions: &HashMap<String, Vec<String>>,
+        caller: &'a Credentials,
+        conditions: &'a HashMap<String, Vec<String>>,
         authenticated_owner: bool,
-    ) -> Result<(Credentials, OffsetDateTime, HashMap<String, Value>)> {
-        use rustfs_policy::policy::{
-            SVC_TARGET_USER,
-            action::{Action, AdminAction},
-        };
+    ) -> BoxFuture<'a, ServiceAccountWithClaimsResult> {
+        Box::pin(async move {
+            use rustfs_policy::policy::{
+                SVC_TARGET_USER,
+                action::{Action, AdminAction},
+            };
 
-        if target.is_empty() || crate::is_root_access_key(target) || target == caller.access_key || target == caller.parent_user {
-            return Err(IamError::IAMActionNotAllowed);
-        }
-        // Bind the policy decision to the identity that will be written.
-        if !conditions
-            .get(SVC_TARGET_USER)
-            .is_some_and(|values| values.len() == 1 && values[0] == target)
-        {
-            return Err(IamError::IAMActionNotAllowed);
-        }
-        let mut args = Args {
-            account: &caller.access_key,
-            groups: &caller.groups,
-            action: Action::AdminAction(AdminAction::CreateServiceAccountAdminAction),
-            bucket: "",
-            conditions,
-            is_owner: authenticated_owner,
-            object: "",
-            claims: caller.claims_or_empty(),
-            deny_only: false,
-        };
-        // Both built-in decisions must use the same identity and policy revision.
-        let prepared = self.prepare_auth(&args).await;
-        if !self.eval_prepared(&prepared, &args).await {
-            return Err(IamError::IAMActionNotAllowed);
-        }
-        args.action = Action::AdminAction(AdminAction::CreateServiceAccountForUserAdminAction);
-        if !self.eval_prepared(&prepared, &args).await {
-            return Err(IamError::IAMActionNotAllowed);
-        }
-        if self.check_key(target).await?.0.is_none() {
-            return Err(IamError::NoSuchUser(target.to_owned()));
-        }
+            if target.is_empty()
+                || crate::is_root_access_key(target)
+                || target == caller.access_key
+                || target == caller.parent_user
+            {
+                return Err(IamError::IAMActionNotAllowed);
+            }
+            // Bind the policy decision to the identity that will be written.
+            if !conditions
+                .get(SVC_TARGET_USER)
+                .is_some_and(|values| values.len() == 1 && values[0] == target)
+            {
+                return Err(IamError::IAMActionNotAllowed);
+            }
+            let mut args = Args {
+                account: &caller.access_key,
+                groups: &caller.groups,
+                action: Action::AdminAction(AdminAction::CreateServiceAccountAdminAction),
+                bucket: "",
+                conditions,
+                is_owner: authenticated_owner,
+                object: "",
+                claims: caller.claims_or_empty(),
+                deny_only: false,
+            };
+            // Both built-in decisions must use the same identity and policy revision.
+            let prepared = self.prepare_auth(&args).await;
+            if !self.eval_prepared(&prepared, &args).await {
+                return Err(IamError::IAMActionNotAllowed);
+            }
+            args.action = Action::AdminAction(AdminAction::CreateServiceAccountForUserAdminAction);
+            if !self.eval_prepared(&prepared, &args).await {
+                return Err(IamError::IAMActionNotAllowed);
+            }
+            if self.check_key(target).await?.0.is_none() {
+                return Err(IamError::NoSuchUser(target.to_owned()));
+            }
 
-        // A delegated credential belongs entirely to its local target. Only
-        // its requested session policy and expiration constrain that identity.
-        let opts = NewServiceAccountOpts {
-            claims: None,
-            allow_site_replicator_account: false,
-            ..opts
-        };
-        let cred = Self::service_account_credentials(target, None, opts)?;
-        let iam = self.clone();
-        let caller = caller.clone();
-        let runtime = tokio::runtime::Handle::try_current().map_err(Error::other)?;
-        runtime
-            .spawn(async move {
-                let updated_at = iam.store.add_delegated_service_account(&cred, &caller).await?;
-                iam.notify_for_service_account(&cred.access_key).await;
-                Ok((cred, updated_at, HashMap::new()))
-            })
-            .await
-            .map_err(Error::other)?
+            // A delegated credential belongs entirely to its local target. Only
+            // its requested session policy and expiration constrain that identity.
+            let opts = NewServiceAccountOpts {
+                claims: None,
+                allow_site_replicator_account: false,
+                ..opts
+            };
+            let cred = Self::service_account_credentials(target, None, opts)?;
+            let iam = self.clone();
+            let caller = caller.clone();
+            let runtime = tokio::runtime::Handle::try_current().map_err(Error::other)?;
+            runtime
+                .spawn(async move {
+                    let updated_at = iam.store.add_delegated_service_account(&cred, &caller).await?;
+                    iam.notify_for_service_account(&cred.access_key).await;
+                    Ok((cred, updated_at, HashMap::new()))
+                })
+                .await
+                .map_err(Error::other)?
+        })
     }
 
     /// Create within the authenticated caller's scope and current parent revision.
     /// An admitted write owns its parent lock until publication even if the caller
     /// stops waiting; errors never publish a credential from a changed parent.
-    pub async fn new_service_account_from_caller(
-        &self,
-        parent_user: &str,
+    pub fn new_service_account_from_caller<'a>(
+        &'a self,
+        parent_user: &'a str,
         groups: Option<Vec<String>>,
         opts: NewServiceAccountOpts,
-        caller: &Credentials,
-    ) -> Result<(Credentials, OffsetDateTime, HashMap<String, Value>)> {
-        let runtime = tokio::runtime::Handle::try_current().map_err(Error::other)?;
-        let iam = self.clone();
-        let parent_user = parent_user.to_string();
-        let caller = caller.clone();
-        runtime
-            .spawn(async move {
-                iam.new_service_account_from_caller_inner(&parent_user, groups, opts, &caller)
-                    .await
-            })
-            .await
-            .map_err(Error::other)?
+        caller: &'a Credentials,
+    ) -> BoxFuture<'a, ServiceAccountWithClaimsResult> {
+        Box::pin(async move {
+            let runtime = tokio::runtime::Handle::try_current().map_err(Error::other)?;
+            let iam = self.clone();
+            let parent_user = parent_user.to_string();
+            let caller = caller.clone();
+            runtime
+                .spawn(async move {
+                    iam.new_service_account_from_caller_inner(&parent_user, groups, opts, &caller)
+                        .await
+                })
+                .await
+                .map_err(Error::other)?
+        })
     }
 
     async fn new_service_account_from_caller_inner(
@@ -2131,7 +2269,7 @@ where
         parent_user: &str,
         groups: &Option<Vec<String>>,
     ) -> Result<Vec<String>> {
-        let mapped_policy_names = self.policy_db_get(parent_user, groups).await?;
+        let mapped_policy_names = self.store.policy_db_get(parent_user, groups).await?;
         let policy_names = if mapped_policy_names.is_empty() {
             Self::safe_claim_policy_names(claims, parent_user)
         } else {
@@ -2243,8 +2381,8 @@ where
         self.eval_prepared(&prepared, args).await
     }
 
-    pub async fn get_combined_policy(&self, policies: &[String]) -> Policy {
-        self.store.merge_policies(&policies.join(",")).await.1
+    pub fn get_combined_policy<'a>(&'a self, policies: &'a [String]) -> BoxFuture<'a, Policy> {
+        Box::pin(async move { self.store.merge_policies(&policies.join(",")).await.1 })
     }
 
     /// Prepare IAM authorization context once so callers can:
@@ -2319,29 +2457,31 @@ where
         }
         self.prepare_builtin_auth(args).await
     }
-    async fn external_auth_identity_is_active(&self, args: &Args<'_>) -> bool {
-        let Some(user) = self.store.get_user(args.account).await else {
-            // Anonymous and external identities can be authorized by the plugin;
-            // a derived credential that disappeared from IAM cannot.
-            return !args.claims.contains_key("parent");
-        };
-        let credentials = &user.credentials;
-        if !credentials.is_valid() {
-            return false;
-        }
-        if !credentials.is_service_account() && !credentials.is_temp() {
-            return true;
-        }
-        let parent = &credentials.parent_user;
-        let federated = if credentials.is_service_account() {
-            is_valid_verified_federated_policy(args.claims, parent)
-        } else {
-            is_verified_or_legacy_federated_session(args.claims, parent)
-        };
-        if federated || crate::is_root_access_key(parent) {
-            return true;
-        }
-        matches!(self.check_key(parent).await, Ok((Some(_), true)))
+    fn external_auth_identity_is_active<'a>(&'a self, args: &'a Args<'a>) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let Some(user) = self.store.get_user(args.account).await else {
+                // Anonymous and external identities can be authorized by the plugin;
+                // a derived credential that disappeared from IAM cannot.
+                return !args.claims.contains_key("parent");
+            };
+            let credentials = &user.credentials;
+            if !credentials.is_valid() {
+                return false;
+            }
+            if !credentials.is_service_account() && !credentials.is_temp() {
+                return true;
+            }
+            let parent = &credentials.parent_user;
+            let federated = if credentials.is_service_account() {
+                is_valid_verified_federated_policy(args.claims, parent)
+            } else {
+                is_verified_or_legacy_federated_session(args.claims, parent)
+            };
+            if federated || crate::is_root_access_key(parent) {
+                return true;
+            }
+            matches!(self.check_key(parent).await, Ok((Some(_), true)))
+        })
     }
 
     async fn prepare_builtin_auth(&self, args: &Args<'_>) -> PreparedIamAuth {
@@ -2397,37 +2537,7 @@ where
                 }
                 true
             }
-            PreparedIamMode::Opa => {
-                let Some(opa_enable) = Self::get_policy_plugin_client().await else {
-                    tracing::warn!("eval_prepared: OPA mode requested but plugin is unavailable");
-                    return Ok(false);
-                };
-                let tags = if args.bucket.is_empty() {
-                    HashMap::new()
-                } else {
-                    match self.store.api.load_bucket_tags(args.bucket).await {
-                        Ok(tags) => tags,
-                        Err(error)
-                            if args.action
-                                == rustfs_policy::policy::action::Action::S3Action(
-                                    rustfs_policy::policy::action::S3Action::PutBucketTaggingAction,
-                                )
-                                && BUCKET_TAG_DELETION.try_with(|()| true).unwrap_or(false)
-                                && crate::storage_api::is_unreadable_bucket_tags(&error) =>
-                        {
-                            HashMap::new()
-                        }
-                        Err(error) => return Err(error),
-                    }
-                };
-                let conditions = opa_bucket_tag_conditions(args.conditions, tags);
-                opa_enable
-                    .is_allowed(&Args {
-                        conditions: conditions.as_ref(),
-                        ..args.clone()
-                    })
-                    .await
-            }
+            PreparedIamMode::Opa => self.eval_opa_prepared(args).await?,
             PreparedIamMode::Owner => true,
             PreparedIamMode::Deny => false,
             PreparedIamMode::Regular { combined_policy } => combined_policy.is_allowed(args).await,
@@ -2483,8 +2593,42 @@ where
         })
     }
 
+    fn eval_opa_prepared<'a>(&'a self, args: &'a Args<'a>) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let Some(opa_enable) = Self::get_policy_plugin_client().await else {
+                tracing::warn!("eval_prepared: OPA mode requested but plugin is unavailable");
+                return Ok(false);
+            };
+            let tags = if args.bucket.is_empty() {
+                HashMap::new()
+            } else {
+                match self.store.api.load_bucket_tags(args.bucket).await {
+                    Ok(tags) => tags,
+                    Err(error)
+                        if args.action
+                            == rustfs_policy::policy::action::Action::S3Action(
+                                rustfs_policy::policy::action::S3Action::PutBucketTaggingAction,
+                            )
+                            && BUCKET_TAG_DELETION.try_with(|()| true).unwrap_or(false)
+                            && crate::storage_api::is_unreadable_bucket_tags(&error) =>
+                    {
+                        HashMap::new()
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            let conditions = opa_bucket_tag_conditions(args.conditions, tags);
+            Ok(opa_enable
+                .is_allowed(&Args {
+                    conditions: conditions.as_ref(),
+                    ..args.clone()
+                })
+                .await)
+        })
+    }
+
     async fn prepare_regular_auth(&self, args: &Args<'_>) -> PreparedIamAuth {
-        let Ok(policies) = self.policy_db_get(args.account, args.groups).await else {
+        let Ok(policies) = self.store.policy_db_get(args.account, args.groups).await else {
             return PreparedIamAuth {
                 needs_existing_object_tag: false,
                 mode: PreparedIamMode::Deny,
@@ -2580,7 +2724,7 @@ where
                     }
                 },
             };
-            let p = match self.policy_db_get(parent_user, &effective_groups).await {
+            let p = match self.store.policy_db_get(parent_user, &effective_groups).await {
                 Ok(policies) => policies,
                 Err(_) if self_service_deny_check(args) => {
                     return PreparedIamAuth {
@@ -2760,7 +2904,7 @@ where
             };
             MappedPolicy::new(self.roles_map.get(&arn).map_or_else(String::default, |v| v.clone()).as_str()).to_slice()
         } else {
-            let Ok(policies) = self.policy_db_get(parent_user, args.groups).await else {
+            let Ok(policies) = self.store.policy_db_get(parent_user, args.groups).await else {
                 return PreparedIamAuth {
                     needs_existing_object_tag: false,
                     mode: PreparedIamMode::Deny,

@@ -7222,6 +7222,8 @@ async fn list_multipart_uploads_folds_delimiter_and_paginates_prefixes() {
         "logs/2026/b.bin",
         "logs/root.bin",
         "other/c.bin",
+        "deep/x/1",
+        "deep/x/2",
     ] {
         set_disks
             .new_multipart_upload(bucket, object, &ObjectOptions::default())
@@ -7264,6 +7266,35 @@ async fn list_multipart_uploads_folds_delimiter_and_paginates_prefixes() {
     assert_eq!(exact_boundary.uploads.len(), 2);
     assert_eq!(exact_boundary.common_prefixes.len(), 2);
     assert!(!exact_boundary.is_truncated);
+
+    // Exhaustive fold: every upload under the prefix collapses into one common prefix, so
+    // the default cap is reached exactly and the listing is complete, not truncated.
+    let fold_only = set_disks
+        .list_multipart_uploads_for_incarnation(bucket, "deep/", None, None, Some("/".to_string()), 1, None)
+        .await
+        .expect("fold-only multipart listing should succeed");
+    assert!(fold_only.uploads.is_empty());
+    assert_eq!(fold_only.common_prefixes, vec!["deep/x/".to_string()]);
+    assert!(!fold_only.is_truncated, "a single folded prefix exhausts the listing");
+    assert!(fold_only.next_key_marker.is_none());
+    assert!(fold_only.next_upload_id_marker.is_none());
+
+    // A prefix that does not end in the delimiter still folds descendants and keeps the
+    // upload whose key *is* the prefix.
+    let nonslash_prefix = set_disks
+        .list_multipart_uploads_for_incarnation(bucket, "logs/202", None, None, Some("/".to_string()), 1000, None)
+        .await
+        .expect("non-slash prefix multipart listing should succeed");
+    assert_eq!(
+        nonslash_prefix
+            .uploads
+            .iter()
+            .map(|upload| upload.object.as_str())
+            .collect::<Vec<_>>(),
+        vec!["logs/2025"]
+    );
+    assert_eq!(nonslash_prefix.common_prefixes, vec!["logs/2025/".to_string(), "logs/2026/".to_string()]);
+    assert!(!nonslash_prefix.is_truncated);
 }
 
 #[tokio::test]

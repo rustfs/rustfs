@@ -318,12 +318,20 @@ fn notification_region() -> String {
         })
 }
 
+/// Read `RUSTFS_KMS_TIMEOUT_SECS` and `RUSTFS_KMS_RETRY_ATTEMPTS`, as
+/// [`rustfs_kms::config::KmsConfig::from_env`] does.
+fn kms_operation_limits(backend_name: &str) -> std::io::Result<(std::time::Duration, u32)> {
+    rustfs_kms::config::operation_limits_from_env()
+        .map_err(|e| Error::other(format!("{backend_name} KMS configuration failed: {e}")))
+}
+
 /// Build KMS configuration for local backend
 fn build_local_kms_config(cfg: &config::Config) -> std::io::Result<rustfs_kms::config::KmsConfig> {
     let key_dir = cfg
         .kms_key_dir
         .as_ref()
         .ok_or_else(|| Error::other("KMS key directory is required for local backend"))?;
+    let (timeout, retry_attempts) = kms_operation_limits("Local")?;
 
     let kms_config = rustfs_kms::config::KmsConfig {
         backend: rustfs_kms::config::KmsBackend::Local,
@@ -335,8 +343,8 @@ fn build_local_kms_config(cfg: &config::Config) -> std::io::Result<rustfs_kms::c
         allow_insecure_dev_defaults: cfg.kms_allow_insecure_dev_defaults,
         allow_immediate_deletion: rustfs_kms::config::allow_immediate_deletion_from_env(),
         default_key_id: cfg.kms_default_key_id.clone(),
-        timeout: std::time::Duration::from_secs(30),
-        retry_attempts: 3,
+        timeout,
+        retry_attempts,
         enable_cache: true,
         cache_config: rustfs_kms::config::CacheConfig::default(),
     };
@@ -373,6 +381,7 @@ fn vault_cli_overrides<'a>(
 fn build_vault_kms_config(cfg: &config::Config) -> std::io::Result<rustfs_kms::config::KmsConfig> {
     let backend_config = rustfs_kms::config::vault_kv2_config_from_env(vault_cli_overrides(cfg, "vault")?)
         .map_err(|e| Error::other(format!("Vault KMS configuration failed: {e}")))?;
+    let (timeout, retry_attempts) = kms_operation_limits("Vault")?;
 
     let kms_config = rustfs_kms::config::KmsConfig {
         backend: rustfs_kms::config::KmsBackend::VaultKv2,
@@ -380,8 +389,8 @@ fn build_vault_kms_config(cfg: &config::Config) -> std::io::Result<rustfs_kms::c
         allow_insecure_dev_defaults: cfg.kms_allow_insecure_dev_defaults,
         allow_immediate_deletion: rustfs_kms::config::allow_immediate_deletion_from_env(),
         default_key_id: cfg.kms_default_key_id.clone(),
-        timeout: std::time::Duration::from_secs(30),
-        retry_attempts: 3,
+        timeout,
+        retry_attempts,
         enable_cache: true,
         cache_config: rustfs_kms::config::CacheConfig::default(),
     };
@@ -395,6 +404,7 @@ fn build_vault_kms_config(cfg: &config::Config) -> std::io::Result<rustfs_kms::c
 fn build_vault_transit_kms_config(cfg: &config::Config) -> std::io::Result<rustfs_kms::config::KmsConfig> {
     let backend_config = rustfs_kms::config::vault_transit_config_from_env(vault_cli_overrides(cfg, "vault-transit")?)
         .map_err(|e| Error::other(format!("Vault Transit KMS configuration failed: {e}")))?;
+    let (timeout, retry_attempts) = kms_operation_limits("Vault Transit")?;
 
     let kms_config = rustfs_kms::config::KmsConfig {
         backend: rustfs_kms::config::KmsBackend::VaultTransit,
@@ -402,8 +412,8 @@ fn build_vault_transit_kms_config(cfg: &config::Config) -> std::io::Result<rustf
         allow_insecure_dev_defaults: cfg.kms_allow_insecure_dev_defaults,
         allow_immediate_deletion: rustfs_kms::config::allow_immediate_deletion_from_env(),
         default_key_id: cfg.kms_default_key_id.clone(),
-        timeout: std::time::Duration::from_secs(30),
-        retry_attempts: 3,
+        timeout,
+        retry_attempts,
         enable_cache: true,
         cache_config: rustfs_kms::config::CacheConfig::default(),
     };
@@ -449,6 +459,7 @@ fn build_static_kms_config(cfg: &config::Config) -> std::io::Result<rustfs_kms::
         key_id: key_id.clone(),
         secret_key,
     };
+    let (timeout, retry_attempts) = kms_operation_limits("Static")?;
 
     let kms_config = rustfs_kms::config::KmsConfig {
         backend: rustfs_kms::config::KmsBackend::Static,
@@ -456,6 +467,8 @@ fn build_static_kms_config(cfg: &config::Config) -> std::io::Result<rustfs_kms::
         backend_config: rustfs_kms::config::BackendConfig::Static(static_config),
         allow_insecure_dev_defaults: cfg.kms_allow_insecure_dev_defaults,
         allow_immediate_deletion: rustfs_kms::config::allow_immediate_deletion_from_env(),
+        timeout,
+        retry_attempts,
         ..Default::default()
     };
 
@@ -474,6 +487,7 @@ fn build_static_kms_config(cfg: &config::Config) -> std::io::Result<rustfs_kms::
 /// the service starts.
 fn build_aws_kms_config(cfg: &config::Config) -> std::io::Result<rustfs_kms::config::KmsConfig> {
     use rustfs_kms::config::{AwsKmsConfig, ENV_KMS_AWS_ENDPOINT_URL, ENV_KMS_AWS_REGION};
+    let (timeout, retry_attempts) = kms_operation_limits("AWS")?;
 
     let kms_config = rustfs_kms::config::KmsConfig {
         backend: rustfs_kms::config::KmsBackend::Aws,
@@ -483,6 +497,8 @@ fn build_aws_kms_config(cfg: &config::Config) -> std::io::Result<rustfs_kms::con
         })),
         allow_insecure_dev_defaults: cfg.kms_allow_insecure_dev_defaults,
         allow_immediate_deletion: rustfs_kms::config::allow_immediate_deletion_from_env(),
+        timeout,
+        retry_attempts,
         // Keys are never auto-created on this backend: it refuses
         // caller-named creation because AWS assigns identifiers, so the
         // default key must already exist in AWS and be named by key id or ARN.
@@ -1587,6 +1603,56 @@ mod tests {
         assert_eq!(secret_id, "env-secret-id");
         assert_eq!(vault.namespace.as_deref(), Some("team-a"));
         assert_eq!(vault.metadata_kv_mount, "rustfs-kv");
+    }
+
+    /// Regression: the Vault builders hardcoded a 30 s timeout and 3 retries,
+    /// so `RUSTFS_KMS_TIMEOUT_SECS` and `RUSTFS_KMS_RETRY_ATTEMPTS` were
+    /// ignored at startup and an unreachable Vault held requests for 90 s.
+    #[test]
+    fn build_vault_kms_configs_honor_timeout_and_retry_env() {
+        let vars = [
+            ("RUSTFS_KMS_VAULT_TOKEN", Some("vault-token")),
+            ("RUSTFS_KMS_VAULT_TOKEN_FILE", None),
+            ("RUSTFS_KMS_VAULT_APPROLE_ROLE_ID", None),
+            ("RUSTFS_KMS_VAULT_KUBERNETES_ROLE", None),
+            ("RUSTFS_KMS_TIMEOUT_SECS", Some("5")),
+            ("RUSTFS_KMS_RETRY_ATTEMPTS", Some("2")),
+        ];
+        let (kv2, transit) = temp_env::with_vars(vars, || {
+            (
+                build_vault_kms_config(&vault_kms_test_config("vault")).expect("vault KMS configuration should build"),
+                build_vault_transit_kms_config(&vault_kms_test_config("vault-transit"))
+                    .expect("vault transit KMS configuration should build"),
+            )
+        });
+        for config in [&kv2, &transit] {
+            assert_eq!(config.timeout, std::time::Duration::from_secs(5));
+            assert_eq!(config.retry_attempts, 2);
+        }
+
+        let defaults = temp_env::with_vars(
+            [
+                ("RUSTFS_KMS_VAULT_TOKEN", Some("vault-token")),
+                ("RUSTFS_KMS_VAULT_TOKEN_FILE", None),
+                ("RUSTFS_KMS_VAULT_APPROLE_ROLE_ID", None),
+                ("RUSTFS_KMS_VAULT_KUBERNETES_ROLE", None),
+                ("RUSTFS_KMS_TIMEOUT_SECS", None),
+                ("RUSTFS_KMS_RETRY_ATTEMPTS", None),
+            ],
+            || build_vault_kms_config(&vault_kms_test_config("vault")).expect("vault KMS configuration should build"),
+        );
+        assert_eq!(defaults.timeout, std::time::Duration::from_secs(30));
+        assert_eq!(defaults.retry_attempts, 3);
+
+        let invalid = temp_env::with_vars(
+            [
+                ("RUSTFS_KMS_VAULT_TOKEN", Some("vault-token")),
+                ("RUSTFS_KMS_TIMEOUT_SECS", Some("five")),
+                ("RUSTFS_KMS_RETRY_ATTEMPTS", None),
+            ],
+            || build_vault_kms_config(&vault_kms_test_config("vault")),
+        );
+        assert!(invalid.is_err(), "an invalid timeout must fail startup instead of falling back silently");
     }
 
     /// Kubernetes auth needs no credential in the environment at all: the role

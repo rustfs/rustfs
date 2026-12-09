@@ -19,6 +19,7 @@ use crate::app::object::ManagedMaintenanceIdentityRef;
 use crate::error::ApiError;
 use crate::runtime_sources::AppContext;
 use crate::table_catalog::VECTOR_MAINTENANCE_SYSTEM_GENERATION;
+use futures::{FutureExt as _, future::BoxFuture};
 use rustfs_config::S3VECTORS_MAINTENANCE_SYSTEM_ACCOUNT as SYSTEM_MAINTENANCE_ACCOUNT;
 use rustfs_credentials::Credentials;
 use rustfs_iam::store::UserType;
@@ -44,27 +45,30 @@ fn system_maintenance_credentials() -> Credentials {
 /// Reloads the configured IAM identity from the selected server instance, or resolves the
 /// restricted built-in internal `sys:vector-maintenance` identity when `account` is empty.
 /// Missing generations and derived identities cannot authorize background work.
-pub(crate) async fn resolve_identity(
-    app: &AppContext,
-    account: &str,
-) -> Result<(ManagedMaintenanceIdentityRef, Credentials), ApiError> {
-    if !app.iam().is_ready() {
-        return Err(ApiError::service_unavailable());
+pub(crate) fn resolve_identity<'a>(
+    app: &'a AppContext,
+    account: &'a str,
+) -> BoxFuture<'a, Result<(ManagedMaintenanceIdentityRef, Credentials), ApiError>> {
+    async move {
+        if !app.iam().is_ready() {
+            return Err(ApiError::service_unavailable());
+        }
+        if account.is_empty() || account == SYSTEM_MAINTENANCE_ACCOUNT {
+            return Ok((system_maintenance_identity_ref(), system_maintenance_credentials()));
+        }
+        let root = app.action_credentials().get().ok_or_else(ApiError::service_unavailable)?;
+        if account == root.access_key || rustfs_iam::is_root_access_key(account) {
+            return Err(ApiError::access_denied());
+        }
+        let iam = app.iam().handle();
+        iam.load_user(account, UserType::Reg).await.map_err(ApiError::from)?;
+        let (identity, valid) = iam.check_key(account).await.map_err(ApiError::from)?;
+        let identity = identity.ok_or_else(ApiError::access_denied)?;
+        validate_identity(account, valid, &identity)?;
+        let generation = identity.sts_generation.ok_or_else(ApiError::access_denied)?;
+        Ok((ManagedMaintenanceIdentityRef::new(account.into(), generation), identity.credentials))
     }
-    if account.is_empty() || account == SYSTEM_MAINTENANCE_ACCOUNT {
-        return Ok((system_maintenance_identity_ref(), system_maintenance_credentials()));
-    }
-    let root = app.action_credentials().get().ok_or_else(ApiError::service_unavailable)?;
-    if account == root.access_key || rustfs_iam::is_root_access_key(account) {
-        return Err(ApiError::access_denied());
-    }
-    let iam = app.iam().handle();
-    iam.load_user(account, UserType::Reg).await.map_err(ApiError::from)?;
-    let (identity, valid) = iam.check_key(account).await.map_err(ApiError::from)?;
-    let identity = identity.ok_or_else(ApiError::access_denied)?;
-    validate_identity(account, valid, &identity)?;
-    let generation = identity.sts_generation.ok_or_else(ApiError::access_denied)?;
-    Ok((ManagedMaintenanceIdentityRef::new(account.into(), generation), identity.credentials))
+    .boxed()
 }
 
 fn validate_identity(account: &str, valid: bool, identity: &rustfs_policy::auth::UserIdentity) -> Result<(), ApiError> {
@@ -188,147 +192,150 @@ impl MaintenanceObjectAuthorizer {
         }
     }
 
-    async fn authorize_resource(
-        &self,
-        access: &ManagedObjectAccess,
+    fn authorize_resource<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
         operation: ManagedObjectOperation,
-        key: &str,
-        encryption: &ManagedEncryption,
-        audit: &ManagedMaintenanceAuditContext,
-    ) -> Result<(Credentials, HashMap<String, Vec<String>>), ManagedObjectError> {
-        access.check(key, operation)?;
-        if audit.execution_identity() != &self.identity {
-            return Err(ApiError::access_denied().into());
-        }
-        let (identity, credential) = resolve_identity(&self.app, self.identity.account()).await?;
-        if identity != self.identity {
-            return Err(ApiError::access_denied().into());
-        }
-        let (snapshot, lifecycle) = match &self.authority {
-            MaintenanceAuthority::Dispatch(guard) => {
-                guard.check_held().map_err(ApiError::from)?;
-                let lease = guard.lease();
-                if audit.job_id() != Some(lease.job_id())
-                    || audit.attempt() != Some(u32::from(lease.attempt()))
-                    || audit.worker_id() != lease.worker_id()
-                    || audit.worker_boot_id() != lease.worker_boot_id()
-                    || lease.execution_identity().account() != self.identity.account()
-                    || lease.execution_identity().user_generation() != self.identity.user_generation()
-                    || audit.preparation_id().is_some()
-                {
-                    return Err(ApiError::access_denied().into());
-                }
-                (
-                    self.catalog
-                        .read_vector_maintenance_authorization_with_guard(guard)
-                        .await
-                        .map_err(ApiError::from)?,
-                    guard.lifecycle_owner(),
-                )
+        key: &'a str,
+        encryption: &'a ManagedEncryption,
+        audit: &'a ManagedMaintenanceAuditContext,
+    ) -> BoxFuture<'a, Result<AuthorizedResourceClaims, ManagedObjectError>> {
+        async move {
+            access.check(key, operation)?;
+            if audit.execution_identity() != &self.identity {
+                return Err(ApiError::access_denied().into());
             }
-            MaintenanceAuthority::Preparation(preparation) => {
-                let MaintenancePreparationAuthority {
-                    guard,
-                    audit: expected,
-                    enrollment_snapshot,
-                } = preparation.as_ref();
-                guard.check_held().map_err(ApiError::from)?;
-                if audit.preparation_id().is_none()
-                    || audit.preparation_id() != expected.preparation_id()
-                    || audit.preparation_purpose() != expected.preparation_purpose()
-                    || audit.worker_id() != expected.worker_id()
-                    || audit.worker_boot_id() != expected.worker_boot_id()
-                    || audit.job_id().is_some()
-                    || audit.attempt().is_some()
-                    || !matches!(
-                        operation,
-                        ManagedObjectOperation::Get | ManagedObjectOperation::Head | ManagedObjectOperation::Range
+            let (identity, credential) = resolve_identity(&self.app, self.identity.account()).await?;
+            if identity != self.identity {
+                return Err(ApiError::access_denied().into());
+            }
+            let (snapshot, lifecycle) = match &self.authority {
+                MaintenanceAuthority::Dispatch(guard) => {
+                    guard.check_held().map_err(ApiError::from)?;
+                    let lease = guard.lease();
+                    if audit.job_id() != Some(lease.job_id())
+                        || audit.attempt() != Some(u32::from(lease.attempt()))
+                        || audit.worker_id() != lease.worker_id()
+                        || audit.worker_boot_id() != lease.worker_boot_id()
+                        || lease.execution_identity().account() != self.identity.account()
+                        || lease.execution_identity().user_generation() != self.identity.user_generation()
+                        || audit.preparation_id().is_some()
+                    {
+                        return Err(ApiError::access_denied().into());
+                    }
+                    (
+                        self.catalog
+                            .read_vector_maintenance_authorization_with_guard(guard)
+                            .await
+                            .map_err(ApiError::from)?,
+                        guard.lifecycle_owner(),
                     )
-                {
-                    return Err(ApiError::access_denied().into());
                 }
-                let snapshot = match enrollment_snapshot {
-                    Some(snapshot) if snapshot.resource().resource() == guard.resource_identity() => snapshot.clone(),
-                    Some(_) => return Err(ApiError::access_denied().into()),
-                    None => self
-                        .catalog
-                        .read_vector_maintenance_authorization_with_operation_guard(guard)
+                MaintenanceAuthority::Preparation(preparation) => {
+                    let MaintenancePreparationAuthority {
+                        guard,
+                        audit: expected,
+                        enrollment_snapshot,
+                    } = preparation.as_ref();
+                    guard.check_held().map_err(ApiError::from)?;
+                    if audit.preparation_id().is_none()
+                        || audit.preparation_id() != expected.preparation_id()
+                        || audit.preparation_purpose() != expected.preparation_purpose()
+                        || audit.worker_id() != expected.worker_id()
+                        || audit.worker_boot_id() != expected.worker_boot_id()
+                        || audit.job_id().is_some()
+                        || audit.attempt().is_some()
+                        || !matches!(
+                            operation,
+                            ManagedObjectOperation::Get | ManagedObjectOperation::Head | ManagedObjectOperation::Range
+                        )
+                    {
+                        return Err(ApiError::access_denied().into());
+                    }
+                    let snapshot = match enrollment_snapshot {
+                        Some(snapshot) if snapshot.resource().resource() == guard.resource_identity() => snapshot.clone(),
+                        Some(_) => return Err(ApiError::access_denied().into()),
+                        None => self
+                            .catalog
+                            .read_vector_maintenance_authorization_with_operation_guard(guard)
+                            .await
+                            .map_err(ApiError::from)?,
+                    };
+                    (snapshot, guard.lifecycle_guard().map_err(ApiError::from)?)
+                }
+            };
+            let resource = snapshot.resource().resource();
+            if resource.vector_bucket() != Some(access.bucket()) || resource.table_id() != access.table_id() {
+                return Err(ApiError::access_denied().into());
+            }
+            let expected_encryption = match &snapshot.definition().effective_encryption {
+                VectorEffectiveEncryptionV1::Unencrypted => ManagedEncryption::Unencrypted,
+                VectorEffectiveEncryptionV1::Aes256 => ManagedEncryption::Aes256,
+                VectorEffectiveEncryptionV1::AwsKms { key_id, .. } => ManagedEncryption::AwsKms { key_id: key_id.clone() },
+            };
+            if encryption != &expected_encryption {
+                return Err(ApiError::access_denied().into());
+            }
+            let buckets = DefaultBucketUsecase::with_context(Some(self.app.clone()));
+            let metadata = buckets
+                .read_managed_bucket_metadata(access.bucket(), &lifecycle)
+                .await
+                .map_err(ApiError::other)?;
+            let facts = authorization_facts(access.bucket(), &metadata).map_err(ApiError::other)?;
+            let mut conditions = identity_conditions(&self.app, &credential)?;
+            conditions.insert("RequestedRegion".into(), vec![access.bucket().region().into()]);
+            for (key, value) in facts.tags {
+                conditions.insert(format!("VectorBucketTag/{key}"), vec![value]);
+            }
+            for (key, value) in &snapshot.definition().tags {
+                conditions.insert(format!("ResourceTag/{key}"), vec![value.clone()]);
+            }
+            let action = match operation {
+                ManagedObjectOperation::Get | ManagedObjectOperation::Head | ManagedObjectOperation::Range => {
+                    S3VectorsAction::GetVectorsAction
+                }
+                ManagedObjectOperation::CreateOnly
+                | ManagedObjectOperation::CreateMultipart
+                | ManagedObjectOperation::UploadPart
+                | ManagedObjectOperation::CompleteMultipart
+                | ManagedObjectOperation::AbortMultipart => S3VectorsAction::PutVectorsAction,
+                ManagedObjectOperation::Delete => S3VectorsAction::DeleteVectorsAction,
+            };
+            let preparation_action = audit.preparation_purpose().map(|purpose| match purpose {
+                crate::app::object::ManagedMaintenancePreparationPurpose::Enroll
+                | crate::app::object::ManagedMaintenancePreparationPurpose::RecoveryPlanning => S3VectorsAction::PutVectorsAction,
+                crate::app::object::ManagedMaintenancePreparationPurpose::GarbageCollectionPlanning => {
+                    S3VectorsAction::DeleteVectorsAction
+                }
+            });
+            if !is_system_maintenance_identity(&identity) {
+                for action in std::iter::once(action).chain(preparation_action) {
+                    let args = Args {
+                        account: &credential.access_key,
+                        groups: &credential.groups,
+                        action: Action::S3VectorsAction(action),
+                        bucket: access.bucket().public_name().as_str(),
+                        object: snapshot.resource().name().as_str(),
+                        conditions: &conditions,
+                        is_owner: false,
+                        claims: credential.claims_or_empty(),
+                        deny_only: false,
+                    };
+                    if !self
+                        .app
+                        .iam()
+                        .handle()
+                        .is_allowed_with_resource_policy(&args, facts.policy.as_ref())
                         .await
-                        .map_err(ApiError::from)?,
-                };
-                (snapshot, guard.lifecycle_guard().map_err(ApiError::from)?)
-            }
-        };
-        let resource = snapshot.resource().resource();
-        if resource.vector_bucket() != Some(access.bucket()) || resource.table_id() != access.table_id() {
-            return Err(ApiError::access_denied().into());
-        }
-        let expected_encryption = match &snapshot.definition().effective_encryption {
-            VectorEffectiveEncryptionV1::Unencrypted => ManagedEncryption::Unencrypted,
-            VectorEffectiveEncryptionV1::Aes256 => ManagedEncryption::Aes256,
-            VectorEffectiveEncryptionV1::AwsKms { key_id, .. } => ManagedEncryption::AwsKms { key_id: key_id.clone() },
-        };
-        if encryption != &expected_encryption {
-            return Err(ApiError::access_denied().into());
-        }
-        let buckets = DefaultBucketUsecase::with_context(Some(self.app.clone()));
-        let metadata = buckets
-            .read_managed_bucket_metadata(access.bucket(), &lifecycle)
-            .await
-            .map_err(ApiError::other)?;
-        let facts = authorization_facts(access.bucket(), &metadata).map_err(ApiError::other)?;
-        let mut conditions = identity_conditions(&self.app, &credential)?;
-        conditions.insert("RequestedRegion".into(), vec![access.bucket().region().into()]);
-        for (key, value) in facts.tags {
-            conditions.insert(format!("VectorBucketTag/{key}"), vec![value]);
-        }
-        for (key, value) in &snapshot.definition().tags {
-            conditions.insert(format!("ResourceTag/{key}"), vec![value.clone()]);
-        }
-        let action = match operation {
-            ManagedObjectOperation::Get | ManagedObjectOperation::Head | ManagedObjectOperation::Range => {
-                S3VectorsAction::GetVectorsAction
-            }
-            ManagedObjectOperation::CreateOnly
-            | ManagedObjectOperation::CreateMultipart
-            | ManagedObjectOperation::UploadPart
-            | ManagedObjectOperation::CompleteMultipart
-            | ManagedObjectOperation::AbortMultipart => S3VectorsAction::PutVectorsAction,
-            ManagedObjectOperation::Delete => S3VectorsAction::DeleteVectorsAction,
-        };
-        let preparation_action = audit.preparation_purpose().map(|purpose| match purpose {
-            crate::app::object::ManagedMaintenancePreparationPurpose::Enroll
-            | crate::app::object::ManagedMaintenancePreparationPurpose::RecoveryPlanning => S3VectorsAction::PutVectorsAction,
-            crate::app::object::ManagedMaintenancePreparationPurpose::GarbageCollectionPlanning => {
-                S3VectorsAction::DeleteVectorsAction
-            }
-        });
-        if !is_system_maintenance_identity(&identity) {
-            for action in std::iter::once(action).chain(preparation_action) {
-                let args = Args {
-                    account: &credential.access_key,
-                    groups: &credential.groups,
-                    action: Action::S3VectorsAction(action),
-                    bucket: access.bucket().public_name().as_str(),
-                    object: snapshot.resource().name().as_str(),
-                    conditions: &conditions,
-                    is_owner: false,
-                    claims: credential.claims_or_empty(),
-                    deny_only: false,
-                };
-                if !self
-                    .app
-                    .iam()
-                    .handle()
-                    .is_allowed_with_resource_policy(&args, facts.policy.as_ref())
-                    .await
-                    .map_err(ApiError::from)?
-                {
-                    return Err(ApiError::access_denied().into());
+                        .map_err(ApiError::from)?
+                    {
+                        return Err(ApiError::access_denied().into());
+                    }
                 }
             }
+            Ok((credential, conditions))
         }
-        Ok((credential, conditions))
+        .boxed()
     }
 }
 
@@ -495,102 +502,111 @@ impl MaintenanceExecutor {
         }
     }
 
-    async fn execute_lance(
+    fn execute_lance(
         &self,
         catalog: Arc<Catalog>,
         work: VectorMaintenanceWork,
         control: VectorMaintenanceControl,
-    ) -> Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError> {
-        control.check_admission()?;
-        let dispatch = Arc::new(control.dispatch_guard()?.clone());
-        let job = work.snapshot().job();
-        let expected_resource = job.resource().identity()?;
-        let namespace =
-            crate::table_catalog::Namespace::parse(job.resource().namespace()).map_err(maintenance_execution_error)?;
-        let name = crate::table_catalog::CatalogName::parse(job.resource().name()).map_err(maintenance_execution_error)?;
-        let bucket = expected_resource.vector_bucket().ok_or_else(|| {
-            crate::table_catalog::TableCatalogStoreError::Invalid("maintenance requires a Vector bucket".into())
-        })?;
-        let operation = Arc::new(
-            catalog
-                .begin_vector_operation_with_lifecycle(bucket, &namespace, &name, dispatch.lifecycle_owner())
-                .await?,
-        );
-        if operation.resource_identity() != &expected_resource {
-            return Err(
-                crate::table_catalog::TableCatalogStoreError::Conflict("maintenance resource lifetime changed".into()).into(),
+    ) -> BoxFuture<'_, Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError>> {
+        async move {
+            control.check_admission()?;
+            let dispatch = Arc::new(control.dispatch_guard()?.clone());
+            let job = work.snapshot().job();
+            let expected_resource = job.resource().identity()?;
+            let namespace =
+                crate::table_catalog::Namespace::parse(job.resource().namespace()).map_err(maintenance_execution_error)?;
+            let name = crate::table_catalog::CatalogName::parse(job.resource().name()).map_err(maintenance_execution_error)?;
+            let bucket = expected_resource.vector_bucket().ok_or_else(|| {
+                crate::table_catalog::TableCatalogStoreError::Invalid("maintenance requires a Vector bucket".into())
+            })?;
+            let operation = Arc::new(
+                catalog
+                    .begin_vector_operation_with_lifecycle(bucket, &namespace, &name, dispatch.lifecycle_owner())
+                    .await?,
             );
-        }
-        let entry = catalog.read_vector_entry_with_guard(&operation).await?;
-        let index = LanceManifestAdapter::<super::Backend>::index_from_catalog(&entry).map_err(maintenance_execution_error)?;
-        let reader = Arc::new(super::dataset::CandidateReader::with_maintenance_control(control.clone()));
-        let catalog = Arc::new(catalog.with_vector_managed_candidate_reader(reader.clone())?);
-        let authorizer = Arc::new(MaintenanceObjectAuthorizer::new(
-            self.app.clone(),
-            catalog.clone(),
-            dispatch.clone(),
-            self.identity.clone(),
-        ));
-        let audit = ManagedMaintenanceAuditContext::new(
-            self.identity.clone(),
-            *job.job_id(),
-            u32::from(*job.attempt()),
-            work.lease().worker_id().into(),
-            work.lease().worker_boot_id(),
-            job.initiator_ref().clone(),
-        );
-        let access = ManagedObjectAccess::try_from_parts(
-            bucket.clone(),
-            expected_resource.table_id().clone(),
-            expected_resource.dataset_prefix(),
-            std::collections::BTreeSet::from([
-                ManagedObjectOperation::Get,
-                ManagedObjectOperation::Head,
-                ManagedObjectOperation::Range,
-                ManagedObjectOperation::CreateOnly,
-                ManagedObjectOperation::CreateMultipart,
-                ManagedObjectOperation::UploadPart,
-                ManagedObjectOperation::CompleteMultipart,
-                ManagedObjectOperation::AbortMultipart,
-            ]),
-        )
-        .map_err(maintenance_execution_error)?;
-        let encryption = managed_encryption(&entry.definition().effective_encryption);
-        let context = ManagedObjectContext::from_maintenance(
-            access.clone(),
-            encryption,
-            Arc::new(ManagedMaintenanceContext::new(audit, authorizer)),
-        )
-        .map_err(maintenance_execution_error)?;
-        let objects =
-            super::managed_objects::maintenance_managed_lance_objects(self.app.clone(), context, operation.clone(), self.limits)
-                .map_err(maintenance_execution_error)?;
-        reader.bind(&objects);
-        let publication = Arc::new(MaintenancePublicationAuthorization {
-            source: self.source.clone(),
-            catalog: catalog.clone(),
-            dispatch,
-            access: access.clone(),
-        });
-        let adapter = LanceManifestAdapter::new_guarded(
-            LanceOperationContext {
-                catalog,
-                objects,
-                access,
-                guard: operation,
-                definition: entry.definition().clone(),
-            },
-            name,
-            index,
-            self.limits,
-        )
-        .map_err(maintenance_execution_error)?;
-        let adapter = adapter
-            .with_maintenance_publication_authorizer(publication)
-            .map_err(maintenance_execution_error)?
-            .with_numeric_proof_cache(self.app.vector_numeric_proof_cache())
+            if operation.resource_identity() != &expected_resource {
+                return Err(crate::table_catalog::TableCatalogStoreError::Conflict(
+                    "maintenance resource lifetime changed".into(),
+                )
+                .into());
+            }
+            let entry = catalog.read_vector_entry_with_guard(&operation).await?;
+            let index =
+                LanceManifestAdapter::<super::Backend>::index_from_catalog(&entry).map_err(maintenance_execution_error)?;
+            let reader = Arc::new(super::dataset::CandidateReader::with_maintenance_control(control.clone()));
+            let catalog = Arc::new(catalog.with_vector_managed_candidate_reader(reader.clone())?);
+            let authorizer = Arc::new(MaintenanceObjectAuthorizer::new(
+                self.app.clone(),
+                catalog.clone(),
+                dispatch.clone(),
+                self.identity.clone(),
+            ));
+            let audit = ManagedMaintenanceAuditContext::new(
+                self.identity.clone(),
+                *job.job_id(),
+                u32::from(*job.attempt()),
+                work.lease().worker_id().into(),
+                work.lease().worker_boot_id(),
+                job.initiator_ref().clone(),
+            );
+            let access = ManagedObjectAccess::try_from_parts(
+                bucket.clone(),
+                expected_resource.table_id().clone(),
+                expected_resource.dataset_prefix(),
+                std::collections::BTreeSet::from([
+                    ManagedObjectOperation::Get,
+                    ManagedObjectOperation::Head,
+                    ManagedObjectOperation::Range,
+                    ManagedObjectOperation::CreateOnly,
+                    ManagedObjectOperation::CreateMultipart,
+                    ManagedObjectOperation::UploadPart,
+                    ManagedObjectOperation::CompleteMultipart,
+                    ManagedObjectOperation::AbortMultipart,
+                ]),
+            )
             .map_err(maintenance_execution_error)?;
-        adapter.execute_maintenance(work, control).await
+            let encryption = managed_encryption(&entry.definition().effective_encryption);
+            let context = ManagedObjectContext::from_maintenance(
+                access.clone(),
+                encryption,
+                Arc::new(ManagedMaintenanceContext::new(audit, authorizer)),
+            )
+            .map_err(maintenance_execution_error)?;
+            let objects = super::managed_objects::maintenance_managed_lance_objects(
+                self.app.clone(),
+                context,
+                operation.clone(),
+                self.limits,
+            )
+            .map_err(maintenance_execution_error)?;
+            reader.bind(&objects);
+            let publication = Arc::new(MaintenancePublicationAuthorization {
+                source: self.source.clone(),
+                catalog: catalog.clone(),
+                dispatch,
+                access: access.clone(),
+            });
+            let adapter = LanceManifestAdapter::new_guarded(
+                LanceOperationContext {
+                    catalog,
+                    objects,
+                    access,
+                    guard: operation,
+                    definition: entry.definition().clone(),
+                },
+                name,
+                index,
+                self.limits,
+            )
+            .map_err(maintenance_execution_error)?;
+            let adapter = adapter
+                .with_maintenance_publication_authorizer(publication)
+                .map_err(maintenance_execution_error)?
+                .with_numeric_proof_cache(self.app.vector_numeric_proof_cache())
+                .map_err(maintenance_execution_error)?;
+            adapter.execute_maintenance(work, control).await
+        }
+        .boxed()
     }
 }
 
@@ -668,90 +684,97 @@ fn maintenance_execution_error(error: impl std::error::Error + Send + Sync + 'st
     }
 }
 
+type AuthorizedResourceClaims = (Credentials, HashMap<String, Vec<String>>);
+type PreparationAdapterPair = (Arc<Catalog>, LanceManifestAdapter<super::Backend>);
+
 impl MaintenanceExecutor {
-    async fn preparation_adapter(
+    fn preparation_adapter(
         &self,
         catalog: Arc<Catalog>,
         guard: Arc<crate::table_catalog::VectorCatalogOperationGuard>,
         preparation_id: uuid::Uuid,
         purpose: crate::app::object::ManagedMaintenancePreparationPurpose,
         control: VectorMaintenanceControl,
-    ) -> Result<(Arc<Catalog>, LanceManifestAdapter<super::Backend>), VectorMaintenanceExecutionError> {
-        control.check_admission()?;
-        let entry = catalog.read_vector_maintenance_entry_with_operation_guard(&guard).await?;
-        let resource = guard.resource_identity();
-        let bucket = resource.vector_bucket().ok_or_else(|| {
-            crate::table_catalog::TableCatalogStoreError::Invalid("maintenance requires a Vector bucket".into())
-        })?;
-        let index = LanceManifestAdapter::<super::Backend>::index_from_catalog(&entry).map_err(maintenance_execution_error)?;
-        let reader = Arc::new(super::dataset::CandidateReader::with_maintenance_control(control.clone()));
-        let catalog = Arc::new(catalog.with_vector_managed_candidate_reader(reader.clone())?);
-        let audit = ManagedMaintenanceAuditContext::new_preparation(
-            self.identity.clone(),
-            preparation_id,
-            purpose,
-            "vector-maintenance".into(),
-            self.worker_boot_id,
-            None,
-        );
-        // Enrollment holds exclusive GC protection while validating under the head write lock.
-        // GC planning shares that protection and must reload mutable authorization tags per I/O.
-        let authorization = if purpose == crate::app::object::ManagedMaintenancePreparationPurpose::Enroll {
-            Some(
-                catalog
-                    .read_vector_maintenance_authorization_with_operation_guard(&guard)
-                    .await?,
+    ) -> BoxFuture<'_, Result<PreparationAdapterPair, VectorMaintenanceExecutionError>> {
+        async move {
+            control.check_admission()?;
+            let entry = catalog.read_vector_maintenance_entry_with_operation_guard(&guard).await?;
+            let resource = guard.resource_identity();
+            let bucket = resource.vector_bucket().ok_or_else(|| {
+                crate::table_catalog::TableCatalogStoreError::Invalid("maintenance requires a Vector bucket".into())
+            })?;
+            let index =
+                LanceManifestAdapter::<super::Backend>::index_from_catalog(&entry).map_err(maintenance_execution_error)?;
+            let reader = Arc::new(super::dataset::CandidateReader::with_maintenance_control(control.clone()));
+            let catalog = Arc::new(catalog.with_vector_managed_candidate_reader(reader.clone())?);
+            let audit = ManagedMaintenanceAuditContext::new_preparation(
+                self.identity.clone(),
+                preparation_id,
+                purpose,
+                "vector-maintenance".into(),
+                self.worker_boot_id,
+                None,
+            );
+            // Enrollment holds exclusive GC protection while validating under the head write lock.
+            // GC planning shares that protection and must reload mutable authorization tags per I/O.
+            let authorization = if purpose == crate::app::object::ManagedMaintenancePreparationPurpose::Enroll {
+                Some(
+                    catalog
+                        .read_vector_maintenance_authorization_with_operation_guard(&guard)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            let authorizer = Arc::new(MaintenanceObjectAuthorizer::for_preparation(
+                self.app.clone(),
+                catalog.clone(),
+                guard.clone(),
+                audit.clone(),
+                authorization,
+            ));
+            let access = ManagedObjectAccess::try_from_parts(
+                bucket.clone(),
+                resource.table_id().clone(),
+                resource.dataset_prefix(),
+                std::collections::BTreeSet::from([
+                    ManagedObjectOperation::Get,
+                    ManagedObjectOperation::Head,
+                    ManagedObjectOperation::Range,
+                ]),
             )
-        } else {
-            None
-        };
-        let authorizer = Arc::new(MaintenanceObjectAuthorizer::for_preparation(
-            self.app.clone(),
-            catalog.clone(),
-            guard.clone(),
-            audit.clone(),
-            authorization,
-        ));
-        let access = ManagedObjectAccess::try_from_parts(
-            bucket.clone(),
-            resource.table_id().clone(),
-            resource.dataset_prefix(),
-            std::collections::BTreeSet::from([
-                ManagedObjectOperation::Get,
-                ManagedObjectOperation::Head,
-                ManagedObjectOperation::Range,
-            ]),
-        )
-        .map_err(maintenance_execution_error)?;
-        let context = ManagedObjectContext::from_maintenance(
-            access.clone(),
-            managed_encryption(&entry.definition().effective_encryption),
-            Arc::new(ManagedMaintenanceContext::new(audit, authorizer)),
-        )
-        .map_err(maintenance_execution_error)?;
-        let objects =
-            super::managed_objects::maintenance_managed_lance_objects(self.app.clone(), context, guard.clone(), self.limits)
-                .map_err(maintenance_execution_error)?;
-        reader.bind(&objects);
-        let name = guard.name().clone();
-        let adapter = LanceManifestAdapter::new_guarded(
-            LanceOperationContext {
-                catalog: catalog.clone(),
-                objects,
-                access,
-                guard,
-                definition: entry.definition().clone(),
-            },
-            name,
-            index,
-            self.limits,
-        )
-        .map_err(maintenance_execution_error)?
-        .with_numeric_proof_cache(self.app.vector_numeric_proof_cache())
-        .map_err(maintenance_execution_error)?
-        .with_maintenance_control(control)
-        .map_err(maintenance_execution_error)?;
-        Ok((catalog, adapter))
+            .map_err(maintenance_execution_error)?;
+            let context = ManagedObjectContext::from_maintenance(
+                access.clone(),
+                managed_encryption(&entry.definition().effective_encryption),
+                Arc::new(ManagedMaintenanceContext::new(audit, authorizer)),
+            )
+            .map_err(maintenance_execution_error)?;
+            let objects =
+                super::managed_objects::maintenance_managed_lance_objects(self.app.clone(), context, guard.clone(), self.limits)
+                    .map_err(maintenance_execution_error)?;
+            reader.bind(&objects);
+            let name = guard.name().clone();
+            let adapter = LanceManifestAdapter::new_guarded(
+                LanceOperationContext {
+                    catalog: catalog.clone(),
+                    objects,
+                    access,
+                    guard,
+                    definition: entry.definition().clone(),
+                },
+                name,
+                index,
+                self.limits,
+            )
+            .map_err(maintenance_execution_error)?
+            .with_numeric_proof_cache(self.app.vector_numeric_proof_cache())
+            .map_err(maintenance_execution_error)?
+            .with_maintenance_control(control)
+            .map_err(maintenance_execution_error)?;
+            Ok((catalog, adapter))
+        }
+        .boxed()
     }
 }
 

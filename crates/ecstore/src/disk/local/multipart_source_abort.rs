@@ -13,6 +13,7 @@ use crate::disk::{
     DiskError, Error, RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_DELETED_BUCKET, Result, STORAGE_FORMAT_FILE,
     multipart_source::*, os,
 };
+use futures::FutureExt as _;
 use rustfs_filemeta::FileMeta;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -545,170 +546,174 @@ impl LocalDisk {
         store: SourceStore,
         operation: MultipartSourceOperation,
     ) -> Result<MultipartSourceResponse> {
-        match operation {
-            MultipartSourceOperation::UpgradeLegacy { expected } => {
-                let loaded = store.load().await?;
-                if loaded.snapshot.as_ref() != Some(&expected)
-                    || loaded.state.is_some()
-                    || expected.phase != MultipartSourcePhase::Active
-                    || expected.generation.epoch != 0
-                    || !loaded.head_matches_state
-                {
-                    return Err(DiskError::ConditionalDeleteConflict);
-                }
-                let mut info = loaded.info.ok_or(DiskError::FileCorrupt)?;
-                if native_source_protocol(&info)? {
-                    return Ok(MultipartSourceResponse::LegacyUpgraded(store.abort_inspection().await?));
-                }
-                if recognized_native_source_controls(&info)? {
-                    return Err(DiskError::ConditionalDeleteConflict);
-                }
-                let source = store.source.clone();
-                let base = store.base.clone();
-                let root = store.publication_root.clone();
-                os::run_blocking_namespace_operation(store.lease.clone(), move || {
-                    let _pin = os::pin_multipart_source_directory(&source, &base, &root)?;
-                    for entry in std::fs::read_dir(&source)? {
-                        let entry = entry?;
-                        if entry
-                            .file_name()
-                            .to_str()
-                            .is_some_and(|name| name.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case(".mpu-")))
-                        {
-                            return Err(io::Error::new(ErrorKind::InvalidData, "legacy source has native owned records"));
-                        }
+        async move {
+            match operation {
+                MultipartSourceOperation::UpgradeLegacy { expected } => {
+                    let loaded = store.load().await?;
+                    if loaded.snapshot.as_ref() != Some(&expected)
+                        || loaded.state.is_some()
+                        || expected.phase != MultipartSourcePhase::Active
+                        || expected.generation.epoch != 0
+                        || !loaded.head_matches_state
+                    {
+                        return Err(DiskError::ConditionalDeleteConflict);
                     }
-                    Ok(())
-                })
-                .await?;
-                mark_native_source(&mut info);
-                let mut metadata = FileMeta::new();
-                metadata.add_version(info).map_err(Error::other)?;
-                store.replace_head(&metadata.marshal_msg().map_err(Error::other)?).await?;
-                Ok(MultipartSourceResponse::LegacyUpgraded(store.abort_inspection().await?))
-            }
-            MultipartSourceOperation::PrepareAbort { expected, round } => {
-                store.prepare_abort_state(expected, &round).await?;
-                Ok(MultipartSourceResponse::AbortPrepared(
-                    store
-                        .abort_proof(MultipartAbortProofKind::Prepared, &round, None, None, round.round)
-                        .await?,
-                ))
-            }
-            MultipartSourceOperation::CommitAbort { expected, certificate } => {
-                let loaded = store.load().await?;
-                if loaded.snapshot.as_ref() != Some(&expected) {
-                    return Err(DiskError::ConditionalDeleteConflict);
+                    let mut info = loaded.info.ok_or(DiskError::FileCorrupt)?;
+                    if native_source_protocol(&info)? {
+                        return Ok(MultipartSourceResponse::LegacyUpgraded(store.abort_inspection().await?));
+                    }
+                    if recognized_native_source_controls(&info)? {
+                        return Err(DiskError::ConditionalDeleteConflict);
+                    }
+                    let source = store.source.clone();
+                    let base = store.base.clone();
+                    let root = store.publication_root.clone();
+                    os::run_blocking_namespace_operation(store.lease.clone(), move || {
+                        let _pin = os::pin_multipart_source_directory(&source, &base, &root)?;
+                        for entry in std::fs::read_dir(&source)? {
+                            let entry = entry?;
+                            if entry
+                                .file_name()
+                                .to_str()
+                                .is_some_and(|name| name.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case(".mpu-")))
+                            {
+                                return Err(io::Error::new(ErrorKind::InvalidData, "legacy source has native owned records"));
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                    mark_native_source(&mut info);
+                    let mut metadata = FileMeta::new();
+                    metadata.add_version(info).map_err(Error::other)?;
+                    store.replace_head(&metadata.marshal_msg().map_err(Error::other)?).await?;
+                    Ok(MultipartSourceResponse::LegacyUpgraded(store.abort_inspection().await?))
                 }
-                store.verify_abort_cohort(&certificate)?;
-                let existing_v2 = store.read_abort_v2_certificate(&loaded).await?;
-                let mut state = loaded.state.ok_or(DiskError::ConditionalDeleteConflict)?;
-                let abort = state.abort.as_ref().ok_or(DiskError::ConditionalDeleteConflict)?;
-                if state.phase != MultipartSourcePhase::Aborting
-                    || loaded.head.is_some()
-                    || certificate.round.lineage != state.lineage
-                    || certificate.round.generation.epoch > state.generation.epoch
-                    || existing_v2
-                        .as_ref()
-                        .is_some_and(|v2| v2.round.generation.epoch > certificate.round.generation.epoch)
-                {
-                    return Err(DiskError::ConditionalDeleteConflict);
+                MultipartSourceOperation::PrepareAbort { expected, round } => {
+                    store.prepare_abort_state(expected, &round).await?;
+                    Ok(MultipartSourceResponse::AbortPrepared(
+                        store
+                            .abort_proof(MultipartAbortProofKind::Prepared, &round, None, None, round.round)
+                            .await?,
+                    ))
                 }
-                let digest = certificate.digest()?;
-                if abort.committed.as_ref().is_none_or(|reference| reference.sha256 != digest) {
-                    let owner = state.backup_owner;
-                    let reference = store.persist_abort_certificate(&state, &certificate).await?;
-                    state.abort.as_mut().ok_or(DiskError::FileCorrupt)?.committed = Some(reference);
-                    state.advance(MultipartSourcePhase::Aborting)?;
-                    store.persist(&state).await?;
-                    store.clear_superseded_v2_ref(owner).await;
-                } else {
-                    store
-                        .read_abort_certificate(&store.load().await?)
+                MultipartSourceOperation::CommitAbort { expected, certificate } => {
+                    let loaded = store.load().await?;
+                    if loaded.snapshot.as_ref() != Some(&expected) {
+                        return Err(DiskError::ConditionalDeleteConflict);
+                    }
+                    store.verify_abort_cohort(&certificate)?;
+                    let existing_v2 = store.read_abort_v2_certificate(&loaded).await?;
+                    let mut state = loaded.state.ok_or(DiskError::ConditionalDeleteConflict)?;
+                    let abort = state.abort.as_ref().ok_or(DiskError::ConditionalDeleteConflict)?;
+                    if state.phase != MultipartSourcePhase::Aborting
+                        || loaded.head.is_some()
+                        || certificate.round.lineage != state.lineage
+                        || certificate.round.generation.epoch > state.generation.epoch
+                        || existing_v2
+                            .as_ref()
+                            .is_some_and(|v2| v2.round.generation.epoch > certificate.round.generation.epoch)
+                    {
+                        return Err(DiskError::ConditionalDeleteConflict);
+                    }
+                    let digest = certificate.digest()?;
+                    if abort.committed.as_ref().is_none_or(|reference| reference.sha256 != digest) {
+                        let owner = state.backup_owner;
+                        let reference = store.persist_abort_certificate(&state, &certificate).await?;
+                        state.abort.as_mut().ok_or(DiskError::FileCorrupt)?.committed = Some(reference);
+                        state.advance(MultipartSourcePhase::Aborting)?;
+                        store.persist(&state).await?;
+                        store.clear_superseded_v2_ref(owner).await;
+                    } else {
+                        store
+                            .read_abort_certificate(&store.load().await?)
+                            .await?
+                            .ok_or(DiskError::FileCorrupt)?;
+                    }
+                    Ok(MultipartSourceResponse::AbortCommitted(
+                        store
+                            .abort_proof(
+                                MultipartAbortProofKind::Committed,
+                                &certificate.round,
+                                Some(digest),
+                                None,
+                                certificate.round.round,
+                            )
+                            .await?,
+                    ))
+                }
+                MultipartSourceOperation::DeleteAborted { expected, certificate } => {
+                    let loaded = store.load().await?;
+                    if loaded.snapshot.as_ref() != Some(&expected) {
+                        return Err(DiskError::ConditionalDeleteConflict);
+                    }
+                    store.verify_abort_cohort(&certificate)?;
+                    let current = store
+                        .read_abort_certificate(&loaded)
                         .await?
-                        .ok_or(DiskError::FileCorrupt)?;
+                        .ok_or(DiskError::ConditionalDeleteConflict)?;
+                    if current != certificate || loaded.head.is_some() {
+                        return Err(DiskError::ConditionalDeleteConflict);
+                    }
+                    let digest = certificate.digest()?;
+                    let permit = AbortDeletePermit::new(&store, &expected, certificate.clone())?;
+                    super::multipart_source_state::invalidate_active_multipart_source_head(&store.source);
+                    let destination = self.io_get_object_path(RUSTFS_META_TMP_DELETED_BUCKET, &Uuid::new_v4().to_string())?;
+                    let source = store.source.clone();
+                    let base = store.base.clone();
+                    let root = store.publication_root.clone();
+                    let lease = os::acquire_namespace_mutation_lease_with_owner(&destination, Some(store.lease.clone())).await;
+                    os::run_blocking_namespace_operation_with_sync(lease, true, move || {
+                        os::rename_multipart_source_owned_std(&source, &destination, &base, &root, || permit.validate())
+                    })
+                    .await?;
+                    let proof = MultipartAbortProof::issue(
+                        &store.authority,
+                        MultipartAbortProofKind::Deleted,
+                        certificate.round.round,
+                        certificate.round,
+                        expected,
+                        Some(digest),
+                        None,
+                    )?;
+                    Ok(MultipartSourceResponse::AbortDeleted(proof))
                 }
-                Ok(MultipartSourceResponse::AbortCommitted(
+                MultipartSourceOperation::ConfirmCleanupTarget {
+                    expected,
+                    publication,
+                    challenge,
+                } => {
+                    let loaded = store.load().await?;
+                    if loaded.snapshot.as_ref() != Some(&expected)
+                        || expected.phase != MultipartSourcePhase::Aborting
+                        || loaded.head.is_some()
+                        || expected.lineage != publication.lineage
+                    {
+                        return Err(DiskError::ConditionalDeleteConflict);
+                    }
+                    let (round, cert_digest) = store
+                        .read_committed_abort_round_and_digest(&loaded)
+                        .await?
+                        .ok_or(DiskError::ConditionalDeleteConflict)?;
+                    let target = self.get_object_path(&publication.lineage.bucket, &publication.lineage.object)?;
+                    let _owner = os::acquire_metadata_mutation_lease(&target, Some(store.lease.clone())).await;
+                    store.validate_cleanup_target(&publication).await?;
                     store
                         .abort_proof(
-                            MultipartAbortProofKind::Committed,
-                            &certificate.round,
-                            Some(digest),
-                            None,
-                            certificate.round.round,
+                            MultipartAbortProofKind::CleanupTarget,
+                            &round,
+                            Some(cert_digest),
+                            Some(publication),
+                            challenge,
                         )
-                        .await?,
-                ))
-            }
-            MultipartSourceOperation::DeleteAborted { expected, certificate } => {
-                let loaded = store.load().await?;
-                if loaded.snapshot.as_ref() != Some(&expected) {
-                    return Err(DiskError::ConditionalDeleteConflict);
+                        .await
+                        .map(MultipartSourceResponse::CleanupTargetConfirmed)
                 }
-                store.verify_abort_cohort(&certificate)?;
-                let current = store
-                    .read_abort_certificate(&loaded)
-                    .await?
-                    .ok_or(DiskError::ConditionalDeleteConflict)?;
-                if current != certificate || loaded.head.is_some() {
-                    return Err(DiskError::ConditionalDeleteConflict);
-                }
-                let digest = certificate.digest()?;
-                let permit = AbortDeletePermit::new(&store, &expected, certificate.clone())?;
-                super::multipart_source_state::invalidate_active_multipart_source_head(&store.source);
-                let destination = self.io_get_object_path(RUSTFS_META_TMP_DELETED_BUCKET, &Uuid::new_v4().to_string())?;
-                let source = store.source.clone();
-                let base = store.base.clone();
-                let root = store.publication_root.clone();
-                let lease = os::acquire_namespace_mutation_lease_with_owner(&destination, Some(store.lease.clone())).await;
-                os::run_blocking_namespace_operation_with_sync(lease, true, move || {
-                    os::rename_multipart_source_owned_std(&source, &destination, &base, &root, || permit.validate())
-                })
-                .await?;
-                let proof = MultipartAbortProof::issue(
-                    &store.authority,
-                    MultipartAbortProofKind::Deleted,
-                    certificate.round.round,
-                    certificate.round,
-                    expected,
-                    Some(digest),
-                    None,
-                )?;
-                Ok(MultipartSourceResponse::AbortDeleted(proof))
+                _ => Err(DiskError::UnsupportedDisk),
             }
-            MultipartSourceOperation::ConfirmCleanupTarget {
-                expected,
-                publication,
-                challenge,
-            } => {
-                let loaded = store.load().await?;
-                if loaded.snapshot.as_ref() != Some(&expected)
-                    || expected.phase != MultipartSourcePhase::Aborting
-                    || loaded.head.is_some()
-                    || expected.lineage != publication.lineage
-                {
-                    return Err(DiskError::ConditionalDeleteConflict);
-                }
-                let (round, cert_digest) = store
-                    .read_committed_abort_round_and_digest(&loaded)
-                    .await?
-                    .ok_or(DiskError::ConditionalDeleteConflict)?;
-                let target = self.get_object_path(&publication.lineage.bucket, &publication.lineage.object)?;
-                let _owner = os::acquire_metadata_mutation_lease(&target, Some(store.lease.clone())).await;
-                store.validate_cleanup_target(&publication).await?;
-                store
-                    .abort_proof(
-                        MultipartAbortProofKind::CleanupTarget,
-                        &round,
-                        Some(cert_digest),
-                        Some(publication),
-                        challenge,
-                    )
-                    .await
-                    .map(MultipartSourceResponse::CleanupTargetConfirmed)
-            }
-            _ => Err(DiskError::UnsupportedDisk),
         }
+        .boxed()
+        .await
     }
 
     pub(super) async fn recover_multipart_abort_v2_owned(
@@ -716,183 +721,187 @@ impl LocalDisk {
         store: SourceStore,
         operation: MultipartSourceV2Operation,
     ) -> Result<MultipartSourceV2Response> {
-        match operation {
-            MultipartSourceV2Operation::PrepareAbort { expected, round } => {
-                store.prepare_abort_state(expected, &round).await?;
-                Ok(MultipartSourceV2Response::AbortPrepared(
-                    store
-                        .abort_v2_proof(MultipartAbortV2ProofKind::Prepared, &round, None, None, round.round)
-                        .await?,
-                ))
-            }
-            MultipartSourceV2Operation::PrepareMissingAbort { round } => {
-                round.validate()?;
-                if store.disk_ids.len() != round.lineage.geometry.disks()
-                    || store.disk_ids.get(store.physical_slot) != Some(&store.disk_id)
-                    || round.lineage.path != store.path
-                {
-                    return Err(DiskError::ConditionalDeleteConflict);
+        async move {
+            match operation {
+                MultipartSourceV2Operation::PrepareAbort { expected, round } => {
+                    store.prepare_abort_state(expected, &round).await?;
+                    Ok(MultipartSourceV2Response::AbortPrepared(
+                        store
+                            .abort_v2_proof(MultipartAbortV2ProofKind::Prepared, &round, None, None, round.round)
+                            .await?,
+                    ))
                 }
-                let loaded = store.load().await?;
-                if !loaded.root_missing
-                    || loaded.snapshot.is_some()
-                    || loaded.state.is_some()
-                    || loaded.head.is_some()
-                    || loaded.original.is_some()
-                {
-                    return Err(DiskError::ConditionalDeleteConflict);
+                MultipartSourceV2Operation::PrepareMissingAbort { round } => {
+                    round.validate()?;
+                    if store.disk_ids.len() != round.lineage.geometry.disks()
+                        || store.disk_ids.get(store.physical_slot) != Some(&store.disk_id)
+                        || round.lineage.path != store.path
+                    {
+                        return Err(DiskError::ConditionalDeleteConflict);
+                    }
+                    let loaded = store.load().await?;
+                    if !loaded.root_missing
+                        || loaded.snapshot.is_some()
+                        || loaded.state.is_some()
+                        || loaded.head.is_some()
+                        || loaded.original.is_some()
+                    {
+                        return Err(DiskError::ConditionalDeleteConflict);
+                    }
+                    // Record the absence fence under UploadEntry.lock before signing RootMissing
+                    // so delayed CreateMultipartUpload RPCs fail closed at validate_source_mutation
+                    // without materializing any directory on disk.
+                    store.missing_abort_fences.record(&store.path);
+                    let snapshot = MultipartSourceSnapshot {
+                        disk_id: store.disk_id,
+                        physical_slot: store.physical_slot,
+                        lineage: round.lineage.clone(),
+                        generation: round.generation,
+                        revision: 0,
+                        phase: MultipartSourcePhase::RootMissing,
+                        state_sha256: [0; 32],
+                        head_sha256: None,
+                        inventory_sha256: [0; 32],
+                        capability_sha256: None,
+                        publication: None,
+                    };
+                    Ok(MultipartSourceV2Response::AbortPrepared(MultipartAbortV2Proof::issue(
+                        &store.authority,
+                        MultipartAbortV2ProofKind::RootMissing,
+                        round.round,
+                        round,
+                        snapshot,
+                        None,
+                        None,
+                    )?))
                 }
-                // Record the absence fence under UploadEntry.lock before signing RootMissing
-                // so delayed CreateMultipartUpload RPCs fail closed at validate_source_mutation
-                // without materializing any directory on disk.
-                store.missing_abort_fences.record(&store.path);
-                let snapshot = MultipartSourceSnapshot {
-                    disk_id: store.disk_id,
-                    physical_slot: store.physical_slot,
-                    lineage: round.lineage.clone(),
-                    generation: round.generation,
-                    revision: 0,
-                    phase: MultipartSourcePhase::RootMissing,
-                    state_sha256: [0; 32],
-                    head_sha256: None,
-                    inventory_sha256: [0; 32],
-                    capability_sha256: None,
-                    publication: None,
-                };
-                Ok(MultipartSourceV2Response::AbortPrepared(MultipartAbortV2Proof::issue(
-                    &store.authority,
-                    MultipartAbortV2ProofKind::RootMissing,
-                    round.round,
-                    round,
-                    snapshot,
-                    None,
-                    None,
-                )?))
-            }
-            MultipartSourceV2Operation::CommitAbort { expected, certificate } => {
-                let loaded = store.load().await?;
-                if loaded.snapshot.as_ref() != Some(&expected) {
-                    return Err(DiskError::ConditionalDeleteConflict);
-                }
-                store.verify_abort_v2_cohort(&certificate)?;
-                let existing_v2 = store.read_abort_v2_certificate(&loaded).await?;
-                let mut state = loaded.state.ok_or(DiskError::ConditionalDeleteConflict)?;
-                let abort = state.abort.as_ref().ok_or(DiskError::ConditionalDeleteConflict)?;
-                if state.phase != MultipartSourcePhase::Aborting
-                    || loaded.head.is_some()
-                    || certificate.round.lineage != state.lineage
-                    || certificate.round.generation.epoch > state.generation.epoch
-                    || abort
-                        .committed
+                MultipartSourceV2Operation::CommitAbort { expected, certificate } => {
+                    let loaded = store.load().await?;
+                    if loaded.snapshot.as_ref() != Some(&expected) {
+                        return Err(DiskError::ConditionalDeleteConflict);
+                    }
+                    store.verify_abort_v2_cohort(&certificate)?;
+                    let existing_v2 = store.read_abort_v2_certificate(&loaded).await?;
+                    let mut state = loaded.state.ok_or(DiskError::ConditionalDeleteConflict)?;
+                    let abort = state.abort.as_ref().ok_or(DiskError::ConditionalDeleteConflict)?;
+                    if state.phase != MultipartSourcePhase::Aborting
+                        || loaded.head.is_some()
+                        || certificate.round.lineage != state.lineage
+                        || certificate.round.generation.epoch > state.generation.epoch
+                        || abort
+                            .committed
+                            .as_ref()
+                            .is_some_and(|v1| v1.round.generation.epoch > certificate.round.generation.epoch)
+                    {
+                        return Err(DiskError::ConditionalDeleteConflict);
+                    }
+                    let digest = certificate.digest()?;
+                    let already_committed = existing_v2
                         .as_ref()
-                        .is_some_and(|v1| v1.round.generation.epoch > certificate.round.generation.epoch)
-                {
-                    return Err(DiskError::ConditionalDeleteConflict);
+                        .map(|current| current.digest())
+                        .transpose()?
+                        .is_some_and(|current_digest| current_digest == digest);
+                    if !already_committed {
+                        let next_revision = state.revision.checked_add(1).ok_or(DiskError::FileCorrupt)?;
+                        store
+                            .persist_abort_v2_certificate(&state, &certificate, next_revision)
+                            .await?;
+                        // Leave `.mpu-source-state`'s v1 `committed` field as `None` so binary
+                        // downgrades to `main` never attempt to read `abort-{0|1}.msgpack` as v1.
+                        state.abort.as_mut().ok_or(DiskError::FileCorrupt)?.committed = None;
+                        state.advance(MultipartSourcePhase::Aborting)?;
+                        debug_assert_eq!(state.revision, next_revision);
+                        store.persist(&state).await?;
+                    } else {
+                        store
+                            .read_abort_v2_certificate(&store.load().await?)
+                            .await?
+                            .ok_or(DiskError::FileCorrupt)?;
+                    }
+                    Ok(MultipartSourceV2Response::AbortCommitted(
+                        store
+                            .abort_v2_proof(
+                                MultipartAbortV2ProofKind::Committed,
+                                &certificate.round,
+                                Some(digest),
+                                None,
+                                certificate.round.round,
+                            )
+                            .await?,
+                    ))
                 }
-                let digest = certificate.digest()?;
-                let already_committed = existing_v2
-                    .as_ref()
-                    .map(|current| current.digest())
-                    .transpose()?
-                    .is_some_and(|current_digest| current_digest == digest);
-                if !already_committed {
-                    let next_revision = state.revision.checked_add(1).ok_or(DiskError::FileCorrupt)?;
-                    store
-                        .persist_abort_v2_certificate(&state, &certificate, next_revision)
-                        .await?;
-                    // Leave `.mpu-source-state`'s v1 `committed` field as `None` so binary
-                    // downgrades to `main` never attempt to read `abort-{0|1}.msgpack` as v1.
-                    state.abort.as_mut().ok_or(DiskError::FileCorrupt)?.committed = None;
-                    state.advance(MultipartSourcePhase::Aborting)?;
-                    debug_assert_eq!(state.revision, next_revision);
-                    store.persist(&state).await?;
-                } else {
-                    store
-                        .read_abort_v2_certificate(&store.load().await?)
+                MultipartSourceV2Operation::DeleteAborted { expected, certificate } => {
+                    let loaded = store.load().await?;
+                    if loaded.snapshot.as_ref() != Some(&expected) {
+                        return Err(DiskError::ConditionalDeleteConflict);
+                    }
+                    store.verify_abort_v2_cohort(&certificate)?;
+                    let current = store
+                        .read_abort_v2_certificate(&loaded)
                         .await?
-                        .ok_or(DiskError::FileCorrupt)?;
+                        .ok_or(DiskError::ConditionalDeleteConflict)?;
+                    if current != certificate || loaded.head.is_some() {
+                        return Err(DiskError::ConditionalDeleteConflict);
+                    }
+                    let digest = certificate.digest()?;
+                    let permit = AbortV2DeletePermit::new(&store, &expected, certificate.clone())?;
+                    super::multipart_source_state::invalidate_active_multipart_source_head(&store.source);
+                    let destination = self.io_get_object_path(RUSTFS_META_TMP_DELETED_BUCKET, &Uuid::new_v4().to_string())?;
+                    let source = store.source.clone();
+                    let base = store.base.clone();
+                    let root = store.publication_root.clone();
+                    let lease = os::acquire_namespace_mutation_lease_with_owner(&destination, Some(store.lease.clone())).await;
+                    os::run_blocking_namespace_operation_with_sync(lease, true, move || {
+                        os::rename_multipart_source_owned_std(&source, &destination, &base, &root, || permit.validate())
+                    })
+                    .await?;
+                    let proof = MultipartAbortV2Proof::issue(
+                        &store.authority,
+                        MultipartAbortV2ProofKind::Deleted,
+                        certificate.round.round,
+                        certificate.round,
+                        expected,
+                        Some(digest),
+                        None,
+                    )?;
+                    Ok(MultipartSourceV2Response::AbortDeleted(proof))
                 }
-                Ok(MultipartSourceV2Response::AbortCommitted(
+                MultipartSourceV2Operation::ConfirmCleanupTarget {
+                    expected,
+                    publication,
+                    challenge,
+                } => {
+                    let loaded = store.load().await?;
+                    if loaded.snapshot.as_ref() != Some(&expected)
+                        || expected.phase != MultipartSourcePhase::Aborting
+                        || loaded.head.is_some()
+                        || expected.lineage != publication.lineage
+                    {
+                        return Err(DiskError::ConditionalDeleteConflict);
+                    }
+                    let (round, cert_digest) = store
+                        .read_committed_abort_round_and_digest(&loaded)
+                        .await?
+                        .ok_or(DiskError::ConditionalDeleteConflict)?;
+                    let target = self.get_object_path(&publication.lineage.bucket, &publication.lineage.object)?;
+                    let _owner = os::acquire_metadata_mutation_lease(&target, Some(store.lease.clone())).await;
+                    store.validate_cleanup_target(&publication).await?;
                     store
                         .abort_v2_proof(
-                            MultipartAbortV2ProofKind::Committed,
-                            &certificate.round,
-                            Some(digest),
-                            None,
-                            certificate.round.round,
+                            MultipartAbortV2ProofKind::CleanupTarget,
+                            &round,
+                            Some(cert_digest),
+                            Some(publication),
+                            challenge,
                         )
-                        .await?,
-                ))
-            }
-            MultipartSourceV2Operation::DeleteAborted { expected, certificate } => {
-                let loaded = store.load().await?;
-                if loaded.snapshot.as_ref() != Some(&expected) {
-                    return Err(DiskError::ConditionalDeleteConflict);
+                        .await
+                        .map(MultipartSourceV2Response::CleanupTargetConfirmed)
                 }
-                store.verify_abort_v2_cohort(&certificate)?;
-                let current = store
-                    .read_abort_v2_certificate(&loaded)
-                    .await?
-                    .ok_or(DiskError::ConditionalDeleteConflict)?;
-                if current != certificate || loaded.head.is_some() {
-                    return Err(DiskError::ConditionalDeleteConflict);
-                }
-                let digest = certificate.digest()?;
-                let permit = AbortV2DeletePermit::new(&store, &expected, certificate.clone())?;
-                super::multipart_source_state::invalidate_active_multipart_source_head(&store.source);
-                let destination = self.io_get_object_path(RUSTFS_META_TMP_DELETED_BUCKET, &Uuid::new_v4().to_string())?;
-                let source = store.source.clone();
-                let base = store.base.clone();
-                let root = store.publication_root.clone();
-                let lease = os::acquire_namespace_mutation_lease_with_owner(&destination, Some(store.lease.clone())).await;
-                os::run_blocking_namespace_operation_with_sync(lease, true, move || {
-                    os::rename_multipart_source_owned_std(&source, &destination, &base, &root, || permit.validate())
-                })
-                .await?;
-                let proof = MultipartAbortV2Proof::issue(
-                    &store.authority,
-                    MultipartAbortV2ProofKind::Deleted,
-                    certificate.round.round,
-                    certificate.round,
-                    expected,
-                    Some(digest),
-                    None,
-                )?;
-                Ok(MultipartSourceV2Response::AbortDeleted(proof))
+                MultipartSourceV2Operation::Inspect { .. } => Err(DiskError::UnsupportedDisk),
             }
-            MultipartSourceV2Operation::ConfirmCleanupTarget {
-                expected,
-                publication,
-                challenge,
-            } => {
-                let loaded = store.load().await?;
-                if loaded.snapshot.as_ref() != Some(&expected)
-                    || expected.phase != MultipartSourcePhase::Aborting
-                    || loaded.head.is_some()
-                    || expected.lineage != publication.lineage
-                {
-                    return Err(DiskError::ConditionalDeleteConflict);
-                }
-                let (round, cert_digest) = store
-                    .read_committed_abort_round_and_digest(&loaded)
-                    .await?
-                    .ok_or(DiskError::ConditionalDeleteConflict)?;
-                let target = self.get_object_path(&publication.lineage.bucket, &publication.lineage.object)?;
-                let _owner = os::acquire_metadata_mutation_lease(&target, Some(store.lease.clone())).await;
-                store.validate_cleanup_target(&publication).await?;
-                store
-                    .abort_v2_proof(
-                        MultipartAbortV2ProofKind::CleanupTarget,
-                        &round,
-                        Some(cert_digest),
-                        Some(publication),
-                        challenge,
-                    )
-                    .await
-                    .map(MultipartSourceV2Response::CleanupTargetConfirmed)
-            }
-            MultipartSourceV2Operation::Inspect { .. } => Err(DiskError::UnsupportedDisk),
         }
+        .boxed()
+        .await
     }
 }
 

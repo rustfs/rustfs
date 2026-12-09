@@ -46,6 +46,7 @@ hotpath-cpu = [
 
 [dependencies]
 metrics = { workspace = true }
+pin-project-lite = { workspace = true }
 rustfs-s3-ops = { workspace = true }
 num_cpus = { workspace = true }
 thiserror = { workspace = true }

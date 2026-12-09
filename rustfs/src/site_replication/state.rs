@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use super::*;
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use rustfs_s3_types::s3_error;
+use std::any::Any;
 
 pub(crate) const SITE_REPLICATION_PEER_EDIT_PATH: &str = "/rustfs/admin/v3/site-replication/peer/edit";
 
@@ -276,27 +279,29 @@ pub(crate) fn parse_site_replication_state(data: &[u8]) -> S3Result<SiteReplicat
     Ok(state)
 }
 
-pub(crate) async fn load_site_replication_state() -> S3Result<SiteReplicationState> {
-    let Some(store) = current_object_store_handle() else {
-        return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-    };
+pub(crate) fn load_site_replication_state() -> BoxFuture<'static, S3Result<SiteReplicationState>> {
+    Box::pin(async move {
+        let Some(store) = current_object_store_handle() else {
+            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
+        };
 
-    match read_admin_config(store, SITE_REPLICATION_STATE_PATH).await {
-        Ok(data) => parse_site_replication_state(&data),
-        Err(StorageError::ConfigNotFound) => Ok(SiteReplicationState::default()),
-        Err(err) => Err(S3Error::with_message(
-            S3ErrorCode::InternalError,
-            format!("failed to load site replication state: {err}"),
-        )),
-    }
+        match read_admin_config(store, SITE_REPLICATION_STATE_PATH).await {
+            Ok(data) => parse_site_replication_state(&data),
+            Err(StorageError::ConfigNotFound) => Ok(SiteReplicationState::default()),
+            Err(err) => Err(S3Error::with_message(
+                S3ErrorCode::InternalError,
+                format!("failed to load site replication state: {err}"),
+            )),
+        }
+    })
 }
 
 /// Whether this deployment participates in site replication (two or more
 /// peers in the persisted state). Read by the S3 interface layer to gate
 /// replication-config edits (MinIO `ErrReplicationDenyEditError` semantics,
 /// issue #1948); a state-read failure propagates so the gate fails closed.
-pub(crate) async fn site_replication_enabled() -> S3Result<bool> {
-    Ok(load_site_replication_state().await?.enabled())
+pub(crate) fn site_replication_enabled() -> BoxFuture<'static, S3Result<bool>> {
+    Box::pin(async move { Ok(load_site_replication_state().await?.enabled()) })
 }
 
 /// Deployment ids of the remote peers the reconciler derives a
@@ -305,26 +310,28 @@ pub(crate) async fn site_replication_enabled() -> S3Result<bool> {
 /// enabled. Read by the bucket usecase so an S3 replication-config edit keeps
 /// exactly the reconciler-owned rules (issue #1948); a state-read failure
 /// propagates so the edit fails closed.
-pub(crate) async fn site_replication_edit_context() -> S3Result<(HashSet<String>, OperatorRuleContract)> {
-    if load_site_replication_state().await?.pending_remove_v2.is_some() {
-        return Err(s3_error!(
-            InvalidRequest,
-            "bucket replication edits are blocked while decommissioning is pending"
-        ));
-    }
-    let Some(runtime) = runtime_site_replication_targets().await? else {
-        // Enabled without a service account is a state this site cannot
-        // broadcast from either; the peers are still the reconciler's.
-        let state = load_site_replication_state().await?;
-        if !state.enabled() {
-            return Ok((HashSet::new(), OperatorRuleContract::Derived));
+pub(crate) fn site_replication_edit_context() -> BoxFuture<'static, S3Result<(HashSet<String>, OperatorRuleContract)>> {
+    Box::pin(async move {
+        if load_site_replication_state().await?.pending_remove_v2.is_some() {
+            return Err(s3_error!(
+                InvalidRequest,
+                "bucket replication edits are blocked while decommissioning is pending"
+            ));
         }
-        let peers = remote_peer_deployment_ids(&state, &current_local_runtime_peer(&state));
-        return Ok((peers, OperatorRuleContract::Legacy));
-    };
-    let peers = remote_peer_deployment_ids(&runtime.state, &runtime.local_peer);
-    let contract = site_replication_operator_rule_contract(&runtime).await;
-    Ok((peers, contract))
+        let Some(runtime) = runtime_site_replication_targets().await? else {
+            // Enabled without a service account is a state this site cannot
+            // broadcast from either; the peers are still the reconciler's.
+            let state = load_site_replication_state().await?;
+            if !state.enabled() {
+                return Ok((HashSet::new(), OperatorRuleContract::Derived));
+            }
+            let peers = remote_peer_deployment_ids(&state, &current_local_runtime_peer(&state));
+            return Ok((peers, OperatorRuleContract::Legacy));
+        };
+        let peers = remote_peer_deployment_ids(&runtime.state, &runtime.local_peer);
+        let contract = site_replication_operator_rule_contract(&runtime).await;
+        Ok((peers, contract))
+    })
 }
 
 /// Whether every remote peer merges replication configs under the derived
@@ -332,30 +339,32 @@ pub(crate) async fn site_replication_edit_context() -> S3Result<(HashSet<String>
 /// not (or cannot be asked) pins the cluster to [`OperatorRuleContract::Legacy`]
 /// for this edit: consistency across sites wins over keeping the operator's
 /// priority values, and the legacy merge keeps their order anyway.
-pub(crate) async fn site_replication_operator_rule_contract(runtime: &SiteReplicationRuntime) -> OperatorRuleContract {
-    let remote_peers: Vec<&PeerInfo> = runtime
-        .state
-        .peers
-        .values()
-        .filter(|peer| {
-            peer.deployment_id != runtime.local_peer.deployment_id
-                && !same_identity_endpoint(&peer.endpoint, &runtime.local_peer.endpoint)
-        })
-        .collect();
-    let probes = futures::future::join_all(remote_peers.iter().map(|peer| async move {
-        let transport = PeerTransport::for_runtime_peer(peer).await?;
-        let (status, body) = PeerAdminRequest::put(
-            &transport.connection,
-            SITE_REPLICATION_PEER_DERIVED_RULE_CONTRACT_CAPABILITY_PATH,
-            &runtime.state.service_account_access_key,
-        )
-        .with_client(&transport.client)
-        .send_raw(&runtime.service_account_secret_key, Some(&()))
-        .await?;
-        peer_capability_response_supported(peer, status, &body)
-    }))
-    .await;
-    operator_rule_contract_from_probes(remote_peers.into_iter().zip(probes))
+pub(crate) fn site_replication_operator_rule_contract(runtime: &SiteReplicationRuntime) -> BoxFuture<'_, OperatorRuleContract> {
+    Box::pin(async move {
+        let remote_peers: Vec<&PeerInfo> = runtime
+            .state
+            .peers
+            .values()
+            .filter(|peer| {
+                peer.deployment_id != runtime.local_peer.deployment_id
+                    && !same_identity_endpoint(&peer.endpoint, &runtime.local_peer.endpoint)
+            })
+            .collect();
+        let probes = futures::future::join_all(remote_peers.iter().map(|peer| async move {
+            let transport = PeerTransport::for_runtime_peer(peer).await?;
+            let (status, body) = PeerAdminRequest::put(
+                &transport.connection,
+                SITE_REPLICATION_PEER_DERIVED_RULE_CONTRACT_CAPABILITY_PATH,
+                &runtime.state.service_account_access_key,
+            )
+            .with_client(&transport.client)
+            .send_raw(&runtime.service_account_secret_key, Some(&()))
+            .await?;
+            peer_capability_response_supported(peer, status, &body)
+        }))
+        .await;
+        operator_rule_contract_from_probes(remote_peers.into_iter().zip(probes))
+    })
 }
 
 pub(crate) fn operator_rule_contract_from_probes<'a>(
@@ -396,63 +405,71 @@ pub(crate) fn remote_peer_deployment_ids(state: &SiteReplicationState, local_pee
 /// Deployment ids of every site in the cluster, this one included: the set
 /// a peer's derived rules can name (its rule towards this site carries this
 /// site's id). Empty when site replication is not enabled.
-pub(crate) async fn site_replication_deployment_ids() -> S3Result<HashSet<String>> {
-    let state = load_site_replication_state().await?;
-    if !state.enabled() {
-        return Ok(HashSet::new());
-    }
-    Ok(state.peers.values().map(|peer| peer.deployment_id.clone()).collect())
+pub(crate) fn site_replication_deployment_ids() -> BoxFuture<'static, S3Result<HashSet<String>>> {
+    Box::pin(async move {
+        let state = load_site_replication_state().await?;
+        if !state.enabled() {
+            return Ok(HashSet::new());
+        }
+        Ok(state.peers.values().map(|peer| peer.deployment_id.clone()).collect())
+    })
 }
 
 /// Deployment ids of the remote peers this site's reconciler derives a
 /// `site-repl-<id>` rule for; empty when site replication is not enabled.
 /// Read on the replica-delete path so only rules naming a current peer are
 /// treated as reconciler-owned.
-pub(crate) async fn site_replication_remote_peer_deployment_ids() -> S3Result<HashSet<String>> {
-    let state = load_site_replication_state().await?;
-    if !state.enabled() {
-        return Ok(HashSet::new());
-    }
-    Ok(remote_peer_deployment_ids(&state, &current_local_runtime_peer(&state)))
+pub(crate) fn site_replication_remote_peer_deployment_ids() -> BoxFuture<'static, S3Result<HashSet<String>>> {
+    Box::pin(async move {
+        let state = load_site_replication_state().await?;
+        if !state.enabled() {
+            return Ok(HashSet::new());
+        }
+        Ok(remote_peer_deployment_ids(&state, &current_local_runtime_peer(&state)))
+    })
 }
 
-pub(crate) async fn load_site_replication_state_no_lock(store: Arc<ECStore>) -> S3Result<SiteReplicationState> {
-    match read_config_no_lock(store, SITE_REPLICATION_STATE_PATH).await {
-        Ok(data) => parse_site_replication_state(&data),
-        Err(StorageError::ConfigNotFound) => Ok(SiteReplicationState::default()),
-        Err(err) => Err(S3Error::with_message(
-            S3ErrorCode::InternalError,
-            format!("failed to load site replication state: {err}"),
-        )),
-    }
+pub(crate) fn load_site_replication_state_no_lock(store: Arc<ECStore>) -> BoxFuture<'static, S3Result<SiteReplicationState>> {
+    Box::pin(async move {
+        match read_config_no_lock(store, SITE_REPLICATION_STATE_PATH).await {
+            Ok(data) => parse_site_replication_state(&data),
+            Err(StorageError::ConfigNotFound) => Ok(SiteReplicationState::default()),
+            Err(err) => Err(S3Error::with_message(
+                S3ErrorCode::InternalError,
+                format!("failed to load site replication state: {err}"),
+            )),
+        }
+    })
 }
 
 /// Persist-or-clear under an already-held state object lock. Normalizes the
 /// peer map exactly once (the historical persist path normalized twice with
 /// two full clones — P2-22).
-pub(crate) async fn persist_site_replication_state_no_lock(
+pub(crate) fn persist_site_replication_state_no_lock(
     store: Arc<ECStore>,
     mut state: SiteReplicationState,
     guard: &crate::storage_api::site_replication::WriteCommitGuard,
-) -> S3Result<()> {
-    state.peers = normalize_peer_map_by_identity(state.peers);
-    if state.peers.len() <= 1
-        && state.pending_rotation.is_none()
-        && !state.removal_pending()
-        && state.remove_v2_receipts.is_empty()
-        && state.removal_v2_fence.is_none()
-    {
-        match delete_config_no_lock(store, SITE_REPLICATION_STATE_PATH).await {
-            Ok(()) | Err(StorageError::ConfigNotFound) => Ok(()),
-            Err(err) => Err(S3Error::with_message(S3ErrorCode::InternalError, format!("clear state failed: {err}"))),
+) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        state.peers = normalize_peer_map_by_identity(state.peers);
+        if state.peers.len() <= 1
+            && state.pending_rotation.is_none()
+            && !state.removal_pending()
+            && state.remove_v2_receipts.is_empty()
+            && state.removal_v2_fence.is_none()
+        {
+            match delete_config_no_lock(store, SITE_REPLICATION_STATE_PATH).await {
+                Ok(()) | Err(StorageError::ConfigNotFound) => Ok(()),
+                Err(err) => Err(S3Error::with_message(S3ErrorCode::InternalError, format!("clear state failed: {err}"))),
+            }
+        } else {
+            let data = serde_json::to_vec(&state)
+                .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize state failed: {e}")))?;
+            save_config_no_lock(store, SITE_REPLICATION_STATE_PATH, data, guard)
+                .await
+                .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("save state failed: {e}")))
         }
-    } else {
-        let data = serde_json::to_vec(&state)
-            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize state failed: {e}")))?;
-        save_config_no_lock(store, SITE_REPLICATION_STATE_PATH, data, guard)
-            .await
-            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("save state failed: {e}")))
-    }
+    })
 }
 
 /// What a state transaction closure decided to do with the state it was
@@ -466,54 +483,17 @@ pub(crate) enum StateCommit<T> {
     Unchanged(T),
 }
 
-/// The site-replication state RMW transaction: load, mutate, persist — all
-/// under the distributed state-object write lock (see
-/// crate::site_replication::state_lock). No peer network calls and no other
-/// config locks inside `update`; anything that has to talk to a peer belongs
-/// between two transactions, with the precondition re-checked inside the
-/// second one.
-pub(crate) async fn update_site_replication_state<T, F>(update: F) -> S3Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut SiteReplicationState) -> S3Result<T> + Send + 'static,
-{
-    update_site_replication_state_when_changed(move |state| update(state).map(StateCommit::Changed)).await
+type BoxedStateValue = Box<dyn Any + Send>;
+type ErasedStateUpdate = Box<dyn FnOnce(&mut SiteReplicationState) -> S3Result<StateCommit<BoxedStateValue>> + Send>;
+
+fn downcast_state_value<T: Send + 'static>(boxed: BoxedStateValue) -> S3Result<T> {
+    boxed
+        .downcast::<T>()
+        .map(|value| *value)
+        .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "site replication state update type mismatch"))
 }
 
-/// The state transaction for work that has to await inside it: an IAM write
-/// that must be ordered with the staleness verdict taken before it and the
-/// deletion mark committed after it (backlog#2291). Same boundary as
-/// [`update_site_replication_state`] — load and persist under the
-/// distributed state-object write lock, so two nodes of this site cannot
-/// interleave their verdicts and writes — and the same rules inside: no peer
-/// network calls and no other config locks. The closure hands the state back
-/// as `Some` when it changed it; `None` skips the write.
-pub(crate) async fn with_site_replication_state_transaction<T, F, Fut>(transaction: F) -> S3Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce(SiteReplicationState) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = S3Result<(T, Option<SiteReplicationState>)>> + Send + 'static,
-{
-    with_site_replication_state_lock(move |write_guard| async move {
-        let store = current_object_store_handle()
-            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()))?;
-        let state = load_site_replication_state_no_lock(store.clone()).await?;
-        let (result, changed) = transaction(state).await?;
-        if let Some(state) = changed {
-            persist_site_replication_state_no_lock(store, state, &write_guard).await?;
-        }
-        Ok(result)
-    })
-    .await
-}
-
-/// [`update_site_replication_state`] for closures that may find nothing to
-/// do — see [`StateCommit`].
-pub(crate) async fn update_site_replication_state_when_changed<T, F>(update: F) -> S3Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut SiteReplicationState) -> S3Result<StateCommit<T>> + Send + 'static,
-{
+fn update_site_replication_state_when_changed_erased(update: ErasedStateUpdate) -> BoxFuture<'static, S3Result<BoxedStateValue>> {
     with_site_replication_state_lock(move |write_guard| async move {
         let store = current_object_store_handle()
             .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()))?;
@@ -526,7 +506,74 @@ where
             StateCommit::Unchanged(result) => Ok(result),
         }
     })
-    .await
+    .boxed()
+}
+
+/// The site-replication state RMW transaction: load, mutate, persist — all
+/// under the distributed state-object write lock (see
+/// crate::site_replication::state_lock). No peer network calls and no other
+/// config locks inside `update`; anything that has to talk to a peer belongs
+/// between two transactions, with the precondition re-checked inside the
+/// second one.
+pub(crate) fn update_site_replication_state<T, F>(update: F) -> BoxFuture<'static, S3Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut SiteReplicationState) -> S3Result<T> + Send + 'static,
+{
+    Box::pin(async move {
+        let erased: ErasedStateUpdate =
+            Box::new(move |state| update(state).map(|value| StateCommit::Changed(Box::new(value) as BoxedStateValue)));
+        let boxed = update_site_replication_state_when_changed_erased(erased).await?;
+        downcast_state_value(boxed)
+    })
+}
+
+/// The state transaction for work that has to await inside it: an IAM write
+/// that must be ordered with the staleness verdict taken before it and the
+/// deletion mark committed after it (backlog#2291). Same boundary as
+/// [`update_site_replication_state`] — load and persist under the
+/// distributed state-object write lock, so two nodes of this site cannot
+/// interleave their verdicts and writes — and the same rules inside: no peer
+/// network calls and no other config locks. The closure hands the state back
+/// as `Some` when it changed it; `None` skips the write.
+pub(crate) fn with_site_replication_state_transaction<T, F, Fut>(transaction: F) -> BoxFuture<'static, S3Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(SiteReplicationState) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = S3Result<(T, Option<SiteReplicationState>)>> + Send + 'static,
+{
+    Box::pin(async move {
+        with_site_replication_state_lock(move |write_guard| async move {
+            let store = current_object_store_handle()
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()))?;
+            let state = load_site_replication_state_no_lock(store.clone()).await?;
+            let (result, changed) = transaction(state).await?;
+            if let Some(state) = changed {
+                persist_site_replication_state_no_lock(store, state, &write_guard).await?;
+            }
+            Ok(result)
+        })
+        .await
+    })
+}
+
+/// [`update_site_replication_state`] for closures that may find nothing to
+/// do — see [`StateCommit`].
+pub(crate) fn update_site_replication_state_when_changed<T, F>(update: F) -> BoxFuture<'static, S3Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut SiteReplicationState) -> S3Result<StateCommit<T>> + Send + 'static,
+{
+    Box::pin(async move {
+        let erased: ErasedStateUpdate = Box::new(move |state| {
+            update(state).map(|commit| match commit {
+                StateCommit::Changed(value) => StateCommit::Changed(Box::new(value) as BoxedStateValue),
+                StateCommit::Unchanged(value) => StateCommit::Unchanged(Box::new(value) as BoxedStateValue),
+            })
+        });
+        let boxed = update_site_replication_state_when_changed_erased(erased).await?;
+        downcast_state_value(boxed)
+    })
 }
 
 /// Test-only seeding of the state object. Every production write goes through
@@ -697,16 +744,18 @@ pub(crate) fn normalize_peer_info(mut peer: PeerInfo) -> PeerInfo {
     peer
 }
 
-pub(crate) async fn site_replicator_service_account_secret(access_key: &str) -> S3Result<String> {
-    let Some(iam_sys) = current_iam_handle() else {
-        return Err(s3_error!(InvalidRequest, "iam not init"));
-    };
+pub(crate) fn site_replicator_service_account_secret(access_key: &str) -> BoxFuture<'_, S3Result<String>> {
+    Box::pin(async move {
+        let Some(iam_sys) = current_iam_handle() else {
+            return Err(s3_error!(InvalidRequest, "iam not init"));
+        };
 
-    iam_sys
-        .get_site_replicator_service_account_secret(access_key)
-        .await
-        .map_err(ApiError::from)
-        .map_err(Into::into)
+        iam_sys
+            .get_site_replicator_service_account_secret(access_key)
+            .await
+            .map_err(ApiError::from)
+            .map_err(Into::into)
+    })
 }
 
 pub(crate) fn legacy_site_replicator_state_secret(state: &SiteReplicationState) -> Option<String> {

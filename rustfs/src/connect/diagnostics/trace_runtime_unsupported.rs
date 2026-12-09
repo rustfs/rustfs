@@ -42,12 +42,12 @@ pub(crate) struct LocalHealthArchive {
     pub archive_sha256: String,
 }
 
-pub(crate) async fn request_local_health(
-    _state_root: &Path,
+pub(crate) fn request_local_health<'a>(
+    _state_root: &'a Path,
     _request: LocalHealthRequest,
-    _cancel: &CancellationToken,
-) -> Result<LocalHealthArchive, LocalTraceCaptureError> {
-    Err(LocalTraceCaptureError::RuntimeUnavailable)
+    _cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<LocalHealthArchive, LocalTraceCaptureError>> {
+    Box::pin(async move { Err(LocalTraceCaptureError::RuntimeUnavailable) })
 }
 
 pub(crate) struct LocalNetworkRequest {
@@ -72,12 +72,12 @@ pub(crate) struct LocalNetworkArchive {
     pub archive_sha256: String,
 }
 
-pub(crate) async fn request_local_network(
-    _state_root: &Path,
+pub(crate) fn request_local_network<'a>(
+    _state_root: &'a Path,
     _request: LocalNetworkRequest,
-    _cancel: &CancellationToken,
-) -> Result<LocalNetworkArchive, LocalTraceCaptureError> {
-    Err(LocalTraceCaptureError::RuntimeUnavailable)
+    _cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<LocalNetworkArchive, LocalTraceCaptureError>> {
+    Box::pin(async move { Err(LocalTraceCaptureError::RuntimeUnavailable) })
 }
 
 pub(crate) fn load_selected_offline_key(
@@ -104,7 +104,9 @@ pub(crate) enum LocalTraceCaptureError {
 pub(crate) struct LocalTraceCaptureRuntime;
 
 impl LocalTraceCaptureRuntime {
-    pub async fn shutdown(self) {}
+    pub fn shutdown(self) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async move {})
+    }
 }
 
 pub(crate) fn spawn_local_trace_capture_runtime(
@@ -114,59 +116,59 @@ pub(crate) fn spawn_local_trace_capture_runtime(
     Err(LocalTraceCaptureError::RuntimeUnavailable)
 }
 
-pub(crate) async fn request_local_trace_capture(
-    _state_root: &Path,
+pub(crate) fn request_local_trace_capture<'a>(
+    _state_root: &'a Path,
     _consent_expires_at_unix: i64,
     _limits: TraceRecordLimits,
-    _cancel: &CancellationToken,
-) -> Result<TraceRecordCapture, LocalTraceCaptureError> {
-    Err(LocalTraceCaptureError::RuntimeUnavailable)
+    _cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<TraceRecordCapture, LocalTraceCaptureError>> {
+    Box::pin(async move { Err(LocalTraceCaptureError::RuntimeUnavailable) })
 }
 
-pub(crate) async fn request_local_runtime_profile(
-    _state_root: &Path,
+pub(crate) fn request_local_runtime_profile<'a>(
+    _state_root: &'a Path,
     _request: super::profile_cpu::LocalRuntimeProfileRequest,
-    _cancel: &CancellationToken,
-) -> Result<super::profile_cpu::SignedProfileExport, LocalTraceCaptureError> {
-    Err(LocalTraceCaptureError::RuntimeUnavailable)
+    _cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<super::profile_cpu::SignedProfileExport, LocalTraceCaptureError>> {
+    Box::pin(async move { Err(LocalTraceCaptureError::RuntimeUnavailable) })
 }
 
-pub(crate) async fn request_local_native_threads_profile(
-    _state_root: &Path,
+pub(crate) fn request_local_native_threads_profile<'a>(
+    _state_root: &'a Path,
     _request: super::profile_cpu::LocalRuntimeProfileRequest,
-    _cancel: &CancellationToken,
-) -> Result<super::profile_cpu::SignedProfileExport, LocalTraceCaptureError> {
-    Err(LocalTraceCaptureError::RuntimeUnavailable)
+    _cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<super::profile_cpu::SignedProfileExport, LocalTraceCaptureError>> {
+    Box::pin(async move { Err(LocalTraceCaptureError::RuntimeUnavailable) })
 }
 
-pub(crate) async fn request_local_top_disk(
-    _state_root: &Path,
+pub(crate) fn request_local_top_disk<'a>(
+    _state_root: &'a Path,
     _request: super::top_disk::LocalTopRequest,
-    _cancel: &CancellationToken,
-) -> Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError> {
-    Err(LocalTraceCaptureError::RuntimeUnavailable)
+    _cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError>> {
+    Box::pin(async move { Err(LocalTraceCaptureError::RuntimeUnavailable) })
 }
 
-pub(crate) async fn request_local_top_locks(
-    _state_root: &Path,
+pub(crate) fn request_local_top_locks<'a>(
+    _state_root: &'a Path,
     _request: super::top_disk::LocalTopRequest,
-    _cancel: &CancellationToken,
-) -> Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError> {
-    Err(LocalTraceCaptureError::RuntimeUnavailable)
+    _cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError>> {
+    Box::pin(async move { Err(LocalTraceCaptureError::RuntimeUnavailable) })
 }
 
-pub(crate) async fn request_local_top_api(
-    _state_root: &Path,
+pub(crate) fn request_local_top_api<'a>(
+    _state_root: &'a Path,
     _request: super::top_disk::LocalTopRequest,
-    _cancel: &CancellationToken,
-) -> Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError> {
-    Err(LocalTraceCaptureError::RuntimeUnavailable)
+    _cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError>> {
+    Box::pin(async move { Err(LocalTraceCaptureError::RuntimeUnavailable) })
 }
 
-pub(crate) async fn request_local_top_rpc(
-    _state_root: &Path,
+pub(crate) fn request_local_top_rpc<'a>(
+    _state_root: &'a Path,
     _request: super::top_disk::LocalTopRequest,
-    _cancel: &CancellationToken,
-) -> Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError> {
-    Err(LocalTraceCaptureError::RuntimeUnavailable)
+    _cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError>> {
+    Box::pin(async move { Err(LocalTraceCaptureError::RuntimeUnavailable) })
 }

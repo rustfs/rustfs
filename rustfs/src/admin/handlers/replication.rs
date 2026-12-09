@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod metadata_repair;
+
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope, authorize_admin_envelope_with_scope};
 use crate::admin::handlers::site_replication::site_replication_peer_deployment_id_for_endpoint;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -40,6 +42,7 @@ use crate::admin::utils::{extract_query_params, read_compatible_admin_body};
 use crate::error::ApiError;
 use crate::server::ADMIN_PREFIX;
 use crate::storage::storage_api::lock_bucket_targets_metadata;
+use futures::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
@@ -110,7 +113,7 @@ enum RemoteTargetWrite {
     Update { expected: Vec<u8> },
 }
 
-async fn persist_remote_target_repair(bucket: &str, target: BucketTarget, incarnation: uuid::Uuid) -> S3Result<String> {
+fn persist_remote_target_repair(bucket: &str, target: BucketTarget, incarnation: uuid::Uuid) -> BoxFuture<'_, S3Result<String>> {
     persist_remote_target_write(
         bucket,
         target,
@@ -119,109 +122,111 @@ async fn persist_remote_target_repair(bucket: &str, target: BucketTarget, incarn
             replace_unreadable: true,
         },
     )
-    .await
 }
 
 /// Merge only into the disk snapshot protected by the metadata transaction.
 /// An update may reuse remote validation only while that target is unchanged.
-async fn persist_remote_target_write(
+fn persist_remote_target_write(
     bucket: &str,
-    mut target: BucketTarget,
+    target: BucketTarget,
     incarnation: uuid::Uuid,
     mode: RemoteTargetWrite,
-) -> S3Result<String> {
-    let mut discarded_unreadable = false;
-    let mut target_error = None;
-    let mut conflict = false;
-    let updated = metadata_sys::update_config_with(bucket, BUCKET_TARGETS_FILE, |metadata| {
-        if metadata.bucket_incarnation_id != incarnation {
-            return Err(StorageError::BucketNotFound(bucket.to_string()));
-        }
-        if target.target_type == BucketTargetType::ReplicationService
-            && !metadata.versioning_config.as_ref().is_some_and(|config| config.enabled())
-        {
-            target_error = Some(BucketTargetError::BucketReplicationSourceNotVersioned {
-                bucket: bucket.to_string(),
-            });
-            return Err(StorageError::other("source bucket versioning changed before target write"));
-        }
-        discarded_unreadable = metadata.bucket_targets_unreadable();
-        if discarded_unreadable
-            && !matches!(
-                &mode,
-                RemoteTargetWrite::Create {
-                    replace_unreadable: true
-                }
-            )
-        {
-            target_error = Some(BucketTargetError::BucketRemoteTargetsUnreadable {
-                bucket: bucket.to_string(),
-            });
-            return Err(StorageError::other("persisted remote targets cannot be decoded"));
-        }
-        let mut targets = metadata.bucket_target_config.clone().unwrap_or_default();
-        let (update, exists) = match &mode {
-            RemoteTargetWrite::Create { .. } => {
-                let (arn, exists) = BucketTargetSys::remote_arn_for_targets(&targets.targets, &target, &target.deployment_id);
-                target.arn = arn;
-                (false, exists)
+) -> BoxFuture<'_, S3Result<String>> {
+    Box::pin(async move {
+        let mut target = target;
+        let mut discarded_unreadable = false;
+        let mut target_error = None;
+        let mut conflict = false;
+        let updated = metadata_sys::update_config_with(bucket, BUCKET_TARGETS_FILE, |metadata| {
+            if metadata.bucket_incarnation_id != incarnation {
+                return Err(StorageError::BucketNotFound(bucket.to_string()));
             }
-            RemoteTargetWrite::Update { expected } => {
-                let current = targets.targets.iter().find(|current| current.arn == target.arn);
-                if current
-                    .map(serde_json::to_vec)
-                    .transpose()
-                    .map_err(StorageError::other)?
-                    .as_ref()
-                    != Some(expected)
-                {
-                    conflict = true;
-                    return Err(StorageError::other("remote target changed during validation"));
-                }
-                (true, false)
+            if target.target_type == BucketTargetType::ReplicationService
+                && !metadata.versioning_config.as_ref().is_some_and(|config| config.enabled())
+            {
+                target_error = Some(BucketTargetError::BucketReplicationSourceNotVersioned {
+                    bucket: bucket.to_string(),
+                });
+                return Err(StorageError::other("source bucket versioning changed before target write"));
             }
-        };
-        if target.arn.is_empty() {
-            target_error = Some(BucketTargetError::BucketRemoteArnInvalid {
-                bucket: bucket.to_string(),
-            });
-            return Err(StorageError::other("remote target ARN is empty"));
+            discarded_unreadable = metadata.bucket_targets_unreadable();
+            if discarded_unreadable
+                && !matches!(
+                    &mode,
+                    RemoteTargetWrite::Create {
+                        replace_unreadable: true
+                    }
+                )
+            {
+                target_error = Some(BucketTargetError::BucketRemoteTargetsUnreadable {
+                    bucket: bucket.to_string(),
+                });
+                return Err(StorageError::other("persisted remote targets cannot be decoded"));
+            }
+            let mut targets = metadata.bucket_target_config.clone().unwrap_or_default();
+            let (update, exists) = match &mode {
+                RemoteTargetWrite::Create { .. } => {
+                    let (arn, exists) = BucketTargetSys::remote_arn_for_targets(&targets.targets, &target, &target.deployment_id);
+                    target.arn = arn;
+                    (false, exists)
+                }
+                RemoteTargetWrite::Update { expected } => {
+                    let current = targets.targets.iter().find(|current| current.arn == target.arn);
+                    if current
+                        .map(serde_json::to_vec)
+                        .transpose()
+                        .map_err(StorageError::other)?
+                        .as_ref()
+                        != Some(expected)
+                    {
+                        conflict = true;
+                        return Err(StorageError::other("remote target changed during validation"));
+                    }
+                    (true, false)
+                }
+            };
+            if target.arn.is_empty() {
+                target_error = Some(BucketTargetError::BucketRemoteArnInvalid {
+                    bucket: bucket.to_string(),
+                });
+                return Err(StorageError::other("remote target ARN is empty"));
+            }
+            if !exists {
+                BucketTargetSys::upsert_target_entry(&mut targets.targets, &target, update).map_err(|error| {
+                    target_error = Some(error);
+                    StorageError::other("remote target merge failed")
+                })?;
+            }
+            serde_json::to_vec(&targets).map_err(StorageError::other)
+        })
+        .await;
+        if conflict {
+            return Err(S3Error::with_message(
+                S3ErrorCode::OperationAborted,
+                "remote target changed during validation; retry the request",
+            ));
         }
-        if !exists {
-            BucketTargetSys::upsert_target_entry(&mut targets.targets, &target, update).map_err(|error| {
-                target_error = Some(error);
-                StorageError::other("remote target merge failed")
-            })?;
+        if let Some(error) = target_error {
+            return Err(map_bucket_target_error(error));
         }
-        serde_json::to_vec(&targets).map_err(StorageError::other)
-    })
-    .await;
-    if conflict {
-        return Err(S3Error::with_message(
-            S3ErrorCode::OperationAborted,
-            "remote target changed during validation; retry the request",
-        ));
-    }
-    if let Some(error) = target_error {
-        return Err(map_bucket_target_error(error));
-    }
-    updated.map_err(ApiError::from)?;
+        updated.map_err(ApiError::from)?;
 
-    // Persistence also publishes the fresh target set under the transaction
-    // guard. Publishing another snapshot here could undo a concurrent repair.
-    if discarded_unreadable {
-        warn!(
-            event = EVENT_ADMIN_REMOTE_TARGET_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_REPLICATION,
-            action = "set_remote_target",
-            result = "unreadable_targets_replaced",
-            bucket = %bucket,
-            arn = %target.arn,
-            "admin remote target state"
-        );
-    }
-    Ok(target.arn)
+        // Persistence also publishes the fresh target set under the transaction
+        // guard. Publishing another snapshot here could undo a concurrent repair.
+        if discarded_unreadable {
+            warn!(
+                event = EVENT_ADMIN_REMOTE_TARGET_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                action = "set_remote_target",
+                result = "unreadable_targets_replaced",
+                bucket = %bucket,
+                arn = %target.arn,
+                "admin remote target state"
+            );
+        }
+        Ok(target.arn)
+    })
 }
 
 /// Field groups a `set-remote-target?update=true` request may modify, mirroring
@@ -628,40 +633,43 @@ pub fn register_replication_route(r: &mut S3Router<AdminOperation>) -> std::io::
         AdminOperation(&ReplicationMrfHandler {}),
     )?;
 
+    metadata_repair::register_routes(r)?;
     Ok(())
 }
 
-async fn validate_replication_admin_request(req: &AdminRequest, action: AdminAction) -> S3Result<Credentials> {
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await
+fn validate_replication_admin_request(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<Credentials>> {
+    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)])
 }
 
-async fn validate_replication_admin_request_with_bucket(
-    req: &AdminRequest,
+fn validate_replication_admin_request_with_bucket<'a>(
+    req: &'a AdminRequest,
     action: AdminAction,
-    bucket: &str,
-) -> S3Result<Credentials> {
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<Credentials>> {
     authorize_admin_envelope_with_scope(req.envelope(), vec![Action::AdminAction(action)], AdminResourceScope::bucket(bucket))
-        .await
 }
-pub(crate) async fn cluster_replication_stats(bucket: &str, context: Option<Arc<AppContext>>) -> BucketStats {
-    let Some(stats) = current_replication_stats_handle_for_context(context.clone()) else {
-        return BucketStats::default();
-    };
 
-    let local = stats.get_latest_replication_stats(bucket).await;
-    let Some(notification_system) = current_notification_system_for_context(context.as_deref()) else {
-        return local;
-    };
+pub(crate) fn cluster_replication_stats(bucket: &str, context: Option<Arc<AppContext>>) -> BoxFuture<'_, BucketStats> {
+    Box::pin(async move {
+        let Some(stats) = current_replication_stats_handle_for_context(context.clone()) else {
+            return BucketStats::default();
+        };
 
-    let (peers, expected_node_count) = unique_replication_peers(&notification_system.peer_clients);
-    let peer_results = futures_util::future::join_all(peers.into_iter().map(|peer| peer.get_bucket_stats(bucket))).await;
-    let mut snapshots = Vec::with_capacity(peer_results.len().saturating_add(1));
-    snapshots.push(local);
-    snapshots.extend(peer_results.into_iter().filter_map(Result::ok));
+        let local = stats.get_latest_replication_stats(bucket).await;
+        let Some(notification_system) = current_notification_system_for_context(context.as_deref()) else {
+            return local;
+        };
 
-    stats
-        .aggregate_bucket_replication_stats(bucket, snapshots, expected_node_count)
-        .await
+        let (peers, expected_node_count) = unique_replication_peers(&notification_system.peer_clients);
+        let peer_results = futures_util::future::join_all(peers.into_iter().map(|peer| peer.get_bucket_stats(bucket))).await;
+        let mut snapshots = Vec::with_capacity(peer_results.len().saturating_add(1));
+        snapshots.push(local);
+        snapshots.extend(peer_results.into_iter().filter_map(Result::ok));
+
+        stats
+            .aggregate_bucket_replication_stats(bucket, snapshots, expected_node_count)
+            .await
+    })
 }
 
 /// Reload the bucket's metadata on every peer so a follow-up
@@ -672,22 +680,28 @@ pub(crate) async fn cluster_replication_stats(bucket: &str, context: Option<Arc<
 /// already persisted and live on this node, and the 15-minute refresh closes
 /// the gap, so a peer that cannot be reached must not turn a completed write
 /// into a failed request.
-async fn notify_remote_target_metadata_reload(bucket: &str, context: Option<Arc<AppContext>>, action: &'static str) {
-    let Some(notification_system) = current_notification_system_for_context(context.as_deref()) else {
-        return;
-    };
-    if let Err(err) = notification_system.load_bucket_metadata(bucket).await {
-        warn!(
-            event = EVENT_ADMIN_REMOTE_TARGET_STATE,
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_REPLICATION,
-            action = action,
-            result = "peer_metadata_reload_failed",
-            bucket = %bucket,
-            error = ?err,
-            "admin remote target state"
-        );
-    }
+fn notify_remote_target_metadata_reload<'a>(
+    bucket: &'a str,
+    context: Option<Arc<AppContext>>,
+    action: &'static str,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let Some(notification_system) = current_notification_system_for_context(context.as_deref()) else {
+            return;
+        };
+        if let Err(err) = notification_system.load_bucket_metadata(bucket).await {
+            warn!(
+                event = EVENT_ADMIN_REMOTE_TARGET_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                action = action,
+                result = "peer_metadata_reload_failed",
+                bucket = %bucket,
+                error = ?err,
+                "admin remote target state"
+            );
+        }
+    })
 }
 
 fn unique_replication_peers(peer_clients: &[Option<PeerRestClient>]) -> (Vec<&PeerRestClient>, u32) {
@@ -1195,27 +1209,29 @@ impl Operation for RemoveRemoteTargetHandler {
 /// bind it to. The pool reloads and rewrites the status under the bucket
 /// admission lock so other nodes' intents are never clobbered. Buckets with no
 /// resync history are a no-op.
-async fn cancel_active_resync_intent(bucket: &str, arn: &str) -> S3Result<()> {
-    let Some(pool) = current_replication_pool_handle() else {
-        return Ok(());
-    };
-    let canceled = pool
-        .cancel_bucket_resync_for_removed_target(bucket, arn)
-        .await
-        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("Failed to cancel resync: {e}")))?;
-    if let Some(opts) = canceled {
-        info!(
-            event = "replication_resync_intent_canceled",
-            component = "admin",
-            subsystem = "replication",
-            result = "canceled",
-            bucket,
-            arn,
-            resync_id = %opts.resync_id,
-            "canceled active resync intent for removed remote target"
-        );
-    }
-    Ok(())
+fn cancel_active_resync_intent<'a>(bucket: &'a str, arn: &'a str) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let Some(pool) = current_replication_pool_handle() else {
+            return Ok(());
+        };
+        let canceled = pool
+            .cancel_bucket_resync_for_removed_target(bucket, arn)
+            .await
+            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("Failed to cancel resync: {e}")))?;
+        if let Some(opts) = canceled {
+            info!(
+                event = "replication_resync_intent_canceled",
+                component = "admin",
+                subsystem = "replication",
+                result = "canceled",
+                bucket,
+                arn,
+                resync_id = %opts.resync_id,
+                "canceled active resync intent for removed remote target"
+            );
+        }
+        Ok(())
+    })
 }
 
 /// Upper bound on the number of object versions scanned per `POST
@@ -1880,7 +1896,7 @@ mod tests {
         let source = include_str!("replication.rs");
         for (start, end) in [
             ("impl Operation for SetRemoteTargetHandler", "pub struct ListRemoteTargetHandler"),
-            ("impl Operation for RemoveRemoteTargetHandler", "async fn cancel_active_resync_intent"),
+            ("impl Operation for RemoveRemoteTargetHandler", "fn cancel_active_resync_intent"),
         ] {
             let body = source
                 .split(start)

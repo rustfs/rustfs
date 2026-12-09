@@ -38,6 +38,7 @@ use crate::admin::storage_api::bucket::versioning_sys::BucketVersioningSys;
 use crate::admin::storage_api::error::StorageError;
 use crate::admin::utils::owned_json_response;
 use crate::error::ApiError;
+use futures::future::BoxFuture;
 use http::StatusCode;
 use probe::{
     RemoteReplicationProbeOperations, allocate_replication_probe_key, execute_replication_probe,
@@ -313,125 +314,127 @@ fn filter_replication_check_targets(targets: BucketTargets, config: &PersistedRe
         .collect()
 }
 
-async fn check_replication_target(
-    bucket: &str,
-    target: &BucketTarget,
+fn check_replication_target<'a>(
+    bucket: &'a str,
+    target: &'a BucketTarget,
     source_requires_object_lock: bool,
-) -> ReplicationCheckTargetStatus {
-    let mut result = ReplicationCheckTargetStatus {
-        arn: target.arn.clone(),
-        bucket: target.target_bucket.clone(),
-        status: "OK".to_string(),
-        error: None,
-        phases: ReplicationCheckPhases::default(),
-    };
+) -> BoxFuture<'a, ReplicationCheckTargetStatus> {
+    Box::pin(async move {
+        let mut result = ReplicationCheckTargetStatus {
+            arn: target.arn.clone(),
+            bucket: target.target_bucket.clone(),
+            status: "OK".to_string(),
+            error: None,
+            phases: ReplicationCheckPhases::default(),
+        };
 
-    if target.target_bucket == bucket
-        && !target.deployment_id.is_empty()
-        && current_deployment_id().as_deref() == Some(target.deployment_id.as_str())
-    {
-        fail_replication_check_target(&mut result, "target bucket must not match source bucket on the same deployment");
-        return result;
-    }
-
-    let target_client = match resolve_replication_target_client(bucket, target).await {
-        Ok(client) => client,
-        Err(_) => {
-            fail_replication_check_target(&mut result, "target client initialization failed");
+        if target.target_bucket == bucket
+            && !target.deployment_id.is_empty()
+            && current_deployment_id().as_deref() == Some(target.deployment_id.as_str())
+        {
+            fail_replication_check_target(&mut result, "target bucket must not match source bucket on the same deployment");
             return result;
         }
-    };
 
-    match target_client.client.head_bucket().bucket(&target.target_bucket).send().await {
-        Ok(_) => result.phases.bucket = ReplicationCheckPhaseStatus::passed(),
-        Err(err) => {
-            let err = S3ClientError::from(err);
-            let error = format_replication_check_client_error(&err, ReplicationCheckFailureContext::BucketCheck);
-            result.phases.bucket = ReplicationCheckPhaseStatus::failed(&error);
-            fail_replication_check_target(&mut result, error);
-            return result;
-        }
-    }
+        let target_client = match resolve_replication_target_client(bucket, target).await {
+            Ok(client) => client,
+            Err(_) => {
+                fail_replication_check_target(&mut result, "target client initialization failed");
+                return result;
+            }
+        };
 
-    match target_client.get_bucket_versioning(&target.target_bucket).await {
-        Ok(Some(_)) => result.phases.versioning = ReplicationCheckPhaseStatus::passed(),
-        Ok(None) => {
-            let error = "target bucket is not versioned";
-            result.phases.versioning = ReplicationCheckPhaseStatus::failed(error);
-            fail_replication_check_target(&mut result, error);
-            return result;
+        match target_client.client.head_bucket().bucket(&target.target_bucket).send().await {
+            Ok(_) => result.phases.bucket = ReplicationCheckPhaseStatus::passed(),
+            Err(err) => {
+                let err = S3ClientError::from(err);
+                let error = format_replication_check_client_error(&err, ReplicationCheckFailureContext::BucketCheck);
+                result.phases.bucket = ReplicationCheckPhaseStatus::failed(&error);
+                fail_replication_check_target(&mut result, error);
+                return result;
+            }
         }
-        Err(err) => {
-            let error = format_replication_check_client_error(&err, ReplicationCheckFailureContext::VersioningCheck);
-            result.phases.versioning = ReplicationCheckPhaseStatus::failed(&error);
-            fail_replication_check_target(&mut result, error);
-            return result;
-        }
-    }
 
-    if source_requires_object_lock {
-        match target_client_object_lock_enabled_with_client(&target_client, &target.target_bucket).await {
-            Ok(true) => result.phases.object_lock = ReplicationCheckPhaseStatus::passed(),
-            Ok(false) => {
-                let error = "target bucket is not object lock enabled";
-                result.phases.object_lock = ReplicationCheckPhaseStatus::failed(error);
+        match target_client.get_bucket_versioning(&target.target_bucket).await {
+            Ok(Some(_)) => result.phases.versioning = ReplicationCheckPhaseStatus::passed(),
+            Ok(None) => {
+                let error = "target bucket is not versioned";
+                result.phases.versioning = ReplicationCheckPhaseStatus::failed(error);
                 fail_replication_check_target(&mut result, error);
                 return result;
             }
             Err(err) => {
-                let error = format_replication_check_client_error(&err, ReplicationCheckFailureContext::ObjectLockCheck);
-                result.phases.object_lock = ReplicationCheckPhaseStatus::failed(&error);
+                let error = format_replication_check_client_error(&err, ReplicationCheckFailureContext::VersioningCheck);
+                result.phases.versioning = ReplicationCheckPhaseStatus::failed(&error);
                 fail_replication_check_target(&mut result, error);
                 return result;
             }
         }
-    } else {
-        result.phases.object_lock = ReplicationCheckPhaseStatus::passed();
-    }
 
-    let probe_key = match allocate_replication_probe_key(&target_client, &target.target_bucket).await {
-        Ok(key) => key,
-        Err(error) => {
-            result.phases.put = ReplicationCheckPhaseStatus::failed(&error);
-            fail_replication_check_target(&mut result, error);
-            return result;
+        if source_requires_object_lock {
+            match target_client_object_lock_enabled_with_client(&target_client, &target.target_bucket).await {
+                Ok(true) => result.phases.object_lock = ReplicationCheckPhaseStatus::passed(),
+                Ok(false) => {
+                    let error = "target bucket is not object lock enabled";
+                    result.phases.object_lock = ReplicationCheckPhaseStatus::failed(error);
+                    fail_replication_check_target(&mut result, error);
+                    return result;
+                }
+                Err(err) => {
+                    let error = format_replication_check_client_error(&err, ReplicationCheckFailureContext::ObjectLockCheck);
+                    result.phases.object_lock = ReplicationCheckPhaseStatus::failed(&error);
+                    fail_replication_check_target(&mut result, error);
+                    return result;
+                }
+            }
+        } else {
+            result.phases.object_lock = ReplicationCheckPhaseStatus::passed();
         }
-    };
-    let mut operations = RemoteReplicationProbeOperations {
-        client: &target_client,
-        bucket: &target.target_bucket,
-        key: &probe_key,
-        time: OffsetDateTime::now_utc(),
-    };
-    execute_replication_probe(&mut result, &mut operations).await;
 
-    // Sync the probe verdict into the runtime capability cache: the
-    // replication worker then fails SSE-C replication closed on a flagged
-    // target (or skips its own HEAD-back audit on a proven one) without
-    // re-learning what the probe just established.
-    match (result.phases.ssec_passthrough.status, result.phases.ssec_passthrough.code) {
-        ("OK", _) => {
-            target_client.record_ssec_passthrough_capability(SsecPassthroughCapability::Supported);
-        }
-        ("FAILED", Some(REPLICATION_CHECK_CODE_SSEC_PASSTHROUGH)) => {
-            target_client.record_ssec_passthrough_capability(SsecPassthroughCapability::Unsupported);
-        }
-        _ => {}
-    }
-    // Same for the identity verdict: once a target is known to mint its own
-    // version ids, the worker locates replicas by content identity instead of
-    // re-driving PUTs whenever a version-addressed HEAD answers 404.
-    match (result.phases.version_fidelity.status, result.phases.version_fidelity.code) {
-        ("OK", _) => {
-            target_client.record_version_identity_capability(VersionIdentityCapability::Adopts);
-        }
-        ("FAILED", Some(REPLICATION_CHECK_CODE_VERSION_MISMATCH)) => {
-            target_client.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
-        }
-        _ => {}
-    }
+        let probe_key = match allocate_replication_probe_key(&target_client, &target.target_bucket).await {
+            Ok(key) => key,
+            Err(error) => {
+                result.phases.put = ReplicationCheckPhaseStatus::failed(&error);
+                fail_replication_check_target(&mut result, error);
+                return result;
+            }
+        };
+        let mut operations = RemoteReplicationProbeOperations {
+            client: &target_client,
+            bucket: &target.target_bucket,
+            key: &probe_key,
+            time: OffsetDateTime::now_utc(),
+        };
+        execute_replication_probe(&mut result, &mut operations).await;
 
-    result
+        // Sync the probe verdict into the runtime capability cache: the
+        // replication worker then fails SSE-C replication closed on a flagged
+        // target (or skips its own HEAD-back audit on a proven one) without
+        // re-learning what the probe just established.
+        match (result.phases.ssec_passthrough.status, result.phases.ssec_passthrough.code) {
+            ("OK", _) => {
+                target_client.record_ssec_passthrough_capability(SsecPassthroughCapability::Supported);
+            }
+            ("FAILED", Some(REPLICATION_CHECK_CODE_SSEC_PASSTHROUGH)) => {
+                target_client.record_ssec_passthrough_capability(SsecPassthroughCapability::Unsupported);
+            }
+            _ => {}
+        }
+        // Same for the identity verdict: once a target is known to mint its own
+        // version ids, the worker locates replicas by content identity instead of
+        // re-driving PUTs whenever a version-addressed HEAD answers 404.
+        match (result.phases.version_fidelity.status, result.phases.version_fidelity.code) {
+            ("OK", _) => {
+                target_client.record_version_identity_capability(VersionIdentityCapability::Adopts);
+            }
+            ("FAILED", Some(REPLICATION_CHECK_CODE_VERSION_MISMATCH)) => {
+                target_client.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+            }
+            _ => {}
+        }
+
+        result
+    })
 }
 
 fn fail_replication_check_target(result: &mut ReplicationCheckTargetStatus, error: impl Into<String>) {
@@ -441,65 +444,71 @@ fn fail_replication_check_target(result: &mut ReplicationCheckTargetStatus, erro
     }
 }
 
-async fn source_bucket_requires_object_lock(bucket: &str) -> S3Result<bool> {
-    match metadata_sys::get_object_lock_config(bucket).await {
-        Ok((config, _)) => Ok(config.object_lock_enabled.as_ref().is_some_and(|state| state == "Enabled")),
-        Err(StorageError::ConfigNotFound) => Ok(false),
-        Err(err) => Err(ApiError::from(err).into()),
-    }
+fn source_bucket_requires_object_lock(bucket: &str) -> BoxFuture<'_, S3Result<bool>> {
+    Box::pin(async move {
+        match metadata_sys::get_object_lock_config(bucket).await {
+            Ok((config, _)) => Ok(config.object_lock_enabled.as_ref().is_some_and(|state| state == "Enabled")),
+            Err(StorageError::ConfigNotFound) => Ok(false),
+            Err(err) => Err(ApiError::from(err).into()),
+        }
+    })
 }
 
-pub(super) async fn run_replication_check(bucket: &str) -> S3Result<AdminResponse> {
-    if !BucketVersioningSys::enabled(bucket).await {
-        return Err(s3_error!(
-            InvalidRequest,
-            "replication validation requires bucket versioning to be enabled"
-        ));
-    }
+pub(super) fn run_replication_check(bucket: &str) -> BoxFuture<'_, S3Result<AdminResponse>> {
+    Box::pin(async move {
+        if !BucketVersioningSys::enabled(bucket).await {
+            return Err(s3_error!(
+                InvalidRequest,
+                "replication validation requires bucket versioning to be enabled"
+            ));
+        }
 
-    let source_requires_object_lock = source_bucket_requires_object_lock(bucket).await?;
-    let (config, _) = metadata_sys::get_replication_config(bucket).await.map_err(ApiError::from)?;
-    let targets = metadata_sys::list_bucket_targets(bucket).await.map_err(ApiError::from)?;
-    validate_replication_check_config_targets(&targets, &config)?;
-    let replication_targets = filter_replication_check_targets(targets, &config);
+        let source_requires_object_lock = source_bucket_requires_object_lock(bucket).await?;
+        let (config, _) = metadata_sys::get_replication_config(bucket).await.map_err(ApiError::from)?;
+        let targets = metadata_sys::list_bucket_targets(bucket).await.map_err(ApiError::from)?;
+        validate_replication_check_config_targets(&targets, &config)?;
+        let replication_targets = filter_replication_check_targets(targets, &config);
 
-    if replication_targets.is_empty() {
-        return Err(s3_error!(
-            InvalidRequest,
-            "replication check requires at least one configured replication target"
-        ));
-    }
+        if replication_targets.is_empty() {
+            return Err(s3_error!(
+                InvalidRequest,
+                "replication check requires at least one configured replication target"
+            ));
+        }
 
-    let mut statuses = Vec::with_capacity(replication_targets.len());
-    for target in &replication_targets {
-        statuses.push(check_replication_target(bucket, target, source_requires_object_lock).await);
-    }
+        let mut statuses = Vec::with_capacity(replication_targets.len());
+        for target in &replication_targets {
+            statuses.push(check_replication_target(bucket, target, source_requires_object_lock).await);
+        }
 
-    build_replication_check_response(statuses)
+        build_replication_check_response(statuses)
+    })
 }
 
-async fn target_client_object_lock_enabled_with_client(
-    target_client: &TargetClient,
-    target_bucket: &str,
-) -> Result<bool, S3ClientError> {
-    match target_client
-        .client
-        .get_object_lock_configuration()
-        .bucket(target_bucket)
-        .send()
-        .await
-    {
-        Ok(res) => Ok(res
-            .object_lock_configuration()
-            .and_then(|cfg| cfg.object_lock_enabled())
-            .is_some_and(|state| state.as_str() == "Enabled")),
-        Err(err) => {
-            let err = S3ClientError::from(err);
-            if is_object_lock_not_enabled_error(&err) {
-                Ok(false)
-            } else {
-                Err(err)
+fn target_client_object_lock_enabled_with_client<'a>(
+    target_client: &'a TargetClient,
+    target_bucket: &'a str,
+) -> BoxFuture<'a, Result<bool, S3ClientError>> {
+    Box::pin(async move {
+        match target_client
+            .client
+            .get_object_lock_configuration()
+            .bucket(target_bucket)
+            .send()
+            .await
+        {
+            Ok(res) => Ok(res
+                .object_lock_configuration()
+                .and_then(|cfg| cfg.object_lock_enabled())
+                .is_some_and(|state| state.as_str() == "Enabled")),
+            Err(err) => {
+                let err = S3ClientError::from(err);
+                if is_object_lock_not_enabled_error(&err) {
+                    Ok(false)
+                } else {
+                    Err(err)
+                }
             }
         }
-    }
+    })
 }

@@ -26,6 +26,7 @@ use crate::runtime_sources::AppContext;
 use crate::storage_api::server::http::access::access_owned::object_misc::{
     authorize_delete_object, authorize_delete_objects, authorize_restore_object, authorize_select_object_content,
 };
+use futures::future::BoxFuture;
 use http::StatusCode;
 use rustfs_gateway::{Req, Resp, dto};
 use rustfs_s3_ops::S3Operation;
@@ -42,62 +43,78 @@ pub(super) const ROWS: &[OpRow] = &[
 impl Served for dto::DeleteObject {
     const METRIC: S3Operation = S3Operation::DeleteObject;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let input = request.input();
-        // Cloned out first: the decision borrows the envelope mutably.
-        let server_ctx = envelope
-            .server_context()
-            .cloned()
-            .ok_or_else(|| s3_error!(InternalError, "server context is missing"))?;
-        let version_id = input.version_id.as_deref();
-        authorize_delete_object(&server_ctx, envelope, input.bucket.as_str(), input.key.as_str(), version_id).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let input = request.input();
+            // Cloned out first: the decision borrows the envelope mutably.
+            let server_ctx = envelope
+                .server_context()
+                .cloned()
+                .ok_or_else(|| s3_error!(InternalError, "server context is missing"))?;
+            let version_id = input.version_id.as_deref();
+            authorize_delete_object(&server_ctx, envelope, input.bucket.as_str(), input.key.as_str(), version_id).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
-            return bucket_engine::delete_object(&bound, request.into_input()).await;
-        }
-        let log_error = super::error::object_error_logger("DeleteObject", request.context().transport_extensions().clone());
-        let output = DefaultObjectUsecase::with_context(context)
-            .execute_delete_object(envelope, request.into_input())
-            .await;
-        let result = output.map(Resp::new);
-        result.inspect_err(log_error)
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
+                return bucket_engine::delete_object(&bound, request.into_input()).await;
+            }
+            let log_error = super::error::object_error_logger("DeleteObject", request.context().transport_extensions().clone());
+            let output = DefaultObjectUsecase::with_context(context)
+                .execute_delete_object(envelope, request.into_input())
+                .await;
+            let result = output.map(Resp::new);
+            result.inspect_err(log_error)
+        })
     }
 }
 
 impl Served for dto::RestoreObject {
     const METRIC: S3Operation = S3Operation::RestoreObject;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let input = request.input();
-        let server_ctx = envelope
-            .server_context()
-            .cloned()
-            .ok_or_else(|| s3_error!(InternalError, "server context is missing"))?;
-        authorize_restore_object(
-            &server_ctx,
-            envelope,
-            input.bucket.as_str(),
-            input.key.as_str(),
-            input.version_id.as_deref(),
-        )
-        .await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let input = request.input();
+            let server_ctx = envelope
+                .server_context()
+                .cloned()
+                .ok_or_else(|| s3_error!(InternalError, "server context is missing"))?;
+            authorize_restore_object(
+                &server_ctx,
+                envelope,
+                input.bucket.as_str(),
+                input.key.as_str(),
+                input.version_id.as_deref(),
+            )
+            .await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let input = request.into_input();
-        let output = DefaultObjectUsecase::with_context(context)
-            .execute_restore_object_owned(
-                envelope,
-                input.bucket.as_str().to_owned(),
-                input.key.as_str().to_owned(),
-                input.version_id,
-                Some(restore_request(input.restore_request)),
-            )
-            .await?;
-        // RustFS answers 200 for both a new restore and a renewal.
-        Ok(Resp::with_status(output, StatusCode::OK.as_u16()))
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            let output = DefaultObjectUsecase::with_context(context)
+                .execute_restore_object_owned(
+                    envelope,
+                    input.bucket.as_str().to_owned(),
+                    input.key.as_str().to_owned(),
+                    input.version_id,
+                    Some(restore_request(input.restore_request)),
+                )
+                .await?;
+            // RustFS answers 200 for both a new restore and a renewal.
+            Ok(Resp::with_status(output, StatusCode::OK.as_u16()))
+        })
     }
 }
 
@@ -136,33 +153,47 @@ fn restore_request(request: dto::RestoreRequest) -> RestoreRequest {
 impl Served for dto::SelectObjectContent {
     const METRIC: S3Operation = S3Operation::SelectObjectContent;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let input = request.input();
-        authorize_select_object_content(envelope, input.bucket.as_str(), input.key.as_str()).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let input = request.input();
+            authorize_select_object_content(envelope, input.bucket.as_str(), input.key.as_str()).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let input = crate::app::select_request::select_input_from_gateway(request.into_input());
-        let answered = DefaultObjectUsecase::with_context(context)
-            .execute_select_object_content(envelope, input)
-            .await?;
-        Ok(resp::<Self>(answered))
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = crate::app::select_request::select_input_from_gateway(request.into_input());
+            let answered = DefaultObjectUsecase::with_context(context)
+                .execute_select_object_content(envelope, input)
+                .await?;
+            Ok(resp::<Self>(answered))
+        })
     }
 }
 
 impl Served for dto::DeleteObjects {
     const METRIC: S3Operation = S3Operation::DeleteObjects;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        authorize_delete_objects(envelope, request.input().bucket.as_str())
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move { authorize_delete_objects(envelope, request.input().bucket.as_str()) })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let input = delete_batch_input(&request)?;
-        let output = DefaultObjectUsecase::with_context(context)
-            .execute_delete_objects(envelope, input)
-            .await?;
-        Ok(Resp::new(output.try_into()?))
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = delete_batch_input(&request)?;
+            let output = DefaultObjectUsecase::with_context(context)
+                .execute_delete_objects(envelope, input)
+                .await?;
+            Ok(Resp::new(output.try_into()?))
+        })
     }
 }
 

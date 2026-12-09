@@ -1180,7 +1180,10 @@ pub(crate) fn get_object_read_policy() -> GetObjectReadPolicy {
     GET_OBJECT_READ_POLICY.try_with(|policy| *policy).unwrap_or_default()
 }
 
-pub(crate) async fn with_get_object_read_policy<F>(policy: GetObjectReadPolicy, future: F) -> F::Output
+pub(crate) fn with_get_object_read_policy<F>(
+    policy: GetObjectReadPolicy,
+    future: F,
+) -> impl std::future::Future<Output = F::Output>
 where
     F: std::future::Future,
 {
@@ -1188,7 +1191,7 @@ where
         GetObjectReadPolicy::Default => crate::erasure::coding::decode::DecodeReadPolicy::Default,
         GetObjectReadPolicy::CopySource => crate::erasure::coding::decode::DecodeReadPolicy::DemandBound,
     };
-    crate::erasure::coding::decode::with_decode_read_policy(decode_policy, GET_OBJECT_READ_POLICY.scope(policy, future)).await
+    crate::erasure::coding::decode::with_decode_read_policy(decode_policy, GET_OBJECT_READ_POLICY.scope(policy, future))
 }
 
 /// Return the request-owned cancellation token for a copy source, when one is
@@ -1198,14 +1201,14 @@ pub(crate) fn get_object_read_cancellation() -> Option<tokio_util::sync::Cancell
     GET_OBJECT_READ_CANCELLATION.try_with(|token| token.clone()).ok()
 }
 
-pub(crate) async fn with_get_object_read_cancellation<F>(
+pub(crate) fn with_get_object_read_cancellation<F>(
     cancellation: tokio_util::sync::CancellationToken,
     future: F,
-) -> F::Output
+) -> impl std::future::Future<Output = F::Output>
 where
     F: std::future::Future,
 {
-    GET_OBJECT_READ_CANCELLATION.scope(cancellation, future).await
+    GET_OBJECT_READ_CANCELLATION.scope(cancellation, future)
 }
 
 #[cfg(not(test))]

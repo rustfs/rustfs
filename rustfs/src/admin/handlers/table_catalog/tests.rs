@@ -2766,7 +2766,7 @@ fn table_catalog_handlers_require_enabled_table_bucket_marker_before_catalog_sta
 #[test]
 fn enable_table_bucket_response_fences_before_marker_and_catalog_entry() {
     let src = table_catalog_handler_source();
-    let block = function_block(&src, "async fn enable_table_bucket_response");
+    let block = function_block(&src, "fn enable_table_bucket_response");
     let publication_fence = block
         .find("TableCommitPublication::begin_table_bucket(publication, bucket)")
         .expect("enable should acquire the table-bucket publication fence");
@@ -2804,7 +2804,7 @@ fn table_bucket_toggle_handlers_reload_peer_metadata_after_publication() {
 #[test]
 fn table_commit_publication_acquires_migration_permits_before_publication_lock() {
     let src = table_catalog_handler_source();
-    let block = function_block(&src, "async fn begin_bucket_publication_inner");
+    let block = function_block(&src, "fn begin_bucket_publication_inner");
     let migration_permits = block
         .find("acquire_catalog_migration_read_guards(table_bucket)")
         .expect("publication should acquire catalog migration permits");

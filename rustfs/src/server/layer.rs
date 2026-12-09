@@ -723,6 +723,30 @@ impl RequestLogContext {
             } else {
                 0
             };
+            let error_code = response
+                .extensions()
+                .get::<rustfs_gateway::S3Error>()
+                .and_then(|error| error.code())
+                .map(|code| code.as_str())
+                .unwrap_or("none");
+            let error_cause = response
+                .headers()
+                .get("x-rustfs-error-cause")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("none");
+            let subcause_503 = if status == StatusCode::SERVICE_UNAVAILABLE {
+                if let Some(header_subcause) = response
+                    .headers()
+                    .get(&S3_503_SUBCAUSE_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                {
+                    header_subcause
+                } else {
+                    rustfs_io_metrics::s3_http_metrics::current_s3_http_503_subcause().unwrap_or("unclassified")
+                }
+            } else {
+                "none"
+            };
             error!(
                 target: HTTP_SERVER_LOG_TARGET,
                 event = HTTP_REQUEST_COMPLETED_EVENT,
@@ -735,6 +759,9 @@ impl RequestLogContext {
                 method = %self.method.as_str(),
                 uri = self.uri.path(),
                 status_code,
+                error_code,
+                error_cause,
+                subcause_503,
                 suppressed_errors,
                 duration_ms,
                 result,
@@ -5012,5 +5039,57 @@ pub(in crate::server) mod tests {
         assert!(output.contains("span-ctx"), "{output}");
         assert!(output.contains("500"), "{output}");
         assert!(output.contains("server_error"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn request_logging_layer_logs_503_error_code_cause_and_subcause() {
+        let writer = SharedWriter::default();
+        let captured = writer.buffer.clone();
+        let subscriber = Registry::default().with(
+            tracing_subscriber::fmt::layer()
+                .without_time()
+                .with_target(false)
+                .with_level(false)
+                .with_ansi(false)
+                .with_writer(writer),
+        );
+
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let inner = tower::service_fn(|_req: Request<()>| async {
+            rustfs_io_metrics::s3_http_metrics::observe_s3_http_503_subcause(|| "namespace_lock_timeout");
+            let mut resp = Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header("x-rustfs-error-cause", "namespace_lock_timeout")
+                .body(Full::new(Bytes::new()))
+                .expect("503 response");
+            let resolution = rustfs_gateway::resolve(
+                rustfs_gateway::ErrorContext::ordinary(rustfs_gateway::HandlerError::new(
+                    rustfs_gateway_types::ErrorCode::SERVICE_UNAVAILABLE,
+                    "lock timeout",
+                ))
+                .expect("valid error context"),
+                rustfs_gateway::ResponseKind::Other,
+            );
+            resp.extensions_mut().insert(rustfs_gateway::S3Error::from(resolution));
+            Ok::<_, Infallible>(resp)
+        });
+        let mut service = ExternalRequestContextLayer::new(false).layer(RequestLoggingLayer.layer(inner));
+
+        let request = Request::builder()
+            .method(Method::PUT)
+            .uri("/bucket/chunks/0001/obj")
+            .body(())
+            .expect("request");
+
+        let response = service.call(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[&S3_503_SUBCAUSE_HEADER], "namespace_lock_timeout");
+
+        let output = String::from_utf8(captured.lock().expect("captured logs").clone()).expect("utf8 logs");
+        assert!(output.contains("http_request_completed"), "{output}");
+        assert!(output.contains("error_code=\"ServiceUnavailable\""), "{output}");
+        assert!(output.contains("error_cause=\"namespace_lock_timeout\""), "{output}");
+        assert!(output.contains("subcause_503=\"namespace_lock_timeout\""), "{output}");
     }
 }

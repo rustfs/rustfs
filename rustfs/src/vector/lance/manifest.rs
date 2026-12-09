@@ -15,6 +15,7 @@
 use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_table::{
@@ -332,31 +333,33 @@ pub(super) struct ValidatedLanceManifest {
 }
 
 impl ValidatedLanceManifest {
-    pub(super) async fn read_bound(
+    pub(super) fn read_bound<'a>(
         bytes: Bytes,
-        reference: &CatalogMetadataRef,
-        resource: &CatalogResourceIdentity,
-        index: &VectorIndexManifestSpec,
+        reference: &'a CatalogMetadataRef,
+        resource: &'a CatalogResourceIdentity,
+        index: &'a VectorIndexManifestSpec,
         version: u64,
         max_manifest_bytes: u64,
-    ) -> Result<Self, LanceManifestError> {
-        validate_manifest_path(resource, reference, version, None)?;
-        if reference.body_revision().is_none() {
-            return Err(LanceManifestError::ReferenceMismatch {
-                reason: "Vector manifest requires a non-nil body revision",
-            });
-        }
-        let identity = ManifestContentIdentity {
-            content_length: reference.content_length(),
-            content_sha256: *reference.content_sha256().as_bytes(),
-        };
-        let metadata = manifest_metadata(resource, index)?;
-        let mut validated =
-            Self::read_and_validate(bytes, &identity, index.dimension, version, &metadata, max_manifest_bytes).await?;
-        super::files::manifest_objects(validated.manifest(), resource)?;
-        super::files::validate_indices(&validated.indices, validated.manifest(), index)?;
-        validated.bound_reference = Some(reference.clone());
-        Ok(validated)
+    ) -> BoxFuture<'a, Result<Self, LanceManifestError>> {
+        Box::pin(async move {
+            validate_manifest_path(resource, reference, version, None)?;
+            if reference.body_revision().is_none() {
+                return Err(LanceManifestError::ReferenceMismatch {
+                    reason: "Vector manifest requires a non-nil body revision",
+                });
+            }
+            let identity = ManifestContentIdentity {
+                content_length: reference.content_length(),
+                content_sha256: *reference.content_sha256().as_bytes(),
+            };
+            let metadata = manifest_metadata(resource, index)?;
+            let mut validated =
+                Self::read_and_validate(bytes, &identity, index.dimension, version, &metadata, max_manifest_bytes).await?;
+            super::files::manifest_objects(validated.manifest(), resource)?;
+            super::files::validate_indices(&validated.indices, validated.manifest(), index)?;
+            validated.bound_reference = Some(reference.clone());
+            Ok(validated)
+        })
     }
 
     pub(super) fn set_ann_proof(&mut self, numeric_eligible: Option<bool>, ann_partitions: Option<u32>) {
@@ -441,119 +444,121 @@ impl ValidatedLanceManifest {
             Vec::new(),
         )?)
     }
-    pub(super) async fn read_and_validate(
+    pub(super) fn read_and_validate<'a>(
         bytes: Bytes,
-        expected_content: &ManifestContentIdentity,
+        expected_content: &'a ManifestContentIdentity,
         dimension: NonZeroU32,
         expected_version: u64,
-        expected_metadata: &HashMap<String, String>,
+        expected_metadata: &'a HashMap<String, String>,
         max_manifest_bytes: u64,
-    ) -> Result<Self, LanceManifestError> {
-        let actual_length = bytes.len() as u64;
-        if actual_length > max_manifest_bytes {
-            return Err(LanceManifestError::ReadLimitExceeded {
-                length: actual_length,
-                limit: max_manifest_bytes,
-            });
-        }
-        if actual_length != expected_content.content_length() {
-            return Err(LanceManifestError::LengthMismatch {
-                expected: expected_content.content_length,
-                actual: actual_length,
-            });
-        }
-        let content_identity = ManifestContentIdentity::from_bytes(&bytes);
-        if &content_identity != expected_content {
-            return Err(LanceManifestError::DigestMismatch);
-        }
-        let manifest_offset = validate_footer(&bytes)?;
-        validate_protobuf(&bytes, manifest_offset)?;
-        let store = ObjectStore::memory();
-        let path = Path::from("validated.manifest");
-        store.inner.put(&path, bytes.clone().into()).await?;
-        let manifest = read_manifest(&store, &path, Some(actual_length))
-            .await
-            .map_err(|source| LanceManifestError::engine("read manifest", source))?;
-        ensure_can_read_manifest(&manifest).map_err(|source| LanceManifestError::engine("check reader features", source))?;
-        ensure_can_write_manifest(&manifest).map_err(|source| LanceManifestError::engine("check writer features", source))?;
-        if manifest.version != expected_version {
-            return Err(LanceManifestError::VersionMismatch {
-                expected: expected_version,
-                actual: manifest.version,
-            });
-        }
-        if manifest.version == 0 || is_detached_version(manifest.version) || manifest.branch.is_some() {
-            return Err(LanceManifestError::UnsupportedFormat {
-                reason: "only positive main-branch versions are supported",
-            });
-        }
-        if manifest.data_storage_format != DataStorageFormat::new(ConcreteFileVersion::V2_2) {
-            return Err(LanceManifestError::UnsupportedFormat {
-                reason: "data storage format must be lance 2.2",
-            });
-        }
-        schema::validate_schema(&manifest.schema, dimension)?;
-        if &manifest.table_metadata != expected_metadata {
-            return Err(LanceManifestError::ResourceMismatch {
-                reason: "table metadata differs from the expected resource and index configuration",
-            });
-        }
-        for position in [manifest.index_section, manifest.transaction_section].into_iter().flatten() {
-            validate_section(&bytes, position, manifest_offset)?;
-        }
-        if !manifest.base_paths.is_empty() || manifest.version_aux_data != 0 {
-            return Err(LanceManifestError::UnsupportedFormat {
-                reason: "Vector manifests cannot contain external bases or unsupported auxiliary sections",
-            });
-        }
-        if let (Some(index_position), Some(transaction_position)) = (manifest.index_section, manifest.transaction_section) {
-            let index_end = validate_section(&bytes, index_position, manifest_offset)?;
-            let transaction_end = validate_section(&bytes, transaction_position, manifest_offset)?;
-            if index_position < transaction_end && transaction_position < index_end {
-                return Err(LanceManifestError::CorruptManifest {
-                    reason: "manifest sections overlap",
+    ) -> BoxFuture<'a, Result<Self, LanceManifestError>> {
+        Box::pin(async move {
+            let actual_length = bytes.len() as u64;
+            if actual_length > max_manifest_bytes {
+                return Err(LanceManifestError::ReadLimitExceeded {
+                    length: actual_length,
+                    limit: max_manifest_bytes,
                 });
             }
-        }
-        let indices = manifest
-            .index_section
-            .map(|position| {
-                let end = validate_section(&bytes, position, manifest_offset)?;
-                let section = lance_table::format::pb::IndexSection::decode(&bytes[position + 4..end])
-                    .map_err(|source| LanceManifestError::Protobuf { source })?;
-                super::files::decode_indices(section.indices)
+            if actual_length != expected_content.content_length() {
+                return Err(LanceManifestError::LengthMismatch {
+                    expected: expected_content.content_length,
+                    actual: actual_length,
+                });
+            }
+            let content_identity = ManifestContentIdentity::from_bytes(&bytes);
+            if &content_identity != expected_content {
+                return Err(LanceManifestError::DigestMismatch);
+            }
+            let manifest_offset = validate_footer(&bytes)?;
+            validate_protobuf(&bytes, manifest_offset)?;
+            let store = ObjectStore::memory();
+            let path = Path::from("validated.manifest");
+            store.inner.put(&path, bytes.clone().into()).await?;
+            let manifest = read_manifest(&store, &path, Some(actual_length))
+                .await
+                .map_err(|source| LanceManifestError::engine("read manifest", source))?;
+            ensure_can_read_manifest(&manifest).map_err(|source| LanceManifestError::engine("check reader features", source))?;
+            ensure_can_write_manifest(&manifest).map_err(|source| LanceManifestError::engine("check writer features", source))?;
+            if manifest.version != expected_version {
+                return Err(LanceManifestError::VersionMismatch {
+                    expected: expected_version,
+                    actual: manifest.version,
+                });
+            }
+            if manifest.version == 0 || is_detached_version(manifest.version) || manifest.branch.is_some() {
+                return Err(LanceManifestError::UnsupportedFormat {
+                    reason: "only positive main-branch versions are supported",
+                });
+            }
+            if manifest.data_storage_format != DataStorageFormat::new(ConcreteFileVersion::V2_2) {
+                return Err(LanceManifestError::UnsupportedFormat {
+                    reason: "data storage format must be lance 2.2",
+                });
+            }
+            schema::validate_schema(&manifest.schema, dimension)?;
+            if &manifest.table_metadata != expected_metadata {
+                return Err(LanceManifestError::ResourceMismatch {
+                    reason: "table metadata differs from the expected resource and index configuration",
+                });
+            }
+            for position in [manifest.index_section, manifest.transaction_section].into_iter().flatten() {
+                validate_section(&bytes, position, manifest_offset)?;
+            }
+            if !manifest.base_paths.is_empty() || manifest.version_aux_data != 0 {
+                return Err(LanceManifestError::UnsupportedFormat {
+                    reason: "Vector manifests cannot contain external bases or unsupported auxiliary sections",
+                });
+            }
+            if let (Some(index_position), Some(transaction_position)) = (manifest.index_section, manifest.transaction_section) {
+                let index_end = validate_section(&bytes, index_position, manifest_offset)?;
+                let transaction_end = validate_section(&bytes, transaction_position, manifest_offset)?;
+                if index_position < transaction_end && transaction_position < index_end {
+                    return Err(LanceManifestError::CorruptManifest {
+                        reason: "manifest sections overlap",
+                    });
+                }
+            }
+            let indices = manifest
+                .index_section
+                .map(|position| {
+                    let end = validate_section(&bytes, position, manifest_offset)?;
+                    let section = lance_table::format::pb::IndexSection::decode(&bytes[position + 4..end])
+                        .map_err(|source| LanceManifestError::Protobuf { source })?;
+                    super::files::decode_indices(section.indices)
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let transaction = manifest
+                .transaction_section
+                .map(|position| {
+                    let end = validate_section(&bytes, position, manifest_offset)?;
+                    lance_table::format::pb::Transaction::decode(&bytes[position + 4..end])
+                        .map_err(|source| LanceManifestError::Protobuf { source })
+                })
+                .transpose()?;
+            if !manifest.fragments.is_empty() && transaction.is_none() && manifest.transaction_file.is_none() {
+                return Err(LanceManifestError::CorruptManifest {
+                    reason: "nonempty Dataset manifest has no transaction",
+                });
+            }
+            let format_version =
+                if !indices.is_empty() || transaction.as_ref().is_some_and(super::files::is_maintenance_transaction) {
+                    2
+                } else {
+                    1
+                };
+            Ok(Self {
+                manifest,
+                exact_file: bytes,
+                content_identity,
+                bound_reference: None,
+                transaction,
+                indices,
+                format_version,
+                numeric_eligible: None,
+                ann_partitions: None,
             })
-            .transpose()?
-            .unwrap_or_default();
-        let transaction = manifest
-            .transaction_section
-            .map(|position| {
-                let end = validate_section(&bytes, position, manifest_offset)?;
-                lance_table::format::pb::Transaction::decode(&bytes[position + 4..end])
-                    .map_err(|source| LanceManifestError::Protobuf { source })
-            })
-            .transpose()?;
-        if !manifest.fragments.is_empty() && transaction.is_none() && manifest.transaction_file.is_none() {
-            return Err(LanceManifestError::CorruptManifest {
-                reason: "nonempty Dataset manifest has no transaction",
-            });
-        }
-        let format_version = if !indices.is_empty() || transaction.as_ref().is_some_and(super::files::is_maintenance_transaction)
-        {
-            2
-        } else {
-            1
-        };
-        Ok(Self {
-            manifest,
-            exact_file: bytes,
-            content_identity,
-            bound_reference: None,
-            transaction,
-            indices,
-            format_version,
-            numeric_eligible: None,
-            ann_partitions: None,
         })
     }
 
@@ -620,21 +625,23 @@ pub(super) fn empty_manifest(
     Ok(manifest)
 }
 
-pub(super) async fn encode_manifest(
-    manifest: &mut Manifest,
+pub(super) fn encode_manifest<'a>(
+    manifest: &'a mut Manifest,
     indices: Option<Vec<IndexMetadata>>,
     transaction: Option<Transaction>,
     writer: ManifestWriter,
-) -> Result<Bytes, LanceManifestError> {
-    let store = ObjectStore::memory();
-    let path = Path::from("candidate.manifest");
-    writer(&store, manifest, indices, &path, transaction)
-        .await
-        .map_err(|source| LanceManifestError::engine("write manifest", source))?;
-    store
-        .read_one_all(&path)
-        .await
-        .map_err(|source| LanceManifestError::engine("read encoded manifest", source))
+) -> BoxFuture<'a, Result<Bytes, LanceManifestError>> {
+    Box::pin(async move {
+        let store = ObjectStore::memory();
+        let path = Path::from("candidate.manifest");
+        writer(&store, manifest, indices, &path, transaction)
+            .await
+            .map_err(|source| LanceManifestError::engine("write manifest", source))?;
+        store
+            .read_one_all(&path)
+            .await
+            .map_err(|source| LanceManifestError::engine("read encoded manifest", source))
+    })
 }
 
 fn validate_footer(bytes: &[u8]) -> Result<usize, LanceManifestError> {

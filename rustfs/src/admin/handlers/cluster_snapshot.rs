@@ -30,6 +30,7 @@ use crate::cluster_snapshot::{
     cluster_has_actionable_pressure,
 };
 use crate::server::{ADMIN_PREFIX, ReadinessDegradedReason};
+use futures::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use hyper::Method;
@@ -72,13 +73,15 @@ pub(crate) struct ClusterSnapshotDiscoveryResponse {
 
 /// The pre-check keeps this endpoint's historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn authorize_cluster_snapshot_request(req: &AdminRequest) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    }
+fn authorize_cluster_snapshot_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        }
 
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]).await?;
-    Ok(())
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]).await?;
+        Ok(())
+    })
 }
 
 fn build_json_response(status: StatusCode, body: &impl Serialize, request_id: Option<&HeaderValue>) -> S3Result<AdminResponse> {
@@ -104,37 +107,39 @@ impl Operation for GetClusterSnapshotHandler {
     }
 }
 
-pub(crate) async fn build_cluster_snapshot_discovery_response() -> ClusterSnapshotDiscoveryResponse {
-    let usecase = default_admin_usecase();
-    let path = usecase.cluster_snapshot_route().to_string();
-    let snapshot = usecase.execute_collect_cluster_read_only_snapshot().await;
+pub(crate) fn build_cluster_snapshot_discovery_response() -> BoxFuture<'static, ClusterSnapshotDiscoveryResponse> {
+    Box::pin(async move {
+        let usecase = default_admin_usecase();
+        let path = usecase.cluster_snapshot_route().to_string();
+        let snapshot = usecase.execute_collect_cluster_read_only_snapshot().await;
 
-    match snapshot {
-        Some(snapshot) => {
-            let components = ClusterComponentStatusView::from_snapshot(&snapshot);
-            let summary = ClusterSnapshotSummary::from_snapshot_and_components(&snapshot, &components);
-            ClusterSnapshotDiscoveryResponse {
-                path,
-                summary: Some(summary.actionable_pressure.clone()),
-                topology: Some(summary.topology),
-                peer_health: Some(summary.peer_health),
-                rpc_boundary: Some(summary.rpc_boundary),
-                workload_admission: Some(summary.workload_admission),
-                runtime: Some(summary.runtime),
-                components: Some(components),
+        match snapshot {
+            Some(snapshot) => {
+                let components = ClusterComponentStatusView::from_snapshot(&snapshot);
+                let summary = ClusterSnapshotSummary::from_snapshot_and_components(&snapshot, &components);
+                ClusterSnapshotDiscoveryResponse {
+                    path,
+                    summary: Some(summary.actionable_pressure.clone()),
+                    topology: Some(summary.topology),
+                    peer_health: Some(summary.peer_health),
+                    rpc_boundary: Some(summary.rpc_boundary),
+                    workload_admission: Some(summary.workload_admission),
+                    runtime: Some(summary.runtime),
+                    components: Some(components),
+                }
             }
+            None => ClusterSnapshotDiscoveryResponse {
+                path,
+                summary: None,
+                topology: None,
+                peer_health: None,
+                rpc_boundary: None,
+                workload_admission: None,
+                runtime: None,
+                components: None,
+            },
         }
-        None => ClusterSnapshotDiscoveryResponse {
-            path,
-            summary: None,
-            topology: None,
-            peer_health: None,
-            rpc_boundary: None,
-            workload_admission: None,
-            runtime: None,
-            components: None,
-        },
-    }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1011,8 +1016,7 @@ mod tests {
     fn cluster_snapshot_handler_requires_server_info_admin_permission() {
         let src = include_str!("cluster_snapshot.rs");
         let handler_block = extract_block_between_markers(src, "impl Operation for GetClusterSnapshotHandler", "#[cfg(test)]");
-        let auth_block =
-            extract_block_between_markers(src, "async fn authorize_cluster_snapshot_request", "fn build_json_response");
+        let auth_block = extract_block_between_markers(src, "fn authorize_cluster_snapshot_request", "fn build_json_response");
 
         assert!(
             handler_block.contains("authorize_cluster_snapshot_request(&req).await?;"),

@@ -75,55 +75,59 @@ const SYSTEM_CA_PATHS: &[&str] = &[
 ///
 /// Returns the fully enriched snapshot ready for both outbound publishing and
 /// acceptor construction.
-pub async fn load_tls_material(tls_path: &str) -> Result<rustfs_tls_runtime::TlsMaterialSnapshot, TlsMaterialError> {
+pub fn load_tls_material<'a>(
+    tls_path: &'a str,
+) -> BoxFuture<'a, Result<rustfs_tls_runtime::TlsMaterialSnapshot, TlsMaterialError>> {
     load_tls_material_observed(
         tls_path,
         #[cfg(test)]
         None,
     )
-    .await
 }
 
-async fn load_tls_material_observed(
-    tls_path: &str,
+fn load_tls_material_observed<'a>(
+    tls_path: &'a str,
     #[cfg(test)] read_control: Option<Arc<ReloadReadTestControl>>,
-) -> Result<rustfs_tls_runtime::TlsMaterialSnapshot, TlsMaterialError> {
-    if tls_path.is_empty() {
-        return Err(TlsMaterialError::Io("TLS path is empty".into()));
-    }
-
-    let tls_source = TlsSource::from_directory(tls_path);
-    let mut snapshot = tokio::task::spawn_blocking(move || {
-        #[cfg(test)]
-        if let Some(control) = &read_control {
-            control.entered.cancel();
-            let _ = control.release.lock().unwrap_or_else(|e| e.into_inner()).recv();
+) -> BoxFuture<'a, Result<rustfs_tls_runtime::TlsMaterialSnapshot, TlsMaterialError>> {
+    async move {
+        if tls_path.is_empty() {
+            return Err(TlsMaterialError::Io("TLS path is empty".into()));
         }
-        let result = (|| {
-            let pinned_source = tls_source.snapshot().map_err(map_runtime_tls_error)?;
-            if let Some(snapshot) =
-                super::tls_publish::configured_server_snapshot(&tls_source.base_dir.to_string_lossy(), &pinned_source)
-                    .map_err(|_| TlsMaterialError::Io("invalid certificate publication source".into()))?
-            {
-                return Ok(snapshot);
+
+        let tls_source = TlsSource::from_directory(tls_path);
+        let mut snapshot = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(control) = &read_control {
+                control.entered.cancel();
+                let _ = control.release.lock().unwrap_or_else(|e| e.into_inner()).recv();
             }
-            rustfs_tls_runtime::TlsMaterialSnapshot::load_from_snapshot(&pinned_source).map_err(map_runtime_tls_error)
-        })();
-        #[cfg(test)]
-        if let Some(control) = &read_control {
-            control
-                .result
-                .store(if result.is_ok() { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
-            control.finished.cancel();
-        }
-        result
-    })
-    .await
-    .map_err(|_| TlsMaterialError::Io("TLS material loader failed".into()))??;
+            let result = (|| {
+                let pinned_source = tls_source.snapshot().map_err(map_runtime_tls_error)?;
+                if let Some(snapshot) =
+                    super::tls_publish::configured_server_snapshot(&tls_source.base_dir.to_string_lossy(), &pinned_source)
+                        .map_err(|_| TlsMaterialError::Io("invalid certificate publication source".into()))?
+                {
+                    return Ok(snapshot);
+                }
+                rustfs_tls_runtime::TlsMaterialSnapshot::load_from_snapshot(&pinned_source).map_err(map_runtime_tls_error)
+            })();
+            #[cfg(test)]
+            if let Some(control) = &read_control {
+                control
+                    .result
+                    .store(if result.is_ok() { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
+                control.finished.cancel();
+            }
+            result
+        })
+        .await
+        .map_err(|_| TlsMaterialError::Io("TLS material loader failed".into()))??;
 
-    enrich_outbound(&mut snapshot).await?;
+        enrich_outbound(&mut snapshot).await?;
 
-    Ok(snapshot)
+        Ok(snapshot)
+    }
+    .boxed()
 }
 
 /// Build a TLS acceptor from pre-loaded server material.
@@ -312,125 +316,133 @@ pub(crate) async fn build_http3_server_config_from_loaded(
 /// 1. Optional: server leaf cert as root CA (`RUSTFS_TRUST_LEAF_CERT_AS_CA`)
 /// 2. Optional: system root CAs from platform paths (`RUSTFS_TRUST_SYSTEM_CA`)
 /// 3. Optional: mTLS identity from env-var-overridden paths
-async fn enrich_outbound(snapshot: &mut rustfs_tls_runtime::TlsMaterialSnapshot) -> Result<(), TlsMaterialError> {
-    let tls_dir = &snapshot.source.base_dir;
-    let outbound = &mut snapshot.outbound;
-    if get_env_bool(ENV_TRUST_LEAF_CERT_AS_CA, DEFAULT_TRUST_LEAF_CERT_AS_CA) {
-        let chains: Vec<_> = match &snapshot.server {
-            Some(RuntimeServerTlsMaterial::SingleCert { certs, .. }) => vec![certs],
-            Some(RuntimeServerTlsMaterial::MultiCert { cert_key_pairs }) => {
-                cert_key_pairs.values().map(|(certs, _)| certs).collect()
+fn enrich_outbound<'a>(snapshot: &'a mut rustfs_tls_runtime::TlsMaterialSnapshot) -> BoxFuture<'a, Result<(), TlsMaterialError>> {
+    async move {
+        let tls_dir = &snapshot.source.base_dir;
+        let outbound = &mut snapshot.outbound;
+        if get_env_bool(ENV_TRUST_LEAF_CERT_AS_CA, DEFAULT_TRUST_LEAF_CERT_AS_CA) {
+            let chains: Vec<_> = match &snapshot.server {
+                Some(RuntimeServerTlsMaterial::SingleCert { certs, .. }) => vec![certs],
+                Some(RuntimeServerTlsMaterial::MultiCert { cert_key_pairs }) => {
+                    cert_key_pairs.values().map(|(certs, _)| certs).collect()
+                }
+                None => Vec::new(),
+            };
+            let mut certificates = BTreeSet::new();
+            for chain in chains {
+                certificates.extend(chain.iter().map(|cert| cert.as_ref().to_vec()));
             }
-            None => Vec::new(),
-        };
-        let mut certificates = BTreeSet::new();
-        for chain in chains {
-            certificates.extend(chain.iter().map(|cert| cert.as_ref().to_vec()));
+            for certificate in certificates {
+                outbound.root_ca_pem.extend_from_slice(
+                    format!(
+                        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                        base64_simd::STANDARD.encode_to_string(&certificate),
+                    )
+                    .as_bytes(),
+                );
+            }
         }
-        for certificate in certificates {
-            outbound.root_ca_pem.extend_from_slice(
-                format!(
-                    "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-                    base64_simd::STANDARD.encode_to_string(&certificate),
-                )
-                .as_bytes(),
-            );
-        }
-    }
 
-    // 2. Optional: load system root CAs
-    if get_env_bool(ENV_TRUST_SYSTEM_CA, DEFAULT_TRUST_SYSTEM_CA) {
-        let mut system_loaded = false;
-        for path in SYSTEM_CA_PATHS {
-            if load_cert_file(Path::new(path), &mut outbound.root_ca_pem, "system root certificates").await {
-                system_loaded = true;
-                info!(
+        // 2. Optional: load system root CAs
+        if get_env_bool(ENV_TRUST_SYSTEM_CA, DEFAULT_TRUST_SYSTEM_CA) {
+            let mut system_loaded = false;
+            for path in SYSTEM_CA_PATHS {
+                if load_cert_file(Path::new(path), &mut outbound.root_ca_pem, "system root certificates").await {
+                    system_loaded = true;
+                    info!(
+                        component = LOG_COMPONENT_TLS,
+                        subsystem = LOG_SUBSYSTEM_TLS,
+                        event = "tls_root_ca_enriched",
+                        source = "system_roots",
+                        path,
+                        "TLS root CA set enriched"
+                    );
+                    break;
+                }
+            }
+            if !system_loaded {
+                debug!(
                     component = LOG_COMPONENT_TLS,
                     subsystem = LOG_SUBSYSTEM_TLS,
                     event = "tls_root_ca_enriched",
                     source = "system_roots",
-                    path,
-                    "TLS root CA set enriched"
+                    state = "not_found",
+                    "No system root certificates were loaded"
                 );
-                break;
             }
-        }
-        if !system_loaded {
-            debug!(
+        } else {
+            info!(
                 component = LOG_COMPONENT_TLS,
                 subsystem = LOG_SUBSYSTEM_TLS,
                 event = "tls_root_ca_enriched",
                 source = "system_roots",
-                state = "not_found",
-                "No system root certificates were loaded"
+                state = "disabled",
+                "System root CA loading disabled"
             );
         }
-    } else {
-        info!(
-            component = LOG_COMPONENT_TLS,
-            subsystem = LOG_SUBSYSTEM_TLS,
-            event = "tls_root_ca_enriched",
-            source = "system_roots",
-            state = "disabled",
-            "System root CA loading disabled"
-        );
-    }
 
-    // 3. Optional: override mTLS identity from env-var paths
-    let env_cert = get_env_opt_str(ENV_MTLS_CLIENT_CERT);
-    let env_key = get_env_opt_str(ENV_MTLS_CLIENT_KEY);
-    if (env_cert.is_some() || env_key.is_some())
-        && let Some(identity) = load_mtls_identity_from_overridden_paths(env_cert.as_deref(), env_key.as_deref(), tls_dir).await?
-    {
-        outbound.mtls_identity = Some(identity);
-    }
+        // 3. Optional: override mTLS identity from env-var paths
+        let env_cert = get_env_opt_str(ENV_MTLS_CLIENT_CERT);
+        let env_key = get_env_opt_str(ENV_MTLS_CLIENT_KEY);
+        if (env_cert.is_some() || env_key.is_some())
+            && let Some(identity) =
+                load_mtls_identity_from_overridden_paths(env_cert.as_deref(), env_key.as_deref(), tls_dir).await?
+        {
+            outbound.mtls_identity = Some(identity);
+        }
 
-    Ok(())
+        Ok(())
+    }
+    .boxed()
 }
 
 /// Load mTLS client identity when env-var path overrides are set.
 /// If neither env var is set, returns Ok(None) (the tls-runtime already loaded
 /// identity from the default path).
-async fn load_mtls_identity_from_overridden_paths(
-    env_cert: Option<&str>,
-    env_key: Option<&str>,
-    tls_dir: &Path,
-) -> Result<Option<MtlsIdentityPem>, TlsMaterialError> {
-    let client_cert_path = match env_cert {
-        Some(p) => PathBuf::from(p),
-        None => tls_dir.join(RUSTFS_CLIENT_CERT_FILENAME),
-    };
-    let client_key_path = match env_key {
-        Some(p) => PathBuf::from(p),
-        None => tls_dir.join(RUSTFS_CLIENT_KEY_FILENAME),
-    };
+fn load_mtls_identity_from_overridden_paths<'a>(
+    env_cert: Option<&'a str>,
+    env_key: Option<&'a str>,
+    tls_dir: &'a Path,
+) -> BoxFuture<'a, Result<Option<MtlsIdentityPem>, TlsMaterialError>> {
+    async move {
+        let client_cert_path = match env_cert {
+            Some(p) => PathBuf::from(p),
+            None => tls_dir.join(RUSTFS_CLIENT_CERT_FILENAME),
+        };
+        let client_key_path = match env_key {
+            Some(p) => PathBuf::from(p),
+            None => tls_dir.join(RUSTFS_CLIENT_KEY_FILENAME),
+        };
 
-    let cert_pem = tokio::fs::read(&client_cert_path)
-        .await
-        .map_err(|e| TlsMaterialError::Io(format!("read client cert {client_cert_path:?}: {e}")))?;
-    let key_pem = tokio::fs::read(&client_key_path)
-        .await
-        .map_err(|e| TlsMaterialError::Io(format!("read client key {client_key_path:?}: {e}")))?;
+        let cert_pem = tokio::fs::read(&client_cert_path)
+            .await
+            .map_err(|e| TlsMaterialError::Io(format!("read client cert {client_cert_path:?}: {e}")))?;
+        let key_pem = tokio::fs::read(&client_key_path)
+            .await
+            .map_err(|e| TlsMaterialError::Io(format!("read client key {client_key_path:?}: {e}")))?;
 
-    let mut reader = std::io::Cursor::new(&cert_pem);
-    let certs = CertificateDer::pem_reader_iter(&mut reader)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| TlsMaterialError::Parse(format!("invalid client certificate: {e}")))?;
-    let mut reader = std::io::Cursor::new(&key_pem);
-    let key =
-        PrivateKeyDer::from_pem_reader(&mut reader).map_err(|e| TlsMaterialError::Parse(format!("invalid client key: {e}")))?;
-    rustfs_tls_runtime::validate_certified_key(&certs, &key, "client identity override", false).map_err(map_runtime_tls_error)?;
+        let mut reader = std::io::Cursor::new(&cert_pem);
+        let certs = CertificateDer::pem_reader_iter(&mut reader)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| TlsMaterialError::Parse(format!("invalid client certificate: {e}")))?;
+        let mut reader = std::io::Cursor::new(&key_pem);
+        let key = PrivateKeyDer::from_pem_reader(&mut reader)
+            .map_err(|e| TlsMaterialError::Parse(format!("invalid client key: {e}")))?;
+        rustfs_tls_runtime::validate_certified_key(&certs, &key, "client identity override", false)
+            .map_err(map_runtime_tls_error)?;
 
-    info!(
-        component = LOG_COMPONENT_TLS,
-        subsystem = LOG_SUBSYSTEM_TLS,
-        event = "mtls_identity_state",
-        state = "loaded",
-        cert_path = ?client_cert_path,
-        key_path = ?client_key_path,
-        "mTLS client identity loaded"
-    );
-    Ok(Some(MtlsIdentityPem { cert_pem, key_pem }))
+        info!(
+            component = LOG_COMPONENT_TLS,
+            subsystem = LOG_SUBSYSTEM_TLS,
+            event = "mtls_identity_state",
+            state = "loaded",
+            cert_path = ?client_cert_path,
+            key_path = ?client_key_path,
+            "mTLS client identity loaded"
+        );
+        Ok(Some(MtlsIdentityPem { cert_pem, key_pem }))
+    }
+    .boxed()
 }
 
 // ── Helpers ──
@@ -444,32 +456,38 @@ fn map_runtime_tls_error(err: rustfs_tls_runtime::TlsRuntimeError) -> TlsMateria
     }
 }
 
-pub(crate) async fn validate_configured_oidc_extra_ca_cert() -> Result<(), TlsMaterialError> {
-    if let Some(path) = configured_oidc_extra_ca_cert_path() {
-        let _ = load_configured_oidc_extra_ca_cert().await?;
-        info!(
-            component = LOG_COMPONENT_TLS,
-            subsystem = LOG_SUBSYSTEM_TLS,
-            event = "oidc_extra_ca_validated",
-            source = "oidc_extra_ca_bundle",
-            env_var = ENV_RUSTFS_EXTRA_CA_CERT,
-            path = ?path,
-            "OIDC extra root CA bundle validated"
-        );
+pub(crate) fn validate_configured_oidc_extra_ca_cert() -> BoxFuture<'static, Result<(), TlsMaterialError>> {
+    async move {
+        if let Some(path) = configured_oidc_extra_ca_cert_path() {
+            let _ = load_configured_oidc_extra_ca_cert().await?;
+            info!(
+                component = LOG_COMPONENT_TLS,
+                subsystem = LOG_SUBSYSTEM_TLS,
+                event = "oidc_extra_ca_validated",
+                source = "oidc_extra_ca_bundle",
+                env_var = ENV_RUSTFS_EXTRA_CA_CERT,
+                path = ?path,
+                "OIDC extra root CA bundle validated"
+            );
+        }
+        Ok(())
     }
-    Ok(())
+    .boxed()
 }
 
-pub(crate) async fn load_configured_oidc_extra_ca_cert() -> Result<Option<Vec<u8>>, TlsMaterialError> {
-    let Some(path) = configured_oidc_extra_ca_cert_path() else {
-        return Ok(None);
-    };
+pub(crate) fn load_configured_oidc_extra_ca_cert() -> BoxFuture<'static, Result<Option<Vec<u8>>, TlsMaterialError>> {
+    async move {
+        let Some(path) = configured_oidc_extra_ca_cert_path() else {
+            return Ok(None);
+        };
 
-    let data = tokio::fs::read(&path)
-        .await
-        .map_err(|e| TlsMaterialError::Io(format!("read extra CA bundle {path:?}: {e}")))?;
-    validate_cert_bundle(&data, &path)?;
-    Ok(Some(data))
+        let data = tokio::fs::read(&path)
+            .await
+            .map_err(|e| TlsMaterialError::Io(format!("read extra CA bundle {path:?}: {e}")))?;
+        validate_cert_bundle(&data, &path)?;
+        Ok(Some(data))
+    }
+    .boxed()
 }
 
 fn configured_oidc_extra_ca_cert_path() -> Option<PathBuf> {
@@ -500,48 +518,51 @@ fn validate_cert_bundle(data: &[u8], path: &Path) -> Result<(), TlsMaterialError
 
 /// Load a single certificate file and append PEM data.
 /// Returns true if the file was successfully loaded.
-async fn load_cert_file(path: &Path, pem_data: &mut Vec<u8>, desc: &str) -> bool {
-    if tokio::fs::metadata(path).await.is_err() {
-        debug!(
-            component = LOG_COMPONENT_TLS,
-            subsystem = LOG_SUBSYSTEM_TLS,
-            event = "tls_material_file_state",
-            description = desc,
-            path = ?path,
-            state = "missing",
-            "TLS material file state changed"
-        );
-        return false;
-    }
-    match tokio::fs::read(path).await {
-        Ok(data) => {
-            pem_data.extend_from_slice(&data);
-            pem_data.push(b'\n');
-            info!(
-                component = LOG_COMPONENT_TLS,
-                subsystem = LOG_SUBSYSTEM_TLS,
-                event = "tls_material_file_state",
-                description = desc,
-                path = ?path,
-                state = "loaded",
-                "TLS material file state changed"
-            );
-            true
-        }
-        Err(e) => {
+fn load_cert_file<'a>(path: &'a Path, pem_data: &'a mut Vec<u8>, desc: &'a str) -> BoxFuture<'a, bool> {
+    async move {
+        if tokio::fs::metadata(path).await.is_err() {
             debug!(
                 component = LOG_COMPONENT_TLS,
                 subsystem = LOG_SUBSYSTEM_TLS,
                 event = "tls_material_file_state",
                 description = desc,
                 path = ?path,
-                state = "read_failed",
-                error = %e,
+                state = "missing",
                 "TLS material file state changed"
             );
-            false
+            return false;
+        }
+        match tokio::fs::read(path).await {
+            Ok(data) => {
+                pem_data.extend_from_slice(&data);
+                pem_data.push(b'\n');
+                info!(
+                    component = LOG_COMPONENT_TLS,
+                    subsystem = LOG_SUBSYSTEM_TLS,
+                    event = "tls_material_file_state",
+                    description = desc,
+                    path = ?path,
+                    state = "loaded",
+                    "TLS material file state changed"
+                );
+                true
+            }
+            Err(e) => {
+                debug!(
+                    component = LOG_COMPONENT_TLS,
+                    subsystem = LOG_SUBSYSTEM_TLS,
+                    event = "tls_material_file_state",
+                    description = desc,
+                    path = ?path,
+                    state = "read_failed",
+                    error = %e,
+                    "TLS material file state changed"
+                );
+                false
+            }
         }
     }
+    .boxed()
 }
 
 /// Validity windows indexed by leaf certificate DER.
@@ -696,19 +717,22 @@ pub(crate) enum TlsAcceptFailure {
 /// Security invariant: the peer is unauthenticated at this point and the connection cap is
 /// unlimited by default, so this deadline is the only control that sheds a client which opens a
 /// socket and then stalls the handshake forever.
-pub(crate) async fn accept_tls_with_deadline<IO>(
-    acceptor: &TlsAcceptor,
+pub(crate) fn accept_tls_with_deadline<'a, IO>(
+    acceptor: &'a TlsAcceptor,
     socket: IO,
     handshake_timeout: Duration,
-) -> Result<tokio_rustls::server::TlsStream<IO>, TlsAcceptFailure>
+) -> BoxFuture<'a, Result<tokio_rustls::server::TlsStream<IO>, TlsAcceptFailure>>
 where
-    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'a,
 {
-    match tokio::time::timeout(handshake_timeout, acceptor.accept(socket)).await {
-        Ok(Ok(tls_socket)) => Ok(tls_socket),
-        Ok(Err(err)) => Err(TlsAcceptFailure::Handshake(err)),
-        Err(_) => Err(TlsAcceptFailure::Timeout),
+    async move {
+        match tokio::time::timeout(handshake_timeout, acceptor.accept(socket)).await {
+            Ok(Ok(tls_socket)) => Ok(tls_socket),
+            Ok(Err(err)) => Err(TlsAcceptFailure::Handshake(err)),
+            Err(_) => Err(TlsAcceptFailure::Timeout),
+        }
     }
+    .boxed()
 }
 
 // ── TLS Acceptor Holder (for hot reload) ──
@@ -943,19 +967,22 @@ impl TlsReloadTask {
         self.registration.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
-    pub(crate) async fn wait_stopped(&self) -> TlsReloadRetirement {
-        self.request_stop();
-        self.rounds.wait().await;
-        let _ = self.joined.clone().now_or_never();
-        let empty = self.group.state.lock().unwrap_or_else(|e| e.into_inner()).targets.is_empty();
-        if empty {
-            // The same-lock last-stop fence marks this generation closing.
-            // New listeners cannot revive it; they receive ReloadStopping until it exits.
-            let _ = self.joined.clone().await;
+    pub(crate) fn wait_stopped(&self) -> BoxFuture<'_, TlsReloadRetirement> {
+        async move {
+            self.request_stop();
+            self.rounds.wait().await;
+            let _ = self.joined.clone().now_or_never();
+            let empty = self.group.state.lock().unwrap_or_else(|e| e.into_inner()).targets.is_empty();
+            if empty {
+                // The same-lock last-stop fence marks this generation closing.
+                // New listeners cannot revive it; they receive ReloadStopping until it exits.
+                let _ = self.joined.clone().await;
+            }
+            TlsReloadRetirement {
+                joined: self.joined.clone(),
+            }
         }
-        TlsReloadRetirement {
-            joined: self.joined.clone(),
-        }
+        .boxed()
     }
 
     #[cfg(test)]
@@ -1161,132 +1188,135 @@ pub(crate) fn spawn_reload_loop(
     }))
 }
 
-async fn run_reload_group(tls_path: String, group: Arc<ReloadGroup>) {
-    let interval_secs = rustfs_utils::get_env_u64(ENV_TLS_RELOAD_INTERVAL, DEFAULT_TLS_RELOAD_INTERVAL).max(5);
-    let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut generation = 1_u64;
-    loop {
-        tokio::select! {
-            _ = interval.tick() => {},
-            _ = group.changed.notified() => {},
-        }
-        let (accepted, empty) = {
-            let mut state = group.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.round_tokens = Some(state.targets.values().map(|target| target.rounds.token()).collect());
-            (state.accepted.clone(), state.targets.is_empty())
-        };
-        let round = ReloadRound { group: group.clone() };
-        if empty {
-            let mut registry = RELOAD_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
-            if group.state.lock().unwrap_or_else(|e| e.into_inner()).targets.is_empty() {
-                if registry
-                    .get(&tls_path)
-                    .and_then(Weak::upgrade)
-                    .is_some_and(|current| Arc::ptr_eq(&current, &group))
-                {
-                    registry.remove(&tls_path);
-                }
-                return;
+fn run_reload_group(tls_path: String, group: Arc<ReloadGroup>) -> BoxFuture<'static, ()> {
+    async move {
+        let interval_secs = rustfs_utils::get_env_u64(ENV_TLS_RELOAD_INTERVAL, DEFAULT_TLS_RELOAD_INTERVAL).max(5);
+        let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut generation = 1_u64;
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {},
+                _ = group.changed.notified() => {},
             }
-            continue;
-        }
-        #[cfg(test)]
-        if group.panic_before_read.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            group.failure_entered.cancel();
-            panic!("test TLS group driver failure");
-        }
-        let result = async {
-            #[cfg(test)]
-            let read_control = group.read_control.lock().unwrap_or_else(|e| e.into_inner()).take();
-            let candidate = load_tls_material_observed(
-                &tls_path,
-                #[cfg(test)]
-                read_control,
-            )
-            .await?;
-            validate_candidate_replacement(&accepted, &candidate)?;
-            validate_required_material_files(&group.required_startup_files, &candidate)?;
-            // Listener initialization can load a newer bundle than startup published.
-            let published = startup_runtime_sources::current_outbound_tls_state().await;
-            let required_roots =
-                !accepted.outbound.root_ca_pem.is_empty() || published.root_ca_pem.as_ref().is_some_and(|pem| !pem.is_empty());
-            let required_identity = accepted.outbound.mtls_identity.is_some() || published.mtls_identity.is_some();
-            if (required_roots && candidate.outbound.root_ca_pem.is_empty())
-                || (required_identity && candidate.outbound.mtls_identity.is_none())
-            {
-                return Err(TlsMaterialError::Parse("required outbound TLS material disappeared".into()));
-            }
-            let outbound_changed = !outbound_material_matches(&accepted.outbound, &candidate.outbound)
-                || published.root_ca_pem.as_deref().unwrap_or_default() != candidate.outbound.root_ca_pem.as_slice()
-                || published.mtls_identity != candidate.outbound.mtls_identity;
-            if accepted.fingerprint == candidate.fingerprint && !outbound_changed {
-                startup_runtime_sources::record_tls_reload_skipped("rustfs_server_reload_loop", "unchanged");
-                return Ok(None);
-            }
-            let prepared = PreparedServerTls::from_snapshot(&candidate)?
-                .ok_or_else(|| TlsMaterialError::Parse("server certificate is missing".into()))?;
-            let tcp = prepared.tcp_acceptor()?;
-            #[cfg(feature = "http3")]
-            let quic = {
-                let mut config = prepared.http3_config()?;
-                config.migration(false);
-                config
-            };
-            let candidate = Arc::new(candidate);
-            let listeners = {
+            let (accepted, empty) = {
                 let mut state = group.state.lock().unwrap_or_else(|e| e.into_inner());
-                // Newly registered listeners join the same prepared generation under this lock.
-                for target in state.targets.values() {
-                    #[cfg(feature = "http3")]
-                    if let Some(endpoint) = &target.http3_endpoint {
-                        endpoint.set_server_config(Some(quic.clone()));
-                    }
-                    target.holder.swap(&tcp);
-                }
-                state.tcp = tcp.get();
-                state.prepared = prepared;
-                state.accepted = candidate.clone();
-                #[cfg(feature = "http3")]
-                {
-                    state.quic = Some(quic);
-                }
-                state.targets.len()
+                state.round_tokens = Some(state.targets.values().map(|target| target.rounds.token()).collect());
+                (state.accepted.clone(), state.targets.is_empty())
             };
-            if outbound_changed {
-                let next = startup_runtime_sources::current_outbound_tls_generation().saturating_add(1);
-                startup_runtime_sources::publish_outbound_tls_state(TlsGeneration(next), &candidate.outbound).await;
+            let round = ReloadRound { group: group.clone() };
+            if empty {
+                let mut registry = RELOAD_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+                if group.state.lock().unwrap_or_else(|e| e.into_inner()).targets.is_empty() {
+                    if registry
+                        .get(&tls_path)
+                        .and_then(Weak::upgrade)
+                        .is_some_and(|current| Arc::ptr_eq(&current, &group))
+                    {
+                        registry.remove(&tls_path);
+                    }
+                    return;
+                }
+                continue;
             }
-            Ok(Some(listeners))
+            #[cfg(test)]
+            if group.panic_before_read.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                group.failure_entered.cancel();
+                panic!("test TLS group driver failure");
+            }
+            let result = async {
+                #[cfg(test)]
+                let read_control = group.read_control.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let candidate = load_tls_material_observed(
+                    &tls_path,
+                    #[cfg(test)]
+                    read_control,
+                )
+                .await?;
+                validate_candidate_replacement(&accepted, &candidate)?;
+                validate_required_material_files(&group.required_startup_files, &candidate)?;
+                // Listener initialization can load a newer bundle than startup published.
+                let published = startup_runtime_sources::current_outbound_tls_state().await;
+                let required_roots = !accepted.outbound.root_ca_pem.is_empty()
+                    || published.root_ca_pem.as_ref().is_some_and(|pem| !pem.is_empty());
+                let required_identity = accepted.outbound.mtls_identity.is_some() || published.mtls_identity.is_some();
+                if (required_roots && candidate.outbound.root_ca_pem.is_empty())
+                    || (required_identity && candidate.outbound.mtls_identity.is_none())
+                {
+                    return Err(TlsMaterialError::Parse("required outbound TLS material disappeared".into()));
+                }
+                let outbound_changed = !outbound_material_matches(&accepted.outbound, &candidate.outbound)
+                    || published.root_ca_pem.as_deref().unwrap_or_default() != candidate.outbound.root_ca_pem.as_slice()
+                    || published.mtls_identity != candidate.outbound.mtls_identity;
+                if accepted.fingerprint == candidate.fingerprint && !outbound_changed {
+                    startup_runtime_sources::record_tls_reload_skipped("rustfs_server_reload_loop", "unchanged");
+                    return Ok(None);
+                }
+                let prepared = PreparedServerTls::from_snapshot(&candidate)?
+                    .ok_or_else(|| TlsMaterialError::Parse("server certificate is missing".into()))?;
+                let tcp = prepared.tcp_acceptor()?;
+                #[cfg(feature = "http3")]
+                let quic = {
+                    let mut config = prepared.http3_config()?;
+                    config.migration(false);
+                    config
+                };
+                let candidate = Arc::new(candidate);
+                let listeners = {
+                    let mut state = group.state.lock().unwrap_or_else(|e| e.into_inner());
+                    // Newly registered listeners join the same prepared generation under this lock.
+                    for target in state.targets.values() {
+                        #[cfg(feature = "http3")]
+                        if let Some(endpoint) = &target.http3_endpoint {
+                            endpoint.set_server_config(Some(quic.clone()));
+                        }
+                        target.holder.swap(&tcp);
+                    }
+                    state.tcp = tcp.get();
+                    state.prepared = prepared;
+                    state.accepted = candidate.clone();
+                    #[cfg(feature = "http3")]
+                    {
+                        state.quic = Some(quic);
+                    }
+                    state.targets.len()
+                };
+                if outbound_changed {
+                    let next = startup_runtime_sources::current_outbound_tls_generation().saturating_add(1);
+                    startup_runtime_sources::publish_outbound_tls_state(TlsGeneration(next), &candidate.outbound).await;
+                }
+                Ok(Some(listeners))
+            }
+            .await;
+            match result {
+                Ok(Some(listeners)) => {
+                    generation = generation.saturating_add(1);
+                    startup_runtime_sources::record_tls_generation("rustfs_server_reload_loop", generation);
+                    startup_runtime_sources::record_tls_reload_result("rustfs_server_reload_loop", "ok", None, Some(generation));
+                    info!(
+                        event = "tls_reload_state",
+                        component = LOG_COMPONENT_TLS,
+                        subsystem = LOG_SUBSYSTEM_TLS,
+                        state = "reloaded",
+                        generation,
+                        listeners,
+                        "TLS material updated"
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    startup_runtime_sources::record_tls_reload_result("rustfs_server_reload_loop", "rejected", None, None);
+                    warn!(event = "tls_reload_failed", component = LOG_COMPONENT_TLS, subsystem = LOG_SUBSYSTEM_TLS,
+                        result = "rejected", error = %error, "TLS material update rejected");
+                }
+            }
+            // Complete reads, parsing, publication and result processing before retiring this round.
+            drop(round);
+            #[cfg(test)]
+            group.pass_completed.notify_one();
         }
-        .await;
-        match result {
-            Ok(Some(listeners)) => {
-                generation = generation.saturating_add(1);
-                startup_runtime_sources::record_tls_generation("rustfs_server_reload_loop", generation);
-                startup_runtime_sources::record_tls_reload_result("rustfs_server_reload_loop", "ok", None, Some(generation));
-                info!(
-                    event = "tls_reload_state",
-                    component = LOG_COMPONENT_TLS,
-                    subsystem = LOG_SUBSYSTEM_TLS,
-                    state = "reloaded",
-                    generation,
-                    listeners,
-                    "TLS material updated"
-                );
-            }
-            Ok(None) => {}
-            Err(error) => {
-                startup_runtime_sources::record_tls_reload_result("rustfs_server_reload_loop", "rejected", None, None);
-                warn!(event = "tls_reload_failed", component = LOG_COMPONENT_TLS, subsystem = LOG_SUBSYSTEM_TLS,
-                    result = "rejected", error = %error, "TLS material update rejected");
-            }
-        }
-        // Complete reads, parsing, publication and result processing before retiring this round.
-        drop(round);
-        #[cfg(test)]
-        group.pass_completed.notify_one();
     }
+    .boxed()
 }
 
 #[cfg(test)]

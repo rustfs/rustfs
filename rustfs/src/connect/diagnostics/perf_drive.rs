@@ -378,83 +378,85 @@ pub enum DrivePerformanceError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
-pub async fn measure_drive(
-    request: &DrivePerformanceRequest,
-    cancel: &CancellationToken,
-) -> Result<DriveMeasurement, DrivePerformanceError> {
-    request.validate(unix_now()?)?;
-    if cancel.is_cancelled() {
-        return Ok(terminal_measurement(
-            request,
-            DriveOutcome::Cancelled,
-            DriveReasonCode::Cancelled,
-            DriveTargetReasonCode::Cancelled,
-            0,
-        ));
-    }
-    let _lease = CollectorLease::acquire()?;
-    let started = Instant::now();
-    let deadline = tokio::time::Instant::now() + request.duration;
-    #[cfg(test)]
-    let scratch_diagnostic = IoDiagnostic::new("scratch_create", 0, 0, 0);
-    #[cfg(test)]
-    scratch_diagnostic.emit("start");
-    let mut scratch = match ScratchGuard::create(request) {
-        Ok(scratch) => scratch,
-        Err(error) => {
-            #[cfg(test)]
-            scratch_diagnostic.emit("io_error");
-            return Ok(failed_measurement(request, started.elapsed(), classify_io(&error), 0, 0, 0));
+pub fn measure_drive<'a>(
+    request: &'a DrivePerformanceRequest,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<DriveMeasurement, DrivePerformanceError>> {
+    Box::pin(async move {
+        request.validate(unix_now()?)?;
+        if cancel.is_cancelled() {
+            return Ok(terminal_measurement(
+                request,
+                DriveOutcome::Cancelled,
+                DriveReasonCode::Cancelled,
+                DriveTargetReasonCode::Cancelled,
+                0,
+            ));
         }
-    };
-    #[cfg(test)]
-    scratch_diagnostic.emit("complete");
-
-    let measured = run_benchmark(request, &scratch, cancel, deadline).await;
-    #[cfg(test)]
-    let cleanup_diagnostic = IoDiagnostic::new("scratch_cleanup", 0, 0, 0);
-    #[cfg(test)]
-    cleanup_diagnostic.emit("start");
-    let cleanup = scratch.cleanup();
-    #[cfg(test)]
-    {
-        cleanup_diagnostic.emit(if cleanup.is_ok() { "complete" } else { "io_error" });
-        eprintln!(
-            "connect_drive_total elapsed_us={} cleanup_succeeded={}",
-            started.elapsed().as_micros(),
-            cleanup.is_ok()
-        );
-    }
-    let elapsed = started.elapsed().min(request.duration);
-    if cleanup.is_err() {
-        let (read_bytes, write_bytes, io_count) = match &measured {
-            Ok(sample) => (sample.read_bytes, sample.write_bytes, sample.io_count),
-            Err(_) => (0, 0, 0),
+        let _lease = CollectorLease::acquire()?;
+        let started = Instant::now();
+        let deadline = tokio::time::Instant::now() + request.duration;
+        #[cfg(test)]
+        let scratch_diagnostic = IoDiagnostic::new("scratch_create", 0, 0, 0);
+        #[cfg(test)]
+        scratch_diagnostic.emit("start");
+        let mut scratch = match ScratchGuard::create(request) {
+            Ok(scratch) => scratch,
+            Err(error) => {
+                #[cfg(test)]
+                scratch_diagnostic.emit("io_error");
+                return Ok(failed_measurement(request, started.elapsed(), classify_io(&error), 0, 0, 0));
+            }
         };
-        return Ok(failed_measurement(
-            request,
-            elapsed,
-            DriveTargetReasonCode::CleanupFailed,
-            read_bytes,
-            write_bytes,
-            io_count,
-        ));
-    }
-    match measured {
-        Ok(sample) => Ok(success_measurement(request, elapsed, sample)),
-        Err(BenchmarkFailure::Cancelled) => Ok(terminal_measurement(
-            request,
-            DriveOutcome::Cancelled,
-            DriveReasonCode::Cancelled,
-            DriveTargetReasonCode::Cancelled,
-            elapsed_millis_allow_zero(elapsed),
-        )),
-        Err(BenchmarkFailure::TimedOut) => Ok(failed_measurement(request, elapsed, DriveTargetReasonCode::TimedOut, 0, 0, 0)),
-        Err(BenchmarkFailure::Verification) => {
-            Ok(failed_measurement(request, elapsed, DriveTargetReasonCode::VerificationFailed, 0, 0, 0))
+        #[cfg(test)]
+        scratch_diagnostic.emit("complete");
+
+        let measured = run_benchmark(request, &scratch, cancel, deadline).await;
+        #[cfg(test)]
+        let cleanup_diagnostic = IoDiagnostic::new("scratch_cleanup", 0, 0, 0);
+        #[cfg(test)]
+        cleanup_diagnostic.emit("start");
+        let cleanup = scratch.cleanup();
+        #[cfg(test)]
+        {
+            cleanup_diagnostic.emit(if cleanup.is_ok() { "complete" } else { "io_error" });
+            eprintln!(
+                "connect_drive_total elapsed_us={} cleanup_succeeded={}",
+                started.elapsed().as_micros(),
+                cleanup.is_ok()
+            );
         }
-        Err(BenchmarkFailure::Io(error)) => Ok(failed_measurement(request, elapsed, classify_io(&error), 0, 0, 0)),
-    }
+        let elapsed = started.elapsed().min(request.duration);
+        if cleanup.is_err() {
+            let (read_bytes, write_bytes, io_count) = match &measured {
+                Ok(sample) => (sample.read_bytes, sample.write_bytes, sample.io_count),
+                Err(_) => (0, 0, 0),
+            };
+            return Ok(failed_measurement(
+                request,
+                elapsed,
+                DriveTargetReasonCode::CleanupFailed,
+                read_bytes,
+                write_bytes,
+                io_count,
+            ));
+        }
+        match measured {
+            Ok(sample) => Ok(success_measurement(request, elapsed, sample)),
+            Err(BenchmarkFailure::Cancelled) => Ok(terminal_measurement(
+                request,
+                DriveOutcome::Cancelled,
+                DriveReasonCode::Cancelled,
+                DriveTargetReasonCode::Cancelled,
+                elapsed_millis_allow_zero(elapsed),
+            )),
+            Err(BenchmarkFailure::TimedOut) => Ok(failed_measurement(request, elapsed, DriveTargetReasonCode::TimedOut, 0, 0, 0)),
+            Err(BenchmarkFailure::Verification) => {
+                Ok(failed_measurement(request, elapsed, DriveTargetReasonCode::VerificationFailed, 0, 0, 0))
+            }
+            Err(BenchmarkFailure::Io(error)) => Ok(failed_measurement(request, elapsed, classify_io(&error), 0, 0, 0)),
+        }
+    })
 }
 
 pub fn sign_drive_export(
@@ -684,119 +686,123 @@ enum BenchmarkFailure {
     Io(std::io::Error),
 }
 
-async fn run_benchmark(
-    request: &DrivePerformanceRequest,
-    scratch: &ScratchGuard,
-    cancel: &CancellationToken,
+fn run_benchmark<'a>(
+    request: &'a DrivePerformanceRequest,
+    scratch: &'a ScratchGuard,
+    cancel: &'a CancellationToken,
     deadline: tokio::time::Instant,
-) -> Result<BenchmarkSample, BenchmarkFailure> {
-    #[cfg(test)]
-    let open_diagnostic = IoDiagnostic::new("file_open", 0, 0, 0);
-    #[cfg(test)]
-    open_diagnostic.emit("start");
-    let std_file = scratch.open_file().map_err(BenchmarkFailure::Io)?;
-    #[cfg(test)]
-    open_diagnostic.emit("complete");
-    let mut file = tokio::fs::File::from_std(std_file);
-    let block_size = usize::try_from(request.block_bytes).map_err(|_| BenchmarkFailure::Verification)?;
-    let write_buffer = vec![0xa5; block_size];
-    let mut remaining = request.scratch_bytes;
-    let mut write_bytes = 0_u64;
-    let mut io_count = 0_u64;
-    let write_started = Instant::now();
-    while remaining > 0 {
-        let length = usize::try_from(remaining.min(request.block_bytes)).map_err(|_| BenchmarkFailure::Verification)?;
+) -> futures::future::BoxFuture<'a, Result<BenchmarkSample, BenchmarkFailure>> {
+    Box::pin(async move {
+        #[cfg(test)]
+        let open_diagnostic = IoDiagnostic::new("file_open", 0, 0, 0);
+        #[cfg(test)]
+        open_diagnostic.emit("start");
+        let std_file = scratch.open_file().map_err(BenchmarkFailure::Io)?;
+        #[cfg(test)]
+        open_diagnostic.emit("complete");
+        let mut file = tokio::fs::File::from_std(std_file);
+        let block_size = usize::try_from(request.block_bytes).map_err(|_| BenchmarkFailure::Verification)?;
+        let write_buffer = vec![0xa5; block_size];
+        let mut remaining = request.scratch_bytes;
+        let mut write_bytes = 0_u64;
+        let mut io_count = 0_u64;
+        let write_started = Instant::now();
+        while remaining > 0 {
+            let length = usize::try_from(remaining.min(request.block_bytes)).map_err(|_| BenchmarkFailure::Verification)?;
+            cancellable(
+                file.write_all(&write_buffer[..length]),
+                cancel,
+                deadline,
+                #[cfg(test)]
+                IoDiagnostic::new("write", 0, write_bytes, io_count),
+            )
+            .await?;
+            write_bytes = write_bytes.checked_add(length as u64).ok_or(BenchmarkFailure::Verification)?;
+            io_count = io_count.checked_add(1).ok_or(BenchmarkFailure::Verification)?;
+            remaining -= length as u64;
+            tokio::task::yield_now().await;
+        }
         cancellable(
-            file.write_all(&write_buffer[..length]),
+            file.sync_all(),
             cancel,
             deadline,
             #[cfg(test)]
-            IoDiagnostic::new("write", 0, write_bytes, io_count),
+            IoDiagnostic::new("sync_all", 0, write_bytes, io_count),
         )
         .await?;
-        write_bytes = write_bytes.checked_add(length as u64).ok_or(BenchmarkFailure::Verification)?;
-        io_count = io_count.checked_add(1).ok_or(BenchmarkFailure::Verification)?;
-        remaining -= length as u64;
-        tokio::task::yield_now().await;
-    }
-    cancellable(
-        file.sync_all(),
-        cancel,
-        deadline,
-        #[cfg(test)]
-        IoDiagnostic::new("sync_all", 0, write_bytes, io_count),
-    )
-    .await?;
-    let write_latency = write_started.elapsed();
-    cancellable(
-        file.seek(std::io::SeekFrom::Start(0)),
-        cancel,
-        deadline,
-        #[cfg(test)]
-        IoDiagnostic::new("seek", 0, write_bytes, io_count),
-    )
-    .await?;
+        let write_latency = write_started.elapsed();
+        cancellable(
+            file.seek(std::io::SeekFrom::Start(0)),
+            cancel,
+            deadline,
+            #[cfg(test)]
+            IoDiagnostic::new("seek", 0, write_bytes, io_count),
+        )
+        .await?;
 
-    let mut read_buffer = vec![0_u8; block_size];
-    remaining = request.scratch_bytes;
-    let mut read_bytes = 0_u64;
-    let read_started = Instant::now();
-    while remaining > 0 {
-        let length = usize::try_from(remaining.min(request.block_bytes)).map_err(|_| BenchmarkFailure::Verification)?;
-        cancellable(
-            file.read_exact(&mut read_buffer[..length]),
-            cancel,
-            deadline,
-            #[cfg(test)]
-            IoDiagnostic::new("read", read_bytes, write_bytes, io_count),
-        )
-        .await?;
-        if read_buffer[..length] != write_buffer[..length] {
+        let mut read_buffer = vec![0_u8; block_size];
+        remaining = request.scratch_bytes;
+        let mut read_bytes = 0_u64;
+        let read_started = Instant::now();
+        while remaining > 0 {
+            let length = usize::try_from(remaining.min(request.block_bytes)).map_err(|_| BenchmarkFailure::Verification)?;
+            cancellable(
+                file.read_exact(&mut read_buffer[..length]),
+                cancel,
+                deadline,
+                #[cfg(test)]
+                IoDiagnostic::new("read", read_bytes, write_bytes, io_count),
+            )
+            .await?;
+            if read_buffer[..length] != write_buffer[..length] {
+                return Err(BenchmarkFailure::Verification);
+            }
+            read_bytes = read_bytes.checked_add(length as u64).ok_or(BenchmarkFailure::Verification)?;
+            io_count = io_count.checked_add(1).ok_or(BenchmarkFailure::Verification)?;
+            remaining -= length as u64;
+            tokio::task::yield_now().await;
+        }
+        let read_latency = read_started.elapsed();
+        drop(file);
+        if read_bytes != request.scratch_bytes || write_bytes != request.scratch_bytes || io_count > MAX_OPERATIONS {
             return Err(BenchmarkFailure::Verification);
         }
-        read_bytes = read_bytes.checked_add(length as u64).ok_or(BenchmarkFailure::Verification)?;
-        io_count = io_count.checked_add(1).ok_or(BenchmarkFailure::Verification)?;
-        remaining -= length as u64;
-        tokio::task::yield_now().await;
-    }
-    let read_latency = read_started.elapsed();
-    drop(file);
-    if read_bytes != request.scratch_bytes || write_bytes != request.scratch_bytes || io_count > MAX_OPERATIONS {
-        return Err(BenchmarkFailure::Verification);
-    }
-    Ok(BenchmarkSample {
-        read_bytes,
-        write_bytes,
-        io_count,
-        read_latency,
-        write_latency,
+        Ok(BenchmarkSample {
+            read_bytes,
+            write_bytes,
+            io_count,
+            read_latency,
+            write_latency,
+        })
     })
 }
 
-async fn cancellable<T, F>(
+fn cancellable<'a, T: Send + 'a, F>(
     operation: F,
-    cancel: &CancellationToken,
+    cancel: &'a CancellationToken,
     deadline: tokio::time::Instant,
     #[cfg(test)] diagnostic: IoDiagnostic,
-) -> Result<T, BenchmarkFailure>
+) -> futures::future::BoxFuture<'a, Result<T, BenchmarkFailure>>
 where
-    F: std::future::Future<Output = std::io::Result<T>>,
+    F: std::future::Future<Output = std::io::Result<T>> + Send + 'a,
 {
-    let result = tokio::select! {
-        () = cancel.cancelled() => Err(BenchmarkFailure::Cancelled),
-        () = tokio::time::sleep_until(deadline) => Err(BenchmarkFailure::TimedOut),
-        result = operation => result.map_err(BenchmarkFailure::Io),
-    };
-    #[cfg(test)]
-    if let Err(error) = &result {
-        diagnostic.emit(match error {
-            BenchmarkFailure::Cancelled => "cancelled",
-            BenchmarkFailure::TimedOut => "timed_out",
-            BenchmarkFailure::Verification => "verification_failed",
-            BenchmarkFailure::Io(_) => "io_error",
-        });
-    }
-    result
+    Box::pin(async move {
+        let result = tokio::select! {
+            () = cancel.cancelled() => Err(BenchmarkFailure::Cancelled),
+            () = tokio::time::sleep_until(deadline) => Err(BenchmarkFailure::TimedOut),
+            result = operation => result.map_err(BenchmarkFailure::Io),
+        };
+        #[cfg(test)]
+        if let Err(error) = &result {
+            diagnostic.emit(match error {
+                BenchmarkFailure::Cancelled => "cancelled",
+                BenchmarkFailure::TimedOut => "timed_out",
+                BenchmarkFailure::Verification => "verification_failed",
+                BenchmarkFailure::Io(_) => "io_error",
+            });
+        }
+        result
+    })
 }
 
 struct ScratchGuard {

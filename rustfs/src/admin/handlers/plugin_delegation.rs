@@ -11,6 +11,7 @@ use crate::admin::{
     storage_api::s3::{self, S3Error, S3ErrorCode, S3Result},
 };
 use crate::{auth::get_session_token, server::ADMIN_PREFIX};
+use futures::{FutureExt as _, future::BoxFuture};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use matchit::Params;
 use rustfs_iam::delegation::{DelegationError, Restrictions};
@@ -69,37 +70,51 @@ pub(super) fn storage_error(error: DelegationError) -> S3Error {
     }
 }
 
-pub(super) async fn owner(
-    req: &AdminRequest,
+pub(super) fn owner<'a>(
+    req: &'a AdminRequest,
     action: AdminAction,
-) -> S3Result<(std::sync::Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>, String)> {
-    let signed = req
-        .credentials()
-        .ok_or_else(|| s3::error(S3ErrorCode::AccessDenied, "authentication required"))?;
-    if get_session_token(req.uri(), req.headers()).is_some() {
-        return Err(s3::error(S3ErrorCode::AccessDenied, "original user required"));
+) -> BoxFuture<'a, S3Result<(std::sync::Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>, String)>> {
+    async move {
+        let signed = req
+            .credentials()
+            .ok_or_else(|| s3::error(S3ErrorCode::AccessDenied, "authentication required"))?;
+        if get_session_token(req.uri(), req.headers()).is_some() {
+            return Err(s3::error(S3ErrorCode::AccessDenied, "original user required"));
+        }
+        let context = runtime_sources::app_context_from_envelope(req.envelope())
+            .ok_or_else(|| s3::error(S3ErrorCode::InternalError, "application context unavailable"))?;
+        let (credentials, root) = check_admin_key_valid_with_context("", signed.access_key(), Some(context.as_ref())).await?;
+        if root || credentials.is_temp() || credentials.is_service_account() {
+            return Err(s3::error(S3ErrorCode::AccessDenied, "original user required"));
+        }
+        if !context.iam().is_ready() {
+            return Err(s3::error(S3ErrorCode::InternalError, "iam unavailable"));
+        }
+        let iam = context.iam().handle();
+        validate_admin_action_with_bucket_object_for_iam(
+            iam.clone(),
+            req.headers(),
+            &credentials,
+            false,
+            Action::AdminAction(action),
+            req.envelope(),
+            AdminResourceScope::bucket_object("", ""),
+        )
+        .await?;
+        Ok((iam, credentials.access_key))
     }
-    let context = runtime_sources::app_context_from_envelope(req.envelope())
-        .ok_or_else(|| s3::error(S3ErrorCode::InternalError, "application context unavailable"))?;
-    let (credentials, root) = check_admin_key_valid_with_context("", signed.access_key(), Some(context.as_ref())).await?;
-    if root || credentials.is_temp() || credentials.is_service_account() {
-        return Err(s3::error(S3ErrorCode::AccessDenied, "original user required"));
+    .boxed()
+}
+
+fn read_delegation_body<'a>(req: &'a mut AdminRequest, unavailable_message: &'static str) -> BoxFuture<'a, S3Result<Vec<u8>>> {
+    async move {
+        let bytes = tokio::time::timeout(Duration::from_secs(10), req.take_body().store_all_limited(16384))
+            .await
+            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, unavailable_message))?
+            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, unavailable_message))?;
+        Ok(bytes.to_vec())
     }
-    if !context.iam().is_ready() {
-        return Err(s3::error(S3ErrorCode::InternalError, "iam unavailable"));
-    }
-    let iam = context.iam().handle();
-    validate_admin_action_with_bucket_object_for_iam(
-        iam.clone(),
-        req.headers(),
-        &credentials,
-        false,
-        Action::AdminAction(action),
-        req.envelope(),
-        AdminResourceScope::bucket_object("", ""),
-    )
-    .await?;
-    Ok((iam, credentials.access_key))
+    .boxed()
 }
 
 pub(super) fn response<T: serde::Serialize>(value: &T) -> S3Result<AdminResponse> {
@@ -130,10 +145,7 @@ impl Operation for Create {
             )
             .await
             .map_err(storage_error)?;
-        let bytes = tokio::time::timeout(Duration::from_secs(10), req.take_body().store_all_limited(16384))
-            .await
-            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "delegation body unavailable"))?
-            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "delegation body unavailable"))?;
+        let bytes = read_delegation_body(&mut req, "delegation body unavailable").await?;
         let restriction: Restrictions = serde_json::from_slice(&bytes)
             .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "invalid delegation restriction"))?;
         let now = SystemTime::now()
@@ -206,10 +218,7 @@ impl Operation for Submit {
         let id = params
             .get("id")
             .ok_or_else(|| s3::error(S3ErrorCode::InvalidRequest, "delegation id required"))?;
-        let bytes = tokio::time::timeout(Duration::from_secs(10), req.take_body().store_all_limited(16384))
-            .await
-            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "submit body unavailable"))?
-            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "submit body unavailable"))?;
+        let bytes = read_delegation_body(&mut req, "submit body unavailable").await?;
         let input: SubmitInput =
             serde_json::from_slice(&bytes).map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "invalid submit request"))?;
         if input.version != 1
@@ -274,10 +283,7 @@ impl Operation for QueryRun {
         let id = params
             .get("id")
             .ok_or_else(|| s3::error(S3ErrorCode::InvalidRequest, "delegation id required"))?;
-        let bytes = tokio::time::timeout(Duration::from_secs(10), req.take_body().store_all_limited(16384))
-            .await
-            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "query body unavailable"))?
-            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "query body unavailable"))?;
+        let bytes = read_delegation_body(&mut req, "query body unavailable").await?;
         let input: QueryRunInput =
             serde_json::from_slice(&bytes).map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "invalid query request"))?;
         if input.version != 1 || input.run_id.is_nil() {
@@ -315,10 +321,7 @@ impl Operation for HistoryRun {
         let id = params
             .get("id")
             .ok_or_else(|| s3::error(S3ErrorCode::InvalidRequest, "delegation id required"))?;
-        let bytes = tokio::time::timeout(Duration::from_secs(10), req.take_body().store_all_limited(16384))
-            .await
-            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "history body unavailable"))?
-            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "history body unavailable"))?;
+        let bytes = read_delegation_body(&mut req, "history body unavailable").await?;
         let input: HistoryRunInput =
             serde_json::from_slice(&bytes).map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "invalid history request"))?;
         if !valid_history_run_input(&input) {
@@ -345,10 +348,7 @@ impl Operation for CancelRun {
         let id = params
             .get("id")
             .ok_or_else(|| s3::error(S3ErrorCode::InvalidRequest, "delegation id required"))?;
-        let bytes = tokio::time::timeout(Duration::from_secs(10), req.take_body().store_all_limited(16384))
-            .await
-            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "cancel body unavailable"))?
-            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "cancel body unavailable"))?;
+        let bytes = read_delegation_body(&mut req, "cancel body unavailable").await?;
         let input: QueryRunInput =
             serde_json::from_slice(&bytes).map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "invalid cancel request"))?;
         if input.version != 1 || input.run_id.is_nil() {
@@ -388,10 +388,7 @@ impl Operation for PageRuns {
         let id = params
             .get("id")
             .ok_or_else(|| s3::error(S3ErrorCode::InvalidRequest, "delegation id required"))?;
-        let bytes = tokio::time::timeout(Duration::from_secs(10), req.take_body().store_all_limited(16384))
-            .await
-            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "page body unavailable"))?
-            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "page body unavailable"))?;
+        let bytes = read_delegation_body(&mut req, "page body unavailable").await?;
         let input: PageRunsInput =
             serde_json::from_slice(&bytes).map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "invalid page request"))?;
         if !valid_page_runs_input(&input) {
@@ -435,10 +432,7 @@ impl Operation for ReplayRun {
         let id = params
             .get("id")
             .ok_or_else(|| s3::error(S3ErrorCode::InvalidRequest, "delegation id required"))?;
-        let bytes = tokio::time::timeout(Duration::from_secs(10), req.take_body().store_all_limited(16384))
-            .await
-            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "replay body unavailable"))?
-            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "replay body unavailable"))?;
+        let bytes = read_delegation_body(&mut req, "replay body unavailable").await?;
         let input: ReplayRunInput =
             serde_json::from_slice(&bytes).map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "invalid replay request"))?;
         if !valid_replay_run_input(&input) {

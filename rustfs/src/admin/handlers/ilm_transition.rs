@@ -44,6 +44,7 @@ use aes_gcm::{
     Aes256Gcm, Key, Nonce,
     aead::{Aead, KeyInit},
 };
+use futures::{FutureExt as _, future::BoxFuture};
 use http::{HeaderMap, HeaderValue, header};
 use hyper::{Method, StatusCode};
 use matchit::Params;
@@ -476,33 +477,39 @@ fn log_manual_transition_completed(
     );
 }
 
-async fn authorize_manual_transition_request(req: &AdminRequest) -> S3Result<String> {
-    authorize_transition_admin_request(req, AdminAction::SetTierAction).await
+fn authorize_manual_transition_request<'a>(req: &'a AdminRequest) -> BoxFuture<'a, S3Result<String>> {
+    authorize_transition_admin_request(req, AdminAction::SetTierAction)
 }
 
 /// Recovery endpoints bind their audit actor to the authenticated access key
 /// (hashed, never the presented key itself); the credential pre-check keeps
 /// this endpoint family's historical missing-credentials message.
-async fn authorize_recovery_admin_request(req: &AdminRequest, action: AdminAction) -> S3Result<String> {
-    if req.credentials().is_none() {
-        return Err(admin_s3_error(AdminS3ErrorCode::InvalidRequest, "authentication required"));
+fn authorize_recovery_admin_request<'a>(req: &'a AdminRequest, action: AdminAction) -> BoxFuture<'a, S3Result<String>> {
+    async move {
+        if req.credentials().is_none() {
+            return Err(admin_s3_error(AdminS3ErrorCode::InvalidRequest, "authentication required"));
+        }
+        let credentials = authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+        Ok(recovery_actor_sha256(&credentials))
     }
-    let credentials = authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
-    Ok(recovery_actor_sha256(&credentials))
+    .boxed()
 }
 
 /// The credential pre-check keeps this endpoint family's historical
 /// missing-credentials message (the shared gate reports "get cred failed") and
 /// still yields the masked actor every transition audit log records.
-async fn authorize_transition_admin_request(req: &AdminRequest, action: AdminAction) -> S3Result<String> {
-    let Some(input_cred) = req.credentials() else {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    };
-    let actor = MaskedAccessKey(input_cred.access_key()).to_string();
+fn authorize_transition_admin_request<'a>(req: &'a AdminRequest, action: AdminAction) -> BoxFuture<'a, S3Result<String>> {
+    async move {
+        let Some(input_cred) = req.credentials() else {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        };
+        let actor = MaskedAccessKey(input_cred.access_key()).to_string();
 
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
 
-    Ok(actor)
+        Ok(actor)
+    }
+    .boxed()
 }
 
 fn transition_transaction_id_from_params(params: &Params<'_, '_>) -> S3Result<Uuid> {
@@ -1316,15 +1323,27 @@ fn map_manual_transition_job_load_error(err: StorageError, job_id: Uuid) -> S3Er
     }
 }
 
-async fn update_manual_transition_job_record_if_owned(
+fn update_manual_transition_job_record_if_owned<'a>(
     store: Arc<ECStore>,
     job_id: Uuid,
     expected_lease_id: Uuid,
-    mut update: impl FnMut(&mut ManualTransitionJobRecord) -> bool,
-) -> S3Result<ManualTransitionJobRecord> {
-    update_manual_transition_job_record(store, job_id, Some(expected_lease_id), |record| update(record))
-        .await
-        .map_err(|err| map_manual_transition_job_load_error(err, job_id))
+    update: impl FnMut(&mut ManualTransitionJobRecord) -> bool + Send + 'a,
+) -> BoxFuture<'a, S3Result<ManualTransitionJobRecord>> {
+    update_manual_transition_job_record_if_owned_erased(store, job_id, expected_lease_id, Box::new(update))
+}
+
+fn update_manual_transition_job_record_if_owned_erased<'a>(
+    store: Arc<ECStore>,
+    job_id: Uuid,
+    expected_lease_id: Uuid,
+    mut update: Box<dyn FnMut(&mut ManualTransitionJobRecord) -> bool + Send + 'a>,
+) -> BoxFuture<'a, S3Result<ManualTransitionJobRecord>> {
+    async move {
+        update_manual_transition_job_record(store, job_id, Some(expected_lease_id), |record| update(record))
+            .await
+            .map_err(|err| map_manual_transition_job_load_error(err, job_id))
+    }
+    .boxed()
 }
 
 fn manual_transition_durable_cancel_check(store: Arc<ECStore>, job_id: Uuid) -> ManualTransitionCancelCheck {
@@ -1393,55 +1412,58 @@ fn release_manual_transition_admission(store: Arc<ECStore>, record: &ManualTrans
     });
 }
 
-async fn finalize_manual_transition_job(
+fn finalize_manual_transition_job(
     store: Arc<ECStore>,
     job_id: Uuid,
     lease_id: Uuid,
     result: Result<ManualTransitionRunReport, StorageError>,
-) -> Option<ManualTransitionJobRecord> {
-    let updated = update_manual_transition_job_record_if_owned(store.clone(), job_id, lease_id, |record| {
-        if record.is_terminal() {
-            return false;
-        }
-        let cancel_requested = record.cancel_requested;
-        match &result {
-            Ok(report) => {
-                let mut report = report.clone();
-                if cancel_requested {
-                    report.cancelled = true;
+) -> BoxFuture<'static, Option<ManualTransitionJobRecord>> {
+    async move {
+        let updated = update_manual_transition_job_record_if_owned(store.clone(), job_id, lease_id, |record| {
+            if record.is_terminal() {
+                return false;
+            }
+            let cancel_requested = record.cancel_requested;
+            match &result {
+                Ok(report) => {
+                    let mut report = report.clone();
+                    if cancel_requested {
+                        report.cancelled = true;
+                    }
+                    record.complete(report, manual_transition_queue_snapshot());
+                    if cancel_requested {
+                        record.mark_cancel_requested();
+                    }
                 }
-                record.complete(report, manual_transition_queue_snapshot());
-                if cancel_requested {
-                    record.mark_cancel_requested();
+                Err(err) => {
+                    record.fail(err.to_string());
+                    if cancel_requested {
+                        record.mark_cancel_requested();
+                    }
                 }
             }
+            true
+        })
+        .await;
+        match updated {
+            Ok(record) => Some(record),
+            Err(err) if err.code() == &S3ErrorCode::OperationAborted => None,
             Err(err) => {
-                record.fail(err.to_string());
-                if cancel_requested {
-                    record.mark_cancel_requested();
-                }
+                error!(
+                    event = EVENT_ADMIN_ILM_TRANSITION_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_ILM_TRANSITION,
+                    operation = "manual_transition_job",
+                    result = "failed",
+                    job_id = %job_id,
+                    error = %err,
+                    "failed to persist manual transition job terminal state"
+                );
+                None
             }
-        }
-        true
-    })
-    .await;
-    match updated {
-        Ok(record) => Some(record),
-        Err(err) if err.code() == &S3ErrorCode::OperationAborted => None,
-        Err(err) => {
-            error!(
-                event = EVENT_ADMIN_ILM_TRANSITION_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_ILM_TRANSITION,
-                operation = "manual_transition_job",
-                result = "failed",
-                job_id = %job_id,
-                error = %err,
-                "failed to persist manual transition job terminal state"
-            );
-            None
         }
     }
+    .boxed()
 }
 
 fn spawn_manual_transition_job_heartbeat(
@@ -1494,75 +1516,80 @@ enum StartManualTransitionJobResult {
     Conflict(ManualTransitionJobConflictResponse),
 }
 
-async fn start_manual_transition_job(
+fn start_manual_transition_job(
     store: Arc<ECStore>,
     bucket: String,
     options: ManualTransitionRunOptions,
-) -> S3Result<StartManualTransitionJobResult> {
-    let job_id = Uuid::new_v4();
-    let record = ManualTransitionJobRecord::new(job_id, &bucket, &options, manual_transition_owner_id());
-    save_manual_transition_job_record(store.clone(), &record)
-        .await
-        .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("manual transition job store failed: {err}")))?;
-    match claim_manual_transition_scope_admission(store.clone(), &ManualTransitionScopeAdmission::from_job(&record)).await {
-        Ok(ManualTransitionScopeAdmissionClaim::Claimed) => {}
-        Ok(ManualTransitionScopeAdmissionClaim::Conflict(active)) => {
-            let _ = update_manual_transition_job_record_if_owned(store.clone(), job_id, record.lease_id, |record| {
-                if record.is_terminal() {
-                    return false;
-                }
-                record.fail("manual transition admission conflict");
-                true
-            })
-            .await;
-            return Ok(StartManualTransitionJobResult::Conflict(manual_transition_job_conflict_response(*active)));
+) -> BoxFuture<'static, S3Result<StartManualTransitionJobResult>> {
+    async move {
+        let job_id = Uuid::new_v4();
+        let record = ManualTransitionJobRecord::new(job_id, &bucket, &options, manual_transition_owner_id());
+        save_manual_transition_job_record(store.clone(), &record)
+            .await
+            .map_err(|err| {
+                S3Error::with_message(S3ErrorCode::InternalError, format!("manual transition job store failed: {err}"))
+            })?;
+        match claim_manual_transition_scope_admission(store.clone(), &ManualTransitionScopeAdmission::from_job(&record)).await {
+            Ok(ManualTransitionScopeAdmissionClaim::Claimed) => {}
+            Ok(ManualTransitionScopeAdmissionClaim::Conflict(active)) => {
+                let _ = update_manual_transition_job_record_if_owned(store.clone(), job_id, record.lease_id, |record| {
+                    if record.is_terminal() {
+                        return false;
+                    }
+                    record.fail("manual transition admission conflict");
+                    true
+                })
+                .await;
+                return Ok(StartManualTransitionJobResult::Conflict(manual_transition_job_conflict_response(*active)));
+            }
+            Err(err) => {
+                let _ = update_manual_transition_job_record_if_owned(store.clone(), job_id, record.lease_id, |record| {
+                    if record.is_terminal() {
+                        return false;
+                    }
+                    record.fail(format!("manual transition admission failed: {err}"));
+                    true
+                })
+                .await;
+                return Err(S3Error::with_message(
+                    S3ErrorCode::InternalError,
+                    format!("manual transition admission failed: {err}"),
+                ));
+            }
         }
-        Err(err) => {
-            let _ = update_manual_transition_job_record_if_owned(store.clone(), job_id, record.lease_id, |record| {
-                if record.is_terminal() {
-                    return false;
-                }
-                record.fail(format!("manual transition admission failed: {err}"));
-                true
-            })
-            .await;
-            return Err(S3Error::with_message(
-                S3ErrorCode::InternalError,
-                format!("manual transition admission failed: {err}"),
-            ));
-        }
+
+        let scan_cancel_token = CancellationToken::new();
+        let heartbeat_shutdown_token = CancellationToken::new();
+        insert_active_manual_transition_job(job_id, scan_cancel_token.clone());
+        let mut run_options = options;
+        let lease_id = record.lease_id;
+        run_options.job_id = Some(job_id);
+        run_options.cancel_token = Some(scan_cancel_token.clone());
+        run_options.cancel_check = Some(manual_transition_durable_cancel_check(store.clone(), job_id));
+        run_options.progress_sink = Some(manual_transition_progress_sink(store.clone(), job_id, lease_id));
+        let run_store = store.clone();
+        let job_scan_cancel_token = scan_cancel_token.clone();
+        let job_heartbeat_shutdown_token = heartbeat_shutdown_token.clone();
+        spawn_manual_transition_job_heartbeat(store, job_id, lease_id, scan_cancel_token, heartbeat_shutdown_token);
+        tokio::spawn(async move {
+            #[cfg(feature = "e2e-test-hooks")]
+            if std::env::var_os(E2E_MANUAL_TRANSITION_CANCEL_BARRIER_ENV).is_some() {
+                job_scan_cancel_token.cancelled().await;
+            }
+            let result = enqueue_transition_for_existing_objects_scoped(run_store.clone(), &bucket, run_options).await;
+            if let Some(final_record) = finalize_manual_transition_job(run_store.clone(), job_id, lease_id, result).await
+                && final_record.is_terminal()
+            {
+                release_manual_transition_admission(run_store, &final_record);
+                job_scan_cancel_token.cancel();
+                job_heartbeat_shutdown_token.cancel();
+                remove_active_manual_transition_job(job_id);
+            }
+        });
+
+        Ok(StartManualTransitionJobResult::Started(Box::new(record)))
     }
-
-    let scan_cancel_token = CancellationToken::new();
-    let heartbeat_shutdown_token = CancellationToken::new();
-    insert_active_manual_transition_job(job_id, scan_cancel_token.clone());
-    let mut run_options = options;
-    let lease_id = record.lease_id;
-    run_options.job_id = Some(job_id);
-    run_options.cancel_token = Some(scan_cancel_token.clone());
-    run_options.cancel_check = Some(manual_transition_durable_cancel_check(store.clone(), job_id));
-    run_options.progress_sink = Some(manual_transition_progress_sink(store.clone(), job_id, lease_id));
-    let run_store = store.clone();
-    let job_scan_cancel_token = scan_cancel_token.clone();
-    let job_heartbeat_shutdown_token = heartbeat_shutdown_token.clone();
-    spawn_manual_transition_job_heartbeat(store, job_id, lease_id, scan_cancel_token, heartbeat_shutdown_token);
-    tokio::spawn(async move {
-        #[cfg(feature = "e2e-test-hooks")]
-        if std::env::var_os(E2E_MANUAL_TRANSITION_CANCEL_BARRIER_ENV).is_some() {
-            job_scan_cancel_token.cancelled().await;
-        }
-        let result = enqueue_transition_for_existing_objects_scoped(run_store.clone(), &bucket, run_options).await;
-        if let Some(final_record) = finalize_manual_transition_job(run_store.clone(), job_id, lease_id, result).await
-            && final_record.is_terminal()
-        {
-            release_manual_transition_admission(run_store, &final_record);
-            job_scan_cancel_token.cancel();
-            job_heartbeat_shutdown_token.cancel();
-            remove_active_manual_transition_job(job_id);
-        }
-    });
-
-    Ok(StartManualTransitionJobResult::Started(Box::new(record)))
+    .boxed()
 }
 
 pub struct ManualTransitionRunHandler {}
@@ -2410,8 +2437,8 @@ mod tests {
             .expect("production source must precede tests");
         let gate = extract_block_between_markers(
             production,
-            "async fn authorize_recovery_admin_request",
-            "async fn authorize_transition_admin_request",
+            "fn authorize_recovery_admin_request",
+            "fn authorize_transition_admin_request",
         );
         assert!(gate.contains("let credentials = authorize_admin_envelope("));
         assert!(gate.contains("recovery_actor_sha256(&credentials)"));
@@ -3116,7 +3143,7 @@ mod tests {
     #[test]
     fn manual_transition_handler_requires_set_tier_action() {
         let src = include_str!("ilm_transition.rs");
-        let auth_block = extract_block_between_markers(src, "async fn authorize_manual_transition_request", "fn response_state");
+        let auth_block = extract_block_between_markers(src, "fn authorize_manual_transition_request", "fn response_state");
 
         assert!(auth_block.contains("AdminAction::SetTierAction"));
         assert!(!auth_block.contains("AdminAction::ServerInfoAdminAction"));
@@ -3159,7 +3186,7 @@ mod tests {
             .expect("production source must precede tests");
         let wrapper = extract_block_between_markers(
             production,
-            "async fn authorize_transition_admin_request",
+            "fn authorize_transition_admin_request",
             "fn transition_transaction_id_from_params",
         );
 
@@ -3346,12 +3373,9 @@ mod tests {
     #[test]
     fn manual_transition_logs_masked_actor_and_aggregate_counters() {
         let src = include_str!("ilm_transition.rs");
-        let auth_block = extract_block_between_markers(src, "async fn authorize_manual_transition_request", "fn response_state");
-        let log_block = extract_block_between_markers(
-            src,
-            "fn log_manual_transition_completed",
-            "async fn authorize_manual_transition_request",
-        );
+        let auth_block = extract_block_between_markers(src, "fn authorize_manual_transition_request", "fn response_state");
+        let log_block =
+            extract_block_between_markers(src, "fn log_manual_transition_completed", "fn authorize_manual_transition_request");
 
         assert!(auth_block.contains("MaskedAccessKey"));
         assert!(log_block.contains("EVENT_ADMIN_ILM_TRANSITION_STATE"));

@@ -103,11 +103,13 @@ pub(crate) struct LocalTraceCaptureRuntime {
 }
 
 impl LocalTraceCaptureRuntime {
-    pub async fn shutdown(mut self) {
-        self.shutdown.cancel();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
+    pub fn shutdown(mut self) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async move {
+            self.shutdown.cancel();
+            if let Some(task) = self.task.take() {
+                let _ = task.await;
+            }
+        })
     }
 }
 
@@ -351,59 +353,61 @@ pub(crate) fn spawn_local_trace_capture_runtime(
     })
 }
 
-pub(crate) async fn request_local_trace_capture(
-    state_root: &Path,
+pub(crate) fn request_local_trace_capture<'a>(
+    state_root: &'a Path,
     consent_expires_at_unix: i64,
     limits: TraceRecordLimits,
-    cancel: &CancellationToken,
-) -> Result<TraceRecordCapture, LocalTraceCaptureError> {
-    limits.validate()?;
-    let owner = private_state_owner(state_root)?;
-    let socket_path = state_root.join(SOCKET_FILE);
-    socket_identity(&socket_path, owner)?;
-    let stream = UnixStream::connect(&socket_path).await.map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => LocalTraceCaptureError::RuntimeUnavailable,
-        _ => LocalTraceCaptureError::Io(error),
-    })?;
-    if !stream.peer_cred().is_ok_and(|credentials| credentials.uid() == owner) {
-        return Err(LocalTraceCaptureError::StateSecurity);
-    }
-    let (reader, mut writer) = stream.into_split();
-    let request = CaptureRequest::TraceRecord {
-        protocol_version: PROTOCOL_VERSION,
-        consent_expires_at_unix,
-        duration_millis: u64::try_from(limits.duration.as_millis()).map_err(|_| TelemetryProducerError::InvalidDuration)?,
-        max_spans: limits.max_spans,
-    };
-    let mut encoded = serde_json::to_vec(&request).map_err(|_| LocalTraceCaptureError::Protocol)?;
-    encoded.push(b'\n');
-    if encoded.len() > 1_024 {
-        return Err(LocalTraceCaptureError::Protocol);
-    }
-    writer.write_all(&encoded).await.map_err(LocalTraceCaptureError::Io)?;
-
-    let response = async move {
-        let mut bytes = Vec::new();
-        reader
-            .take(MAX_RESPONSE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(LocalTraceCaptureError::Io)?;
-        if bytes.is_empty() || bytes.len() as u64 > MAX_RESPONSE_BYTES {
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<TraceRecordCapture, LocalTraceCaptureError>> {
+    Box::pin(async move {
+        limits.validate()?;
+        let owner = private_state_owner(state_root)?;
+        let socket_path = state_root.join(SOCKET_FILE);
+        socket_identity(&socket_path, owner)?;
+        let stream = UnixStream::connect(&socket_path).await.map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => LocalTraceCaptureError::RuntimeUnavailable,
+            _ => LocalTraceCaptureError::Io(error),
+        })?;
+        if !stream.peer_cred().is_ok_and(|credentials| credentials.uid() == owner) {
+            return Err(LocalTraceCaptureError::StateSecurity);
+        }
+        let (reader, mut writer) = stream.into_split();
+        let request = CaptureRequest::TraceRecord {
+            protocol_version: PROTOCOL_VERSION,
+            consent_expires_at_unix,
+            duration_millis: u64::try_from(limits.duration.as_millis()).map_err(|_| TelemetryProducerError::InvalidDuration)?,
+            max_spans: limits.max_spans,
+        };
+        let mut encoded = serde_json::to_vec(&request).map_err(|_| LocalTraceCaptureError::Protocol)?;
+        encoded.push(b'\n');
+        if encoded.len() > 1_024 {
             return Err(LocalTraceCaptureError::Protocol);
         }
-        serde_json::from_slice::<CaptureResponse>(&bytes).map_err(|_| LocalTraceCaptureError::Protocol)
-    };
-    let response = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(TelemetryProducerError::Cancelled.into()),
-        response = response => response?,
-    };
-    match response {
-        CaptureResponse::Ok { capture } => Ok(capture),
-        CaptureResponse::Error { code } => Err(TelemetryProducerError::from(code).into()),
-        _ => Err(LocalTraceCaptureError::Protocol),
-    }
+        writer.write_all(&encoded).await.map_err(LocalTraceCaptureError::Io)?;
+
+        let response = async move {
+            let mut bytes = Vec::new();
+            reader
+                .take(MAX_RESPONSE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(LocalTraceCaptureError::Io)?;
+            if bytes.is_empty() || bytes.len() as u64 > MAX_RESPONSE_BYTES {
+                return Err(LocalTraceCaptureError::Protocol);
+            }
+            serde_json::from_slice::<CaptureResponse>(&bytes).map_err(|_| LocalTraceCaptureError::Protocol)
+        };
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(TelemetryProducerError::Cancelled.into()),
+            response = response => response?,
+        };
+        match response {
+            CaptureResponse::Ok { capture } => Ok(capture),
+            CaptureResponse::Error { code } => Err(TelemetryProducerError::from(code).into()),
+            _ => Err(LocalTraceCaptureError::Protocol),
+        }
+    })
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -441,451 +445,459 @@ impl From<ProfileError> for RuntimeErrorCode {
     }
 }
 
-pub(crate) async fn request_local_runtime_profile(
-    state_root: &Path,
+pub(crate) fn request_local_runtime_profile<'a>(
+    state_root: &'a Path,
     request: LocalRuntimeProfileRequest,
-    cancel: &CancellationToken,
-) -> Result<SignedProfileExport, LocalTraceCaptureError> {
-    request_local_profile_capture(state_root, request, cancel, false).await
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<SignedProfileExport, LocalTraceCaptureError>> {
+    request_local_profile_capture(state_root, request, cancel, false)
 }
 
-pub(crate) async fn request_local_health(
-    state_root: &Path,
+pub(crate) fn request_local_health<'a>(
+    state_root: &'a Path,
     request: LocalHealthRequest,
-    cancel: &CancellationToken,
-) -> Result<LocalHealthArchive, LocalTraceCaptureError> {
-    if request.capability != super::health::HEALTH_SERVICE_CAPABILITY {
-        return Err(LocalTraceCaptureError::Protocol);
-    }
-    let owner = private_state_owner(state_root)?;
-    let socket_path = state_root.join(SOCKET_FILE);
-    socket_identity(&socket_path, owner)?;
-    let stream = UnixStream::connect(&socket_path).await.map_err(LocalTraceCaptureError::Io)?;
-    if !stream.peer_cred().is_ok_and(|credentials| credentials.uid() == owner) {
-        return Err(LocalTraceCaptureError::StateSecurity);
-    }
-    let artifact_uid = request.artifact_uid.clone();
-    let mut bytes = serde_json::to_vec(&CaptureRequest::Health {
-        protocol_version: PROTOCOL_VERSION,
-        request,
-    })
-    .map_err(|_| LocalTraceCaptureError::Protocol)?;
-    bytes.push(b'\n');
-    if bytes.len() as u64 > MAX_REQUEST_BYTES {
-        return Err(LocalTraceCaptureError::Protocol);
-    }
-    let (reader, mut writer) = stream.into_split();
-    tokio::time::timeout(REQUEST_TIMEOUT, writer.write_all(&bytes))
-        .await
-        .map_err(|_| LocalTraceCaptureError::Protocol)?
-        .map_err(LocalTraceCaptureError::Io)?;
-    let response = async {
-        let mut bytes = Vec::new();
-        reader
-            .take(MAX_RUNTIME_RESPONSE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(LocalTraceCaptureError::Io)?;
-        if bytes.is_empty() || bytes.len() as u64 > MAX_RUNTIME_RESPONSE_BYTES {
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<LocalHealthArchive, LocalTraceCaptureError>> {
+    Box::pin(async move {
+        if request.capability != super::health::HEALTH_SERVICE_CAPABILITY {
             return Err(LocalTraceCaptureError::Protocol);
         }
-        serde_json::from_slice::<CaptureResponse>(&bytes).map_err(|_| LocalTraceCaptureError::Protocol)
-    };
-    let response = tokio::time::timeout(Duration::from_secs(super::health::HEALTH_TIMEOUT_SECONDS + 5), response);
-    tokio::pin!(response);
-    let response = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            writer.shutdown().await.map_err(|_| LocalTraceCaptureError::CancellationUnconfirmed)?;
-            let acknowledged = matches!(tokio::time::timeout(Duration::from_secs(2), &mut response).await,
-                Ok(Ok(Ok(CaptureResponse::HealthError { .. } | CaptureResponse::HealthOk { .. }))));
-            if !acknowledged { return Err(LocalTraceCaptureError::CancellationUnconfirmed); }
-            return Err(LocalTraceCaptureError::Health("CANCELLED".to_owned()));
+        let owner = private_state_owner(state_root)?;
+        let socket_path = state_root.join(SOCKET_FILE);
+        socket_identity(&socket_path, owner)?;
+        let stream = UnixStream::connect(&socket_path).await.map_err(LocalTraceCaptureError::Io)?;
+        if !stream.peer_cred().is_ok_and(|credentials| credentials.uid() == owner) {
+            return Err(LocalTraceCaptureError::StateSecurity);
         }
-        response = &mut response => response.map_err(|_| LocalTraceCaptureError::Protocol)??,
-    };
-    match response {
-        CaptureResponse::HealthOk {
-            archive_base64,
-            archive_sha256,
-            artifact_uid: returned_uid,
-        } => {
-            let archive_bytes = URL_SAFE_NO_PAD
-                .decode_to_vec(&archive_base64)
-                .map_err(|_| LocalTraceCaptureError::Protocol)?;
-            if archive_bytes.is_empty()
-                || archive_bytes.len() as u64 > super::health::MAX_HEALTH_OUTPUT_BYTES
-                || returned_uid != artifact_uid
-                || URL_SAFE_NO_PAD.encode_to_string(&archive_bytes) != archive_base64
-                || hex_simd::encode_to_string(Sha256::digest(&archive_bytes), hex_simd::AsciiCase::Lower) != archive_sha256
-            {
+        let artifact_uid = request.artifact_uid.clone();
+        let mut bytes = serde_json::to_vec(&CaptureRequest::Health {
+            protocol_version: PROTOCOL_VERSION,
+            request,
+        })
+        .map_err(|_| LocalTraceCaptureError::Protocol)?;
+        bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_REQUEST_BYTES {
+            return Err(LocalTraceCaptureError::Protocol);
+        }
+        let (reader, mut writer) = stream.into_split();
+        tokio::time::timeout(REQUEST_TIMEOUT, writer.write_all(&bytes))
+            .await
+            .map_err(|_| LocalTraceCaptureError::Protocol)?
+            .map_err(LocalTraceCaptureError::Io)?;
+        let response = async {
+            let mut bytes = Vec::new();
+            reader
+                .take(MAX_RUNTIME_RESPONSE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(LocalTraceCaptureError::Io)?;
+            if bytes.is_empty() || bytes.len() as u64 > MAX_RUNTIME_RESPONSE_BYTES {
                 return Err(LocalTraceCaptureError::Protocol);
             }
-            Ok(LocalHealthArchive {
-                artifact_uid,
-                archive_bytes,
+            serde_json::from_slice::<CaptureResponse>(&bytes).map_err(|_| LocalTraceCaptureError::Protocol)
+        };
+        let response = tokio::time::timeout(Duration::from_secs(super::health::HEALTH_TIMEOUT_SECONDS + 5), response);
+        tokio::pin!(response);
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                writer.shutdown().await.map_err(|_| LocalTraceCaptureError::CancellationUnconfirmed)?;
+                let acknowledged = matches!(tokio::time::timeout(Duration::from_secs(2), &mut response).await,
+                    Ok(Ok(Ok(CaptureResponse::HealthError { .. } | CaptureResponse::HealthOk { .. }))));
+                if !acknowledged { return Err(LocalTraceCaptureError::CancellationUnconfirmed); }
+                return Err(LocalTraceCaptureError::Health("CANCELLED".to_owned()));
+            }
+            response = &mut response => response.map_err(|_| LocalTraceCaptureError::Protocol)??,
+        };
+        match response {
+            CaptureResponse::HealthOk {
+                archive_base64,
                 archive_sha256,
-            })
+                artifact_uid: returned_uid,
+            } => {
+                let archive_bytes = URL_SAFE_NO_PAD
+                    .decode_to_vec(&archive_base64)
+                    .map_err(|_| LocalTraceCaptureError::Protocol)?;
+                if archive_bytes.is_empty()
+                    || archive_bytes.len() as u64 > super::health::MAX_HEALTH_OUTPUT_BYTES
+                    || returned_uid != artifact_uid
+                    || URL_SAFE_NO_PAD.encode_to_string(&archive_bytes) != archive_base64
+                    || hex_simd::encode_to_string(Sha256::digest(&archive_bytes), hex_simd::AsciiCase::Lower) != archive_sha256
+                {
+                    return Err(LocalTraceCaptureError::Protocol);
+                }
+                Ok(LocalHealthArchive {
+                    artifact_uid,
+                    archive_bytes,
+                    archive_sha256,
+                })
+            }
+            CaptureResponse::HealthError { code } => Err(LocalTraceCaptureError::Health(format!("{code:?}"))),
+            _ => Err(LocalTraceCaptureError::Protocol),
         }
-        CaptureResponse::HealthError { code } => Err(LocalTraceCaptureError::Health(format!("{code:?}"))),
-        _ => Err(LocalTraceCaptureError::Protocol),
-    }
+    })
 }
 
-pub(crate) async fn request_local_network(
-    state_root: &Path,
+pub(crate) fn request_local_network<'a>(
+    state_root: &'a Path,
     request: LocalNetworkRequest,
-    cancel: &CancellationToken,
-) -> Result<LocalNetworkArchive, LocalTraceCaptureError> {
-    let owner = private_state_owner(state_root)?;
-    let socket_path = state_root.join(SOCKET_FILE);
-    socket_identity(&socket_path, owner)?;
-    let stream = UnixStream::connect(&socket_path).await.map_err(LocalTraceCaptureError::Io)?;
-    if !stream.peer_cred().is_ok_and(|credentials| credentials.uid() == owner) {
-        return Err(LocalTraceCaptureError::StateSecurity);
-    }
-    let artifact_uid = request.artifact_uid.clone();
-    let mut bytes = serde_json::to_vec(&CaptureRequest::NetworkPerformance {
-        protocol_version: PROTOCOL_VERSION,
-        request,
-    })
-    .map_err(|_| LocalTraceCaptureError::Protocol)?;
-    bytes.push(b'\n');
-    if bytes.len() as u64 > MAX_REQUEST_BYTES {
-        return Err(LocalTraceCaptureError::Protocol);
-    }
-    let (reader, mut writer) = stream.into_split();
-    tokio::time::timeout(REQUEST_TIMEOUT, writer.write_all(&bytes))
-        .await
-        .map_err(|_| LocalTraceCaptureError::Protocol)?
-        .map_err(LocalTraceCaptureError::Io)?;
-    let response = async {
-        let mut bytes = Vec::new();
-        reader
-            .take(MAX_RUNTIME_RESPONSE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(LocalTraceCaptureError::Io)?;
-        if bytes.is_empty() || bytes.len() as u64 > MAX_RUNTIME_RESPONSE_BYTES {
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<LocalNetworkArchive, LocalTraceCaptureError>> {
+    Box::pin(async move {
+        let owner = private_state_owner(state_root)?;
+        let socket_path = state_root.join(SOCKET_FILE);
+        socket_identity(&socket_path, owner)?;
+        let stream = UnixStream::connect(&socket_path).await.map_err(LocalTraceCaptureError::Io)?;
+        if !stream.peer_cred().is_ok_and(|credentials| credentials.uid() == owner) {
+            return Err(LocalTraceCaptureError::StateSecurity);
+        }
+        let artifact_uid = request.artifact_uid.clone();
+        let mut bytes = serde_json::to_vec(&CaptureRequest::NetworkPerformance {
+            protocol_version: PROTOCOL_VERSION,
+            request,
+        })
+        .map_err(|_| LocalTraceCaptureError::Protocol)?;
+        bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_REQUEST_BYTES {
             return Err(LocalTraceCaptureError::Protocol);
         }
-        serde_json::from_slice::<CaptureResponse>(&bytes).map_err(|_| LocalTraceCaptureError::Protocol)
-    };
-    let response = tokio::time::timeout(super::perf_network::MAX_NETWORK_DURATION + Duration::from_secs(5), response);
-    tokio::pin!(response);
-    let response = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            writer.shutdown().await.map_err(|_| LocalTraceCaptureError::CancellationUnconfirmed)?;
-            let acknowledged = matches!(tokio::time::timeout(Duration::from_secs(2), &mut response).await,
-                Ok(Ok(Ok(CaptureResponse::NetworkError { .. } | CaptureResponse::NetworkOk { .. }))));
-            if !acknowledged { return Err(LocalTraceCaptureError::CancellationUnconfirmed); }
-            return Err(LocalTraceCaptureError::Network("CANCELLED".to_owned()));
-        }
-        response = &mut response => response.map_err(|_| LocalTraceCaptureError::Protocol)??,
-    };
-    match response {
-        CaptureResponse::NetworkOk {
-            archive_base64,
-            archive_sha256,
-            artifact_uid: returned_uid,
-        } => {
-            let archive_bytes = URL_SAFE_NO_PAD
-                .decode_to_vec(&archive_base64)
-                .map_err(|_| LocalTraceCaptureError::Protocol)?;
-            if archive_bytes.is_empty()
-                || archive_bytes.len() > super::perf_network::MAX_ARCHIVE_BYTES
-                || returned_uid != artifact_uid
-                || URL_SAFE_NO_PAD.encode_to_string(&archive_bytes) != archive_base64
-                || hex_simd::encode_to_string(Sha256::digest(&archive_bytes), hex_simd::AsciiCase::Lower) != archive_sha256
-            {
+        let (reader, mut writer) = stream.into_split();
+        tokio::time::timeout(REQUEST_TIMEOUT, writer.write_all(&bytes))
+            .await
+            .map_err(|_| LocalTraceCaptureError::Protocol)?
+            .map_err(LocalTraceCaptureError::Io)?;
+        let response = async {
+            let mut bytes = Vec::new();
+            reader
+                .take(MAX_RUNTIME_RESPONSE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(LocalTraceCaptureError::Io)?;
+            if bytes.is_empty() || bytes.len() as u64 > MAX_RUNTIME_RESPONSE_BYTES {
                 return Err(LocalTraceCaptureError::Protocol);
             }
-            Ok(LocalNetworkArchive {
-                artifact_uid,
-                archive_bytes,
+            serde_json::from_slice::<CaptureResponse>(&bytes).map_err(|_| LocalTraceCaptureError::Protocol)
+        };
+        let response = tokio::time::timeout(super::perf_network::MAX_NETWORK_DURATION + Duration::from_secs(5), response);
+        tokio::pin!(response);
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                writer.shutdown().await.map_err(|_| LocalTraceCaptureError::CancellationUnconfirmed)?;
+                let acknowledged = matches!(tokio::time::timeout(Duration::from_secs(2), &mut response).await,
+                    Ok(Ok(Ok(CaptureResponse::NetworkError { .. } | CaptureResponse::NetworkOk { .. }))));
+                if !acknowledged { return Err(LocalTraceCaptureError::CancellationUnconfirmed); }
+                return Err(LocalTraceCaptureError::Network("CANCELLED".to_owned()));
+            }
+            response = &mut response => response.map_err(|_| LocalTraceCaptureError::Protocol)??,
+        };
+        match response {
+            CaptureResponse::NetworkOk {
+                archive_base64,
                 archive_sha256,
-            })
+                artifact_uid: returned_uid,
+            } => {
+                let archive_bytes = URL_SAFE_NO_PAD
+                    .decode_to_vec(&archive_base64)
+                    .map_err(|_| LocalTraceCaptureError::Protocol)?;
+                if archive_bytes.is_empty()
+                    || archive_bytes.len() > super::perf_network::MAX_ARCHIVE_BYTES
+                    || returned_uid != artifact_uid
+                    || URL_SAFE_NO_PAD.encode_to_string(&archive_bytes) != archive_base64
+                    || hex_simd::encode_to_string(Sha256::digest(&archive_bytes), hex_simd::AsciiCase::Lower) != archive_sha256
+                {
+                    return Err(LocalTraceCaptureError::Protocol);
+                }
+                Ok(LocalNetworkArchive {
+                    artifact_uid,
+                    archive_bytes,
+                    archive_sha256,
+                })
+            }
+            CaptureResponse::NetworkError { code } => Err(LocalTraceCaptureError::Network(format!("{code:?}"))),
+            _ => Err(LocalTraceCaptureError::Protocol),
         }
-        CaptureResponse::NetworkError { code } => Err(LocalTraceCaptureError::Network(format!("{code:?}"))),
-        _ => Err(LocalTraceCaptureError::Protocol),
-    }
+    })
 }
 
-pub(crate) async fn request_local_native_threads_profile(
-    state_root: &Path,
+pub(crate) fn request_local_native_threads_profile<'a>(
+    state_root: &'a Path,
     request: LocalRuntimeProfileRequest,
-    cancel: &CancellationToken,
-) -> Result<SignedProfileExport, LocalTraceCaptureError> {
-    request_local_profile_capture(state_root, request, cancel, true).await
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<SignedProfileExport, LocalTraceCaptureError>> {
+    request_local_profile_capture(state_root, request, cancel, true)
 }
 
-async fn request_local_profile_capture(
-    state_root: &Path,
+fn request_local_profile_capture<'a>(
+    state_root: &'a Path,
     request: LocalRuntimeProfileRequest,
-    cancel: &CancellationToken,
+    cancel: &'a CancellationToken,
     native_threads: bool,
-) -> Result<SignedProfileExport, LocalTraceCaptureError> {
-    let tool = match request.capability.as_str() {
-        super::profile_cpu::THREAD_PROFILE_CAPABILITY => ProfileTool::Threads,
-        super::profile_cpu::MEMORY_PROFILE_CAPABILITY if !native_threads => ProfileTool::Memory,
-        super::profile_cpu::CPU_PROFILE_CAPABILITY if !native_threads => ProfileTool::Cpu,
-        _ => return Err(LocalTraceCaptureError::Protocol),
-    };
-    let owner = private_state_owner(state_root)?;
-    let socket_path = state_root.join(SOCKET_FILE);
-    socket_identity(&socket_path, owner)?;
-    let stream = UnixStream::connect(&socket_path).await.map_err(LocalTraceCaptureError::Io)?;
-    if !stream.peer_cred().is_ok_and(|credentials| credentials.uid() == owner) {
-        return Err(LocalTraceCaptureError::StateSecurity);
-    }
-    let artifact_uid = request.artifact_uid.clone();
-    let message = if native_threads {
-        CaptureRequest::NativeThreadsProfile {
-            protocol_version: PROTOCOL_VERSION,
-            request,
+) -> futures::future::BoxFuture<'a, Result<SignedProfileExport, LocalTraceCaptureError>> {
+    Box::pin(async move {
+        let tool = match request.capability.as_str() {
+            super::profile_cpu::THREAD_PROFILE_CAPABILITY => ProfileTool::Threads,
+            super::profile_cpu::MEMORY_PROFILE_CAPABILITY if !native_threads => ProfileTool::Memory,
+            super::profile_cpu::CPU_PROFILE_CAPABILITY if !native_threads => ProfileTool::Cpu,
+            _ => return Err(LocalTraceCaptureError::Protocol),
+        };
+        let owner = private_state_owner(state_root)?;
+        let socket_path = state_root.join(SOCKET_FILE);
+        socket_identity(&socket_path, owner)?;
+        let stream = UnixStream::connect(&socket_path).await.map_err(LocalTraceCaptureError::Io)?;
+        if !stream.peer_cred().is_ok_and(|credentials| credentials.uid() == owner) {
+            return Err(LocalTraceCaptureError::StateSecurity);
         }
-    } else {
-        CaptureRequest::RuntimeProfile {
-            protocol_version: PROTOCOL_VERSION,
-            request,
-        }
-    };
-    let mut bytes = serde_json::to_vec(&message).map_err(|_| LocalTraceCaptureError::Protocol)?;
-    bytes.push(b'\n');
-    if bytes.len() as u64 > MAX_REQUEST_BYTES {
-        return Err(LocalTraceCaptureError::Protocol);
-    }
-    let (reader, mut writer) = stream.into_split();
-    tokio::time::timeout(REQUEST_TIMEOUT, writer.write_all(&bytes))
-        .await
-        .map_err(|_| LocalTraceCaptureError::Protocol)?
-        .map_err(LocalTraceCaptureError::Io)?;
-    // Keep the write half open: EOF is the server's cancellation signal.
-    let response = async {
-        let mut bytes = Vec::new();
-        reader
-            .take(MAX_RUNTIME_RESPONSE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(LocalTraceCaptureError::Io)?;
-        if bytes.is_empty() || bytes.len() as u64 > MAX_RUNTIME_RESPONSE_BYTES {
+        let artifact_uid = request.artifact_uid.clone();
+        let message = if native_threads {
+            CaptureRequest::NativeThreadsProfile {
+                protocol_version: PROTOCOL_VERSION,
+                request,
+            }
+        } else {
+            CaptureRequest::RuntimeProfile {
+                protocol_version: PROTOCOL_VERSION,
+                request,
+            }
+        };
+        let mut bytes = serde_json::to_vec(&message).map_err(|_| LocalTraceCaptureError::Protocol)?;
+        bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_REQUEST_BYTES {
             return Err(LocalTraceCaptureError::Protocol);
         }
-        serde_json::from_slice::<CaptureResponse>(&bytes).map_err(|_| LocalTraceCaptureError::Protocol)
-    };
-    let response = tokio::time::timeout(MAX_PROFILE_DURATION + Duration::from_secs(5), response);
-    tokio::pin!(response);
-    let response = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            writer.shutdown().await.map_err(|_| LocalTraceCaptureError::CancellationUnconfirmed)?;
-            // The service closes the response only after the blocking collector has joined.
-            let acknowledged = matches!(tokio::time::timeout(Duration::from_secs(2), &mut response).await,
-                Ok(Ok(Ok(CaptureResponse::RuntimeError { .. } | CaptureResponse::RuntimeOk { .. }))));
-            if !acknowledged { return Err(LocalTraceCaptureError::CancellationUnconfirmed); }
-            return Err(LocalTraceCaptureError::RuntimeProfile("CANCELLED".to_owned()));
-        }
-        response = &mut response => response.map_err(|_| LocalTraceCaptureError::Protocol)??,
-    };
-    match response {
-        CaptureResponse::RuntimeOk {
-            archive_base64,
-            archive_sha256,
-            artifact_uid: returned_uid,
-            outcome,
-            reason_code,
-        } => {
-            let archive_bytes = URL_SAFE_NO_PAD
-                .decode_to_vec(&archive_base64)
-                .map_err(|_| LocalTraceCaptureError::Protocol)?;
-            if archive_bytes.is_empty()
-                || archive_bytes.len() > MAX_ARCHIVE_BYTES
-                || returned_uid != artifact_uid
-                || URL_SAFE_NO_PAD.encode_to_string(&archive_bytes) != archive_base64
-                || hex_simd::encode_to_string(Sha256::digest(&archive_bytes), hex_simd::AsciiCase::Lower) != archive_sha256
-            {
+        let (reader, mut writer) = stream.into_split();
+        tokio::time::timeout(REQUEST_TIMEOUT, writer.write_all(&bytes))
+            .await
+            .map_err(|_| LocalTraceCaptureError::Protocol)?
+            .map_err(LocalTraceCaptureError::Io)?;
+        // Keep the write half open: EOF is the server's cancellation signal.
+        let response = async {
+            let mut bytes = Vec::new();
+            reader
+                .take(MAX_RUNTIME_RESPONSE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(LocalTraceCaptureError::Io)?;
+            if bytes.is_empty() || bytes.len() as u64 > MAX_RUNTIME_RESPONSE_BYTES {
                 return Err(LocalTraceCaptureError::Protocol);
             }
-            Ok(SignedProfileExport {
-                artifact_uid,
-                tool,
+            serde_json::from_slice::<CaptureResponse>(&bytes).map_err(|_| LocalTraceCaptureError::Protocol)
+        };
+        let response = tokio::time::timeout(MAX_PROFILE_DURATION + Duration::from_secs(5), response);
+        tokio::pin!(response);
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                writer.shutdown().await.map_err(|_| LocalTraceCaptureError::CancellationUnconfirmed)?;
+                // The service closes the response only after the blocking collector has joined.
+                let acknowledged = matches!(tokio::time::timeout(Duration::from_secs(2), &mut response).await,
+                    Ok(Ok(Ok(CaptureResponse::RuntimeError { .. } | CaptureResponse::RuntimeOk { .. }))));
+                if !acknowledged { return Err(LocalTraceCaptureError::CancellationUnconfirmed); }
+                return Err(LocalTraceCaptureError::RuntimeProfile("CANCELLED".to_owned()));
+            }
+            response = &mut response => response.map_err(|_| LocalTraceCaptureError::Protocol)??,
+        };
+        match response {
+            CaptureResponse::RuntimeOk {
+                archive_base64,
+                archive_sha256,
+                artifact_uid: returned_uid,
                 outcome,
                 reason_code,
-                archive_bytes,
-                archive_sha256,
-            })
+            } => {
+                let archive_bytes = URL_SAFE_NO_PAD
+                    .decode_to_vec(&archive_base64)
+                    .map_err(|_| LocalTraceCaptureError::Protocol)?;
+                if archive_bytes.is_empty()
+                    || archive_bytes.len() > MAX_ARCHIVE_BYTES
+                    || returned_uid != artifact_uid
+                    || URL_SAFE_NO_PAD.encode_to_string(&archive_bytes) != archive_base64
+                    || hex_simd::encode_to_string(Sha256::digest(&archive_bytes), hex_simd::AsciiCase::Lower) != archive_sha256
+                {
+                    return Err(LocalTraceCaptureError::Protocol);
+                }
+                Ok(SignedProfileExport {
+                    artifact_uid,
+                    tool,
+                    outcome,
+                    reason_code,
+                    archive_bytes,
+                    archive_sha256,
+                })
+            }
+            CaptureResponse::RuntimeError { code } => Err(LocalTraceCaptureError::RuntimeProfile(format!("{code:?}"))),
+            _ => Err(LocalTraceCaptureError::Protocol),
         }
-        CaptureResponse::RuntimeError { code } => Err(LocalTraceCaptureError::RuntimeProfile(format!("{code:?}"))),
-        _ => Err(LocalTraceCaptureError::Protocol),
-    }
+    })
 }
 
-pub(crate) async fn request_local_top_disk(
-    state_root: &Path,
+pub(crate) fn request_local_top_disk<'a>(
+    state_root: &'a Path,
     request: super::top_disk::LocalTopRequest,
-    cancel: &CancellationToken,
-) -> Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError> {
-    request_local_top_capture(state_root, request, cancel, LocalTopKind::Disk).await
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError>> {
+    request_local_top_capture(state_root, request, cancel, LocalTopKind::Disk)
 }
 
-pub(crate) async fn request_local_top_locks(
-    state_root: &Path,
+pub(crate) fn request_local_top_locks<'a>(
+    state_root: &'a Path,
     request: super::top_disk::LocalTopRequest,
-    cancel: &CancellationToken,
-) -> Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError> {
-    request_local_top_capture(state_root, request, cancel, LocalTopKind::Locks).await
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError>> {
+    request_local_top_capture(state_root, request, cancel, LocalTopKind::Locks)
 }
 
-pub(crate) async fn request_local_top_api(
-    state_root: &Path,
+pub(crate) fn request_local_top_api<'a>(
+    state_root: &'a Path,
     request: super::top_disk::LocalTopRequest,
-    cancel: &CancellationToken,
-) -> Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError> {
-    request_local_top_capture(state_root, request, cancel, LocalTopKind::Api).await
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError>> {
+    request_local_top_capture(state_root, request, cancel, LocalTopKind::Api)
 }
 
-pub(crate) async fn request_local_top_rpc(
-    state_root: &Path,
+pub(crate) fn request_local_top_rpc<'a>(
+    state_root: &'a Path,
     request: super::top_disk::LocalTopRequest,
-    cancel: &CancellationToken,
-) -> Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError> {
-    request_local_top_capture(state_root, request, cancel, LocalTopKind::Rpc).await
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError>> {
+    request_local_top_capture(state_root, request, cancel, LocalTopKind::Rpc)
 }
 
-async fn request_local_top_capture(
-    state_root: &Path,
+fn request_local_top_capture<'a>(
+    state_root: &'a Path,
     request: super::top_disk::LocalTopRequest,
-    cancel: &CancellationToken,
+    cancel: &'a CancellationToken,
     kind: LocalTopKind,
-) -> Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError> {
-    let owner = private_state_owner(state_root)?;
-    let socket_path = state_root.join(SOCKET_FILE);
-    socket_identity(&socket_path, owner)?;
-    let stream = UnixStream::connect(&socket_path).await.map_err(LocalTraceCaptureError::Io)?;
-    if !stream.peer_cred().is_ok_and(|credentials| credentials.uid() == owner) {
-        return Err(LocalTraceCaptureError::StateSecurity);
-    }
-    let artifact_uid = request.artifact_uid.clone();
-    let message = match kind {
-        LocalTopKind::Disk => CaptureRequest::TopDisk {
-            protocol_version: PROTOCOL_VERSION,
-            request,
-        },
-        LocalTopKind::Locks => CaptureRequest::TopLocks {
-            protocol_version: PROTOCOL_VERSION,
-            request,
-        },
-        LocalTopKind::Api => CaptureRequest::TopApi {
-            protocol_version: PROTOCOL_VERSION,
-            request,
-        },
-        LocalTopKind::Rpc => CaptureRequest::TopRpc {
-            protocol_version: PROTOCOL_VERSION,
-            request,
-        },
-    };
-    let mut bytes = serde_json::to_vec(&message).map_err(|_| LocalTraceCaptureError::Protocol)?;
-    bytes.push(b'\n');
-    if bytes.len() as u64 > MAX_REQUEST_BYTES {
-        return Err(LocalTraceCaptureError::Protocol);
-    }
-    let (reader, mut writer) = stream.into_split();
-    tokio::time::timeout(REQUEST_TIMEOUT, writer.write_all(&bytes))
-        .await
-        .map_err(|_| LocalTraceCaptureError::Protocol)?
-        .map_err(LocalTraceCaptureError::Io)?;
-    // Keep the write half open: EOF is the server's cancellation signal.
-    let response = async {
-        let mut bytes = Vec::new();
-        reader
-            .take(MAX_RUNTIME_RESPONSE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(LocalTraceCaptureError::Io)?;
-        if bytes.is_empty() || bytes.len() as u64 > MAX_RUNTIME_RESPONSE_BYTES {
+) -> futures::future::BoxFuture<'a, Result<super::top_disk::LocalTopArchive, LocalTraceCaptureError>> {
+    Box::pin(async move {
+        let owner = private_state_owner(state_root)?;
+        let socket_path = state_root.join(SOCKET_FILE);
+        socket_identity(&socket_path, owner)?;
+        let stream = UnixStream::connect(&socket_path).await.map_err(LocalTraceCaptureError::Io)?;
+        if !stream.peer_cred().is_ok_and(|credentials| credentials.uid() == owner) {
+            return Err(LocalTraceCaptureError::StateSecurity);
+        }
+        let artifact_uid = request.artifact_uid.clone();
+        let message = match kind {
+            LocalTopKind::Disk => CaptureRequest::TopDisk {
+                protocol_version: PROTOCOL_VERSION,
+                request,
+            },
+            LocalTopKind::Locks => CaptureRequest::TopLocks {
+                protocol_version: PROTOCOL_VERSION,
+                request,
+            },
+            LocalTopKind::Api => CaptureRequest::TopApi {
+                protocol_version: PROTOCOL_VERSION,
+                request,
+            },
+            LocalTopKind::Rpc => CaptureRequest::TopRpc {
+                protocol_version: PROTOCOL_VERSION,
+                request,
+            },
+        };
+        let mut bytes = serde_json::to_vec(&message).map_err(|_| LocalTraceCaptureError::Protocol)?;
+        bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_REQUEST_BYTES {
             return Err(LocalTraceCaptureError::Protocol);
         }
-        serde_json::from_slice::<CaptureResponse>(&bytes).map_err(|_| LocalTraceCaptureError::Protocol)
-    };
-    let response = tokio::time::timeout(MAX_PROFILE_DURATION + Duration::from_secs(5), response);
-    tokio::pin!(response);
-    let response = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            writer.shutdown().await.map_err(|_| LocalTraceCaptureError::CancellationUnconfirmed)?;
-            // The service closes the response only after the blocking collector has joined.
-            let acknowledged = match tokio::time::timeout(Duration::from_secs(2), &mut response).await {
-                Ok(Ok(Ok(CaptureResponse::TopDiskError { .. } | CaptureResponse::TopDiskOk { .. }))) => kind == LocalTopKind::Disk,
-                Ok(Ok(Ok(CaptureResponse::TopLocksError { .. } | CaptureResponse::TopLocksOk { .. }))) => kind == LocalTopKind::Locks,
-                Ok(Ok(Ok(CaptureResponse::TopApiError { .. } | CaptureResponse::TopApiOk { .. }))) => kind == LocalTopKind::Api,
-                Ok(Ok(Ok(CaptureResponse::TopRpcError { .. } | CaptureResponse::TopRpcOk { .. }))) => kind == LocalTopKind::Rpc,
-                _ => false,
-            };
-            if !acknowledged { return Err(LocalTraceCaptureError::CancellationUnconfirmed); }
-            return Err(LocalTraceCaptureError::Top("CANCELLED".to_owned()));
-        }
-        response = &mut response => response.map_err(|_| LocalTraceCaptureError::Protocol)??,
-    };
-    match (kind, response) {
-        (
-            LocalTopKind::Disk,
-            CaptureResponse::TopDiskOk {
-                archive_base64,
-                archive_sha256,
-                artifact_uid: returned_uid,
-            },
-        )
-        | (
-            LocalTopKind::Locks,
-            CaptureResponse::TopLocksOk {
-                archive_base64,
-                archive_sha256,
-                artifact_uid: returned_uid,
-            },
-        )
-        | (
-            LocalTopKind::Api,
-            CaptureResponse::TopApiOk {
-                archive_base64,
-                archive_sha256,
-                artifact_uid: returned_uid,
-            },
-        )
-        | (
-            LocalTopKind::Rpc,
-            CaptureResponse::TopRpcOk {
-                archive_base64,
-                archive_sha256,
-                artifact_uid: returned_uid,
-            },
-        ) => {
-            let archive_bytes = URL_SAFE_NO_PAD
-                .decode_to_vec(&archive_base64)
-                .map_err(|_| LocalTraceCaptureError::Protocol)?;
-            if archive_bytes.is_empty()
-                || archive_bytes.len() > super::top_api::MAX_ARCHIVE_BYTES
-                || returned_uid != artifact_uid
-                || URL_SAFE_NO_PAD.encode_to_string(&archive_bytes) != archive_base64
-                || hex_simd::encode_to_string(Sha256::digest(&archive_bytes), hex_simd::AsciiCase::Lower) != archive_sha256
-            {
+        let (reader, mut writer) = stream.into_split();
+        tokio::time::timeout(REQUEST_TIMEOUT, writer.write_all(&bytes))
+            .await
+            .map_err(|_| LocalTraceCaptureError::Protocol)?
+            .map_err(LocalTraceCaptureError::Io)?;
+        // Keep the write half open: EOF is the server's cancellation signal.
+        let response = async {
+            let mut bytes = Vec::new();
+            reader
+                .take(MAX_RUNTIME_RESPONSE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(LocalTraceCaptureError::Io)?;
+            if bytes.is_empty() || bytes.len() as u64 > MAX_RUNTIME_RESPONSE_BYTES {
                 return Err(LocalTraceCaptureError::Protocol);
             }
-            Ok(super::top_disk::LocalTopArchive {
-                artifact_uid,
-                archive_bytes,
-                archive_sha256,
-            })
+            serde_json::from_slice::<CaptureResponse>(&bytes).map_err(|_| LocalTraceCaptureError::Protocol)
+        };
+        let response = tokio::time::timeout(MAX_PROFILE_DURATION + Duration::from_secs(5), response);
+        tokio::pin!(response);
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                writer.shutdown().await.map_err(|_| LocalTraceCaptureError::CancellationUnconfirmed)?;
+                // The service closes the response only after the blocking collector has joined.
+                let acknowledged = match tokio::time::timeout(Duration::from_secs(2), &mut response).await {
+                    Ok(Ok(Ok(CaptureResponse::TopDiskError { .. } | CaptureResponse::TopDiskOk { .. }))) => kind == LocalTopKind::Disk,
+                    Ok(Ok(Ok(CaptureResponse::TopLocksError { .. } | CaptureResponse::TopLocksOk { .. }))) => kind == LocalTopKind::Locks,
+                    Ok(Ok(Ok(CaptureResponse::TopApiError { .. } | CaptureResponse::TopApiOk { .. }))) => kind == LocalTopKind::Api,
+                    Ok(Ok(Ok(CaptureResponse::TopRpcError { .. } | CaptureResponse::TopRpcOk { .. }))) => kind == LocalTopKind::Rpc,
+                    _ => false,
+                };
+                if !acknowledged { return Err(LocalTraceCaptureError::CancellationUnconfirmed); }
+                return Err(LocalTraceCaptureError::Top("CANCELLED".to_owned()));
+            }
+            response = &mut response => response.map_err(|_| LocalTraceCaptureError::Protocol)??,
+        };
+        match (kind, response) {
+            (
+                LocalTopKind::Disk,
+                CaptureResponse::TopDiskOk {
+                    archive_base64,
+                    archive_sha256,
+                    artifact_uid: returned_uid,
+                },
+            )
+            | (
+                LocalTopKind::Locks,
+                CaptureResponse::TopLocksOk {
+                    archive_base64,
+                    archive_sha256,
+                    artifact_uid: returned_uid,
+                },
+            )
+            | (
+                LocalTopKind::Api,
+                CaptureResponse::TopApiOk {
+                    archive_base64,
+                    archive_sha256,
+                    artifact_uid: returned_uid,
+                },
+            )
+            | (
+                LocalTopKind::Rpc,
+                CaptureResponse::TopRpcOk {
+                    archive_base64,
+                    archive_sha256,
+                    artifact_uid: returned_uid,
+                },
+            ) => {
+                let archive_bytes = URL_SAFE_NO_PAD
+                    .decode_to_vec(&archive_base64)
+                    .map_err(|_| LocalTraceCaptureError::Protocol)?;
+                if archive_bytes.is_empty()
+                    || archive_bytes.len() > super::top_api::MAX_ARCHIVE_BYTES
+                    || returned_uid != artifact_uid
+                    || URL_SAFE_NO_PAD.encode_to_string(&archive_bytes) != archive_base64
+                    || hex_simd::encode_to_string(Sha256::digest(&archive_bytes), hex_simd::AsciiCase::Lower) != archive_sha256
+                {
+                    return Err(LocalTraceCaptureError::Protocol);
+                }
+                Ok(super::top_disk::LocalTopArchive {
+                    artifact_uid,
+                    archive_bytes,
+                    archive_sha256,
+                })
+            }
+            (LocalTopKind::Disk, CaptureResponse::TopDiskError { code })
+            | (LocalTopKind::Locks, CaptureResponse::TopLocksError { code })
+            | (LocalTopKind::Api, CaptureResponse::TopApiError { code })
+            | (LocalTopKind::Rpc, CaptureResponse::TopRpcError { code }) => Err(LocalTraceCaptureError::Top(format!("{code:?}"))),
+            _ => Err(LocalTraceCaptureError::Protocol),
         }
-        (LocalTopKind::Disk, CaptureResponse::TopDiskError { code })
-        | (LocalTopKind::Locks, CaptureResponse::TopLocksError { code })
-        | (LocalTopKind::Api, CaptureResponse::TopApiError { code })
-        | (LocalTopKind::Rpc, CaptureResponse::TopRpcError { code }) => Err(LocalTraceCaptureError::Top(format!("{code:?}"))),
-        _ => Err(LocalTraceCaptureError::Protocol),
-    }
+    })
 }
 
-async fn handle_runtime_profile(
+fn handle_runtime_profile(
     mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     mut writer: tokio::net::unix::OwnedWriteHalf,
     state_root: &Path,
@@ -893,95 +905,99 @@ async fn handle_runtime_profile(
     request: LocalRuntimeProfileRequest,
     shutdown: CancellationToken,
     native_threads: bool,
-) {
-    let cancel = shutdown.child_token();
-    let capture = async {
-        if native_threads {
-            capture_local_native_threads_profile(state_root, protocol_version, request, &cancel).await
-        } else {
-            capture_local_runtime_profile(state_root, protocol_version, request, &cancel).await
+) -> futures::future::BoxFuture<'_, ()> {
+    Box::pin(async move {
+        let cancel = shutdown.child_token();
+        let capture = async {
+            if native_threads {
+                capture_local_native_threads_profile(state_root, protocol_version, request, &cancel).await
+            } else {
+                capture_local_runtime_profile(state_root, protocol_version, request, &cancel).await
+            }
+        };
+        tokio::pin!(capture);
+        let mut unexpected = [0_u8; 1];
+        let result = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => { cancel.cancel(); let _ = capture.await; return; }
+            _ = reader.read(&mut unexpected) => { cancel.cancel(); let _ = capture.await; Err(RuntimeErrorCode::Cancelled) }
+            result = &mut capture => result,
+        };
+        let response = match result {
+            Ok(export) => CaptureResponse::RuntimeOk {
+                archive_base64: URL_SAFE_NO_PAD.encode_to_string(&export.archive_bytes),
+                archive_sha256: export.archive_sha256,
+                artifact_uid: export.artifact_uid,
+                outcome: export.outcome,
+                reason_code: export.reason_code,
+            },
+            Err(code) => CaptureResponse::RuntimeError { code },
+        };
+        if let Ok(bytes) = serde_json::to_vec(&response)
+            && bytes.len() as u64 <= MAX_RUNTIME_RESPONSE_BYTES
+        {
+            let _ = tokio::time::timeout(REQUEST_TIMEOUT, async {
+                writer.write_all(&bytes).await?;
+                writer.shutdown().await
+            })
+            .await;
         }
-    };
-    tokio::pin!(capture);
-    let mut unexpected = [0_u8; 1];
-    let result = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => { cancel.cancel(); let _ = capture.await; return; }
-        _ = reader.read(&mut unexpected) => { cancel.cancel(); let _ = capture.await; Err(RuntimeErrorCode::Cancelled) }
-        result = &mut capture => result,
-    };
-    let response = match result {
-        Ok(export) => CaptureResponse::RuntimeOk {
-            archive_base64: URL_SAFE_NO_PAD.encode_to_string(&export.archive_bytes),
-            archive_sha256: export.archive_sha256,
-            artifact_uid: export.artifact_uid,
-            outcome: export.outcome,
-            reason_code: export.reason_code,
-        },
-        Err(code) => CaptureResponse::RuntimeError { code },
-    };
-    if let Ok(bytes) = serde_json::to_vec(&response)
-        && bytes.len() as u64 <= MAX_RUNTIME_RESPONSE_BYTES
-    {
-        let _ = tokio::time::timeout(REQUEST_TIMEOUT, async {
-            writer.write_all(&bytes).await?;
-            writer.shutdown().await
-        })
-        .await;
-    }
+    })
 }
 
-async fn handle_health(
+fn handle_health(
     mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     mut writer: tokio::net::unix::OwnedWriteHalf,
     state_root: &Path,
     protocol_version: u16,
     request: LocalHealthRequest,
     shutdown: CancellationToken,
-) {
-    let cancel = shutdown.child_token();
-    let capture = async {
-        match tokio::time::timeout(
-            Duration::from_secs(super::health::HEALTH_TIMEOUT_SECONDS),
-            capture_local_health(state_root, protocol_version, request, &cancel),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                cancel.cancel();
-                Err(RuntimeErrorCode::TimedOut)
+) -> futures::future::BoxFuture<'_, ()> {
+    Box::pin(async move {
+        let cancel = shutdown.child_token();
+        let capture = async {
+            match tokio::time::timeout(
+                Duration::from_secs(super::health::HEALTH_TIMEOUT_SECONDS),
+                capture_local_health(state_root, protocol_version, request, &cancel),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    cancel.cancel();
+                    Err(RuntimeErrorCode::TimedOut)
+                }
             }
+        };
+        tokio::pin!(capture);
+        let mut unexpected = [0_u8; 1];
+        let result = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => { cancel.cancel(); let _ = capture.await; return; }
+            _ = reader.read(&mut unexpected) => { cancel.cancel(); let _ = capture.await; Err(RuntimeErrorCode::Cancelled) }
+            result = &mut capture => result,
+        };
+        let response = match result {
+            Ok(export) => CaptureResponse::HealthOk {
+                archive_base64: URL_SAFE_NO_PAD.encode_to_string(&export.archive_bytes),
+                archive_sha256: export.archive_sha256,
+                artifact_uid: export.artifact_uid,
+            },
+            Err(code) => CaptureResponse::HealthError { code },
+        };
+        if let Ok(bytes) = serde_json::to_vec(&response)
+            && bytes.len() as u64 <= MAX_RUNTIME_RESPONSE_BYTES
+        {
+            let _ = tokio::time::timeout(REQUEST_TIMEOUT, async {
+                writer.write_all(&bytes).await?;
+                writer.shutdown().await
+            })
+            .await;
         }
-    };
-    tokio::pin!(capture);
-    let mut unexpected = [0_u8; 1];
-    let result = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => { cancel.cancel(); let _ = capture.await; return; }
-        _ = reader.read(&mut unexpected) => { cancel.cancel(); let _ = capture.await; Err(RuntimeErrorCode::Cancelled) }
-        result = &mut capture => result,
-    };
-    let response = match result {
-        Ok(export) => CaptureResponse::HealthOk {
-            archive_base64: URL_SAFE_NO_PAD.encode_to_string(&export.archive_bytes),
-            archive_sha256: export.archive_sha256,
-            artifact_uid: export.artifact_uid,
-        },
-        Err(code) => CaptureResponse::HealthError { code },
-    };
-    if let Ok(bytes) = serde_json::to_vec(&response)
-        && bytes.len() as u64 <= MAX_RUNTIME_RESPONSE_BYTES
-    {
-        let _ = tokio::time::timeout(REQUEST_TIMEOUT, async {
-            writer.write_all(&bytes).await?;
-            writer.shutdown().await
-        })
-        .await;
-    }
+    })
 }
 
-async fn handle_top_capture(
+fn handle_top_capture(
     mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     mut writer: tokio::net::unix::OwnedWriteHalf,
     state_root: &Path,
@@ -989,189 +1005,196 @@ async fn handle_top_capture(
     request: super::top_disk::LocalTopRequest,
     shutdown: CancellationToken,
     kind: LocalTopKind,
-) {
-    let cancel = shutdown.child_token();
-    let capture = capture_local_top(state_root, protocol_version, request, &cancel, kind);
-    tokio::pin!(capture);
-    let mut unexpected = [0_u8; 1];
-    let result = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => { cancel.cancel(); let _ = capture.await; return; }
-        _ = reader.read(&mut unexpected) => { cancel.cancel(); let _ = capture.await; Err(RuntimeErrorCode::Cancelled) }
-        result = &mut capture => result,
-    };
-    let response = match (kind, result) {
-        (LocalTopKind::Disk, Ok(export)) => CaptureResponse::TopDiskOk {
-            archive_base64: URL_SAFE_NO_PAD.encode_to_string(&export.archive_bytes),
-            archive_sha256: export.archive_sha256,
-            artifact_uid: export.artifact_uid,
-        },
-        (LocalTopKind::Locks, Ok(export)) => CaptureResponse::TopLocksOk {
-            archive_base64: URL_SAFE_NO_PAD.encode_to_string(&export.archive_bytes),
-            archive_sha256: export.archive_sha256,
-            artifact_uid: export.artifact_uid,
-        },
-        (LocalTopKind::Api, Ok(export)) => CaptureResponse::TopApiOk {
-            archive_base64: URL_SAFE_NO_PAD.encode_to_string(&export.archive_bytes),
-            archive_sha256: export.archive_sha256,
-            artifact_uid: export.artifact_uid,
-        },
-        (LocalTopKind::Rpc, Ok(export)) => CaptureResponse::TopRpcOk {
-            archive_base64: URL_SAFE_NO_PAD.encode_to_string(&export.archive_bytes),
-            archive_sha256: export.archive_sha256,
-            artifact_uid: export.artifact_uid,
-        },
-        (LocalTopKind::Disk, Err(code)) => CaptureResponse::TopDiskError { code },
-        (LocalTopKind::Locks, Err(code)) => CaptureResponse::TopLocksError { code },
-        (LocalTopKind::Api, Err(code)) => CaptureResponse::TopApiError { code },
-        (LocalTopKind::Rpc, Err(code)) => CaptureResponse::TopRpcError { code },
-    };
-    if let Ok(bytes) = serde_json::to_vec(&response)
-        && bytes.len() as u64 <= MAX_RUNTIME_RESPONSE_BYTES
-    {
-        let _ = tokio::time::timeout(REQUEST_TIMEOUT, async {
-            writer.write_all(&bytes).await?;
-            writer.shutdown().await
-        })
-        .await;
-    }
+) -> futures::future::BoxFuture<'_, ()> {
+    Box::pin(async move {
+        let cancel = shutdown.child_token();
+        let capture = capture_local_top(state_root, protocol_version, request, &cancel, kind);
+        tokio::pin!(capture);
+        let mut unexpected = [0_u8; 1];
+        let result = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => { cancel.cancel(); let _ = capture.await; return; }
+            _ = reader.read(&mut unexpected) => { cancel.cancel(); let _ = capture.await; Err(RuntimeErrorCode::Cancelled) }
+            result = &mut capture => result,
+        };
+        let response = match (kind, result) {
+            (LocalTopKind::Disk, Ok(export)) => CaptureResponse::TopDiskOk {
+                archive_base64: URL_SAFE_NO_PAD.encode_to_string(&export.archive_bytes),
+                archive_sha256: export.archive_sha256,
+                artifact_uid: export.artifact_uid,
+            },
+            (LocalTopKind::Locks, Ok(export)) => CaptureResponse::TopLocksOk {
+                archive_base64: URL_SAFE_NO_PAD.encode_to_string(&export.archive_bytes),
+                archive_sha256: export.archive_sha256,
+                artifact_uid: export.artifact_uid,
+            },
+            (LocalTopKind::Api, Ok(export)) => CaptureResponse::TopApiOk {
+                archive_base64: URL_SAFE_NO_PAD.encode_to_string(&export.archive_bytes),
+                archive_sha256: export.archive_sha256,
+                artifact_uid: export.artifact_uid,
+            },
+            (LocalTopKind::Rpc, Ok(export)) => CaptureResponse::TopRpcOk {
+                archive_base64: URL_SAFE_NO_PAD.encode_to_string(&export.archive_bytes),
+                archive_sha256: export.archive_sha256,
+                artifact_uid: export.artifact_uid,
+            },
+            (LocalTopKind::Disk, Err(code)) => CaptureResponse::TopDiskError { code },
+            (LocalTopKind::Locks, Err(code)) => CaptureResponse::TopLocksError { code },
+            (LocalTopKind::Api, Err(code)) => CaptureResponse::TopApiError { code },
+            (LocalTopKind::Rpc, Err(code)) => CaptureResponse::TopRpcError { code },
+        };
+        if let Ok(bytes) = serde_json::to_vec(&response)
+            && bytes.len() as u64 <= MAX_RUNTIME_RESPONSE_BYTES
+        {
+            let _ = tokio::time::timeout(REQUEST_TIMEOUT, async {
+                writer.write_all(&bytes).await?;
+                writer.shutdown().await
+            })
+            .await;
+        }
+    })
 }
 
-async fn handle_network_capture(
+fn handle_network_capture(
     mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     mut writer: tokio::net::unix::OwnedWriteHalf,
     state_root: &Path,
     protocol_version: u16,
     request: LocalNetworkRequest,
     shutdown: CancellationToken,
-) {
-    let cancel = shutdown.child_token();
-    let capture = capture_local_network(state_root, protocol_version, request, &cancel);
-    tokio::pin!(capture);
-    let mut unexpected = [0_u8; 1];
-    let result = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => { cancel.cancel(); let _ = capture.await; return; }
-        _ = reader.read(&mut unexpected) => { cancel.cancel(); let _ = capture.await; Err(RuntimeErrorCode::Cancelled) }
-        result = &mut capture => result,
-    };
-    let response = match result {
-        Ok(export) => CaptureResponse::NetworkOk {
-            archive_base64: URL_SAFE_NO_PAD.encode_to_string(&export.archive_bytes),
-            archive_sha256: export.archive_sha256,
-            artifact_uid: export.artifact_uid,
-        },
-        Err(code) => CaptureResponse::NetworkError { code },
-    };
-    if let Ok(bytes) = serde_json::to_vec(&response)
-        && bytes.len() as u64 <= MAX_RUNTIME_RESPONSE_BYTES
-    {
-        let _ = tokio::time::timeout(REQUEST_TIMEOUT, async {
-            writer.write_all(&bytes).await?;
-            writer.shutdown().await
-        })
-        .await;
-    }
+) -> futures::future::BoxFuture<'_, ()> {
+    Box::pin(async move {
+        let cancel = shutdown.child_token();
+        let capture = capture_local_network(state_root, protocol_version, request, &cancel);
+        tokio::pin!(capture);
+        let mut unexpected = [0_u8; 1];
+        let result = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => { cancel.cancel(); let _ = capture.await; return; }
+            _ = reader.read(&mut unexpected) => { cancel.cancel(); let _ = capture.await; Err(RuntimeErrorCode::Cancelled) }
+            result = &mut capture => result,
+        };
+        let response = match result {
+            Ok(export) => CaptureResponse::NetworkOk {
+                archive_base64: URL_SAFE_NO_PAD.encode_to_string(&export.archive_bytes),
+                archive_sha256: export.archive_sha256,
+                artifact_uid: export.artifact_uid,
+            },
+            Err(code) => CaptureResponse::NetworkError { code },
+        };
+        if let Ok(bytes) = serde_json::to_vec(&response)
+            && bytes.len() as u64 <= MAX_RUNTIME_RESPONSE_BYTES
+        {
+            let _ = tokio::time::timeout(REQUEST_TIMEOUT, async {
+                writer.write_all(&bytes).await?;
+                writer.shutdown().await
+            })
+            .await;
+        }
+    })
 }
 
-async fn capture_local_network(
-    state_root: &Path,
+fn capture_local_network<'a>(
+    state_root: &'a Path,
     protocol_version: u16,
     input: LocalNetworkRequest,
-    cancel: &CancellationToken,
-) -> Result<super::perf_network::SignedNetworkExport, RuntimeErrorCode> {
-    use super::perf_network::{
-        LocalNetworkConsent, MAX_BANDWIDTH_BYTES_PER_SECOND, MAX_NETWORK_DURATION, MAX_TRAFFIC_BYTES, NETWORK_CAPABILITY,
-        NETWORK_SCHEMA_VERSION, NetworkOutcome, NetworkPerformanceRequest, NetworkProvenance, measure_network,
-        runtime_network_peer_aliases, sign_network_export,
-    };
-    use rand::{TryRng as _, rngs::SysRng};
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<super::perf_network::SignedNetworkExport, RuntimeErrorCode>> {
+    Box::pin(async move {
+        use super::perf_network::{
+            LocalNetworkConsent, MAX_BANDWIDTH_BYTES_PER_SECOND, MAX_NETWORK_DURATION, MAX_TRAFFIC_BYTES, NETWORK_CAPABILITY,
+            NETWORK_SCHEMA_VERSION, NetworkOutcome, NetworkPerformanceRequest, NetworkProvenance, measure_network,
+            runtime_network_peer_aliases, sign_network_export,
+        };
+        use rand::{TryRng as _, rngs::SysRng};
 
-    if protocol_version != PROTOCOL_VERSION
-        || input.offline_key_id.len() != 64
-        || !input
-            .offline_key_id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(RuntimeErrorCode::InvalidRequest);
-    }
-    if cancel.is_cancelled() {
-        return Err(RuntimeErrorCode::Cancelled);
-    }
-    if !input.acknowledge_l1 || input.policy_revision == 0 {
-        return Err(RuntimeErrorCode::ConsentRequired);
-    }
-    let now = unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-    if input.consent_expires_at_unix <= now || input.expires_at_unix > input.consent_expires_at_unix {
-        return Err(RuntimeErrorCode::ConsentExpired);
-    }
-    if input.expires_at_unix <= now || input.expires_at_unix.saturating_sub(now) > 2_592_000 {
-        return Err(RuntimeErrorCode::Expired);
-    }
-    if input.duration_millis == 0
-        || input.duration_millis > MAX_NETWORK_DURATION.as_millis() as u64
-        || input.traffic_bytes == 0
-        || input.traffic_bytes > MAX_TRAFFIC_BYTES
-        || input.traffic_bytes > MAX_BANDWIDTH_BYTES_PER_SECOND.saturating_mul(input.duration_millis) / 1_000
-    {
-        return Err(RuntimeErrorCode::LimitExceeded);
-    }
-    if input.duration_millis.div_ceil(1_000) as i64 > input.expires_at_unix.min(input.consent_expires_at_unix).saturating_sub(now)
-    {
-        return Err(RuntimeErrorCode::Expired);
-    }
-    let key = load_offline_key(state_root, &input.offline_key_id)?;
-    let peer_aliases = runtime_network_peer_aliases().ok_or(RuntimeErrorCode::SourceUnavailable)?;
-    let peer_count = u64::try_from(peer_aliases.len()).map_err(|_| RuntimeErrorCode::LimitExceeded)?;
-    let traffic_bytes_per_peer = input
-        .traffic_bytes
-        .checked_div(peer_count)
-        .filter(|bytes| *bytes > 0)
-        .ok_or(RuntimeErrorCode::LimitExceeded)?;
-    let provenance = super::job_delivery::executable_provenance()
-        .await
-        .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-    let mut nonce = [0_u8; 32];
-    SysRng
-        .try_fill_bytes(&mut nonce)
-        .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-    let request = NetworkPerformanceRequest {
-        organization_name: input.organization_name,
-        cluster_name: input.cluster_name,
-        device_name: input.device_name,
-        run_uid: input.run_uid,
-        artifact_uid: input.artifact_uid,
-        schema_version: NETWORK_SCHEMA_VERSION,
-        capability: NETWORK_CAPABILITY.to_owned(),
-        consent: LocalNetworkConsent {
-            consent_uid: input.consent_uid,
-            policy_revision: input.policy_revision,
-            expires_at_unix: input.consent_expires_at_unix,
-            confirmed: input.acknowledge_l1,
-        },
-        produced_at_unix: unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?,
-        expires_at_unix: input.expires_at_unix,
-        nonce,
-        duration: Duration::from_millis(input.duration_millis),
-        peer_aliases,
-        traffic_bytes_per_peer,
-        provenance: NetworkProvenance::new(
-            provenance.source_commit(),
-            provenance.executable_sha256(),
-            provenance.rustfs_version(),
-            provenance.build_features().to_vec(),
-        ),
-    };
-    let measurement = measure_network(&request, cancel).await.map_err(network_error)?;
-    match measurement.result.outcome() {
-        NetworkOutcome::Succeeded | NetworkOutcome::Partial => {
-            sign_network_export(&request, &measurement, &key, cancel).map_err(network_error)
+        if protocol_version != PROTOCOL_VERSION
+            || input.offline_key_id.len() != 64
+            || !input
+                .offline_key_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(RuntimeErrorCode::InvalidRequest);
         }
-        NetworkOutcome::Cancelled => Err(RuntimeErrorCode::Cancelled),
-        NetworkOutcome::Unsupported => Err(RuntimeErrorCode::SourceUnavailable),
-        NetworkOutcome::Failed => Err(RuntimeErrorCode::CollectionFailed),
-    }
+        if cancel.is_cancelled() {
+            return Err(RuntimeErrorCode::Cancelled);
+        }
+        if !input.acknowledge_l1 || input.policy_revision == 0 {
+            return Err(RuntimeErrorCode::ConsentRequired);
+        }
+        let now = unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+        if input.consent_expires_at_unix <= now || input.expires_at_unix > input.consent_expires_at_unix {
+            return Err(RuntimeErrorCode::ConsentExpired);
+        }
+        if input.expires_at_unix <= now || input.expires_at_unix.saturating_sub(now) > 2_592_000 {
+            return Err(RuntimeErrorCode::Expired);
+        }
+        if input.duration_millis == 0
+            || input.duration_millis > MAX_NETWORK_DURATION.as_millis() as u64
+            || input.traffic_bytes == 0
+            || input.traffic_bytes > MAX_TRAFFIC_BYTES
+            || input.traffic_bytes > MAX_BANDWIDTH_BYTES_PER_SECOND.saturating_mul(input.duration_millis) / 1_000
+        {
+            return Err(RuntimeErrorCode::LimitExceeded);
+        }
+        if input.duration_millis.div_ceil(1_000) as i64
+            > input.expires_at_unix.min(input.consent_expires_at_unix).saturating_sub(now)
+        {
+            return Err(RuntimeErrorCode::Expired);
+        }
+        let key = load_offline_key(state_root, &input.offline_key_id)?;
+        let peer_aliases = runtime_network_peer_aliases().ok_or(RuntimeErrorCode::SourceUnavailable)?;
+        let peer_count = u64::try_from(peer_aliases.len()).map_err(|_| RuntimeErrorCode::LimitExceeded)?;
+        let traffic_bytes_per_peer = input
+            .traffic_bytes
+            .checked_div(peer_count)
+            .filter(|bytes| *bytes > 0)
+            .ok_or(RuntimeErrorCode::LimitExceeded)?;
+        let provenance = super::job_delivery::executable_provenance()
+            .await
+            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+        let mut nonce = [0_u8; 32];
+        SysRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+        let request = NetworkPerformanceRequest {
+            organization_name: input.organization_name,
+            cluster_name: input.cluster_name,
+            device_name: input.device_name,
+            run_uid: input.run_uid,
+            artifact_uid: input.artifact_uid,
+            schema_version: NETWORK_SCHEMA_VERSION,
+            capability: NETWORK_CAPABILITY.to_owned(),
+            consent: LocalNetworkConsent {
+                consent_uid: input.consent_uid,
+                policy_revision: input.policy_revision,
+                expires_at_unix: input.consent_expires_at_unix,
+                confirmed: input.acknowledge_l1,
+            },
+            produced_at_unix: unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?,
+            expires_at_unix: input.expires_at_unix,
+            nonce,
+            duration: Duration::from_millis(input.duration_millis),
+            peer_aliases,
+            traffic_bytes_per_peer,
+            provenance: NetworkProvenance::new(
+                provenance.source_commit(),
+                provenance.executable_sha256(),
+                provenance.rustfs_version(),
+                provenance.build_features().to_vec(),
+            ),
+        };
+        let measurement = measure_network(&request, cancel).await.map_err(network_error)?;
+        match measurement.result.outcome() {
+            NetworkOutcome::Succeeded | NetworkOutcome::Partial => {
+                sign_network_export(&request, &measurement, &key, cancel).map_err(network_error)
+            }
+            NetworkOutcome::Cancelled => Err(RuntimeErrorCode::Cancelled),
+            NetworkOutcome::Unsupported => Err(RuntimeErrorCode::SourceUnavailable),
+            NetworkOutcome::Failed => Err(RuntimeErrorCode::CollectionFailed),
+        }
+    })
 }
 
 fn network_error(error: super::perf_network::NetworkPerformanceError) -> RuntimeErrorCode {
@@ -1190,69 +1213,71 @@ fn network_error(error: super::perf_network::NetworkPerformanceError) -> Runtime
     }
 }
 
-async fn capture_local_health(
-    state_root: &Path,
+fn capture_local_health<'a>(
+    state_root: &'a Path,
     protocol_version: u16,
     input: LocalHealthRequest,
-    cancel: &CancellationToken,
-) -> Result<super::health::SignedHealthExport, RuntimeErrorCode> {
-    use super::health::{HEALTH_SERVICE_CAPABILITY, HealthServiceRequest, LocalHealthConsent};
-    use rand::{TryRng as _, rngs::SysRng};
-    if protocol_version != PROTOCOL_VERSION
-        || input.offline_key_id.len() != 64
-        || !input
-            .offline_key_id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        || input.schema_version != 1
-        || input.capability != HEALTH_SERVICE_CAPABILITY
-    {
-        return Err(RuntimeErrorCode::InvalidRequest);
-    }
-    if cancel.is_cancelled() {
-        return Err(RuntimeErrorCode::Cancelled);
-    }
-    if !input.acknowledge_l0 || input.policy_revision == 0 {
-        return Err(RuntimeErrorCode::ConsentRequired);
-    }
-    let now = unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-    if input.consent_expires_at_unix <= now || input.expires_at_unix > input.consent_expires_at_unix {
-        return Err(RuntimeErrorCode::ConsentExpired);
-    }
-    if input.expires_at_unix <= now {
-        return Err(RuntimeErrorCode::Expired);
-    }
-    let key = load_offline_key(state_root, &input.offline_key_id)?;
-    let provenance = super::job_delivery::executable_provenance()
-        .await
-        .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-    let mut nonce = [0_u8; 32];
-    SysRng
-        .try_fill_bytes(&mut nonce)
-        .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-    let request = HealthServiceRequest {
-        organization_name: input.organization_name,
-        cluster_name: input.cluster_name,
-        device_name: input.device_name,
-        run_uid: input.run_uid,
-        artifact_uid: input.artifact_uid,
-        schema_version: input.schema_version,
-        capability: input.capability,
-        consent: LocalHealthConsent {
-            consent_uid: input.consent_uid,
-            policy_revision: input.policy_revision,
-            expires_at_unix: input.consent_expires_at_unix,
-            active: input.acknowledge_l0,
-        },
-        produced_at_unix: unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?,
-        expires_at_unix: input.expires_at_unix,
-        nonce,
-        max_evidence_age_seconds: 300,
-        provenance,
-    };
-    super::health::collect_runtime_health(&request, &key, cancel)
-        .await
-        .map_err(health_error)
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<super::health::SignedHealthExport, RuntimeErrorCode>> {
+    Box::pin(async move {
+        use super::health::{HEALTH_SERVICE_CAPABILITY, HealthServiceRequest, LocalHealthConsent};
+        use rand::{TryRng as _, rngs::SysRng};
+        if protocol_version != PROTOCOL_VERSION
+            || input.offline_key_id.len() != 64
+            || !input
+                .offline_key_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || input.schema_version != 1
+            || input.capability != HEALTH_SERVICE_CAPABILITY
+        {
+            return Err(RuntimeErrorCode::InvalidRequest);
+        }
+        if cancel.is_cancelled() {
+            return Err(RuntimeErrorCode::Cancelled);
+        }
+        if !input.acknowledge_l0 || input.policy_revision == 0 {
+            return Err(RuntimeErrorCode::ConsentRequired);
+        }
+        let now = unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+        if input.consent_expires_at_unix <= now || input.expires_at_unix > input.consent_expires_at_unix {
+            return Err(RuntimeErrorCode::ConsentExpired);
+        }
+        if input.expires_at_unix <= now {
+            return Err(RuntimeErrorCode::Expired);
+        }
+        let key = load_offline_key(state_root, &input.offline_key_id)?;
+        let provenance = super::job_delivery::executable_provenance()
+            .await
+            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+        let mut nonce = [0_u8; 32];
+        SysRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+        let request = HealthServiceRequest {
+            organization_name: input.organization_name,
+            cluster_name: input.cluster_name,
+            device_name: input.device_name,
+            run_uid: input.run_uid,
+            artifact_uid: input.artifact_uid,
+            schema_version: input.schema_version,
+            capability: input.capability,
+            consent: LocalHealthConsent {
+                consent_uid: input.consent_uid,
+                policy_revision: input.policy_revision,
+                expires_at_unix: input.consent_expires_at_unix,
+                active: input.acknowledge_l0,
+            },
+            produced_at_unix: unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?,
+            expires_at_unix: input.expires_at_unix,
+            nonce,
+            max_evidence_age_seconds: 300,
+            provenance,
+        };
+        super::health::collect_runtime_health(&request, &key, cancel)
+            .await
+            .map_err(health_error)
+    })
 }
 
 fn health_error(error: super::health::HealthError) -> RuntimeErrorCode {
@@ -1281,99 +1306,101 @@ async fn capture_local_top_disk(
     capture_local_top(state_root, protocol_version, input, cancel, LocalTopKind::Disk).await
 }
 
-async fn capture_local_top(
-    state_root: &Path,
+fn capture_local_top<'a>(
+    state_root: &'a Path,
     protocol_version: u16,
     input: super::top_disk::LocalTopRequest,
-    cancel: &CancellationToken,
+    cancel: &'a CancellationToken,
     kind: LocalTopKind,
-) -> Result<super::top_api::SignedTopExport, RuntimeErrorCode> {
-    use super::top_api::{LocalTopConsent, TOP_CLASSIFICATION, TopCaptureLimits, TopCaptureRequest, TopCaptureScope};
-    if protocol_version != PROTOCOL_VERSION
-        || input.offline_key_id.len() != 64
-        || !input
-            .offline_key_id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(RuntimeErrorCode::InvalidRequest);
-    }
-    if cancel.is_cancelled() {
-        return Err(RuntimeErrorCode::Cancelled);
-    }
-    // Reject unconsented, expired and unbounded work before reading a key or executable.
-    if !input.acknowledge_l3 || input.policy_revision == 0 {
-        return Err(RuntimeErrorCode::ConsentRequired);
-    }
-    let now = unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-    if input.consent_expires_at_unix <= now {
-        return Err(RuntimeErrorCode::ConsentExpired);
-    }
-    if input.run_expires_at_unix <= now
-        || input.window_millis.div_ceil(1000)
-            > input
-                .run_expires_at_unix
-                .min(input.consent_expires_at_unix)
-                .saturating_sub(now) as u64
-    {
-        return Err(RuntimeErrorCode::Expired);
-    }
-    if input.window_millis == 0
-        || input.window_millis > 30_000
-        || input.export_validity_seconds == 0
-        || input.export_validity_seconds > super::top_api::MAX_TOP_EXPORT_VALIDITY.as_secs()
-    {
-        return Err(RuntimeErrorCode::LimitExceeded);
-    }
-    let key = load_offline_key(state_root, &input.offline_key_id)?;
-    let provenance = super::job_delivery::executable_provenance()
-        .await
-        .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-    let request = TopCaptureRequest {
-        scope: TopCaptureScope {
-            organization_name: input.organization_name,
-            cluster_name: input.cluster_name,
-            device_name: input.device_name,
-            run_uid: input.run_uid,
-            artifact_uid: input.artifact_uid,
-            policy_revision: input.policy_revision,
-            run_expires_at_unix: input.run_expires_at_unix,
-            executable_sha256: provenance.executable_sha256().to_owned(),
-            build_features: provenance.build_features().to_vec(),
-            consent: LocalTopConsent {
-                uid: input.consent_uid,
-                tool_id: kind.tool_id().to_owned(),
-                classification: TOP_CLASSIFICATION.to_owned(),
-                active: input.acknowledge_l3,
-                expires_at_unix: input.consent_expires_at_unix,
+) -> futures::future::BoxFuture<'a, Result<super::top_api::SignedTopExport, RuntimeErrorCode>> {
+    Box::pin(async move {
+        use super::top_api::{LocalTopConsent, TOP_CLASSIFICATION, TopCaptureLimits, TopCaptureRequest, TopCaptureScope};
+        if protocol_version != PROTOCOL_VERSION
+            || input.offline_key_id.len() != 64
+            || !input
+                .offline_key_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(RuntimeErrorCode::InvalidRequest);
+        }
+        if cancel.is_cancelled() {
+            return Err(RuntimeErrorCode::Cancelled);
+        }
+        // Reject unconsented, expired and unbounded work before reading a key or executable.
+        if !input.acknowledge_l3 || input.policy_revision == 0 {
+            return Err(RuntimeErrorCode::ConsentRequired);
+        }
+        let now = unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+        if input.consent_expires_at_unix <= now {
+            return Err(RuntimeErrorCode::ConsentExpired);
+        }
+        if input.run_expires_at_unix <= now
+            || input.window_millis.div_ceil(1000)
+                > input
+                    .run_expires_at_unix
+                    .min(input.consent_expires_at_unix)
+                    .saturating_sub(now) as u64
+        {
+            return Err(RuntimeErrorCode::Expired);
+        }
+        if input.window_millis == 0
+            || input.window_millis > 30_000
+            || input.export_validity_seconds == 0
+            || input.export_validity_seconds > super::top_api::MAX_TOP_EXPORT_VALIDITY.as_secs()
+        {
+            return Err(RuntimeErrorCode::LimitExceeded);
+        }
+        let key = load_offline_key(state_root, &input.offline_key_id)?;
+        let provenance = super::job_delivery::executable_provenance()
+            .await
+            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+        let request = TopCaptureRequest {
+            scope: TopCaptureScope {
+                organization_name: input.organization_name,
+                cluster_name: input.cluster_name,
+                device_name: input.device_name,
+                run_uid: input.run_uid,
+                artifact_uid: input.artifact_uid,
+                policy_revision: input.policy_revision,
+                run_expires_at_unix: input.run_expires_at_unix,
+                executable_sha256: provenance.executable_sha256().to_owned(),
+                build_features: provenance.build_features().to_vec(),
+                consent: LocalTopConsent {
+                    uid: input.consent_uid,
+                    tool_id: kind.tool_id().to_owned(),
+                    classification: TOP_CLASSIFICATION.to_owned(),
+                    active: input.acknowledge_l3,
+                    expires_at_unix: input.consent_expires_at_unix,
+                },
             },
-        },
-        limits: TopCaptureLimits::default(),
-        window: Duration::from_millis(input.window_millis),
-        export_validity: Duration::from_secs(input.export_validity_seconds),
-    };
-    match kind {
-        LocalTopKind::Disk => {
-            let result = super::top_disk::capture_top_disk(&request, cancel).await.map_err(top_error)?;
-            sign_local_top_result(&request, &result, &key, cancel)
+            limits: TopCaptureLimits::default(),
+            window: Duration::from_millis(input.window_millis),
+            export_validity: Duration::from_secs(input.export_validity_seconds),
+        };
+        match kind {
+            LocalTopKind::Disk => {
+                let result = super::top_disk::capture_top_disk(&request, cancel).await.map_err(top_error)?;
+                sign_local_top_result(&request, &result, &key, cancel)
+            }
+            LocalTopKind::Locks => {
+                let result = super::top_locks::capture_top_locks(&request, cancel)
+                    .await
+                    .map_err(top_error)?;
+                sign_local_top_result(&request, &result, &key, cancel)
+            }
+            LocalTopKind::Api => {
+                let result = super::top_api::capture_top_api(&request, super::top_api::TopApiOperation::GetObject, cancel)
+                    .await
+                    .map_err(top_error)?;
+                sign_local_top_result(&request, &result, &key, cancel)
+            }
+            LocalTopKind::Rpc => {
+                let result = super::top_rpc::capture_top_rpc(&request, cancel).await.map_err(top_error)?;
+                sign_local_top_result(&request, &result, &key, cancel)
+            }
         }
-        LocalTopKind::Locks => {
-            let result = super::top_locks::capture_top_locks(&request, cancel)
-                .await
-                .map_err(top_error)?;
-            sign_local_top_result(&request, &result, &key, cancel)
-        }
-        LocalTopKind::Api => {
-            let result = super::top_api::capture_top_api(&request, super::top_api::TopApiOperation::GetObject, cancel)
-                .await
-                .map_err(top_error)?;
-            sign_local_top_result(&request, &result, &key, cancel)
-        }
-        LocalTopKind::Rpc => {
-            let result = super::top_rpc::capture_top_rpc(&request, cancel).await.map_err(top_error)?;
-            sign_local_top_result(&request, &result, &key, cancel)
-        }
-    }
+    })
 }
 
 fn sign_local_top_result<T: Serialize>(
@@ -1464,357 +1491,379 @@ pub(crate) fn load_selected_offline_key(
     load_offline_key(state_root, offline_key_id).map_err(|_| LocalTraceCaptureError::OfflineIdentity)
 }
 
-async fn capture_local_runtime_profile(
-    state_root: &Path,
+fn capture_local_runtime_profile<'a>(
+    state_root: &'a Path,
     protocol_version: u16,
     input: LocalRuntimeProfileRequest,
-    cancel: &CancellationToken,
-) -> Result<SignedProfileExport, RuntimeErrorCode> {
-    use rand::{TryRng as _, rngs::SysRng};
-    if protocol_version != PROTOCOL_VERSION
-        || input.offline_key_id.len() != 64
-        || !input
-            .offline_key_id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(RuntimeErrorCode::InvalidRequest);
-    }
-    if cancel.is_cancelled() {
-        return Err(RuntimeErrorCode::Cancelled);
-    }
-    if !input.acknowledge_l3 || input.policy_revision == 0 {
-        return Err(RuntimeErrorCode::ConsentRequired);
-    }
-    let now = unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-    if input.consent_expires_at_unix <= now || input.expires_at_unix > input.consent_expires_at_unix {
-        return Err(RuntimeErrorCode::ConsentExpired);
-    }
-    if input.expires_at_unix <= now || input.expires_at_unix.saturating_sub(now) > super::profile_cpu::MAX_VALIDITY_SECONDS {
-        return Err(RuntimeErrorCode::Expired);
-    }
-    if input.duration_millis == 0
-        || input.duration_millis > 30_000
-        || input.sample_period_micros == 0
-        || input.sample_period_micros > input.duration_millis * 1_000
-    {
-        return Err(RuntimeErrorCode::LimitExceeded);
-    }
-    let tool = match input.capability.as_str() {
-        super::profile_cpu::THREAD_PROFILE_CAPABILITY => ProfileTool::Threads,
-        super::profile_cpu::MEMORY_PROFILE_CAPABILITY => ProfileTool::Memory,
-        super::profile_cpu::CPU_PROFILE_CAPABILITY => ProfileTool::Cpu,
-        _ => return Err(RuntimeErrorCode::InvalidRequest),
-    };
-    if input.schema_version != 1 {
-        return Err(RuntimeErrorCode::InvalidRequest);
-    }
-    let key = load_offline_key(state_root, &input.offline_key_id)?;
-    let provenance = super::job_delivery::executable_provenance()
-        .await
-        .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-    let mut nonce = [0_u8; 32];
-    SysRng
-        .try_fill_bytes(&mut nonce)
-        .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-    let request = ProfileCaptureRequest {
-        organization_name: input.organization_name,
-        cluster_name: input.cluster_name,
-        device_name: input.device_name,
-        run_uid: input.run_uid,
-        artifact_uid: input.artifact_uid,
-        schema_version: input.schema_version,
-        capability: input.capability,
-        consent: LocalProfileConsent {
-            consent_uid: input.consent_uid,
-            policy_revision: input.policy_revision,
-            expires_at_unix: input.consent_expires_at_unix,
-            confirmed: input.acknowledge_l3,
-        },
-        produced_at_unix: unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?,
-        expires_at_unix: input.expires_at_unix,
-        nonce,
-        duration: Duration::from_millis(input.duration_millis),
-        sample_period: Duration::from_micros(input.sample_period_micros),
-        provenance,
-    };
-    match tool {
-        ProfileTool::Memory => super::profile_memory::export_memory_profile(&request, &key, cancel)
-            .await
-            .map_err(RuntimeErrorCode::from),
-        ProfileTool::Threads => {
-            let metrics = tokio::runtime::Handle::current().metrics();
-            let cancel = cancel.clone();
-            // Always await this task, including after disconnect, so the lease is released before acknowledgement.
-            tokio::task::spawn_blocking(move || {
-                let result = super::profile_threads::capture_runtime_profile(&request, &metrics, MAX_PROFILE_DURATION, &cancel)?;
-                if result.outcome() != ProfileOutcome::Succeeded {
-                    return Err(ProfileError::CollectionFailed);
-                }
-                encode_signed_profile_export(&request, &result, &key, &cancel)
-            })
-            .await
-            .map_err(|_| RuntimeErrorCode::CollectionFailed)?
-            .map_err(RuntimeErrorCode::from)
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<SignedProfileExport, RuntimeErrorCode>> {
+    Box::pin(async move {
+        use rand::{TryRng as _, rngs::SysRng};
+        if protocol_version != PROTOCOL_VERSION
+            || input.offline_key_id.len() != 64
+            || !input
+                .offline_key_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(RuntimeErrorCode::InvalidRequest);
         }
-        ProfileTool::Cpu => {
-            let export = super::profile_cpu::export_cpu_profile(&request, &key, cancel)
-                .await
-                .map_err(RuntimeErrorCode::from)?;
-            if export.outcome == ProfileOutcome::Unsupported {
-                return Err(RuntimeErrorCode::SourceUnavailable);
-            }
-            Ok(export)
+        if cancel.is_cancelled() {
+            return Err(RuntimeErrorCode::Cancelled);
         }
-    }
-}
-
-async fn capture_local_native_threads_profile(
-    state_root: &Path,
-    protocol_version: u16,
-    input: LocalRuntimeProfileRequest,
-    cancel: &CancellationToken,
-) -> Result<SignedProfileExport, RuntimeErrorCode> {
-    use rand::{TryRng as _, rngs::SysRng};
-    if protocol_version != PROTOCOL_VERSION
-        || input.offline_key_id.len() != 64
-        || !input
-            .offline_key_id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        || input.schema_version != 1
-        || input.capability != super::profile_cpu::THREAD_PROFILE_CAPABILITY
-    {
-        return Err(RuntimeErrorCode::InvalidRequest);
-    }
-    if cancel.is_cancelled() {
-        return Err(RuntimeErrorCode::Cancelled);
-    }
-    if !input.acknowledge_l3 || input.policy_revision == 0 {
-        return Err(RuntimeErrorCode::ConsentRequired);
-    }
-    let now = unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-    if input.consent_expires_at_unix <= now || input.expires_at_unix > input.consent_expires_at_unix {
-        return Err(RuntimeErrorCode::ConsentExpired);
-    }
-    if input.expires_at_unix <= now || input.expires_at_unix.saturating_sub(now) > super::profile_cpu::MAX_VALIDITY_SECONDS {
-        return Err(RuntimeErrorCode::Expired);
-    }
-    if input.duration_millis == 0
-        || input.duration_millis > 30_000
-        || input.sample_period_micros == 0
-        || input.sample_period_micros > input.duration_millis * 1_000
-    {
-        return Err(RuntimeErrorCode::LimitExceeded);
-    }
-    let key = load_offline_key(state_root, &input.offline_key_id)?;
-    let provenance = super::job_delivery::executable_provenance()
-        .await
-        .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-    let mut nonce = [0_u8; 32];
-    SysRng
-        .try_fill_bytes(&mut nonce)
-        .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
-    let request = ProfileCaptureRequest {
-        organization_name: input.organization_name,
-        cluster_name: input.cluster_name,
-        device_name: input.device_name,
-        run_uid: input.run_uid,
-        artifact_uid: input.artifact_uid,
-        schema_version: input.schema_version,
-        capability: input.capability,
-        consent: LocalProfileConsent {
-            consent_uid: input.consent_uid,
-            policy_revision: input.policy_revision,
-            expires_at_unix: input.consent_expires_at_unix,
-            confirmed: input.acknowledge_l3,
-        },
-        produced_at_unix: unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?,
-        expires_at_unix: input.expires_at_unix,
-        nonce,
-        duration: Duration::from_millis(input.duration_millis),
-        sample_period: Duration::from_micros(input.sample_period_micros),
-        provenance,
-    };
-    let cancel = cancel.clone();
-    // The blocking collector runs in this serving process; joining it also releases its lease.
-    tokio::task::spawn_blocking(move || {
-        let result = super::profile_threads::capture_thread_profile(
-            &request,
-            super::profile_cpu::ThreadProfileScope::NativeThreads,
-            &cancel,
-        )?;
-        if result.outcome() != ProfileOutcome::Succeeded {
-            return Err(ProfileError::CollectionFailed);
+        if !input.acknowledge_l3 || input.policy_revision == 0 {
+            return Err(RuntimeErrorCode::ConsentRequired);
         }
-        encode_signed_profile_export(&request, &result, &key, &cancel)
-    })
-    .await
-    .map_err(|_| RuntimeErrorCode::CollectionFailed)?
-    .map_err(RuntimeErrorCode::from)
-}
-
-async fn run_listener(listener: UnixListener, owner: u32, state_root: PathBuf, shutdown: CancellationToken) {
-    let mut connections = JoinSet::new();
-    loop {
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => break,
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
-                    if connections.len() < MAX_CONNECTIONS
-                        && stream.peer_cred().is_ok_and(|credentials| credentials.uid() == owner)
-                    {
-                        connections.spawn(handle_connection(stream, state_root.clone(), shutdown.clone()));
-                    }
-                }
-                Err(_) => break,
-            },
+        let now = unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+        if input.consent_expires_at_unix <= now || input.expires_at_unix > input.consent_expires_at_unix {
+            return Err(RuntimeErrorCode::ConsentExpired);
         }
-    }
-    while connections.join_next().await.is_some() {}
-}
-
-async fn handle_connection(stream: UnixStream, state_root: PathBuf, shutdown: CancellationToken) {
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
-    let request = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => return,
-        result = tokio::time::timeout(REQUEST_TIMEOUT, read_request(&mut reader)) => match result {
-            Ok(Ok(request)) => request,
-            Ok(Err(_)) | Err(_) => return,
-        },
-    };
-    let (protocol_version, consent_expires_at_unix, duration_millis, max_spans) = match request {
-        CaptureRequest::RuntimeProfile {
-            protocol_version,
-            request,
-        } => {
-            handle_runtime_profile(reader, writer, &state_root, protocol_version, request, shutdown, false).await;
-            return;
+        if input.expires_at_unix <= now || input.expires_at_unix.saturating_sub(now) > super::profile_cpu::MAX_VALIDITY_SECONDS {
+            return Err(RuntimeErrorCode::Expired);
         }
-        CaptureRequest::NativeThreadsProfile {
-            protocol_version,
-            request,
-        } => {
-            handle_runtime_profile(reader, writer, &state_root, protocol_version, request, shutdown, true).await;
-            return;
+        if input.duration_millis == 0
+            || input.duration_millis > 30_000
+            || input.sample_period_micros == 0
+            || input.sample_period_micros > input.duration_millis * 1_000
+        {
+            return Err(RuntimeErrorCode::LimitExceeded);
         }
-        CaptureRequest::TopDisk {
-            protocol_version,
-            request,
-        } => {
-            handle_top_capture(reader, writer, &state_root, protocol_version, request, shutdown, LocalTopKind::Disk).await;
-            return;
-        }
-        CaptureRequest::TopLocks {
-            protocol_version,
-            request,
-        } => {
-            handle_top_capture(reader, writer, &state_root, protocol_version, request, shutdown, LocalTopKind::Locks).await;
-            return;
-        }
-        CaptureRequest::TopApi {
-            protocol_version,
-            request,
-        } => {
-            handle_top_capture(reader, writer, &state_root, protocol_version, request, shutdown, LocalTopKind::Api).await;
-            return;
-        }
-        CaptureRequest::TopRpc {
-            protocol_version,
-            request,
-        } => {
-            handle_top_capture(reader, writer, &state_root, protocol_version, request, shutdown, LocalTopKind::Rpc).await;
-            return;
-        }
-        CaptureRequest::NetworkPerformance {
-            protocol_version,
-            request,
-        } => {
-            handle_network_capture(reader, writer, &state_root, protocol_version, request, shutdown).await;
-            return;
-        }
-        CaptureRequest::Health {
-            protocol_version,
-            request,
-        } => {
-            handle_health(reader, writer, &state_root, protocol_version, request, shutdown).await;
-            return;
-        }
-        CaptureRequest::TraceRecord {
-            protocol_version,
-            consent_expires_at_unix,
-            duration_millis,
-            max_spans,
-        } => (protocol_version, consent_expires_at_unix, duration_millis, max_spans),
-    };
-    let limits = TraceRecordLimits {
-        duration: Duration::from_millis(duration_millis),
-        max_spans,
-    };
-    let capture = async {
-        if protocol_version != PROTOCOL_VERSION {
-            return Err(TelemetryProducerError::SourceUnavailable);
-        }
-        limits.validate()?;
-        let remaining = consent_expires_at_unix
-            .checked_sub(unix_now().map_err(|_| TelemetryProducerError::ConsentExpired)?)
-            .and_then(|seconds| u64::try_from(seconds).ok())
-            .filter(|seconds| *seconds > 0)
-            .ok_or(TelemetryProducerError::ConsentExpired)?;
-        let expires_at = Instant::now()
-            .checked_add(Duration::from_secs(remaining))
-            .ok_or(TelemetryProducerError::ConsentExpired)?;
-        let consent = LocalTelemetryConsent::new(expires_at)?;
-        record_trace_bus(consent, limits, &shutdown).await
-    };
-    tokio::pin!(capture);
-    let mut unexpected = [0_u8; 1];
-    let disconnected = reader.read(&mut unexpected);
-    tokio::pin!(disconnected);
-    let result = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => Err(TelemetryProducerError::Cancelled),
-        _ = &mut disconnected => return,
-        result = &mut capture => result,
-    };
-    let response = match result {
-        Ok(capture) => CaptureResponse::Ok { capture },
-        Err(error) => CaptureResponse::Error {
-            code: ProducerErrorCode::from(&error),
-        },
-    };
-    if let Ok(bytes) = serde_json::to_vec(&response) {
-        let write_response = async {
-            writer.write_all(&bytes).await?;
-            writer.shutdown().await
+        let tool = match input.capability.as_str() {
+            super::profile_cpu::THREAD_PROFILE_CAPABILITY => ProfileTool::Threads,
+            super::profile_cpu::MEMORY_PROFILE_CAPABILITY => ProfileTool::Memory,
+            super::profile_cpu::CPU_PROFILE_CAPABILITY => ProfileTool::Cpu,
+            _ => return Err(RuntimeErrorCode::InvalidRequest),
         };
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => {}
-            _ = tokio::time::timeout(REQUEST_TIMEOUT, write_response) => {}
+        if input.schema_version != 1 {
+            return Err(RuntimeErrorCode::InvalidRequest);
         }
-    }
+        let key = load_offline_key(state_root, &input.offline_key_id)?;
+        let provenance = super::job_delivery::executable_provenance()
+            .await
+            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+        let mut nonce = [0_u8; 32];
+        SysRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+        let request = ProfileCaptureRequest {
+            organization_name: input.organization_name,
+            cluster_name: input.cluster_name,
+            device_name: input.device_name,
+            run_uid: input.run_uid,
+            artifact_uid: input.artifact_uid,
+            schema_version: input.schema_version,
+            capability: input.capability,
+            consent: LocalProfileConsent {
+                consent_uid: input.consent_uid,
+                policy_revision: input.policy_revision,
+                expires_at_unix: input.consent_expires_at_unix,
+                confirmed: input.acknowledge_l3,
+            },
+            produced_at_unix: unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?,
+            expires_at_unix: input.expires_at_unix,
+            nonce,
+            duration: Duration::from_millis(input.duration_millis),
+            sample_period: Duration::from_micros(input.sample_period_micros),
+            provenance,
+        };
+        match tool {
+            ProfileTool::Memory => super::profile_memory::export_memory_profile(&request, &key, cancel)
+                .await
+                .map_err(RuntimeErrorCode::from),
+            ProfileTool::Threads => {
+                let metrics = tokio::runtime::Handle::current().metrics();
+                let cancel = cancel.clone();
+                // Always await this task, including after disconnect, so the lease is released before acknowledgement.
+                tokio::task::spawn_blocking(move || {
+                    let result =
+                        super::profile_threads::capture_runtime_profile(&request, &metrics, MAX_PROFILE_DURATION, &cancel)?;
+                    if result.outcome() != ProfileOutcome::Succeeded {
+                        return Err(ProfileError::CollectionFailed);
+                    }
+                    encode_signed_profile_export(&request, &result, &key, &cancel)
+                })
+                .await
+                .map_err(|_| RuntimeErrorCode::CollectionFailed)?
+                .map_err(RuntimeErrorCode::from)
+            }
+            ProfileTool::Cpu => {
+                let export = super::profile_cpu::export_cpu_profile(&request, &key, cancel)
+                    .await
+                    .map_err(RuntimeErrorCode::from)?;
+                if export.outcome == ProfileOutcome::Unsupported {
+                    return Err(RuntimeErrorCode::SourceUnavailable);
+                }
+                Ok(export)
+            }
+        }
+    })
 }
 
-async fn read_request(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) -> Result<CaptureRequest, LocalTraceCaptureError> {
-    let mut bytes = Vec::new();
-    reader
-        .take(MAX_REQUEST_BYTES + 1)
-        .read_until(b'\n', &mut bytes)
+fn capture_local_native_threads_profile<'a>(
+    state_root: &'a Path,
+    protocol_version: u16,
+    input: LocalRuntimeProfileRequest,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<SignedProfileExport, RuntimeErrorCode>> {
+    Box::pin(async move {
+        use rand::{TryRng as _, rngs::SysRng};
+        if protocol_version != PROTOCOL_VERSION
+            || input.offline_key_id.len() != 64
+            || !input
+                .offline_key_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || input.schema_version != 1
+            || input.capability != super::profile_cpu::THREAD_PROFILE_CAPABILITY
+        {
+            return Err(RuntimeErrorCode::InvalidRequest);
+        }
+        if cancel.is_cancelled() {
+            return Err(RuntimeErrorCode::Cancelled);
+        }
+        if !input.acknowledge_l3 || input.policy_revision == 0 {
+            return Err(RuntimeErrorCode::ConsentRequired);
+        }
+        let now = unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+        if input.consent_expires_at_unix <= now || input.expires_at_unix > input.consent_expires_at_unix {
+            return Err(RuntimeErrorCode::ConsentExpired);
+        }
+        if input.expires_at_unix <= now || input.expires_at_unix.saturating_sub(now) > super::profile_cpu::MAX_VALIDITY_SECONDS {
+            return Err(RuntimeErrorCode::Expired);
+        }
+        if input.duration_millis == 0
+            || input.duration_millis > 30_000
+            || input.sample_period_micros == 0
+            || input.sample_period_micros > input.duration_millis * 1_000
+        {
+            return Err(RuntimeErrorCode::LimitExceeded);
+        }
+        let key = load_offline_key(state_root, &input.offline_key_id)?;
+        let provenance = super::job_delivery::executable_provenance()
+            .await
+            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+        let mut nonce = [0_u8; 32];
+        SysRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|_| RuntimeErrorCode::CollectionFailed)?;
+        let request = ProfileCaptureRequest {
+            organization_name: input.organization_name,
+            cluster_name: input.cluster_name,
+            device_name: input.device_name,
+            run_uid: input.run_uid,
+            artifact_uid: input.artifact_uid,
+            schema_version: input.schema_version,
+            capability: input.capability,
+            consent: LocalProfileConsent {
+                consent_uid: input.consent_uid,
+                policy_revision: input.policy_revision,
+                expires_at_unix: input.consent_expires_at_unix,
+                confirmed: input.acknowledge_l3,
+            },
+            produced_at_unix: unix_now().map_err(|_| RuntimeErrorCode::CollectionFailed)?,
+            expires_at_unix: input.expires_at_unix,
+            nonce,
+            duration: Duration::from_millis(input.duration_millis),
+            sample_period: Duration::from_micros(input.sample_period_micros),
+            provenance,
+        };
+        let cancel = cancel.clone();
+        // The blocking collector runs in this serving process; joining it also releases its lease.
+        tokio::task::spawn_blocking(move || {
+            let result = super::profile_threads::capture_thread_profile(
+                &request,
+                super::profile_cpu::ThreadProfileScope::NativeThreads,
+                &cancel,
+            )?;
+            if result.outcome() != ProfileOutcome::Succeeded {
+                return Err(ProfileError::CollectionFailed);
+            }
+            encode_signed_profile_export(&request, &result, &key, &cancel)
+        })
         .await
-        .map_err(LocalTraceCaptureError::Io)?;
-    if bytes.is_empty() || bytes.len() as u64 > MAX_REQUEST_BYTES || bytes.pop() != Some(b'\n') {
-        return Err(LocalTraceCaptureError::Protocol);
-    }
-    let request = serde_json::from_slice(&bytes).map_err(|_| LocalTraceCaptureError::Protocol)?;
-    if matches!(request, CaptureRequest::TraceRecord { .. }) && bytes.len() + 1 > 1_024 {
-        return Err(LocalTraceCaptureError::Protocol);
-    }
-    Ok(request)
+        .map_err(|_| RuntimeErrorCode::CollectionFailed)?
+        .map_err(RuntimeErrorCode::from)
+    })
+}
+
+fn run_listener(
+    listener: UnixListener,
+    owner: u32,
+    state_root: PathBuf,
+    shutdown: CancellationToken,
+) -> futures::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        if connections.len() < MAX_CONNECTIONS
+                            && stream.peer_cred().is_ok_and(|credentials| credentials.uid() == owner)
+                        {
+                            connections.spawn(handle_connection(stream, state_root.clone(), shutdown.clone()));
+                        }
+                    }
+                    Err(_) => break,
+                },
+            }
+        }
+        while connections.join_next().await.is_some() {}
+    })
+}
+
+fn handle_connection(
+    stream: UnixStream,
+    state_root: PathBuf,
+    shutdown: CancellationToken,
+) -> futures::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+        let request = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            result = tokio::time::timeout(REQUEST_TIMEOUT, read_request(&mut reader)) => match result {
+                Ok(Ok(request)) => request,
+                Ok(Err(_)) | Err(_) => return,
+            },
+        };
+        let (protocol_version, consent_expires_at_unix, duration_millis, max_spans) = match request {
+            CaptureRequest::RuntimeProfile {
+                protocol_version,
+                request,
+            } => {
+                handle_runtime_profile(reader, writer, &state_root, protocol_version, request, shutdown, false).await;
+                return;
+            }
+            CaptureRequest::NativeThreadsProfile {
+                protocol_version,
+                request,
+            } => {
+                handle_runtime_profile(reader, writer, &state_root, protocol_version, request, shutdown, true).await;
+                return;
+            }
+            CaptureRequest::TopDisk {
+                protocol_version,
+                request,
+            } => {
+                handle_top_capture(reader, writer, &state_root, protocol_version, request, shutdown, LocalTopKind::Disk).await;
+                return;
+            }
+            CaptureRequest::TopLocks {
+                protocol_version,
+                request,
+            } => {
+                handle_top_capture(reader, writer, &state_root, protocol_version, request, shutdown, LocalTopKind::Locks).await;
+                return;
+            }
+            CaptureRequest::TopApi {
+                protocol_version,
+                request,
+            } => {
+                handle_top_capture(reader, writer, &state_root, protocol_version, request, shutdown, LocalTopKind::Api).await;
+                return;
+            }
+            CaptureRequest::TopRpc {
+                protocol_version,
+                request,
+            } => {
+                handle_top_capture(reader, writer, &state_root, protocol_version, request, shutdown, LocalTopKind::Rpc).await;
+                return;
+            }
+            CaptureRequest::NetworkPerformance {
+                protocol_version,
+                request,
+            } => {
+                handle_network_capture(reader, writer, &state_root, protocol_version, request, shutdown).await;
+                return;
+            }
+            CaptureRequest::Health {
+                protocol_version,
+                request,
+            } => {
+                handle_health(reader, writer, &state_root, protocol_version, request, shutdown).await;
+                return;
+            }
+            CaptureRequest::TraceRecord {
+                protocol_version,
+                consent_expires_at_unix,
+                duration_millis,
+                max_spans,
+            } => (protocol_version, consent_expires_at_unix, duration_millis, max_spans),
+        };
+        let limits = TraceRecordLimits {
+            duration: Duration::from_millis(duration_millis),
+            max_spans,
+        };
+        let capture = async {
+            if protocol_version != PROTOCOL_VERSION {
+                return Err(TelemetryProducerError::SourceUnavailable);
+            }
+            limits.validate()?;
+            let remaining = consent_expires_at_unix
+                .checked_sub(unix_now().map_err(|_| TelemetryProducerError::ConsentExpired)?)
+                .and_then(|seconds| u64::try_from(seconds).ok())
+                .filter(|seconds| *seconds > 0)
+                .ok_or(TelemetryProducerError::ConsentExpired)?;
+            let expires_at = Instant::now()
+                .checked_add(Duration::from_secs(remaining))
+                .ok_or(TelemetryProducerError::ConsentExpired)?;
+            let consent = LocalTelemetryConsent::new(expires_at)?;
+            record_trace_bus(consent, limits, &shutdown).await
+        };
+        tokio::pin!(capture);
+        let mut unexpected = [0_u8; 1];
+        let disconnected = reader.read(&mut unexpected);
+        tokio::pin!(disconnected);
+        let result = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => Err(TelemetryProducerError::Cancelled),
+            _ = &mut disconnected => return,
+            result = &mut capture => result,
+        };
+        let response = match result {
+            Ok(capture) => CaptureResponse::Ok { capture },
+            Err(error) => CaptureResponse::Error {
+                code: ProducerErrorCode::from(&error),
+            },
+        };
+        if let Ok(bytes) = serde_json::to_vec(&response) {
+            let write_response = async {
+                writer.write_all(&bytes).await?;
+                writer.shutdown().await
+            };
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {}
+                _ = tokio::time::timeout(REQUEST_TIMEOUT, write_response) => {}
+            }
+        }
+    })
+}
+
+fn read_request(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+) -> futures::future::BoxFuture<'_, Result<CaptureRequest, LocalTraceCaptureError>> {
+    Box::pin(async move {
+        let mut bytes = Vec::new();
+        reader
+            .take(MAX_REQUEST_BYTES + 1)
+            .read_until(b'\n', &mut bytes)
+            .await
+            .map_err(LocalTraceCaptureError::Io)?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX_REQUEST_BYTES || bytes.pop() != Some(b'\n') {
+            return Err(LocalTraceCaptureError::Protocol);
+        }
+        let request = serde_json::from_slice(&bytes).map_err(|_| LocalTraceCaptureError::Protocol)?;
+        if matches!(request, CaptureRequest::TraceRecord { .. }) && bytes.len() + 1 > 1_024 {
+            return Err(LocalTraceCaptureError::Protocol);
+        }
+        Ok(request)
+    })
 }
 
 fn private_state_owner(path: &Path) -> Result<u32, LocalTraceCaptureError> {

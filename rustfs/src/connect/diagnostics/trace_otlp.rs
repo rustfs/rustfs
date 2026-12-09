@@ -79,23 +79,25 @@ impl OtlpBatch {
     }
 }
 
-pub async fn export_trace_otlp_result(
-    request: &TelemetryArtifactRequest,
+pub fn export_trace_otlp_result<'a>(
+    request: &'a TelemetryArtifactRequest,
     endpoint: Url,
     headers: LocalOtlpHeaders,
     batch: OtlpBatch,
     consent: LocalTelemetryConsent,
     timeout: Duration,
-    cancel: &CancellationToken,
-) -> Result<TelemetryDiagnosticResult<OtlpReceipt>, OtlpForwardError> {
-    let started = Instant::now();
-    let receipt = export_trace_otlp(endpoint, headers, batch, consent, timeout, cancel).await?;
-    Ok(TelemetryDiagnosticResult::succeeded(
-        request,
-        TelemetryTool::Otlp,
-        started.elapsed(),
-        receipt,
-    ))
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<TelemetryDiagnosticResult<OtlpReceipt>, OtlpForwardError>> {
+    Box::pin(async move {
+        let started = Instant::now();
+        let receipt = export_trace_otlp(endpoint, headers, batch, consent, timeout, cancel).await?;
+        Ok(TelemetryDiagnosticResult::succeeded(
+            request,
+            TelemetryTool::Otlp,
+            started.elapsed(),
+            receipt,
+        ))
+    })
 }
 
 /// Locally supplied collector authentication. This type has no `Debug` or
@@ -138,98 +140,100 @@ pub enum OtlpForwardError {
     ConsentExpired,
 }
 
-pub async fn export_trace_otlp(
+pub fn export_trace_otlp(
     endpoint: Url,
     headers: LocalOtlpHeaders,
     batch: OtlpBatch,
     consent: LocalTelemetryConsent,
     timeout: Duration,
     cancel: &CancellationToken,
-) -> Result<OtlpReceipt, OtlpForwardError> {
-    validate_endpoint(&endpoint)?;
-    if timeout.is_zero() || timeout > MAX_TELEMETRY_DURATION {
-        return Err(OtlpForwardError::InvalidTimeout);
-    }
-    let remaining = consent.remaining().map_err(map_consent_error)?;
-    let consent_binds = remaining <= timeout;
-    let timeout = timeout.min(remaining);
-    let timeout_millis = usize::try_from(timeout.as_millis()).map_err(|_| OtlpForwardError::InvalidTimeout)?;
-    if timeout_millis == 0 {
-        return Err(OtlpForwardError::InvalidTimeout);
-    }
-    let deadline = tokio::time::Instant::now() + timeout;
-    let OtlpBatch {
-        body,
-        span_count,
-        _lease,
-    } = batch;
-    let byte_budget = MAX_OTLP_BODY_BYTES
-        .checked_mul(timeout_millis.min(1000))
-        .and_then(|bytes| bytes.checked_div(1000))
-        .ok_or(OtlpForwardError::InvalidBatch)?;
-    if body.len() > byte_budget {
-        return Err(OtlpForwardError::InvalidBatch);
-    }
-    let exported_bytes = u64::try_from(body.len()).map_err(|_| OtlpForwardError::InvalidBatch)?;
-    let mut headers = headers.0;
-    for transport_header in [
-        header::HOST,
-        header::CONTENT_LENGTH,
-        header::CONTENT_TYPE,
-        header::CONNECTION,
-        header::TRANSFER_ENCODING,
-    ] {
-        headers.remove(transport_header);
-    }
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .build()
-        .map_err(|_| OtlpForwardError::Unavailable)?;
+) -> futures::future::BoxFuture<'_, Result<OtlpReceipt, OtlpForwardError>> {
+    Box::pin(async move {
+        validate_endpoint(&endpoint)?;
+        if timeout.is_zero() || timeout > MAX_TELEMETRY_DURATION {
+            return Err(OtlpForwardError::InvalidTimeout);
+        }
+        let remaining = consent.remaining().map_err(map_consent_error)?;
+        let consent_binds = remaining <= timeout;
+        let timeout = timeout.min(remaining);
+        let timeout_millis = usize::try_from(timeout.as_millis()).map_err(|_| OtlpForwardError::InvalidTimeout)?;
+        if timeout_millis == 0 {
+            return Err(OtlpForwardError::InvalidTimeout);
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let OtlpBatch {
+            body,
+            span_count,
+            _lease,
+        } = batch;
+        let byte_budget = MAX_OTLP_BODY_BYTES
+            .checked_mul(timeout_millis.min(1000))
+            .and_then(|bytes| bytes.checked_div(1000))
+            .ok_or(OtlpForwardError::InvalidBatch)?;
+        if body.len() > byte_budget {
+            return Err(OtlpForwardError::InvalidBatch);
+        }
+        let exported_bytes = u64::try_from(body.len()).map_err(|_| OtlpForwardError::InvalidBatch)?;
+        let mut headers = headers.0;
+        for transport_header in [
+            header::HOST,
+            header::CONTENT_LENGTH,
+            header::CONTENT_TYPE,
+            header::CONNECTION,
+            header::TRANSFER_ENCODING,
+        ] {
+            headers.remove(transport_header);
+        }
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .build()
+            .map_err(|_| OtlpForwardError::Unavailable)?;
 
-    let request = client
-        .post(endpoint)
-        .headers(headers)
-        .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
-        .body(body);
-    let mut response = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(OtlpForwardError::Cancelled),
-        _ = tokio::time::sleep_until(deadline) => return Err(deadline_error(consent_binds)),
-        response = request.send() => response.map_err(|_| OtlpForwardError::Unavailable)?,
-    };
-    if response.status() != StatusCode::OK {
-        return Err(if response.status().is_client_error() {
-            OtlpForwardError::Rejected
-        } else {
-            OtlpForwardError::Unavailable
-        });
-    }
-    loop {
-        let chunk = tokio::select! {
+        let request = client
+            .post(endpoint)
+            .headers(headers)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
+            .body(body);
+        let mut response = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(OtlpForwardError::Cancelled),
             _ = tokio::time::sleep_until(deadline) => return Err(deadline_error(consent_binds)),
-            chunk = response.chunk() => chunk.map_err(|_| OtlpForwardError::Unavailable)?,
+            response = request.send() => response.map_err(|_| OtlpForwardError::Unavailable)?,
         };
-        let Some(chunk) = chunk else {
-            break;
-        };
-        if !chunk.is_empty() {
-            // A successful OTLP response may carry partial-success details.
-            // Until the approved protobuf adapter is wired, refusing such a
-            // response avoids claiming every span was accepted.
-            return Err(OtlpForwardError::Rejected);
+        if response.status() != StatusCode::OK {
+            return Err(if response.status().is_client_error() {
+                OtlpForwardError::Rejected
+            } else {
+                OtlpForwardError::Unavailable
+            });
         }
-    }
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(OtlpForwardError::Cancelled),
+                _ = tokio::time::sleep_until(deadline) => return Err(deadline_error(consent_binds)),
+                chunk = response.chunk() => chunk.map_err(|_| OtlpForwardError::Unavailable)?,
+            };
+            let Some(chunk) = chunk else {
+                break;
+            };
+            if !chunk.is_empty() {
+                // A successful OTLP response may carry partial-success details.
+                // Until the approved protobuf adapter is wired, refusing such a
+                // response avoids claiming every span was accepted.
+                return Err(OtlpForwardError::Rejected);
+            }
+        }
 
-    let receipt = OtlpReceipt {
-        accepted_span_count: span_count,
-        rejected_span_count: 0,
-        exported_bytes,
-    };
-    ensure_result_size(&receipt).map_err(|_| OtlpForwardError::ResultTooLarge)?;
-    Ok(receipt)
+        let receipt = OtlpReceipt {
+            accepted_span_count: span_count,
+            rejected_span_count: 0,
+            exported_bytes,
+        };
+        ensure_result_size(&receipt).map_err(|_| OtlpForwardError::ResultTooLarge)?;
+        Ok(receipt)
+    })
 }
 
 fn deadline_error(consent_binds: bool) -> OtlpForwardError {

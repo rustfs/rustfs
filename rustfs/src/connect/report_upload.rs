@@ -90,147 +90,153 @@ impl ReportUploadClient {
     /// Wraps a typed diagnostic in its signed upload manifest when needed,
     /// hashes the exact upload bytes, reserves one object, and completes the
     /// reservation only after the object store accepts the archive.
-    pub async fn upload(
-        &self,
-        archive: &Path,
-        cancellation: &CancellationToken,
-    ) -> Result<ReportUploadReceipt, ReportUploadError> {
-        if cancellation.is_cancelled() {
-            return Err(ReportUploadError::Cancelled);
-        }
-        let generated_bundle_uid = Uuid::now_v7().to_string();
-        let source = super::report_bundle::upload_source(archive, &generated_bundle_uid, &self.identity_store)
-            .map_err(report_bundle_error)?;
-        let prepared = prepare_file(File::from_std(source.file), cancellation).await?;
-        let request_id = Uuid::new_v4().to_string();
-        let bundle_uid = source.bundle_uid;
-        let reserve = ReserveRequest {
-            protocol_version: PROTOCOL_VERSION,
-            request_id: &request_id,
-            bundle_uid: &bundle_uid,
-            content_type: CONTENT_TYPE,
-            declared_size_bytes: prepared.size,
-            declared_sha256: &prepared.sha256,
-        };
+    pub fn upload<'a>(
+        &'a self,
+        archive: &'a Path,
+        cancellation: &'a CancellationToken,
+    ) -> futures::future::BoxFuture<'a, Result<ReportUploadReceipt, ReportUploadError>> {
+        Box::pin(async move {
+            if cancellation.is_cancelled() {
+                return Err(ReportUploadError::Cancelled);
+            }
+            let generated_bundle_uid = Uuid::now_v7().to_string();
+            let source = super::report_bundle::upload_source(archive, &generated_bundle_uid, &self.identity_store)
+                .map_err(report_bundle_error)?;
+            let prepared = prepare_file(File::from_std(source.file), cancellation).await?;
+            let request_id = Uuid::new_v4().to_string();
+            let bundle_uid = source.bundle_uid;
+            let reserve = ReserveRequest {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: &request_id,
+                bundle_uid: &bundle_uid,
+                content_type: CONTENT_TYPE,
+                declared_size_bytes: prepared.size,
+                declared_sha256: &prepared.sha256,
+            };
 
-        let mut backoff = self.initial_backoff;
-        let mut expected_name = None;
-        for attempt in 0..MAX_ATTEMPTS {
-            let (cluster_name, body) = self
-                .post_control("supportBundles", &reserve, StatusCode::CREATED, cancellation)
-                .await?;
-            let name = format!("{cluster_name}/supportBundles/{bundle_uid}");
-            if expected_name.as_ref().is_some_and(|expected| expected != &name) {
+            let mut backoff = self.initial_backoff;
+            let mut expected_name = None;
+            for attempt in 0..MAX_ATTEMPTS {
+                let (cluster_name, body) = self
+                    .post_control("supportBundles", &reserve, StatusCode::CREATED, cancellation)
+                    .await?;
+                let name = format!("{cluster_name}/supportBundles/{bundle_uid}");
+                if expected_name.as_ref().is_some_and(|expected| expected != &name) {
+                    return Err(ReportUploadError::Response);
+                }
+                expected_name = Some(name.clone());
+                let reservation = decode_reservation(&body, &name, &bundle_uid, &prepared)?;
+
+                match self.put(&prepared.file, &reservation.authorization, cancellation).await? {
+                    UploadDelivery::Accepted | UploadDelivery::AlreadyPresent => break,
+                    UploadDelivery::Retry { retry_after } if attempt + 1 < MAX_ATTEMPTS => {
+                        let delay = retry_after.unwrap_or(backoff).clamp(self.initial_backoff, self.max_backoff);
+                        sleep_or_cancel(cancellation, delay).await?;
+                        backoff = backoff.saturating_mul(2).min(self.max_backoff);
+                    }
+                    UploadDelivery::Retry { .. } => return Err(ReportUploadError::RetryExhausted),
+                }
+            }
+
+            let complete_request_id = Uuid::new_v4().to_string();
+            let complete = CompleteRequest {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: &complete_request_id,
+            };
+            let path = format!("supportBundles/{bundle_uid}:completeUpload");
+            let (cluster_name, body) = self.post_control(&path, &complete, StatusCode::OK, cancellation).await?;
+            let expected_name = expected_name.ok_or(ReportUploadError::Response)?;
+            if expected_name != format!("{cluster_name}/supportBundles/{bundle_uid}") {
                 return Err(ReportUploadError::Response);
             }
-            expected_name = Some(name.clone());
-            let reservation = decode_reservation(&body, &name, &bundle_uid, &prepared)?;
-
-            match self.put(&prepared.file, &reservation.authorization, cancellation).await? {
-                UploadDelivery::Accepted | UploadDelivery::AlreadyPresent => break,
-                UploadDelivery::Retry { retry_after } if attempt + 1 < MAX_ATTEMPTS => {
-                    let delay = retry_after.unwrap_or(backoff).clamp(self.initial_backoff, self.max_backoff);
-                    sleep_or_cancel(cancellation, delay).await?;
-                    backoff = backoff.saturating_mul(2).min(self.max_backoff);
-                }
-                UploadDelivery::Retry { .. } => return Err(ReportUploadError::RetryExhausted),
-            }
-        }
-
-        let complete_request_id = Uuid::new_v4().to_string();
-        let complete = CompleteRequest {
-            protocol_version: PROTOCOL_VERSION,
-            request_id: &complete_request_id,
-        };
-        let path = format!("supportBundles/{bundle_uid}:completeUpload");
-        let (cluster_name, body) = self.post_control(&path, &complete, StatusCode::OK, cancellation).await?;
-        let expected_name = expected_name.ok_or(ReportUploadError::Response)?;
-        if expected_name != format!("{cluster_name}/supportBundles/{bundle_uid}") {
-            return Err(ReportUploadError::Response);
-        }
-        decode_receipt(&body, &expected_name, &bundle_uid, &prepared)
+            decode_receipt(&body, &expected_name, &bundle_uid, &prepared)
+        })
     }
 
-    async fn post_control<T: Serialize>(
-        &self,
-        operation: &str,
-        body: &T,
+    fn post_control<'a, T: Serialize + Sync>(
+        &'a self,
+        operation: &'a str,
+        body: &'a T,
         expected_status: StatusCode,
-        cancellation: &CancellationToken,
-    ) -> Result<(String, Vec<u8>), ReportUploadError> {
-        let mut backoff = self.initial_backoff;
-        for attempt in 0..MAX_ATTEMPTS {
-            let delivery = tokio::select! {
+        cancellation: &'a CancellationToken,
+    ) -> futures::future::BoxFuture<'a, Result<(String, Vec<u8>), ReportUploadError>> {
+        Box::pin(async move {
+            let mut backoff = self.initial_backoff;
+            for attempt in 0..MAX_ATTEMPTS {
+                let delivery = tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => return Err(ReportUploadError::Cancelled),
+                    result = self.transport.post_expect(operation, body, expected_status) => result.map_err(transport_error)?,
+                };
+                match delivery {
+                    TelemetryDelivery::Accepted { cluster_name, body } => return Ok((cluster_name, body)),
+                    TelemetryDelivery::Retry { retry_after } if attempt + 1 < MAX_ATTEMPTS => {
+                        let delay = retry_after.unwrap_or(backoff).clamp(self.initial_backoff, self.max_backoff);
+                        sleep_or_cancel(cancellation, delay).await?;
+                        backoff = backoff.saturating_mul(2).min(self.max_backoff);
+                    }
+                    TelemetryDelivery::Retry { .. } => return Err(ReportUploadError::RetryExhausted),
+                    TelemetryDelivery::AuthenticationStopped { status, .. } => {
+                        return Err(ReportUploadError::AuthenticationStopped { status });
+                    }
+                    TelemetryDelivery::Rejected { status, .. } => {
+                        return Err(ReportUploadError::ControlRejected { status });
+                    }
+                }
+            }
+            Err(ReportUploadError::RetryExhausted)
+        })
+    }
+
+    fn put<'a>(
+        &'a self,
+        file: &'a File,
+        authorization: &'a UploadAuthorization,
+        cancellation: &'a CancellationToken,
+    ) -> futures::future::BoxFuture<'a, Result<UploadDelivery, ReportUploadError>> {
+        Box::pin(async move {
+            let mut source = file.try_clone().await.map_err(ReportUploadError::ArchiveRead)?;
+            source
+                .seek(SeekFrom::Start(0))
+                .await
+                .map_err(ReportUploadError::ArchiveRead)?;
+            let body = reqwest::Body::wrap_stream(ReaderStream::with_capacity(source, UPLOAD_BUFFER_BYTES));
+            let response = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(ReportUploadError::Cancelled),
-                result = self.transport.post_expect(operation, body, expected_status) => result.map_err(transport_error)?,
+                result = self.upload_client.put(authorization.url.clone()).headers(authorization.headers.clone()).body(body).send() => result,
             };
-            match delivery {
-                TelemetryDelivery::Accepted { cluster_name, body } => return Ok((cluster_name, body)),
-                TelemetryDelivery::Retry { retry_after } if attempt + 1 < MAX_ATTEMPTS => {
-                    let delay = retry_after.unwrap_or(backoff).clamp(self.initial_backoff, self.max_backoff);
-                    sleep_or_cancel(cancellation, delay).await?;
-                    backoff = backoff.saturating_mul(2).min(self.max_backoff);
+            let response = match response {
+                Ok(response) => response,
+                Err(error) if error.is_body() => return Ok(UploadDelivery::Retry { retry_after: None }),
+                Err(error) if error.is_timeout() || error.is_connect() || error.is_request() => {
+                    if let Some(failure) = classify_transport_failure(&error, self.proxy_configured) {
+                        return Err(match failure {
+                            TransportFailure::ProxyAuthentication => ReportUploadError::ProxyAuthentication,
+                            TransportFailure::ProxyRejected => ReportUploadError::ProxyRejected,
+                            TransportFailure::TlsPeer => ReportUploadError::TlsPeer,
+                        });
+                    }
+                    return Ok(UploadDelivery::Retry { retry_after: None });
                 }
-                TelemetryDelivery::Retry { .. } => return Err(ReportUploadError::RetryExhausted),
-                TelemetryDelivery::AuthenticationStopped { status, .. } => {
-                    return Err(ReportUploadError::AuthenticationStopped { status });
-                }
-                TelemetryDelivery::Rejected { status, .. } => {
-                    return Err(ReportUploadError::ControlRejected { status });
-                }
+                Err(_) => return Err(ReportUploadError::UploadTransport),
+            };
+            let status = response.status();
+            if status.is_success() {
+                return Ok(UploadDelivery::Accepted);
             }
-        }
-        Err(ReportUploadError::RetryExhausted)
-    }
-
-    async fn put(
-        &self,
-        file: &File,
-        authorization: &UploadAuthorization,
-        cancellation: &CancellationToken,
-    ) -> Result<UploadDelivery, ReportUploadError> {
-        let mut source = file.try_clone().await.map_err(ReportUploadError::ArchiveRead)?;
-        source
-            .seek(SeekFrom::Start(0))
-            .await
-            .map_err(ReportUploadError::ArchiveRead)?;
-        let body = reqwest::Body::wrap_stream(ReaderStream::with_capacity(source, UPLOAD_BUFFER_BYTES));
-        let response = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => return Err(ReportUploadError::Cancelled),
-            result = self.upload_client.put(authorization.url.clone()).headers(authorization.headers.clone()).body(body).send() => result,
-        };
-        let response = match response {
-            Ok(response) => response,
-            Err(error) if error.is_body() => return Ok(UploadDelivery::Retry { retry_after: None }),
-            Err(error) if error.is_timeout() || error.is_connect() || error.is_request() => {
-                if let Some(failure) = classify_transport_failure(&error, self.proxy_configured) {
-                    return Err(match failure {
-                        TransportFailure::ProxyAuthentication => ReportUploadError::ProxyAuthentication,
-                        TransportFailure::ProxyRejected => ReportUploadError::ProxyRejected,
-                        TransportFailure::TlsPeer => ReportUploadError::TlsPeer,
-                    });
-                }
-                return Ok(UploadDelivery::Retry { retry_after: None });
+            if status == StatusCode::PRECONDITION_FAILED {
+                // A lost successful PUT response can make the create-only replay
+                // fail. Connect still verifies size and digest before completion.
+                return Ok(UploadDelivery::AlreadyPresent);
             }
-            Err(_) => return Err(ReportUploadError::UploadTransport),
-        };
-        let status = response.status();
-        if status.is_success() {
-            return Ok(UploadDelivery::Accepted);
-        }
-        if status == StatusCode::PRECONDITION_FAILED {
-            // A lost successful PUT response can make the create-only replay
-            // fail. Connect still verifies size and digest before completion.
-            return Ok(UploadDelivery::AlreadyPresent);
-        }
-        if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::REQUEST_TIMEOUT || status.is_server_error() {
-            return Ok(UploadDelivery::Retry {
-                retry_after: retry_after(response.headers(), Utc::now(), self.max_backoff),
-            });
-        }
-        Err(ReportUploadError::UploadRejected { status: status.as_u16() })
+            if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::REQUEST_TIMEOUT || status.is_server_error() {
+                return Ok(UploadDelivery::Retry {
+                    retry_after: retry_after(response.headers(), Utc::now(), self.max_backoff),
+                });
+            }
+            Err(ReportUploadError::UploadRejected { status: status.as_u16() })
+        })
     }
 }
 
@@ -247,46 +253,51 @@ async fn prepare_archive(path: &Path, cancellation: &CancellationToken) -> Resul
     prepare_file(file, cancellation).await
 }
 
-async fn prepare_file(mut file: File, cancellation: &CancellationToken) -> Result<PreparedArchive, ReportUploadError> {
-    let metadata = file.metadata().await.map_err(ReportUploadError::ArchiveRead)?;
-    if !metadata.is_file() {
-        return Err(ReportUploadError::ArchiveType);
-    }
-    if metadata.len() == 0 || metadata.len() > MAX_SUPPORT_BUNDLE_BYTES {
-        return Err(ReportUploadError::ArchiveSize);
-    }
-
-    let mut hasher = Sha256::new();
-    let mut size = 0u64;
-    let mut buffer = vec![0u8; UPLOAD_BUFFER_BYTES];
-    loop {
-        let read = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => return Err(ReportUploadError::Cancelled),
-            result = file.read(&mut buffer) => result.map_err(ReportUploadError::ArchiveRead)?,
-        };
-        if read == 0 {
-            break;
+fn prepare_file(
+    mut file: File,
+    cancellation: &CancellationToken,
+) -> futures::future::BoxFuture<'_, Result<PreparedArchive, ReportUploadError>> {
+    Box::pin(async move {
+        let metadata = file.metadata().await.map_err(ReportUploadError::ArchiveRead)?;
+        if !metadata.is_file() {
+            return Err(ReportUploadError::ArchiveType);
         }
-        size = size.checked_add(read as u64).ok_or(ReportUploadError::ArchiveSize)?;
-        if size > MAX_SUPPORT_BUNDLE_BYTES {
+        if metadata.len() == 0 || metadata.len() > MAX_SUPPORT_BUNDLE_BYTES {
             return Err(ReportUploadError::ArchiveSize);
         }
-        hasher.update(&buffer[..read]);
-    }
-    if size != metadata.len() {
-        return Err(ReportUploadError::ArchiveChanged);
-    }
-    let current = file.metadata().await.map_err(ReportUploadError::ArchiveRead)?;
-    if current.len() != size {
-        return Err(ReportUploadError::ArchiveChanged);
-    }
-    let digest = hasher.finalize();
-    Ok(PreparedArchive {
-        file,
-        size,
-        sha256: faster_hex::hex_string(&digest),
-        checksum_base64: base64_simd::STANDARD.encode_to_string(digest),
+
+        let mut hasher = Sha256::new();
+        let mut size = 0u64;
+        let mut buffer = vec![0u8; UPLOAD_BUFFER_BYTES];
+        loop {
+            let read = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Err(ReportUploadError::Cancelled),
+                result = file.read(&mut buffer) => result.map_err(ReportUploadError::ArchiveRead)?,
+            };
+            if read == 0 {
+                break;
+            }
+            size = size.checked_add(read as u64).ok_or(ReportUploadError::ArchiveSize)?;
+            if size > MAX_SUPPORT_BUNDLE_BYTES {
+                return Err(ReportUploadError::ArchiveSize);
+            }
+            hasher.update(&buffer[..read]);
+        }
+        if size != metadata.len() {
+            return Err(ReportUploadError::ArchiveChanged);
+        }
+        let current = file.metadata().await.map_err(ReportUploadError::ArchiveRead)?;
+        if current.len() != size {
+            return Err(ReportUploadError::ArchiveChanged);
+        }
+        let digest = hasher.finalize();
+        Ok(PreparedArchive {
+            file,
+            size,
+            sha256: faster_hex::hex_string(&digest),
+            checksum_base64: base64_simd::STANDARD.encode_to_string(digest),
+        })
     })
 }
 
@@ -490,12 +501,17 @@ fn retry_after(headers: &HeaderMap, now: DateTime<Utc>, maximum: Duration) -> Op
     Some(delay.min(maximum))
 }
 
-async fn sleep_or_cancel(cancellation: &CancellationToken, delay: Duration) -> Result<(), ReportUploadError> {
-    tokio::select! {
-        biased;
-        () = cancellation.cancelled() => Err(ReportUploadError::Cancelled),
-        () = tokio::time::sleep(delay) => Ok(()),
-    }
+fn sleep_or_cancel(
+    cancellation: &CancellationToken,
+    delay: Duration,
+) -> futures::future::BoxFuture<'_, Result<(), ReportUploadError>> {
+    Box::pin(async move {
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Err(ReportUploadError::Cancelled),
+            () = tokio::time::sleep(delay) => Ok(()),
+        }
+    })
 }
 
 fn transport_error(error: TelemetryError) -> ReportUploadError {

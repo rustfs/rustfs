@@ -1001,3 +1001,36 @@ async fn core_configuration_mutations(server: RustFSServer) {
 fn the_gateway_stack_mutates_core_bucket_configurations() {
     with_stack(GATEWAY, core_configuration_mutations);
 }
+
+async fn list_buckets_parameterized_shape(server: RustFSServer) {
+    let bucket = "list-buckets-wire-params";
+    create_bucket_in_the_store(bucket).await;
+    let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+
+    let bare = client.list_buckets().send().await.expect("bare ListBuckets");
+    assert!(
+        bare.buckets().iter().all(|bucket| bucket.bucket_region().is_none()),
+        "a bare GET / must omit BucketRegion: {:?}",
+        bare.buckets()
+    );
+
+    let parameterized = client
+        .list_buckets()
+        .max_buckets(1)
+        .send()
+        .await
+        .expect("parameterized ListBuckets");
+    assert!(!parameterized.buckets().is_empty());
+    assert!(
+        parameterized.buckets().iter().all(|bucket| bucket.bucket_region().is_some()),
+        "an explicit max-buckets must select the parameterized shape: {:?}",
+        parameterized.buckets()
+    );
+
+    server.shutdown().await;
+}
+
+#[test]
+fn the_gateway_stack_selects_the_list_buckets_shape_from_wire_parameters() {
+    with_stack(GATEWAY, list_buckets_parameterized_shape);
+}

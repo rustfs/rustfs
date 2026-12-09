@@ -14,7 +14,7 @@
 
 use std::io::Read;
 
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream};
 
 use super::super::*;
 
@@ -301,15 +301,15 @@ pub(crate) fn table_data_plane_resource_from_warehouse_index(
     })
 }
 
-pub(crate) async fn table_data_plane_resource_for_object<S>(
-    store: &S,
-    bucket: &str,
-    object: &str,
-) -> TableCatalogStoreResult<Option<TableDataPlaneResource>>
+pub(crate) fn table_data_plane_resource_for_object<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    object: &'a str,
+) -> BoxFuture<'a, TableCatalogStoreResult<Option<TableDataPlaneResource>>>
 where
     S: TableCatalogStore + ?Sized,
 {
-    store.resolve_table_data_plane_resource(bucket, object).await
+    store.resolve_table_data_plane_resource(bucket, object)
 }
 
 fn table_entry_owns_current_metadata_object(entry: &TableEntry, object: &str) -> bool {
@@ -349,55 +349,57 @@ pub(crate) fn table_metadata_data_plane_resource_from_entries<'a>(
     Ok(matched)
 }
 
-pub(crate) async fn table_metadata_data_plane_resource_for_object<S>(
-    store: &S,
-    bucket: &str,
-    object: &str,
-) -> TableCatalogStoreResult<Option<TableDataPlaneResource>>
+pub(crate) fn table_metadata_data_plane_resource_for_object<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    object: &'a str,
+) -> BoxFuture<'a, TableCatalogStoreResult<Option<TableDataPlaneResource>>>
 where
     S: TableCatalogStore + ?Sized,
 {
-    store.resolve_table_metadata_data_plane_resource(bucket, object).await
+    store.resolve_table_metadata_data_plane_resource(bucket, object)
 }
 
-pub(crate) async fn scan_table_data_plane_resource_for_object<S>(
-    store: &S,
-    bucket: &str,
-    object: &str,
-) -> TableCatalogStoreResult<Option<TableDataPlaneResource>>
+pub(crate) fn scan_table_data_plane_resource_for_object<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    object: &'a str,
+) -> BoxFuture<'a, TableCatalogStoreResult<Option<TableDataPlaneResource>>>
 where
     S: TableCatalogStore + ?Sized,
 {
-    if bucket.is_empty() || object.is_empty() {
-        return Ok(None);
-    }
-
-    let Some(table_bucket) = store.get_table_bucket(bucket).await? else {
-        return Ok(None);
-    };
-    if table_bucket.state != TableCatalogEntryState::Active {
-        return Ok(None);
-    }
-
-    let mut matched: Option<TableDataPlaneResource> = None;
-    for table in store.list_all_tables(bucket).await? {
-        if table.state != TableCatalogEntryState::Active {
-            continue;
+    Box::pin(async move {
+        if bucket.is_empty() || object.is_empty() {
+            return Ok(None);
         }
-        let warehouse_object_prefix = table_warehouse_object_prefix(&table)?;
-        if !object.starts_with(&warehouse_object_prefix) {
-            continue;
-        }
-        if let Some(current) = matched.as_ref() {
-            return Err(TableCatalogStoreError::Invalid(format!(
-                "object {object} matches overlapping active table warehouse prefixes {} and {warehouse_object_prefix}",
-                current.warehouse_object_prefix
-            )));
-        }
-        matched = Some(table_data_plane_resource_from_entry(table, warehouse_object_prefix));
-    }
 
-    Ok(matched)
+        let Some(table_bucket) = store.get_table_bucket(bucket).await? else {
+            return Ok(None);
+        };
+        if table_bucket.state != TableCatalogEntryState::Active {
+            return Ok(None);
+        }
+
+        let mut matched: Option<TableDataPlaneResource> = None;
+        for table in store.list_all_tables(bucket).await? {
+            if table.state != TableCatalogEntryState::Active {
+                continue;
+            }
+            let warehouse_object_prefix = table_warehouse_object_prefix(&table)?;
+            if !object.starts_with(&warehouse_object_prefix) {
+                continue;
+            }
+            if let Some(current) = matched.as_ref() {
+                return Err(TableCatalogStoreError::Invalid(format!(
+                    "object {object} matches overlapping active table warehouse prefixes {} and {warehouse_object_prefix}",
+                    current.warehouse_object_prefix
+                )));
+            }
+            matched = Some(table_data_plane_resource_from_entry(table, warehouse_object_prefix));
+        }
+
+        Ok(matched)
+    })
 }
 
 pub(crate) fn table_metadata_uuid(metadata: &serde_json::Value) -> TableCatalogStoreResult<&str> {
@@ -2926,22 +2928,26 @@ impl<'a, B> TableSnapshotGraphValidationContext<'a, B> {
 }
 
 impl<B: TableCatalogObjectBackend> TableSnapshotGraphValidationContext<'_, B> {
-    async fn read_object_limited(
-        &self,
-        bucket: &str,
-        object: &str,
+    fn read_object_limited<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
         max_size: usize,
-    ) -> TableCatalogStoreResult<Option<TableCatalogObject>> {
-        match self.reader {
-            Some(reader) => reader.read_object_limited(bucket, object, max_size).await,
-            None => self.backend.read_object_limited(bucket, object, max_size).await,
-        }
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<TableCatalogObject>>> {
+        Box::pin(async move {
+            match self.reader {
+                Some(reader) => reader.read_object_limited(bucket, object, max_size).await,
+                None => self.backend.read_object_limited(bucket, object, max_size).await,
+            }
+        })
     }
-    async fn object_exists(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<bool> {
-        match self.reader {
-            Some(reader) => reader.object_exists(bucket, object).await,
-            None => self.backend.object_exists(bucket, object).await,
-        }
+    fn object_exists<'a>(&'a self, bucket: &'a str, object: &'a str) -> BoxFuture<'a, TableCatalogStoreResult<bool>> {
+        Box::pin(async move {
+            match self.reader {
+                Some(reader) => reader.object_exists(bucket, object).await,
+                None => self.backend.object_exists(bucket, object).await,
+            }
+        })
     }
 }
 
@@ -3075,101 +3081,107 @@ enum SnapshotGraphValidation<'a> {
     BackupInventory,
 }
 
-pub(crate) async fn validate_table_snapshot_changes_with_publication<B>(
-    context: &TableSnapshotGraphValidationContext<'_, B>,
-    current_metadata: Option<&serde_json::Value>,
-    metadata: &serde_json::Value,
-) -> TableCatalogStoreResult<ValidatedIcebergSnapshotGraph>
+pub(crate) fn validate_table_snapshot_changes_with_publication<'a, B>(
+    context: &'a TableSnapshotGraphValidationContext<'a, B>,
+    current_metadata: Option<&'a serde_json::Value>,
+    metadata: &'a serde_json::Value,
+) -> BoxFuture<'a, TableCatalogStoreResult<ValidatedIcebergSnapshotGraph>>
 where
     B: TableCatalogObjectBackend + IcebergGraphPublication,
 {
-    // Typed evidence must come from the observer that performs every graph read.
-    let discovery = TableSnapshotGraphValidationContext::new(context.backend, context.table_bucket, context.entry);
-    validate_table_snapshot_changes(&discovery, current_metadata, metadata).await?;
-    let reads = context.backend.capture_graph_read_set()?;
-    ValidatedIcebergSnapshotGraph::from_validated_parts(context.entry, current_metadata, metadata, reads)
+    Box::pin(async move {
+        // Typed evidence must come from the observer that performs every graph read.
+        let discovery = TableSnapshotGraphValidationContext::new(context.backend, context.table_bucket, context.entry);
+        validate_table_snapshot_changes(&discovery, current_metadata, metadata).await?;
+        let reads = context.backend.capture_graph_read_set()?;
+        ValidatedIcebergSnapshotGraph::from_validated_parts(context.entry, current_metadata, metadata, reads)
+    })
 }
 
-pub(crate) async fn validate_table_snapshot_changes<B>(
-    context: &TableSnapshotGraphValidationContext<'_, B>,
-    current_metadata: Option<&serde_json::Value>,
-    metadata: &serde_json::Value,
-) -> TableCatalogStoreResult<()>
+pub(crate) fn validate_table_snapshot_changes<'a, B>(
+    context: &'a TableSnapshotGraphValidationContext<'a, B>,
+    current_metadata: Option<&'a serde_json::Value>,
+    metadata: &'a serde_json::Value,
+) -> BoxFuture<'a, TableCatalogStoreResult<()>>
 where
     B: TableCatalogObjectBackend,
 {
-    validate_table_snapshot_changes_with_budget(context, SnapshotGraphValidation::Commit(current_metadata), metadata).await?;
-    Ok(())
+    Box::pin(async move {
+        validate_table_snapshot_changes_with_budget(context, SnapshotGraphValidation::Commit(current_metadata), metadata).await?;
+        Ok(())
+    })
 }
 
-async fn validate_table_snapshot_changes_with_budget<B>(
-    context: &TableSnapshotGraphValidationContext<'_, B>,
-    validation: SnapshotGraphValidation<'_>,
-    metadata: &serde_json::Value,
-) -> TableCatalogStoreResult<SnapshotGraphReadBudget>
+fn validate_table_snapshot_changes_with_budget<'a, B>(
+    context: &'a TableSnapshotGraphValidationContext<'a, B>,
+    validation: SnapshotGraphValidation<'a>,
+    metadata: &'a serde_json::Value,
+) -> BoxFuture<'a, TableCatalogStoreResult<SnapshotGraphReadBudget>>
 where
     B: TableCatalogObjectBackend,
 {
-    validate_supported_table_metadata_fields(metadata)?;
-    let snapshot_ids = metadata_array_ids(metadata, "snapshots", "snapshot-id", "snapshot")?;
-    validate_table_statistics_references(metadata, &snapshot_ids)?;
-    let mut budget = SnapshotGraphReadBudget::default();
-    validate_table_statistics_objects(context, metadata).await?;
-    let format_version = table_metadata_format_version(metadata)?;
-    let current_metadata = match validation {
-        SnapshotGraphValidation::Commit(current_metadata) => current_metadata,
-        SnapshotGraphValidation::BackupInventory => None,
-    };
-    let snapshots = snapshots_requiring_graph_validation(current_metadata, metadata)?;
-    for snapshot in snapshots {
-        snapshot
-            .get("snapshot-id")
-            .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot-id must be an integer".to_string()))?;
-        let snapshot_sequence_number = snapshot
-            .get("sequence-number")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0);
-        let graph_format_version = if format_version == 2 && snapshot.get("manifests").is_some() {
-            match validation {
-                // A persisted upgrade can retain an inline v1 snapshot. Walk
-                // its full graph using v1 manifest and file constraints.
-                SnapshotGraphValidation::BackupInventory if snapshot_sequence_number == 0 => 1,
-                SnapshotGraphValidation::Commit(current_metadata)
-                    if snapshot_is_retained_v1_history(current_metadata, snapshot) =>
-                {
-                    format_version
-                }
-                _ => {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "new Iceberg v2 snapshots require manifest-list".to_string(),
-                    ));
-                }
-            }
-        } else {
-            format_version
+    Box::pin(async move {
+        validate_supported_table_metadata_fields(metadata)?;
+        let snapshot_ids = metadata_array_ids(metadata, "snapshots", "snapshot-id", "snapshot")?;
+        validate_table_statistics_references(metadata, &snapshot_ids)?;
+        let mut budget = SnapshotGraphReadBudget::default();
+        validate_table_statistics_objects(context, metadata).await?;
+        let format_version = table_metadata_format_version(metadata)?;
+        let current_metadata = match validation {
+            SnapshotGraphValidation::Commit(current_metadata) => current_metadata,
+            SnapshotGraphValidation::BackupInventory => None,
         };
-        let manifests = snapshot_graph_manifest_references(
-            context,
-            metadata,
-            snapshot,
-            graph_format_version,
-            snapshot_sequence_number,
-            &mut budget,
-        )
-        .await?;
-        let mut seen_files = BTreeSet::new();
-        for references in &manifests {
-            for reference in references.iter() {
-                if !seen_files.insert(reference.location.as_str()) {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "snapshot contains a duplicate file reference".to_string(),
-                    ));
+        let snapshots = snapshots_requiring_graph_validation(current_metadata, metadata)?;
+        for snapshot in snapshots {
+            snapshot
+                .get("snapshot-id")
+                .and_then(serde_json::Value::as_i64)
+                .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot-id must be an integer".to_string()))?;
+            let snapshot_sequence_number = snapshot
+                .get("sequence-number")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let graph_format_version = if format_version == 2 && snapshot.get("manifests").is_some() {
+                match validation {
+                    // A persisted upgrade can retain an inline v1 snapshot. Walk
+                    // its full graph using v1 manifest and file constraints.
+                    SnapshotGraphValidation::BackupInventory if snapshot_sequence_number == 0 => 1,
+                    SnapshotGraphValidation::Commit(current_metadata)
+                        if snapshot_is_retained_v1_history(current_metadata, snapshot) =>
+                    {
+                        format_version
+                    }
+                    _ => {
+                        return Err(TableCatalogStoreError::Invalid(
+                            "new Iceberg v2 snapshots require manifest-list".to_string(),
+                        ));
+                    }
+                }
+            } else {
+                format_version
+            };
+            let manifests = snapshot_graph_manifest_references(
+                context,
+                metadata,
+                snapshot,
+                graph_format_version,
+                snapshot_sequence_number,
+                &mut budget,
+            )
+            .await?;
+            let mut seen_files = BTreeSet::new();
+            for references in &manifests {
+                for reference in references.iter() {
+                    if !seen_files.insert(reference.location.as_str()) {
+                        return Err(TableCatalogStoreError::Invalid(
+                            "snapshot contains a duplicate file reference".to_string(),
+                        ));
+                    }
                 }
             }
         }
-    }
-    Ok(budget)
+        Ok(budget)
+    })
 }
 
 /// Validates every retained snapshot and returns its bounded physical object inventory.
@@ -3178,42 +3190,45 @@ where
 /// references are included, and every such object has passed the existing existence validation. This uses the
 /// validator's existing caches without another storage traversal or Avro decode. Statistics are enumerated
 /// separately with `table_statistics_object_references`.
-pub(crate) async fn validated_table_snapshot_graph_inventory<B>(
-    context: &TableSnapshotGraphValidationContext<'_, B>,
-    metadata: &serde_json::Value,
-) -> TableCatalogStoreResult<BTreeMap<String, TableMetadataMaintenanceObjectKind>>
+pub(crate) fn validated_table_snapshot_graph_inventory<'a, B>(
+    context: &'a TableSnapshotGraphValidationContext<'a, B>,
+    metadata: &'a serde_json::Value,
+) -> BoxFuture<'a, TableCatalogStoreResult<BTreeMap<String, TableMetadataMaintenanceObjectKind>>>
 where
     B: TableCatalogObjectBackend,
 {
-    let budget = validate_table_snapshot_changes_with_budget(context, SnapshotGraphValidation::BackupInventory, metadata).await?;
-    let mut inventory = BTreeMap::new();
-    for object in budget.manifest_lists.keys() {
-        insert_validated_snapshot_graph_inventory_object(
-            &mut inventory,
-            object.clone(),
-            TableMetadataMaintenanceObjectKind::ManifestList,
-        )?;
-    }
-    for (object, manifest) in &budget.manifests {
-        insert_validated_snapshot_graph_inventory_object(
-            &mut inventory,
-            object.clone(),
-            TableMetadataMaintenanceObjectKind::ManifestFile,
-        )?;
-        for reference in manifest.references.iter() {
-            if !matches!(reference.entry_status, Some(0 | 1)) {
-                continue;
-            }
-            let object = snapshot_graph_object_key(context, &reference.location, reference.object_kind.clone())?;
-            if !budget.validated_live_objects.contains(&object) {
-                return Err(TableCatalogStoreError::Internal(
-                    "snapshot inventory contains a live object without successful existence validation".to_string(),
-                ));
-            }
-            insert_validated_snapshot_graph_inventory_object(&mut inventory, object, reference.object_kind.clone())?;
+    Box::pin(async move {
+        let budget =
+            validate_table_snapshot_changes_with_budget(context, SnapshotGraphValidation::BackupInventory, metadata).await?;
+        let mut inventory = BTreeMap::new();
+        for object in budget.manifest_lists.keys() {
+            insert_validated_snapshot_graph_inventory_object(
+                &mut inventory,
+                object.clone(),
+                TableMetadataMaintenanceObjectKind::ManifestList,
+            )?;
         }
-    }
-    Ok(inventory)
+        for (object, manifest) in &budget.manifests {
+            insert_validated_snapshot_graph_inventory_object(
+                &mut inventory,
+                object.clone(),
+                TableMetadataMaintenanceObjectKind::ManifestFile,
+            )?;
+            for reference in manifest.references.iter() {
+                if !matches!(reference.entry_status, Some(0 | 1)) {
+                    continue;
+                }
+                let object = snapshot_graph_object_key(context, &reference.location, reference.object_kind.clone())?;
+                if !budget.validated_live_objects.contains(&object) {
+                    return Err(TableCatalogStoreError::Internal(
+                        "snapshot inventory contains a live object without successful existence validation".to_string(),
+                    ));
+                }
+                insert_validated_snapshot_graph_inventory_object(&mut inventory, object, reference.object_kind.clone())?;
+            }
+        }
+        Ok(inventory)
+    })
 }
 
 fn insert_validated_snapshot_graph_inventory_object(
@@ -3268,73 +3283,73 @@ fn snapshot_is_retained_v1_history(current_metadata: Option<&serde_json::Value>,
     current_snapshot == target_snapshot
 }
 
-pub(crate) async fn validate_table_statistics_objects<B>(
-    context: &TableSnapshotGraphValidationContext<'_, B>,
-    metadata: &serde_json::Value,
-) -> TableCatalogStoreResult<()>
+pub(crate) fn validate_table_statistics_objects<'a, B>(
+    context: &'a TableSnapshotGraphValidationContext<'a, B>,
+    metadata: &'a serde_json::Value,
+) -> BoxFuture<'a, TableCatalogStoreResult<()>>
 where
     B: TableCatalogObjectBackend,
 {
-    if context.entry.table_bucket != context.table_bucket {
-        return Err(TableCatalogStoreError::Invalid(
-            "statistics object is outside the table bucket".to_string(),
-        ));
-    }
-    let warehouse_object_prefix = table_warehouse_object_prefix(context.entry)?;
-    let mut objects = BTreeMap::new();
-    let mut total_size = 0usize;
-    for (field, kind) in [
-        ("statistics", IcebergStatisticsFileKind::Table),
-        ("partition-statistics", IcebergStatisticsFileKind::Partition),
-    ] {
-        let Some(values) = metadata.get(field).and_then(serde_json::Value::as_array) else {
-            continue;
-        };
-        for value in values {
-            let location = value
-                .get("statistics-path")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{field}.statistics-path must be a string")))?;
-            let object_key = table_catalog_object_key_from_location(context.table_bucket, location)
-                .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{field} object location is invalid")))?;
-            if !object_key.starts_with(&warehouse_object_prefix) {
-                return Err(TableCatalogStoreError::Invalid(format!("{field} object is outside the table warehouse")));
-            }
-            let file_size = value
-                .get("file-size-in-bytes")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|size| usize::try_from(size).ok())
-                .filter(|size| *size <= TABLE_STATISTICS_FILE_MAX_SIZE)
-                .ok_or_else(|| {
-                    TableCatalogStoreError::Invalid(format!("{field} file-size-in-bytes exceeds the validation limit"))
-                })?;
-            if let Some(previous) = objects.get(&object_key) {
-                if *previous != (file_size, kind) {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "statistics object is declared with inconsistent metadata".to_string(),
-                    ));
-                }
-                continue;
-            }
-            total_size = total_size
-                .checked_add(file_size)
-                .filter(|size| *size <= TABLE_COMMIT_MAX_STATISTICS_BYTES)
-                .ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("statistics bytes exceed the commit validation limit".to_string())
-                })?;
-            objects.insert(object_key, (file_size, kind));
+    Box::pin(async move {
+        if context.entry.table_bucket != context.table_bucket {
+            return Err(TableCatalogStoreError::Invalid(
+                "statistics object is outside the table bucket".to_string(),
+            ));
         }
-    }
+        let warehouse_object_prefix = table_warehouse_object_prefix(context.entry)?;
+        let mut objects = BTreeMap::new();
+        let mut total_size = 0usize;
+        for (field, kind) in [
+            ("statistics", IcebergStatisticsFileKind::Table),
+            ("partition-statistics", IcebergStatisticsFileKind::Partition),
+        ] {
+            let Some(values) = metadata.get(field).and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            for value in values {
+                let location = value
+                    .get("statistics-path")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{field}.statistics-path must be a string")))?;
+                let object_key = table_catalog_object_key_from_location(context.table_bucket, location)
+                    .ok_or_else(|| TableCatalogStoreError::Invalid(format!("{field} object location is invalid")))?;
+                if !object_key.starts_with(&warehouse_object_prefix) {
+                    return Err(TableCatalogStoreError::Invalid(format!("{field} object is outside the table warehouse")));
+                }
+                let file_size = value
+                    .get("file-size-in-bytes")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|size| usize::try_from(size).ok())
+                    .filter(|size| *size <= TABLE_STATISTICS_FILE_MAX_SIZE)
+                    .ok_or_else(|| {
+                        TableCatalogStoreError::Invalid(format!("{field} file-size-in-bytes exceeds the validation limit"))
+                    })?;
+                if let Some(previous) = objects.get(&object_key) {
+                    if *previous != (file_size, kind) {
+                        return Err(TableCatalogStoreError::Invalid(
+                            "statistics object is declared with inconsistent metadata".to_string(),
+                        ));
+                    }
+                    continue;
+                }
+                total_size = total_size
+                    .checked_add(file_size)
+                    .filter(|size| *size <= TABLE_COMMIT_MAX_STATISTICS_BYTES)
+                    .ok_or_else(|| {
+                        TableCatalogStoreError::Invalid("statistics bytes exceed the commit validation limit".to_string())
+                    })?;
+                objects.insert(object_key, (file_size, kind));
+            }
+        }
 
-    if objects.len() > TABLE_COMMIT_MAX_STATISTICS_OBJECTS {
-        return Err(TableCatalogStoreError::Invalid(
-            "statistics object count exceeds the commit limit".to_string(),
-        ));
-    }
-    let bucket = context.table_bucket;
-    stream::iter(objects)
-        .map(move |(object_key, (expected_size, kind))| {
-            async move {
+        if objects.len() > TABLE_COMMIT_MAX_STATISTICS_OBJECTS {
+            return Err(TableCatalogStoreError::Invalid(
+                "statistics object count exceeds the commit limit".to_string(),
+            ));
+        }
+        let bucket = context.table_bucket;
+        stream::iter(objects)
+            .map(move |(object_key, (expected_size, kind))| async move {
                 let object = context
                     .read_object_limited(bucket, &object_key, expected_size)
                     .await?
@@ -3360,31 +3375,34 @@ where
                     }));
                 }
                 Ok(())
-            }
-        })
-        .buffered(TABLE_COMMIT_OBJECT_VALIDATION_CONCURRENCY)
-        .try_for_each(|()| async { Ok(()) })
-        .await
+            })
+            .buffered(TABLE_COMMIT_OBJECT_VALIDATION_CONCURRENCY)
+            .try_for_each(|()| async { Ok(()) })
+            .await
+    })
 }
 
-async fn validate_object_keys_exist<B>(
-    context: &TableSnapshotGraphValidationContext<'_, B>,
+fn validate_object_keys_exist<'a, B>(
+    context: &'a TableSnapshotGraphValidationContext<'a, B>,
     object_keys: impl IntoIterator<Item = String>,
     missing_message: &'static str,
-) -> TableCatalogStoreResult<()>
+) -> BoxFuture<'a, TableCatalogStoreResult<()>>
 where
     B: TableCatalogObjectBackend,
 {
-    stream::iter(object_keys)
-        .map(move |object_key| async move {
-            if !context.object_exists(context.table_bucket, &object_key).await? {
-                return Err(TableCatalogStoreError::Invalid(missing_message.to_string()));
-            }
-            Ok(())
-        })
-        .buffered(TABLE_COMMIT_OBJECT_VALIDATION_CONCURRENCY)
-        .try_for_each(|()| async { Ok(()) })
-        .await
+    let object_keys: Vec<String> = object_keys.into_iter().collect();
+    Box::pin(async move {
+        stream::iter(object_keys)
+            .map(move |object_key| async move {
+                if !context.object_exists(context.table_bucket, &object_key).await? {
+                    return Err(TableCatalogStoreError::Invalid(missing_message.to_string()));
+                }
+                Ok(())
+            })
+            .buffered(TABLE_COMMIT_OBJECT_VALIDATION_CONCURRENCY)
+            .try_for_each(|()| async { Ok(()) })
+            .await
+    })
 }
 
 fn snapshots_requiring_graph_validation<'a>(
@@ -3500,103 +3518,108 @@ fn normalized_partition_spec_definitions(
         .collect()
 }
 
-async fn snapshot_graph_manifest_references<B>(
-    context: &TableSnapshotGraphValidationContext<'_, B>,
-    metadata: &serde_json::Value,
-    snapshot: &serde_json::Value,
+type SnapshotGraphManifestReferences = Vec<Arc<Vec<ManifestDataFileReference>>>;
+type SnapshotGraphManifestLocations = Arc<Vec<SnapshotGraphManifestLocation>>;
+
+fn snapshot_graph_manifest_references<'a, B>(
+    context: &'a TableSnapshotGraphValidationContext<'a, B>,
+    metadata: &'a serde_json::Value,
+    snapshot: &'a serde_json::Value,
     format_version: u16,
     snapshot_sequence_number: i64,
-    budget: &mut SnapshotGraphReadBudget,
-) -> TableCatalogStoreResult<Vec<Arc<Vec<ManifestDataFileReference>>>>
+    budget: &'a mut SnapshotGraphReadBudget,
+) -> BoxFuture<'a, TableCatalogStoreResult<SnapshotGraphManifestReferences>>
 where
     B: TableCatalogObjectBackend,
 {
-    let manifest_locations =
-        snapshot_graph_manifest_locations(context, snapshot, format_version, snapshot_sequence_number, budget).await?;
-    let partition_spec_ids = table_metadata_partition_spec_ids(metadata)?;
-    let mut manifests = Vec::with_capacity(manifest_locations.len());
-    let mut seen_manifest_paths = BTreeSet::new();
-    for manifest_location in manifest_locations.iter() {
-        budget.charge_manifest_traversals(1)?;
-        validate_snapshot_graph_manifest_location(manifest_location, format_version, snapshot_sequence_number)?;
-        match manifest_location.partition_spec_id {
-            Some(partition_spec_id) if !partition_spec_ids.contains(&partition_spec_id) => {
-                return Err(TableCatalogStoreError::Invalid(format!(
-                    "snapshot manifest references missing partition spec {partition_spec_id}"
-                )));
+    Box::pin(async move {
+        let manifest_locations =
+            snapshot_graph_manifest_locations(context, snapshot, format_version, snapshot_sequence_number, budget).await?;
+        let partition_spec_ids = table_metadata_partition_spec_ids(metadata)?;
+        let mut manifests = Vec::with_capacity(manifest_locations.len());
+        let mut seen_manifest_paths = BTreeSet::new();
+        for manifest_location in manifest_locations.iter() {
+            budget.charge_manifest_traversals(1)?;
+            validate_snapshot_graph_manifest_location(manifest_location, format_version, snapshot_sequence_number)?;
+            match manifest_location.partition_spec_id {
+                Some(partition_spec_id) if !partition_spec_ids.contains(&partition_spec_id) => {
+                    return Err(TableCatalogStoreError::Invalid(format!(
+                        "snapshot manifest references missing partition spec {partition_spec_id}"
+                    )));
+                }
+                None if manifest_location.from_manifest_list => {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "manifest-list entry is missing partition_spec_id".to_string(),
+                    ));
+                }
+                _ => {}
             }
-            None if manifest_location.from_manifest_list => {
+            if !seen_manifest_paths.insert(manifest_location.manifest_path.as_str()) {
                 return Err(TableCatalogStoreError::Invalid(
-                    "manifest-list entry is missing partition_spec_id".to_string(),
+                    "snapshot contains a duplicate manifest reference".to_string(),
                 ));
             }
-            _ => {}
-        }
-        if !seen_manifest_paths.insert(manifest_location.manifest_path.as_str()) {
-            return Err(TableCatalogStoreError::Invalid(
-                "snapshot contains a duplicate manifest reference".to_string(),
-            ));
-        }
-        let manifest_key = snapshot_graph_object_key(
-            context,
-            &manifest_location.manifest_path,
-            TableMetadataMaintenanceObjectKind::ManifestFile,
-        )?;
-        let cached_manifest = if let Some(manifest) = budget.manifests.get(&manifest_key) {
-            manifest.clone()
-        } else {
-            budget.charge_manifests(1)?;
-            let manifest_object = context
-                .read_object_limited(context.table_bucket, &manifest_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
-                .await?
-                .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot manifest object is missing".to_string()))?;
-            let manifest_size = manifest_object.data.len();
-            budget.charge_avro_bytes(manifest_size)?;
-            let decoded_manifest = decode_manifest_avro_async(manifest_object.data).await?;
-            budget.charge_decoded_avro_bytes(decoded_manifest.decoded_size)?;
-            let manifest = CachedSnapshotGraphManifest {
-                object_size: manifest_size,
-                partition_spec_id: decoded_manifest.partition_spec_id,
-                references: Arc::new(decoded_manifest.references),
-            };
-            budget.manifests.insert(manifest_key, manifest.clone());
-            manifest
-        };
-        if manifest_location
-            .manifest_length
-            .is_some_and(|declared| u64::try_from(cached_manifest.object_size).ok() != Some(declared))
-        {
-            return Err(TableCatalogStoreError::Invalid(
-                "manifest-list manifest_length does not match the manifest object".to_string(),
-            ));
-        }
-        if manifest_location.from_manifest_list
-            && cached_manifest
-                .partition_spec_id
-                .is_some_and(|manifest_spec_id| Some(manifest_spec_id) != manifest_location.partition_spec_id)
-        {
-            return Err(TableCatalogStoreError::Invalid(
-                "manifest partition-spec-id does not match its manifest-list entry".to_string(),
-            ));
-        }
-        let references = cached_manifest.references;
-        validate_snapshot_graph_manifest_content(manifest_location, references.as_ref())?;
-        budget.charge_file_references(references.len())?;
-        validate_snapshot_graph_data_files(
-            context,
-            references.as_ref(),
-            budget,
-            format_version,
-            if manifest_location.from_manifest_list && manifest_location.format_version == 1 {
-                0
+            let manifest_key = snapshot_graph_object_key(
+                context,
+                &manifest_location.manifest_path,
+                TableMetadataMaintenanceObjectKind::ManifestFile,
+            )?;
+            let cached_manifest = if let Some(manifest) = budget.manifests.get(&manifest_key) {
+                manifest.clone()
             } else {
-                manifest_location.sequence_number.unwrap_or(snapshot_sequence_number)
-            },
-        )
-        .await?;
-        manifests.push(references);
-    }
-    Ok(manifests)
+                budget.charge_manifests(1)?;
+                let manifest_object = context
+                    .read_object_limited(context.table_bucket, &manifest_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
+                    .await?
+                    .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot manifest object is missing".to_string()))?;
+                let manifest_size = manifest_object.data.len();
+                budget.charge_avro_bytes(manifest_size)?;
+                let decoded_manifest = decode_manifest_avro_async(manifest_object.data).await?;
+                budget.charge_decoded_avro_bytes(decoded_manifest.decoded_size)?;
+                let manifest = CachedSnapshotGraphManifest {
+                    object_size: manifest_size,
+                    partition_spec_id: decoded_manifest.partition_spec_id,
+                    references: Arc::new(decoded_manifest.references),
+                };
+                budget.manifests.insert(manifest_key, manifest.clone());
+                manifest
+            };
+            if manifest_location
+                .manifest_length
+                .is_some_and(|declared| u64::try_from(cached_manifest.object_size).ok() != Some(declared))
+            {
+                return Err(TableCatalogStoreError::Invalid(
+                    "manifest-list manifest_length does not match the manifest object".to_string(),
+                ));
+            }
+            if manifest_location.from_manifest_list
+                && cached_manifest
+                    .partition_spec_id
+                    .is_some_and(|manifest_spec_id| Some(manifest_spec_id) != manifest_location.partition_spec_id)
+            {
+                return Err(TableCatalogStoreError::Invalid(
+                    "manifest partition-spec-id does not match its manifest-list entry".to_string(),
+                ));
+            }
+            let references = cached_manifest.references;
+            validate_snapshot_graph_manifest_content(manifest_location, references.as_ref())?;
+            budget.charge_file_references(references.len())?;
+            validate_snapshot_graph_data_files(
+                context,
+                references.as_ref(),
+                budget,
+                format_version,
+                if manifest_location.from_manifest_list && manifest_location.format_version == 1 {
+                    0
+                } else {
+                    manifest_location.sequence_number.unwrap_or(snapshot_sequence_number)
+                },
+            )
+            .await?;
+            manifests.push(references);
+        }
+        Ok(manifests)
+    })
 }
 
 fn validate_snapshot_graph_manifest_content(
@@ -3621,88 +3644,90 @@ fn validate_snapshot_graph_manifest_content(
     Ok(())
 }
 
-async fn snapshot_graph_manifest_locations<B>(
-    context: &TableSnapshotGraphValidationContext<'_, B>,
-    snapshot: &serde_json::Value,
+fn snapshot_graph_manifest_locations<'a, B>(
+    context: &'a TableSnapshotGraphValidationContext<'a, B>,
+    snapshot: &'a serde_json::Value,
     format_version: u16,
     snapshot_sequence_number: i64,
-    budget: &mut SnapshotGraphReadBudget,
-) -> TableCatalogStoreResult<Arc<Vec<SnapshotGraphManifestLocation>>>
+    budget: &'a mut SnapshotGraphReadBudget,
+) -> BoxFuture<'a, TableCatalogStoreResult<SnapshotGraphManifestLocations>>
 where
     B: TableCatalogObjectBackend,
 {
-    if let Some(manifest_list_location) = snapshot.get("manifest-list").and_then(serde_json::Value::as_str) {
-        let manifest_list_key =
-            snapshot_graph_object_key(context, manifest_list_location, TableMetadataMaintenanceObjectKind::ManifestList)?;
-        let references = if let Some(references) = budget.manifest_lists.get(&manifest_list_key) {
-            return Ok(Arc::clone(references));
-        } else {
-            let manifest_list_object = context
-                .read_object_limited(context.table_bucket, &manifest_list_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
-                .await?
-                .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot manifest-list object is missing".to_string()))?;
-            budget.charge_avro_bytes(manifest_list_object.data.len())?;
-            let decoded_manifest_list = decode_manifest_list_avro_async(manifest_list_object.data).await?;
-            budget.charge_decoded_avro_bytes(decoded_manifest_list.decoded_size)?;
-            decoded_manifest_list.references
-        };
-        let references = Arc::new(
-            references
-                .into_iter()
-                .map(|reference| SnapshotGraphManifestLocation {
-                    manifest_path: reference.manifest_path,
-                    format_version: reference.format_version,
-                    manifest_length: reference.manifest_length,
-                    partition_spec_id: reference.partition_spec_id,
-                    content: reference.content,
-                    sequence_number: reference.sequence_number,
-                    min_sequence_number: reference.min_sequence_number,
-                    added_snapshot_id: reference.added_snapshot_id,
-                    added_files_count: reference.added_files_count,
-                    existing_files_count: reference.existing_files_count,
-                    deleted_files_count: reference.deleted_files_count,
-                    added_rows_count: reference.added_rows_count,
-                    existing_rows_count: reference.existing_rows_count,
-                    deleted_rows_count: reference.deleted_rows_count,
-                    from_manifest_list: true,
-                })
-                .collect(),
-        );
-        budget.manifest_lists.insert(manifest_list_key, Arc::clone(&references));
-        return Ok(references);
-    }
-
-    let Some(manifests) = snapshot.get("manifests").and_then(serde_json::Value::as_array) else {
-        return Err(TableCatalogStoreError::Invalid("snapshot manifest-list is required".to_string()));
-    };
-    Ok(Arc::new(
-        manifests
-            .iter()
-            .map(|manifest| {
-                manifest
-                    .as_str()
-                    .filter(|manifest| !manifest.is_empty())
-                    .map(|manifest| SnapshotGraphManifestLocation {
-                        manifest_path: manifest.to_string(),
-                        format_version,
-                        manifest_length: None,
-                        partition_spec_id: None,
-                        content: None,
-                        sequence_number: Some(snapshot_sequence_number),
-                        min_sequence_number: None,
-                        added_snapshot_id: None,
-                        added_files_count: None,
-                        existing_files_count: None,
-                        deleted_files_count: None,
-                        added_rows_count: None,
-                        existing_rows_count: None,
-                        deleted_rows_count: None,
-                        from_manifest_list: false,
+    Box::pin(async move {
+        if let Some(manifest_list_location) = snapshot.get("manifest-list").and_then(serde_json::Value::as_str) {
+            let manifest_list_key =
+                snapshot_graph_object_key(context, manifest_list_location, TableMetadataMaintenanceObjectKind::ManifestList)?;
+            let references = if let Some(references) = budget.manifest_lists.get(&manifest_list_key) {
+                return Ok(Arc::clone(references));
+            } else {
+                let manifest_list_object = context
+                    .read_object_limited(context.table_bucket, &manifest_list_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
+                    .await?
+                    .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot manifest-list object is missing".to_string()))?;
+                budget.charge_avro_bytes(manifest_list_object.data.len())?;
+                let decoded_manifest_list = decode_manifest_list_avro_async(manifest_list_object.data).await?;
+                budget.charge_decoded_avro_bytes(decoded_manifest_list.decoded_size)?;
+                decoded_manifest_list.references
+            };
+            let references = Arc::new(
+                references
+                    .into_iter()
+                    .map(|reference| SnapshotGraphManifestLocation {
+                        manifest_path: reference.manifest_path,
+                        format_version: reference.format_version,
+                        manifest_length: reference.manifest_length,
+                        partition_spec_id: reference.partition_spec_id,
+                        content: reference.content,
+                        sequence_number: reference.sequence_number,
+                        min_sequence_number: reference.min_sequence_number,
+                        added_snapshot_id: reference.added_snapshot_id,
+                        added_files_count: reference.added_files_count,
+                        existing_files_count: reference.existing_files_count,
+                        deleted_files_count: reference.deleted_files_count,
+                        added_rows_count: reference.added_rows_count,
+                        existing_rows_count: reference.existing_rows_count,
+                        deleted_rows_count: reference.deleted_rows_count,
+                        from_manifest_list: true,
                     })
-                    .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot manifest location must be a string".to_string()))
-            })
-            .collect::<TableCatalogStoreResult<Vec<_>>>()?,
-    ))
+                    .collect(),
+            );
+            budget.manifest_lists.insert(manifest_list_key, Arc::clone(&references));
+            return Ok(references);
+        }
+
+        let Some(manifests) = snapshot.get("manifests").and_then(serde_json::Value::as_array) else {
+            return Err(TableCatalogStoreError::Invalid("snapshot manifest-list is required".to_string()));
+        };
+        Ok(Arc::new(
+            manifests
+                .iter()
+                .map(|manifest| {
+                    manifest
+                        .as_str()
+                        .filter(|manifest| !manifest.is_empty())
+                        .map(|manifest| SnapshotGraphManifestLocation {
+                            manifest_path: manifest.to_string(),
+                            format_version,
+                            manifest_length: None,
+                            partition_spec_id: None,
+                            content: None,
+                            sequence_number: Some(snapshot_sequence_number),
+                            min_sequence_number: None,
+                            added_snapshot_id: None,
+                            added_files_count: None,
+                            existing_files_count: None,
+                            deleted_files_count: None,
+                            added_rows_count: None,
+                            existing_rows_count: None,
+                            deleted_rows_count: None,
+                            from_manifest_list: false,
+                        })
+                        .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot manifest location must be a string".to_string()))
+                })
+                .collect::<TableCatalogStoreResult<Vec<_>>>()?,
+        ))
+    })
 }
 
 fn validate_snapshot_graph_manifest_location(
@@ -3847,36 +3872,38 @@ fn validate_snapshot_graph_data_file_reference(
     Ok(())
 }
 
-async fn validate_snapshot_graph_data_files<B>(
-    context: &TableSnapshotGraphValidationContext<'_, B>,
-    references: &[ManifestDataFileReference],
-    budget: &mut SnapshotGraphReadBudget,
+fn validate_snapshot_graph_data_files<'a, B>(
+    context: &'a TableSnapshotGraphValidationContext<'a, B>,
+    references: &'a [ManifestDataFileReference],
+    budget: &'a mut SnapshotGraphReadBudget,
     format_version: u16,
     manifest_sequence_number: i64,
-) -> TableCatalogStoreResult<()>
+) -> BoxFuture<'a, TableCatalogStoreResult<()>>
 where
     B: TableCatalogObjectBackend,
 {
-    let mut live_object_keys = Vec::with_capacity(references.len());
-    for reference in references {
-        validate_snapshot_graph_data_file_reference(reference, format_version, manifest_sequence_number)?;
-        let object_key = snapshot_graph_object_key(context, &reference.location, reference.object_kind.clone())?;
-        match reference.entry_status {
-            Some(0 | 1) if budget.validated_live_objects.insert(object_key.clone()) => {
-                live_object_keys.push(object_key);
-            }
-            Some(0 | 1) => {}
-            Some(2) => {}
-            Some(_) => {
-                return Err(TableCatalogStoreError::Invalid("manifest entry status is unsupported".to_string()));
-            }
-            None => {
-                return Err(TableCatalogStoreError::Invalid("manifest entry status is required".to_string()));
+    Box::pin(async move {
+        let mut live_object_keys = Vec::with_capacity(references.len());
+        for reference in references {
+            validate_snapshot_graph_data_file_reference(reference, format_version, manifest_sequence_number)?;
+            let object_key = snapshot_graph_object_key(context, &reference.location, reference.object_kind.clone())?;
+            match reference.entry_status {
+                Some(0 | 1) if budget.validated_live_objects.insert(object_key.clone()) => {
+                    live_object_keys.push(object_key);
+                }
+                Some(0 | 1) => {}
+                Some(2) => {}
+                Some(_) => {
+                    return Err(TableCatalogStoreError::Invalid("manifest entry status is unsupported".to_string()));
+                }
+                None => {
+                    return Err(TableCatalogStoreError::Invalid("manifest entry status is required".to_string()));
+                }
             }
         }
-    }
 
-    validate_object_keys_exist(context, live_object_keys, "manifest referenced data file is missing").await
+        validate_object_keys_exist(context, live_object_keys, "manifest referenced data file is missing").await
+    })
 }
 
 fn snapshot_graph_object_key<B>(

@@ -32,7 +32,7 @@ use crate::table_catalog::{
     IcebergGraphObserverId, IcebergGraphPublication, IcebergGraphReadSet, TableCatalogStore,
 };
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream};
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use hyper::Method;
@@ -1156,18 +1156,20 @@ fn exists_status(exists: bool) -> StatusCode {
     }
 }
 
-async fn authorize_table_catalog_request(req: &AdminRequest, action: AdminAction) -> S3Result<()> {
-    let principal = table_catalog_request_principal(req).await?;
-    validate_admin_action_with_bucket_object_for_iam(
-        principal.iam_store,
-        req.headers(),
-        &principal.credentials,
-        principal.owner,
-        Action::AdminAction(action),
-        req.envelope(),
-        AdminResourceScope::bucket(""),
-    )
-    .await
+fn authorize_table_catalog_request(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        let principal = table_catalog_request_principal(req).await?;
+        validate_admin_action_with_bucket_object_for_iam(
+            principal.iam_store,
+            req.headers(),
+            &principal.credentials,
+            principal.owner,
+            Action::AdminAction(action),
+            req.envelope(),
+            AdminResourceScope::bucket(""),
+        )
+        .await
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -1229,68 +1231,88 @@ impl<'a> TableCatalogResource<'a> {
     }
 }
 
-async fn authorize_table_catalog_resource_request(
-    req: &AdminRequest,
-    resource: &TableCatalogResource<'_>,
+fn authorize_table_catalog_resource_request<'a>(
+    req: &'a AdminRequest,
+    resource: &'a TableCatalogResource<'a>,
     action: AdminAction,
-) -> S3Result<TableCatalogRequestPrincipal> {
-    let principal = table_catalog_request_principal(req).await?;
+) -> BoxFuture<'a, S3Result<TableCatalogRequestPrincipal>> {
+    Box::pin(async move {
+        let principal = table_catalog_request_principal(req).await?;
 
-    authorize_table_catalog_resource_for_principal(req, &principal, resource, action).await?;
-    Ok(principal)
+        authorize_table_catalog_resource_for_principal(req, &principal, resource, action).await?;
+        Ok(principal)
+    })
 }
 
-async fn authorize_table_catalog_resource_for_principal(
-    req: &AdminRequest,
-    principal: &TableCatalogRequestPrincipal,
-    resource: &TableCatalogResource<'_>,
+fn authorize_table_catalog_resource_for_principal<'a>(
+    req: &'a AdminRequest,
+    principal: &'a TableCatalogRequestPrincipal,
+    resource: &'a TableCatalogResource<'a>,
     action: AdminAction,
-) -> S3Result<()> {
-    let object_path = resource.object_path();
-    authorize_table_catalog_object_for_principal(req, principal, resource.warehouse, object_path.as_deref().unwrap_or(""), action)
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let object_path = resource.object_path();
+        authorize_table_catalog_object_for_principal(
+            req,
+            principal,
+            resource.warehouse,
+            object_path.as_deref().unwrap_or(""),
+            action,
+        )
         .await
+    })
 }
 
-async fn authorize_table_warehouse_location_request(req: &AdminRequest, bucket: &str, location: &str) -> S3Result<()> {
-    let principal = table_catalog_request_principal(req).await?;
-    authorize_table_warehouse_location_for_principal(req, &principal, bucket, location).await
+fn authorize_table_warehouse_location_request<'a>(
+    req: &'a AdminRequest,
+    bucket: &'a str,
+    location: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let principal = table_catalog_request_principal(req).await?;
+        authorize_table_warehouse_location_for_principal(req, &principal, bucket, location).await
+    })
 }
 
-async fn authorize_table_warehouse_location_for_principal(
-    req: &AdminRequest,
-    principal: &TableCatalogRequestPrincipal,
-    bucket: &str,
-    location: &str,
-) -> S3Result<()> {
-    let prefix =
-        crate::table_catalog::table_warehouse_object_prefix_from_location(bucket, location).map_err(catalog_store_error)?;
-    authorize_table_catalog_object_for_principal(
-        req,
-        principal,
-        bucket,
-        prefix.trim_end_matches('/'),
-        AdminAction::ClaimTableLocationAction,
-    )
-    .await
+fn authorize_table_warehouse_location_for_principal<'a>(
+    req: &'a AdminRequest,
+    principal: &'a TableCatalogRequestPrincipal,
+    bucket: &'a str,
+    location: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let prefix =
+            crate::table_catalog::table_warehouse_object_prefix_from_location(bucket, location).map_err(catalog_store_error)?;
+        authorize_table_catalog_object_for_principal(
+            req,
+            principal,
+            bucket,
+            prefix.trim_end_matches('/'),
+            AdminAction::ClaimTableLocationAction,
+        )
+        .await
+    })
 }
 
-async fn authorize_table_catalog_object_for_principal(
-    req: &AdminRequest,
-    principal: &TableCatalogRequestPrincipal,
-    bucket: &str,
-    object: &str,
+fn authorize_table_catalog_object_for_principal<'a>(
+    req: &'a AdminRequest,
+    principal: &'a TableCatalogRequestPrincipal,
+    bucket: &'a str,
+    object: &'a str,
     action: AdminAction,
-) -> S3Result<()> {
-    validate_admin_action_with_bucket_object_for_iam(
-        principal.iam_store.clone(),
-        req.headers(),
-        &principal.credentials,
-        principal.owner,
-        Action::AdminAction(action),
-        req.envelope(),
-        AdminResourceScope::bucket_object(bucket, object),
-    )
-    .await
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        validate_admin_action_with_bucket_object_for_iam(
+            principal.iam_store.clone(),
+            req.headers(),
+            &principal.credentials,
+            principal.owner,
+            Action::AdminAction(action),
+            req.envelope(),
+            AdminResourceScope::bucket_object(bucket, object),
+        )
+        .await
+    })
 }
 
 struct TableCatalogRequestPrincipal {
@@ -1347,66 +1369,70 @@ fn install_table_catalog_s3_request_info(req: &mut AdminRequest, principal: &Tab
     Ok(())
 }
 
-async fn authorize_table_catalog_s3_actions(
-    req: &mut AdminRequest,
-    bucket: &str,
-    object: &str,
-    actions: &[S3Action],
-) -> S3Result<()> {
-    let original = {
-        let req_info = req
-            .req_info_mut()
-            .ok_or_else(|| s3_error!(AccessDenied, "authentication required"))?;
-        (
-            req_info.bucket.replace(bucket.to_string()),
-            req_info.object.replace(object.to_string()),
-            req_info.version_id.take(),
-        )
-    };
+fn authorize_table_catalog_s3_actions<'a>(
+    req: &'a mut AdminRequest,
+    bucket: &'a str,
+    object: &'a str,
+    actions: &'a [S3Action],
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let original = {
+            let req_info = req
+                .req_info_mut()
+                .ok_or_else(|| s3_error!(AccessDenied, "authentication required"))?;
+            (
+                req_info.bucket.replace(bucket.to_string()),
+                req_info.object.replace(object.to_string()),
+                req_info.version_id.take(),
+            )
+        };
 
-    let mut result = Ok(());
-    for action in actions {
-        if let Err(err) = authorize_owned_internal_object_request(req.envelope_mut(), Action::S3Action(*action)).await {
-            result = Err(err);
-            break;
+        let mut result = Ok(());
+        for action in actions {
+            if let Err(err) = authorize_owned_internal_object_request(req.envelope_mut(), Action::S3Action(*action)).await {
+                result = Err(err);
+                break;
+            }
         }
-    }
-    if let Some(req_info) = req.req_info_mut() {
-        (req_info.bucket, req_info.object, req_info.version_id) = original;
-    }
-    result
+        if let Some(req_info) = req.req_info_mut() {
+            (req_info.bucket, req_info.object, req_info.version_id) = original;
+        }
+        result
+    })
 }
 
-async fn table_catalog_request_principal(req: &AdminRequest) -> S3Result<TableCatalogRequestPrincipal> {
-    let Some(input_cred) = req.credentials() else {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    };
-    let context = runtime_sources::app_context_from_envelope(req.envelope())
-        .ok_or_else(|| table_catalog_internal_error("request application context is not initialized"))?;
-    let (credentials, owner) = check_admin_key_valid_with_context(
-        get_session_token(req.uri(), req.headers()).unwrap_or_default(),
-        input_cred.access_key(),
-        Some(context.as_ref()),
-    )
-    .await?;
-    // Storage credentials are a data-plane delegation, never a catalog identity.
-    if ["rustfs:table-bucket", "rustfs:table-id", "rustfs:credential-scope-prefix"]
-        .iter()
-        .any(|claim| credentials.claims_or_empty().contains_key(*claim))
-    {
-        return Err(S3Error::with_message(
-            S3ErrorCode::AccessDenied,
-            "table-scoped storage credentials cannot access the catalog control plane",
-        ));
-    }
-    let iam = context.iam();
-    if !iam.is_ready() {
-        return Err(table_catalog_internal_error("iam not init"));
-    }
-    Ok(TableCatalogRequestPrincipal {
-        credentials,
-        owner,
-        iam_store: iam.handle(),
+fn table_catalog_request_principal(req: &AdminRequest) -> BoxFuture<'_, S3Result<TableCatalogRequestPrincipal>> {
+    Box::pin(async move {
+        let Some(input_cred) = req.credentials() else {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        };
+        let context = runtime_sources::app_context_from_envelope(req.envelope())
+            .ok_or_else(|| table_catalog_internal_error("request application context is not initialized"))?;
+        let (credentials, owner) = check_admin_key_valid_with_context(
+            get_session_token(req.uri(), req.headers()).unwrap_or_default(),
+            input_cred.access_key(),
+            Some(context.as_ref()),
+        )
+        .await?;
+        // Storage credentials are a data-plane delegation, never a catalog identity.
+        if ["rustfs:table-bucket", "rustfs:table-id", "rustfs:credential-scope-prefix"]
+            .iter()
+            .any(|claim| credentials.claims_or_empty().contains_key(*claim))
+        {
+            return Err(S3Error::with_message(
+                S3ErrorCode::AccessDenied,
+                "table-scoped storage credentials cannot access the catalog control plane",
+            ));
+        }
+        let iam = context.iam();
+        if !iam.is_ready() {
+            return Err(table_catalog_internal_error("iam not init"));
+        }
+        Ok(TableCatalogRequestPrincipal {
+            credentials,
+            owner,
+            iam_store: iam.handle(),
+        })
     })
 }
 
@@ -1524,102 +1550,116 @@ where
         )
     }
 
-    async fn prepare_put_observation(
-        &self,
-        bucket: &str,
-        object: &str,
-        data: &[u8],
-    ) -> crate::table_catalog::TableCatalogStoreResult<IcebergGraphObjectObservation> {
-        self.prepare_put_observation_with(bucket, object, data, true).await
+    fn prepare_put_observation<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        data: &'a [u8],
+    ) -> BoxFuture<'a, crate::table_catalog::TableCatalogStoreResult<IcebergGraphObjectObservation>> {
+        Box::pin(async move { self.prepare_put_observation_with(bucket, object, data, true).await })
     }
 
     /// `begins_mutation` is false for a write that precedes the catalog
     /// transaction (see `put_object_before_publication`): it is still fenced
     /// and authorized, but it leaves the preparation deadline armed.
-    async fn prepare_put_observation_with(
-        &self,
-        bucket: &str,
-        object: &str,
-        data: &[u8],
+    fn prepare_put_observation_with<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        data: &'a [u8],
         begins_mutation: bool,
-    ) -> crate::table_catalog::TableCatalogStoreResult<IcebergGraphObjectObservation> {
-        let fence = {
-            let publication = self.publication.lock();
-            publication.bucket_fence.as_ref().map(|_| {
-                crate::table_catalog::TableCatalogObjectMutationFence::from_signals(
-                    publication
-                        .guards
-                        .iter()
-                        .chain(publication.object_guards.values())
-                        .map(|guard| guard.lock().lock_lost_signal()),
-                )
-            })
-        };
-        let authorize = self.authorize(bucket, object, S3Action::PutObjectAction);
-        if fence.is_some() {
-            self.preparation.read(self, authorize).await?;
-        } else {
-            authorize.await?;
-        }
-        self.ensure_observation_allowed(bucket, object)?;
-        let observation = IcebergGraphObjectObservation::try_new(
-            bucket.to_owned(),
-            object.to_owned(),
-            None,
-            data.len(),
-            IcebergGraphObjectIdentity::ContentSha256(CatalogContentSha256::digest(data)),
-            Some(data.len()),
-        )?;
-        if let Some(fence) = fence {
-            // An unfenced candidate write precedes the publication transaction. Only a PUT
-            // under the bucket fence commits this preparation to finishing its durable tail.
-            fence.ensure_held()?;
-            if begins_mutation {
-                self.preparation.begin_mutation()?;
+    ) -> BoxFuture<'a, crate::table_catalog::TableCatalogStoreResult<IcebergGraphObjectObservation>> {
+        Box::pin(async move {
+            let fence = {
+                let publication = self.publication.lock();
+                publication.bucket_fence.as_ref().map(|_| {
+                    crate::table_catalog::TableCatalogObjectMutationFence::from_signals(
+                        publication
+                            .guards
+                            .iter()
+                            .chain(publication.object_guards.values())
+                            .map(|guard| guard.lock().lock_lost_signal()),
+                    )
+                })
+            };
+            let authorize = self.authorize(bucket, object, S3Action::PutObjectAction);
+            if fence.is_some() {
+                self.preparation.read(self, authorize).await?;
             } else {
-                self.preparation.check_deadline()?;
+                authorize.await?;
             }
-        }
-        Ok(observation)
-    }
-
-    async fn authorize(&self, bucket: &str, object: &str, action: S3Action) -> crate::table_catalog::TableCatalogStoreResult<()> {
-        let result = match &self.authorization {
-            TableCommitObjectAuthorization::Request(req) => {
-                let mut req = req.lock().await;
-                authorize_table_catalog_s3_actions(&mut req, bucket, object, &[action]).await
-            }
-            TableCommitObjectAuthorization::Preauthorized => Ok(()),
-            #[cfg(test)]
-            TableCommitObjectAuthorization::Test {
-                authorized_objects,
-                denied_object,
-            } => {
-                authorized_objects.lock().await.push((object.to_string(), action));
-                if denied_object
-                    .as_deref()
-                    .is_some_and(|denied| denied == "*" || denied == object)
-                {
-                    Err(s3_error!(AccessDenied, "test object authorization denied"))
+            self.ensure_observation_allowed(bucket, object)?;
+            let observation = IcebergGraphObjectObservation::try_new(
+                bucket.to_owned(),
+                object.to_owned(),
+                None,
+                data.len(),
+                IcebergGraphObjectIdentity::ContentSha256(CatalogContentSha256::digest(data)),
+                Some(data.len()),
+            )?;
+            if let Some(fence) = fence {
+                // An unfenced candidate write precedes the publication transaction. Only a PUT
+                // under the bucket fence commits this preparation to finishing its durable tail.
+                fence.ensure_held()?;
+                if begins_mutation {
+                    self.preparation.begin_mutation()?;
                 } else {
-                    Ok(())
+                    self.preparation.check_deadline()?;
                 }
             }
-        };
-        self.record_authorization_result(result).await
+            Ok(observation)
+        })
     }
 
-    async fn record_authorization_result(&self, result: S3Result<()>) -> crate::table_catalog::TableCatalogStoreResult<()> {
-        if let Err(err) = result {
-            let mut authorization_error = self.authorization_error.lock().await;
-            if authorization_error.is_none() {
-                *authorization_error = Some(err);
+    fn authorize<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        action: S3Action,
+    ) -> BoxFuture<'a, crate::table_catalog::TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            let result = match &self.authorization {
+                TableCommitObjectAuthorization::Request(req) => {
+                    let mut req = req.lock().await;
+                    authorize_table_catalog_s3_actions(&mut req, bucket, object, &[action]).await
+                }
+                TableCommitObjectAuthorization::Preauthorized => Ok(()),
+                #[cfg(test)]
+                TableCommitObjectAuthorization::Test {
+                    authorized_objects,
+                    denied_object,
+                } => {
+                    authorized_objects.lock().await.push((object.to_string(), action));
+                    if denied_object
+                        .as_deref()
+                        .is_some_and(|denied| denied == "*" || denied == object)
+                    {
+                        Err(s3_error!(AccessDenied, "test object authorization denied"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            self.record_authorization_result(result).await
+        })
+    }
+
+    fn record_authorization_result(
+        &self,
+        result: S3Result<()>,
+    ) -> BoxFuture<'_, crate::table_catalog::TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            if let Err(err) = result {
+                let mut authorization_error = self.authorization_error.lock().await;
+                if authorization_error.is_none() {
+                    *authorization_error = Some(err);
+                }
+                return Err(crate::table_catalog::TableCatalogStoreError::Internal(
+                    "table commit object authorization failed".to_string(),
+                ));
             }
-            return Err(crate::table_catalog::TableCatalogStoreError::Internal(
-                "table commit object authorization failed".to_string(),
-            ));
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn ensure_observation_allowed(&self, bucket: &str, object: &str) -> crate::table_catalog::TableCatalogStoreResult<()> {
@@ -1734,205 +1774,218 @@ where
         IcebergGraphObjectObservation::try_new(bucket.to_owned(), object.to_owned(), None, 0, identity, None)
     }
 
-    async fn begin_bucket_publication(&self, table_bucket: &str) -> crate::table_catalog::TableCatalogStoreResult<()> {
-        self.preparation
-            .read(self, self.begin_bucket_publication_inner(table_bucket))
-            .await
+    fn begin_bucket_publication<'a>(
+        &'a self,
+        table_bucket: &'a str,
+    ) -> BoxFuture<'a, crate::table_catalog::TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            self.preparation
+                .read(self, self.begin_bucket_publication_inner(table_bucket))
+                .await
+        })
     }
 
-    async fn begin_bucket_publication_inner(&self, table_bucket: &str) -> crate::table_catalog::TableCatalogStoreResult<()> {
-        {
-            let mut publication = self.publication.lock();
-            if publication.phase != TableCommitPublicationPhase::Discovering {
-                return Err(crate::table_catalog::TableCatalogStoreError::Internal(
-                    "table-bucket commit publication must begin before publication preparation".to_string(),
-                ));
-            }
-            if publication.bucket_fence.as_deref() == Some(table_bucket) {
-                return Ok(());
-            }
-            if publication.bucket_fence.is_some() {
-                return Err(crate::table_catalog::TableCatalogStoreError::Internal(
-                    "table commit publication cannot span table buckets".to_string(),
-                ));
-            }
-            publication.bucket_fence = Some(table_bucket.to_string());
-        }
-        let migration_guards = match self.backend.acquire_catalog_migration_read_guards(table_bucket).await {
-            Ok(guards) => guards,
-            Err(err) => {
-                self.publication.lock().bucket_fence = None;
-                return Err(err);
-            }
-        };
-        let publication_lock = crate::table_catalog::default_table_bucket_publication_lock_path();
-        let guard = match self.backend.acquire_write_lock(table_bucket, &publication_lock).await {
-            Ok(guard) => guard,
-            Err(err) => {
+    fn begin_bucket_publication_inner<'a>(
+        &'a self,
+        table_bucket: &'a str,
+    ) -> BoxFuture<'a, crate::table_catalog::TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            {
                 let mut publication = self.publication.lock();
-                publication.bucket_fence = None;
-                publication.catalog_migration_read_permit = false;
-                return Err(err);
-            }
-        };
-        let mut publication = self.publication.lock();
-        publication.catalog_migration_read_permit = !migration_guards.is_empty();
-        publication.guards.extend(
-            migration_guards
-                .into_iter()
-                .map(|guard| Arc::new(parking_lot::Mutex::new(guard))),
-        );
-        publication.guards.push(Arc::new(parking_lot::Mutex::new(guard)));
-        Ok(())
-    }
-
-    async fn prepare_publication(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
-    ) -> crate::table_catalog::TableCatalogStoreResult<()> {
-        self.preparation
-            .read(self, self.prepare_publication_inner(table_bucket, namespace, table))
-            .await
-    }
-
-    async fn prepare_publication_inner(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
-    ) -> crate::table_catalog::TableCatalogStoreResult<()> {
-        let namespace = crate::table_catalog::Namespace::parse(namespace)
-            .map_err(|err| crate::table_catalog::TableCatalogStoreError::Invalid(format!("invalid namespace: {err}")))?;
-        let table = crate::table_catalog::IdentifierSegment::parse(table.to_string())
-            .map_err(|err| crate::table_catalog::TableCatalogStoreError::Invalid(format!("invalid table: {err}")))?;
-        let table_fence = (table_bucket.to_string(), namespace.public_name(), table.as_str().to_string());
-        let publication_lock = crate::table_catalog::default_table_publication_lock_path(&namespace, &table);
-        let expected = {
-            let mut publication = self.publication.lock();
-            if publication.legacy_revalidation_bytes > TABLE_COMMIT_LEGACY_REVALIDATION_MAX_BYTES {
-                return Err(crate::table_catalog::TableCatalogStoreError::Unavailable(
-                    "legacy catalog objects exceed the publication validation budget; rewrite the referenced objects and retry"
-                        .to_string(),
-                ));
-            }
-            match publication.phase {
-                TableCommitPublicationPhase::Prepared if publication.table_fence.as_ref() == Some(&table_fence) => {
+                if publication.phase != TableCommitPublicationPhase::Discovering {
+                    return Err(crate::table_catalog::TableCatalogStoreError::Internal(
+                        "table-bucket commit publication must begin before publication preparation".to_string(),
+                    ));
+                }
+                if publication.bucket_fence.as_deref() == Some(table_bucket) {
                     return Ok(());
                 }
-                TableCommitPublicationPhase::Prepared => {
+                if publication.bucket_fence.is_some() {
                     return Err(crate::table_catalog::TableCatalogStoreError::Internal(
-                        "table commit publication cannot span tables".to_string(),
+                        "table commit publication cannot span table buckets".to_string(),
                     ));
                 }
-                TableCommitPublicationPhase::Discovering => {
-                    publication.phase = TableCommitPublicationPhase::Preparing;
-                    publication.observed_objects.clone()
-                }
-                TableCommitPublicationPhase::Preparing => {
-                    return Err(crate::table_catalog::TableCatalogStoreError::Internal(
-                        "table commit publication preparation is already in progress".to_string(),
-                    ));
-                }
-                TableCommitPublicationPhase::Complete => {
-                    return Err(crate::table_catalog::TableCatalogStoreError::Internal(
-                        "table commit publication has already completed".to_string(),
-                    ));
-                }
+                publication.bucket_fence = Some(table_bucket.to_string());
             }
-        };
+            let migration_guards = match self.backend.acquire_catalog_migration_read_guards(table_bucket).await {
+                Ok(guards) => guards,
+                Err(err) => {
+                    self.publication.lock().bucket_fence = None;
+                    return Err(err);
+                }
+            };
+            let publication_lock = crate::table_catalog::default_table_bucket_publication_lock_path();
+            let guard = match self.backend.acquire_write_lock(table_bucket, &publication_lock).await {
+                Ok(guard) => guard,
+                Err(err) => {
+                    let mut publication = self.publication.lock();
+                    publication.bucket_fence = None;
+                    publication.catalog_migration_read_permit = false;
+                    return Err(err);
+                }
+            };
+            let mut publication = self.publication.lock();
+            publication.catalog_migration_read_permit = !migration_guards.is_empty();
+            publication.guards.extend(
+                migration_guards
+                    .into_iter()
+                    .map(|guard| Arc::new(parking_lot::Mutex::new(guard))),
+            );
+            publication.guards.push(Arc::new(parking_lot::Mutex::new(guard)));
+            Ok(())
+        })
+    }
 
-        let prepared = async {
-            // RUSTFS_COMPAT_TODO(table-publication-fence-v1): Retain exact live-file guards for old nodes. Remove after the minimum supported release uses table and bucket publication fences.
-            let retain_legacy_object_guards = !self.publication_fence_fleet_confirmed;
-            let mut guards = Vec::with_capacity(1);
-            let mut object_guards = BTreeMap::new();
-            guards.push(Arc::new(parking_lot::Mutex::new(
-                self.backend.acquire_write_lock(table_bucket, &publication_lock).await?,
-            )));
-            for ((bucket, object), expected_object) in &expected {
-                if retain_legacy_object_guards
-                    || matches!(expected_object.identity(), IcebergGraphObjectIdentity::ContentSha256(_))
-                {
-                    object_guards.insert(
-                        (bucket.clone(), object.clone()),
-                        Arc::new(parking_lot::Mutex::new(self.backend.acquire_read_lock(bucket, object).await?)),
-                    );
+    fn prepare_publication<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, crate::table_catalog::TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            self.preparation
+                .read(self, self.prepare_publication_inner(table_bucket, namespace, table))
+                .await
+        })
+    }
+
+    fn prepare_publication_inner<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, crate::table_catalog::TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            let namespace = crate::table_catalog::Namespace::parse(namespace)
+                .map_err(|err| crate::table_catalog::TableCatalogStoreError::Invalid(format!("invalid namespace: {err}")))?;
+            let table = crate::table_catalog::IdentifierSegment::parse(table.to_string())
+                .map_err(|err| crate::table_catalog::TableCatalogStoreError::Invalid(format!("invalid table: {err}")))?;
+            let table_fence = (table_bucket.to_string(), namespace.public_name(), table.as_str().to_string());
+            let publication_lock = crate::table_catalog::default_table_publication_lock_path(&namespace, &table);
+            let expected = {
+                let mut publication = self.publication.lock();
+                if publication.legacy_revalidation_bytes > TABLE_COMMIT_LEGACY_REVALIDATION_MAX_BYTES {
+                    return Err(crate::table_catalog::TableCatalogStoreError::Unavailable(
+                        "legacy catalog objects exceed the publication validation budget; rewrite the referenced objects and retry"
+                            .to_string(),
+                    ));
                 }
-            }
-            for ((bucket, object), expected_object) in &expected {
-                if !matches!(expected_object.identity(), IcebergGraphObjectIdentity::ContentSha256(_)) {
-                    continue;
+                match publication.phase {
+                    TableCommitPublicationPhase::Prepared if publication.table_fence.as_ref() == Some(&table_fence) => {
+                        return Ok(());
+                    }
+                    TableCommitPublicationPhase::Prepared => {
+                        return Err(crate::table_catalog::TableCatalogStoreError::Internal(
+                            "table commit publication cannot span tables".to_string(),
+                        ));
+                    }
+                    TableCommitPublicationPhase::Discovering => {
+                        publication.phase = TableCommitPublicationPhase::Preparing;
+                        publication.observed_objects.clone()
+                    }
+                    TableCommitPublicationPhase::Preparing => {
+                        return Err(crate::table_catalog::TableCatalogStoreError::Internal(
+                            "table commit publication preparation is already in progress".to_string(),
+                        ));
+                    }
+                    TableCommitPublicationPhase::Complete => {
+                        return Err(crate::table_catalog::TableCatalogStoreError::Internal(
+                            "table commit publication has already completed".to_string(),
+                        ));
+                    }
                 }
-                if let Some(revision) = expected_object.body_revision() {
-                    let actual = self.backend.object_metadata_unlocked(bucket, object).await?;
-                    if actual.and_then(|metadata| metadata.body_revision) != Some(revision.as_uuid()) {
+            };
+
+            let prepared = async {
+                // RUSTFS_COMPAT_TODO(table-publication-fence-v1): Retain exact live-file guards for old nodes. Remove after the minimum supported release uses table and bucket publication fences.
+                let retain_legacy_object_guards = !self.publication_fence_fleet_confirmed;
+                let mut guards = Vec::with_capacity(1);
+                let mut object_guards = BTreeMap::new();
+                guards.push(Arc::new(parking_lot::Mutex::new(
+                    self.backend.acquire_write_lock(table_bucket, &publication_lock).await?,
+                )));
+                for ((bucket, object), expected_object) in &expected {
+                    if retain_legacy_object_guards
+                        || matches!(expected_object.identity(), IcebergGraphObjectIdentity::ContentSha256(_))
+                    {
+                        object_guards.insert(
+                            (bucket.clone(), object.clone()),
+                            Arc::new(parking_lot::Mutex::new(self.backend.acquire_read_lock(bucket, object).await?)),
+                        );
+                    }
+                }
+                for ((bucket, object), expected_object) in &expected {
+                    if !matches!(expected_object.identity(), IcebergGraphObjectIdentity::ContentSha256(_)) {
+                        continue;
+                    }
+                    if let Some(revision) = expected_object.body_revision() {
+                        let actual = self.backend.object_metadata_unlocked(bucket, object).await?;
+                        if actual.and_then(|metadata| metadata.body_revision) != Some(revision.as_uuid()) {
+                            return Err(crate::table_catalog::TableCatalogStoreError::Conflict(format!(
+                                "table commit object changed before catalog publication: {bucket}/{object}"
+                            )));
+                        }
+                        continue;
+                    }
+                    let max_size = expected_object
+                        .max_size()
+                        .map_or(expected_object.content_size(), |limit| limit.min(expected_object.content_size()));
+                    let actual_object = self.backend.read_object_unlocked_limited(bucket, object, max_size).await?;
+                    let actual = Self::observed_content(bucket, object, actual_object.as_ref(), expected_object.max_size())?;
+                    if actual.identity() != expected_object.identity() {
                         return Err(crate::table_catalog::TableCatalogStoreError::Conflict(format!(
                             "table commit object changed before catalog publication: {bucket}/{object}"
                         )));
                     }
-                    continue;
                 }
-                let max_size = expected_object
-                    .max_size()
-                    .map_or(expected_object.content_size(), |limit| limit.min(expected_object.content_size()));
-                let actual_object = self.backend.read_object_unlocked_limited(bucket, object, max_size).await?;
-                let actual = Self::observed_content(bucket, object, actual_object.as_ref(), expected_object.max_size())?;
-                if actual.identity() != expected_object.identity() {
-                    return Err(crate::table_catalog::TableCatalogStoreError::Conflict(format!(
-                        "table commit object changed before catalog publication: {bucket}/{object}"
-                    )));
-                }
-            }
-            stream::iter(expected.into_iter().filter_map(|((bucket, object), expected_object)| {
-                match expected_object.identity().clone() {
-                    expected_identity @ (IcebergGraphObjectIdentity::Metadata { .. } | IcebergGraphObjectIdentity::Missing) => {
-                        Some((bucket, object, expected_identity))
+                stream::iter(expected.into_iter().filter_map(|((bucket, object), expected_object)| {
+                    match expected_object.identity().clone() {
+                        expected_identity @ (IcebergGraphObjectIdentity::Metadata { .. }
+                        | IcebergGraphObjectIdentity::Missing) => Some((bucket, object, expected_identity)),
+                        IcebergGraphObjectIdentity::ContentSha256(_) => None,
                     }
-                    IcebergGraphObjectIdentity::ContentSha256(_) => None,
-                }
-            }))
-            .map(|(bucket, object, expected_identity)| async move {
-                let metadata = if retain_legacy_object_guards {
-                    self.backend.object_metadata_unlocked(&bucket, &object).await?
-                } else {
-                    self.backend.object_metadata(&bucket, &object).await?
-                };
-                let actual = Self::observed_metadata(&bucket, &object, metadata)?;
-                if actual.identity() != &expected_identity {
-                    return Err(crate::table_catalog::TableCatalogStoreError::Conflict(format!(
-                        "table commit object changed before catalog publication: {bucket}/{object}"
-                    )));
-                }
-                Ok(())
-            })
-            .buffer_unordered(crate::table_catalog::TABLE_COMMIT_OBJECT_VALIDATION_CONCURRENCY)
-            .try_for_each(|()| async { Ok::<(), crate::table_catalog::TableCatalogStoreError>(()) })
-            .await?;
-            Ok((guards, object_guards))
-        }
-        .await;
+                }))
+                .map(|(bucket, object, expected_identity)| async move {
+                    let metadata = if retain_legacy_object_guards {
+                        self.backend.object_metadata_unlocked(&bucket, &object).await?
+                    } else {
+                        self.backend.object_metadata(&bucket, &object).await?
+                    };
+                    let actual = Self::observed_metadata(&bucket, &object, metadata)?;
+                    if actual.identity() != &expected_identity {
+                        return Err(crate::table_catalog::TableCatalogStoreError::Conflict(format!(
+                            "table commit object changed before catalog publication: {bucket}/{object}"
+                        )));
+                    }
+                    Ok(())
+                })
+                .buffer_unordered(crate::table_catalog::TABLE_COMMIT_OBJECT_VALIDATION_CONCURRENCY)
+                .try_for_each(|()| async { Ok::<(), crate::table_catalog::TableCatalogStoreError>(()) })
+                .await?;
+                Ok((guards, object_guards))
+            }
+            .await;
 
-        let mut publication = self.publication.lock();
-        match prepared {
-            Ok((guards, object_guards)) if publication.phase == TableCommitPublicationPhase::Preparing => {
-                publication.guards.extend(guards);
-                publication.object_guards = object_guards;
-                publication.table_fence = Some(table_fence);
-                publication.phase = TableCommitPublicationPhase::Prepared;
-                Ok(())
-            }
-            Ok(_) => Err(crate::table_catalog::TableCatalogStoreError::Internal(
-                "table commit publication state changed during preparation".to_string(),
-            )),
-            Err(err) => {
-                if publication.phase == TableCommitPublicationPhase::Preparing {
-                    publication.phase = TableCommitPublicationPhase::Discovering;
+            let mut publication = self.publication.lock();
+            match prepared {
+                Ok((guards, object_guards)) if publication.phase == TableCommitPublicationPhase::Preparing => {
+                    publication.guards.extend(guards);
+                    publication.object_guards = object_guards;
+                    publication.table_fence = Some(table_fence);
+                    publication.phase = TableCommitPublicationPhase::Prepared;
+                    Ok(())
                 }
-                Err(err)
+                Ok(_) => Err(crate::table_catalog::TableCatalogStoreError::Internal(
+                    "table commit publication state changed during preparation".to_string(),
+                )),
+                Err(err) => {
+                    if publication.phase == TableCommitPublicationPhase::Preparing {
+                        publication.phase = TableCommitPublicationPhase::Discovering;
+                    }
+                    Err(err)
+                }
             }
-        }
+        })
     }
 
     fn check_prepared_state(
@@ -2059,11 +2112,13 @@ where
         publication.phase = TableCommitPublicationPhase::Complete;
     }
 
-    async fn finish<T>(&self, result: S3Result<T>) -> S3Result<T> {
-        match self.authorization_error.lock().await.take() {
-            Some(err) => Err(err),
-            None => result,
-        }
+    fn finish<'a, T: Send + 'a>(&'a self, result: S3Result<T>) -> BoxFuture<'a, S3Result<T>> {
+        Box::pin(async move {
+            match self.authorization_error.lock().await.take() {
+                Some(err) => Err(err),
+                None => result,
+            }
+        })
     }
 }
 
@@ -2437,38 +2492,47 @@ where
     }
 }
 
-async fn read_limited_body(mut input: Body, max_size: usize, timeout: StdDuration, operation: Option<&str>) -> S3Result<Bytes> {
-    tokio::time::timeout(timeout, input.store_all_limited(max_size))
-        .await
-        .map_err(|_| {
-            operation.map_or_else(
-                || S3Error::from(ApiError::invalid_request("timed out reading request body")),
-                |operation| S3Error::from(ApiError::invalid_request(format!("timed out reading {operation} request body"))),
-            )
-        })?
-        .map_err(|err| {
-            if err.is::<rustfs_s3_types::BodyTooLarge>() {
-                S3Error::from(ApiError::invalid_request("failed to read request body: length limit exceeded"))
-            } else {
-                S3Error::from(ApiError::invalid_request(format!("failed to read request body: {err}")))
-            }
-        })
+fn read_limited_body(
+    mut input: Body,
+    max_size: usize,
+    timeout: StdDuration,
+    operation: Option<&str>,
+) -> BoxFuture<'_, S3Result<Bytes>> {
+    Box::pin(async move {
+        tokio::time::timeout(timeout, input.store_all_limited(max_size))
+            .await
+            .map_err(|_| {
+                operation.map_or_else(
+                    || S3Error::from(ApiError::invalid_request("timed out reading request body")),
+                    |operation| S3Error::from(ApiError::invalid_request(format!("timed out reading {operation} request body"))),
+                )
+            })?
+            .map_err(|err| {
+                if err.is::<rustfs_s3_types::BodyTooLarge>() {
+                    S3Error::from(ApiError::invalid_request("failed to read request body: length limit exceeded"))
+                } else {
+                    S3Error::from(ApiError::invalid_request(format!("failed to read request body: {err}")))
+                }
+            })
+    })
 }
 
-async fn read_json_body<T: DeserializeOwned>(input: Body) -> S3Result<T> {
-    read_json_body_with_value(input).await.map(|(parsed, _)| parsed)
+fn read_json_body<T: DeserializeOwned + 'static>(input: Body) -> BoxFuture<'static, S3Result<T>> {
+    Box::pin(async move { read_json_body_with_value(input).await.map(|(parsed, _)| parsed) })
 }
 
-async fn read_json_body_with_value<T: DeserializeOwned>(input: Body) -> S3Result<(T, serde_json::Value)> {
-    let body = read_limited_body(input, MAX_ADMIN_REQUEST_BODY_SIZE, TABLE_CATALOG_REQUEST_BODY_TIMEOUT, None).await?;
-    if body.is_empty() {
-        return Err(S3Error::from(ApiError::invalid_request("request body is required")));
-    }
-    let value = serde_json::from_slice::<serde_json::Value>(&body)
-        .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
-    let parsed = serde_json::from_value::<T>(value.clone())
-        .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
-    Ok((parsed, value))
+fn read_json_body_with_value<T: DeserializeOwned + 'static>(input: Body) -> BoxFuture<'static, S3Result<(T, serde_json::Value)>> {
+    Box::pin(async move {
+        let body = read_limited_body(input, MAX_ADMIN_REQUEST_BODY_SIZE, TABLE_CATALOG_REQUEST_BODY_TIMEOUT, None).await?;
+        if body.is_empty() {
+            return Err(S3Error::from(ApiError::invalid_request("request body is required")));
+        }
+        let value = serde_json::from_slice::<serde_json::Value>(&body)
+            .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
+        let parsed = serde_json::from_value::<T>(value.clone())
+            .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
+        Ok((parsed, value))
+    })
 }
 
 fn validate_rest_commit_request_shape(
@@ -2503,79 +2567,95 @@ fn validate_rest_commit_request_shape(
 }
 
 #[cfg(test)]
-async fn read_rest_commit_table_request(input: Body) -> S3Result<RestCommitTableRequest> {
-    read_rest_commit_table_request_with_value(input)
-        .await
-        .map(|(parsed, _)| parsed)
+fn read_rest_commit_table_request(input: Body) -> BoxFuture<'static, S3Result<RestCommitTableRequest>> {
+    Box::pin(async move {
+        read_rest_commit_table_request_with_value(input)
+            .await
+            .map(|(parsed, _)| parsed)
+    })
 }
 
-async fn read_rest_commit_table_request_with_value(input: Body) -> S3Result<(RestCommitTableRequest, serde_json::Value)> {
-    let value = read_json_body::<serde_json::Value>(input).await?;
-    validate_rest_commit_request_shape(&value, true, true)?;
-    let parsed = serde_json::from_value(value.clone())
-        .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
-    Ok((parsed, value))
+fn read_rest_commit_table_request_with_value(
+    input: Body,
+) -> BoxFuture<'static, S3Result<(RestCommitTableRequest, serde_json::Value)>> {
+    Box::pin(async move {
+        let value = read_json_body::<serde_json::Value>(input).await?;
+        validate_rest_commit_request_shape(&value, true, true)?;
+        let parsed = serde_json::from_value(value.clone())
+            .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
+        Ok((parsed, value))
+    })
 }
 
 #[cfg(test)]
-async fn read_rest_commit_view_request(input: Body) -> S3Result<RestCommitViewRequest> {
-    read_rest_commit_view_request_with_value(input)
-        .await
-        .map(|(parsed, _)| parsed)
+fn read_rest_commit_view_request(input: Body) -> BoxFuture<'static, S3Result<RestCommitViewRequest>> {
+    Box::pin(async move {
+        read_rest_commit_view_request_with_value(input)
+            .await
+            .map(|(parsed, _)| parsed)
+    })
 }
 
-async fn read_rest_commit_view_request_with_value(input: Body) -> S3Result<(RestCommitViewRequest, serde_json::Value)> {
-    let value = read_json_body::<serde_json::Value>(input).await?;
-    validate_rest_commit_request_shape(&value, false, true)?;
-    let parsed = serde_json::from_value(value.clone())
-        .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
-    Ok((parsed, value))
+fn read_rest_commit_view_request_with_value(
+    input: Body,
+) -> BoxFuture<'static, S3Result<(RestCommitViewRequest, serde_json::Value)>> {
+    Box::pin(async move {
+        let value = read_json_body::<serde_json::Value>(input).await?;
+        validate_rest_commit_request_shape(&value, false, true)?;
+        let parsed = serde_json::from_value(value.clone())
+            .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
+        Ok((parsed, value))
+    })
 }
 
-async fn read_bounded_json_body<T: DeserializeOwned>(
-    headers: &HeaderMap,
+fn read_bounded_json_body<'a, T: DeserializeOwned + 'a>(
+    headers: &'a HeaderMap,
     input: Body,
     max_size: usize,
     timeout: StdDuration,
-    operation: &str,
-) -> S3Result<T> {
-    if let Some(content_length) = headers.get(http::header::CONTENT_LENGTH) {
-        let content_length = content_length
-            .to_str()
-            .map_err(|_| S3Error::from(ApiError::invalid_request("Content-Length must be valid ASCII")))?
-            .parse::<usize>()
-            .map_err(|_| S3Error::from(ApiError::invalid_request("Content-Length must be a non-negative integer")))?;
-        if content_length > max_size {
-            return Err(S3Error::from(ApiError::invalid_request(format!("{operation} request body is too large"))));
+    operation: &'a str,
+) -> BoxFuture<'a, S3Result<T>> {
+    Box::pin(async move {
+        if let Some(content_length) = headers.get(http::header::CONTENT_LENGTH) {
+            let content_length = content_length
+                .to_str()
+                .map_err(|_| S3Error::from(ApiError::invalid_request("Content-Length must be valid ASCII")))?
+                .parse::<usize>()
+                .map_err(|_| S3Error::from(ApiError::invalid_request("Content-Length must be a non-negative integer")))?;
+            if content_length > max_size {
+                return Err(S3Error::from(ApiError::invalid_request(format!("{operation} request body is too large"))));
+            }
         }
-    }
-    let body = read_limited_body(input, max_size, timeout, Some(operation)).await?;
-    if body.is_empty() {
-        return Err(S3Error::from(ApiError::invalid_request("request body is required")));
-    }
-    serde_json::from_slice(&body).map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))
+        let body = read_limited_body(input, max_size, timeout, Some(operation)).await?;
+        if body.is_empty() {
+            return Err(S3Error::from(ApiError::invalid_request("request body is required")));
+        }
+        serde_json::from_slice(&body).map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))
+    })
 }
 
-async fn read_json_body_or_default<T>(input: Body) -> S3Result<T>
+fn read_json_body_or_default<T>(input: Body) -> BoxFuture<'static, S3Result<T>>
 where
-    T: Default + DeserializeOwned,
+    T: Default + DeserializeOwned + 'static,
 {
-    read_json_body_or_default_with_value(input).await.map(|(parsed, _)| parsed)
+    Box::pin(async move { read_json_body_or_default_with_value(input).await.map(|(parsed, _)| parsed) })
 }
 
-async fn read_json_body_or_default_with_value<T>(input: Body) -> S3Result<(T, Option<serde_json::Value>)>
+fn read_json_body_or_default_with_value<T>(input: Body) -> BoxFuture<'static, S3Result<(T, Option<serde_json::Value>)>>
 where
-    T: Default + DeserializeOwned,
+    T: Default + DeserializeOwned + 'static,
 {
-    let body = read_limited_body(input, MAX_ADMIN_REQUEST_BODY_SIZE, TABLE_CATALOG_REQUEST_BODY_TIMEOUT, None).await?;
-    if body.is_empty() {
-        return Ok((T::default(), None));
-    }
-    let value = serde_json::from_slice::<serde_json::Value>(&body)
-        .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
-    let parsed = serde_json::from_value::<T>(value.clone())
-        .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
-    Ok((parsed, Some(value)))
+    Box::pin(async move {
+        let body = read_limited_body(input, MAX_ADMIN_REQUEST_BODY_SIZE, TABLE_CATALOG_REQUEST_BODY_TIMEOUT, None).await?;
+        if body.is_empty() {
+            return Ok((T::default(), None));
+        }
+        let value = serde_json::from_slice::<serde_json::Value>(&body)
+            .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
+        let parsed = serde_json::from_value::<T>(value.clone())
+            .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
+        Ok((parsed, Some(value)))
+    })
 }
 
 const ICEBERG_IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
@@ -3215,20 +3295,24 @@ fn table_catalog_object_store_from_envelope(envelope: &RequestEnvelope) -> S3Res
     )?))
 }
 
-async fn table_bucket_enabled_from_envelope(envelope: &RequestEnvelope, bucket: &str) -> S3Result<bool> {
-    let store = runtime_sources::object_store_from_envelope(envelope)
-        .ok_or_else(|| table_catalog_internal_error("request object store is not initialized"))?;
-    store
-        .table_bucket_enabled(bucket)
-        .await
-        .map_err(|err| s3_error!(InvalidRequest, "failed to load table bucket metadata for {bucket}: {}", err))
+fn table_bucket_enabled_from_envelope<'a>(envelope: &'a RequestEnvelope, bucket: &'a str) -> BoxFuture<'a, S3Result<bool>> {
+    Box::pin(async move {
+        let store = runtime_sources::object_store_from_envelope(envelope)
+            .ok_or_else(|| table_catalog_internal_error("request object store is not initialized"))?;
+        store
+            .table_bucket_enabled(bucket)
+            .await
+            .map_err(|err| s3_error!(InvalidRequest, "failed to load table bucket metadata for {bucket}: {}", err))
+    })
 }
 
-async fn ensure_table_bucket_enabled_from_envelope(envelope: &RequestEnvelope, bucket: &str) -> S3Result<()> {
-    if table_bucket_enabled_from_envelope(envelope, bucket).await? {
-        return Ok(());
-    }
-    Err(s3_error!(InvalidRequest, "bucket {bucket} is not table-enabled"))
+fn ensure_table_bucket_enabled_from_envelope<'a>(envelope: &'a RequestEnvelope, bucket: &'a str) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        if table_bucket_enabled_from_envelope(envelope, bucket).await? {
+            return Ok(());
+        }
+        Err(s3_error!(InvalidRequest, "bucket {bucket} is not table-enabled"))
+    })
 }
 
 fn table_bucket_entry_from_metadata_marker(bucket: &str) -> crate::table_catalog::TableBucketEntry {
@@ -3246,36 +3330,40 @@ fn table_bucket_entry_from_metadata_marker(bucket: &str) -> crate::table_catalog
     }
 }
 
-async fn enable_table_bucket_marker(store: &ECStore, bucket: &str) -> S3Result<()> {
-    let marker = crate::table_catalog::table_bucket_marker_json()
-        .map_err(|err| s3_error!(InternalError, "failed to serialize table bucket marker: {}", err))?;
-    store
-        .update_bucket_metadata_config(bucket, crate::table_catalog::TABLE_BUCKET_MARKER_CONFIG, marker)
-        .await
-        .map(|_| ())
-        .map_err(|err| s3_error!(InvalidRequest, "failed to enable table bucket {bucket}: {}", err))
+fn enable_table_bucket_marker<'a>(store: &'a ECStore, bucket: &'a str) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let marker = crate::table_catalog::table_bucket_marker_json()
+            .map_err(|err| s3_error!(InternalError, "failed to serialize table bucket marker: {}", err))?;
+        store
+            .update_bucket_metadata_config(bucket, crate::table_catalog::TABLE_BUCKET_MARKER_CONFIG, marker)
+            .await
+            .map(|_| ())
+            .map_err(|err| s3_error!(InvalidRequest, "failed to enable table bucket {bucket}: {}", err))
+    })
 }
 
-async fn ensure_table_bucket_entry<S>(store: &S, bucket: &str, table_bucket_enabled: bool) -> S3Result<()>
+fn ensure_table_bucket_entry<'a, S>(store: &'a S, bucket: &'a str, table_bucket_enabled: bool) -> BoxFuture<'a, S3Result<()>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    if !table_bucket_enabled {
-        return Err(s3_error!(InvalidRequest, "bucket {bucket} is not table-enabled"));
-    }
-    if let Some(entry) = store.get_table_bucket(bucket).await.map_err(catalog_store_error)? {
-        return if entry.state == crate::table_catalog::TableCatalogEntryState::Active {
-            Ok(())
-        } else {
-            Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::NotFound(format!(
-                "table bucket {bucket}"
-            ))))
-        };
-    }
-    store
-        .ensure_table_bucket(table_bucket_entry_from_metadata_marker(bucket))
-        .await
-        .map_err(catalog_store_error)
+    Box::pin(async move {
+        if !table_bucket_enabled {
+            return Err(s3_error!(InvalidRequest, "bucket {bucket} is not table-enabled"));
+        }
+        if let Some(entry) = store.get_table_bucket(bucket).await.map_err(catalog_store_error)? {
+            return if entry.state == crate::table_catalog::TableCatalogEntryState::Active {
+                Ok(())
+            } else {
+                Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::NotFound(format!(
+                    "table bucket {bucket}"
+                ))))
+            };
+        }
+        store
+            .ensure_table_bucket(table_bucket_entry_from_metadata_marker(bucket))
+            .await
+            .map_err(catalog_store_error)
+    })
 }
 
 /// A create's initial metadata file sits under a root no table owns until its
@@ -3283,178 +3371,190 @@ where
 /// nothing else can reference it. When registration fails before any catalog
 /// write may have begun, remove it; the publication fence is already released,
 /// and a failure here (or a crash before this point) leaves a small orphan.
-async fn remove_unpublished_initial_metadata(
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    bucket: &str,
-    metadata_location: &str,
-) {
-    if crate::table_catalog::TableCommitPublication::preparation_budget(metadata_backend).mutation_started() {
-        return;
-    }
-    let _ = metadata_backend.delete_object(bucket, metadata_location).await;
+fn remove_unpublished_initial_metadata<'a>(
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    bucket: &'a str,
+    metadata_location: &'a str,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        if crate::table_catalog::TableCommitPublication::preparation_budget(metadata_backend).mutation_started() {
+            return;
+        }
+        let _ = metadata_backend.delete_object(bucket, metadata_location).await;
+    })
 }
 
 /// Recheck the bucket registered before the publication lock. A missing entry
 /// here can indicate retirement while queued; do not recreate it under the fence.
-async fn require_table_bucket_for_publication<S>(
-    store: &S,
-    bucket: &str,
-    publication: &(dyn crate::table_catalog::TableCommitPublication + Sync),
-) -> S3Result<()>
+fn require_table_bucket_for_publication<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    publication: &'a (dyn crate::table_catalog::TableCommitPublication + Sync),
+) -> BoxFuture<'a, S3Result<()>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    let entry = publication
-        .preparation_budget()
-        .read(publication, store.get_table_bucket(bucket))
-        .await
-        .map_err(catalog_store_error)?;
-    if entry.is_some_and(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Active) {
-        return Ok(());
-    }
-    Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::NotFound(format!(
-        "table bucket {bucket}"
-    ))))
-}
-
-async fn table_bucket_response<S>(store: &S, bucket: &str, enabled: bool) -> S3Result<TableBucketResponse>
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-{
-    let entry = store.get_table_bucket(bucket).await.map_err(catalog_store_error)?;
-    let (catalog_type, warehouse_location, properties, catalog_entry_present) = match entry {
-        Some(entry) => (entry.catalog_type, entry.warehouse_root, entry.properties, true),
-        None => (
-            crate::table_catalog::TABLE_BUCKET_CATALOG_TYPE.to_string(),
-            format!("s3://{bucket}/"),
-            BTreeMap::new(),
-            false,
-        ),
-    };
-
-    Ok(TableBucketResponse {
-        disable_supported: true,
-        table_bucket: bucket.to_string(),
-        enabled,
-        catalog_type,
-        warehouse: bucket.to_string(),
-        warehouse_location: warehouse_location.clone(),
-        catalog_uri: format!("{TABLE_CATALOG_PREFIX}/{bucket}"),
-        compat_catalog_uri: format!("{TABLE_CATALOG_COMPAT_PREFIX}/{bucket}"),
-        credential_vending: CREDENTIAL_VENDING_UNSUPPORTED,
-        credential_scope: CREDENTIAL_SCOPE_WAREHOUSE_PREFIX,
-        credential_scope_prefix: warehouse_location,
-        catalog_entry_present,
-        properties,
+    Box::pin(async move {
+        let entry = publication
+            .preparation_budget()
+            .read(publication, store.get_table_bucket(bucket))
+            .await
+            .map_err(catalog_store_error)?;
+        if entry.is_some_and(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Active) {
+            return Ok(());
+        }
+        Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::NotFound(format!(
+            "table bucket {bucket}"
+        ))))
     })
 }
 
-async fn enable_table_bucket_response<S>(
-    store: &S,
-    publication: &impl crate::table_catalog::TableCatalogObjectBackend,
-    object_store: &ECStore,
-    bucket: &str,
-) -> S3Result<TableBucketResponse>
+fn table_bucket_response<'a, S>(store: &'a S, bucket: &'a str, enabled: bool) -> BoxFuture<'a, S3Result<TableBucketResponse>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    crate::table_catalog::TableCommitPublication::begin_table_bucket(publication, bucket)
-        .await
-        .map_err(catalog_store_error)?;
-    if !crate::table_catalog::TableCommitPublication::holds_table_bucket(publication, bucket) {
-        return Err(s3_error!(InternalError, "table bucket enablement requires a publication fence"));
-    }
-    let _publication_completion = crate::table_catalog::TableCommitPublicationCompletion::new(publication);
-    enable_table_bucket_marker(object_store, bucket).await?;
-    if let Some(mut entry) = store.get_table_bucket(bucket).await.map_err(catalog_store_error)?
-        && entry.state == crate::table_catalog::TableCatalogEntryState::Deleted
-    {
-        entry.state = crate::table_catalog::TableCatalogEntryState::Active;
-        store.put_table_bucket(entry).await.map_err(catalog_store_error)?;
-    }
-    ensure_table_bucket_entry(store, bucket, true).await?;
-    table_bucket_response(store, bucket, true).await
+    Box::pin(async move {
+        let entry = store.get_table_bucket(bucket).await.map_err(catalog_store_error)?;
+        let (catalog_type, warehouse_location, properties, catalog_entry_present) = match entry {
+            Some(entry) => (entry.catalog_type, entry.warehouse_root, entry.properties, true),
+            None => (
+                crate::table_catalog::TABLE_BUCKET_CATALOG_TYPE.to_string(),
+                format!("s3://{bucket}/"),
+                BTreeMap::new(),
+                false,
+            ),
+        };
+
+        Ok(TableBucketResponse {
+            disable_supported: true,
+            table_bucket: bucket.to_string(),
+            enabled,
+            catalog_type,
+            warehouse: bucket.to_string(),
+            warehouse_location: warehouse_location.clone(),
+            catalog_uri: format!("{TABLE_CATALOG_PREFIX}/{bucket}"),
+            compat_catalog_uri: format!("{TABLE_CATALOG_COMPAT_PREFIX}/{bucket}"),
+            credential_vending: CREDENTIAL_VENDING_UNSUPPORTED,
+            credential_scope: CREDENTIAL_SCOPE_WAREHOUSE_PREFIX,
+            credential_scope_prefix: warehouse_location,
+            catalog_entry_present,
+            properties,
+        })
+    })
 }
 
-async fn cleanup_empty_table_bucket_response<B>(
-    store: &crate::table_catalog::ConfiguredTableCatalogStore<B>,
-    publication: &TableCommitObjectBackend<B>,
-    object_store: &ECStore,
-    bucket: &str,
-) -> S3Result<TableBucketResponse>
+fn enable_table_bucket_response<'a, S>(
+    store: &'a S,
+    publication: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    object_store: &'a ECStore,
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<TableBucketResponse>>
 where
-    B: crate::table_catalog::TableCatalogObjectBackend,
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    if !publication.publication_fence_fleet_confirmed {
-        return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::Conflict(
-            "empty table bucket cleanup requires publication fences on every cluster node".to_string(),
-        )));
-    }
-    crate::table_catalog::TableCommitPublication::begin_table_bucket(publication, bucket)
-        .await
-        .map_err(catalog_store_error)?;
-    let _publication_completion = crate::table_catalog::TableCommitPublicationCompletion::new(publication);
-    let incarnation = object_store
-        .bucket_incarnation_id_from_disk(bucket)
-        .await
-        .map_err(|err| ApiError::other(format!("failed to read table bucket identity: {err}")))?;
-    let prepared = store
-        .prepare_empty_table_bucket_cleanup(table_bucket_entry_from_metadata_marker(bucket), publication)
-        .await
-        .map_err(catalog_store_error);
-    let mut cleanup = publication.finish(prepared).await?;
-    for object in cleanup.metadata_objects() {
-        if let Err(err) = publication.authorize(bucket, object, S3Action::DeleteObjectAction).await {
-            return publication.finish(Err(catalog_store_error(err))).await;
+    Box::pin(async move {
+        crate::table_catalog::TableCommitPublication::begin_table_bucket(publication, bucket)
+            .await
+            .map_err(catalog_store_error)?;
+        if !crate::table_catalog::TableCommitPublication::holds_table_bucket(publication, bucket) {
+            return Err(s3_error!(InternalError, "table bucket enablement requires a publication fence"));
         }
-    }
-    store
-        .execute_empty_table_bucket_cleanup(&mut cleanup, incarnation)
-        .await
-        .map_err(catalog_store_error)?;
-    let fence = cleanup.mutation_fence();
-    object_store
-        .update_bucket_metadata_config_for_incarnation_validated(
-            bucket,
-            crate::table_catalog::TABLE_BUCKET_MARKER_CONFIG,
-            Vec::new(),
-            incarnation,
-            || {
-                fence
-                    .ensure_held()
-                    .map_err(|err| crate::admin::storage_api::error::StorageError::other(err.to_string()))
-            },
-        )
-        .await
-        .map_err(|err| ApiError::other(format!("failed to disable table bucket: {err}")))?;
-    drop(cleanup);
-    table_bucket_response(store, bucket, false).await
+        let _publication_completion = crate::table_catalog::TableCommitPublicationCompletion::new(publication);
+        enable_table_bucket_marker(object_store, bucket).await?;
+        if let Some(mut entry) = store.get_table_bucket(bucket).await.map_err(catalog_store_error)?
+            && entry.state == crate::table_catalog::TableCatalogEntryState::Deleted
+        {
+            entry.state = crate::table_catalog::TableCatalogEntryState::Active;
+            store.put_table_bucket(entry).await.map_err(catalog_store_error)?;
+        }
+        ensure_table_bucket_entry(store, bucket, true).await?;
+        table_bucket_response(store, bucket, true).await
+    })
 }
 
-pub(super) async fn best_effort_purge_rest_idempotency_receipts<S>(store: &S, table_bucket: &str)
+fn cleanup_empty_table_bucket_response<'a, B>(
+    store: &'a crate::table_catalog::ConfiguredTableCatalogStore<B>,
+    publication: &'a TableCommitObjectBackend<B>,
+    object_store: &'a ECStore,
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<TableBucketResponse>>
+where
+    B: crate::table_catalog::TableCatalogObjectBackend,
+{
+    Box::pin(async move {
+        if !publication.publication_fence_fleet_confirmed {
+            return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::Conflict(
+                "empty table bucket cleanup requires publication fences on every cluster node".to_string(),
+            )));
+        }
+        crate::table_catalog::TableCommitPublication::begin_table_bucket(publication, bucket)
+            .await
+            .map_err(catalog_store_error)?;
+        let _publication_completion = crate::table_catalog::TableCommitPublicationCompletion::new(publication);
+        let incarnation = object_store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .map_err(|err| ApiError::other(format!("failed to read table bucket identity: {err}")))?;
+        let prepared = store
+            .prepare_empty_table_bucket_cleanup(table_bucket_entry_from_metadata_marker(bucket), publication)
+            .await
+            .map_err(catalog_store_error);
+        let mut cleanup = publication.finish(prepared).await?;
+        for object in cleanup.metadata_objects() {
+            if let Err(err) = publication.authorize(bucket, object, S3Action::DeleteObjectAction).await {
+                return publication.finish(Err(catalog_store_error(err))).await;
+            }
+        }
+        store
+            .execute_empty_table_bucket_cleanup(&mut cleanup, incarnation)
+            .await
+            .map_err(catalog_store_error)?;
+        let fence = cleanup.mutation_fence();
+        object_store
+            .update_bucket_metadata_config_for_incarnation_validated(
+                bucket,
+                crate::table_catalog::TABLE_BUCKET_MARKER_CONFIG,
+                Vec::new(),
+                incarnation,
+                || {
+                    fence
+                        .ensure_held()
+                        .map_err(|err| crate::admin::storage_api::error::StorageError::other(err.to_string()))
+                },
+            )
+            .await
+            .map_err(|err| ApiError::other(format!("failed to disable table bucket: {err}")))?;
+        drop(cleanup);
+        table_bucket_response(store, bucket, false).await
+    })
+}
+
+pub(super) fn best_effort_purge_rest_idempotency_receipts<'a, S>(store: &'a S, table_bucket: &'a str) -> BoxFuture<'a, ()>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    if let Err(err) = store.purge_rest_idempotency_receipts(table_bucket).await {
-        tracing::warn!(
-            table_bucket = %table_bucket,
-            error = %err,
-            "failed to purge REST idempotency receipts after table bucket retirement"
-        );
-    }
+    Box::pin(async move {
+        if let Err(err) = store.purge_rest_idempotency_receipts(table_bucket).await {
+            tracing::warn!(
+                table_bucket = %table_bucket,
+                error = %err,
+                "failed to purge REST idempotency receipts after table bucket retirement"
+            );
+        }
+    })
 }
 
-async fn disable_table_bucket_response<S, B>(
-    store: &S,
-    publication: &TableCommitObjectBackend<B>,
-    object_store: &ECStore,
-    bucket: &str,
-) -> S3Result<TableBucketResponse>
+fn disable_table_bucket_response<'a, S, B>(
+    store: &'a S,
+    publication: &'a TableCommitObjectBackend<B>,
+    object_store: &'a ECStore,
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<TableBucketResponse>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
-    disable_table_bucket_entry(store, publication, object_store, bucket, true).await
+    disable_table_bucket_entry(store, publication, object_store, bucket, true)
 }
 
 /// Keeps the table-bucket publication fence alive after the catalog entry is
@@ -3487,96 +3587,105 @@ where
 /// marker: the marker keeps table data-plane authorization active until the
 /// physical delete removes it together with the bucket. The caller must hold
 /// the fence from [`begin_table_bucket_delete_fence`] across the delete.
-pub(crate) async fn retire_table_bucket_entry_for_delete<S, B>(
-    store: &S,
-    publication: &TableCommitObjectBackend<B>,
-    object_store: &ECStore,
-    bucket: &str,
-) -> S3Result<()>
+pub(crate) fn retire_table_bucket_entry_for_delete<'a, S, B>(
+    store: &'a S,
+    publication: &'a TableCommitObjectBackend<B>,
+    object_store: &'a ECStore,
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<()>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
-    retire_table_bucket_entry_locked(store, publication, object_store, bucket, false).await
+    retire_table_bucket_entry_locked(store, publication, object_store, bucket, false)
 }
 
-async fn disable_table_bucket_entry<S, B>(
-    store: &S,
-    publication: &TableCommitObjectBackend<B>,
-    object_store: &ECStore,
-    bucket: &str,
+fn disable_table_bucket_entry<'a, S, B>(
+    store: &'a S,
+    publication: &'a TableCommitObjectBackend<B>,
+    object_store: &'a ECStore,
+    bucket: &'a str,
     clear_marker: bool,
-) -> S3Result<TableBucketResponse>
+) -> BoxFuture<'a, S3Result<TableBucketResponse>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
-    let _delete_fence = begin_table_bucket_delete_fence(publication, bucket).await?;
-    retire_table_bucket_entry_locked(store, publication, object_store, bucket, clear_marker).await?;
-    table_bucket_response(store, bucket, false).await
+    Box::pin(async move {
+        let _delete_fence = begin_table_bucket_delete_fence(publication, bucket).await?;
+        retire_table_bucket_entry_locked(store, publication, object_store, bucket, clear_marker).await?;
+        table_bucket_response(store, bucket, false).await
+    })
 }
 
 /// Retire the catalog entry while the caller holds the publication fence.
-async fn retire_table_bucket_entry_locked<S, B>(
-    store: &S,
-    publication: &TableCommitObjectBackend<B>,
-    object_store: &ECStore,
-    bucket: &str,
+fn retire_table_bucket_entry_locked<'a, S, B>(
+    store: &'a S,
+    publication: &'a TableCommitObjectBackend<B>,
+    object_store: &'a ECStore,
+    bucket: &'a str,
     clear_marker: bool,
-) -> S3Result<()>
+) -> BoxFuture<'a, S3Result<()>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
-    if !crate::table_catalog::TableCommitPublication::holds_table_bucket(publication, bucket) {
-        return Err(ApiError::other("table bucket disablement requires a publication fence").into());
-    }
-    // Staged metadata can exist without a registered table. Keep its protection
-    // until it has been explicitly cleaned up by the catalog operator.
-    let reserved = publication
-        .backend
-        .list_objects_page(
-            bucket,
-            &format!("{}/", crate::table_catalog::TABLE_RESERVED_PREFIX),
-            None,
-            NonZeroUsize::MIN,
-        )
-        .await
-        .map_err(catalog_store_error)?;
-    if !reserved.objects.is_empty() || reserved.is_truncated {
-        return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::Conflict(
-            "table bucket contains reserved metadata; catalog disablement requires an empty catalog".to_string(),
-        )));
-    }
-    store
-        .retire_empty_table_bucket(table_bucket_entry_from_metadata_marker(bucket))
-        .await
-        .map_err(catalog_store_error)?;
-    if !crate::table_catalog::TableCommitPublication::holds_table_bucket(publication, bucket) {
-        return Err(ApiError {
-            message: "table bucket publication fence was lost".to_string(),
-            ..ApiError::service_unavailable()
+    Box::pin(async move {
+        if !crate::table_catalog::TableCommitPublication::holds_table_bucket(publication, bucket) {
+            return Err(ApiError::other("table bucket disablement requires a publication fence").into());
         }
-        .into());
-    }
-    // Persist the inactive entry before clearing the marker. A failed metadata
-    // update leaves S3 protections enabled and can be retried without deleting data.
-    // A delete keeps the marker until the bucket is physically gone.
-    if clear_marker {
-        object_store
-            .update_bucket_metadata_config_validated(bucket, crate::table_catalog::TABLE_BUCKET_MARKER_CONFIG, Vec::new(), || {
-                if crate::table_catalog::TableCommitPublication::holds_table_bucket(publication, bucket) {
-                    Ok(())
-                } else {
-                    Err(crate::admin::storage_api::error::StorageError::other(
-                        "table bucket publication fence was lost",
-                    ))
-                }
-            })
+        // Staged metadata can exist without a registered table. Keep its protection
+        // until it has been explicitly cleaned up by the catalog operator.
+        let reserved = publication
+            .backend
+            .list_objects_page(
+                bucket,
+                &format!("{}/", crate::table_catalog::TABLE_RESERVED_PREFIX),
+                None,
+                NonZeroUsize::MIN,
+            )
             .await
-            .map_err(|err| ApiError::other(format!("failed to disable table bucket: {err}")))?;
-    }
-    Ok(())
+            .map_err(catalog_store_error)?;
+        if !reserved.objects.is_empty() || reserved.is_truncated {
+            return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::Conflict(
+                "table bucket contains reserved metadata; catalog disablement requires an empty catalog".to_string(),
+            )));
+        }
+        store
+            .retire_empty_table_bucket(table_bucket_entry_from_metadata_marker(bucket))
+            .await
+            .map_err(catalog_store_error)?;
+        if !crate::table_catalog::TableCommitPublication::holds_table_bucket(publication, bucket) {
+            return Err(ApiError {
+                message: "table bucket publication fence was lost".to_string(),
+                ..ApiError::service_unavailable()
+            }
+            .into());
+        }
+        // Persist the inactive entry before clearing the marker. A failed metadata
+        // update leaves S3 protections enabled and can be retried without deleting data.
+        // A delete keeps the marker until the bucket is physically gone.
+        if clear_marker {
+            object_store
+                .update_bucket_metadata_config_validated(
+                    bucket,
+                    crate::table_catalog::TABLE_BUCKET_MARKER_CONFIG,
+                    Vec::new(),
+                    || {
+                        if crate::table_catalog::TableCommitPublication::holds_table_bucket(publication, bucket) {
+                            Ok(())
+                        } else {
+                            Err(crate::admin::storage_api::error::StorageError::other(
+                                "table bucket publication fence was lost",
+                            ))
+                        }
+                    },
+                )
+                .await
+                .map_err(|err| ApiError::other(format!("failed to disable table bucket: {err}")))?;
+        }
+        Ok(())
+    })
 }
 
 fn namespace_segments(namespace: &crate::table_catalog::Namespace) -> Vec<String> {
@@ -3960,44 +4069,46 @@ fn add_table_credential_scope_config(config: &mut BTreeMap<String, String>, scop
     config.insert(CREDENTIAL_SCOPE_PREFIX_CONFIG_KEY.to_string(), scope_prefix.to_string());
 }
 
-async fn load_credentials_response_from_entry(
-    entry: &crate::table_catalog::TableEntry,
-    metadata: &serde_json::Value,
-    issuer: &dyn TableCredentialIssuer,
-    principal: Option<&rustfs_credentials::Credentials>,
-) -> S3Result<RestLoadCredentialsResponse> {
-    if !issuer.enabled() {
-        return Ok(client_provided_credentials_response(CREDENTIAL_VENDING_DISABLED_REASON));
-    }
-    let scope = table_credential_scope(entry, metadata)?;
-    let request = TableCredentialIssueRequest {
-        entry,
-        principal,
-        scope_prefix: scope.warehouse_scope_prefix.clone(),
-        object_prefix: scope.warehouse_object_prefix.clone(),
-        metadata_object: scope.metadata_object.clone(),
-    };
-    let scope_prefix = scope.warehouse_scope_prefix.clone();
-    let storage_credentials = match issuer.issue_table_credentials(request).await? {
-        Some(issued) => storage_credentials_from_issued(scope, issued),
-        None => {
-            let mut config = load_credentials_response_config(
-                CREDENTIAL_VENDING_UNSUPPORTED,
-                CREDENTIAL_MODE_CLIENT_PROVIDED,
-                Some(CREDENTIAL_VENDING_UNSUPPORTED_REASON),
-            );
-            add_table_credential_scope_config(&mut config, &scope_prefix);
-            return Ok(RestLoadCredentialsResponse {
-                config,
-                storage_credentials: Vec::new(),
-            });
+fn load_credentials_response_from_entry<'a>(
+    entry: &'a crate::table_catalog::TableEntry,
+    metadata: &'a serde_json::Value,
+    issuer: &'a dyn TableCredentialIssuer,
+    principal: Option<&'a rustfs_credentials::Credentials>,
+) -> BoxFuture<'a, S3Result<RestLoadCredentialsResponse>> {
+    Box::pin(async move {
+        if !issuer.enabled() {
+            return Ok(client_provided_credentials_response(CREDENTIAL_VENDING_DISABLED_REASON));
         }
-    };
-    let mut config = load_credentials_response_config(CREDENTIAL_VENDING_SUPPORTED, CREDENTIAL_MODE_CATALOG_VENDED, None);
-    add_table_credential_scope_config(&mut config, &scope_prefix);
-    Ok(RestLoadCredentialsResponse {
-        config,
-        storage_credentials,
+        let scope = table_credential_scope(entry, metadata)?;
+        let request = TableCredentialIssueRequest {
+            entry,
+            principal,
+            scope_prefix: scope.warehouse_scope_prefix.clone(),
+            object_prefix: scope.warehouse_object_prefix.clone(),
+            metadata_object: scope.metadata_object.clone(),
+        };
+        let scope_prefix = scope.warehouse_scope_prefix.clone();
+        let storage_credentials = match issuer.issue_table_credentials(request).await? {
+            Some(issued) => storage_credentials_from_issued(scope, issued),
+            None => {
+                let mut config = load_credentials_response_config(
+                    CREDENTIAL_VENDING_UNSUPPORTED,
+                    CREDENTIAL_MODE_CLIENT_PROVIDED,
+                    Some(CREDENTIAL_VENDING_UNSUPPORTED_REASON),
+                );
+                add_table_credential_scope_config(&mut config, &scope_prefix);
+                return Ok(RestLoadCredentialsResponse {
+                    config,
+                    storage_credentials: Vec::new(),
+                });
+            }
+        };
+        let mut config = load_credentials_response_config(CREDENTIAL_VENDING_SUPPORTED, CREDENTIAL_MODE_CATALOG_VENDED, None);
+        add_table_credential_scope_config(&mut config, &scope_prefix);
+        Ok(RestLoadCredentialsResponse {
+            config,
+            storage_credentials,
+        })
     })
 }
 
@@ -4013,14 +4124,16 @@ fn apply_credentials_to_load_table_response(
     response
 }
 
-async fn enrich_load_table_response_with_credentials(
+fn enrich_load_table_response_with_credentials<'a>(
     response: RestLoadTableResponse,
-    entry: &crate::table_catalog::TableEntry,
-    issuer: &dyn TableCredentialIssuer,
-    principal: Option<&rustfs_credentials::Credentials>,
-) -> S3Result<RestLoadTableResponse> {
-    let credential_response = load_credentials_response_from_entry(entry, &response.metadata, issuer, principal).await?;
-    Ok(apply_credentials_to_load_table_response(response, credential_response))
+    entry: &'a crate::table_catalog::TableEntry,
+    issuer: &'a dyn TableCredentialIssuer,
+    principal: Option<&'a rustfs_credentials::Credentials>,
+) -> BoxFuture<'a, S3Result<RestLoadTableResponse>> {
+    Box::pin(async move {
+        let credential_response = load_credentials_response_from_entry(entry, &response.metadata, issuer, principal).await?;
+        Ok(apply_credentials_to_load_table_response(response, credential_response))
+    })
 }
 
 fn commit_table_response_from_result(
@@ -5718,329 +5831,338 @@ impl SnapshotFileIdentity {
     }
 }
 
-async fn validate_table_snapshot_commit_conflicts<B>(
-    metadata_backend: &B,
-    bucket: &str,
-    entry: &crate::table_catalog::TableEntry,
-    current_metadata: &serde_json::Value,
-    updates: &[serde_json::Value],
-) -> S3Result<()>
+fn validate_table_snapshot_commit_conflicts<'a, B>(
+    metadata_backend: &'a B,
+    bucket: &'a str,
+    entry: &'a crate::table_catalog::TableEntry,
+    current_metadata: &'a serde_json::Value,
+    updates: &'a [serde_json::Value],
+) -> BoxFuture<'a, S3Result<()>>
 where
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
-    let mut snapshot_state = current_metadata.clone();
-    for update in updates {
-        match update.get("action").and_then(serde_json::Value::as_str) {
-            Some("add-snapshot") => {
-                let snapshot = update
-                    .get("snapshot")
-                    .ok_or_else(|| s3_error!(InvalidRequest, "add-snapshot requires snapshot"))?;
-                validate_snapshot_file_conflicts(metadata_backend, bucket, entry, &snapshot_state, snapshot).await?;
-                apply_add_snapshot_update(&mut snapshot_state, update)?;
-            }
-            Some("remove-snapshots") => apply_remove_snapshots_update(&mut snapshot_state, update)?,
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-async fn validate_snapshot_file_conflicts<B>(
-    metadata_backend: &B,
-    bucket: &str,
-    entry: &crate::table_catalog::TableEntry,
-    snapshot_state: &serde_json::Value,
-    snapshot: &serde_json::Value,
-) -> S3Result<()>
-where
-    B: crate::table_catalog::TableCatalogObjectBackend,
-{
-    let snapshot_id = snapshot
-        .get("snapshot-id")
-        .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| s3_error!(InvalidRequest, "snapshot-id must be an integer"))?;
-    let format_version = snapshot_state
-        .get("format-version")
-        .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| s3_error!(InvalidRequest, "current table metadata is missing format-version"))?;
-    let sequence_number = snapshot_sequence_number(snapshot, format_version)?;
-    let operation = snapshot
-        .get("summary")
-        .and_then(|summary| summary.get("operation"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| s3_error!(InvalidRequest, "snapshot summary.operation is required"))?;
-    let parent_snapshot_id = snapshot_parent_id(snapshot)?;
-    let parent_live_files = load_snapshot_live_files(metadata_backend, bucket, entry, snapshot_state, parent_snapshot_id).await?;
-    let changes = load_snapshot_file_changes(
-        metadata_backend,
-        bucket,
-        entry,
-        snapshot,
-        SnapshotChangeContext {
-            current_live_files: &parent_live_files,
-            snapshot_id,
-            sequence_number,
-        },
-    )
-    .await?;
-
-    for location in changes.added_data_files.iter().chain(changes.added_delete_files.iter()) {
-        if parent_live_files.contains(location) {
-            return Err(commit_requirement_failed(
-                "commit requirement failed: added file already exists in parent snapshot",
-            ));
-        }
-    }
-    match operation {
-        "append" if !changes.deleted_data_files.is_empty() || !changes.added_delete_files.is_empty() => {
-            return Err(s3_error!(InvalidRequest, "append snapshot cannot delete data files or add delete files"));
-        }
-        "replace" if changes.has_any_change() && !changes.has_deleted_files() => {
-            return Err(s3_error!(InvalidRequest, "replace snapshot operation requires deleted files"));
-        }
-        "delete" if !changes.added_data_files.is_empty() => {
-            return Err(s3_error!(InvalidRequest, "delete snapshot cannot add data files"));
-        }
-        "append" | "overwrite" | "delete" | "replace" => {}
-        _ => return Err(s3_error!(InvalidRequest, "unsupported snapshot operation: {operation}")),
-    }
-
-    for location in changes.deleted_data_files.iter().chain(changes.deleted_delete_files.iter()) {
-        if changes.existing_files.contains(location) {
-            return Err(s3_error!(InvalidRequest, "snapshot cannot mark the same file as existing and deleted"));
-        }
-        let Some(identity) = parent_live_files.live_identity(location) else {
-            return Err(commit_requirement_failed(
-                "commit requirement failed: deleted file is not in the parent snapshot",
-            ));
-        };
-        if operation == "append"
-            && changes
-                .min_live_data_sequence_number
-                .is_some_and(|min_data_seq| identity.sequence_number.unwrap_or(0) >= min_data_seq)
-        {
-            return Err(s3_error!(InvalidRequest, "append snapshot cannot delete active delete files"));
-        }
-    }
-
-    if changes.invalid_existing_files || !changes.accounts_for_parent_files(&parent_live_files) {
-        let message = match operation {
-            "append" => "append snapshot must preserve the parent snapshot's live files",
-            "replace" if !changes.has_any_change() => "manifest rewrite must preserve the parent snapshot's live files",
-            _ if !changes.has_any_change() => "no-op snapshot must preserve the parent snapshot's live files",
-            _ if changes.invalid_existing_files => "existing manifest entry must match a live file in the parent snapshot",
-            _ => "snapshot must retain or explicitly delete each live file in the parent snapshot",
-        };
-        return Err(s3_error!(InvalidRequest, "{message}"));
-    }
-    Ok(())
-}
-
-async fn load_snapshot_live_files<B>(
-    metadata_backend: &B,
-    bucket: &str,
-    entry: &crate::table_catalog::TableEntry,
-    current_metadata: &serde_json::Value,
-    snapshot_id: Option<i64>,
-) -> S3Result<SnapshotLiveFiles>
-where
-    B: crate::table_catalog::TableCatalogObjectBackend,
-{
-    let Some(snapshot_id) = snapshot_id else {
-        return Ok(SnapshotLiveFiles::default());
-    };
-    let snapshot = current_metadata
-        .get("snapshots")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|snapshots| {
-            snapshots
-                .iter()
-                .find(|snapshot| snapshot.get("snapshot-id").and_then(serde_json::Value::as_i64) == Some(snapshot_id))
-        })
-        .ok_or_else(|| commit_requirement_failed("commit requirement failed: parent snapshot no longer exists"))?;
-
-    let mut live_files = SnapshotLiveFiles::default();
-    for manifest in read_snapshot_manifest_references(metadata_backend, bucket, entry, snapshot).await? {
-        let SnapshotManifestLocation {
-            manifest_path,
-            sequence_number,
-            added_snapshot_id,
-            partition_spec_id,
-        } = manifest.location;
-        live_files.manifest_files.insert(
-            manifest_path,
-            SnapshotManifestIdentity {
-                sequence_number,
-                added_snapshot_id,
-            },
-        );
-        for reference in manifest.references {
-            let status = reference
-                .entry_status
-                .ok_or_else(|| s3_error!(InvalidRequest, "manifest entry status is required"))?;
-            match status {
-                0 | 1 => {
-                    let identity = SnapshotFileIdentity {
-                        content: reference.content,
-                        snapshot_id: reference.snapshot_id,
-                        partition_spec_id: partition_spec_id.unwrap_or(0),
-                        data_file_metadata: reference.data_file_metadata,
-                        sequence_number: reference.sequence_number,
-                        file_sequence_number: reference.file_sequence_number,
-                    };
-                    match reference.object_kind {
-                        crate::table_catalog::TableMetadataMaintenanceObjectKind::DataFile => {
-                            live_files.data_files.insert(reference.location, identity);
-                        }
-                        crate::table_catalog::TableMetadataMaintenanceObjectKind::DeleteFile => {
-                            live_files.delete_files.insert(reference.location, identity);
-                        }
-                        _ => {}
-                    }
+    Box::pin(async move {
+        let mut snapshot_state = current_metadata.clone();
+        for update in updates {
+            match update.get("action").and_then(serde_json::Value::as_str) {
+                Some("add-snapshot") => {
+                    let snapshot = update
+                        .get("snapshot")
+                        .ok_or_else(|| s3_error!(InvalidRequest, "add-snapshot requires snapshot"))?;
+                    validate_snapshot_file_conflicts(metadata_backend, bucket, entry, &snapshot_state, snapshot).await?;
+                    apply_add_snapshot_update(&mut snapshot_state, update)?;
                 }
-                2 => {}
-                _ => return Err(s3_error!(InvalidRequest, "manifest entry status is unsupported")),
+                Some("remove-snapshots") => apply_remove_snapshots_update(&mut snapshot_state, update)?,
+                _ => {}
             }
         }
-    }
-    Ok(live_files)
+        Ok(())
+    })
 }
 
-async fn load_snapshot_file_changes<B>(
-    metadata_backend: &B,
-    bucket: &str,
-    entry: &crate::table_catalog::TableEntry,
-    snapshot: &serde_json::Value,
-    context: SnapshotChangeContext<'_>,
-) -> S3Result<SnapshotFileChanges>
+fn validate_snapshot_file_conflicts<'a, B>(
+    metadata_backend: &'a B,
+    bucket: &'a str,
+    entry: &'a crate::table_catalog::TableEntry,
+    snapshot_state: &'a serde_json::Value,
+    snapshot: &'a serde_json::Value,
+) -> BoxFuture<'a, S3Result<()>>
 where
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
-    let mut changes = SnapshotFileChanges::default();
-    for manifest in read_snapshot_manifest_references(metadata_backend, bucket, entry, snapshot).await? {
-        let inherited_identity = context
-            .current_live_files
-            .manifest_files
-            .get(&manifest.location.manifest_path);
-        if let Some(inherited_identity) = inherited_identity {
-            let candidate_identity = SnapshotManifestIdentity {
-                sequence_number: manifest.location.sequence_number,
-                added_snapshot_id: manifest.location.added_snapshot_id,
-            };
-            if inherited_identity
-                .sequence_number
-                .is_some_and(|sequence_number| candidate_identity.sequence_number != Some(sequence_number))
-                || inherited_identity
-                    .added_snapshot_id
-                    .is_some_and(|snapshot_id| candidate_identity.added_snapshot_id != Some(snapshot_id))
-            {
-                return Err(s3_error!(InvalidRequest, "inherited manifest must preserve its manifest-list identity"));
-            }
-            for reference in manifest
-                .references
-                .into_iter()
-                .filter(|reference| matches!(reference.entry_status, Some(0 | 1)))
-            {
-                changes.record_existing_file(
-                    reference,
-                    context.current_live_files,
-                    manifest.location.partition_spec_id.unwrap_or(0),
-                );
-            }
-            continue;
-        }
-        if manifest
-            .location
-            .added_snapshot_id
-            .is_some_and(|added_snapshot_id| added_snapshot_id != context.snapshot_id)
-        {
-            return Err(s3_error!(InvalidRequest, "new manifest must belong to the committed snapshot"));
-        }
-        if manifest
-            .location
-            .sequence_number
-            .is_some_and(|sequence_number| sequence_number != context.sequence_number)
-        {
-            return Err(s3_error!(InvalidRequest, "new manifest sequence must match the committed snapshot"));
-        }
+    Box::pin(async move {
+        let snapshot_id = snapshot
+            .get("snapshot-id")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| s3_error!(InvalidRequest, "snapshot-id must be an integer"))?;
+        let format_version = snapshot_state
+            .get("format-version")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| s3_error!(InvalidRequest, "current table metadata is missing format-version"))?;
+        let sequence_number = snapshot_sequence_number(snapshot, format_version)?;
+        let operation = snapshot
+            .get("summary")
+            .and_then(|summary| summary.get("operation"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| s3_error!(InvalidRequest, "snapshot summary.operation is required"))?;
+        let parent_snapshot_id = snapshot_parent_id(snapshot)?;
+        let parent_live_files =
+            load_snapshot_live_files(metadata_backend, bucket, entry, snapshot_state, parent_snapshot_id).await?;
+        let changes = load_snapshot_file_changes(
+            metadata_backend,
+            bucket,
+            entry,
+            snapshot,
+            SnapshotChangeContext {
+                current_live_files: &parent_live_files,
+                snapshot_id,
+                sequence_number,
+            },
+        )
+        .await?;
 
-        for reference in manifest.references {
-            let status = reference
-                .entry_status
-                .ok_or_else(|| s3_error!(InvalidRequest, "manifest entry status is required"))?;
-            if matches!(status, 1 | 2) && reference.snapshot_id != Some(context.snapshot_id) {
-                return Err(s3_error!(
-                    InvalidRequest,
-                    "manifest changed entries must belong to the committed snapshot"
+        for location in changes.added_data_files.iter().chain(changes.added_delete_files.iter()) {
+            if parent_live_files.contains(location) {
+                return Err(commit_requirement_failed(
+                    "commit requirement failed: added file already exists in parent snapshot",
                 ));
             }
-            // Rewritten files may preserve an older data sequence number.
-            if status == 1
-                && manifest
-                    .location
-                    .sequence_number
-                    .is_some_and(|sequence_number| reference.file_sequence_number != Some(sequence_number))
-            {
-                return Err(s3_error!(InvalidRequest, "added manifest entry file sequence must match its manifest"));
+        }
+        match operation {
+            "append" if !changes.deleted_data_files.is_empty() || !changes.added_delete_files.is_empty() => {
+                return Err(s3_error!(InvalidRequest, "append snapshot cannot delete data files or add delete files"));
             }
-            if status == 2
-                && let Some(current_identity) = context.current_live_files.live_identity(&reference.location)
-            {
-                if current_identity.content != reference.content {
-                    return Err(s3_error!(InvalidRequest, "deleted manifest entry content must match the parent snapshot"));
-                }
-                if current_identity.sequence_number.unwrap_or(0) != reference.sequence_number.unwrap_or(0)
-                    || current_identity.file_sequence_number.unwrap_or(0) != reference.file_sequence_number.unwrap_or(0)
-                {
-                    return Err(s3_error!(
-                        InvalidRequest,
-                        "deleted manifest entry must preserve the current file sequence"
-                    ));
-                }
+            "replace" if changes.has_any_change() && !changes.has_deleted_files() => {
+                return Err(s3_error!(InvalidRequest, "replace snapshot operation requires deleted files"));
             }
+            "delete" if !changes.added_data_files.is_empty() => {
+                return Err(s3_error!(InvalidRequest, "delete snapshot cannot add data files"));
+            }
+            "append" | "overwrite" | "delete" | "replace" => {}
+            _ => return Err(s3_error!(InvalidRequest, "unsupported snapshot operation: {operation}")),
+        }
 
-            match (status, &reference.object_kind) {
-                (0, _) => {
+        for location in changes.deleted_data_files.iter().chain(changes.deleted_delete_files.iter()) {
+            if changes.existing_files.contains(location) {
+                return Err(s3_error!(InvalidRequest, "snapshot cannot mark the same file as existing and deleted"));
+            }
+            let Some(identity) = parent_live_files.live_identity(location) else {
+                return Err(commit_requirement_failed(
+                    "commit requirement failed: deleted file is not in the parent snapshot",
+                ));
+            };
+            if operation == "append"
+                && changes
+                    .min_live_data_sequence_number
+                    .is_some_and(|min_data_seq| identity.sequence_number.unwrap_or(0) >= min_data_seq)
+            {
+                return Err(s3_error!(InvalidRequest, "append snapshot cannot delete active delete files"));
+            }
+        }
+
+        if changes.invalid_existing_files || !changes.accounts_for_parent_files(&parent_live_files) {
+            let message = match operation {
+                "append" => "append snapshot must preserve the parent snapshot's live files",
+                "replace" if !changes.has_any_change() => "manifest rewrite must preserve the parent snapshot's live files",
+                _ if !changes.has_any_change() => "no-op snapshot must preserve the parent snapshot's live files",
+                _ if changes.invalid_existing_files => "existing manifest entry must match a live file in the parent snapshot",
+                _ => "snapshot must retain or explicitly delete each live file in the parent snapshot",
+            };
+            return Err(s3_error!(InvalidRequest, "{message}"));
+        }
+        Ok(())
+    })
+}
+
+fn load_snapshot_live_files<'a, B>(
+    metadata_backend: &'a B,
+    bucket: &'a str,
+    entry: &'a crate::table_catalog::TableEntry,
+    current_metadata: &'a serde_json::Value,
+    snapshot_id: Option<i64>,
+) -> BoxFuture<'a, S3Result<SnapshotLiveFiles>>
+where
+    B: crate::table_catalog::TableCatalogObjectBackend,
+{
+    Box::pin(async move {
+        let Some(snapshot_id) = snapshot_id else {
+            return Ok(SnapshotLiveFiles::default());
+        };
+        let snapshot = current_metadata
+            .get("snapshots")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|snapshots| {
+                snapshots
+                    .iter()
+                    .find(|snapshot| snapshot.get("snapshot-id").and_then(serde_json::Value::as_i64) == Some(snapshot_id))
+            })
+            .ok_or_else(|| commit_requirement_failed("commit requirement failed: parent snapshot no longer exists"))?;
+
+        let mut live_files = SnapshotLiveFiles::default();
+        for manifest in read_snapshot_manifest_references(metadata_backend, bucket, entry, snapshot).await? {
+            let SnapshotManifestLocation {
+                manifest_path,
+                sequence_number,
+                added_snapshot_id,
+                partition_spec_id,
+            } = manifest.location;
+            live_files.manifest_files.insert(
+                manifest_path,
+                SnapshotManifestIdentity {
+                    sequence_number,
+                    added_snapshot_id,
+                },
+            );
+            for reference in manifest.references {
+                let status = reference
+                    .entry_status
+                    .ok_or_else(|| s3_error!(InvalidRequest, "manifest entry status is required"))?;
+                match status {
+                    0 | 1 => {
+                        let identity = SnapshotFileIdentity {
+                            content: reference.content,
+                            snapshot_id: reference.snapshot_id,
+                            partition_spec_id: partition_spec_id.unwrap_or(0),
+                            data_file_metadata: reference.data_file_metadata,
+                            sequence_number: reference.sequence_number,
+                            file_sequence_number: reference.file_sequence_number,
+                        };
+                        match reference.object_kind {
+                            crate::table_catalog::TableMetadataMaintenanceObjectKind::DataFile => {
+                                live_files.data_files.insert(reference.location, identity);
+                            }
+                            crate::table_catalog::TableMetadataMaintenanceObjectKind::DeleteFile => {
+                                live_files.delete_files.insert(reference.location, identity);
+                            }
+                            _ => {}
+                        }
+                    }
+                    2 => {}
+                    _ => return Err(s3_error!(InvalidRequest, "manifest entry status is unsupported")),
+                }
+            }
+        }
+        Ok(live_files)
+    })
+}
+
+fn load_snapshot_file_changes<'a, B>(
+    metadata_backend: &'a B,
+    bucket: &'a str,
+    entry: &'a crate::table_catalog::TableEntry,
+    snapshot: &'a serde_json::Value,
+    context: SnapshotChangeContext<'a>,
+) -> BoxFuture<'a, S3Result<SnapshotFileChanges>>
+where
+    B: crate::table_catalog::TableCatalogObjectBackend,
+{
+    Box::pin(async move {
+        let mut changes = SnapshotFileChanges::default();
+        for manifest in read_snapshot_manifest_references(metadata_backend, bucket, entry, snapshot).await? {
+            let inherited_identity = context
+                .current_live_files
+                .manifest_files
+                .get(&manifest.location.manifest_path);
+            if let Some(inherited_identity) = inherited_identity {
+                let candidate_identity = SnapshotManifestIdentity {
+                    sequence_number: manifest.location.sequence_number,
+                    added_snapshot_id: manifest.location.added_snapshot_id,
+                };
+                if inherited_identity
+                    .sequence_number
+                    .is_some_and(|sequence_number| candidate_identity.sequence_number != Some(sequence_number))
+                    || inherited_identity
+                        .added_snapshot_id
+                        .is_some_and(|snapshot_id| candidate_identity.added_snapshot_id != Some(snapshot_id))
+                {
+                    return Err(s3_error!(InvalidRequest, "inherited manifest must preserve its manifest-list identity"));
+                }
+                for reference in manifest
+                    .references
+                    .into_iter()
+                    .filter(|reference| matches!(reference.entry_status, Some(0 | 1)))
+                {
                     changes.record_existing_file(
                         reference,
                         context.current_live_files,
                         manifest.location.partition_spec_id.unwrap_or(0),
                     );
                 }
-                (1, crate::table_catalog::TableMetadataMaintenanceObjectKind::DataFile) => {
-                    changes.record_live_data_sequence(reference.sequence_number.unwrap_or(context.sequence_number));
-                    if changes.added_delete_files.contains(&reference.location)
-                        || !changes.added_data_files.insert(reference.location)
+                continue;
+            }
+            if manifest
+                .location
+                .added_snapshot_id
+                .is_some_and(|added_snapshot_id| added_snapshot_id != context.snapshot_id)
+            {
+                return Err(s3_error!(InvalidRequest, "new manifest must belong to the committed snapshot"));
+            }
+            if manifest
+                .location
+                .sequence_number
+                .is_some_and(|sequence_number| sequence_number != context.sequence_number)
+            {
+                return Err(s3_error!(InvalidRequest, "new manifest sequence must match the committed snapshot"));
+            }
+
+            for reference in manifest.references {
+                let status = reference
+                    .entry_status
+                    .ok_or_else(|| s3_error!(InvalidRequest, "manifest entry status is required"))?;
+                if matches!(status, 1 | 2) && reference.snapshot_id != Some(context.snapshot_id) {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "manifest changed entries must belong to the committed snapshot"
+                    ));
+                }
+                // Rewritten files may preserve an older data sequence number.
+                if status == 1
+                    && manifest
+                        .location
+                        .sequence_number
+                        .is_some_and(|sequence_number| reference.file_sequence_number != Some(sequence_number))
+                {
+                    return Err(s3_error!(InvalidRequest, "added manifest entry file sequence must match its manifest"));
+                }
+                if status == 2
+                    && let Some(current_identity) = context.current_live_files.live_identity(&reference.location)
+                {
+                    if current_identity.content != reference.content {
+                        return Err(s3_error!(InvalidRequest, "deleted manifest entry content must match the parent snapshot"));
+                    }
+                    if current_identity.sequence_number.unwrap_or(0) != reference.sequence_number.unwrap_or(0)
+                        || current_identity.file_sequence_number.unwrap_or(0) != reference.file_sequence_number.unwrap_or(0)
                     {
-                        return Err(s3_error!(InvalidRequest, "snapshot contains a duplicate file reference"));
+                        return Err(s3_error!(
+                            InvalidRequest,
+                            "deleted manifest entry must preserve the current file sequence"
+                        ));
                     }
                 }
-                (1, crate::table_catalog::TableMetadataMaintenanceObjectKind::DeleteFile) => {
-                    if changes.added_data_files.contains(&reference.location)
-                        || !changes.added_delete_files.insert(reference.location)
-                    {
-                        return Err(s3_error!(InvalidRequest, "snapshot contains a duplicate file reference"));
+
+                match (status, &reference.object_kind) {
+                    (0, _) => {
+                        changes.record_existing_file(
+                            reference,
+                            context.current_live_files,
+                            manifest.location.partition_spec_id.unwrap_or(0),
+                        );
                     }
-                }
-                (2, crate::table_catalog::TableMetadataMaintenanceObjectKind::DataFile) => {
-                    if changes.deleted_delete_files.contains(&reference.location)
-                        || !changes.deleted_data_files.insert(reference.location)
-                    {
-                        return Err(s3_error!(InvalidRequest, "snapshot contains a duplicate file reference"));
+                    (1, crate::table_catalog::TableMetadataMaintenanceObjectKind::DataFile) => {
+                        changes.record_live_data_sequence(reference.sequence_number.unwrap_or(context.sequence_number));
+                        if changes.added_delete_files.contains(&reference.location)
+                            || !changes.added_data_files.insert(reference.location)
+                        {
+                            return Err(s3_error!(InvalidRequest, "snapshot contains a duplicate file reference"));
+                        }
                     }
-                }
-                (2, crate::table_catalog::TableMetadataMaintenanceObjectKind::DeleteFile) => {
-                    if changes.deleted_data_files.contains(&reference.location)
-                        || !changes.deleted_delete_files.insert(reference.location)
-                    {
-                        return Err(s3_error!(InvalidRequest, "snapshot contains a duplicate file reference"));
+                    (1, crate::table_catalog::TableMetadataMaintenanceObjectKind::DeleteFile) => {
+                        if changes.added_data_files.contains(&reference.location)
+                            || !changes.added_delete_files.insert(reference.location)
+                        {
+                            return Err(s3_error!(InvalidRequest, "snapshot contains a duplicate file reference"));
+                        }
                     }
+                    (2, crate::table_catalog::TableMetadataMaintenanceObjectKind::DataFile) => {
+                        if changes.deleted_delete_files.contains(&reference.location)
+                            || !changes.deleted_data_files.insert(reference.location)
+                        {
+                            return Err(s3_error!(InvalidRequest, "snapshot contains a duplicate file reference"));
+                        }
+                    }
+                    (2, crate::table_catalog::TableMetadataMaintenanceObjectKind::DeleteFile) => {
+                        if changes.deleted_data_files.contains(&reference.location)
+                            || !changes.deleted_delete_files.insert(reference.location)
+                        {
+                            return Err(s3_error!(InvalidRequest, "snapshot contains a duplicate file reference"));
+                        }
+                    }
+                    _ => return Err(s3_error!(InvalidRequest, "manifest entry status is unsupported")),
                 }
-                _ => return Err(s3_error!(InvalidRequest, "manifest entry status is unsupported")),
             }
         }
-    }
-    Ok(changes)
+        Ok(changes)
+    })
 }
 
 struct SnapshotManifestReferences {
@@ -6048,54 +6170,56 @@ struct SnapshotManifestReferences {
     references: Vec<crate::table_catalog::ManifestDataFileReference>,
 }
 
-async fn read_snapshot_manifest_references<B>(
-    metadata_backend: &B,
-    bucket: &str,
-    entry: &crate::table_catalog::TableEntry,
-    snapshot: &serde_json::Value,
-) -> S3Result<Vec<SnapshotManifestReferences>>
+fn read_snapshot_manifest_references<'a, B>(
+    metadata_backend: &'a B,
+    bucket: &'a str,
+    entry: &'a crate::table_catalog::TableEntry,
+    snapshot: &'a serde_json::Value,
+) -> BoxFuture<'a, S3Result<Vec<SnapshotManifestReferences>>>
 where
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
-    let manifest_locations = snapshot_manifest_locations(metadata_backend, bucket, entry, snapshot).await?;
-    let mut manifests = Vec::new();
-    for mut manifest_location in manifest_locations {
-        let manifest_key = table_commit_object_key(
-            bucket,
-            entry,
-            &manifest_location.manifest_path,
-            crate::table_catalog::TableMetadataMaintenanceObjectKind::ManifestFile,
-        )?;
-        let manifest_object = metadata_backend
-            .read_object_limited(bucket, &manifest_key, crate::table_catalog::TABLE_MANIFEST_AVRO_MAX_SIZE)
-            .await
-            .map_err(catalog_store_error)?
-            .ok_or_else(|| s3_error!(InvalidRequest, "snapshot manifest object is missing"))?;
-        let decoded_manifest = crate::table_catalog::decode_manifest_avro_async(manifest_object.data)
-            .await
-            .map_err(catalog_store_error)?;
-        manifest_location.partition_spec_id = manifest_location.partition_spec_id.or(decoded_manifest.partition_spec_id);
-        let file_references = decoded_manifest.references;
-        let mut references = Vec::with_capacity(file_references.len());
-        for mut reference in file_references {
-            if reference.snapshot_id.is_none() {
-                reference.snapshot_id = manifest_location.added_snapshot_id;
+    Box::pin(async move {
+        let manifest_locations = snapshot_manifest_locations(metadata_backend, bucket, entry, snapshot).await?;
+        let mut manifests = Vec::new();
+        for mut manifest_location in manifest_locations {
+            let manifest_key = table_commit_object_key(
+                bucket,
+                entry,
+                &manifest_location.manifest_path,
+                crate::table_catalog::TableMetadataMaintenanceObjectKind::ManifestFile,
+            )?;
+            let manifest_object = metadata_backend
+                .read_object_limited(bucket, &manifest_key, crate::table_catalog::TABLE_MANIFEST_AVRO_MAX_SIZE)
+                .await
+                .map_err(catalog_store_error)?
+                .ok_or_else(|| s3_error!(InvalidRequest, "snapshot manifest object is missing"))?;
+            let decoded_manifest = crate::table_catalog::decode_manifest_avro_async(manifest_object.data)
+                .await
+                .map_err(catalog_store_error)?;
+            manifest_location.partition_spec_id = manifest_location.partition_spec_id.or(decoded_manifest.partition_spec_id);
+            let file_references = decoded_manifest.references;
+            let mut references = Vec::with_capacity(file_references.len());
+            for mut reference in file_references {
+                if reference.snapshot_id.is_none() {
+                    reference.snapshot_id = manifest_location.added_snapshot_id;
+                }
+                if reference.sequence_number.is_none() {
+                    reference.sequence_number = manifest_location.sequence_number;
+                }
+                if reference.file_sequence_number.is_none() {
+                    reference.file_sequence_number = manifest_location.sequence_number;
+                }
+                validate_manifest_data_file_reference(metadata_backend, bucket, entry, &reference).await?;
+                references.push(reference);
             }
-            if reference.sequence_number.is_none() {
-                reference.sequence_number = manifest_location.sequence_number;
-            }
-            if reference.file_sequence_number.is_none() {
-                reference.file_sequence_number = manifest_location.sequence_number;
-            }
-            validate_manifest_data_file_reference(metadata_backend, bucket, entry, &reference).await?;
-            references.push(reference);
+            manifests.push(SnapshotManifestReferences {
+                location: manifest_location,
+                references,
+            });
         }
-        manifests.push(SnapshotManifestReferences {
-            location: manifest_location,
-            references,
-        });
-    }
-    Ok(manifests)
+        Ok(manifests)
+    })
 }
 
 #[derive(Debug)]
@@ -6106,86 +6230,90 @@ struct SnapshotManifestLocation {
     added_snapshot_id: Option<i64>,
 }
 
-async fn snapshot_manifest_locations<B>(
-    metadata_backend: &B,
-    bucket: &str,
-    entry: &crate::table_catalog::TableEntry,
-    snapshot: &serde_json::Value,
-) -> S3Result<Vec<SnapshotManifestLocation>>
+fn snapshot_manifest_locations<'a, B>(
+    metadata_backend: &'a B,
+    bucket: &'a str,
+    entry: &'a crate::table_catalog::TableEntry,
+    snapshot: &'a serde_json::Value,
+) -> BoxFuture<'a, S3Result<Vec<SnapshotManifestLocation>>>
 where
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
-    if let Some(manifest_list_location) = snapshot.get("manifest-list").and_then(serde_json::Value::as_str) {
-        let manifest_list_key = table_commit_object_key(
-            bucket,
-            entry,
-            manifest_list_location,
-            crate::table_catalog::TableMetadataMaintenanceObjectKind::ManifestList,
-        )?;
-        let manifest_list_object = metadata_backend
-            .read_object_limited(bucket, &manifest_list_key, crate::table_catalog::TABLE_MANIFEST_AVRO_MAX_SIZE)
-            .await
-            .map_err(catalog_store_error)?
-            .ok_or_else(|| s3_error!(InvalidRequest, "snapshot manifest-list object is missing"))?;
-        let references = crate::table_catalog::decode_manifest_list_avro_async(manifest_list_object.data)
-            .await
-            .map_err(catalog_store_error)?
-            .references;
-        return Ok(references
-            .into_iter()
-            .map(|reference| SnapshotManifestLocation {
-                manifest_path: reference.manifest_path,
-                partition_spec_id: reference.partition_spec_id,
-                sequence_number: reference.sequence_number,
-                added_snapshot_id: reference.added_snapshot_id,
-            })
-            .collect());
-    }
-
-    let Some(manifests) = snapshot.get("manifests").and_then(serde_json::Value::as_array) else {
-        return Err(s3_error!(InvalidRequest, "snapshot manifest-list is required"));
-    };
-    manifests
-        .iter()
-        .map(|manifest| {
-            manifest
-                .as_str()
-                .filter(|manifest| !manifest.is_empty())
-                .map(|manifest| SnapshotManifestLocation {
-                    manifest_path: manifest.to_string(),
-                    partition_spec_id: None,
-                    sequence_number: None,
-                    added_snapshot_id: None,
+    Box::pin(async move {
+        if let Some(manifest_list_location) = snapshot.get("manifest-list").and_then(serde_json::Value::as_str) {
+            let manifest_list_key = table_commit_object_key(
+                bucket,
+                entry,
+                manifest_list_location,
+                crate::table_catalog::TableMetadataMaintenanceObjectKind::ManifestList,
+            )?;
+            let manifest_list_object = metadata_backend
+                .read_object_limited(bucket, &manifest_list_key, crate::table_catalog::TABLE_MANIFEST_AVRO_MAX_SIZE)
+                .await
+                .map_err(catalog_store_error)?
+                .ok_or_else(|| s3_error!(InvalidRequest, "snapshot manifest-list object is missing"))?;
+            let references = crate::table_catalog::decode_manifest_list_avro_async(manifest_list_object.data)
+                .await
+                .map_err(catalog_store_error)?
+                .references;
+            return Ok(references
+                .into_iter()
+                .map(|reference| SnapshotManifestLocation {
+                    manifest_path: reference.manifest_path,
+                    partition_spec_id: reference.partition_spec_id,
+                    sequence_number: reference.sequence_number,
+                    added_snapshot_id: reference.added_snapshot_id,
                 })
-                .ok_or_else(|| s3_error!(InvalidRequest, "snapshot manifest location must be a string"))
-        })
-        .collect()
+                .collect());
+        }
+
+        let Some(manifests) = snapshot.get("manifests").and_then(serde_json::Value::as_array) else {
+            return Err(s3_error!(InvalidRequest, "snapshot manifest-list is required"));
+        };
+        manifests
+            .iter()
+            .map(|manifest| {
+                manifest
+                    .as_str()
+                    .filter(|manifest| !manifest.is_empty())
+                    .map(|manifest| SnapshotManifestLocation {
+                        manifest_path: manifest.to_string(),
+                        partition_spec_id: None,
+                        sequence_number: None,
+                        added_snapshot_id: None,
+                    })
+                    .ok_or_else(|| s3_error!(InvalidRequest, "snapshot manifest location must be a string"))
+            })
+            .collect()
+    })
 }
 
-async fn validate_manifest_data_file_reference<B>(
-    metadata_backend: &B,
-    bucket: &str,
-    entry: &crate::table_catalog::TableEntry,
-    reference: &crate::table_catalog::ManifestDataFileReference,
-) -> S3Result<()>
+fn validate_manifest_data_file_reference<'a, B>(
+    metadata_backend: &'a B,
+    bucket: &'a str,
+    entry: &'a crate::table_catalog::TableEntry,
+    reference: &'a crate::table_catalog::ManifestDataFileReference,
+) -> BoxFuture<'a, S3Result<()>>
 where
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
-    let object_key = table_commit_object_key(bucket, entry, &reference.location, reference.object_kind.clone())?;
-    match reference.entry_status {
-        Some(0 | 1) => {}
-        Some(2) => return Ok(()),
-        Some(_) => return Err(s3_error!(InvalidRequest, "manifest entry status is unsupported")),
-        None => return Err(s3_error!(InvalidRequest, "manifest entry status is required")),
-    }
-    if !metadata_backend
-        .object_exists(bucket, &object_key)
-        .await
-        .map_err(catalog_store_error)?
-    {
-        return Err(s3_error!(InvalidRequest, "manifest referenced data file is missing"));
-    }
-    Ok(())
+    Box::pin(async move {
+        let object_key = table_commit_object_key(bucket, entry, &reference.location, reference.object_kind.clone())?;
+        match reference.entry_status {
+            Some(0 | 1) => {}
+            Some(2) => return Ok(()),
+            Some(_) => return Err(s3_error!(InvalidRequest, "manifest entry status is unsupported")),
+            None => return Err(s3_error!(InvalidRequest, "manifest entry status is required")),
+        }
+        if !metadata_backend
+            .object_exists(bucket, &object_key)
+            .await
+            .map_err(catalog_store_error)?
+        {
+            return Err(s3_error!(InvalidRequest, "manifest referenced data file is missing"));
+        }
+        Ok(())
+    })
 }
 
 fn table_commit_object_key(
@@ -6827,102 +6955,108 @@ fn catalog_store_namespace_drop_error(err: crate::table_catalog::TableCatalogSto
     }
 }
 
-async fn create_namespace_response<S>(
-    store: &S,
-    bucket: &str,
+fn create_namespace_response<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
     request: CreateNamespaceRequest,
     table_bucket_enabled: bool,
-) -> S3Result<RestNamespaceResponse>
+) -> BoxFuture<'a, S3Result<RestNamespaceResponse>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    let entry = namespace_entry_from_create_request(bucket, request)?;
-    ensure_table_bucket_entry(store, bucket, table_bucket_enabled).await?;
-    store
-        .create_namespace(entry.clone())
-        .await
-        .map_err(catalog_store_already_exists_error)?;
-    namespace_response_from_entry(entry)
-}
-
-async fn list_namespaces_response<S>(
-    store: &S,
-    bucket: &str,
-    parent: Option<&crate::table_catalog::Namespace>,
-    uri: &http::Uri,
-) -> S3Result<RestListNamespacesResponse>
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-{
-    let parent_name = parent.map(crate::table_catalog::Namespace::public_name);
-    let context = RestPageContext {
-        resource: TABLE_CATALOG_NAMESPACE_RESOURCE_ROOT,
-        warehouse: bucket,
-        namespace: parent_name.as_deref(),
-    };
-    let pagination = rest_pagination_from_query(uri, context)?;
-    let map_list_error = |err| match err {
-        crate::table_catalog::TableCatalogStoreError::NotFound(message) => {
-            iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_NAMESPACE, StatusCode::NOT_FOUND, message)
-        }
-        err => catalog_store_error(err),
-    };
-    let page = match pagination.page_request() {
-        Some((cursor, limit)) => store
-            .list_namespace_children_page(bucket, parent_name.as_deref(), cursor, limit)
+    Box::pin(async move {
+        let entry = namespace_entry_from_create_request(bucket, request)?;
+        ensure_table_bucket_entry(store, bucket, table_bucket_enabled).await?;
+        store
+            .create_namespace(entry.clone())
             .await
-            .map_err(map_list_error)?,
-        None => crate::table_catalog::TableCatalogListPage {
-            entries: store
-                .list_namespace_children(bucket, parent_name.as_deref())
-                .await
-                .map_err(map_list_error)?,
-            next_cursor: None,
-        },
-    };
-    let next_page_token = pagination.next_page_token(page.next_cursor)?;
-    let namespaces = page
-        .entries
-        .into_iter()
-        .map(|entry| {
-            crate::table_catalog::Namespace::parse(&entry.namespace)
-                .map(|namespace| namespace_segments(&namespace))
-                .map_err(|err| {
-                    iceberg_rest_error(
-                        ICEBERG_ERROR_REST,
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("catalog namespace is invalid: {err}"),
-                    )
-                })
-        })
-        .collect::<S3Result<Vec<_>>>()?;
-    Ok(RestListNamespacesResponse {
-        namespaces,
-        next_page_token,
+            .map_err(catalog_store_already_exists_error)?;
+        namespace_response_from_entry(entry)
     })
 }
 
-async fn get_namespace_response<S>(
-    store: &S,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-) -> S3Result<RestNamespaceResponse>
+fn list_namespaces_response<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    parent: Option<&'a crate::table_catalog::Namespace>,
+    uri: &'a http::Uri,
+) -> BoxFuture<'a, S3Result<RestListNamespacesResponse>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    let Some(entry) = store
-        .get_namespace(bucket, &namespace.public_name())
-        .await
-        .map_err(catalog_store_error)?
-        .filter(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Active)
-    else {
-        return Err(iceberg_rest_error(
-            ICEBERG_ERROR_NO_SUCH_NAMESPACE,
-            StatusCode::NOT_FOUND,
-            "namespace not found",
-        ));
-    };
-    namespace_response_from_entry(entry)
+    Box::pin(async move {
+        let parent_name = parent.map(crate::table_catalog::Namespace::public_name);
+        let context = RestPageContext {
+            resource: TABLE_CATALOG_NAMESPACE_RESOURCE_ROOT,
+            warehouse: bucket,
+            namespace: parent_name.as_deref(),
+        };
+        let pagination = rest_pagination_from_query(uri, context)?;
+        let map_list_error = |err| match err {
+            crate::table_catalog::TableCatalogStoreError::NotFound(message) => {
+                iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_NAMESPACE, StatusCode::NOT_FOUND, message)
+            }
+            err => catalog_store_error(err),
+        };
+        let page = match pagination.page_request() {
+            Some((cursor, limit)) => store
+                .list_namespace_children_page(bucket, parent_name.as_deref(), cursor, limit)
+                .await
+                .map_err(map_list_error)?,
+            None => crate::table_catalog::TableCatalogListPage {
+                entries: store
+                    .list_namespace_children(bucket, parent_name.as_deref())
+                    .await
+                    .map_err(map_list_error)?,
+                next_cursor: None,
+            },
+        };
+        let next_page_token = pagination.next_page_token(page.next_cursor)?;
+        let namespaces = page
+            .entries
+            .into_iter()
+            .map(|entry| {
+                crate::table_catalog::Namespace::parse(&entry.namespace)
+                    .map(|namespace| namespace_segments(&namespace))
+                    .map_err(|err| {
+                        iceberg_rest_error(
+                            ICEBERG_ERROR_REST,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("catalog namespace is invalid: {err}"),
+                        )
+                    })
+            })
+            .collect::<S3Result<Vec<_>>>()?;
+        Ok(RestListNamespacesResponse {
+            namespaces,
+            next_page_token,
+        })
+    })
+}
+
+fn get_namespace_response<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+) -> BoxFuture<'a, S3Result<RestNamespaceResponse>>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    Box::pin(async move {
+        let Some(entry) = store
+            .get_namespace(bucket, &namespace.public_name())
+            .await
+            .map_err(catalog_store_error)?
+            .filter(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Active)
+        else {
+            return Err(iceberg_rest_error(
+                ICEBERG_ERROR_NO_SUCH_NAMESPACE,
+                StatusCode::NOT_FOUND,
+                "namespace not found",
+            ));
+        };
+        namespace_response_from_entry(entry)
+    })
 }
 
 fn namespace_properties_update_from_request(
@@ -6942,786 +7076,736 @@ fn namespace_properties_update_from_request(
     })
 }
 
-async fn update_namespace_properties_response<S>(
-    store: &S,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
+fn update_namespace_properties_response<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
     request: UpdateNamespacePropertiesRequest,
-) -> S3Result<crate::table_catalog::NamespacePropertiesUpdateResult>
+) -> BoxFuture<'a, S3Result<crate::table_catalog::NamespacePropertiesUpdateResult>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    let update = namespace_properties_update_from_request(request)?;
-    store
-        .update_namespace_properties(bucket, &namespace.public_name(), update)
-        .await
-        .map_err(|err| match err {
-            crate::table_catalog::TableCatalogStoreError::NotFound(message) => {
-                iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_NAMESPACE, StatusCode::NOT_FOUND, message)
-            }
-            err => catalog_store_error(err),
-        })
+    Box::pin(async move {
+        let update = namespace_properties_update_from_request(request)?;
+        store
+            .update_namespace_properties(bucket, &namespace.public_name(), update)
+            .await
+            .map_err(|err| match err {
+                crate::table_catalog::TableCatalogStoreError::NotFound(message) => {
+                    iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_NAMESPACE, StatusCode::NOT_FOUND, message)
+                }
+                err => catalog_store_error(err),
+            })
+    })
 }
 
-async fn namespace_exists_status<S>(store: &S, bucket: &str, namespace: &crate::table_catalog::Namespace) -> S3Result<StatusCode>
+fn namespace_exists_status<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+) -> BoxFuture<'a, S3Result<StatusCode>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    let exists = store
-        .get_namespace(bucket, &namespace.public_name())
-        .await
-        .map_err(catalog_store_error)?
-        .is_some_and(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Active);
-    Ok(exists_status(exists))
-}
-
-async fn drop_namespace_in_store<S>(store: &S, bucket: &str, namespace: &str) -> S3Result<()>
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-{
-    store
-        .drop_namespace(bucket, namespace)
-        .await
-        .map_err(catalog_store_namespace_drop_error)
-}
-
-async fn register_table_response<S>(
-    store: &S,
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    request: RegisterTableRequest,
-    table_bucket_enabled: bool,
-) -> S3Result<RestLoadTableResponse>
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-{
-    let mut entry = table_entry_from_register_request(bucket, namespace, request)?;
-    ensure_table_bucket_entry(store, bucket, table_bucket_enabled).await?;
-    let metadata = read_table_metadata_json(metadata_backend, bucket, &entry.metadata_location).await?;
-    validate_metadata_table_location_in_bucket(bucket, &metadata)?;
-    adopt_registered_metadata_identity(&mut entry, &metadata)?;
-    metadata_backend
-        .authorize_table_warehouse_location(bucket, &entry.warehouse_location)
-        .await
-        .map_err(catalog_store_error)?;
-    validate_table_metadata_snapshot_graph(metadata_backend, bucket, &entry, None, &metadata).await?;
-    store
-        .register_table_with_publication(entry.clone(), metadata_backend)
-        .await
-        .map_err(catalog_store_already_exists_error)?;
-    Ok(load_table_response_from_entry(entry, metadata))
-}
-
-async fn create_table_response<S>(
-    store: &S,
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    request: CreateTableRequest,
-    table_bucket_enabled: bool,
-) -> S3Result<RestCreateTableResponse>
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-{
-    let staged = request.stage_create;
-    let (entry, metadata) = table_entry_from_create_table_request(bucket, namespace, request)?;
-    if staged {
-        if !table_bucket_enabled {
-            return Err(S3Error::from(ApiError::invalid_request(format!("bucket {bucket} is not table-enabled"))));
-        }
-        get_namespace_response(store, bucket, namespace).await?;
-        if store
-            .load_table(bucket, &namespace.public_name(), &entry.table)
+    Box::pin(async move {
+        let exists = store
+            .get_namespace(bucket, &namespace.public_name())
             .await
             .map_err(catalog_store_error)?
-            .is_some()
-            || store
-                .load_view(bucket, &namespace.public_name(), &entry.table)
+            .is_some_and(|entry| entry.state == crate::table_catalog::TableCatalogEntryState::Active);
+        Ok(exists_status(exists))
+    })
+}
+
+fn drop_namespace_in_store<'a, S>(store: &'a S, bucket: &'a str, namespace: &'a str) -> BoxFuture<'a, S3Result<()>>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    Box::pin(async move {
+        store
+            .drop_namespace(bucket, namespace)
+            .await
+            .map_err(catalog_store_namespace_drop_error)
+    })
+}
+
+fn register_table_response<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    request: RegisterTableRequest,
+    table_bucket_enabled: bool,
+) -> BoxFuture<'a, S3Result<RestLoadTableResponse>>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    Box::pin(async move {
+        let mut entry = table_entry_from_register_request(bucket, namespace, request)?;
+        ensure_table_bucket_entry(store, bucket, table_bucket_enabled).await?;
+        let metadata = read_table_metadata_json(metadata_backend, bucket, &entry.metadata_location).await?;
+        validate_metadata_table_location_in_bucket(bucket, &metadata)?;
+        adopt_registered_metadata_identity(&mut entry, &metadata)?;
+        metadata_backend
+            .authorize_table_warehouse_location(bucket, &entry.warehouse_location)
+            .await
+            .map_err(catalog_store_error)?;
+        validate_table_metadata_snapshot_graph(metadata_backend, bucket, &entry, None, &metadata).await?;
+        store
+            .register_table_with_publication(entry.clone(), metadata_backend)
+            .await
+            .map_err(catalog_store_already_exists_error)?;
+        Ok(load_table_response_from_entry(entry, metadata))
+    })
+}
+
+fn create_table_response<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    request: CreateTableRequest,
+    table_bucket_enabled: bool,
+) -> BoxFuture<'a, S3Result<RestCreateTableResponse>>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    Box::pin(async move {
+        let staged = request.stage_create;
+        let (entry, metadata) = table_entry_from_create_table_request(bucket, namespace, request)?;
+        if staged {
+            if !table_bucket_enabled {
+                return Err(S3Error::from(ApiError::invalid_request(format!("bucket {bucket} is not table-enabled"))));
+            }
+            get_namespace_response(store, bucket, namespace).await?;
+            if store
+                .load_table(bucket, &namespace.public_name(), &entry.table)
                 .await
                 .map_err(catalog_store_error)?
                 .is_some()
-        {
-            return Err(iceberg_rest_error(
-                ICEBERG_ERROR_ALREADY_EXISTS,
-                StatusCode::CONFLICT,
-                format!("catalog object already exists: {}/{}/{}", bucket, namespace.public_name(), entry.table),
-            ));
+                || store
+                    .load_view(bucket, &namespace.public_name(), &entry.table)
+                    .await
+                    .map_err(catalog_store_error)?
+                    .is_some()
+            {
+                return Err(iceberg_rest_error(
+                    ICEBERG_ERROR_ALREADY_EXISTS,
+                    StatusCode::CONFLICT,
+                    format!("catalog object already exists: {}/{}/{}", bucket, namespace.public_name(), entry.table),
+                ));
+            }
+            store
+                .ensure_table_warehouse_location_available(&entry)
+                .await
+                .map_err(catalog_store_already_exists_error)?;
+            return Ok(create_table_response_from_entry(entry, metadata, true));
         }
-        store
-            .ensure_table_warehouse_location_available(&entry)
+        ensure_table_bucket_entry(store, bucket, table_bucket_enabled).await?;
+        crate::table_catalog::TableCommitPublication::begin_table_bucket(metadata_backend, bucket)
             .await
-            .map_err(catalog_store_already_exists_error)?;
-        return Ok(create_table_response_from_entry(entry, metadata, true));
-    }
-    ensure_table_bucket_entry(store, bucket, table_bucket_enabled).await?;
-    crate::table_catalog::TableCommitPublication::begin_table_bucket(metadata_backend, bucket)
-        .await
-        .map_err(catalog_store_error)?;
-    if !crate::table_catalog::TableCommitPublication::holds_table_bucket(metadata_backend, bucket) {
-        return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::Internal(
-            "table creation requires a table-bucket publication fence".to_string(),
-        )));
-    }
-    let _publication_completion = crate::table_catalog::TableCommitPublicationCompletion::new(metadata_backend);
-    require_table_bucket_for_publication(store, bucket, metadata_backend).await?;
-    let metadata_data = serde_json::to_vec(&metadata)
-        .map_err(|err| s3_error!(InternalError, "failed to serialize initial table metadata: {}", err))?;
-    metadata_backend
-        .put_object_before_publication(
-            bucket,
-            &entry.metadata_location,
-            metadata_data,
-            crate::table_catalog::TableCatalogPutPrecondition::IfAbsent,
-        )
-        .await
-        .map_err(catalog_store_already_exists_error)?;
-    if let Err(err) = store.register_table_with_publication(entry.clone(), metadata_backend).await {
-        remove_unpublished_initial_metadata(metadata_backend, bucket, &entry.metadata_location).await;
-        return Err(catalog_store_already_exists_error(err));
-    }
-    Ok(create_table_response_from_entry(entry, metadata, false))
-}
-
-async fn create_view_response<S>(
-    store: &S,
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    request: CreateViewRequest,
-    table_bucket_enabled: bool,
-) -> S3Result<RestLoadViewResponse>
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-{
-    let (entry, metadata) = view_entry_from_create_view_request(bucket, namespace, request)?;
-    ensure_table_bucket_entry(store, bucket, table_bucket_enabled).await?;
-    crate::table_catalog::TableCommitPublication::begin_table_bucket(metadata_backend, bucket)
-        .await
-        .map_err(catalog_store_error)?;
-    if !crate::table_catalog::TableCommitPublication::holds_table_bucket(metadata_backend, bucket) {
-        return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::Internal(
-            "view creation requires a table-bucket publication fence".to_string(),
-        )));
-    }
-    let _publication_completion = crate::table_catalog::TableCommitPublicationCompletion::new(metadata_backend);
-    require_table_bucket_for_publication(store, bucket, metadata_backend).await?;
-    let metadata_data = serde_json::to_vec(&metadata)
-        .map_err(|err| s3_error!(InternalError, "failed to serialize initial view metadata: {}", err))?;
-    metadata_backend
-        .put_object_before_publication(
-            bucket,
-            &entry.metadata_location,
-            metadata_data,
-            crate::table_catalog::TableCatalogPutPrecondition::IfAbsent,
-        )
-        .await
-        .map_err(catalog_store_already_exists_error)?;
-    if let Err(err) = store.create_view_with_publication(entry.clone(), metadata_backend).await {
-        remove_unpublished_initial_metadata(metadata_backend, bucket, &entry.metadata_location).await;
-        return Err(catalog_store_already_exists_error(err));
-    }
-    Ok(load_view_response_from_entry(entry, metadata))
-}
-
-async fn read_table_metadata_json(
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    bucket: &str,
-    metadata_location: &str,
-) -> S3Result<serde_json::Value> {
-    let Some(metadata) = crate::table_catalog::read_table_metadata_value(metadata_backend, bucket, metadata_location)
-        .await
-        .map_err(catalog_store_error)?
-    else {
-        return Err(s3_error!(InvalidRequest, "table metadata object not found: {metadata_location}"));
-    };
-    Ok(metadata)
-}
-
-async fn read_persisted_metadata_json(
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    bucket: &str,
-    metadata_location: &str,
-    entity: &str,
-) -> S3Result<serde_json::Value> {
-    read_table_metadata_json(metadata_backend, bucket, metadata_location)
-        .await
-        .map_err(|_| persisted_metadata_error(entity))
-}
-
-async fn read_generated_table_metadata_json(
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    bucket: &str,
-    metadata_location: &str,
-) -> S3Result<serde_json::Value> {
-    let Some(metadata) = crate::table_catalog::read_table_metadata_value(metadata_backend, bucket, metadata_location)
-        .await
-        .map_err(generated_metadata_error)?
-    else {
-        return Err(iceberg_rest_error(
-            ICEBERG_ERROR_REST,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "generated metadata object is missing",
-        ));
-    };
-    Ok(metadata)
-}
-
-async fn validate_table_metadata_snapshot_graph<B>(
-    metadata_backend: &B,
-    bucket: &str,
-    entry: &crate::table_catalog::TableEntry,
-    current_metadata: Option<&serde_json::Value>,
-    metadata: &serde_json::Value,
-) -> S3Result<()>
-where
-    B: crate::table_catalog::TableCatalogObjectBackend,
-{
-    validate_table_metadata_snapshot_graph_result(metadata_backend, bucket, entry, current_metadata, metadata)
-        .await
-        .map_err(catalog_store_error)
-}
-
-async fn validate_table_metadata_snapshot_graph_result<B>(
-    metadata_backend: &B,
-    bucket: &str,
-    entry: &crate::table_catalog::TableEntry,
-    current_metadata: Option<&serde_json::Value>,
-    metadata: &serde_json::Value,
-) -> crate::table_catalog::TableCatalogStoreResult<()>
-where
-    B: crate::table_catalog::TableCatalogObjectBackend,
-{
-    let mut target_entry = entry.clone();
-    target_entry.warehouse_location = crate::table_catalog::table_metadata_location(metadata)?.to_string();
-    if crate::table_catalog::table_warehouse_object_prefix(&target_entry)?
-        != crate::table_catalog::table_warehouse_object_prefix(entry)?
-    {
-        metadata_backend
-            .authorize_table_warehouse_location(bucket, &target_entry.warehouse_location)
-            .await?;
-    }
-    let context = crate::table_catalog::TableSnapshotGraphValidationContext::new(metadata_backend, bucket, &target_entry);
-    crate::table_catalog::validate_table_snapshot_changes(&context, current_metadata, metadata).await
-}
-
-async fn validate_table_metadata_snapshot_graph_proof<B>(
-    metadata_backend: &B,
-    bucket: &str,
-    entry: &crate::table_catalog::TableEntry,
-    current_metadata: Option<&serde_json::Value>,
-    metadata: &serde_json::Value,
-) -> crate::table_catalog::TableCatalogStoreResult<crate::table_catalog::ValidatedIcebergSnapshotGraph>
-where
-    B: crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication,
-{
-    let mut target_entry = entry.clone();
-    target_entry.warehouse_location = crate::table_catalog::table_metadata_location(metadata)?.to_owned();
-    if crate::table_catalog::table_warehouse_object_prefix(&target_entry)?
-        != crate::table_catalog::table_warehouse_object_prefix(entry)?
-    {
-        metadata_backend
-            .authorize_table_warehouse_location(bucket, &target_entry.warehouse_location)
-            .await?;
-    }
-    let context = crate::table_catalog::TableSnapshotGraphValidationContext::new(metadata_backend, bucket, &target_entry);
-    crate::table_catalog::validate_table_snapshot_changes_with_publication(&context, current_metadata, metadata).await
-}
-
-async fn list_tables_response<S>(
-    store: &S,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    uri: &http::Uri,
-) -> S3Result<RestListTablesResponse>
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-{
-    let namespace = namespace.public_name();
-    let context = RestPageContext {
-        resource: TABLE_CATALOG_TABLE_RESOURCE_ROOT,
-        warehouse: bucket,
-        namespace: Some(&namespace),
-    };
-    let pagination = rest_pagination_from_query(uri, context)?;
-    let page = match pagination.page_request() {
-        Some((cursor, limit)) => store
-            .list_tables_page(bucket, &namespace, cursor, limit)
-            .await
-            .map_err(catalog_store_error)?,
-        None => crate::table_catalog::TableCatalogListPage {
-            entries: store.list_tables(bucket, &namespace).await.map_err(catalog_store_error)?,
-            next_cursor: None,
-        },
-    };
-    let next_page_token = pagination.next_page_token(page.next_cursor)?;
-    list_tables_response_from_entries(page.entries, next_page_token)
-}
-
-async fn load_table_response<S>(
-    store: &S,
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
-) -> S3Result<RestLoadTableResponse>
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-{
-    let (entry, metadata) = load_table_entry_and_metadata(store, metadata_backend, bucket, namespace, table).await?;
-    Ok(load_table_response_from_entry(entry, metadata))
-}
-
-async fn load_table_response_with_credentials<S>(
-    store: &S,
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
-    issuer: &dyn TableCredentialIssuer,
-    principal: Option<&rustfs_credentials::Credentials>,
-) -> S3Result<RestLoadTableResponse>
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-{
-    let (entry, metadata) = load_table_entry_and_metadata(store, metadata_backend, bucket, namespace, table).await?;
-    let response = load_table_response_from_entry(entry.clone(), metadata);
-    enrich_load_table_response_with_credentials(response, &entry, issuer, principal).await
-}
-
-async fn load_table_entry_and_metadata<S>(
-    store: &S,
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
-) -> S3Result<(crate::table_catalog::TableEntry, serde_json::Value)>
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-{
-    let Some(entry) = store
-        .load_table(bucket, &namespace.public_name(), table)
-        .await
-        .map_err(catalog_store_error)?
-    else {
-        return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
-    };
-    let metadata = read_persisted_table_metadata_for_entry(metadata_backend, &entry, &entry.metadata_location, true).await?;
-    Ok((entry, metadata))
-}
-
-async fn list_views_response<S>(
-    store: &S,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    uri: &http::Uri,
-) -> S3Result<RestListViewsResponse>
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-{
-    let namespace = namespace.public_name();
-    let context = RestPageContext {
-        resource: TABLE_CATALOG_VIEW_RESOURCE_ROOT,
-        warehouse: bucket,
-        namespace: Some(&namespace),
-    };
-    let pagination = rest_pagination_from_query(uri, context)?;
-    let page = match pagination.page_request() {
-        Some((cursor, limit)) => store
-            .list_views_page(bucket, &namespace, cursor, limit)
-            .await
-            .map_err(catalog_store_error)?,
-        None => crate::table_catalog::TableCatalogListPage {
-            entries: store.list_views(bucket, &namespace).await.map_err(catalog_store_error)?,
-            next_cursor: None,
-        },
-    };
-    let next_page_token = pagination.next_page_token(page.next_cursor)?;
-    list_views_response_from_entries(page.entries, next_page_token)
-}
-
-async fn load_view_response<S>(
-    store: &S,
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    view: &str,
-) -> S3Result<RestLoadViewResponse>
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-{
-    let Some(entry) = store
-        .load_view(bucket, &namespace.public_name(), view)
-        .await
-        .map_err(catalog_store_error)?
-    else {
-        return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_VIEW, StatusCode::NOT_FOUND, "view not found"));
-    };
-    let view_name =
-        crate::table_catalog::IdentifierSegment::parse(view.to_string()).map_err(|_| persisted_metadata_error("view"))?;
-    if !crate::table_catalog::is_valid_view_metadata_location(namespace, &view_name, &entry.metadata_location) {
-        return Err(persisted_metadata_error("view"));
-    }
-    let metadata = read_persisted_metadata_json(metadata_backend, bucket, &entry.metadata_location, "view").await?;
-    validate_persisted_view_metadata(&entry, &metadata)?;
-    Ok(load_view_response_from_entry(entry, metadata))
-}
-
-async fn view_exists_status<S>(
-    store: &S,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    view: &str,
-) -> S3Result<StatusCode>
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-{
-    let exists = store
-        .load_view(bucket, &namespace.public_name(), view)
-        .await
-        .map_err(catalog_store_error)?
-        .is_some();
-    Ok(exists_status(exists))
-}
-
-async fn replace_view_response<S>(
-    store: &S,
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    view: &str,
-    request: RestCommitViewRequest,
-) -> S3Result<RestLoadViewResponse>
-where
-    S: crate::table_catalog::TableCatalogStore + crate::table_catalog::IcebergCatalogCommit + ?Sized,
-{
-    validate_rest_commit_item_counts(&request.requirements, &request.updates)?;
-    validate_rest_commit_identifier(request.identifier.as_ref(), namespace, view)?;
-    let Some(current) = store
-        .load_view(bucket, &namespace.public_name(), view)
-        .await
-        .map_err(catalog_store_error)?
-    else {
-        return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_VIEW, StatusCode::NOT_FOUND, "view not found"));
-    };
-    let view_name = crate::table_catalog::IdentifierSegment::parse(view.to_string())
-        .map_err(|err| s3_error!(InvalidRequest, "invalid view name: {}", err))?;
-    if !crate::table_catalog::is_valid_view_metadata_location(namespace, &view_name, &current.metadata_location) {
-        return Err(persisted_metadata_error("view"));
-    }
-    let current_metadata = read_persisted_metadata_json(metadata_backend, bucket, &current.metadata_location, "view").await?;
-    if request.new_metadata_location.is_some() {
-        validate_persisted_view_metadata_identity(&current, &current_metadata)?;
-    } else {
-        validate_persisted_view_metadata(&current, &current_metadata)?;
-    }
-    validate_view_commit_requirements(&current_metadata, &request.requirements)?;
-    let (next_metadata_location, next_metadata) = if let Some(new_metadata_location) = request.new_metadata_location {
-        let new_metadata_location = table_metadata_location_for_catalog(bucket, &new_metadata_location)?;
-        if !crate::table_catalog::is_valid_view_metadata_location(namespace, &view_name, &new_metadata_location) {
-            return Err(s3_error!(InvalidRequest, "metadata location must be inside the view metadata directory"));
+            .map_err(catalog_store_error)?;
+        if !crate::table_catalog::TableCommitPublication::holds_table_bucket(metadata_backend, bucket) {
+            return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::Internal(
+                "table creation requires a table-bucket publication fence".to_string(),
+            )));
         }
-        let target_metadata = read_table_metadata_json(metadata_backend, bucket, &new_metadata_location).await?;
-        validate_supported_view_metadata(&target_metadata)?;
-        validate_metadata_view_location_in_bucket(bucket, &target_metadata)?;
-        validate_metadata_matches_current_view_metadata(&current_metadata, &target_metadata)?;
-        (new_metadata_location, target_metadata)
-    } else {
-        let next_metadata = apply_view_commit_updates_at(current_metadata.clone(), &request.updates, current_time_millis())?;
-        validate_metadata_view_location_in_bucket(bucket, &next_metadata)?;
-        validate_metadata_matches_current_view_metadata(&current_metadata, &next_metadata)?;
-        let (_, metadata_file_token) = standard_commit_ids(None);
-        let next_generation = current.generation.saturating_add(1);
-        let next_metadata_location = crate::table_catalog::default_view_metadata_file_path(
-            namespace,
-            &view_name,
-            &next_metadata_file_name(next_generation, &metadata_file_token),
-        );
-        let next_metadata_data = serde_json::to_vec(&next_metadata)
-            .map_err(|err| s3_error!(InternalError, "failed to serialize view metadata update: {}", err))?;
+        let _publication_completion = crate::table_catalog::TableCommitPublicationCompletion::new(metadata_backend);
+        require_table_bucket_for_publication(store, bucket, metadata_backend).await?;
+        let metadata_data = serde_json::to_vec(&metadata)
+            .map_err(|err| s3_error!(InternalError, "failed to serialize initial table metadata: {}", err))?;
         metadata_backend
-            .put_object(
+            .put_object_before_publication(
                 bucket,
-                &next_metadata_location,
-                next_metadata_data,
+                &entry.metadata_location,
+                metadata_data,
                 crate::table_catalog::TableCatalogPutPrecondition::IfAbsent,
             )
             .await
+            .map_err(catalog_store_already_exists_error)?;
+        if let Err(err) = store.register_table_with_publication(entry.clone(), metadata_backend).await {
+            remove_unpublished_initial_metadata(metadata_backend, bucket, &entry.metadata_location).await;
+            return Err(catalog_store_already_exists_error(err));
+        }
+        Ok(create_table_response_from_entry(entry, metadata, false))
+    })
+}
+
+fn create_view_response<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    request: CreateViewRequest,
+    table_bucket_enabled: bool,
+) -> BoxFuture<'a, S3Result<RestLoadViewResponse>>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    Box::pin(async move {
+        let (entry, metadata) = view_entry_from_create_view_request(bucket, namespace, request)?;
+        ensure_table_bucket_entry(store, bucket, table_bucket_enabled).await?;
+        crate::table_catalog::TableCommitPublication::begin_table_bucket(metadata_backend, bucket)
+            .await
             .map_err(catalog_store_error)?;
-        (next_metadata_location, next_metadata)
-    };
+        if !crate::table_catalog::TableCommitPublication::holds_table_bucket(metadata_backend, bucket) {
+            return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::Internal(
+                "view creation requires a table-bucket publication fence".to_string(),
+            )));
+        }
+        let _publication_completion = crate::table_catalog::TableCommitPublicationCompletion::new(metadata_backend);
+        require_table_bucket_for_publication(store, bucket, metadata_backend).await?;
+        let metadata_data = serde_json::to_vec(&metadata)
+            .map_err(|err| s3_error!(InternalError, "failed to serialize initial view metadata: {}", err))?;
+        metadata_backend
+            .put_object_before_publication(
+                bucket,
+                &entry.metadata_location,
+                metadata_data,
+                crate::table_catalog::TableCatalogPutPrecondition::IfAbsent,
+            )
+            .await
+            .map_err(catalog_store_already_exists_error)?;
+        if let Err(err) = store.create_view_with_publication(entry.clone(), metadata_backend).await {
+            remove_unpublished_initial_metadata(metadata_backend, bucket, &entry.metadata_location).await;
+            return Err(catalog_store_already_exists_error(err));
+        }
+        Ok(load_view_response_from_entry(entry, metadata))
+    })
+}
 
-    let expected_metadata_location = request
-        .expected_metadata_location
-        .as_deref()
-        .map(|location| table_metadata_location_for_catalog(bucket, location))
-        .transpose()?
-        .unwrap_or_else(|| current.metadata_location.clone());
-    let table_bucket_fence_required = metadata_table_location(&next_metadata)? != current.warehouse_location;
+fn read_table_metadata_json<'a>(
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    bucket: &'a str,
+    metadata_location: &'a str,
+) -> BoxFuture<'a, S3Result<serde_json::Value>> {
+    Box::pin(async move {
+        let Some(metadata) = crate::table_catalog::read_table_metadata_value(metadata_backend, bucket, metadata_location)
+            .await
+            .map_err(catalog_store_error)?
+        else {
+            return Err(s3_error!(InvalidRequest, "table metadata object not found: {metadata_location}"));
+        };
+        Ok(metadata)
+    })
+}
 
-    let result = store
-        .replace_view_with_publication(
-            crate::table_catalog::ViewCommitRequest {
-                table_bucket: bucket.to_string(),
-                namespace: namespace.public_name(),
-                view: view.to_string(),
-                expected_version_token: request
-                    .expected_version_token
-                    .unwrap_or_else(|| current.version_token.clone()),
-                expected_metadata_location,
-                new_metadata_location: next_metadata_location,
+fn read_persisted_metadata_json<'a>(
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    bucket: &'a str,
+    metadata_location: &'a str,
+    entity: &'a str,
+) -> BoxFuture<'a, S3Result<serde_json::Value>> {
+    Box::pin(async move {
+        read_table_metadata_json(metadata_backend, bucket, metadata_location)
+            .await
+            .map_err(|_| persisted_metadata_error(entity))
+    })
+}
+
+fn read_generated_table_metadata_json<'a>(
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    bucket: &'a str,
+    metadata_location: &'a str,
+) -> BoxFuture<'a, S3Result<serde_json::Value>> {
+    Box::pin(async move {
+        let Some(metadata) = crate::table_catalog::read_table_metadata_value(metadata_backend, bucket, metadata_location)
+            .await
+            .map_err(generated_metadata_error)?
+        else {
+            return Err(iceberg_rest_error(
+                ICEBERG_ERROR_REST,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "generated metadata object is missing",
+            ));
+        };
+        Ok(metadata)
+    })
+}
+
+fn validate_table_metadata_snapshot_graph<'a, B>(
+    metadata_backend: &'a B,
+    bucket: &'a str,
+    entry: &'a crate::table_catalog::TableEntry,
+    current_metadata: Option<&'a serde_json::Value>,
+    metadata: &'a serde_json::Value,
+) -> BoxFuture<'a, S3Result<()>>
+where
+    B: crate::table_catalog::TableCatalogObjectBackend,
+{
+    Box::pin(async move {
+        validate_table_metadata_snapshot_graph_result(metadata_backend, bucket, entry, current_metadata, metadata)
+            .await
+            .map_err(catalog_store_error)
+    })
+}
+
+fn validate_table_metadata_snapshot_graph_result<'a, B>(
+    metadata_backend: &'a B,
+    bucket: &'a str,
+    entry: &'a crate::table_catalog::TableEntry,
+    current_metadata: Option<&'a serde_json::Value>,
+    metadata: &'a serde_json::Value,
+) -> BoxFuture<'a, crate::table_catalog::TableCatalogStoreResult<()>>
+where
+    B: crate::table_catalog::TableCatalogObjectBackend,
+{
+    Box::pin(async move {
+        let mut target_entry = entry.clone();
+        target_entry.warehouse_location = crate::table_catalog::table_metadata_location(metadata)?.to_string();
+        if crate::table_catalog::table_warehouse_object_prefix(&target_entry)?
+            != crate::table_catalog::table_warehouse_object_prefix(entry)?
+        {
+            metadata_backend
+                .authorize_table_warehouse_location(bucket, &target_entry.warehouse_location)
+                .await?;
+        }
+        let context = crate::table_catalog::TableSnapshotGraphValidationContext::new(metadata_backend, bucket, &target_entry);
+        crate::table_catalog::validate_table_snapshot_changes(&context, current_metadata, metadata).await
+    })
+}
+
+fn validate_table_metadata_snapshot_graph_proof<'a, B>(
+    metadata_backend: &'a B,
+    bucket: &'a str,
+    entry: &'a crate::table_catalog::TableEntry,
+    current_metadata: Option<&'a serde_json::Value>,
+    metadata: &'a serde_json::Value,
+) -> BoxFuture<'a, crate::table_catalog::TableCatalogStoreResult<crate::table_catalog::ValidatedIcebergSnapshotGraph>>
+where
+    B: crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication,
+{
+    Box::pin(async move {
+        let mut target_entry = entry.clone();
+        target_entry.warehouse_location = crate::table_catalog::table_metadata_location(metadata)?.to_owned();
+        if crate::table_catalog::table_warehouse_object_prefix(&target_entry)?
+            != crate::table_catalog::table_warehouse_object_prefix(entry)?
+        {
+            metadata_backend
+                .authorize_table_warehouse_location(bucket, &target_entry.warehouse_location)
+                .await?;
+        }
+        let context = crate::table_catalog::TableSnapshotGraphValidationContext::new(metadata_backend, bucket, &target_entry);
+        crate::table_catalog::validate_table_snapshot_changes_with_publication(&context, current_metadata, metadata).await
+    })
+}
+
+fn list_tables_response<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    uri: &'a http::Uri,
+) -> BoxFuture<'a, S3Result<RestListTablesResponse>>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    Box::pin(async move {
+        let namespace = namespace.public_name();
+        let context = RestPageContext {
+            resource: TABLE_CATALOG_TABLE_RESOURCE_ROOT,
+            warehouse: bucket,
+            namespace: Some(&namespace),
+        };
+        let pagination = rest_pagination_from_query(uri, context)?;
+        let page = match pagination.page_request() {
+            Some((cursor, limit)) => store
+                .list_tables_page(bucket, &namespace, cursor, limit)
+                .await
+                .map_err(catalog_store_error)?,
+            None => crate::table_catalog::TableCatalogListPage {
+                entries: store.list_tables(bucket, &namespace).await.map_err(catalog_store_error)?,
+                next_cursor: None,
             },
-            table_bucket_fence_required,
-            metadata_backend,
-        )
-        .await
-        .map_err(catalog_store_error)?;
-    Ok(load_view_response_from_entry(result.view, next_metadata))
+        };
+        let next_page_token = pagination.next_page_token(page.next_cursor)?;
+        list_tables_response_from_entries(page.entries, next_page_token)
+    })
 }
 
-async fn table_exists_status<S>(
-    store: &S,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
-) -> S3Result<StatusCode>
+fn load_table_response<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
+) -> BoxFuture<'a, S3Result<RestLoadTableResponse>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    let exists = store
-        .load_table(bucket, &namespace.public_name(), table)
-        .await
-        .map_err(catalog_store_error)?
-        .is_some();
-    Ok(exists_status(exists))
+    Box::pin(async move {
+        let (entry, metadata) = load_table_entry_and_metadata(store, metadata_backend, bucket, namespace, table).await?;
+        Ok(load_table_response_from_entry(entry, metadata))
+    })
 }
 
-async fn load_credentials_response<S>(
-    store: &S,
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
-    issuer: &dyn TableCredentialIssuer,
-    principal: Option<&rustfs_credentials::Credentials>,
-) -> S3Result<RestLoadCredentialsResponse>
+fn load_table_response_with_credentials<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
+    issuer: &'a dyn TableCredentialIssuer,
+    principal: Option<&'a rustfs_credentials::Credentials>,
+) -> BoxFuture<'a, S3Result<RestLoadTableResponse>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    let Some(entry) = store
-        .load_table(bucket, &namespace.public_name(), table)
-        .await
-        .map_err(catalog_store_error)?
-    else {
-        return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
-    };
-    let metadata = if issuer.enabled() {
-        read_persisted_table_metadata_for_entry(metadata_backend, &entry, &entry.metadata_location, true).await?
-    } else {
-        serde_json::Value::Null
-    };
-    load_credentials_response_from_entry(&entry, &metadata, issuer, principal).await
+    Box::pin(async move {
+        let (entry, metadata) = load_table_entry_and_metadata(store, metadata_backend, bucket, namespace, table).await?;
+        let response = load_table_response_from_entry(entry.clone(), metadata);
+        enrich_load_table_response_with_credentials(response, &entry, issuer, principal).await
+    })
 }
 
-async fn get_table_metadata_location_response<S>(
-    store: &S,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
-) -> S3Result<TableMetadataLocationResponse>
+fn load_table_entry_and_metadata<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
+) -> BoxFuture<'a, S3Result<(crate::table_catalog::TableEntry, serde_json::Value)>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    let Some(entry) = store
-        .load_table(bucket, &namespace.public_name(), table)
-        .await
-        .map_err(catalog_store_error)?
-    else {
-        return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
-    };
-    Ok(table_metadata_location_response_from_entry(entry))
+    Box::pin(async move {
+        let Some(entry) = store
+            .load_table(bucket, &namespace.public_name(), table)
+            .await
+            .map_err(catalog_store_error)?
+        else {
+            return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
+        };
+        let metadata = read_persisted_table_metadata_for_entry(metadata_backend, &entry, &entry.metadata_location, true).await?;
+        Ok((entry, metadata))
+    })
 }
 
-async fn publish_table_commit<S>(
-    store: &S,
-    metadata_backend: &(impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
+fn list_views_response<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    uri: &'a http::Uri,
+) -> BoxFuture<'a, S3Result<RestListViewsResponse>>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    Box::pin(async move {
+        let namespace = namespace.public_name();
+        let context = RestPageContext {
+            resource: TABLE_CATALOG_VIEW_RESOURCE_ROOT,
+            warehouse: bucket,
+            namespace: Some(&namespace),
+        };
+        let pagination = rest_pagination_from_query(uri, context)?;
+        let page = match pagination.page_request() {
+            Some((cursor, limit)) => store
+                .list_views_page(bucket, &namespace, cursor, limit)
+                .await
+                .map_err(catalog_store_error)?,
+            None => crate::table_catalog::TableCatalogListPage {
+                entries: store.list_views(bucket, &namespace).await.map_err(catalog_store_error)?,
+                next_cursor: None,
+            },
+        };
+        let next_page_token = pagination.next_page_token(page.next_cursor)?;
+        list_views_response_from_entries(page.entries, next_page_token)
+    })
+}
+
+fn load_view_response<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    view: &'a str,
+) -> BoxFuture<'a, S3Result<RestLoadViewResponse>>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    Box::pin(async move {
+        let Some(entry) = store
+            .load_view(bucket, &namespace.public_name(), view)
+            .await
+            .map_err(catalog_store_error)?
+        else {
+            return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_VIEW, StatusCode::NOT_FOUND, "view not found"));
+        };
+        let view_name =
+            crate::table_catalog::IdentifierSegment::parse(view.to_string()).map_err(|_| persisted_metadata_error("view"))?;
+        if !crate::table_catalog::is_valid_view_metadata_location(namespace, &view_name, &entry.metadata_location) {
+            return Err(persisted_metadata_error("view"));
+        }
+        let metadata = read_persisted_metadata_json(metadata_backend, bucket, &entry.metadata_location, "view").await?;
+        validate_persisted_view_metadata(&entry, &metadata)?;
+        Ok(load_view_response_from_entry(entry, metadata))
+    })
+}
+
+fn view_exists_status<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    view: &'a str,
+) -> BoxFuture<'a, S3Result<StatusCode>>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    Box::pin(async move {
+        let exists = store
+            .load_view(bucket, &namespace.public_name(), view)
+            .await
+            .map_err(catalog_store_error)?
+            .is_some();
+        Ok(exists_status(exists))
+    })
+}
+
+fn replace_view_response<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    view: &'a str,
+    request: RestCommitViewRequest,
+) -> BoxFuture<'a, S3Result<RestLoadViewResponse>>
+where
+    S: crate::table_catalog::TableCatalogStore + crate::table_catalog::IcebergCatalogCommit + ?Sized,
+{
+    Box::pin(async move {
+        validate_rest_commit_item_counts(&request.requirements, &request.updates)?;
+        validate_rest_commit_identifier(request.identifier.as_ref(), namespace, view)?;
+        let Some(current) = store
+            .load_view(bucket, &namespace.public_name(), view)
+            .await
+            .map_err(catalog_store_error)?
+        else {
+            return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_VIEW, StatusCode::NOT_FOUND, "view not found"));
+        };
+        let view_name = crate::table_catalog::IdentifierSegment::parse(view.to_string())
+            .map_err(|err| s3_error!(InvalidRequest, "invalid view name: {}", err))?;
+        if !crate::table_catalog::is_valid_view_metadata_location(namespace, &view_name, &current.metadata_location) {
+            return Err(persisted_metadata_error("view"));
+        }
+        let current_metadata = read_persisted_metadata_json(metadata_backend, bucket, &current.metadata_location, "view").await?;
+        if request.new_metadata_location.is_some() {
+            validate_persisted_view_metadata_identity(&current, &current_metadata)?;
+        } else {
+            validate_persisted_view_metadata(&current, &current_metadata)?;
+        }
+        validate_view_commit_requirements(&current_metadata, &request.requirements)?;
+        let (next_metadata_location, next_metadata) = if let Some(new_metadata_location) = request.new_metadata_location {
+            let new_metadata_location = table_metadata_location_for_catalog(bucket, &new_metadata_location)?;
+            if !crate::table_catalog::is_valid_view_metadata_location(namespace, &view_name, &new_metadata_location) {
+                return Err(s3_error!(InvalidRequest, "metadata location must be inside the view metadata directory"));
+            }
+            let target_metadata = read_table_metadata_json(metadata_backend, bucket, &new_metadata_location).await?;
+            validate_supported_view_metadata(&target_metadata)?;
+            validate_metadata_view_location_in_bucket(bucket, &target_metadata)?;
+            validate_metadata_matches_current_view_metadata(&current_metadata, &target_metadata)?;
+            (new_metadata_location, target_metadata)
+        } else {
+            let next_metadata = apply_view_commit_updates_at(current_metadata.clone(), &request.updates, current_time_millis())?;
+            validate_metadata_view_location_in_bucket(bucket, &next_metadata)?;
+            validate_metadata_matches_current_view_metadata(&current_metadata, &next_metadata)?;
+            let (_, metadata_file_token) = standard_commit_ids(None);
+            let next_generation = current.generation.saturating_add(1);
+            let next_metadata_location = crate::table_catalog::default_view_metadata_file_path(
+                namespace,
+                &view_name,
+                &next_metadata_file_name(next_generation, &metadata_file_token),
+            );
+            let next_metadata_data = serde_json::to_vec(&next_metadata)
+                .map_err(|err| s3_error!(InternalError, "failed to serialize view metadata update: {}", err))?;
+            metadata_backend
+                .put_object(
+                    bucket,
+                    &next_metadata_location,
+                    next_metadata_data,
+                    crate::table_catalog::TableCatalogPutPrecondition::IfAbsent,
+                )
+                .await
+                .map_err(catalog_store_error)?;
+            (next_metadata_location, next_metadata)
+        };
+
+        let expected_metadata_location = request
+            .expected_metadata_location
+            .as_deref()
+            .map(|location| table_metadata_location_for_catalog(bucket, location))
+            .transpose()?
+            .unwrap_or_else(|| current.metadata_location.clone());
+        let table_bucket_fence_required = metadata_table_location(&next_metadata)? != current.warehouse_location;
+
+        let result = store
+            .replace_view_with_publication(
+                crate::table_catalog::ViewCommitRequest {
+                    table_bucket: bucket.to_string(),
+                    namespace: namespace.public_name(),
+                    view: view.to_string(),
+                    expected_version_token: request
+                        .expected_version_token
+                        .unwrap_or_else(|| current.version_token.clone()),
+                    expected_metadata_location,
+                    new_metadata_location: next_metadata_location,
+                },
+                table_bucket_fence_required,
+                metadata_backend,
+            )
+            .await
+            .map_err(catalog_store_error)?;
+        Ok(load_view_response_from_entry(result.view, next_metadata))
+    })
+}
+
+fn table_exists_status<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
+) -> BoxFuture<'a, S3Result<StatusCode>>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    Box::pin(async move {
+        let exists = store
+            .load_table(bucket, &namespace.public_name(), table)
+            .await
+            .map_err(catalog_store_error)?
+            .is_some();
+        Ok(exists_status(exists))
+    })
+}
+
+fn load_credentials_response<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
+    issuer: &'a dyn TableCredentialIssuer,
+    principal: Option<&'a rustfs_credentials::Credentials>,
+) -> BoxFuture<'a, S3Result<RestLoadCredentialsResponse>>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    Box::pin(async move {
+        let Some(entry) = store
+            .load_table(bucket, &namespace.public_name(), table)
+            .await
+            .map_err(catalog_store_error)?
+        else {
+            return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
+        };
+        let metadata = if issuer.enabled() {
+            read_persisted_table_metadata_for_entry(metadata_backend, &entry, &entry.metadata_location, true).await?
+        } else {
+            serde_json::Value::Null
+        };
+        load_credentials_response_from_entry(&entry, &metadata, issuer, principal).await
+    })
+}
+
+fn get_table_metadata_location_response<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
+) -> BoxFuture<'a, S3Result<TableMetadataLocationResponse>>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    Box::pin(async move {
+        let Some(entry) = store
+            .load_table(bucket, &namespace.public_name(), table)
+            .await
+            .map_err(catalog_store_error)?
+        else {
+            return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
+        };
+        Ok(table_metadata_location_response_from_entry(entry))
+    })
+}
+
+fn publish_table_commit<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a (impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
     table_bucket_fence_required: bool,
     request: crate::table_catalog::TableCommitRequest,
     graph: Option<crate::table_catalog::ValidatedIcebergSnapshotGraph>,
-) -> S3Result<crate::table_catalog::TableCommitResult>
+) -> BoxFuture<'a, S3Result<crate::table_catalog::TableCommitResult>>
 where
     S: crate::table_catalog::TableCatalogStore + crate::table_catalog::IcebergCatalogCommit + ?Sized,
 {
-    // Real request backends acquire the migration permit here, before the store chooses its
-    // inline/child route. Nested publication reuses that same permit and preparation budget.
-    let _bucket_publication_completion =
-        if table_bucket_fence_required || metadata_backend.acquires_catalog_migration_read_permit() {
-            metadata_backend
-                .begin_table_bucket_commit_publication(&request.table_bucket)
-                .await
-                .map_err(catalog_store_error)?;
-            Some(crate::table_catalog::TableCommitPublicationCompletion::new(metadata_backend))
-        } else {
-            None
-        };
-    match graph {
-        Some(graph) => {
-            store
-                .commit_table_with_validated_graph(request, graph, metadata_backend)
-                .await
+    Box::pin(async move {
+        // Real request backends acquire the migration permit here, before the store chooses its
+        // inline/child route. Nested publication reuses that same permit and preparation budget.
+        let _bucket_publication_completion =
+            if table_bucket_fence_required || metadata_backend.acquires_catalog_migration_read_permit() {
+                metadata_backend
+                    .begin_table_bucket_commit_publication(&request.table_bucket)
+                    .await
+                    .map_err(catalog_store_error)?;
+                Some(crate::table_catalog::TableCommitPublicationCompletion::new(metadata_backend))
+            } else {
+                None
+            };
+        match graph {
+            Some(graph) => {
+                store
+                    .commit_table_with_validated_graph(request, graph, metadata_backend)
+                    .await
+            }
+            None => store.commit_table_with_publication(request, metadata_backend).await,
         }
-        None => store.commit_table_with_publication(request, metadata_backend).await,
-    }
-    .map_err(catalog_store_error)
+        .map_err(catalog_store_error)
+    })
 }
 
-async fn update_table_metadata_location_response<S>(
-    store: &S,
-    metadata_backend: &(impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
+fn update_table_metadata_location_response<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a (impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
     request: UpdateTableMetadataLocationRequest,
-) -> S3Result<TableMetadataLocationResponse>
+) -> BoxFuture<'a, S3Result<TableMetadataLocationResponse>>
 where
     S: crate::table_catalog::TableCatalogStore + crate::table_catalog::IcebergCatalogCommit + ?Sized,
 {
-    let Some(current) = store
-        .load_table(bucket, &namespace.public_name(), table)
-        .await
-        .map_err(catalog_store_error)?
-    else {
-        return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
-    };
-    let metadata_location = table_metadata_location_for_catalog(bucket, &request.metadata_location)?;
-    if !crate::table_catalog::is_valid_table_metadata_location_for_entry(&current, &metadata_location) {
-        return Err(s3_error!(InvalidRequest, "metadata location must be inside the table metadata directory"));
-    }
-    let existing_commit = table_commit_for_retry_ids(
-        store,
-        bucket,
-        &current.table_id,
-        request.commit_id.as_deref(),
-        request.idempotency_key.as_deref(),
-    )
-    .await?;
-    let previous_metadata_location = existing_commit
-        .as_ref()
-        .map_or_else(|| current.metadata_location.clone(), |commit| commit.previous_metadata_location.clone());
-    let require_current_warehouse = existing_commit.is_none();
-    let previous_metadata = read_persisted_table_metadata_for_entry(
-        metadata_backend,
-        &current,
-        &previous_metadata_location,
-        require_current_warehouse,
-    )
-    .await?;
-    let target_metadata = read_table_metadata_json(metadata_backend, bucket, &metadata_location).await?;
-    validate_metadata_table_location_in_bucket(bucket, &target_metadata)?;
-    let table_bucket_fence_required = table_warehouse_location_changes(&current, &target_metadata)?;
-    validate_metadata_matches_current_metadata(&previous_metadata, &target_metadata)?;
-    let graph = validate_table_metadata_snapshot_graph_proof(
-        metadata_backend,
-        bucket,
-        &current,
-        Some(&previous_metadata),
-        &target_metadata,
-    )
-    .await
-    .map_err(catalog_store_error)?;
-    let requirements = match existing_commit.as_ref() {
-        Some(existing_commit) => replay_commit_requirements(existing_commit, &[], &target_metadata)?,
-        None => Vec::new(),
-    };
-    let commit_id = existing_commit
-        .as_ref()
-        .map(|commit| commit.commit_id.clone())
-        .or(request.commit_id)
-        .or_else(|| request.idempotency_key.clone())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let commit_request = crate::table_catalog::TableCommitRequest {
-        table_bucket: bucket.to_string(),
-        namespace: namespace.public_name(),
-        table: table.to_string(),
-        commit_id,
-        idempotency_key: request.idempotency_key,
-        operation: "update-metadata-location".to_string(),
-        expected_version_token: request.version_token,
-        expected_metadata_location: previous_metadata_location,
-        new_metadata_location: metadata_location,
-        requirements,
-        writer: Some("rustfs-metadata-location-api".to_string()),
-    };
-    if let Some(existing_commit) = existing_commit.as_ref()
-        && !crate::table_catalog::commit_log_matches_request(existing_commit, &commit_request, &current.table_id)
-    {
-        return Err(iceberg_rest_error(
-            ICEBERG_ERROR_COMMIT_FAILED,
-            StatusCode::CONFLICT,
-            "commit retry does not match the original request",
-        ));
-    }
-    let result = publish_table_commit(store, metadata_backend, table_bucket_fence_required, commit_request, Some(graph)).await?;
-    Ok(table_metadata_location_response_from_entry(result.table))
-}
-
-async fn commit_table_response<S>(
-    store: &S,
-    metadata_backend: &(impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
-    mut request: RestCommitTableRequest,
-) -> S3Result<RestCommitTableResponse>
-where
-    S: crate::table_catalog::TableCatalogStore + crate::table_catalog::IcebergCatalogCommit + ?Sized,
-{
-    validate_rest_commit_item_counts(&request.requirements, &request.updates)?;
-    validate_rest_commit_identifier(request.identifier.as_ref(), namespace, table)?;
-    if request.new_metadata_location.is_none() {
-        return standard_commit_table_response(store, metadata_backend, bucket, namespace, table, request).await;
-    }
-
-    let Some(current) = store
-        .load_table(bucket, &namespace.public_name(), table)
-        .await
-        .map_err(catalog_store_error)?
-    else {
-        return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
-    };
-    let existing_commit = table_commit_for_retry(store, bucket, &current.table_id, &request).await?;
-    if request.commit_id.is_none()
-        && let Some(existing_commit) = existing_commit.as_ref()
-    {
-        request.commit_id = Some(existing_commit.commit_id.clone());
-    }
-    let client_requirements = request.requirements.clone();
-    let mut request = table_commit_request_from_rest_request(bucket, namespace, table, request)?;
-    if !crate::table_catalog::is_valid_table_metadata_location_for_entry(&current, &request.new_metadata_location) {
-        return Err(s3_error!(InvalidRequest, "metadata location must be inside the table metadata directory"));
-    }
-    let current_metadata =
-        read_persisted_table_metadata_for_entry(metadata_backend, &current, &current.metadata_location, true).await?;
-    let target_metadata = read_table_metadata_json(metadata_backend, bucket, &request.new_metadata_location).await?;
-    validate_metadata_table_location_in_bucket(bucket, &target_metadata)?;
-    let table_bucket_fence_required = table_warehouse_location_changes(&current, &target_metadata)?;
-    if let Some(existing_commit) = existing_commit {
-        request.requirements = replay_commit_requirements(&existing_commit, &client_requirements, &target_metadata)?;
-        if !crate::table_catalog::commit_log_matches_request(&existing_commit, &request, &current.table_id) {
-            return Err(iceberg_rest_error(
-                ICEBERG_ERROR_COMMIT_FAILED,
-                StatusCode::CONFLICT,
-                "commit retry does not match the original request",
-            ));
+    Box::pin(async move {
+        let Some(current) = store
+            .load_table(bucket, &namespace.public_name(), table)
+            .await
+            .map_err(catalog_store_error)?
+        else {
+            return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
+        };
+        let metadata_location = table_metadata_location_for_catalog(bucket, &request.metadata_location)?;
+        if !crate::table_catalog::is_valid_table_metadata_location_for_entry(&current, &metadata_location) {
+            return Err(s3_error!(InvalidRequest, "metadata location must be inside the table metadata directory"));
         }
+        let existing_commit = table_commit_for_retry_ids(
+            store,
+            bucket,
+            &current.table_id,
+            request.commit_id.as_deref(),
+            request.idempotency_key.as_deref(),
+        )
+        .await?;
+        let previous_metadata_location = existing_commit
+            .as_ref()
+            .map_or_else(|| current.metadata_location.clone(), |commit| commit.previous_metadata_location.clone());
+        let require_current_warehouse = existing_commit.is_none();
         let previous_metadata = read_persisted_table_metadata_for_entry(
             metadata_backend,
             &current,
-            &existing_commit.previous_metadata_location,
-            false,
+            &previous_metadata_location,
+            require_current_warehouse,
         )
         .await?;
-        validate_table_commit_requirements(&previous_metadata, &client_requirements)?;
+        let target_metadata = read_table_metadata_json(metadata_backend, bucket, &metadata_location).await?;
+        validate_metadata_table_location_in_bucket(bucket, &target_metadata)?;
+        let table_bucket_fence_required = table_warehouse_location_changes(&current, &target_metadata)?;
         validate_metadata_matches_current_metadata(&previous_metadata, &target_metadata)?;
         let graph = validate_table_metadata_snapshot_graph_proof(
             metadata_backend,
@@ -7732,316 +7816,434 @@ where
         )
         .await
         .map_err(catalog_store_error)?;
-        let committed_metadata_location = request.new_metadata_location.clone();
-        let result = publish_table_commit(store, metadata_backend, table_bucket_fence_required, request, Some(graph)).await?;
-        return commit_table_replay_response(metadata_backend, bucket, result, &committed_metadata_location, target_metadata)
-            .await;
-    }
-    validate_metadata_matches_current_metadata(&current_metadata, &target_metadata)?;
-    validate_table_commit_requirements(&current_metadata, &client_requirements)?;
-    let graph = validate_table_metadata_snapshot_graph_proof(
-        metadata_backend,
-        bucket,
-        &current,
-        Some(&current_metadata),
-        &target_metadata,
-    )
-    .await
-    .map_err(catalog_store_error)?;
-    let result = publish_table_commit(store, metadata_backend, table_bucket_fence_required, request, Some(graph)).await?;
-    Ok(commit_table_response_from_result(result, target_metadata))
+        let requirements = match existing_commit.as_ref() {
+            Some(existing_commit) => replay_commit_requirements(existing_commit, &[], &target_metadata)?,
+            None => Vec::new(),
+        };
+        let commit_id = existing_commit
+            .as_ref()
+            .map(|commit| commit.commit_id.clone())
+            .or(request.commit_id)
+            .or_else(|| request.idempotency_key.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let commit_request = crate::table_catalog::TableCommitRequest {
+            table_bucket: bucket.to_string(),
+            namespace: namespace.public_name(),
+            table: table.to_string(),
+            commit_id,
+            idempotency_key: request.idempotency_key,
+            operation: "update-metadata-location".to_string(),
+            expected_version_token: request.version_token,
+            expected_metadata_location: previous_metadata_location,
+            new_metadata_location: metadata_location,
+            requirements,
+            writer: Some("rustfs-metadata-location-api".to_string()),
+        };
+        if let Some(existing_commit) = existing_commit.as_ref()
+            && !crate::table_catalog::commit_log_matches_request(existing_commit, &commit_request, &current.table_id)
+        {
+            return Err(iceberg_rest_error(
+                ICEBERG_ERROR_COMMIT_FAILED,
+                StatusCode::CONFLICT,
+                "commit retry does not match the original request",
+            ));
+        }
+        let result =
+            publish_table_commit(store, metadata_backend, table_bucket_fence_required, commit_request, Some(graph)).await?;
+        Ok(table_metadata_location_response_from_entry(result.table))
+    })
 }
 
-async fn standard_commit_table_response<S>(
-    store: &S,
-    metadata_backend: &(impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
-    request: RestCommitTableRequest,
-) -> S3Result<RestCommitTableResponse>
+fn commit_table_response<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a (impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
+    mut request: RestCommitTableRequest,
+) -> BoxFuture<'a, S3Result<RestCommitTableResponse>>
 where
     S: crate::table_catalog::TableCatalogStore + crate::table_catalog::IcebergCatalogCommit + ?Sized,
 {
-    let current = store
-        .load_table(bucket, &namespace.public_name(), table)
+    Box::pin(async move {
+        validate_rest_commit_item_counts(&request.requirements, &request.updates)?;
+        validate_rest_commit_identifier(request.identifier.as_ref(), namespace, table)?;
+        if request.new_metadata_location.is_none() {
+            return standard_commit_table_response(store, metadata_backend, bucket, namespace, table, request).await;
+        }
+
+        let Some(current) = store
+            .load_table(bucket, &namespace.public_name(), table)
+            .await
+            .map_err(catalog_store_error)?
+        else {
+            return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
+        };
+        let existing_commit = table_commit_for_retry(store, bucket, &current.table_id, &request).await?;
+        if request.commit_id.is_none()
+            && let Some(existing_commit) = existing_commit.as_ref()
+        {
+            request.commit_id = Some(existing_commit.commit_id.clone());
+        }
+        let client_requirements = request.requirements.clone();
+        let mut request = table_commit_request_from_rest_request(bucket, namespace, table, request)?;
+        if !crate::table_catalog::is_valid_table_metadata_location_for_entry(&current, &request.new_metadata_location) {
+            return Err(s3_error!(InvalidRequest, "metadata location must be inside the table metadata directory"));
+        }
+        let current_metadata =
+            read_persisted_table_metadata_for_entry(metadata_backend, &current, &current.metadata_location, true).await?;
+        let target_metadata = read_table_metadata_json(metadata_backend, bucket, &request.new_metadata_location).await?;
+        validate_metadata_table_location_in_bucket(bucket, &target_metadata)?;
+        let table_bucket_fence_required = table_warehouse_location_changes(&current, &target_metadata)?;
+        if let Some(existing_commit) = existing_commit {
+            request.requirements = replay_commit_requirements(&existing_commit, &client_requirements, &target_metadata)?;
+            if !crate::table_catalog::commit_log_matches_request(&existing_commit, &request, &current.table_id) {
+                return Err(iceberg_rest_error(
+                    ICEBERG_ERROR_COMMIT_FAILED,
+                    StatusCode::CONFLICT,
+                    "commit retry does not match the original request",
+                ));
+            }
+            let previous_metadata = read_persisted_table_metadata_for_entry(
+                metadata_backend,
+                &current,
+                &existing_commit.previous_metadata_location,
+                false,
+            )
+            .await?;
+            validate_table_commit_requirements(&previous_metadata, &client_requirements)?;
+            validate_metadata_matches_current_metadata(&previous_metadata, &target_metadata)?;
+            let graph = validate_table_metadata_snapshot_graph_proof(
+                metadata_backend,
+                bucket,
+                &current,
+                Some(&previous_metadata),
+                &target_metadata,
+            )
+            .await
+            .map_err(catalog_store_error)?;
+            let committed_metadata_location = request.new_metadata_location.clone();
+            let result = publish_table_commit(store, metadata_backend, table_bucket_fence_required, request, Some(graph)).await?;
+            return commit_table_replay_response(metadata_backend, bucket, result, &committed_metadata_location, target_metadata)
+                .await;
+        }
+        validate_metadata_matches_current_metadata(&current_metadata, &target_metadata)?;
+        validate_table_commit_requirements(&current_metadata, &client_requirements)?;
+        let graph = validate_table_metadata_snapshot_graph_proof(
+            metadata_backend,
+            bucket,
+            &current,
+            Some(&current_metadata),
+            &target_metadata,
+        )
         .await
         .map_err(catalog_store_error)?;
-    let Some(current) = current else {
-        if request_has_assert_create_requirement(&request) {
-            return commit_staged_table_create_response(store, metadata_backend, bucket, namespace, table, request).await;
+        let result = publish_table_commit(store, metadata_backend, table_bucket_fence_required, request, Some(graph)).await?;
+        Ok(commit_table_response_from_result(result, target_metadata))
+    })
+}
+
+fn standard_commit_table_response<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a (impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
+    request: RestCommitTableRequest,
+) -> BoxFuture<'a, S3Result<RestCommitTableResponse>>
+where
+    S: crate::table_catalog::TableCatalogStore + crate::table_catalog::IcebergCatalogCommit + ?Sized,
+{
+    Box::pin(async move {
+        let current = store
+            .load_table(bucket, &namespace.public_name(), table)
+            .await
+            .map_err(catalog_store_error)?;
+        let Some(current) = current else {
+            if request_has_assert_create_requirement(&request) {
+                return commit_staged_table_create_response(store, metadata_backend, bucket, namespace, table, request).await;
+            }
+            return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
+        };
+        if let Some(response) =
+            replay_standard_table_commit(store, metadata_backend, bucket, namespace, table, &current, &request).await?
+        {
+            return Ok(response);
         }
-        return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
-    };
-    if let Some(response) =
-        replay_standard_table_commit(store, metadata_backend, bucket, namespace, table, &current, &request).await?
-    {
-        return Ok(response);
-    }
-    let current_metadata =
-        read_persisted_table_metadata_for_entry(metadata_backend, &current, &current.metadata_location, true).await?;
-    validate_table_commit_requirements(&current_metadata, &request.requirements)?;
-    let expected_metadata = current_metadata.clone();
-    let previous_metadata_location = table_metadata_location_for_client(bucket, &current.metadata_location);
-    let commit_timestamp_ms = current_time_millis();
-    let mut next_metadata =
-        apply_table_commit_updates_at(current_metadata, &request.updates, &previous_metadata_location, commit_timestamp_ms)?;
-    validate_metadata_table_location_in_bucket(bucket, &next_metadata)?;
-    validate_metadata_identity_matches_current_metadata(&expected_metadata, &next_metadata)?;
-    let mut graph = validate_table_metadata_snapshot_graph_proof(
-        metadata_backend,
-        bucket,
-        &current,
-        Some(&expected_metadata),
-        &next_metadata,
-    )
-    .await
-    .map_err(|err| match err {
-        crate::table_catalog::TableCatalogStoreError::Invalid(message) => s3_error!(InvalidRequest, "{}", message),
-        err => catalog_store_error(err),
-    })?;
-    validate_table_snapshot_commit_conflicts(metadata_backend, bucket, &current, &expected_metadata, &request.updates).await?;
-    validate_metadata_matches_current_metadata(&expected_metadata, &next_metadata)?;
-    let (commit_id, metadata_file_token) = standard_commit_ids(request.commit_id.or_else(|| request.idempotency_key.clone()));
-    let next_generation = current.generation.saturating_add(1);
-    let mut next_metadata_location = crate::table_catalog::table_metadata_file_path_for_entry(
-        &current,
-        &next_metadata_file_name(next_generation, &metadata_file_token),
-    )
-    .map_err(catalog_store_error)?;
-    let mut using_table_scoped_location = false;
-    loop {
-        let metadata_data = serde_json::to_vec(&next_metadata)
-            .map_err(|err| s3_error!(InternalError, "failed to serialize table metadata update: {}", err))?;
-        match metadata_backend
-            .put_object(
+        let current_metadata =
+            read_persisted_table_metadata_for_entry(metadata_backend, &current, &current.metadata_location, true).await?;
+        validate_table_commit_requirements(&current_metadata, &request.requirements)?;
+        let expected_metadata = current_metadata.clone();
+        let previous_metadata_location = table_metadata_location_for_client(bucket, &current.metadata_location);
+        let commit_timestamp_ms = current_time_millis();
+        let mut next_metadata =
+            apply_table_commit_updates_at(current_metadata, &request.updates, &previous_metadata_location, commit_timestamp_ms)?;
+        validate_metadata_table_location_in_bucket(bucket, &next_metadata)?;
+        validate_metadata_identity_matches_current_metadata(&expected_metadata, &next_metadata)?;
+        let mut graph = validate_table_metadata_snapshot_graph_proof(
+            metadata_backend,
+            bucket,
+            &current,
+            Some(&expected_metadata),
+            &next_metadata,
+        )
+        .await
+        .map_err(|err| match err {
+            crate::table_catalog::TableCatalogStoreError::Invalid(message) => s3_error!(InvalidRequest, "{}", message),
+            err => catalog_store_error(err),
+        })?;
+        validate_table_snapshot_commit_conflicts(metadata_backend, bucket, &current, &expected_metadata, &request.updates)
+            .await?;
+        validate_metadata_matches_current_metadata(&expected_metadata, &next_metadata)?;
+        let (commit_id, metadata_file_token) = standard_commit_ids(request.commit_id.or_else(|| request.idempotency_key.clone()));
+        let next_generation = current.generation.saturating_add(1);
+        let mut next_metadata_location = crate::table_catalog::table_metadata_file_path_for_entry(
+            &current,
+            &next_metadata_file_name(next_generation, &metadata_file_token),
+        )
+        .map_err(catalog_store_error)?;
+        let mut using_table_scoped_location = false;
+        loop {
+            let metadata_data = serde_json::to_vec(&next_metadata)
+                .map_err(|err| s3_error!(InternalError, "failed to serialize table metadata update: {}", err))?;
+            match metadata_backend
+                .put_object(
+                    bucket,
+                    &next_metadata_location,
+                    metadata_data,
+                    crate::table_catalog::TableCatalogPutPrecondition::IfAbsent,
+                )
+                .await
+            {
+                Ok(()) => {
+                    let persisted_metadata =
+                        read_generated_table_metadata_json(metadata_backend, bucket, &next_metadata_location).await?;
+                    if persisted_metadata != next_metadata {
+                        return Err(iceberg_rest_error(
+                            ICEBERG_ERROR_COMMIT_FAILED,
+                            StatusCode::CONFLICT,
+                            "generated metadata changed before catalog publication",
+                        ));
+                    }
+                    break;
+                }
+                Err(crate::table_catalog::TableCatalogStoreError::Conflict(_)) => {
+                    let persisted_metadata =
+                        read_generated_table_metadata_json(metadata_backend, bucket, &next_metadata_location).await?;
+                    match compare_generated_metadata_with_standard_commit(
+                        &persisted_metadata,
+                        &expected_metadata,
+                        &request.updates,
+                        &previous_metadata_location,
+                    )? {
+                        GeneratedMetadataComparison::MatchingCommit => {
+                            graph = graph
+                                .rebind_after_matching_commit(&persisted_metadata)
+                                .map_err(catalog_store_error)?;
+                            next_metadata = persisted_metadata;
+                            break;
+                        }
+                        GeneratedMetadataComparison::DifferentTable if using_table_scoped_location => {
+                            return Err(iceberg_rest_error(
+                                ICEBERG_ERROR_REST,
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "table-scoped metadata location contains another table",
+                            ));
+                        }
+                        GeneratedMetadataComparison::DifferentTable => {
+                            next_metadata_location = crate::table_catalog::table_metadata_file_path_for_entry(
+                                &current,
+                                &table_scoped_metadata_file_name(next_generation, &current.table_id, &metadata_file_token),
+                            )
+                            .map_err(catalog_store_error)?;
+                            using_table_scoped_location = true;
+                        }
+                    }
+                }
+                Err(err) => return Err(catalog_store_error(err)),
+            }
+        }
+        let table_bucket_fence_required = table_warehouse_location_changes(&current, &next_metadata)?;
+
+        let commit_request = crate::table_catalog::TableCommitRequest {
+            table_bucket: bucket.to_string(),
+            namespace: namespace.public_name(),
+            table: table.to_string(),
+            commit_id,
+            idempotency_key: request.idempotency_key,
+            operation: request.operation.unwrap_or_else(|| table_commit_operation(&next_metadata)),
+            expected_version_token: current.version_token,
+            expected_metadata_location: current.metadata_location,
+            new_metadata_location: next_metadata_location,
+            requirements: request.requirements,
+            writer: request.writer,
+        };
+        let result =
+            publish_table_commit(store, metadata_backend, table_bucket_fence_required, commit_request, Some(graph)).await?;
+        Ok(commit_table_response_from_result(result, next_metadata))
+    })
+}
+
+fn commit_staged_table_create_response<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
+    request: RestCommitTableRequest,
+) -> BoxFuture<'a, S3Result<RestCommitTableResponse>>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    Box::pin(async move {
+        validate_create_table_commit_requirements(&request.requirements)?;
+        get_namespace_response(store, bucket, namespace).await?;
+        if store
+            .load_view(bucket, &namespace.public_name(), table)
+            .await
+            .map_err(catalog_store_error)?
+            .is_some()
+        {
+            return Err(iceberg_rest_error(
+                ICEBERG_ERROR_ALREADY_EXISTS,
+                StatusCode::CONFLICT,
+                format!("catalog object already exists: {}/{}/{}", bucket, namespace.public_name(), table),
+            ));
+        }
+        let commit_timestamp_ms = current_time_millis();
+        let metadata = apply_table_create_updates_at(&request.updates, commit_timestamp_ms)?;
+        validate_metadata_table_location_in_bucket(bucket, &metadata)?;
+
+        let table = crate::table_catalog::IdentifierSegment::parse(table.to_string())
+            .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid table name: {err}"))))?;
+        let (commit_id, _) = standard_commit_ids(request.commit_id.or(request.idempotency_key));
+        let table_id = Uuid::new_v4().to_string();
+        let metadata_location =
+            crate::table_catalog::default_table_metadata_file_path(namespace, &table, &next_metadata_file_name(1, &table_id));
+        let properties = serde_json::from_value::<BTreeMap<String, String>>(
+            metadata
+                .get("properties")
+                .cloned()
+                .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
+        )
+        .map_err(|_| S3Error::from(ApiError::invalid_request("table property values must be strings")))?;
+        let mut entry = crate::table_catalog::TableEntry {
+            vector_head_binding: None,
+            vector_index_definition: None,
+            vector_maintenance_binding: None,
+            version: crate::table_catalog::TABLE_CATALOG_ENTRY_VERSION,
+            table_bucket: bucket.to_string(),
+            namespace: namespace.public_name(),
+            table: table.as_str().to_string(),
+            table_id,
+            table_uuid: Uuid::new_v4().to_string(),
+            format: "ICEBERG".to_string(),
+            format_version: 1,
+            warehouse_location: metadata_table_location(&metadata)?.to_string(),
+            metadata_location,
+            version_token: format!("token-{}", Uuid::new_v4()),
+            generation: 1,
+            state: crate::table_catalog::TableCatalogEntryState::Active,
+            properties,
+            created_at: None,
+            updated_at: None,
+        };
+        adopt_registered_metadata_identity(&mut entry, &metadata)?;
+        metadata_backend
+            .authorize_table_warehouse_location(bucket, &entry.warehouse_location)
+            .await
+            .map_err(catalog_store_error)?;
+        validate_table_metadata_snapshot_graph(metadata_backend, bucket, &entry, None, &metadata).await?;
+
+        ensure_table_bucket_entry(store, bucket, true).await?;
+        crate::table_catalog::TableCommitPublication::begin_table_bucket(metadata_backend, bucket)
+            .await
+            .map_err(catalog_store_error)?;
+        if !crate::table_catalog::TableCommitPublication::holds_table_bucket(metadata_backend, bucket) {
+            return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::Internal(
+                "staged table creation requires a table-bucket publication fence".to_string(),
+            )));
+        }
+        let _publication_completion = crate::table_catalog::TableCommitPublicationCompletion::new(metadata_backend);
+        require_table_bucket_for_publication(store, bucket, metadata_backend).await?;
+        let metadata_data = serde_json::to_vec(&metadata).map_err(|err| {
+            S3Error::with_message(S3ErrorCode::InternalError, format!("failed to serialize initial table metadata: {err}"))
+        })?;
+        metadata_backend
+            .put_object_before_publication(
                 bucket,
-                &next_metadata_location,
+                &entry.metadata_location,
                 metadata_data,
                 crate::table_catalog::TableCatalogPutPrecondition::IfAbsent,
             )
             .await
-        {
-            Ok(()) => {
-                let persisted_metadata =
-                    read_generated_table_metadata_json(metadata_backend, bucket, &next_metadata_location).await?;
-                if persisted_metadata != next_metadata {
-                    return Err(iceberg_rest_error(
-                        ICEBERG_ERROR_COMMIT_FAILED,
-                        StatusCode::CONFLICT,
-                        "generated metadata changed before catalog publication",
-                    ));
-                }
-                break;
-            }
-            Err(crate::table_catalog::TableCatalogStoreError::Conflict(_)) => {
-                let persisted_metadata =
-                    read_generated_table_metadata_json(metadata_backend, bucket, &next_metadata_location).await?;
-                match compare_generated_metadata_with_standard_commit(
-                    &persisted_metadata,
-                    &expected_metadata,
-                    &request.updates,
-                    &previous_metadata_location,
-                )? {
-                    GeneratedMetadataComparison::MatchingCommit => {
-                        graph = graph
-                            .rebind_after_matching_commit(&persisted_metadata)
-                            .map_err(catalog_store_error)?;
-                        next_metadata = persisted_metadata;
-                        break;
-                    }
-                    GeneratedMetadataComparison::DifferentTable if using_table_scoped_location => {
-                        return Err(iceberg_rest_error(
-                            ICEBERG_ERROR_REST,
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "table-scoped metadata location contains another table",
-                        ));
-                    }
-                    GeneratedMetadataComparison::DifferentTable => {
-                        next_metadata_location = crate::table_catalog::table_metadata_file_path_for_entry(
-                            &current,
-                            &table_scoped_metadata_file_name(next_generation, &current.table_id, &metadata_file_token),
-                        )
-                        .map_err(catalog_store_error)?;
-                        using_table_scoped_location = true;
-                    }
-                }
-            }
-            Err(err) => return Err(catalog_store_error(err)),
+            .map_err(catalog_store_already_exists_error)?;
+        if let Err(err) = store.register_table_with_publication(entry.clone(), metadata_backend).await {
+            remove_unpublished_initial_metadata(metadata_backend, bucket, &entry.metadata_location).await;
+            return Err(catalog_store_already_exists_error(err));
         }
-    }
-    let table_bucket_fence_required = table_warehouse_location_changes(&current, &next_metadata)?;
 
-    let commit_request = crate::table_catalog::TableCommitRequest {
-        table_bucket: bucket.to_string(),
-        namespace: namespace.public_name(),
-        table: table.to_string(),
-        commit_id,
-        idempotency_key: request.idempotency_key,
-        operation: request.operation.unwrap_or_else(|| table_commit_operation(&next_metadata)),
-        expected_version_token: current.version_token,
-        expected_metadata_location: current.metadata_location,
-        new_metadata_location: next_metadata_location,
-        requirements: request.requirements,
-        writer: request.writer,
-    };
-    let result = publish_table_commit(store, metadata_backend, table_bucket_fence_required, commit_request, Some(graph)).await?;
-    Ok(commit_table_response_from_result(result, next_metadata))
-}
-
-async fn commit_staged_table_create_response<S>(
-    store: &S,
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
-    request: RestCommitTableRequest,
-) -> S3Result<RestCommitTableResponse>
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-{
-    validate_create_table_commit_requirements(&request.requirements)?;
-    get_namespace_response(store, bucket, namespace).await?;
-    if store
-        .load_view(bucket, &namespace.public_name(), table)
-        .await
-        .map_err(catalog_store_error)?
-        .is_some()
-    {
-        return Err(iceberg_rest_error(
-            ICEBERG_ERROR_ALREADY_EXISTS,
-            StatusCode::CONFLICT,
-            format!("catalog object already exists: {}/{}/{}", bucket, namespace.public_name(), table),
-        ));
-    }
-    let commit_timestamp_ms = current_time_millis();
-    let metadata = apply_table_create_updates_at(&request.updates, commit_timestamp_ms)?;
-    validate_metadata_table_location_in_bucket(bucket, &metadata)?;
-
-    let table = crate::table_catalog::IdentifierSegment::parse(table.to_string())
-        .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid table name: {err}"))))?;
-    let (commit_id, _) = standard_commit_ids(request.commit_id.or(request.idempotency_key));
-    let table_id = Uuid::new_v4().to_string();
-    let metadata_location =
-        crate::table_catalog::default_table_metadata_file_path(namespace, &table, &next_metadata_file_name(1, &table_id));
-    let properties = serde_json::from_value::<BTreeMap<String, String>>(
-        metadata
-            .get("properties")
-            .cloned()
-            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
-    )
-    .map_err(|_| S3Error::from(ApiError::invalid_request("table property values must be strings")))?;
-    let mut entry = crate::table_catalog::TableEntry {
-        vector_head_binding: None,
-        vector_index_definition: None,
-        vector_maintenance_binding: None,
-        version: crate::table_catalog::TABLE_CATALOG_ENTRY_VERSION,
-        table_bucket: bucket.to_string(),
-        namespace: namespace.public_name(),
-        table: table.as_str().to_string(),
-        table_id,
-        table_uuid: Uuid::new_v4().to_string(),
-        format: "ICEBERG".to_string(),
-        format_version: 1,
-        warehouse_location: metadata_table_location(&metadata)?.to_string(),
-        metadata_location,
-        version_token: format!("token-{}", Uuid::new_v4()),
-        generation: 1,
-        state: crate::table_catalog::TableCatalogEntryState::Active,
-        properties,
-        created_at: None,
-        updated_at: None,
-    };
-    adopt_registered_metadata_identity(&mut entry, &metadata)?;
-    metadata_backend
-        .authorize_table_warehouse_location(bucket, &entry.warehouse_location)
-        .await
-        .map_err(catalog_store_error)?;
-    validate_table_metadata_snapshot_graph(metadata_backend, bucket, &entry, None, &metadata).await?;
-
-    ensure_table_bucket_entry(store, bucket, true).await?;
-    crate::table_catalog::TableCommitPublication::begin_table_bucket(metadata_backend, bucket)
-        .await
-        .map_err(catalog_store_error)?;
-    if !crate::table_catalog::TableCommitPublication::holds_table_bucket(metadata_backend, bucket) {
-        return Err(catalog_store_error(crate::table_catalog::TableCatalogStoreError::Internal(
-            "staged table creation requires a table-bucket publication fence".to_string(),
-        )));
-    }
-    let _publication_completion = crate::table_catalog::TableCommitPublicationCompletion::new(metadata_backend);
-    require_table_bucket_for_publication(store, bucket, metadata_backend).await?;
-    let metadata_data = serde_json::to_vec(&metadata).map_err(|err| {
-        S3Error::with_message(S3ErrorCode::InternalError, format!("failed to serialize initial table metadata: {err}"))
-    })?;
-    metadata_backend
-        .put_object_before_publication(
-            bucket,
-            &entry.metadata_location,
-            metadata_data,
-            crate::table_catalog::TableCatalogPutPrecondition::IfAbsent,
-        )
-        .await
-        .map_err(catalog_store_already_exists_error)?;
-    if let Err(err) = store.register_table_with_publication(entry.clone(), metadata_backend).await {
-        remove_unpublished_initial_metadata(metadata_backend, bucket, &entry.metadata_location).await;
-        return Err(catalog_store_already_exists_error(err));
-    }
-
-    Ok(RestCommitTableResponse {
-        metadata_location: table_metadata_location_for_client(bucket, &entry.metadata_location),
-        metadata: table_metadata_for_client(bucket, metadata),
-        version_token: entry.version_token,
-        generation: entry.generation,
-        commit_id,
+        Ok(RestCommitTableResponse {
+            metadata_location: table_metadata_location_for_client(bucket, &entry.metadata_location),
+            metadata: table_metadata_for_client(bucket, metadata),
+            version_token: entry.version_token,
+            generation: entry.generation,
+            commit_id,
+        })
     })
 }
 
-async fn table_commit_for_retry<S>(
-    store: &S,
-    bucket: &str,
-    table_id: &str,
-    request: &RestCommitTableRequest,
-) -> S3Result<Option<crate::table_catalog::CommitLogEntry>>
+fn table_commit_for_retry<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    table_id: &'a str,
+    request: &'a RestCommitTableRequest,
+) -> BoxFuture<'a, S3Result<Option<crate::table_catalog::CommitLogEntry>>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    table_commit_for_retry_ids(store, bucket, table_id, request.commit_id.as_deref(), request.idempotency_key.as_deref()).await
+    Box::pin(async move {
+        table_commit_for_retry_ids(store, bucket, table_id, request.commit_id.as_deref(), request.idempotency_key.as_deref())
+            .await
+    })
 }
 
-async fn table_commit_for_retry_ids<S>(
-    store: &S,
-    bucket: &str,
-    table_id: &str,
-    commit_id: Option<&str>,
-    idempotency_key: Option<&str>,
-) -> S3Result<Option<crate::table_catalog::CommitLogEntry>>
+fn table_commit_for_retry_ids<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    table_id: &'a str,
+    commit_id: Option<&'a str>,
+    idempotency_key: Option<&'a str>,
+) -> BoxFuture<'a, S3Result<Option<crate::table_catalog::CommitLogEntry>>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    let by_commit_id = match commit_id {
-        Some(commit_id) => store
-            .get_commit_by_id(bucket, table_id, commit_id)
-            .await
-            .map_err(catalog_store_error)?,
-        None => None,
-    };
-    let by_idempotency_key = match idempotency_key {
-        Some(idempotency_key) => store
-            .get_commit_by_idempotency_key(bucket, table_id, idempotency_key)
-            .await
-            .map_err(catalog_store_error)?,
-        None => None,
-    };
-    if let (Some(by_commit_id), Some(by_idempotency_key)) = (&by_commit_id, &by_idempotency_key)
-        && !crate::table_catalog::commit_logs_share_recovery_payload(by_commit_id, by_idempotency_key)
-    {
-        return Err(iceberg_rest_error(
-            ICEBERG_ERROR_COMMIT_FAILED,
-            StatusCode::CONFLICT,
-            "commit id and idempotency key identify different commit payloads",
-        ));
-    }
-    Ok(by_commit_id.or(by_idempotency_key))
+    Box::pin(async move {
+        let by_commit_id = match commit_id {
+            Some(commit_id) => store
+                .get_commit_by_id(bucket, table_id, commit_id)
+                .await
+                .map_err(catalog_store_error)?,
+            None => None,
+        };
+        let by_idempotency_key = match idempotency_key {
+            Some(idempotency_key) => store
+                .get_commit_by_idempotency_key(bucket, table_id, idempotency_key)
+                .await
+                .map_err(catalog_store_error)?,
+            None => None,
+        };
+        if let (Some(by_commit_id), Some(by_idempotency_key)) = (&by_commit_id, &by_idempotency_key)
+            && !crate::table_catalog::commit_logs_share_recovery_payload(by_commit_id, by_idempotency_key)
+        {
+            return Err(iceberg_rest_error(
+                ICEBERG_ERROR_COMMIT_FAILED,
+                StatusCode::CONFLICT,
+                "commit id and idempotency key identify different commit payloads",
+            ));
+        }
+        Ok(by_commit_id.or(by_idempotency_key))
+    })
 }
 
 fn replay_commit_requirements(
@@ -8064,199 +8266,242 @@ fn replay_commit_requirements(
     Ok(requirements)
 }
 
-async fn commit_table_replay_response(
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    bucket: &str,
+fn commit_table_replay_response<'a>(
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    bucket: &'a str,
     result: crate::table_catalog::TableCommitResult,
-    committed_metadata_location: &str,
+    committed_metadata_location: &'a str,
     committed_metadata: serde_json::Value,
-) -> S3Result<RestCommitTableResponse> {
-    let metadata = if result.table.metadata_location == committed_metadata_location {
-        committed_metadata
-    } else {
-        if !crate::table_catalog::is_valid_table_metadata_location_for_entry(&result.table, &result.table.metadata_location) {
-            return Err(iceberg_rest_error(
-                ICEBERG_ERROR_REST,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "persisted table metadata location is outside the protected table metadata directory",
-            ));
-        }
-        read_table_metadata_json(metadata_backend, bucket, &result.table.metadata_location).await?
-    };
-    validate_persisted_table_metadata(&result.table, &metadata, true)?;
-    Ok(commit_table_response_from_result(result, metadata))
+) -> BoxFuture<'a, S3Result<RestCommitTableResponse>> {
+    Box::pin(async move {
+        let metadata = if result.table.metadata_location == committed_metadata_location {
+            committed_metadata
+        } else {
+            if !crate::table_catalog::is_valid_table_metadata_location_for_entry(&result.table, &result.table.metadata_location) {
+                return Err(iceberg_rest_error(
+                    ICEBERG_ERROR_REST,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "persisted table metadata location is outside the protected table metadata directory",
+                ));
+            }
+            read_table_metadata_json(metadata_backend, bucket, &result.table.metadata_location).await?
+        };
+        validate_persisted_table_metadata(&result.table, &metadata, true)?;
+        Ok(commit_table_response_from_result(result, metadata))
+    })
 }
 
-async fn replay_standard_table_commit<S>(
-    store: &S,
-    metadata_backend: &(impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
-    current: &crate::table_catalog::TableEntry,
-    request: &RestCommitTableRequest,
-) -> S3Result<Option<RestCommitTableResponse>>
+fn replay_standard_table_commit<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a (impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
+    current: &'a crate::table_catalog::TableEntry,
+    request: &'a RestCommitTableRequest,
+) -> BoxFuture<'a, S3Result<Option<RestCommitTableResponse>>>
 where
     S: crate::table_catalog::TableCatalogStore + crate::table_catalog::IcebergCatalogCommit + ?Sized,
 {
-    let Some(commit) = table_commit_for_retry(store, bucket, &current.table_id, request).await? else {
-        return Ok(None);
-    };
-    if request
-        .commit_id
-        .as_deref()
-        .is_some_and(|commit_id| commit_id != commit.commit_id)
-        || request.idempotency_key != commit.idempotency_key
-        || request.writer != commit.writer
-    {
-        return Err(iceberg_rest_error(
-            ICEBERG_ERROR_COMMIT_FAILED,
-            StatusCode::CONFLICT,
-            "commit retry does not match the original request",
-        ));
-    }
+    Box::pin(async move {
+        let Some(commit) = table_commit_for_retry(store, bucket, &current.table_id, request).await? else {
+            return Ok(None);
+        };
+        if request
+            .commit_id
+            .as_deref()
+            .is_some_and(|commit_id| commit_id != commit.commit_id)
+            || request.idempotency_key != commit.idempotency_key
+            || request.writer != commit.writer
+        {
+            return Err(iceberg_rest_error(
+                ICEBERG_ERROR_COMMIT_FAILED,
+                StatusCode::CONFLICT,
+                "commit retry does not match the original request",
+            ));
+        }
 
-    let previous_metadata =
-        read_persisted_table_metadata_for_entry(metadata_backend, current, &commit.previous_metadata_location, false).await?;
-    validate_table_commit_requirements(&previous_metadata, &request.requirements)?;
-    let target_metadata = read_table_metadata_json(metadata_backend, bucket, &commit.new_metadata_location).await?;
-    validate_metadata_table_location_in_bucket(bucket, &target_metadata)?;
-    let commit_timestamp_ms = target_metadata
-        .get("last-updated-ms")
-        .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| s3_error!(InvalidRequest, "committed metadata is missing last-updated-ms"))?;
-    let previous_metadata_location = table_metadata_location_for_client(bucket, &commit.previous_metadata_location);
-    let rebuilt_metadata = apply_table_commit_updates_at(
-        previous_metadata.clone(),
-        &request.updates,
-        &previous_metadata_location,
-        commit_timestamp_ms,
-    )?;
-    if rebuilt_metadata != target_metadata {
-        return Err(iceberg_rest_error(
-            ICEBERG_ERROR_COMMIT_FAILED,
-            StatusCode::CONFLICT,
-            "commit retry updates do not match the original commit",
-        ));
-    }
-    let operation = request
-        .operation
-        .clone()
-        .unwrap_or_else(|| table_commit_operation(&target_metadata));
-    if operation != commit.operation {
-        return Err(iceberg_rest_error(
-            ICEBERG_ERROR_COMMIT_FAILED,
-            StatusCode::CONFLICT,
-            "commit retry operation does not match the original commit",
-        ));
-    }
-    let graph = if crate::table_catalog::table_matches_staged_base(current, &commit) {
-        let graph = validate_table_metadata_snapshot_graph_proof(
+        let previous_metadata =
+            read_persisted_table_metadata_for_entry(metadata_backend, current, &commit.previous_metadata_location, false).await?;
+        validate_table_commit_requirements(&previous_metadata, &request.requirements)?;
+        let target_metadata = read_table_metadata_json(metadata_backend, bucket, &commit.new_metadata_location).await?;
+        validate_metadata_table_location_in_bucket(bucket, &target_metadata)?;
+        let commit_timestamp_ms = target_metadata
+            .get("last-updated-ms")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| s3_error!(InvalidRequest, "committed metadata is missing last-updated-ms"))?;
+        let previous_metadata_location = table_metadata_location_for_client(bucket, &commit.previous_metadata_location);
+        let rebuilt_metadata = apply_table_commit_updates_at(
+            previous_metadata.clone(),
+            &request.updates,
+            &previous_metadata_location,
+            commit_timestamp_ms,
+        )?;
+        if rebuilt_metadata != target_metadata {
+            return Err(iceberg_rest_error(
+                ICEBERG_ERROR_COMMIT_FAILED,
+                StatusCode::CONFLICT,
+                "commit retry updates do not match the original commit",
+            ));
+        }
+        let operation = request
+            .operation
+            .clone()
+            .unwrap_or_else(|| table_commit_operation(&target_metadata));
+        if operation != commit.operation {
+            return Err(iceberg_rest_error(
+                ICEBERG_ERROR_COMMIT_FAILED,
+                StatusCode::CONFLICT,
+                "commit retry operation does not match the original commit",
+            ));
+        }
+        let graph = if crate::table_catalog::table_matches_staged_base(current, &commit) {
+            let graph = validate_table_metadata_snapshot_graph_proof(
+                metadata_backend,
+                bucket,
+                current,
+                Some(&previous_metadata),
+                &target_metadata,
+            )
+            .await
+            .map_err(|err| match err {
+                crate::table_catalog::TableCatalogStoreError::Invalid(message) => s3_error!(InvalidRequest, "{}", message),
+                err => catalog_store_error(err),
+            })?;
+            validate_table_snapshot_commit_conflicts(metadata_backend, bucket, current, &previous_metadata, &request.updates)
+                .await?;
+            Some(graph)
+        } else {
+            None
+        };
+        let requirements = replay_commit_requirements(&commit, &request.requirements, &target_metadata)?;
+        let committed_metadata_location = commit.new_metadata_location.clone();
+        let table_bucket_fence_required = table_warehouse_location_changes(current, &target_metadata)?;
+        let result = publish_table_commit(
+            store,
             metadata_backend,
-            bucket,
-            current,
-            Some(&previous_metadata),
-            &target_metadata,
+            table_bucket_fence_required,
+            crate::table_catalog::TableCommitRequest {
+                table_bucket: bucket.to_string(),
+                namespace: namespace.public_name(),
+                table: table.to_string(),
+                commit_id: commit.commit_id,
+                idempotency_key: request.idempotency_key.clone(),
+                operation,
+                expected_version_token: commit.expected_version_token,
+                expected_metadata_location: commit.previous_metadata_location,
+                new_metadata_location: commit.new_metadata_location,
+                requirements,
+                writer: request.writer.clone(),
+            },
+            graph,
         )
-        .await
-        .map_err(|err| match err {
-            crate::table_catalog::TableCatalogStoreError::Invalid(message) => s3_error!(InvalidRequest, "{}", message),
-            err => catalog_store_error(err),
-        })?;
-        validate_table_snapshot_commit_conflicts(metadata_backend, bucket, current, &previous_metadata, &request.updates).await?;
-        Some(graph)
-    } else {
-        None
-    };
-    let requirements = replay_commit_requirements(&commit, &request.requirements, &target_metadata)?;
-    let committed_metadata_location = commit.new_metadata_location.clone();
-    let table_bucket_fence_required = table_warehouse_location_changes(current, &target_metadata)?;
-    let result = publish_table_commit(
-        store,
-        metadata_backend,
-        table_bucket_fence_required,
-        crate::table_catalog::TableCommitRequest {
-            table_bucket: bucket.to_string(),
-            namespace: namespace.public_name(),
-            table: table.to_string(),
-            commit_id: commit.commit_id,
-            idempotency_key: request.idempotency_key.clone(),
-            operation,
-            expected_version_token: commit.expected_version_token,
-            expected_metadata_location: commit.previous_metadata_location,
-            new_metadata_location: commit.new_metadata_location,
-            requirements,
-            writer: request.writer.clone(),
-        },
-        graph,
-    )
-    .await?;
-    Ok(Some(
-        commit_table_replay_response(metadata_backend, bucket, result, &committed_metadata_location, target_metadata).await?,
-    ))
+        .await?;
+        Ok(Some(
+            commit_table_replay_response(metadata_backend, bucket, result, &committed_metadata_location, target_metadata).await?,
+        ))
+    })
 }
 
-async fn drop_table_in_store<S>(store: &S, bucket: &str, namespace: &crate::table_catalog::Namespace, table: &str) -> S3Result<()>
+fn drop_table_in_store<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
+) -> BoxFuture<'a, S3Result<()>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    store
-        .drop_table(bucket, &namespace.public_name(), table)
-        .await
-        .map_err(catalog_store_error)
+    Box::pin(async move {
+        store
+            .drop_table(bucket, &namespace.public_name(), table)
+            .await
+            .map_err(catalog_store_error)
+    })
 }
 
-async fn drop_view_in_store<S>(store: &S, bucket: &str, namespace: &crate::table_catalog::Namespace, view: &str) -> S3Result<()>
+fn drop_view_in_store<'a, S>(
+    store: &'a S,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    view: &'a str,
+) -> BoxFuture<'a, S3Result<()>>
 where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    store
-        .drop_view(bucket, &namespace.public_name(), view)
-        .await
-        .map_err(catalog_store_error)
+    Box::pin(async move {
+        store
+            .drop_view(bucket, &namespace.public_name(), view)
+            .await
+            .map_err(catalog_store_error)
+    })
 }
 
-async fn table_metadata_maintenance_response<B>(
-    store: &crate::table_catalog::ObjectTableCatalogStore<B>,
-    metadata_backend: &B,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
+fn table_metadata_maintenance_response<'a, B>(
+    store: &'a crate::table_catalog::ObjectTableCatalogStore<B>,
+    metadata_backend: &'a B,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
     request: TableMetadataMaintenanceRequest,
-) -> S3Result<crate::table_catalog::TableMetadataMaintenanceReport>
+) -> BoxFuture<'a, S3Result<crate::table_catalog::TableMetadataMaintenanceReport>>
 where
     B: crate::table_catalog::TableCatalogObjectBackend + Clone,
 {
-    if request.delete && request.commit_snapshot_expiration {
-        return Err(s3_error!(
-            InvalidRequest,
-            "snapshot expiration commit cannot be combined with metadata deletion"
-        ));
-    }
-    if request.delete && request.commit_compaction {
-        return Err(s3_error!(InvalidRequest, "compaction commit cannot be combined with metadata deletion"));
-    }
-    if request.commit_snapshot_expiration && request.commit_compaction {
-        return Err(s3_error!(
-            InvalidRequest,
-            "compaction commit cannot be combined with snapshot expiration commit"
-        ));
-    }
-    if request.commit_compaction && request.compaction.is_none() {
-        return Err(s3_error!(InvalidRequest, "commit-compaction requires a compaction request"));
-    }
+    Box::pin(async move {
+        if request.delete && request.commit_snapshot_expiration {
+            return Err(s3_error!(
+                InvalidRequest,
+                "snapshot expiration commit cannot be combined with metadata deletion"
+            ));
+        }
+        if request.delete && request.commit_compaction {
+            return Err(s3_error!(InvalidRequest, "compaction commit cannot be combined with metadata deletion"));
+        }
+        if request.commit_snapshot_expiration && request.commit_compaction {
+            return Err(s3_error!(
+                InvalidRequest,
+                "compaction commit cannot be combined with snapshot expiration commit"
+            ));
+        }
+        if request.commit_compaction && request.compaction.is_none() {
+            return Err(s3_error!(InvalidRequest, "commit-compaction requires a compaction request"));
+        }
 
-    let snapshot_expiration_request = request.snapshot_expiration;
-    let commit_snapshot_expiration = request.commit_snapshot_expiration;
-    let compaction_request = request.compaction;
-    let commit_compaction = request.commit_compaction;
-    let compaction = match compaction_request {
-        Some(config) if commit_compaction => {
-            let publication_backend = TableCommitObjectBackend::preauthorized(metadata_backend.clone());
-            Some(
+        let snapshot_expiration_request = request.snapshot_expiration;
+        let commit_snapshot_expiration = request.commit_snapshot_expiration;
+        let compaction_request = request.compaction;
+        let commit_compaction = request.commit_compaction;
+        let compaction = match compaction_request {
+            Some(config) if commit_compaction => {
+                let publication_backend = TableCommitObjectBackend::preauthorized(metadata_backend.clone());
+                Some(
+                    store
+                        .commit_table_compaction_with_publication(
+                            &publication_backend,
+                            &publication_backend,
+                            bucket,
+                            &namespace.public_name(),
+                            table,
+                            config,
+                        )
+                        .await
+                        .map_err(catalog_store_error)?,
+                )
+            }
+            Some(config) => Some(
                 store
-                    .commit_table_compaction_with_publication(
-                        &publication_backend,
+                    .plan_table_compaction(bucket, &namespace.public_name(), table, config)
+                    .await
+                    .map_err(catalog_store_error)?,
+            ),
+            None => None,
+        };
+        let (snapshot_expiration_plan, snapshot_publication_backend) = match snapshot_expiration_request {
+            Some(config) if commit_snapshot_expiration => {
+                let publication_backend = TableCommitObjectBackend::preauthorized(metadata_backend.clone());
+                let plan = store
+                    .plan_table_snapshot_expiration_with_backend(
                         &publication_backend,
                         bucket,
                         &namespace.public_name(),
@@ -8264,350 +8509,342 @@ where
                         config,
                     )
                     .await
-                    .map_err(catalog_store_error)?,
-            )
-        }
-        Some(config) => Some(
-            store
-                .plan_table_compaction(bucket, &namespace.public_name(), table, config)
-                .await
-                .map_err(catalog_store_error)?,
-        ),
-        None => None,
-    };
-    let (snapshot_expiration_plan, snapshot_publication_backend) = match snapshot_expiration_request {
-        Some(config) if commit_snapshot_expiration => {
-            let publication_backend = TableCommitObjectBackend::preauthorized(metadata_backend.clone());
-            let plan = store
-                .plan_table_snapshot_expiration_with_backend(
-                    &publication_backend,
-                    bucket,
-                    &namespace.public_name(),
-                    table,
-                    config,
-                )
-                .await
-                .map_err(catalog_store_error)?;
-            (Some(plan), Some(publication_backend))
-        }
-        Some(config) => (
-            Some(
-                store
-                    .plan_table_snapshot_expiration(bucket, &namespace.public_name(), table, config)
-                    .await
-                    .map_err(catalog_store_error)?,
-            ),
-            None,
-        ),
-        None => (None, None),
-    };
-    let mut report = store
-        .run_table_metadata_maintenance_with_retention(
-            bucket,
-            &namespace.public_name(),
-            table,
-            request.delete,
-            Some("rustfs-admin".to_string()),
-            request.retain_recent_metadata_files,
-        )
-        .await
-        .map_err(catalog_store_error)?;
-    let snapshot_expiration = match (snapshot_expiration_plan, snapshot_publication_backend) {
-        (Some(plan), Some(publication_backend)) => {
-            Some(commit_table_snapshot_expiration_response(store, &publication_backend, bucket, namespace, table, plan).await?)
-        }
-        (Some(plan), None) => Some(plan),
-        (None, None) => None,
-        (None, Some(_)) => {
-            return Err(s3_error!(InternalError, "snapshot expiration publication state is missing its plan"));
-        }
-    };
-    report.snapshot_expiration = snapshot_expiration;
-    report.compaction = compaction;
-    if report.snapshot_expiration.is_some() || report.compaction.is_some() {
-        let committed_snapshot_expiration = report
-            .snapshot_expiration
-            .as_ref()
-            .is_some_and(|snapshot_expiration| snapshot_expiration.committed_metadata_location.is_some());
-        let committed_compaction = report
-            .compaction
-            .as_ref()
-            .is_some_and(|compaction| compaction.committed_metadata_location.is_some());
-        match store.put_table_metadata_maintenance_report(&report).await {
-            Ok(()) => {}
-            Err(err) if committed_snapshot_expiration || committed_compaction => {
-                tracing::warn!(
-                    error = %err,
-                    warehouse = bucket,
-                    namespace = namespace.public_name(),
-                    table,
-                    "failed to persist table maintenance report after catalog maintenance commit"
-                );
+                    .map_err(catalog_store_error)?;
+                (Some(plan), Some(publication_backend))
             }
-            Err(err) => return Err(catalog_store_error(err)),
+            Some(config) => (
+                Some(
+                    store
+                        .plan_table_snapshot_expiration(bucket, &namespace.public_name(), table, config)
+                        .await
+                        .map_err(catalog_store_error)?,
+                ),
+                None,
+            ),
+            None => (None, None),
+        };
+        let mut report = store
+            .run_table_metadata_maintenance_with_retention(
+                bucket,
+                &namespace.public_name(),
+                table,
+                request.delete,
+                Some("rustfs-admin".to_string()),
+                request.retain_recent_metadata_files,
+            )
+            .await
+            .map_err(catalog_store_error)?;
+        let snapshot_expiration = match (snapshot_expiration_plan, snapshot_publication_backend) {
+            (Some(plan), Some(publication_backend)) => Some(
+                commit_table_snapshot_expiration_response(store, &publication_backend, bucket, namespace, table, plan).await?,
+            ),
+            (Some(plan), None) => Some(plan),
+            (None, None) => None,
+            (None, Some(_)) => {
+                return Err(s3_error!(InternalError, "snapshot expiration publication state is missing its plan"));
+            }
+        };
+        report.snapshot_expiration = snapshot_expiration;
+        report.compaction = compaction;
+        if report.snapshot_expiration.is_some() || report.compaction.is_some() {
+            let committed_snapshot_expiration = report
+                .snapshot_expiration
+                .as_ref()
+                .is_some_and(|snapshot_expiration| snapshot_expiration.committed_metadata_location.is_some());
+            let committed_compaction = report
+                .compaction
+                .as_ref()
+                .is_some_and(|compaction| compaction.committed_metadata_location.is_some());
+            match store.put_table_metadata_maintenance_report(&report).await {
+                Ok(()) => {}
+                Err(err) if committed_snapshot_expiration || committed_compaction => {
+                    tracing::warn!(
+                        error = %err,
+                        warehouse = bucket,
+                        namespace = namespace.public_name(),
+                        table,
+                        "failed to persist table maintenance report after catalog maintenance commit"
+                    );
+                }
+                Err(err) => return Err(catalog_store_error(err)),
+            }
         }
-    }
-    Ok(report)
+        Ok(report)
+    })
 }
 
-async fn commit_table_snapshot_expiration_response<B, M>(
-    store: &crate::table_catalog::ObjectTableCatalogStore<B>,
-    metadata_backend: &M,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
+fn commit_table_snapshot_expiration_response<'a, B, M>(
+    store: &'a crate::table_catalog::ObjectTableCatalogStore<B>,
+    metadata_backend: &'a M,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
     mut report: crate::table_catalog::TableSnapshotExpirationReport,
-) -> S3Result<crate::table_catalog::TableSnapshotExpirationReport>
+) -> BoxFuture<'a, S3Result<crate::table_catalog::TableSnapshotExpirationReport>>
 where
     B: crate::table_catalog::TableCatalogObjectBackend,
     M: crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication,
 {
-    let Some(current) = store
-        .load_table(bucket, &namespace.public_name(), table)
-        .await
-        .map_err(catalog_store_error)?
-    else {
-        return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
-    };
-    if report.table_id != current.table_id || report.current_metadata_location != current.metadata_location {
-        return Err(s3_error!(PreconditionFailed, "snapshot expiration plan is stale"));
-    }
-    if report.manual_review_count > 0 {
-        return Err(s3_error!(InvalidRequest, "snapshot expiration plan requires manual review before commit"));
-    }
-    let expired_snapshot_ids = report
-        .snapshot_reports
-        .iter()
-        .filter(|snapshot| snapshot.state == crate::table_catalog::TableSnapshotExpirationSnapshotState::ExpirationCandidate)
-        .filter_map(|snapshot| snapshot.snapshot_id)
-        .collect::<Vec<_>>();
-    if expired_snapshot_ids.is_empty() {
-        return Ok(report);
-    }
-
-    let current_metadata =
-        read_persisted_table_metadata_for_entry(metadata_backend, &current, &current.metadata_location, true).await?;
-    let updates = [serde_json::json!({
-        "action": "remove-snapshots",
-        "snapshot-ids": expired_snapshot_ids.clone()
-    })];
-    let previous_metadata_location = table_metadata_location_for_client(bucket, &current.metadata_location);
-    let next_metadata = apply_table_commit_updates(current_metadata.clone(), &updates, &previous_metadata_location)?;
-    validate_metadata_matches_current_metadata(&current_metadata, &next_metadata)?;
-    validate_metadata_table_location_in_bucket(bucket, &next_metadata)?;
-    let graph =
-        validate_table_metadata_snapshot_graph_proof(metadata_backend, bucket, &current, Some(&current_metadata), &next_metadata)
+    Box::pin(async move {
+        let Some(current) = store
+            .load_table(bucket, &namespace.public_name(), table)
             .await
-            .map_err(catalog_store_error)?;
-    let (commit_id, metadata_file_token) = standard_commit_ids(None);
-    let next_generation = current.generation.saturating_add(1);
-    let next_metadata_location = crate::table_catalog::table_metadata_file_path_for_entry(
-        &current,
-        &next_metadata_file_name(next_generation, &metadata_file_token),
-    )
-    .map_err(catalog_store_error)?;
-    let next_metadata_data = serde_json::to_vec(&next_metadata)
-        .map_err(|err| s3_error!(InternalError, "failed to serialize snapshot expiration metadata: {}", err))?;
-    metadata_backend
-        .put_object(
+            .map_err(catalog_store_error)?
+        else {
+            return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
+        };
+        if report.table_id != current.table_id || report.current_metadata_location != current.metadata_location {
+            return Err(s3_error!(PreconditionFailed, "snapshot expiration plan is stale"));
+        }
+        if report.manual_review_count > 0 {
+            return Err(s3_error!(InvalidRequest, "snapshot expiration plan requires manual review before commit"));
+        }
+        let expired_snapshot_ids = report
+            .snapshot_reports
+            .iter()
+            .filter(|snapshot| snapshot.state == crate::table_catalog::TableSnapshotExpirationSnapshotState::ExpirationCandidate)
+            .filter_map(|snapshot| snapshot.snapshot_id)
+            .collect::<Vec<_>>();
+        if expired_snapshot_ids.is_empty() {
+            return Ok(report);
+        }
+
+        let current_metadata =
+            read_persisted_table_metadata_for_entry(metadata_backend, &current, &current.metadata_location, true).await?;
+        let updates = [serde_json::json!({
+            "action": "remove-snapshots",
+            "snapshot-ids": expired_snapshot_ids.clone()
+        })];
+        let previous_metadata_location = table_metadata_location_for_client(bucket, &current.metadata_location);
+        let next_metadata = apply_table_commit_updates(current_metadata.clone(), &updates, &previous_metadata_location)?;
+        validate_metadata_matches_current_metadata(&current_metadata, &next_metadata)?;
+        validate_metadata_table_location_in_bucket(bucket, &next_metadata)?;
+        let graph = validate_table_metadata_snapshot_graph_proof(
+            metadata_backend,
             bucket,
-            &next_metadata_location,
-            next_metadata_data,
-            crate::table_catalog::TableCatalogPutPrecondition::IfAbsent,
+            &current,
+            Some(&current_metadata),
+            &next_metadata,
         )
         .await
         .map_err(catalog_store_error)?;
-    let table_bucket_fence_required = table_warehouse_location_changes(&current, &next_metadata)?;
+        let (commit_id, metadata_file_token) = standard_commit_ids(None);
+        let next_generation = current.generation.saturating_add(1);
+        let next_metadata_location = crate::table_catalog::table_metadata_file_path_for_entry(
+            &current,
+            &next_metadata_file_name(next_generation, &metadata_file_token),
+        )
+        .map_err(catalog_store_error)?;
+        let next_metadata_data = serde_json::to_vec(&next_metadata)
+            .map_err(|err| s3_error!(InternalError, "failed to serialize snapshot expiration metadata: {}", err))?;
+        metadata_backend
+            .put_object(
+                bucket,
+                &next_metadata_location,
+                next_metadata_data,
+                crate::table_catalog::TableCatalogPutPrecondition::IfAbsent,
+            )
+            .await
+            .map_err(catalog_store_error)?;
+        let table_bucket_fence_required = table_warehouse_location_changes(&current, &next_metadata)?;
 
-    let commit_request = crate::table_catalog::TableCommitRequest {
-        table_bucket: bucket.to_string(),
-        namespace: namespace.public_name(),
-        table: table.to_string(),
-        commit_id,
-        idempotency_key: None,
-        operation: "expire-snapshots".to_string(),
-        expected_version_token: current.version_token,
-        expected_metadata_location: current.metadata_location,
-        new_metadata_location: next_metadata_location,
-        requirements: Vec::new(),
-        writer: Some("rustfs-maintenance".to_string()),
-    };
-    let result = publish_table_commit(store, metadata_backend, table_bucket_fence_required, commit_request, Some(graph)).await?;
-    report.expired_snapshot_ids = expired_snapshot_ids;
-    report.committed_metadata_location = Some(result.table.metadata_location);
-    Ok(report)
-}
-
-async fn table_refs_response<S>(
-    store: &S,
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
-) -> S3Result<TableRefsResponse>
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-{
-    let Some(entry) = store
-        .load_table(bucket, &namespace.public_name(), table)
-        .await
-        .map_err(catalog_store_error)?
-    else {
-        return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
-    };
-    let metadata = read_persisted_table_metadata_for_entry(metadata_backend, &entry, &entry.metadata_location, true).await?;
-    let current_snapshot_id = metadata.get("current-snapshot-id").and_then(serde_json::Value::as_i64);
-    let refs = metadata
-        .get("refs")
-        .and_then(serde_json::Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .collect::<BTreeMap<_, _>>();
-    let protected_ref_count = refs
-        .values()
-        .filter(|reference| {
-            reference
-                .get("snapshot-id")
-                .and_then(serde_json::Value::as_i64)
-                .is_some_and(|snapshot_id| Some(snapshot_id) != current_snapshot_id)
-        })
-        .count();
-    let user_defined_ref_count = refs.keys().filter(|name| name.as_str() != "main").count();
-
-    Ok(TableRefsResponse {
-        table_bucket: bucket.to_string(),
-        namespace: namespace.public_name(),
-        table: table.to_string(),
-        current_metadata_location: entry.metadata_location,
-        current_snapshot_id,
-        protected_ref_count,
-        user_defined_ref_count,
-        refs,
+        let commit_request = crate::table_catalog::TableCommitRequest {
+            table_bucket: bucket.to_string(),
+            namespace: namespace.public_name(),
+            table: table.to_string(),
+            commit_id,
+            idempotency_key: None,
+            operation: "expire-snapshots".to_string(),
+            expected_version_token: current.version_token,
+            expected_metadata_location: current.metadata_location,
+            new_metadata_location: next_metadata_location,
+            requirements: Vec::new(),
+            writer: Some("rustfs-maintenance".to_string()),
+        };
+        let result =
+            publish_table_commit(store, metadata_backend, table_bucket_fence_required, commit_request, Some(graph)).await?;
+        report.expired_snapshot_ids = expired_snapshot_ids;
+        report.committed_metadata_location = Some(result.table.metadata_location);
+        Ok(report)
     })
 }
 
-async fn put_table_ref_response<S>(
-    store: &S,
-    metadata_backend: &(impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
-    ref_name: &str,
-    request: PutTableRefRequest,
-) -> S3Result<RestCommitTableResponse>
+fn table_refs_response<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
+) -> BoxFuture<'a, S3Result<TableRefsResponse>>
 where
-    S: crate::table_catalog::TableCatalogStore + crate::table_catalog::IcebergCatalogCommit + ?Sized,
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
 {
-    if !matches!(request.ref_type.as_str(), "branch" | "tag") {
-        return Err(s3_error!(InvalidRequest, "snapshot ref type must be branch or tag"));
-    }
-    let mut update = serde_json::json!({
-        "action": "set-snapshot-ref",
-        "ref-name": ref_name,
-        "type": request.ref_type,
-        "snapshot-id": request.snapshot_id
-    });
-    if let Some(value) = request.min_snapshots_to_keep {
-        update["min-snapshots-to-keep"] = serde_json::Value::from(value);
-    }
-    if let Some(value) = request.max_snapshot_age_ms {
-        update["max-snapshot-age-ms"] = serde_json::Value::from(value);
-    }
-    if let Some(value) = request.max_ref_age_ms {
-        update["max-ref-age-ms"] = serde_json::Value::from(value);
-    }
-    let mut requirements = Vec::new();
-    if let Some(expected_snapshot_id) = request.expected_snapshot_id {
-        requirements.push(serde_json::json!({
-            "type": "assert-ref-snapshot-id",
-            "ref": ref_name,
-            "snapshot-id": expected_snapshot_id
-        }));
-    }
-    standard_commit_table_response(
-        store,
-        metadata_backend,
-        bucket,
-        namespace,
-        table,
-        RestCommitTableRequest {
-            identifier: None,
-            commit_id: request.commit_id,
-            idempotency_key: request.idempotency_key,
-            operation: Some("set-snapshot-ref".to_string()),
-            expected_version_token: None,
-            expected_metadata_location: None,
-            new_metadata_location: None,
-            requirements,
-            updates: vec![update],
-            writer: request.writer.or_else(|| Some("rustfs-ref-api".to_string())),
-        },
-    )
-    .await
+    Box::pin(async move {
+        let Some(entry) = store
+            .load_table(bucket, &namespace.public_name(), table)
+            .await
+            .map_err(catalog_store_error)?
+        else {
+            return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
+        };
+        let metadata = read_persisted_table_metadata_for_entry(metadata_backend, &entry, &entry.metadata_location, true).await?;
+        let current_snapshot_id = metadata.get("current-snapshot-id").and_then(serde_json::Value::as_i64);
+        let refs = metadata
+            .get("refs")
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        let protected_ref_count = refs
+            .values()
+            .filter(|reference| {
+                reference
+                    .get("snapshot-id")
+                    .and_then(serde_json::Value::as_i64)
+                    .is_some_and(|snapshot_id| Some(snapshot_id) != current_snapshot_id)
+            })
+            .count();
+        let user_defined_ref_count = refs.keys().filter(|name| name.as_str() != "main").count();
+
+        Ok(TableRefsResponse {
+            table_bucket: bucket.to_string(),
+            namespace: namespace.public_name(),
+            table: table.to_string(),
+            current_metadata_location: entry.metadata_location,
+            current_snapshot_id,
+            protected_ref_count,
+            user_defined_ref_count,
+            refs,
+        })
+    })
 }
 
-async fn delete_table_ref_response<S>(
-    store: &S,
-    metadata_backend: &(impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
-    ref_name: &str,
-    request: DeleteTableRefRequest,
-) -> S3Result<RestCommitTableResponse>
+fn put_table_ref_response<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a (impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
+    ref_name: &'a str,
+    request: PutTableRefRequest,
+) -> BoxFuture<'a, S3Result<RestCommitTableResponse>>
 where
     S: crate::table_catalog::TableCatalogStore + crate::table_catalog::IcebergCatalogCommit + ?Sized,
 {
-    if ref_name == "main" {
-        return Err(s3_error!(InvalidRequest, "main snapshot ref cannot be deleted"));
-    }
-    let Some(entry) = store
-        .load_table(bucket, &namespace.public_name(), table)
+    Box::pin(async move {
+        if !matches!(request.ref_type.as_str(), "branch" | "tag") {
+            return Err(s3_error!(InvalidRequest, "snapshot ref type must be branch or tag"));
+        }
+        let mut update = serde_json::json!({
+            "action": "set-snapshot-ref",
+            "ref-name": ref_name,
+            "type": request.ref_type,
+            "snapshot-id": request.snapshot_id
+        });
+        if let Some(value) = request.min_snapshots_to_keep {
+            update["min-snapshots-to-keep"] = serde_json::Value::from(value);
+        }
+        if let Some(value) = request.max_snapshot_age_ms {
+            update["max-snapshot-age-ms"] = serde_json::Value::from(value);
+        }
+        if let Some(value) = request.max_ref_age_ms {
+            update["max-ref-age-ms"] = serde_json::Value::from(value);
+        }
+        let mut requirements = Vec::new();
+        if let Some(expected_snapshot_id) = request.expected_snapshot_id {
+            requirements.push(serde_json::json!({
+                "type": "assert-ref-snapshot-id",
+                "ref": ref_name,
+                "snapshot-id": expected_snapshot_id
+            }));
+        }
+        standard_commit_table_response(
+            store,
+            metadata_backend,
+            bucket,
+            namespace,
+            table,
+            RestCommitTableRequest {
+                identifier: None,
+                commit_id: request.commit_id,
+                idempotency_key: request.idempotency_key,
+                operation: Some("set-snapshot-ref".to_string()),
+                expected_version_token: None,
+                expected_metadata_location: None,
+                new_metadata_location: None,
+                requirements,
+                updates: vec![update],
+                writer: request.writer.or_else(|| Some("rustfs-ref-api".to_string())),
+            },
+        )
         .await
-        .map_err(catalog_store_error)?
-    else {
-        return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
-    };
-    let metadata = read_persisted_table_metadata_for_entry(metadata_backend, &entry, &entry.metadata_location, true).await?;
-    let reference = metadata
-        .get("refs")
-        .and_then(serde_json::Value::as_object)
-        .and_then(|refs| refs.get(ref_name));
-    if reference.is_some_and(snapshot_ref_has_explicit_retention) && !request.force {
-        return Err(s3_error!(InvalidRequest, "snapshot ref has retention policy; force is required"));
-    }
-    let mut requirements = Vec::new();
-    if let Some(expected_snapshot_id) = request.expected_snapshot_id {
-        requirements.push(serde_json::json!({
-            "type": "assert-ref-snapshot-id",
-            "ref": ref_name,
-            "snapshot-id": expected_snapshot_id
-        }));
-    }
-    standard_commit_table_response(
-        store,
-        metadata_backend,
-        bucket,
-        namespace,
-        table,
-        RestCommitTableRequest {
-            identifier: None,
-            commit_id: request.commit_id,
-            idempotency_key: request.idempotency_key,
-            operation: Some("remove-snapshot-ref".to_string()),
-            expected_version_token: None,
-            expected_metadata_location: None,
-            new_metadata_location: None,
-            requirements,
-            updates: vec![serde_json::json!({
-                "action": "remove-snapshot-ref",
-                "ref-name": ref_name
-            })],
-            writer: request.writer.or_else(|| Some("rustfs-ref-api".to_string())),
-        },
-    )
-    .await
+    })
+}
+
+fn delete_table_ref_response<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a (impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
+    ref_name: &'a str,
+    request: DeleteTableRefRequest,
+) -> BoxFuture<'a, S3Result<RestCommitTableResponse>>
+where
+    S: crate::table_catalog::TableCatalogStore + crate::table_catalog::IcebergCatalogCommit + ?Sized,
+{
+    Box::pin(async move {
+        if ref_name == "main" {
+            return Err(s3_error!(InvalidRequest, "main snapshot ref cannot be deleted"));
+        }
+        let Some(entry) = store
+            .load_table(bucket, &namespace.public_name(), table)
+            .await
+            .map_err(catalog_store_error)?
+        else {
+            return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
+        };
+        let metadata = read_persisted_table_metadata_for_entry(metadata_backend, &entry, &entry.metadata_location, true).await?;
+        let reference = metadata
+            .get("refs")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|refs| refs.get(ref_name));
+        if reference.is_some_and(snapshot_ref_has_explicit_retention) && !request.force {
+            return Err(s3_error!(InvalidRequest, "snapshot ref has retention policy; force is required"));
+        }
+        let mut requirements = Vec::new();
+        if let Some(expected_snapshot_id) = request.expected_snapshot_id {
+            requirements.push(serde_json::json!({
+                "type": "assert-ref-snapshot-id",
+                "ref": ref_name,
+                "snapshot-id": expected_snapshot_id
+            }));
+        }
+        standard_commit_table_response(
+            store,
+            metadata_backend,
+            bucket,
+            namespace,
+            table,
+            RestCommitTableRequest {
+                identifier: None,
+                commit_id: request.commit_id,
+                idempotency_key: request.idempotency_key,
+                operation: Some("remove-snapshot-ref".to_string()),
+                expected_version_token: None,
+                expected_metadata_location: None,
+                new_metadata_location: None,
+                requirements,
+                updates: vec![serde_json::json!({
+                    "action": "remove-snapshot-ref",
+                    "ref-name": ref_name
+                })],
+                writer: request.writer.or_else(|| Some("rustfs-ref-api".to_string())),
+            },
+        )
+        .await
+    })
 }
 
 fn snapshot_ref_has_explicit_retention(reference: &serde_json::Value) -> bool {
@@ -8616,20 +8853,22 @@ fn snapshot_ref_has_explicit_retention(reference: &serde_json::Value) -> bool {
         || reference.get("max-ref-age-ms").is_some()
 }
 
-async fn external_catalog_bridge_response<B>(
-    store: &crate::table_catalog::ObjectTableCatalogStore<B>,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
-) -> S3Result<ExternalCatalogBridgeResponse>
+fn external_catalog_bridge_response<'a, B>(
+    store: &'a crate::table_catalog::ObjectTableCatalogStore<B>,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
+) -> BoxFuture<'a, S3Result<ExternalCatalogBridgeResponse>>
 where
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
-    let bridge = store
-        .get_external_catalog_bridge(bucket, &namespace.public_name(), table)
-        .await
-        .map_err(catalog_store_error)?;
-    Ok(external_catalog_bridge_response_from_entry(bucket, namespace, table, bridge))
+    Box::pin(async move {
+        let bridge = store
+            .get_external_catalog_bridge(bucket, &namespace.public_name(), table)
+            .await
+            .map_err(catalog_store_error)?;
+        Ok(external_catalog_bridge_response_from_entry(bucket, namespace, table, bridge))
+    })
 }
 
 fn external_catalog_bridge_response_from_entry(
@@ -8657,16 +8896,18 @@ fn external_catalog_bridge_response_from_entry(
     }
 }
 
-async fn read_persisted_table_metadata_for_entry(
-    metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
-    entry: &crate::table_catalog::TableEntry,
-    metadata_location: &str,
+fn read_persisted_table_metadata_for_entry<'a>(
+    metadata_backend: &'a impl crate::table_catalog::TableCatalogObjectBackend,
+    entry: &'a crate::table_catalog::TableEntry,
+    metadata_location: &'a str,
     require_current_warehouse: bool,
-) -> S3Result<serde_json::Value> {
-    validate_persisted_table_metadata_location(entry, metadata_location)?;
-    let metadata = read_persisted_metadata_json(metadata_backend, &entry.table_bucket, metadata_location, "table").await?;
-    validate_persisted_table_metadata(entry, &metadata, require_current_warehouse)?;
-    Ok(metadata)
+) -> BoxFuture<'a, S3Result<serde_json::Value>> {
+    Box::pin(async move {
+        validate_persisted_table_metadata_location(entry, metadata_location)?;
+        let metadata = read_persisted_metadata_json(metadata_backend, &entry.table_bucket, metadata_location, "table").await?;
+        validate_persisted_table_metadata(entry, &metadata, require_current_warehouse)?;
+        Ok(metadata)
+    })
 }
 
 fn external_catalog_bridge_capabilities() -> Vec<ExternalCatalogBridgeCapability> {
@@ -8865,244 +9106,254 @@ fn external_catalog_bridge_entry_from_sync_request(
     })
 }
 
-async fn put_external_catalog_bridge_response<B>(
-    store: &crate::table_catalog::ObjectTableCatalogStore<B>,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
+fn put_external_catalog_bridge_response<'a, B>(
+    store: &'a crate::table_catalog::ObjectTableCatalogStore<B>,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
     request: ExternalCatalogBridgeRequest,
-) -> S3Result<ExternalCatalogBridgeResponse>
+) -> BoxFuture<'a, S3Result<ExternalCatalogBridgeResponse>>
 where
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
-    let entry = external_catalog_bridge_entry_from_request(bucket, namespace, table, request)?;
-    let entry = store.put_external_catalog_bridge(entry).await.map_err(catalog_store_error)?;
-    Ok(external_catalog_bridge_response_from_entry(bucket, namespace, table, Some(entry)))
+    Box::pin(async move {
+        let entry = external_catalog_bridge_entry_from_request(bucket, namespace, table, request)?;
+        let entry = store.put_external_catalog_bridge(entry).await.map_err(catalog_store_error)?;
+        Ok(external_catalog_bridge_response_from_entry(bucket, namespace, table, Some(entry)))
+    })
 }
 
-async fn sync_external_catalog_bridge_response<B, M>(
-    store: &crate::table_catalog::ObjectTableCatalogStore<B>,
-    metadata_backend: &M,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
+fn sync_external_catalog_bridge_response<'a, B, M>(
+    store: &'a crate::table_catalog::ObjectTableCatalogStore<B>,
+    metadata_backend: &'a M,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
     request: ExternalCatalogBridgeSyncRequest,
     table_bucket_enabled: bool,
-) -> S3Result<ExternalCatalogBridgeSyncResponse>
+) -> BoxFuture<'a, S3Result<ExternalCatalogBridgeSyncResponse>>
 where
     B: crate::table_catalog::TableCatalogObjectBackend,
     M: crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication,
 {
-    let mut request = request;
-    request.metadata_location = table_metadata_location_for_catalog(bucket, &request.metadata_location)?;
-    request.expected_metadata_location = request
-        .expected_metadata_location
-        .map(|metadata_location| table_metadata_location_for_catalog(bucket, &metadata_location))
-        .transpose()?;
-    ensure_table_bucket_entry(store, bucket, table_bucket_enabled).await?;
-    validate_external_catalog_metadata_location(namespace, table, &request.metadata_location)?;
-    let target_metadata = read_table_metadata_json(metadata_backend, bucket, &request.metadata_location).await?;
-    validate_metadata_table_location_in_bucket(bucket, &target_metadata)?;
-    let external_table_uuid = validate_external_catalog_metadata_uuid(request.external_table_uuid.as_deref(), &target_metadata)?;
-    let (action, table_response) = if let Some(current) = store
-        .load_table(bucket, &namespace.public_name(), table)
-        .await
-        .map_err(catalog_store_error)?
-    {
-        let expected_version_token = request
-            .expected_version_token
-            .clone()
-            .ok_or_else(|| s3_error!(InvalidRequest, "external catalog sync requires expected-version-token"))?;
-        let expected_metadata_location = request
+    Box::pin(async move {
+        let mut request = request;
+        request.metadata_location = table_metadata_location_for_catalog(bucket, &request.metadata_location)?;
+        request.expected_metadata_location = request
             .expected_metadata_location
-            .clone()
-            .ok_or_else(|| s3_error!(InvalidRequest, "external catalog sync requires expected-metadata-location"))?;
-        let current_metadata =
-            read_persisted_table_metadata_for_entry(metadata_backend, &current, &current.metadata_location, true).await?;
-        validate_metadata_matches_current_metadata(&current_metadata, &target_metadata)?;
-        let graph = validate_table_metadata_snapshot_graph_proof(
-            metadata_backend,
-            bucket,
-            &current,
-            Some(&current_metadata),
-            &target_metadata,
-        )
-        .await
-        .map_err(catalog_store_error)?;
-        let table_bucket_fence_required = table_warehouse_location_changes(&current, &target_metadata)?;
-        let result = publish_table_commit(
-            store,
-            metadata_backend,
-            table_bucket_fence_required,
-            crate::table_catalog::TableCommitRequest {
-                table_bucket: bucket.to_string(),
-                namespace: namespace.public_name(),
-                table: table.to_string(),
-                commit_id: request.commit_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string()),
-                idempotency_key: request.idempotency_key.clone(),
-                operation: EXTERNAL_CATALOG_SYNC_OPERATION.to_string(),
-                expected_version_token,
-                expected_metadata_location,
-                new_metadata_location: request.metadata_location.clone(),
-                requirements: Vec::new(),
-                writer: Some(EXTERNAL_CATALOG_SYNC_WRITER.to_string()),
-            },
-            Some(graph),
-        )
-        .await?;
-        (
-            EXTERNAL_CATALOG_ACTION_COMMITTED.to_string(),
-            load_table_response_from_entry(result.table, target_metadata),
-        )
-    } else {
-        if request.expected_version_token.is_some() || request.expected_metadata_location.is_some() {
-            return Err(s3_error!(
-                InvalidRequest,
-                "external catalog sync cannot use expected table state when registering a missing table"
-            ));
-        }
-        let mut entry = table_entry_from_import_request(
-            bucket,
-            namespace,
-            table,
-            CatalogImportRequest {
-                metadata_location: request.metadata_location.clone(),
-                properties: request.properties.clone(),
-            },
-        )?;
-        adopt_registered_metadata_identity(&mut entry, &target_metadata)?;
-        metadata_backend
-            .authorize_table_warehouse_location(bucket, &entry.warehouse_location)
-            .await
-            .map_err(catalog_store_error)?;
-        validate_table_metadata_snapshot_graph(metadata_backend, bucket, &entry, None, &target_metadata).await?;
-        store
-            .register_table_with_publication(entry.clone(), metadata_backend)
-            .await
-            .map_err(catalog_store_error)?;
-        (
-            EXTERNAL_CATALOG_ACTION_REGISTERED.to_string(),
-            load_table_response_from_entry(entry, target_metadata),
-        )
-    };
-
-    let bridge_entry = external_catalog_bridge_entry_from_sync_request(bucket, namespace, table, &request, external_table_uuid)?;
-    let bridge_entry = store
-        .put_external_catalog_bridge(bridge_entry)
-        .await
-        .map_err(catalog_store_error)?;
-    Ok(ExternalCatalogBridgeSyncResponse {
-        action,
-        table: table_response,
-        bridge: external_catalog_bridge_response_from_entry(bucket, namespace, table, Some(bridge_entry)),
-    })
-}
-
-async fn catalog_import_response<S, B>(
-    store: &S,
-    metadata_backend: &B,
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
-    request: CatalogImportRequest,
-    table_bucket_enabled: bool,
-) -> S3Result<RestLoadTableResponse>
-where
-    S: crate::table_catalog::TableCatalogStore + ?Sized,
-    B: crate::table_catalog::TableCatalogObjectBackend,
-{
-    let started = Instant::now();
-    let result = async {
+            .map(|metadata_location| table_metadata_location_for_catalog(bucket, &metadata_location))
+            .transpose()?;
         ensure_table_bucket_entry(store, bucket, table_bucket_enabled).await?;
-        let mut entry = table_entry_from_import_request(bucket, namespace, table, request)?;
-        let metadata = read_table_metadata_json(metadata_backend, bucket, &entry.metadata_location).await?;
-        validate_metadata_table_location_in_bucket(bucket, &metadata)?;
-        adopt_registered_metadata_identity(&mut entry, &metadata)?;
-        metadata_backend
-            .authorize_table_warehouse_location(bucket, &entry.warehouse_location)
-            .await
-            .map_err(catalog_store_error)?;
-        validate_table_metadata_snapshot_graph(metadata_backend, bucket, &entry, None, &metadata).await?;
-        if let Some(existing) = store
+        validate_external_catalog_metadata_location(namespace, table, &request.metadata_location)?;
+        let target_metadata = read_table_metadata_json(metadata_backend, bucket, &request.metadata_location).await?;
+        validate_metadata_table_location_in_bucket(bucket, &target_metadata)?;
+        let external_table_uuid =
+            validate_external_catalog_metadata_uuid(request.external_table_uuid.as_deref(), &target_metadata)?;
+        let (action, table_response) = if let Some(current) = store
             .load_table(bucket, &namespace.public_name(), table)
             .await
             .map_err(catalog_store_error)?
         {
-            if existing.table_uuid == entry.table_uuid
-                && existing.metadata_location == entry.metadata_location
-                && existing.warehouse_location == entry.warehouse_location
-            {
-                return Ok(load_table_response_from_entry(existing, metadata));
-            }
-            return Err(s3_error!(
-                PreconditionFailed,
-                "catalog import target already exists with different table identity or metadata pointer"
-            ));
-        }
-        store
-            .register_table_with_publication(entry.clone(), metadata_backend)
+            let expected_version_token = request
+                .expected_version_token
+                .clone()
+                .ok_or_else(|| s3_error!(InvalidRequest, "external catalog sync requires expected-version-token"))?;
+            let expected_metadata_location = request
+                .expected_metadata_location
+                .clone()
+                .ok_or_else(|| s3_error!(InvalidRequest, "external catalog sync requires expected-metadata-location"))?;
+            let current_metadata =
+                read_persisted_table_metadata_for_entry(metadata_backend, &current, &current.metadata_location, true).await?;
+            validate_metadata_matches_current_metadata(&current_metadata, &target_metadata)?;
+            let graph = validate_table_metadata_snapshot_graph_proof(
+                metadata_backend,
+                bucket,
+                &current,
+                Some(&current_metadata),
+                &target_metadata,
+            )
             .await
             .map_err(catalog_store_error)?;
-        Ok(load_table_response_from_entry(entry, metadata))
-    }
-    .await;
-    record_table_catalog_admin_operation_result("import", bucket, &namespace.public_name(), table, started, &result);
-    result
+            let table_bucket_fence_required = table_warehouse_location_changes(&current, &target_metadata)?;
+            let result = publish_table_commit(
+                store,
+                metadata_backend,
+                table_bucket_fence_required,
+                crate::table_catalog::TableCommitRequest {
+                    table_bucket: bucket.to_string(),
+                    namespace: namespace.public_name(),
+                    table: table.to_string(),
+                    commit_id: request.commit_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    idempotency_key: request.idempotency_key.clone(),
+                    operation: EXTERNAL_CATALOG_SYNC_OPERATION.to_string(),
+                    expected_version_token,
+                    expected_metadata_location,
+                    new_metadata_location: request.metadata_location.clone(),
+                    requirements: Vec::new(),
+                    writer: Some(EXTERNAL_CATALOG_SYNC_WRITER.to_string()),
+                },
+                Some(graph),
+            )
+            .await?;
+            (
+                EXTERNAL_CATALOG_ACTION_COMMITTED.to_string(),
+                load_table_response_from_entry(result.table, target_metadata),
+            )
+        } else {
+            if request.expected_version_token.is_some() || request.expected_metadata_location.is_some() {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "external catalog sync cannot use expected table state when registering a missing table"
+                ));
+            }
+            let mut entry = table_entry_from_import_request(
+                bucket,
+                namespace,
+                table,
+                CatalogImportRequest {
+                    metadata_location: request.metadata_location.clone(),
+                    properties: request.properties.clone(),
+                },
+            )?;
+            adopt_registered_metadata_identity(&mut entry, &target_metadata)?;
+            metadata_backend
+                .authorize_table_warehouse_location(bucket, &entry.warehouse_location)
+                .await
+                .map_err(catalog_store_error)?;
+            validate_table_metadata_snapshot_graph(metadata_backend, bucket, &entry, None, &target_metadata).await?;
+            store
+                .register_table_with_publication(entry.clone(), metadata_backend)
+                .await
+                .map_err(catalog_store_error)?;
+            (
+                EXTERNAL_CATALOG_ACTION_REGISTERED.to_string(),
+                load_table_response_from_entry(entry, target_metadata),
+            )
+        };
+
+        let bridge_entry =
+            external_catalog_bridge_entry_from_sync_request(bucket, namespace, table, &request, external_table_uuid)?;
+        let bridge_entry = store
+            .put_external_catalog_bridge(bridge_entry)
+            .await
+            .map_err(catalog_store_error)?;
+        Ok(ExternalCatalogBridgeSyncResponse {
+            action,
+            table: table_response,
+            bridge: external_catalog_bridge_response_from_entry(bucket, namespace, table, Some(bridge_entry)),
+        })
+    })
 }
 
-async fn rollback_table_response<S>(
-    store: &S,
-    metadata_backend: &(impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
-    bucket: &str,
-    namespace: &crate::table_catalog::Namespace,
-    table: &str,
+fn catalog_import_response<'a, S, B>(
+    store: &'a S,
+    metadata_backend: &'a B,
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
+    request: CatalogImportRequest,
+    table_bucket_enabled: bool,
+) -> BoxFuture<'a, S3Result<RestLoadTableResponse>>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+    B: crate::table_catalog::TableCatalogObjectBackend,
+{
+    Box::pin(async move {
+        let started = Instant::now();
+        let result = async {
+            ensure_table_bucket_entry(store, bucket, table_bucket_enabled).await?;
+            let mut entry = table_entry_from_import_request(bucket, namespace, table, request)?;
+            let metadata = read_table_metadata_json(metadata_backend, bucket, &entry.metadata_location).await?;
+            validate_metadata_table_location_in_bucket(bucket, &metadata)?;
+            adopt_registered_metadata_identity(&mut entry, &metadata)?;
+            metadata_backend
+                .authorize_table_warehouse_location(bucket, &entry.warehouse_location)
+                .await
+                .map_err(catalog_store_error)?;
+            validate_table_metadata_snapshot_graph(metadata_backend, bucket, &entry, None, &metadata).await?;
+            if let Some(existing) = store
+                .load_table(bucket, &namespace.public_name(), table)
+                .await
+                .map_err(catalog_store_error)?
+            {
+                if existing.table_uuid == entry.table_uuid
+                    && existing.metadata_location == entry.metadata_location
+                    && existing.warehouse_location == entry.warehouse_location
+                {
+                    return Ok(load_table_response_from_entry(existing, metadata));
+                }
+                return Err(s3_error!(
+                    PreconditionFailed,
+                    "catalog import target already exists with different table identity or metadata pointer"
+                ));
+            }
+            store
+                .register_table_with_publication(entry.clone(), metadata_backend)
+                .await
+                .map_err(catalog_store_error)?;
+            Ok(load_table_response_from_entry(entry, metadata))
+        }
+        .await;
+        record_table_catalog_admin_operation_result("import", bucket, &namespace.public_name(), table, started, &result);
+        result
+    })
+}
+
+fn rollback_table_response<'a, S>(
+    store: &'a S,
+    metadata_backend: &'a (impl crate::table_catalog::TableCatalogObjectBackend + IcebergGraphPublication),
+    bucket: &'a str,
+    namespace: &'a crate::table_catalog::Namespace,
+    table: &'a str,
     request: RollbackTableRequest,
-) -> S3Result<RestCommitTableResponse>
+) -> BoxFuture<'a, S3Result<RestCommitTableResponse>>
 where
     S: crate::table_catalog::TableCatalogStore + crate::table_catalog::IcebergCatalogCommit + ?Sized,
 {
-    let started = Instant::now();
-    let result = async {
-        let Some(current) = store
-            .load_table(bucket, &namespace.public_name(), table)
-            .await
-            .map_err(catalog_store_error)?
-        else {
-            return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
-        };
-        let metadata_location = table_metadata_location_for_catalog(bucket, &request.metadata_location)?;
-        if !crate::table_catalog::is_valid_table_metadata_location_for_entry(&current, &metadata_location) {
-            return Err(s3_error!(InvalidRequest, "metadata location must be inside the table metadata directory"));
+    Box::pin(async move {
+        let started = Instant::now();
+        let result = async {
+            let Some(current) = store
+                .load_table(bucket, &namespace.public_name(), table)
+                .await
+                .map_err(catalog_store_error)?
+            else {
+                return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
+            };
+            let metadata_location = table_metadata_location_for_catalog(bucket, &request.metadata_location)?;
+            if !crate::table_catalog::is_valid_table_metadata_location_for_entry(&current, &metadata_location) {
+                return Err(s3_error!(InvalidRequest, "metadata location must be inside the table metadata directory"));
+            }
+            let current_metadata =
+                read_persisted_table_metadata_for_entry(metadata_backend, &current, &current.metadata_location, true).await?;
+            let target_metadata = read_table_metadata_json(metadata_backend, bucket, &metadata_location).await?;
+            validate_metadata_table_location_in_bucket(bucket, &target_metadata)?;
+            validate_metadata_matches_current_metadata(&current_metadata, &target_metadata)?;
+            let graph = validate_table_metadata_snapshot_graph_proof(metadata_backend, bucket, &current, None, &target_metadata)
+                .await
+                .map_err(catalog_store_error)?;
+            let table_bucket_fence_required = table_warehouse_location_changes(&current, &target_metadata)?;
+            let commit_request = crate::table_catalog::TableCommitRequest {
+                table_bucket: bucket.to_string(),
+                namespace: namespace.public_name(),
+                table: table.to_string(),
+                commit_id: request.commit_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
+                idempotency_key: request.idempotency_key,
+                operation: "rollback".to_string(),
+                expected_version_token: request.version_token,
+                expected_metadata_location: current.metadata_location,
+                new_metadata_location: metadata_location,
+                requirements: Vec::new(),
+                writer: Some("rustfs-catalog-rollback-api".to_string()),
+            };
+            let result =
+                publish_table_commit(store, metadata_backend, table_bucket_fence_required, commit_request, Some(graph)).await?;
+            Ok(commit_table_response_from_result(result, target_metadata))
         }
-        let current_metadata =
-            read_persisted_table_metadata_for_entry(metadata_backend, &current, &current.metadata_location, true).await?;
-        let target_metadata = read_table_metadata_json(metadata_backend, bucket, &metadata_location).await?;
-        validate_metadata_table_location_in_bucket(bucket, &target_metadata)?;
-        validate_metadata_matches_current_metadata(&current_metadata, &target_metadata)?;
-        let graph = validate_table_metadata_snapshot_graph_proof(metadata_backend, bucket, &current, None, &target_metadata)
-            .await
-            .map_err(catalog_store_error)?;
-        let table_bucket_fence_required = table_warehouse_location_changes(&current, &target_metadata)?;
-        let commit_request = crate::table_catalog::TableCommitRequest {
-            table_bucket: bucket.to_string(),
-            namespace: namespace.public_name(),
-            table: table.to_string(),
-            commit_id: request.commit_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
-            idempotency_key: request.idempotency_key,
-            operation: "rollback".to_string(),
-            expected_version_token: request.version_token,
-            expected_metadata_location: current.metadata_location,
-            new_metadata_location: metadata_location,
-            requirements: Vec::new(),
-            writer: Some("rustfs-catalog-rollback-api".to_string()),
-        };
-        let result =
-            publish_table_commit(store, metadata_backend, table_bucket_fence_required, commit_request, Some(graph)).await?;
-        Ok(commit_table_response_from_result(result, target_metadata))
-    }
-    .await;
-    record_table_catalog_admin_operation_result("rollback", bucket, &namespace.public_name(), table, started, &result);
-    result
+        .await;
+        record_table_catalog_admin_operation_result("rollback", bucket, &namespace.public_name(), table, started, &result);
+        result
+    })
 }
 
 #[cfg(test)]

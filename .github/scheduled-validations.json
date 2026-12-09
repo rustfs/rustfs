@@ -790,6 +790,31 @@
       "origin": "baseline"
     },
     {
+      "workflow": ".github/workflows/console-e2e.yml",
+      "name": "Console E2E",
+      "roles": [
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [
+        "19 3 * * *"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 36,
+      "result_owner": "console-e2e.yml",
+      "disposition": "nightly black-box Playwright Console UI E2E suite (buckets, upload, IAM, KMS) on ubuntu-latest via docker-compose-simple.yml",
+      "failure_owner": "watchdog",
+      "origin": "added"
+    },
+    {
       "workflow": ".github/workflows/coverage.yml",
       "name": "coverage",
       "roles": [

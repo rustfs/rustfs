@@ -39,6 +39,7 @@ use crate::admin::utils::{
 };
 use crate::error::ApiError;
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
@@ -717,20 +718,30 @@ pub fn register_config_route(r: &mut S3Router<AdminOperation>) -> std::io::Resul
     Ok(())
 }
 
-async fn validate_config_admin_request(req: &AdminRequest) -> S3Result<Credentials> {
-    // Pre-check keeps this endpoint's historical missing-credentials message;
-    // the shared gate reports "get cred failed".
-    if req.credentials().is_none() {
-        return Err(s3_error!(InvalidRequest, "missing credentials"));
-    }
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ConfigUpdateAdminAction)]).await
+fn validate_config_admin_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<Credentials>> {
+    Box::pin(async move {
+        // Pre-check keeps this endpoint's historical missing-credentials message;
+        // the shared gate reports "get cred failed".
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "missing credentials"));
+        }
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ConfigUpdateAdminAction)]).await
+    })
 }
 
-async fn authorize_federation_change(req: &AdminRequest, before: &ServerConfig, after: &ServerConfig) -> S3Result<()> {
-    if before.0.get(IDENTITY_OPENID_SUB_SYS) != after.0.get(IDENTITY_OPENID_SUB_SYS) {
-        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ManageOpenIDConfigAdminAction)]).await?;
-    }
-    Ok(())
+fn authorize_federation_change<'a>(
+    req: &'a AdminRequest,
+    before: &ServerConfig,
+    after: &ServerConfig,
+) -> BoxFuture<'a, S3Result<()>> {
+    let needs_auth = before.0.get(IDENTITY_OPENID_SUB_SYS) != after.0.get(IDENTITY_OPENID_SUB_SYS);
+    Box::pin(async move {
+        if needs_auth {
+            authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ManageOpenIDConfigAdminAction)])
+                .await?;
+        }
+        Ok(())
+    })
 }
 
 fn header_value(content_type: &str) -> S3Result<HeaderValue> {
@@ -770,41 +781,49 @@ fn object_store() -> S3Result<std::sync::Arc<crate::admin::storage_api::runtime:
         .ok_or_else(|| s3_error!(InternalError, "server storage not initialized"))
 }
 
-async fn load_server_config_from_store() -> S3Result<ServerConfig> {
-    let store = object_store()?;
-    read_admin_config_without_migrate(store)
-        .await
-        .map_err(ApiError::from)
-        .map_err(Into::into)
+fn load_server_config_from_store() -> BoxFuture<'static, S3Result<ServerConfig>> {
+    Box::pin(async move {
+        let store = object_store()?;
+        read_admin_config_without_migrate(store)
+            .await
+            .map_err(ApiError::from)
+            .map_err(Into::into)
+    })
 }
 
-async fn load_active_server_config() -> S3Result<ServerConfig> {
-    if let Ok(config) = load_server_config_from_store().await {
-        return Ok(config);
-    }
+fn load_active_server_config() -> BoxFuture<'static, S3Result<ServerConfig>> {
+    Box::pin(async move {
+        if let Ok(config) = load_server_config_from_store().await {
+            return Ok(config);
+        }
 
-    let context = current_app_context();
-    current_server_config_for_context(context.as_deref())
-        .ok_or_else(|| s3_error!(InternalError, "server config is not initialized"))
+        let context = current_app_context();
+        current_server_config_for_context(context.as_deref())
+            .ok_or_else(|| s3_error!(InternalError, "server config is not initialized"))
+    })
 }
 
-async fn load_server_config_snapshot_from_store() -> S3Result<AdminServerConfigSnapshot> {
-    let store = object_store()?;
-    read_admin_server_config_snapshot(store)
-        .await
-        .map_err(ApiError::from)
-        .map_err(Into::into)
+fn load_server_config_snapshot_from_store() -> BoxFuture<'static, S3Result<AdminServerConfigSnapshot>> {
+    Box::pin(async move {
+        let store = object_store()?;
+        read_admin_server_config_snapshot(store)
+            .await
+            .map_err(ApiError::from)
+            .map_err(Into::into)
+    })
 }
 
-async fn save_server_config_to_store(
-    config: &ServerConfig,
-    snapshot: &AdminServerConfigSnapshot,
-) -> S3Result<AdminServerConfigSaveResult> {
-    let store = object_store()?;
-    save_admin_server_config_snapshot(store, config, snapshot)
-        .await
-        .map_err(ApiError::from)
-        .map_err(Into::into)
+fn save_server_config_to_store<'a>(
+    config: &'a ServerConfig,
+    snapshot: &'a AdminServerConfigSnapshot,
+) -> BoxFuture<'a, S3Result<AdminServerConfigSaveResult>> {
+    Box::pin(async move {
+        let store = object_store()?;
+        save_admin_server_config_snapshot(store, config, snapshot)
+            .await
+            .map_err(ApiError::from)
+            .map_err(Into::into)
+    })
 }
 
 fn history_object_name(restore_id: &str) -> String {
@@ -869,14 +888,16 @@ fn trim_history_entries(mut entries: Vec<ConfigHistoryEntry>, count: Option<usiz
     entries
 }
 
-async fn save_server_config_history(data: &[u8]) -> S3Result<String> {
-    let restore_id = Uuid::new_v4().to_string();
-    let store = object_store()?;
-    save_admin_config(store, &history_object_name(&restore_id), data.to_vec())
-        .await
-        .map_err(ApiError::from)
-        .map_err(S3Error::from)?;
-    Ok(restore_id)
+fn save_server_config_history(data: &[u8]) -> BoxFuture<'_, S3Result<String>> {
+    Box::pin(async move {
+        let restore_id = Uuid::new_v4().to_string();
+        let store = object_store()?;
+        save_admin_config(store, &history_object_name(&restore_id), data.to_vec())
+            .await
+            .map_err(ApiError::from)
+            .map_err(S3Error::from)?;
+        Ok(restore_id)
+    })
 }
 
 /// Encode the complete persisted state that existed immediately before a
@@ -1031,98 +1052,108 @@ fn validate_restore_rollback_generation(current: Option<Uuid>, committed: Option
     }
 }
 
-async fn save_server_config_history_snapshot(config: &ServerConfig) -> S3Result<String> {
-    let snapshot = encode_config_history_snapshot(config)?;
-    let sealed = seal_config_history_snapshot(&snapshot, &config_history_encryption_key()?)?;
-    save_server_config_history(&sealed).await
+fn save_server_config_history_snapshot(config: &ServerConfig) -> BoxFuture<'_, S3Result<String>> {
+    Box::pin(async move {
+        let snapshot = encode_config_history_snapshot(config)?;
+        let sealed = seal_config_history_snapshot(&snapshot, &config_history_encryption_key()?)?;
+        save_server_config_history(&sealed).await
+    })
 }
 
-async fn cleanup_config_history_snapshot(restore_id: &str) {
-    if let Err(err) = delete_server_config_history(restore_id).await {
-        warn!(
-            restore_id,
-            error = %err,
-            "Failed to remove config history snapshot"
-        );
-    }
+fn cleanup_config_history_snapshot(restore_id: &str) -> BoxFuture<'_, ()> {
+    Box::pin(async move {
+        if let Err(err) = delete_server_config_history(restore_id).await {
+            warn!(
+                restore_id,
+                error = %err,
+                "Failed to remove config history snapshot"
+            );
+        }
+    })
 }
 
-async fn read_server_config_history(restore_id: &str) -> S3Result<Vec<u8>> {
-    let store = object_store()?;
-    read_admin_config(store, &history_object_name(restore_id))
-        .await
-        .map_err(ApiError::from)
-        .map_err(Into::into)
-}
-
-async fn delete_server_config_history(restore_id: &str) -> S3Result<()> {
-    let store = object_store()?;
-    delete_admin_config(store, &history_object_name(restore_id))
-        .await
-        .map_err(ApiError::from)
-        .map_err(Into::into)
-}
-
-async fn list_server_config_history(with_data: bool, count: Option<usize>) -> S3Result<Vec<ConfigHistoryEntry>> {
-    let store = object_store()?;
-    let mut continuation_token = None;
-    let mut entries = Vec::new();
-
-    loop {
-        let page = store
-            .clone()
-            .list_objects_v2(
-                RUSTFS_META_BUCKET,
-                CONFIG_HISTORY_PREFIX,
-                continuation_token.clone(),
-                None,
-                1000,
-                false,
-                None,
-                false,
-            )
+fn read_server_config_history(restore_id: &str) -> BoxFuture<'_, S3Result<Vec<u8>>> {
+    Box::pin(async move {
+        let store = object_store()?;
+        read_admin_config(store, &history_object_name(restore_id))
             .await
             .map_err(ApiError::from)
-            .map_err(S3Error::from)?;
+            .map_err(Into::into)
+    })
+}
 
-        for object in page.objects {
-            if object.is_dir {
-                continue;
-            }
+fn delete_server_config_history(restore_id: &str) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        let store = object_store()?;
+        delete_admin_config(store, &history_object_name(restore_id))
+            .await
+            .map_err(ApiError::from)
+            .map_err(Into::into)
+    })
+}
 
-            let Some(restore_id) = history_restore_id_from_name(&object.name) else {
-                continue;
-            };
+fn list_server_config_history(with_data: bool, count: Option<usize>) -> BoxFuture<'static, S3Result<Vec<ConfigHistoryEntry>>> {
+    Box::pin(async move {
+        let store = object_store()?;
+        let mut continuation_token = None;
+        let mut entries = Vec::new();
 
-            entries.push(ConfigHistoryEntry {
-                restore_id,
-                create_time: object.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH),
-                data: None,
-                data_redacted: None,
-            });
-        }
-
-        if !page.is_truncated {
-            break;
-        }
-
-        continuation_token = page.next_continuation_token;
-        if continuation_token.is_none() {
-            break;
-        }
-    }
-
-    let mut entries = trim_history_entries(entries, count);
-    if with_data {
-        for entry in &mut entries {
-            let persisted = read_admin_config(store.clone(), &history_object_name(&entry.restore_id))
+        loop {
+            let page = store
+                .clone()
+                .list_objects_v2(
+                    RUSTFS_META_BUCKET,
+                    CONFIG_HISTORY_PREFIX,
+                    continuation_token.clone(),
+                    None,
+                    1000,
+                    false,
+                    None,
+                    false,
+                )
                 .await
                 .map_err(ApiError::from)
                 .map_err(S3Error::from)?;
-            entry.set_redacted_data(&persisted)?;
+
+            for object in page.objects {
+                if object.is_dir {
+                    continue;
+                }
+
+                let Some(restore_id) = history_restore_id_from_name(&object.name) else {
+                    continue;
+                };
+
+                entries.push(ConfigHistoryEntry {
+                    restore_id,
+                    create_time: object.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH),
+                    data: None,
+                    data_redacted: None,
+                });
+            }
+
+            if !page.is_truncated {
+                break;
+            }
+
+            continuation_token = page.next_continuation_token;
+            if continuation_token.is_none() {
+                break;
+            }
         }
-    }
-    Ok(entries)
+
+        let mut entries = trim_history_entries(entries, count);
+        if with_data {
+            for entry in &mut entries {
+                let persisted = read_admin_config(store.clone(), &history_object_name(&entry.restore_id))
+                    .await
+                    .map_err(ApiError::from)
+                    .map_err(S3Error::from)?;
+                entry.set_redacted_data(&persisted)?;
+            }
+        }
+        Ok(entries)
+    })
 }
 
 fn normalize_target(target: &str) -> String {
@@ -1874,14 +1905,19 @@ fn build_help_response(sub_system: Option<&str>, key: Option<&str>, env_only: bo
     })
 }
 
-async fn reject_lost_config_transaction<T>(snapshot: AdminServerConfigSnapshot, phase: &'static str) -> S3Result<T> {
-    drop(snapshot);
-    reload_runtime_config_snapshot().await?;
-    signal_config_snapshot_reload().await;
-    Err(s3_error!(
-        InternalError,
-        "server config transaction lock was lost {phase}; runtime state was reloaded from durable config"
-    ))
+fn reject_lost_config_transaction<'a, T: 'a>(
+    snapshot: AdminServerConfigSnapshot,
+    phase: &'static str,
+) -> BoxFuture<'a, S3Result<T>> {
+    Box::pin(async move {
+        drop(snapshot);
+        reload_runtime_config_snapshot().await?;
+        signal_config_snapshot_reload().await;
+        Err(s3_error!(
+            InternalError,
+            "server config transaction lock was lost {phase}; runtime state was reloaded from durable config"
+        ))
+    })
 }
 
 fn config_preflight_subsystems(sub_system: Option<&str>) -> Vec<&str> {
@@ -1901,11 +1937,13 @@ fn config_preflight_subsystems(sub_system: Option<&str>) -> Vec<&str> {
     sub_systems
 }
 
-async fn preflight_config_intent(sub_system: Option<&str>) -> S3Result<()> {
-    for sub_system in config_preflight_subsystems(sub_system) {
-        preflight_dynamic_config_reload(sub_system).await?;
-    }
-    Ok(())
+fn preflight_config_intent(sub_system: Option<&str>) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        for sub_system in config_preflight_subsystems(sub_system) {
+            preflight_dynamic_config_reload(sub_system).await?;
+        }
+        Ok(())
+    })
 }
 
 fn finish_config_reconciliation(errors: Vec<String>, persisted: bool) -> S3Result<()> {
@@ -1926,53 +1964,63 @@ fn finish_config_reconciliation(errors: Vec<String>, persisted: bool) -> S3Resul
     }
 }
 
-async fn reconcile_targeted_config(sub_system: Option<String>, persisted: bool, mut errors: Vec<String>) -> S3Result<bool> {
-    let config_applied = if let Some(sub_system) = sub_system.as_deref()
-        && is_dynamic_config_subsystem(sub_system)
-    {
-        let config_applied = match reload_dynamic_config_runtime_state(sub_system).await {
-            Ok(()) => true,
-            Err(_) => {
-                warn!(config_subsystem = sub_system, reason = "apply_failed", "Local config reload failed");
-                errors.push(format!("local {sub_system}"));
-                false
+fn reconcile_targeted_config(
+    sub_system: Option<String>,
+    persisted: bool,
+    errors: Vec<String>,
+) -> BoxFuture<'static, S3Result<bool>> {
+    Box::pin(async move {
+        let mut errors = errors;
+        let config_applied = if let Some(sub_system) = sub_system.as_deref()
+            && is_dynamic_config_subsystem(sub_system)
+        {
+            let config_applied = match reload_dynamic_config_runtime_state(sub_system).await {
+                Ok(()) => true,
+                Err(_) => {
+                    warn!(config_subsystem = sub_system, reason = "apply_failed", "Local config reload failed");
+                    errors.push(format!("local {sub_system}"));
+                    false
+                }
+            };
+            if let Err(err) = signal_dynamic_config_reload_checked(sub_system).await {
+                warn!(config_subsystem = sub_system, error = %err, "Peer config reload failed");
+                errors.push(format!("peer {sub_system}"));
             }
+            config_applied
+        } else {
+            if let Err(err) = signal_config_snapshot_reload_checked().await {
+                warn!(error = %err, "Peer config snapshot reload failed");
+                errors.push("peer config snapshot".to_string());
+            }
+            false
         };
-        if let Err(err) = signal_dynamic_config_reload_checked(sub_system).await {
-            warn!(config_subsystem = sub_system, error = %err, "Peer config reload failed");
-            errors.push(format!("peer {sub_system}"));
+
+        finish_config_reconciliation(errors, persisted)?;
+        Ok(config_applied)
+    })
+}
+
+fn reconcile_full_config(persisted: bool, errors: Vec<String>) -> BoxFuture<'static, S3Result<()>> {
+    Box::pin(async move {
+        let mut errors = errors;
+        if let Err(err) = reload_dynamic_config_runtime_state(NOTIFY_WEBHOOK_SUB_SYS).await {
+            warn!(error = %err, "Local notification config failed to converge from durable config");
+            errors.push("local notify".to_string());
         }
-        config_applied
-    } else {
+        if let Err(err) = signal_dynamic_config_reload_checked(STORAGE_CLASS_SUB_SYS).await {
+            warn!(error = %err, "Peer storage-class reload failed");
+            errors.push(format!("peer {STORAGE_CLASS_SUB_SYS}"));
+        }
+        if let Err(err) = signal_dynamic_config_reload_checked(NOTIFY_WEBHOOK_SUB_SYS).await {
+            warn!(error = %err, "Peer notification config reload failed");
+            errors.push("peer notify".to_string());
+        }
         if let Err(err) = signal_config_snapshot_reload_checked().await {
             warn!(error = %err, "Peer config snapshot reload failed");
             errors.push("peer config snapshot".to_string());
         }
-        false
-    };
-
-    finish_config_reconciliation(errors, persisted)?;
-    Ok(config_applied)
-}
-
-async fn reconcile_full_config(persisted: bool, mut errors: Vec<String>) -> S3Result<()> {
-    if let Err(err) = reload_dynamic_config_runtime_state(NOTIFY_WEBHOOK_SUB_SYS).await {
-        warn!(error = %err, "Local notification config failed to converge from durable config");
-        errors.push("local notify".to_string());
-    }
-    if let Err(err) = signal_dynamic_config_reload_checked(STORAGE_CLASS_SUB_SYS).await {
-        warn!(error = %err, "Peer storage-class reload failed");
-        errors.push(format!("peer {STORAGE_CLASS_SUB_SYS}"));
-    }
-    if let Err(err) = signal_dynamic_config_reload_checked(NOTIFY_WEBHOOK_SUB_SYS).await {
-        warn!(error = %err, "Peer notification config reload failed");
-        errors.push("peer notify".to_string());
-    }
-    if let Err(err) = signal_config_snapshot_reload_checked().await {
-        warn!(error = %err, "Peer config snapshot reload failed");
-        errors.push("peer config snapshot".to_string());
-    }
-    finish_config_reconciliation(errors, persisted)
+        finish_config_reconciliation(errors, persisted)
+    })
 }
 
 struct PersistedConfigTransaction {
@@ -1982,72 +2030,78 @@ struct PersistedConfigTransaction {
     committed_generation: Option<Uuid>,
 }
 
-async fn persist_server_config_transaction(
+fn persist_server_config_transaction(
     config: ServerConfig,
     snapshot: AdminServerConfigSnapshot,
-) -> S3Result<PersistedConfigTransaction> {
-    snapshot.ensure_lock_held().map_err(ApiError::from).map_err(S3Error::from)?;
-    let previous_config = snapshot.config.clone();
-    let history_restore_id = save_server_config_history_snapshot(&previous_config).await?;
-    if snapshot.is_lock_lost() {
-        cleanup_config_history_snapshot(&history_restore_id).await;
-        return reject_lost_config_transaction(snapshot, "before persistence").await;
-    }
-
-    let save_result = match save_server_config_to_store(&config, &snapshot).await {
-        Ok(result) => result,
-        Err(err) => {
+) -> BoxFuture<'static, S3Result<PersistedConfigTransaction>> {
+    Box::pin(async move {
+        snapshot.ensure_lock_held().map_err(ApiError::from).map_err(S3Error::from)?;
+        let previous_config = snapshot.config.clone();
+        let history_restore_id = save_server_config_history_snapshot(&previous_config).await?;
+        if snapshot.is_lock_lost() {
             cleanup_config_history_snapshot(&history_restore_id).await;
-            return Err(err);
+            return reject_lost_config_transaction(snapshot, "before persistence").await;
         }
-    };
-    let persisted = save_result.persisted();
-    let committed_generation = save_result.generation();
-    let history_restore_id = if persisted {
-        Some(history_restore_id)
-    } else {
-        cleanup_config_history_snapshot(&history_restore_id).await;
-        None
-    };
-    drop(snapshot);
-    Ok(PersistedConfigTransaction {
-        previous_config,
-        history_restore_id,
-        persisted,
-        committed_generation,
+
+        let save_result = match save_server_config_to_store(&config, &snapshot).await {
+            Ok(result) => result,
+            Err(err) => {
+                cleanup_config_history_snapshot(&history_restore_id).await;
+                return Err(err);
+            }
+        };
+        let persisted = save_result.persisted();
+        let committed_generation = save_result.generation();
+        let history_restore_id = if persisted {
+            Some(history_restore_id)
+        } else {
+            cleanup_config_history_snapshot(&history_restore_id).await;
+            None
+        };
+        drop(snapshot);
+        Ok(PersistedConfigTransaction {
+            previous_config,
+            history_restore_id,
+            persisted,
+            committed_generation,
+        })
     })
 }
 
-async fn reconcile_committed_config(sub_system: Option<String>, persisted: bool) -> S3Result<bool> {
-    let mut errors = Vec::new();
-    let publication_result = match sub_system.as_deref() {
-        Some(sub_system) => publish_latest_runtime_config_snapshot(sub_system).await,
-        None => reload_runtime_config_snapshot().await,
-    };
-    if let Err(err) = publication_result {
-        warn!(error = %err, "Failed to publish the latest durable server config");
-        errors.push("local config snapshot".to_string());
-    }
+fn reconcile_committed_config(sub_system: Option<String>, persisted: bool) -> BoxFuture<'static, S3Result<bool>> {
+    Box::pin(async move {
+        let mut errors = Vec::new();
+        let publication_result = match sub_system.as_deref() {
+            Some(sub_system) => publish_latest_runtime_config_snapshot(sub_system).await,
+            None => reload_runtime_config_snapshot().await,
+        };
+        if let Err(err) = publication_result {
+            warn!(error = %err, "Failed to publish the latest durable server config");
+            errors.push("local config snapshot".to_string());
+        }
 
-    if sub_system.is_none() {
-        reconcile_full_config(persisted, errors).await?;
-        return Ok(false);
-    }
+        if sub_system.is_none() {
+            reconcile_full_config(persisted, errors).await?;
+            return Ok(false);
+        }
 
-    reconcile_targeted_config(sub_system, persisted, errors).await
+        reconcile_targeted_config(sub_system, persisted, errors).await
+    })
 }
 
-async fn commit_server_config_transaction(
+fn commit_server_config_transaction(
     config: ServerConfig,
     snapshot: AdminServerConfigSnapshot,
     sub_system: Option<String>,
-) -> S3Result<bool> {
-    let transaction = persist_server_config_transaction(config, snapshot).await?;
-    let result = reconcile_committed_config(sub_system, transaction.persisted).await;
-    match (result, transaction.history_restore_id.as_deref()) {
-        (Err(err), Some(restore_id)) => Err(s3_error!(InternalError, "{}; recovery snapshot restoreId={}", err, restore_id)),
-        (result, _) => result,
-    }
+) -> BoxFuture<'static, S3Result<bool>> {
+    Box::pin(async move {
+        let transaction = persist_server_config_transaction(config, snapshot).await?;
+        let result = reconcile_committed_config(sub_system, transaction.persisted).await;
+        match (result, transaction.history_restore_id.as_deref()) {
+            (Err(err), Some(restore_id)) => Err(s3_error!(InternalError, "{}; recovery snapshot restoreId={}", err, restore_id)),
+            (result, _) => result,
+        }
+    })
 }
 
 pub struct GetConfigKVHandler {}

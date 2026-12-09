@@ -94,7 +94,7 @@ pub(crate) fn has_write_offset_bytes_header(headers: &http::HeaderMap) -> bool {
 /// The request facts the shared authorization core reads. Both edges feed the
 /// same policy evaluation without constructing another request type; the
 /// owned `RequestEnvelope` implements it in the app layer.
-pub(crate) trait AuthorizationRequest {
+pub(crate) trait AuthorizationRequest: Send + Sync {
     fn permission_probe_caller_authentication(&self) -> Option<crate::auth::facts::CallerAuthentication> {
         None
     }
@@ -169,6 +169,7 @@ pub(crate) trait AuthorizationRequest {
         true
     }
     fn audit_denial(&self, auditor: &DenialAuditor, action: &Action, reason: &'static str);
+    fn as_dyn_mut(&mut self) -> &mut dyn AuthorizationRequest;
 }
 
 /// Records the retain-until date a request asks to set, or clears it when the

@@ -632,6 +632,8 @@ pub enum AdminAction {
     GetMetricsAction,
     #[strum(serialize = "admin:ReplicationDiff")]
     ReplicationDiff,
+    #[strum(serialize = "admin:RepairReplicationMetadata")]
+    RepairReplicationMetadata,
     #[strum(serialize = "admin:GetReplicationMetrics")]
     GetReplicationMetricsAction,
     #[strum(serialize = "admin:ImportBucketMetadata")]
@@ -765,119 +767,120 @@ impl AdminAction {
         )
     }
 
-    // IsValid - checks if action is valid or not.
+    /// Whether the admin action is admitted for use in policy.
     pub fn is_valid(&self) -> bool {
-        matches!(
-            self,
+        // Require an explicit admission decision when adding an action.
+        match self {
             AdminAction::HealAdminAction
-                | AdminAction::DecommissionAdminAction
-                | AdminAction::RebalanceAdminAction
-                | AdminAction::StorageInfoAdminAction
-                | AdminAction::PrometheusAdminAction
-                | AdminAction::DataUsageInfoAdminAction
-                | AdminAction::ForceUnlockAdminAction
-                | AdminAction::TopLocksAdminAction
-                | AdminAction::ProfilingAdminAction
-                | AdminAction::TraceAdminAction
-                | AdminAction::ConsoleLogAdminAction
-                | AdminAction::ServerInfoAdminAction
-                | AdminAction::HealthInfoAdminAction
-                | AdminAction::LicenseInfoAdminAction
-                | AdminAction::BandwidthMonitorAction
-                | AdminAction::InspectDataAction
-                | AdminAction::ServerUpdateAdminAction
-                | AdminAction::ServiceRestartAdminAction
-                | AdminAction::ServiceStopAdminAction
-                | AdminAction::ServiceFreezeAdminAction
-                | AdminAction::ConfigUpdateAdminAction
-                | AdminAction::ManageOpenIDConfigAdminAction
-                | AdminAction::TLSCertificatePublishAdminAction
-                | AdminAction::TLSCertificateStatusAdminAction
-                | AdminAction::CreateUserAdminAction
-                | AdminAction::ChangeOwnPasswordAdminAction
-                | AdminAction::ManageOwnMFAAdminAction
-                | AdminAction::DeleteUserAdminAction
-                | AdminAction::ListUsersAdminAction
-                | AdminAction::EnableUserAdminAction
-                | AdminAction::DisableUserAdminAction
-                | AdminAction::GetUserAdminAction
-                | AdminAction::SiteReplicationAddAction
-                | AdminAction::SiteReplicationDisableAction
-                | AdminAction::SiteReplicationRemoveAction
-                | AdminAction::SiteReplicationResyncAction
-                | AdminAction::SiteReplicationInfoAction
-                | AdminAction::SiteReplicationOperationAction
-                | AdminAction::CreateServiceAccountAdminAction
-                | AdminAction::CreateServiceAccountForUserAdminAction
-                | AdminAction::UpdateServiceAccountAdminAction
-                | AdminAction::RemoveServiceAccountAdminAction
-                | AdminAction::ListServiceAccountsAdminAction
-                | AdminAction::ListTemporaryAccountsAdminAction
-                | AdminAction::AddUserToGroupAdminAction
-                | AdminAction::RemoveUserFromGroupAdminAction
-                | AdminAction::GetGroupAdminAction
-                | AdminAction::ListGroupsAdminAction
-                | AdminAction::EnableGroupAdminAction
-                | AdminAction::DisableGroupAdminAction
-                | AdminAction::CreatePolicyAdminAction
-                | AdminAction::DeletePolicyAdminAction
-                | AdminAction::GetPolicyAdminAction
-                | AdminAction::AttachPolicyAdminAction
-                | AdminAction::UpdatePolicyAssociationAction
-                | AdminAction::ListUserPoliciesAdminAction
-                | AdminAction::SetBucketQuotaAdminAction
-                | AdminAction::SetBucketTargetAction
-                | AdminAction::GetBucketTargetAction
-                | AdminAction::SetBucketOnDemandMigrationAction
-                | AdminAction::GetBucketOnDemandMigrationAction
-                | AdminAction::GetMetricsAction
-                | AdminAction::ReplicationDiff
-                | AdminAction::GetReplicationMetricsAction
-                | AdminAction::ImportBucketMetadataAction
-                | AdminAction::ExportBucketMetadataAction
-                | AdminAction::RecoverOrphanedBucketAction
-                | AdminAction::GetTableCatalogAction
-                | AdminAction::MigrateTableCatalogAction
-                | AdminAction::GetTableBucketAction
-                | AdminAction::SetTableBucketAction
-                | AdminAction::GetTableNamespaceAction
-                | AdminAction::SetTableNamespaceAction
-                | AdminAction::UpdateTableNamespacePropertiesAction
-                | AdminAction::DeleteTableNamespaceAction
-                | AdminAction::GetTableAction
-                | AdminAction::SetTableAction
-                | AdminAction::CreateTableAction
-                | AdminAction::ClaimTableLocationAction
-                | AdminAction::RegisterTableAction
-                | AdminAction::CommitTableAction
-                | AdminAction::DeleteTableAction
-                | AdminAction::GetTableLifecycleAction
-                | AdminAction::SetTableLifecycleAction
-                | AdminAction::GetTableCredentialsAction
-                | AdminAction::IssuePluginAttemptAction
-                | AdminAction::SubmitPluginJobAction
-                | AdminAction::GetPluginRunAction
-                | AdminAction::CancelPluginRunAction
-                | AdminAction::ListPluginRunsAction
-                | AdminAction::ReplayPluginRunAction
-                | AdminAction::GetPluginDelegationAction
-                | AdminAction::CreatePluginDelegationAction
-                | AdminAction::RevokePluginDelegationAction
-                | AdminAction::RunTableMaintenanceAction
-                | AdminAction::GetTableMetadataLocationAction
-                | AdminAction::SetTableMetadataLocationAction
-                | AdminAction::GetTableMetadataAction
-                | AdminAction::SetTableMetadataAction
-                | AdminAction::SetTierAction
-                | AdminAction::ListTierAction
-                | AdminAction::ExportIAMAction
-                | AdminAction::ImportIAMAction
-                | AdminAction::ListBatchJobsAction
-                | AdminAction::DescribeBatchJobAction
-                | AdminAction::StartBatchJobAction
-                | AdminAction::CancelBatchJobAction
-                | AdminAction::AllAdminActions
-        )
+            | AdminAction::DecommissionAdminAction
+            | AdminAction::RebalanceAdminAction
+            | AdminAction::StorageInfoAdminAction
+            | AdminAction::PrometheusAdminAction
+            | AdminAction::DataUsageInfoAdminAction
+            | AdminAction::ForceUnlockAdminAction
+            | AdminAction::TopLocksAdminAction
+            | AdminAction::ProfilingAdminAction
+            | AdminAction::TraceAdminAction
+            | AdminAction::ConsoleLogAdminAction
+            | AdminAction::ServerInfoAdminAction
+            | AdminAction::HealthInfoAdminAction
+            | AdminAction::LicenseInfoAdminAction
+            | AdminAction::BandwidthMonitorAction
+            | AdminAction::InspectDataAction
+            | AdminAction::ServerUpdateAdminAction
+            | AdminAction::ServiceRestartAdminAction
+            | AdminAction::ServiceStopAdminAction
+            | AdminAction::ServiceFreezeAdminAction
+            | AdminAction::ConfigUpdateAdminAction
+            | AdminAction::ManageOpenIDConfigAdminAction
+            | AdminAction::TLSCertificatePublishAdminAction
+            | AdminAction::TLSCertificateStatusAdminAction
+            | AdminAction::CreateUserAdminAction
+            | AdminAction::ChangeOwnPasswordAdminAction
+            | AdminAction::ManageOwnMFAAdminAction
+            | AdminAction::DeleteUserAdminAction
+            | AdminAction::ListUsersAdminAction
+            | AdminAction::EnableUserAdminAction
+            | AdminAction::DisableUserAdminAction
+            | AdminAction::GetUserAdminAction
+            | AdminAction::SiteReplicationAddAction
+            | AdminAction::SiteReplicationDisableAction
+            | AdminAction::SiteReplicationRemoveAction
+            | AdminAction::SiteReplicationResyncAction
+            | AdminAction::SiteReplicationInfoAction
+            | AdminAction::SiteReplicationOperationAction
+            | AdminAction::CreateServiceAccountAdminAction
+            | AdminAction::CreateServiceAccountForUserAdminAction
+            | AdminAction::UpdateServiceAccountAdminAction
+            | AdminAction::RemoveServiceAccountAdminAction
+            | AdminAction::ListServiceAccountsAdminAction
+            | AdminAction::ListTemporaryAccountsAdminAction
+            | AdminAction::AddUserToGroupAdminAction
+            | AdminAction::RemoveUserFromGroupAdminAction
+            | AdminAction::GetGroupAdminAction
+            | AdminAction::ListGroupsAdminAction
+            | AdminAction::EnableGroupAdminAction
+            | AdminAction::DisableGroupAdminAction
+            | AdminAction::CreatePolicyAdminAction
+            | AdminAction::DeletePolicyAdminAction
+            | AdminAction::GetPolicyAdminAction
+            | AdminAction::AttachPolicyAdminAction
+            | AdminAction::UpdatePolicyAssociationAction
+            | AdminAction::ListUserPoliciesAdminAction
+            | AdminAction::SetBucketQuotaAdminAction
+            | AdminAction::SetBucketTargetAction
+            | AdminAction::GetBucketTargetAction
+            | AdminAction::SetBucketOnDemandMigrationAction
+            | AdminAction::GetBucketOnDemandMigrationAction
+            | AdminAction::GetMetricsAction
+            | AdminAction::ReplicationDiff
+            | AdminAction::RepairReplicationMetadata
+            | AdminAction::GetReplicationMetricsAction
+            | AdminAction::ImportBucketMetadataAction
+            | AdminAction::ExportBucketMetadataAction
+            | AdminAction::RecoverOrphanedBucketAction
+            | AdminAction::GetTableCatalogAction
+            | AdminAction::MigrateTableCatalogAction
+            | AdminAction::GetTableBucketAction
+            | AdminAction::SetTableBucketAction
+            | AdminAction::GetTableNamespaceAction
+            | AdminAction::SetTableNamespaceAction
+            | AdminAction::UpdateTableNamespacePropertiesAction
+            | AdminAction::DeleteTableNamespaceAction
+            | AdminAction::GetTableAction
+            | AdminAction::SetTableAction
+            | AdminAction::CreateTableAction
+            | AdminAction::ClaimTableLocationAction
+            | AdminAction::RegisterTableAction
+            | AdminAction::CommitTableAction
+            | AdminAction::DeleteTableAction
+            | AdminAction::GetTableLifecycleAction
+            | AdminAction::SetTableLifecycleAction
+            | AdminAction::GetTableCredentialsAction
+            | AdminAction::IssuePluginAttemptAction
+            | AdminAction::SubmitPluginJobAction
+            | AdminAction::GetPluginRunAction
+            | AdminAction::CancelPluginRunAction
+            | AdminAction::ListPluginRunsAction
+            | AdminAction::ReplayPluginRunAction
+            | AdminAction::GetPluginDelegationAction
+            | AdminAction::CreatePluginDelegationAction
+            | AdminAction::RevokePluginDelegationAction
+            | AdminAction::RunTableMaintenanceAction
+            | AdminAction::GetTableMetadataLocationAction
+            | AdminAction::SetTableMetadataLocationAction
+            | AdminAction::GetTableMetadataAction
+            | AdminAction::SetTableMetadataAction
+            | AdminAction::SetTierAction
+            | AdminAction::ListTierAction
+            | AdminAction::ExportIAMAction
+            | AdminAction::ImportIAMAction
+            | AdminAction::ListBatchJobsAction
+            | AdminAction::DescribeBatchJobAction
+            | AdminAction::StartBatchJobAction
+            | AdminAction::CancelBatchJobAction
+            | AdminAction::AllAdminActions => true,
+        }
     }
 }
 
@@ -1094,6 +1097,18 @@ mod tests {
     #[test]
     fn test_get_replication_metrics_admin_action_is_valid() {
         assert!(AdminAction::GetReplicationMetricsAction.is_valid());
+    }
+
+    #[test]
+    fn repair_replication_metadata_is_a_valid_admin_action() {
+        let name = "admin:RepairReplicationMetadata";
+        let repair = Action::try_from(name).expect("parse replica repair action");
+        assert!(matches!(
+            repair,
+            Action::AdminAction(action @ AdminAction::RepairReplicationMetadata) if action.is_valid()
+        ));
+        assert_eq!(serde_json::to_string(&repair).expect("serialize repair action"), format!("\"{name}\""));
+        assert!(!Action::AdminAction(AdminAction::ReplicationDiff).is_match(&repair));
     }
 
     #[test]

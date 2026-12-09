@@ -1327,6 +1327,7 @@ pub struct HealManager {
     state: Arc<RwLock<HealState>>,
     /// Active heal tasks
     active_heals: Arc<Mutex<HashMap<String, Arc<HealTask>>>>,
+    quorum_cooldowns: Arc<scheduler::QuorumCooldowns>,
     /// Heal queue (priority-based)
     heal_queue: Arc<Mutex<PriorityHealQueue>>,
     /// Recently completed heal statuses retained for status queries. Values
@@ -2042,6 +2043,7 @@ impl HealManager {
             config: Arc::new(RwLock::new(config)),
             state: Arc::new(RwLock::new(HealState::default())),
             active_heals: Arc::new(Mutex::new(HashMap::new())),
+            quorum_cooldowns: Arc::default(),
             heal_queue: Arc::new(Mutex::new(PriorityHealQueue::new())),
             completed_heals: Arc::new(Mutex::new(HashMap::new())),
             displaced_terminals: Arc::new(StdMutex::new(HashMap::new())),

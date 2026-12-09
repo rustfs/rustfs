@@ -19,6 +19,7 @@ use crate::app::RequestEnvelope;
 use crate::app::dto_values::stored_etag;
 use crate::app::object::quota_accounting_object_size;
 use crate::app::storage_api::multipart_usecase::{EC_BLOCK_SIZE_RESPONSE_HEADER, StorageObjectInfo};
+use futures::FutureExt as _;
 use http::HeaderValue;
 use http::StatusCode;
 use rustfs_gateway_types::dto::{
@@ -30,47 +31,25 @@ use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::http::headers::{SSEC_ALGORITHM_HEADER, SSEC_KEY_MD5_HEADER};
 
 fn validate_complete_multipart_parts(parts: &[CompletePart]) -> S3Result<()> {
-    if let Some(part) = parts
-        .iter()
-        .find(|part| !(1..=MAX_MULTIPART_PART_NUMBER as usize).contains(&part.part_num))
-    {
+    if parts.iter().any(|part| part.part_num == 0) {
+        return Err(S3Error::with_message(S3ErrorCode::InvalidArgument, "PartNumber must be >= 1".to_string()));
+    }
+
+    if parts.iter().any(|part| part.part_num > MAX_MULTIPART_PART_NUMBER as usize) {
         return Err(S3Error::with_message(
             S3ErrorCode::InvalidPart,
-            format!("Part number {} must be between 1 and {MAX_MULTIPART_PART_NUMBER}", part.part_num),
+            "One or more of the specified parts could not be found.  The part may not have been uploaded, or the specified entity tag may not match the part's entity tag.".to_string(),
         ));
     }
 
     if parts.windows(2).any(|window| window[0].part_num >= window[1].part_num) {
-        return Err(s3_error!(InvalidPartOrder, "Part numbers must be strictly increasing"));
+        return Err(S3Error::with_message(
+            S3ErrorCode::InvalidPartOrder,
+            "The list of parts was not in ascending order. Parts must be ordered by part number.".to_string(),
+        ));
     }
 
     Ok(())
-}
-
-fn normalize_complete_multipart_parts(parts: Vec<CompletePart>) -> S3Result<Vec<CompletePart>> {
-    // Fast path: when all part numbers are valid and strictly increasing,
-    // there are no duplicates and no out-of-order entries.
-    if parts
-        .iter()
-        .all(|part| (1..=MAX_MULTIPART_PART_NUMBER as usize).contains(&part.part_num))
-        && parts.windows(2).all(|window| window[0].part_num < window[1].part_num)
-    {
-        return Ok(parts);
-    }
-
-    // For duplicate part numbers, keep the last occurrence from the request.
-    // This matches retry/resend semantics where later uploads override earlier ones.
-    let mut seen = HashSet::with_capacity(parts.len());
-    let mut deduped_reversed = Vec::with_capacity(parts.len());
-    for part in parts.into_iter().rev() {
-        if seen.insert(part.part_num) {
-            deduped_reversed.push(part);
-        }
-    }
-    deduped_reversed.reverse();
-
-    validate_complete_multipart_parts(&deduped_reversed)?;
-    Ok(deduped_reversed)
 }
 
 /// A part as storage completes it: a number outside `usize` is part `0`, which the range check
@@ -232,68 +211,91 @@ impl DefaultMultipartUsecase {
     /// # Errors
     ///
     /// Returns the S3 error from request, encryption, quota, object-lock, or storage checks when completion is rejected.
-    #[instrument(level = "debug", skip(self, envelope, input))]
-    #[hotpath::measure(impl_type = "MultipartUsecase")]
-    pub async fn execute_complete_multipart_upload(
-        &self,
+    pub fn execute_complete_multipart_upload<'a>(
+        &'a self,
         envelope: RequestEnvelope,
         input: CompleteMultipartUploadInput,
-    ) -> S3Result<CompleteMultipartUploadOutput> {
-        let mut input = input;
-        let multipart_upload = Some(std::mem::take(&mut input.multipart_upload));
-        self.execute_complete_multipart_upload_parts(envelope, input, multipart_upload)
-            .await
+    ) -> futures::future::BoxFuture<'a, S3Result<CompleteMultipartUploadOutput>> {
+        #[hotpath::measure(impl_type = "MultipartUsecase")]
+        async fn execute_complete_multipart_upload(
+            usecase: &DefaultMultipartUsecase,
+            envelope: RequestEnvelope,
+            mut input: CompleteMultipartUploadInput,
+        ) -> S3Result<CompleteMultipartUploadOutput> {
+            let multipart_upload = Some(std::mem::take(&mut input.multipart_upload));
+            usecase
+                .execute_complete_multipart_upload_parts(envelope, input, multipart_upload)
+                .await
+        }
+
+        tracing::Instrument::instrument(
+            async move { execute_complete_multipart_upload(self, envelope, input).await },
+            tracing::debug_span!("execute_complete_multipart_upload"),
+        )
+        .boxed()
     }
 
-    pub(crate) async fn execute_complete_multipart_upload_parts(
+    pub(crate) fn execute_complete_multipart_upload_parts(
         &self,
         envelope: RequestEnvelope,
         input: CompleteMultipartUploadInput,
         multipart_upload: Option<rustfs_gateway_types::dto::CompletedMultipartUpload>,
-    ) -> S3Result<CompleteMultipartUploadOutput> {
-        self.complete_multipart_with_origin(envelope, input, multipart_upload, MultipartOrigin::Request)
-            .await
-            .map(|(output, _)| output)
+    ) -> futures::future::BoxFuture<'static, S3Result<CompleteMultipartUploadOutput>> {
+        let owner = self.clone();
+        async move {
+            owner
+                .complete_multipart_with_origin(envelope, input, multipart_upload, MultipartOrigin::Request)
+                .await
+                .map(|(output, _)| output)
+        }
+        .boxed()
     }
 
-    pub(crate) async fn complete_multipart_with_origin(
+    pub(crate) fn complete_multipart_with_origin(
         &self,
         envelope: RequestEnvelope,
         input: CompleteMultipartUploadInput,
         multipart_upload: Option<rustfs_gateway_types::dto::CompletedMultipartUpload>,
         origin: MultipartOrigin,
-    ) -> S3Result<(CompleteMultipartUploadOutput, StorageObjectInfo)> {
+    ) -> futures::future::BoxFuture<'static, S3Result<(CompleteMultipartUploadOutput, StorageObjectInfo)>> {
         let owner = self.clone();
-        run_owned_mutation(async move {
-            let complete_stage_guard = rustfs_io_metrics::record_foreground_write_admitted(
-                rustfs_io_metrics::ForegroundWriteOp::CompleteMultipartUpload,
-            );
-            match Box::pin(owner.execute_complete_multipart_upload_owned(envelope, input, multipart_upload, origin)).await {
-                Ok((output, obj_info)) => {
-                    let committed_bytes = if obj_info.multipart_completion_replayed {
-                        0
-                    } else {
-                        u64::try_from(obj_info.get_actual_size().unwrap_or(obj_info.size).max(0)).unwrap_or(0)
-                    };
-                    complete_stage_guard.complete_ok(committed_bytes);
-                    Ok((output, obj_info))
+        async move {
+            run_owned_mutation(async move {
+                let complete_stage_guard = rustfs_io_metrics::record_foreground_write_admitted(
+                    rustfs_io_metrics::ForegroundWriteOp::CompleteMultipartUpload,
+                );
+                match owner
+                    .execute_complete_multipart_upload_owned(envelope, input, multipart_upload, origin)
+                    .await
+                {
+                    Ok((output, obj_info)) => {
+                        let committed_bytes = if obj_info.multipart_completion_replayed {
+                            0
+                        } else {
+                            u64::try_from(obj_info.get_actual_size().unwrap_or(obj_info.size).max(0)).unwrap_or(0)
+                        };
+                        complete_stage_guard.complete_ok(committed_bytes);
+                        Ok((output, obj_info))
+                    }
+                    Err(err) => {
+                        complete_stage_guard.fail(crate::error::classify_post_admission_write_failure(&err));
+                        Err(err)
+                    }
                 }
-                Err(err) => {
-                    complete_stage_guard.fail(crate::error::classify_post_admission_write_failure(&err));
-                    Err(err)
-                }
-            }
-        })
-        .await
+            })
+            .await
+        }
+        .boxed()
     }
 
-    async fn execute_complete_multipart_upload_owned(
+    fn execute_complete_multipart_upload_owned(
         &self,
         envelope: RequestEnvelope,
         input: CompleteMultipartUploadInput,
         multipart_upload: Option<rustfs_gateway_types::dto::CompletedMultipartUpload>,
         mut origin: MultipartOrigin,
-    ) -> S3Result<(CompleteMultipartUploadOutput, StorageObjectInfo)> {
+    ) -> futures::future::BoxFuture<'_, S3Result<(CompleteMultipartUploadOutput, StorageObjectInfo)>> {
+        async move {
         static MANAGED_COMPLETE_HEADERS: std::sync::LazyLock<HeaderMap> = std::sync::LazyLock::new(|| {
             let mut h = HeaderMap::with_capacity(1);
             h.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
@@ -358,7 +360,7 @@ impl DefaultMultipartUsecase {
                 return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
             };
 
-            match Box::pin(store.get_object_info(&bucket, &key, &ObjectOptions::default())).await {
+            match store.get_object_info(&bucket, &key, &ObjectOptions::default()).boxed().await {
                 Ok(info) => {
                     if info.delete_marker {
                         if if_match.is_some() {
@@ -391,8 +393,8 @@ impl DefaultMultipartUsecase {
         let Some(multipart_upload) = multipart_upload else { return Err(s3_error!(InvalidPart)) };
         if multipart_upload.parts.is_empty() {
             return Err(S3Error::with_message(
-                S3ErrorCode::InvalidRequest,
-                "You must specify at least one part".to_string(),
+                S3ErrorCode::MalformedXML,
+                "The XML you provided was not well-formed or did not validate against our published schema".to_string(),
             ));
         }
 
@@ -415,9 +417,9 @@ impl DefaultMultipartUsecase {
         let capacity_scope_token = Uuid::new_v4();
         opts.capacity_scope_token = Some(capacity_scope_token);
 
-        let uploaded_parts_vec = multipart_upload.parts.into_iter().map(complete_part).collect::<Vec<_>>();
+        let uploaded_parts = multipart_upload.parts.into_iter().map(complete_part).collect::<Vec<_>>();
 
-        let uploaded_parts = normalize_complete_multipart_parts(uploaded_parts_vec)?;
+        validate_complete_multipart_parts(&uploaded_parts)?;
 
         if has_complete_multipart_object_lock_headers(headers) {
             return Err(S3Error::with_message(
@@ -510,7 +512,7 @@ impl DefaultMultipartUsecase {
         let object_lock_config_state = if origin.is_managed() {
             metadata_sys::ObjectLockConfigState::ConfirmedAbsent
         } else {
-            Box::pin(load_bucket_object_lock_config_state(&bucket)).await?
+            load_bucket_object_lock_config_state(&bucket).boxed().await?
         };
         let prelookup_required = quota_enabled
             || (!super::super::object::shared::put_like_write_creates_new_version(&opts)
@@ -522,7 +524,7 @@ impl DefaultMultipartUsecase {
                 internal_object_info_lookup_opts(get_opts(&bucket, &key, None, None, headers).await.map_err(ApiError::from)?)
             };
             origin.apply_bucket_guard(&envelope, &bucket, &mut current_opts)?;
-            match Box::pin(store.get_object_info(&bucket, &key, &current_opts)).await {
+            match store.get_object_info(&bucket, &key, &current_opts).boxed().await {
                 Ok(existing_obj_info) => {
                     validate_existing_object_lock_for_write(&object_lock_config_state, &existing_obj_info, &current_opts)?;
                     Some(Some(if quota_enabled {
@@ -555,14 +557,15 @@ impl DefaultMultipartUsecase {
         // is already gone must not re-evaluate or rewrite that decision.
         let completion_replication_decision =
             if let Some(user_defined) = upload_user_defined.as_ref().filter(|_| !origin.is_managed()) {
-                let completion_replication_decision = Box::pin(must_replicate_object(
+                let completion_replication_decision = must_replicate_object(
                     &bucket,
                     &key,
                     user_defined,
                     "".to_string(),
                     opts.delete_marker_replication_status(),
                     opts.replication_request,
-                ))
+                )
+                .boxed()
                 .await;
                 let mut completion_replication_metadata = HashMap::new();
                 if completion_replication_decision.replicate_any() {
@@ -600,12 +603,10 @@ impl DefaultMultipartUsecase {
             Box::pin(async move {
                 let _origin = origin;
                 let _table_data_plane_publication_guards = table_data_plane_publication_guards;
-                let obj_info =
-                    Box::pin(
-                        store
-                            .clone()
-                            .complete_multipart_upload(&bucket, &key, &upload_id, uploaded_parts, &opts),
-                    )
+                let obj_info = store
+                    .clone()
+                    .complete_multipart_upload(&bucket, &key, &upload_id, uploaded_parts, &opts)
+                    .boxed()
                     .await
                     .map_err(map_get_object_reader_error)?;
                 let _ = invalidate_object_data_cache_after_complete_multipart_success(&cache_adapter, &bucket, &key).await;
@@ -640,13 +641,9 @@ impl DefaultMultipartUsecase {
                         && decision.replicate_any()
                     {
                         warn!("need multipart replication");
-                        Box::pin(schedule_object_replication(
-                            obj_info.clone(),
-                            store,
-                            decision,
-                            opts.expected_bucket_incarnation_id,
-                        ))
-                        .await;
+                        schedule_object_replication(obj_info.clone(), store, decision, opts.expected_bucket_incarnation_id)
+                            .boxed()
+                            .await;
                     }
 
                     rustfs_scanner::record_dirty_usage_object_from_producer(
@@ -821,6 +818,8 @@ impl DefaultMultipartUsecase {
         let result = Ok(output);
         let _ = helper.complete_owned(&result, StatusCode::OK, &answer_headers);
         result.map(|output| (output, obj_info))
+        }
+        .boxed()
     }
 }
 
@@ -1056,7 +1055,11 @@ mod tests {
         let err = Box::pin(make_usecase().execute_complete_multipart_upload(owned_envelope(Method::POST), input))
             .await
             .expect_err("empty part list");
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(err.code(), &S3ErrorCode::MalformedXML);
+        assert_eq!(
+            err.message(),
+            Some("The XML you provided was not well-formed or did not validate against our published schema")
+        );
     }
 
     #[tokio::test]
@@ -2102,12 +2105,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_complete_multipart_upload_allows_duplicate_part_numbers_by_using_last_occurrence() {
+    async fn execute_complete_multipart_upload_rejects_duplicate_part_numbers() {
         let input = completion_input("bucket", "object", "upload-id", vec![completion_part(1, None), completion_part(1, None)]);
         let err = Box::pin(make_usecase().execute_complete_multipart_upload(owned_envelope(Method::POST), input))
             .await
             .expect_err("request rejected");
-        assert_ne!(err.code(), &S3ErrorCode::InvalidPartOrder);
+        assert_eq!(err.code(), &S3ErrorCode::InvalidPartOrder);
+        assert_eq!(
+            err.message(),
+            Some("The list of parts was not in ascending order. Parts must be ordered by part number.")
+        );
     }
 
     #[tokio::test]
@@ -2117,48 +2124,40 @@ mod tests {
             .await
             .expect_err("request rejected");
         assert_eq!(err.code(), &S3ErrorCode::InvalidPartOrder);
+        assert_eq!(
+            err.message(),
+            Some("The list of parts was not in ascending order. Parts must be ordered by part number.")
+        );
     }
 
     #[test]
-    fn validate_complete_multipart_parts_enforces_part_number_range() {
+    fn validate_complete_multipart_parts_matches_aws_part_number_bounds() {
         let result: rustfs_s3_types::S3Result<()> = validate_complete_multipart_parts(&[CompletePart {
             part_num: MAX_MULTIPART_PART_NUMBER as usize,
             ..Default::default()
         }]);
         result.expect("part number 10000 must remain valid");
 
-        for part_num in [0, MAX_MULTIPART_PART_NUMBER as usize + 1] {
-            let err = validate_complete_multipart_parts(&[CompletePart {
-                part_num,
-                ..Default::default()
-            }])
-            .expect_err("out-of-range complete part number must be rejected");
-            assert_eq!(err.code(), &S3ErrorCode::InvalidPart);
-            let expected = format!("Part number {part_num} must be between 1 and {MAX_MULTIPART_PART_NUMBER}");
-            assert_eq!(err.message(), Some(expected.as_str()));
-        }
-    }
+        let err = validate_complete_multipart_parts(&[CompletePart {
+            part_num: 0,
+            ..Default::default()
+        }])
+        .expect_err("part number zero must be rejected");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+        assert_eq!(err.message(), Some("PartNumber must be >= 1"));
 
-    #[test]
-    fn normalize_complete_multipart_parts_keeps_last_duplicate_part() {
-        let input = vec![
-            CompletePart {
-                part_num: 1,
-                etag: Some("old".to_string()),
-                ..Default::default()
-            },
-            CompletePart {
-                part_num: 1,
-                etag: Some("new".to_string()),
-                ..Default::default()
-            },
-        ];
-
-        let result: rustfs_s3_types::S3Result<Vec<CompletePart>> = normalize_complete_multipart_parts(input);
-        let normalized = result.expect("normalization should succeed");
-        assert_eq!(normalized.len(), 1);
-        assert_eq!(normalized[0].part_num, 1);
-        assert_eq!(normalized[0].etag.as_deref(), Some("new"));
+        let err = validate_complete_multipart_parts(&[CompletePart {
+            part_num: MAX_MULTIPART_PART_NUMBER as usize + 1,
+            ..Default::default()
+        }])
+        .expect_err("a part above the upload range must be rejected");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidPart);
+        assert_eq!(
+            err.message(),
+            Some(
+                "One or more of the specified parts could not be found.  The part may not have been uploaded, or the specified entity tag may not match the part's entity tag."
+            )
+        );
     }
 
     #[tokio::test]
