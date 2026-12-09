@@ -243,7 +243,7 @@ Startup replay materializes the existing recovery format before the drive serves
 
 A later mutation of a key whose delete still depends on the log persists the legacy state and appends `HANDOVER`. Volume deletion drains the bucket’s pending log records under the volume mutation guard. A failed key handover aborts the process so restart can replay. The checkpointer removes retired segments oldest first after `syncfs` makes their namespace state durable. Each segment removal is synchronized before deleting its successor. When log admission is saturated, new deletes use the existing barriers and admitted transactions can still finish.
 
-`RUSTFS_DELETE_LOG_SEGMENT_MIB` supports 1–64 MiB and defaults to 64 MiB. `RUSTFS_DELETE_LOG_GROUP_WAIT_MICROS` defaults to 0. Replay runs regardless of the feature setting. Drain the log by restarting with the writer disabled before downgrading to a binary without delete-log support. The drive refuses unrecognized segment versions. Drain experimental format 1 logs with the binary that wrote them before upgrading to format 2.
+`RUSTFS_DELETE_LOG_SEGMENT_MIB` supports 1–64 MiB and defaults to 64 MiB. `RUSTFS_DELETE_LOG_GROUP_WAIT_MICROS` defaults to 0. Replay runs regardless of the feature setting. Drain the log by restarting with the writer disabled before downgrading to a binary without delete-log support. The drive refuses unrecognized segment versions. Format 3 initializes both extent slots before publishing a segment. Drain experimental format 1 or 2 logs with the binary that wrote them before upgrading.
 
 ## Batch preparation and settlement deadlines
 

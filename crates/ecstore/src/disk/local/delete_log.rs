@@ -68,7 +68,7 @@ const SEGMENT_PREFIX: &str = "seg-";
 const SEGMENT_TMP_SUFFIX: &str = ".tmp";
 const REPLAY_STAGE_PREFIX: &str = "replay-";
 const SEGMENT_MAGIC: &[u8; 8] = b"RFSDLOG\0";
-pub(super) const FORMAT_VERSION: u32 = 2;
+pub(super) const FORMAT_VERSION: u32 = 3;
 const EXTENT_SLOT_SIZE: usize = 4096;
 const EXTENT_OFFSETS: [usize; 2] = [EXTENT_SLOT_SIZE, 2 * EXTENT_SLOT_SIZE];
 const HEADER_LEN: u64 = (3 * EXTENT_SLOT_SIZE) as u64;
@@ -379,7 +379,7 @@ fn read_segment(bytes: &[u8], seq: u64) -> io::Result<DecodedSegment> {
             valid.then(|| (u64::from_le_bytes(extent[8..16].try_into().expect("8 bytes")), sealed))
         })
         .max()
-        .unwrap_or((HEADER_LEN, false));
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "delete log has no valid durable extent"))?;
     let end = usize::try_from(end)
         .ok()
         .filter(|end| (HEADER_LEN as usize..=bytes.len()).contains(end))
@@ -1368,7 +1368,16 @@ fn create_segment(dir: &Path, seq: u64, len: u64) -> io::Result<Arc<Segment>> {
             written += n as u64;
         }
         #[cfg(unix)]
-        std::os::unix::fs::FileExt::write_all_at(&file, &segment_header(seq), 0)?;
+        {
+            use std::os::unix::fs::FileExt;
+            file.write_all_at(&segment_header(seq), 0)?;
+            // Keep a valid empty extent in the other slot even if the
+            // first batch's extent update is interrupted.
+            let empty_extent = segment_extent(seq, HEADER_LEN, false);
+            for offset in EXTENT_OFFSETS {
+                file.write_all_at(&empty_extent, offset as u64)?;
+            }
+        }
         file.sync_all()?;
         std::fs::rename(&tmp, dir.join(&name))?;
         fsync_dir(dir)
@@ -1869,6 +1878,43 @@ mod tests {
                 .is_err()
         );
         assert_eq!(log.syncs_for_test(), syncs, "nothing is synced again after a failure");
+    }
+
+    #[test]
+    fn delete_log_initial_extent_survives_an_interrupted_first_batch() {
+        let temp = tempfile::tempdir().expect("log directory");
+        let seq = 7;
+        let segment = create_segment(temp.path(), seq, HEADER_LEN + 4096).expect("publish new segment");
+        let path = temp.path().join(segment_name(seq));
+        let mut bytes = std::fs::read(&path).expect("read published segment");
+        let empty = read_segment(&bytes, seq).expect("read durable empty extent");
+        assert!(!empty.sealed && !empty.occupied);
+        assert!(empty.records.is_empty());
+
+        let slot = usize::from(segment.next_extent_slot.load(std::sync::atomic::Ordering::Relaxed));
+        let tx = Uuid::new_v4();
+        let route = Path::new("bucket/a");
+        let record = frame(seq, &encode_marker(KIND_COMMIT, tx, route));
+        let end = HEADER_LEN as usize + record.len();
+        bytes[HEADER_LEN as usize..end].copy_from_slice(&record);
+
+        let first_update = EXTENT_OFFSETS[slot];
+        bytes[first_update..first_update + EXTENT_LEN].copy_from_slice(&segment_extent(seq, end as u64, false));
+        bytes[first_update + EXTENT_LEN - 1] ^= 1;
+        let recovered = read_segment(&bytes, seq).expect("the other slot still has a durable empty extent");
+        assert!(!recovered.sealed && !recovered.occupied);
+        assert!(recovered.records.is_empty());
+
+        let other_slot = EXTENT_OFFSETS[1 - slot];
+        bytes[other_slot + EXTENT_LEN - 1] ^= 1;
+        std::fs::write(&path, bytes).expect("persist both damaged slots");
+        assert_eq!(
+            replay(temp.path(), temp.path())
+                .expect_err("the segment cannot be treated as empty")
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        assert!(path.exists(), "a failed replay keeps the damaged log for recovery");
     }
 
     #[test]
