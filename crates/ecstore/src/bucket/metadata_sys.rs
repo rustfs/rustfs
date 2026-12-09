@@ -47,7 +47,7 @@ use rustfs_policy::policy::BucketPolicy;
 use std::collections::HashSet;
 use std::time::Duration;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex as StdMutex, Weak},
 };
 use time::OffsetDateTime;
@@ -1948,6 +1948,11 @@ pub(crate) fn acquire_metadata_transaction_guard<'a>(
         };
         let mut attempt = ObjectLockAttempt::start(op, RUSTFS_META_BUCKET, &object, None, &lock, mode, timeout);
         let result = match lock_type {
+            // The proof lets an authoritative read be reused while no config
+            // writer took the write lock (see `BucketAuthorityFence`).
+            rustfs_lock::LockType::Shared if bucket_metadata_distributed_cache_enabled() => {
+                lock.get_read_lock_with_cache_fence(timeout).await
+            }
             rustfs_lock::LockType::Shared => lock.get_read_lock(timeout).await,
             rustfs_lock::LockType::Exclusive => lock.get_write_lock(timeout).await,
         };
@@ -2137,18 +2142,21 @@ pub(crate) async fn get_object_lock_config_and_incarnation_from_disk_in(
     ctx: &crate::runtime::instance::InstanceContext,
     bucket: &str,
 ) -> Result<(ObjectLockConfigState, Uuid, OffsetDateTime)> {
-    get_object_lock_config_and_incarnation_from_disk_with_guard_in(ctx, bucket, None).await
+    get_object_lock_config_and_incarnation_from_disk_with_guard_in(ctx, bucket, None, None).await
 }
 
 /// Bucket deletion already owns the namespace/lifecycle fences. Reuse its
 /// live guard rather than recursively acquiring the bucket namespace lock.
-/// The caller must also hold the metadata transaction read lock.
+/// The caller must also hold the metadata transaction read lock. On a
+/// distributed deployment, `fence` lets the read reuse an earlier one made
+/// under the same lock proofs.
 pub(crate) async fn get_object_lock_config_and_incarnation_from_disk_with_guard_in(
     ctx: &crate::runtime::instance::InstanceContext,
     bucket: &str,
     guard: Option<&rustfs_lock::NamespaceLockGuard>,
+    fence: Option<&BucketAuthorityFence>,
 ) -> Result<(ObjectLockConfigState, Uuid, OffsetDateTime)> {
-    get_delete_config_from_disk_in(ctx, bucket, guard, None).await
+    get_delete_config_from_disk_in(ctx, bucket, guard, fence, None).await
 }
 
 #[allow(clippy::type_complexity)]
@@ -2156,6 +2164,7 @@ pub(crate) async fn get_object_lock_and_quota_config_from_disk_with_guard_in(
     ctx: &crate::runtime::instance::InstanceContext,
     bucket: &str,
     guard: Option<&rustfs_lock::NamespaceLockGuard>,
+    fence: Option<&BucketAuthorityFence>,
 ) -> Result<(
     ObjectLockConfigState,
     Uuid,
@@ -2163,7 +2172,7 @@ pub(crate) async fn get_object_lock_and_quota_config_from_disk_with_guard_in(
     std::result::Result<(Option<BucketQuota>, Uuid, OffsetDateTime), String>,
 )> {
     let (state, incarnation_id, updated_at, quota_res) =
-        get_delete_and_quota_config_from_disk_in(ctx, bucket, guard, None, true).await?;
+        get_delete_and_quota_config_from_disk_in(ctx, bucket, guard, fence, None, true).await?;
     Ok((
         state,
         incarnation_id,
@@ -2179,10 +2188,11 @@ pub(crate) async fn get_delete_config_from_disk_in(
     ctx: &crate::runtime::instance::InstanceContext,
     bucket: &str,
     guard: Option<&rustfs_lock::NamespaceLockGuard>,
+    fence: Option<&BucketAuthorityFence>,
     expiry_policy: Option<&rustfs_lifecycle::ExpiryPolicySnapshot>,
 ) -> Result<(ObjectLockConfigState, Uuid, OffsetDateTime)> {
     let (state, incarnation_id, updated_at, _) =
-        get_delete_and_quota_config_from_disk_in(ctx, bucket, guard, expiry_policy, false).await?;
+        get_delete_and_quota_config_from_disk_in(ctx, bucket, guard, fence, expiry_policy, false).await?;
     Ok((state, incarnation_id, updated_at))
 }
 
@@ -2191,6 +2201,7 @@ async fn get_delete_and_quota_config_from_disk_in(
     ctx: &crate::runtime::instance::InstanceContext,
     bucket: &str,
     guard: Option<&rustfs_lock::NamespaceLockGuard>,
+    fence: Option<&BucketAuthorityFence>,
     expiry_policy: Option<&rustfs_lifecycle::ExpiryPolicySnapshot>,
     include_quota: bool,
 ) -> Result<(
@@ -2205,7 +2216,7 @@ async fn get_delete_and_quota_config_from_disk_in(
     let authority = match guard {
         Some(guard) => {
             bucket_meta_sys
-                .read_authoritative_metadata_from_disk_under_guard(bucket, guard)
+                .read_authoritative_metadata_from_disk_under_guard(bucket, guard, fence)
                 .await?
         }
         None => {
@@ -2344,7 +2355,7 @@ pub(crate) async fn get_quota_config_and_incarnation_from_disk_for_options_in(
     // Its transaction guard excludes config writes, so a same-name object
     // owner need not recursively acquire the bucket namespace here.
     let authority = sys
-        .read_authoritative_metadata_from_disk_under_guard(bucket, transaction_guard)
+        .read_authoritative_metadata_from_disk_under_guard(bucket, transaction_guard, None)
         .await?;
     if snapshot_guard.is_lock_lost()
         || snapshot_guard.is_released()
@@ -2426,7 +2437,7 @@ pub(crate) async fn capture_object_lock_config_snapshot_under_lifecycle_fence_in
     let metadata_guard =
         acquire_bucket_metadata_transaction_read_lock_in_for_purpose(ctx, bucket, "object_lock_completion_metadata_read").await?;
     let (state, bucket_incarnation_id, config_revision) =
-        get_object_lock_config_and_incarnation_from_disk_with_guard_in(ctx, bucket, Some(&metadata_guard)).await?;
+        get_object_lock_config_and_incarnation_from_disk_with_guard_in(ctx, bucket, Some(&metadata_guard), None).await?;
     if lifecycle_fence.is_lock_lost() || metadata_guard.is_lock_lost() {
         return Err(Error::other("bucket lock was lost while loading the Object Lock snapshot"));
     }
@@ -2734,6 +2745,97 @@ pub(crate) fn current_local_meta_mutation_gen() -> u64 {
 
 type LocalAuthorityCache = Arc<StdMutex<HashMap<String, (u64, Arc<BucketMetadata>)>>>;
 type LocalIncarnationCache = Arc<StdMutex<HashMap<String, (u64, Uuid)>>>;
+type DistributedAuthorityCache = Arc<StdMutex<HashMap<String, VecDeque<DistributedAuthorityEntry>>>>;
+
+#[derive(Debug)]
+struct DistributedAuthorityEntry {
+    fence: BucketAuthorityFence,
+    metadata: Arc<BucketMetadata>,
+    read_at: Instant,
+}
+
+/// Distinct fences remembered per bucket. A shared lock returns at the first
+/// read quorum of the voters it asked, so consecutive grants of one key can
+/// come from a few voter cohorts, and a fence pairs one cohort of each of the
+/// two locks; each pair fills its own entry.
+const DISTRIBUTED_AUTHORITY_FENCES_PER_BUCKET: usize = 16;
+
+/// Upper bound on how long a fenced read is reused. The fence covers every
+/// writer that is granted one of the two locks; this bounds what it cannot
+/// see, such as heal completing a partial metadata write or a write that
+/// lands after its writer lost the lock.
+const DISTRIBUTED_AUTHORITY_TTL: Duration = Duration::from_secs(5);
+
+const ENV_BUCKET_METADATA_DISTRIBUTED_CACHE_ENABLE: &str = "RUSTFS_BUCKET_METADATA_DISTRIBUTED_CACHE_ENABLE";
+
+static BUCKET_METADATA_DISTRIBUTED_CACHE_ENABLED: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| rustfs_utils::get_env_bool(ENV_BUCKET_METADATA_DISTRIBUTED_CACHE_ENABLE, true));
+
+/// Whether bucket read locks request cache-fence proofs and distributed
+/// deployments reuse authoritative bucket metadata reads under them.
+pub(crate) fn bucket_metadata_distributed_cache_enabled() -> bool {
+    *BUCKET_METADATA_DISTRIBUTED_CACHE_ENABLED
+}
+
+/// Lock cache-fence proofs under which an authoritative bucket metadata read
+/// may be reused on a distributed deployment.
+///
+/// Every write of a bucket's authoritative metadata holds the exclusive
+/// metadata transaction lock, and bucket creation and deletion hold the
+/// exclusive bucket lifecycle lock. Each capable voter advances a generation
+/// on every exclusive grant of a key's shard, and an exclusive quorum always
+/// shares a voter with a shared quorum. So when both read guards present
+/// exactly the proofs recorded with a read made under such guards, no writer
+/// was granted either lock in between, and the read is still current.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BucketAuthorityFence {
+    lifecycle: rustfs_lock::CacheFenceProof,
+    transaction: rustfs_lock::CacheFenceProof,
+}
+
+impl BucketAuthorityFence {
+    /// `None` unless `lifecycle` is a bucket lifecycle read guard and
+    /// `transaction` a metadata transaction read guard of `bucket`, both live
+    /// and both carrying a complete read-quorum proof. Local fast locks and
+    /// cohorts short of capable voters carry none.
+    pub(crate) fn from_guards(
+        bucket: &str,
+        lifecycle: &rustfs_lock::NamespaceLockGuard,
+        transaction: &rustfs_lock::NamespaceLockGuard,
+    ) -> Option<Self> {
+        if lifecycle.is_lock_lost() || transaction.is_lock_lost() {
+            return None;
+        }
+        let lifecycle = lifecycle.cache_fence_proof()?;
+        let transaction = transaction.cache_fence_proof()?;
+        let fences_keys = lifecycle.fences(&rustfs_lock::ObjectKey::new(
+            bucket,
+            crate::storage_api_contracts::bucket::BUCKET_LIFECYCLE_LOCK_OBJECT,
+        )) && transaction.fences(&rustfs_lock::ObjectKey::new(
+            RUSTFS_META_BUCKET,
+            bucket_metadata_transaction_lock_key(bucket),
+        ));
+        fences_keys.then(|| Self {
+            lifecycle: lifecycle.clone(),
+            transaction: transaction.clone(),
+        })
+    }
+
+    /// True when a voter of `older` has since granted an exclusive lock on
+    /// either key: `older` can then never match a later grant.
+    fn supersedes(&self, older: &Self) -> bool {
+        fn advanced(newer: &rustfs_lock::CacheFenceProof, older: &rustfs_lock::CacheFenceProof) -> bool {
+            newer.stamps().iter().any(|stamp| {
+                older.stamps().iter().any(|old| {
+                    old.voter_boot_id() == stamp.voter_boot_id()
+                        && old.shard_index() == stamp.shard_index()
+                        && old.generation() < stamp.generation()
+                })
+            })
+        }
+        advanced(&self.lifecycle, &older.lifecycle) || advanced(&self.transaction, &older.transaction)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingBucketCreationProof {
@@ -2758,6 +2860,9 @@ pub struct BucketMetadataSys {
     pending_bucket_creations: Arc<RwLock<HashMap<String, PendingBucketCreationProof>>>,
     local_authority_cache: LocalAuthorityCache,
     local_incarnation_cache: LocalIncarnationCache,
+    /// Authoritative reads reused on distributed deployments; see
+    /// [`BucketAuthorityFence`].
+    distributed_authority_cache: DistributedAuthorityCache,
     /// Serializes metadata-map commits and their derived cache updates for one
     /// bucket. Namespace locks, when present, are acquired before this lock.
     metadata_publish_locks: Arc<MetadataPublishLockRegistry>,
@@ -2819,6 +2924,7 @@ impl BucketMetadataSys {
             pending_bucket_creations: Arc::new(RwLock::new(HashMap::new())),
             local_authority_cache: Arc::new(StdMutex::new(HashMap::new())),
             local_incarnation_cache: Arc::new(StdMutex::new(HashMap::new())),
+            distributed_authority_cache: Arc::new(StdMutex::new(HashMap::new())),
             metadata_publish_locks: Arc::new(MetadataPublishLockRegistry {
                 locks: StdMutex::new(HashMap::new()),
             }),
@@ -3312,6 +3418,10 @@ impl BucketMetadataSys {
             if is_meta_bucketname(bucket) {
                 return false;
             }
+            self.distributed_authority_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(bucket);
             self.revoke_pending_bucket_creation(bucket).await;
             let publish_lock = self.metadata_publish_lock(bucket);
             let _publish_guard = publish_lock.lock().await;
@@ -4423,7 +4533,7 @@ impl BucketMetadataSys {
         let namespace_guard = namespace_lock
             .get_read_lock(crate::set_disk::get_lock_acquire_timeout())
             .await?;
-        self.read_authoritative_metadata_from_disk_under_guard(bucket, &namespace_guard)
+        self.read_authoritative_metadata_from_disk_under_guard(bucket, &namespace_guard, None)
             .await
     }
 
@@ -4431,6 +4541,7 @@ impl BucketMetadataSys {
         &self,
         bucket: &str,
         guard: &rustfs_lock::NamespaceLockGuard,
+        fence: Option<&BucketAuthorityFence>,
     ) -> Result<BucketMetadataAuthority> {
         #[cfg(test)]
         if self.object_lock_disk_read_errors.write().await.remove(bucket) {
@@ -4438,7 +4549,16 @@ impl BucketMetadataSys {
         }
 
         let store = self.object_store();
-        let can_use_local_authority_cache = !store.ctx.lock_manager().is_disabled() && store.all_disks_local_and_online();
+        let locking = !store.ctx.lock_manager().is_disabled();
+        let can_use_local_authority_cache = locking && store.all_disks_local_and_online();
+        if locking
+            && !can_use_local_authority_cache
+            && let Some(fence) = fence
+        {
+            return self
+                .read_authoritative_metadata_from_disk_fenced(bucket, guard, store, fence)
+                .await;
+        }
         let gen_before = current_local_meta_mutation_gen();
         let cached_authority = can_use_local_authority_cache
             .then(|| {
@@ -4465,6 +4585,77 @@ impl BucketMetadataSys {
 
         self.read_authoritative_metadata_from_disk_uncached(bucket, guard, store, can_use_local_authority_cache, gen_before)
             .await
+    }
+
+    /// Distributed counterpart of `local_authority_cache`: reuse a read made
+    /// under exactly the same [`BucketAuthorityFence`] for at most
+    /// [`DISTRIBUTED_AUTHORITY_TTL`]. Every miss reads from disk as before,
+    /// without single-flight: concurrent cold reads may hold different fences
+    /// and must not queue behind each other.
+    async fn read_authoritative_metadata_from_disk_fenced(
+        &self,
+        bucket: &str,
+        guard: &rustfs_lock::NamespaceLockGuard,
+        store: Arc<ECStore>,
+        fence: &BucketAuthorityFence,
+    ) -> Result<BucketMetadataAuthority> {
+        if let Some(cached) = self.distributed_authority(bucket, fence) {
+            await_bucket_namespace_operation(
+                Some(guard),
+                bucket,
+                "bucket metadata authoritative snapshot",
+                std::future::ready(Ok::<_, Error>(())),
+            )
+            .await?;
+            return Ok(BucketMetadataAuthority::Authoritative(cached));
+        }
+        let read_at = Instant::now();
+        let authority = self
+            .read_authoritative_metadata_from_disk_uncached(bucket, guard, store, false, 0)
+            .await?;
+        if let BucketMetadataAuthority::Authoritative(metadata) = &authority
+            && metadata.bucket_incarnation_sidecar
+            && !metadata.bucket_incarnation_id.is_nil()
+            && !guard.is_lock_lost()
+        {
+            self.remember_distributed_authority(bucket, fence, metadata, read_at);
+        }
+        Ok(authority)
+    }
+
+    fn distributed_authority(&self, bucket: &str, fence: &BucketAuthorityFence) -> Option<Arc<BucketMetadata>> {
+        self.distributed_authority_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(bucket)?
+            .iter()
+            .find(|entry| entry.fence == *fence && entry.read_at.elapsed() < DISTRIBUTED_AUTHORITY_TTL)
+            .map(|entry| Arc::clone(&entry.metadata))
+    }
+
+    fn remember_distributed_authority(
+        &self,
+        bucket: &str,
+        fence: &BucketAuthorityFence,
+        metadata: &Arc<BucketMetadata>,
+        read_at: Instant,
+    ) {
+        let mut cache = self
+            .distributed_authority_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entries = cache.entry(bucket.to_string()).or_default();
+        entries.retain(|entry| {
+            entry.fence != *fence && !fence.supersedes(&entry.fence) && entry.read_at.elapsed() < DISTRIBUTED_AUTHORITY_TTL
+        });
+        if entries.len() == DISTRIBUTED_AUTHORITY_FENCES_PER_BUCKET {
+            entries.pop_front();
+        }
+        entries.push_back(DistributedAuthorityEntry {
+            fence: fence.clone(),
+            metadata: Arc::clone(metadata),
+            read_at,
+        });
     }
 
     fn read_authoritative_metadata_from_disk_uncached<'a>(
@@ -8536,7 +8727,7 @@ mod tests {
                     .await
                     .expect("transaction read lock");
                 match sys
-                    .read_authoritative_metadata_from_disk_under_guard(bucket, &guard)
+                    .read_authoritative_metadata_from_disk_under_guard(bucket, &guard, None)
                     .await
                     .expect("authoritative read")
                 {
@@ -8612,7 +8803,7 @@ mod tests {
             .await
             .expect("transaction read lock");
         let warm_bm = match sys
-            .read_authoritative_metadata_from_disk_under_guard(bucket, &guard)
+            .read_authoritative_metadata_from_disk_under_guard(bucket, &guard, None)
             .await
             .expect("warm cached read")
         {
@@ -8668,6 +8859,187 @@ mod tests {
         }
 
         println!("AUTHORITY_SINGLEFLIGHT_OK");
+    }
+
+    /// Three in-process voters: a shared quorum of 2 always overlaps an
+    /// exclusive quorum of 2, as on a distributed deployment.
+    fn bucket_authority_test_lock() -> rustfs_lock::NamespaceLock {
+        let clients = (0..3)
+            .map(|_| {
+                Arc::new(rustfs_lock::LocalClient::with_manager(Arc::new(rustfs_lock::GlobalLockManager::new())))
+                    as Arc<dyn rustfs_lock::LockClient>
+            })
+            .collect();
+        rustfs_lock::NamespaceLock::with_clients("bucket-authority-fence".to_owned(), clients)
+    }
+
+    async fn bucket_authority_read_guards(
+        lock: &rustfs_lock::NamespaceLock,
+        bucket: &str,
+    ) -> (rustfs_lock::NamespaceLockGuard, rustfs_lock::NamespaceLockGuard) {
+        let lifecycle = lock
+            .get_read_lock_with_cache_fence(
+                rustfs_lock::ObjectKey::new(bucket, crate::storage_api_contracts::bucket::BUCKET_LIFECYCLE_LOCK_OBJECT),
+                "reader",
+                Duration::from_secs(1),
+            )
+            .await
+            .expect("lifecycle read lock");
+        let transaction = lock
+            .get_read_lock_with_cache_fence(
+                rustfs_lock::ObjectKey::new(RUSTFS_META_BUCKET, bucket_metadata_transaction_lock_key(bucket)),
+                "reader",
+                Duration::from_secs(1),
+            )
+            .await
+            .expect("transaction read lock");
+        (lifecycle, transaction)
+    }
+
+    async fn fenced_authority(
+        sys: &BucketMetadataSys,
+        store: &Arc<ECStore>,
+        bucket: &str,
+        guard: &rustfs_lock::NamespaceLockGuard,
+        fence: &BucketAuthorityFence,
+    ) -> BucketMetadataAuthority {
+        sys.read_authoritative_metadata_from_disk_fenced(bucket, guard, Arc::clone(store), fence)
+            .await
+            .expect("fenced authoritative read")
+    }
+
+    #[tokio::test]
+    async fn distributed_bucket_authority_is_reused_only_until_either_lock_is_written() {
+        use std::sync::atomic::Ordering;
+
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        let sys = BucketMetadataSys::new(Arc::clone(&store));
+        let bucket = "distributed-authority-fence";
+        for dir in &dirs {
+            std::fs::create_dir_all(dir.path().join(bucket)).expect("bucket volume");
+        }
+        sys.persist_new_and_set(BucketMetadata::new(bucket))
+            .await
+            .expect("persist bucket metadata and incarnation sidecar");
+        let lock = bucket_authority_test_lock();
+
+        // The same proofs reuse the first read.
+        let (lifecycle, transaction) = bucket_authority_read_guards(&lock, bucket).await;
+        let first = BucketAuthorityFence::from_guards(bucket, &lifecycle, &transaction).expect("both guards carry proofs");
+        sys.authority_disk_loads.store(0, Ordering::Relaxed);
+        let BucketMetadataAuthority::Authoritative(cold) = fenced_authority(&sys, &store, bucket, &lifecycle, &first).await
+        else {
+            panic!("committed bucket must be authoritative");
+        };
+        let BucketMetadataAuthority::Authoritative(warm) = fenced_authority(&sys, &store, bucket, &lifecycle, &first).await
+        else {
+            panic!("cached bucket must be authoritative");
+        };
+        assert!(Arc::ptr_eq(&cold, &warm), "an unchanged fence must reuse the read");
+        assert_eq!(sys.authority_disk_loads.load(Ordering::Relaxed), 1);
+        drop((lifecycle, transaction));
+
+        // A config writer: new bytes on disk under the exclusive transaction lock.
+        let (mut changed, persisted) =
+            crate::bucket::metadata::load_bucket_metadata_parse_with_presence(Arc::clone(&store), bucket, false)
+                .await
+                .expect("load persisted metadata");
+        assert!(persisted);
+        changed.tagging_config_xml = b"<Tagging><TagSet/></Tagging>".to_vec();
+        let mut writer = lock
+            .get_write_lock(
+                rustfs_lock::ObjectKey::new(RUSTFS_META_BUCKET, bucket_metadata_transaction_lock_key(bucket)),
+                "config-writer",
+                Duration::from_secs(1),
+            )
+            .await
+            .expect("transaction write lock");
+        changed
+            .save_with_store_committed(Arc::clone(&store))
+            .await
+            .expect("save changed metadata");
+        assert!(writer.release());
+
+        let (lifecycle, transaction) = bucket_authority_read_guards(&lock, bucket).await;
+        let second = BucketAuthorityFence::from_guards(bucket, &lifecycle, &transaction).expect("both guards carry proofs");
+        assert_ne!(first, second, "an exclusive grant on the transaction key must change the fence");
+        let BucketMetadataAuthority::Authoritative(after_write) =
+            fenced_authority(&sys, &store, bucket, &lifecycle, &second).await
+        else {
+            panic!("bucket must stay authoritative");
+        };
+        assert_eq!(sys.authority_disk_loads.load(Ordering::Relaxed), 2);
+        assert_eq!(after_write.tagging_config_xml, b"<Tagging><TagSet/></Tagging>".to_vec());
+        drop((lifecycle, transaction));
+
+        // Bucket deletion: the volume disappears under the exclusive lifecycle lock.
+        let mut deleter = lock
+            .get_write_lock(
+                rustfs_lock::ObjectKey::new(bucket, crate::storage_api_contracts::bucket::BUCKET_LIFECYCLE_LOCK_OBJECT),
+                "bucket-deleter",
+                Duration::from_secs(1),
+            )
+            .await
+            .expect("lifecycle write lock");
+        for dir in &dirs {
+            std::fs::remove_dir_all(dir.path().join(bucket)).expect("remove bucket volume");
+        }
+        assert!(deleter.release());
+
+        let (lifecycle, transaction) = bucket_authority_read_guards(&lock, bucket).await;
+        let third = BucketAuthorityFence::from_guards(bucket, &lifecycle, &transaction).expect("both guards carry proofs");
+        assert_ne!(second, third, "an exclusive grant on the lifecycle key must change the fence");
+        assert!(matches!(
+            fenced_authority(&sys, &store, bucket, &lifecycle, &third).await,
+            BucketMetadataAuthority::MissingBucket
+        ));
+        assert_eq!(sys.authority_disk_loads.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn bucket_authority_fence_needs_both_named_proof_carrying_read_guards() {
+        let bucket = "authority-fence-guards";
+        let lock = bucket_authority_test_lock();
+        let (lifecycle, transaction) = bucket_authority_read_guards(&lock, bucket).await;
+        assert!(BucketAuthorityFence::from_guards(bucket, &lifecycle, &transaction).is_some());
+        assert!(
+            BucketAuthorityFence::from_guards(bucket, &transaction, &lifecycle).is_none(),
+            "swapped guards fence the wrong keys"
+        );
+        assert!(
+            BucketAuthorityFence::from_guards("another-bucket", &lifecycle, &transaction).is_none(),
+            "guards of another bucket do not fence this one"
+        );
+
+        let plain = lock
+            .get_read_lock(
+                rustfs_lock::ObjectKey::new(RUSTFS_META_BUCKET, bucket_metadata_transaction_lock_key(bucket)),
+                "legacy-reader",
+                Duration::from_secs(1),
+            )
+            .await
+            .expect("read lock without proof");
+        assert!(
+            BucketAuthorityFence::from_guards(bucket, &lifecycle, &plain).is_none(),
+            "a guard without a quorum proof cannot fence a reuse"
+        );
+
+        let local = rustfs_lock::NamespaceLock::with_local_manager(
+            "bucket-authority-local".to_owned(),
+            Arc::new(rustfs_lock::GlobalLockManager::new()),
+        );
+        let local_lifecycle = local
+            .get_read_lock_with_cache_fence(
+                rustfs_lock::ObjectKey::new(bucket, crate::storage_api_contracts::bucket::BUCKET_LIFECYCLE_LOCK_OBJECT),
+                "local-reader",
+                Duration::from_secs(1),
+            )
+            .await
+            .expect("local read lock");
+        assert!(
+            BucketAuthorityFence::from_guards(bucket, &local_lifecycle, &transaction).is_none(),
+            "single-process locks carry no distributed proof"
+        );
     }
 
     #[test]

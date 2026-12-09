@@ -185,6 +185,14 @@ impl CacheFenceProof {
     pub fn stamps(&self) -> &[CacheFenceStamp] {
         &self.stamps
     }
+
+    /// True when this proof counts the exclusive grants of `resource`: its
+    /// stamps describe the generation shard that `resource` maps to. Keys
+    /// that share a shard also match; their grants only cause extra misses.
+    pub fn fences(&self, resource: &ObjectKey) -> bool {
+        let shard = cache_fence_shard_index(resource);
+        self.stamps.iter().all(|stamp| stamp.shard_index == shard)
+    }
 }
 
 /// Lock type enumeration
