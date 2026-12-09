@@ -647,13 +647,43 @@ struct ListingStamper {
     parent: Option<StamperParent>,
 }
 
-/// An `O_PATH` handle on a parent directory and the RustFS generations of its
-/// path and of every ancestor below the disk root when it was opened.
+/// An `O_PATH` handle on a parent directory, the RustFS generations of its
+/// path and of every ancestor below the disk root when it was opened, and
+/// whether stamps on its filesystem can be trusted.
 #[cfg(target_os = "linux")]
 struct StamperParent {
     path: PathBuf,
     dir: std::fs::File,
     generations: Vec<(usize, u64)>,
+    trusted: bool,
+}
+
+/// Whether stamps taken on the filesystem of `dir` can be trusted. Network
+/// and user-space filesystems (NFS, SMB, Ceph, FUSE, 9p, ...) take their
+/// times from another clock than the one the racy margin is measured
+/// against, and a change in the same timestamp tick shows only in their
+/// protocol's change attribute, which `statx` does not report. RustFS does
+/// not support them as data directories; listings there always read
+/// `xl.meta`.
+#[cfg(target_os = "linux")]
+fn stamps_trusted_on(dir: &std::fs::File) -> bool {
+    // Magic numbers from include/uapi/linux/magic.h (CIFS and SMB2 from the
+    // kernel's SMB client).
+    const REMOTE: [u64; 12] = [
+        0x6969,      // NFS
+        0x517B,      // SMB
+        0xFF53_4D42, // CIFS
+        0xFE53_4D42, // SMB2
+        0x00C3_6400, // Ceph
+        0x6573_5546, // FUSE
+        0x0102_1997, // 9p
+        0x5346_414F, // AFS
+        0x6B41_4653, // kAFS
+        0x7375_7245, // Coda
+        0x0116_1970, // GFS2
+        0x7461_636F, // OCFS2
+    ];
+    rustix::fs::fstatfs(dir).is_ok_and(|stat| !REMOTE.contains(&((stat.f_type as u64) & 0xFFFF_FFFF)))
 }
 
 impl ListingStamper {
@@ -685,15 +715,20 @@ impl ListingStamper {
             let generations = dir_listing_cache::path_generations(parent)
                 .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "object parent outside a disk root"))?;
             let dir = root.open_path_directory(parent)?;
+            let trusted = stamps_trusted_on(&dir);
             self.parent = Some(StamperParent {
                 path: parent.to_path_buf(),
                 dir,
                 generations,
+                trusted,
             });
         }
         let Some(open) = &self.parent else {
             return Err(std::io::Error::new(ErrorKind::NotFound, "object parent directory"));
         };
+        if !open.trusted {
+            return Err(std::io::Error::new(ErrorKind::Unsupported, "no stamps on network filesystems"));
+        }
         let dir = dir_listing_cache::Stamp::at(&open.dir, Path::new(name))?;
         let mut meta_path = PathBuf::from(name);
         meta_path.push(STORAGE_FORMAT_FILE);

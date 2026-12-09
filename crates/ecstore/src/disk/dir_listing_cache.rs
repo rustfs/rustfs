@@ -53,7 +53,10 @@
 //!    last one, or after the wall clock stepped back (NTP, VM resume), can
 //!    leave the device, inode, mtime and ctime identical.
 //!
-//! Entries also expire after a TTL and each cache is bounded in bytes.
+//! Entries also expire after a TTL and each cache is bounded in bytes. Object
+//! reads are cached only on local filesystems: on network ones (NFS, SMB,
+//! FUSE, ...) the times in a stamp come from another clock than the racy
+//! margin's, so listings there always read `xl.meta`.
 
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
