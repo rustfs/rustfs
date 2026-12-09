@@ -30620,3 +30620,78 @@ async fn transition_response_loss_persists_unknown_outcome_for_provider_recovery
         .expect("recovery must preserve the local source object");
     assert_eq!(source_after.size, i64::try_from(payload.len()).expect("payload length should fit i64"));
 }
+
+/// Every listed object of `bucket`, paging `max_keys` at a time.
+async fn list_all_objects(store: &Arc<crate::store::ECStore>, bucket: &str, max_keys: i32) -> Vec<ObjectInfo> {
+    let mut objects = Vec::new();
+    let mut token = None;
+    loop {
+        let page = Box::pin(
+            store
+                .clone()
+                .inner_list_objects_v2(bucket, "", token, None, max_keys, false, None, false),
+        )
+        .await
+        .expect("list page");
+        objects.extend(page.objects);
+        if !page.is_truncated {
+            return objects;
+        }
+        token = page.next_continuation_token;
+    }
+}
+
+#[tokio::test]
+async fn erasure_listing_shows_an_overwrite_with_its_new_etag_size_and_time_on_the_next_page() {
+    let (_dirs, store) = crate::bucket::metadata_sys::test_support::isolated_store_over_temp_disks().await;
+    store.background_cancel_token().expect("background token").cancel();
+    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let bucket = "erasure-overwrite-listing";
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create bucket");
+    let put = |key: String, size: usize| {
+        let store = store.clone();
+        async move {
+            store
+                .put_object(
+                    bucket,
+                    &key,
+                    &mut PutObjReader::from_vec(vec![b'a'; size]),
+                    &ObjectOptions {
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("put object")
+        }
+    };
+    for i in 0..30 {
+        put(format!("k-{i:02}"), 100).await;
+    }
+    // Quiet past the racy window, so the next listing caches every object on every drive.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let summary = |objects: &[ObjectInfo]| -> Vec<(String, Option<String>, i64, Option<OffsetDateTime>)> {
+        objects
+            .iter()
+            .map(|info| (info.name.clone(), info.etag.clone(), info.size, info.mod_time))
+            .collect()
+    };
+    let first = list_all_objects(&store, bucket, 1000).await;
+    assert_eq!(first.len(), 30);
+    assert_eq!(summary(&list_all_objects(&store, bucket, 1000).await), summary(&first));
+    assert_eq!(summary(&list_all_objects(&store, bucket, 7).await), summary(&first), "pages of 7");
+
+    // An acknowledged overwrite shows in the very next listing, on every page size.
+    let overwritten = put("k-07".to_string(), 300).await;
+    for max_keys in [1000, 7] {
+        let listed = list_all_objects(&store, bucket, max_keys).await;
+        let k07 = listed.iter().find(|info| info.name == "k-07").expect("k-07 listed");
+        assert_eq!(k07.etag, overwritten.etag, "new ETag with max_keys {max_keys}");
+        assert_eq!(k07.size, 300, "new size with max_keys {max_keys}");
+        assert_eq!(k07.mod_time, overwritten.mod_time, "new LastModified with max_keys {max_keys}");
+        assert_eq!(listed.len(), 30);
+    }
+}
