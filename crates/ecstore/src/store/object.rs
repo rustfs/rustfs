@@ -6201,8 +6201,13 @@ impl ECStore {
     ) -> Result<ObjectInfo> {
         check_del_obj_args(bucket, object)?;
 
-        if opts.lifecycle_delete_all.is_some() && self.ctx.lock_manager().is_disabled() {
-            return Err(Error::other("lifecycle delete-all requires namespace locking"));
+        if (opts.lifecycle_delete_all.is_some() || opts.hourly_expiry_target.is_some()) && self.ctx.lock_manager().is_disabled() {
+            let message = if opts.lifecycle_delete_all.is_some() {
+                "lifecycle delete-all requires namespace locking"
+            } else {
+                "current-version lifecycle expiry requires namespace locking"
+            };
+            return Err(Error::other(message));
         }
 
         let _bucket_lifecycle_guard =
@@ -6289,8 +6294,8 @@ impl ECStore {
             notify_delete_namespace_acquired(bucket);
         }
         if let Some(expected) = &opts.hourly_expiry_target {
-            // The lifecycle delete owns the object write lock here. A fresh upload
-            // with the same key, or a concurrent tag edit, invalidates the event.
+            // Recheck under the object write lock. An overwrite, a same-key
+            // recreation after deletion, or a tag edit invalidates the event.
             let (current, _) = self
                 .get_latest_object_info_for_conditional_write(
                     bucket,

@@ -247,6 +247,10 @@ A later mutation of a key whose delete still depends on the log persists the leg
 
 `RUSTFS_DELETE_LOG_SEGMENT_MIB` supports 1–64 MiB and defaults to 64 MiB. `RUSTFS_DELETE_LOG_GROUP_WAIT_MICROS` defaults to 0. Replay runs regardless of the feature setting. Drain the log by restarting with the writer disabled before downgrading to a binary without delete-log support. The drive refuses unrecognized segment versions. Format 3 initializes both extent slots before publishing a segment. Drain experimental format 1 or 2 logs with the binary that wrote them before upgrading.
 
+Heal recovery inspection serializes with key metadata writers while it checks the on-disk state against the durable WAL. This check includes every pending delete on the key. Dry-run and other inspections do not hand off WAL records. A repair or settlement still hands them off before changing metadata. During a rolling upgrade, an older peer with the WAL writer enabled may still write a HANDOVER while inspecting. Upgrade the participating peers before relying on a read-only dry-run with the WAL writer enabled.
+
+Scanner lifecycle expiry uses the same delete path. A queued current-version expiry rechecks the observed generation under the object namespace write lock before it can delete data or create a delete marker. Current-version expiry is refused when namespace locking is disabled.
+
 ## Batch preparation and settlement deadlines
 
 `RUSTFS_DELETE_RECOVERY_TIMEOUT_SECS` controls the remote recoverable batch preparation and settlement RPC deadlines, including full shard verification during rollback. Batch preparation returns the per-object results together after the drive finishes staging the groups in the request. Key and bucket lifecycle ownership stay attached to late local filesystem operations after cancellation or timeout.

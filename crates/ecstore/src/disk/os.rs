@@ -3595,6 +3595,29 @@ pub(crate) struct MetadataMutationLease {
     _owner: Option<Arc<dyn Send + Sync>>,
 }
 
+impl MetadataMutationLease {
+    pub(in crate::disk) fn validate_delete_observation(&self, transaction: uuid::Uuid, committed: bool) -> io::Result<()> {
+        for delete in logged_deletes(&self._lock, None) {
+            delete.validate_observation(committed && delete.transaction() == transaction)?;
+        }
+        Ok(())
+    }
+}
+
+/// Hold the metadata gate for a read-only recovery snapshot. The reader must
+/// validate logged evidence before treating the snapshot as durable.
+pub(in crate::disk) async fn acquire_metadata_observation_lease(object: &Path) -> Arc<MetadataMutationLease> {
+    lock_metadata(&lookup_metadata_mutation_lock(object), None).await
+}
+
+async fn lock_metadata(lock: &MetadataMutationLockHandle, owner: Option<Arc<dyn Send + Sync>>) -> Arc<MetadataMutationLease> {
+    Arc::new(MetadataMutationLease {
+        _guard: Arc::clone(&lock.0.gate).lock_owned().await,
+        _lock: lock.clone(),
+        _owner: owner,
+    })
+}
+
 pub(crate) async fn acquire_metadata_mutation_lease(
     object: &Path,
     owner: Option<Arc<dyn Send + Sync>>,
@@ -3619,11 +3642,7 @@ pub(crate) async fn acquire_metadata_mutation_lease_allowing(
     owner: Option<Arc<dyn Send + Sync>>,
     allowed: Option<uuid::Uuid>,
 ) -> io::Result<Arc<MetadataMutationLease>> {
-    let lease = Arc::new(MetadataMutationLease {
-        _guard: Arc::clone(&lock.0.gate).lock_owned().await,
-        _lock: lock.clone(),
-        _owner: owner,
-    });
+    let lease = lock_metadata(lock, owner).await;
     let pending = logged_deletes(lock, allowed);
     let Some(first) = pending.first() else {
         return Ok(lease);
@@ -3670,6 +3689,8 @@ fn log_failed_delete_handover(transaction: uuid::Uuid, error: &io::Error) {
 pub(crate) trait LoggedDeleteHandover: Send + Sync {
     fn path(&self) -> &Path;
     fn transaction(&self) -> uuid::Uuid;
+    /// Verify that the state visible under the metadata gate is WAL-backed.
+    fn validate_observation(&self, observed_commit: bool) -> io::Result<()>;
     /// Make its state durable without the log (blocking).
     fn handover(&self) -> io::Result<()>;
 }
@@ -10109,6 +10130,10 @@ mod tests {
                 self.transaction
             }
 
+            fn validate_observation(&self, _: bool) -> io::Result<()> {
+                Ok(())
+            }
+
             fn handover(&self) -> io::Result<()> {
                 if let Some((entered, release)) = self.gate.lock().expect("handover gate").take() {
                     let _ = entered.send(());
@@ -10193,6 +10218,10 @@ mod tests {
 
             fn transaction(&self) -> uuid::Uuid {
                 self.transaction
+            }
+
+            fn validate_observation(&self, _: bool) -> io::Result<()> {
+                Ok(())
             }
 
             fn handover(&self) -> io::Result<()> {

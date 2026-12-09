@@ -631,6 +631,8 @@ struct TxState {
     object_dir: Arc<Path>,
     data_dir: Option<Uuid>,
     segment: u64,
+    /// End of the INTENT or COMMIT that backs the current namespace state.
+    record_lsn: u64,
     status: TxStatus,
     reserved_bytes: u64,
     handover_lsn: Option<u64>,
@@ -981,6 +983,7 @@ impl DeleteLog {
             object_dir: Arc::clone(&relative),
             data_dir: intent.data_dir,
             segment,
+            record_lsn: lsn,
             status: TxStatus::Prepared,
             reserved_bytes: reservation,
             handover_lsn: None,
@@ -1020,6 +1023,23 @@ impl DeleteLog {
             })
     }
 
+    fn validate_observation(&self, transaction: Uuid, object_dir: &Path, observed_commit: bool) -> io::Result<()> {
+        let registry = self.registry.lock();
+        let Some(tx) = registry.txs.get(&(transaction, object_dir.to_path_buf())) else {
+            // Handover or checkpoint has already persisted the legacy state.
+            return Ok(());
+        };
+        let append = self.append.lock();
+        if let Some(failure) = &append.failed {
+            return Err(failure.error());
+        }
+        // The receipt file can be visible before the COMMIT is durable.
+        if tx.record_lsn > append.durable_lsn || (observed_commit && tx.status == TxStatus::Prepared) {
+            return Err(io::Error::new(ErrorKind::WouldBlock, "delete log does not yet cover the observed state"));
+        }
+        Ok(())
+    }
+
     /// Appends the receipt. `None`: the transaction no longer depends on the log.
     pub(super) fn log_commit(&self, transaction: Uuid, object_dir: &Path) -> io::Result<Option<u64>> {
         let mut registry = self.registry.lock();
@@ -1036,6 +1056,7 @@ impl DeleteLog {
         let record = encode_marker(KIND_COMMIT, transaction, &tx.object_dir);
         let marker_len = record.0.len() as u64;
         let lsn = self.append_record(&mut append, record)?;
+        tx.record_lsn = lsn;
         tx.status = TxStatus::Committed;
         tx.reserved_bytes -= marker_len;
         registry.reserved_bytes -= marker_len;
@@ -1433,6 +1454,14 @@ impl os::LoggedDeleteHandover for PendingHandover {
         &self.queue_root
     }
 
+    fn validate_observation(&self, observed_commit: bool) -> io::Result<()> {
+        let log = self
+            .log
+            .upgrade()
+            .ok_or_else(|| io::Error::new(ErrorKind::NotConnected, "delete log is closed before replay"))?;
+        log.validate_observation(self.transaction, &self.relative, observed_commit)
+    }
+
     fn handover(&self) -> io::Result<()> {
         match self.log.upgrade() {
             Some(log) => log.handover(self.transaction, &self.relative),
@@ -1645,8 +1674,9 @@ fn retire_segments(dir: &Path, segments: &[u64]) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn committed_paths_for_test(io_root: &Path) -> io::Result<Vec<PathBuf>> {
+/// Return the object paths whose COMMIT records are in the durable extent.
+#[cfg(all(unix, any(test, feature = "test-util")))]
+pub fn committed_paths_for_test(io_root: &Path) -> io::Result<Vec<PathBuf>> {
     let dir = io_root.join(RUSTFS_META_BUCKET).join(LOG_DIR);
     let directory = File::open(&dir)?;
     let mut paths = Vec::new();
