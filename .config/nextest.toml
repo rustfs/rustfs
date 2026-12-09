@@ -117,7 +117,7 @@ threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
 # Both scheduler fixtures write receipts to disk under real retry deadlines.
-filter = 'package(rustfs) & (test(/^connect::diagnostics::schedule::tests::/) | (binary(=connect_diagnostic_schedule) & test(=missing_inventory_has_bounded_retries_and_durable_failure_receipt)))'
+filter = '(package(rustfs-connect) & test(/^diagnostics::schedule::tests::/)) | (package(rustfs) & binary(=connect_diagnostic_schedule) & test(=missing_inventory_has_bounded_retries_and_durable_failure_receipt))'
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
@@ -317,7 +317,7 @@ threads-required = "num-test-threads"
 # This cancellation probe hashes the serving executable before acquiring its
 # collector lease. Keep competing test processes out of its 30s startup budget.
 [[profile.default.overrides]]
-filter = 'package(rustfs) & test(=connect::diagnostics::trace_runtime::tests::local_runtime_profile_cancellation_waits_for_lease_release)'
+filter = 'package(rustfs-connect) & test(=diagnostics::trace_runtime::tests::local_runtime_profile_cancellation_waits_for_lease_release)'
 threads-required = "num-test-threads"
 
 # These real IAM/state fixtures keep production lock-acquisition limits while
@@ -501,7 +501,7 @@ package(rustfs-ecstore) & (
 threads-required = "num-test-threads"
 
 [[profile.ci.overrides]]
-filter = 'package(rustfs) & (test(/^connect::diagnostics::schedule::tests::/) | (binary(=connect_diagnostic_schedule) & test(=missing_inventory_has_bounded_retries_and_durable_failure_receipt)))'
+filter = '(package(rustfs-connect) & test(/^diagnostics::schedule::tests::/)) | (package(rustfs) & binary(=connect_diagnostic_schedule) & test(=missing_inventory_has_bounded_retries_and_durable_failure_receipt))'
 threads-required = "num-test-threads"
 
 [[profile.ci.overrides]]
@@ -741,7 +741,7 @@ threads-required = "num-test-threads"
 
 # Preserve the cancellation probe's startup budget and assertions in CI too.
 [[profile.ci.overrides]]
-filter = 'package(rustfs) & test(=connect::diagnostics::trace_runtime::tests::local_runtime_profile_cancellation_waits_for_lease_release)'
+filter = 'package(rustfs-connect) & test(=diagnostics::trace_runtime::tests::local_runtime_profile_cancellation_waits_for_lease_release)'
 threads-required = "num-test-threads"
 
 # Keep the same IAM/state fixture capacity reservation in CI without changing the

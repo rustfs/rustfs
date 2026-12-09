@@ -10,7 +10,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_PATH = ROOT / "protocol" / "agent" / "v1" / "job-envelope.schema.json"
-RUST_JOB_PATH = ROOT / "rustfs" / "src" / "connect" / "diagnostics" / "job.rs"
+RUST_JOB_PATH = ROOT / "crates" / "connect" / "src" / "diagnostics" / "job.rs"
 FIXTURE = ROOT / "protocol" / "agent" / "v1" / "fixtures" / "diagnostic-scheduler" / "health-service-accept-vectors.json"
 
 

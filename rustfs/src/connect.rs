@@ -42,7 +42,7 @@ use crate::storage_api::inspect::{BitrotReader, Erasure, check_valid_bucket_name
 
 pub use rustfs_connect::{
     client, config, credential_store, environment, heartbeat, host, identity, identity_store, inventory, license, license_relay,
-    license_renewal, offline, registration, registration_bootstrap, relay, report_upload, runtime,
+    license_renewal, offline, registration, registration_bootstrap, relay, report_upload,
 };
 
 pub use rustfs_connect::{
@@ -118,9 +118,8 @@ pub use rustfs_connect::{
     save_signed_health_export, save_signed_log_export, save_signed_network_export, save_signed_object_export,
     save_signed_profile_export, save_signed_site_replication_export, save_signed_telemetry_export, save_signed_top_export,
     sign_client_export, sign_drive_export, sign_environment_inventory, sign_health_export, sign_network_export,
-    sign_object_export, sign_site_replication_export, sign_top_export, spawn_environment_schedule, spawn_inventory_runtime,
-    validate_client_limits, validate_drive_limits, validate_object_limits, validate_site_replication_limits,
-    verify_license_artifact,
+    sign_object_export, sign_site_replication_export, sign_top_export, spawn_environment_schedule, validate_client_limits,
+    validate_drive_limits, validate_object_limits, validate_site_replication_limits, verify_license_artifact,
 };
 pub use rustfs_connect::{
     HealthError, HealthSourceObservation, MAX_NETWORK_DURATION, MAX_SAFE_INTEGER, NetworkPeerHarness, NetworkPerformanceError,
@@ -254,14 +253,43 @@ pub mod diagnostics {
 pub(crate) use diagnostics::spawn_local_trace_capture_runtime;
 pub use diagnostics::{collect_runtime_health, execute_diagnostic_job, measure_network};
 
-pub fn spawn_heartbeat_runtime(
-    config: Option<HeartbeatConfig>,
-    parent_shutdown: &CancellationToken,
-    node_summary: impl Fn() -> CoarseNodeSummary + Send + Sync + 'static,
-) -> Result<Option<HeartbeatRuntime>, HeartbeatError> {
-    ensure_connect_host_installed();
-    rustfs_connect::spawn_heartbeat_runtime(config, parent_shutdown, node_summary)
+pub mod runtime {
+    use std::future::Future;
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::{CoarseNodeSummary, HeartbeatConfig, HeartbeatError, InventoryError, InventorySchedule, InventorySnapshot};
+
+    pub use rustfs_connect::runtime::{HeartbeatRuntime, InventoryRuntime, heartbeat_failure_reason, shutdown_connect_runtimes};
+
+    pub fn spawn_heartbeat_runtime<F>(
+        config: Option<HeartbeatConfig>,
+        parent_shutdown: &CancellationToken,
+        sample: F,
+    ) -> Result<Option<HeartbeatRuntime>, HeartbeatError>
+    where
+        F: Fn() -> CoarseNodeSummary + Send + Sync + 'static,
+    {
+        super::ensure_connect_host_installed();
+        rustfs_connect::runtime::spawn_heartbeat_runtime(config, parent_shutdown, sample)
+    }
+
+    pub fn spawn_inventory_runtime<F, Fut>(
+        config: Option<HeartbeatConfig>,
+        schedule: InventorySchedule,
+        parent_shutdown: &CancellationToken,
+        sample: F,
+    ) -> Result<Option<InventoryRuntime>, InventoryError>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<InventorySnapshot, InventoryError>> + Send + 'static,
+    {
+        super::ensure_connect_host_installed();
+        rustfs_connect::runtime::spawn_inventory_runtime(config, schedule, parent_shutdown, sample)
+    }
 }
+
+pub use runtime::{spawn_heartbeat_runtime, spawn_inventory_runtime};
 
 // ============================================================================
 // Server host implementation for `rustfs-connect`
@@ -693,6 +721,7 @@ mod tests {
         const TOP_PREPARED_FILE: &str = "top-provenance-ready";
 
         async fn prepare_top_test_provenance(state: &Path) {
+            super::ensure_connect_host_installed();
             let provenance = executable_provenance()
                 .await
                 .expect("test executable provenance should be available");

@@ -395,16 +395,25 @@ fn target_and_identity(config: &HeartbeatConfig) -> Result<(DiagnosticJobTarget,
 }
 
 struct ExecutableProvenanceCache {
-    value: OnceLock<ProfileProvenance>,
+    digest: OnceLock<String>,
     initialization: tokio::sync::Semaphore,
 }
 
 impl ExecutableProvenanceCache {
     const fn new() -> Self {
         Self {
-            value: OnceLock::new(),
+            digest: OnceLock::new(),
             initialization: tokio::sync::Semaphore::const_new(1),
         }
+    }
+
+    fn build_provenance(digest: String) -> ProfileProvenance {
+        ProfileProvenance::new(
+            rustfs_build_info::build::COMMIT_HASH,
+            digest,
+            env!("CARGO_PKG_VERSION"),
+            crate::host::connect_host().enabled_build_features(),
+        )
     }
 
     fn get_or_initialize(
@@ -412,31 +421,24 @@ impl ExecutableProvenanceCache {
         hash: impl FnOnce() -> Result<String, ()> + Send + 'static,
     ) -> futures::future::BoxFuture<'static, Result<ProfileProvenance, &'static str>> {
         Box::pin(async move {
-            if let Some(provenance) = self.value.get() {
-                return Ok(provenance.clone());
+            if let Some(digest) = self.digest.get() {
+                return Ok(Self::build_provenance(digest.clone()));
             }
             let permit = self.initialization.acquire().await.map_err(|_| "PROVENANCE_FAILED")?;
-            if let Some(provenance) = self.value.get() {
-                return Ok(provenance.clone());
+            if let Some(digest) = self.digest.get() {
+                return Ok(Self::build_provenance(digest.clone()));
             }
 
             // The blocking task owns admission and publishes the digest even
             // when a diagnostic deadline causes its caller to drop the wait.
-            tokio::task::spawn_blocking(move || {
+            let digest = tokio::task::spawn_blocking(move || -> Result<String, &'static str> {
                 let _permit = permit;
                 let digest = hash().map_err(|_| "PROVENANCE_FAILED")?;
-                let provenance = self.value.get_or_init(|| {
-                    ProfileProvenance::new(
-                        rustfs_build_info::build::COMMIT_HASH,
-                        digest,
-                        env!("CARGO_PKG_VERSION"),
-                        crate::host::connect_host().enabled_build_features(),
-                    )
-                });
-                Ok(provenance.clone())
+                Ok(self.digest.get_or_init(|| digest).clone())
             })
             .await
-            .map_err(|_| "PROVENANCE_FAILED")?
+            .map_err(|_| "PROVENANCE_FAILED")??;
+            Ok(Self::build_provenance(digest))
         })
     }
 }
