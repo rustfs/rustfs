@@ -11,45 +11,45 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ResourceSample {
-    pub(crate) cpu_millis: u64,
-    pub(crate) memory_limit: u64,
-    pub(crate) memory_headroom: u64,
-    pub(crate) cpu_usage_usec: Option<u64>,
-    pub(crate) cpu_throttled_usec: Option<u64>,
-    pub(crate) cpu_stall_usec: Option<u64>,
-    pub(crate) memory_stall_usec: Option<u64>,
-    pub(crate) io_stall_usec: Option<u64>,
+pub struct ResourceSample {
+    pub cpu_millis: u64,
+    pub memory_limit: u64,
+    pub memory_headroom: u64,
+    pub cpu_usage_usec: Option<u64>,
+    pub cpu_throttled_usec: Option<u64>,
+    pub cpu_stall_usec: Option<u64>,
+    pub memory_stall_usec: Option<u64>,
+    pub io_stall_usec: Option<u64>,
     /// Changing cgroup membership invalidates cumulative counter differences.
-    pub(crate) identity: u64,
+    pub identity: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CpuQuotaSample {
-    pub(crate) identity: (u64, u64),
-    pub(crate) quota: u64,
-    pub(crate) period: u64,
-    pub(crate) cpu_millis: u64,
-    pub(crate) usage_usec: Option<u64>,
-    pub(crate) throttled_usec: Option<u64>,
+pub struct CpuQuotaSample {
+    pub identity: (u64, u64),
+    pub quota: u64,
+    pub period: u64,
+    pub cpu_millis: u64,
+    pub usage_usec: Option<u64>,
+    pub throttled_usec: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CpuCoreSample {
-    pub(crate) id: u32,
+pub struct CpuCoreSample {
+    pub id: u32,
     // user, nice, system, idle, iowait, irq, softirq and steal; guest time
     // is already included in user/nice and must not be counted again.
-    pub(crate) counters: [u64; 8],
+    pub counters: [u64; 8],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CpuCoreObservation {
-    pub(crate) ticks_per_second: u64,
-    pub(crate) cores: Vec<CpuCoreSample>,
-    pub(crate) sysfs_identity: (u64, u64),
-    pub(crate) cpu_root_identity: (u64, u64),
-    pub(crate) topology: Vec<(u32, SiblingObservation)>,
-    pub(crate) threads: Vec<ThreadObservation>,
+pub struct CpuCoreObservation {
+    pub ticks_per_second: u64,
+    pub cores: Vec<CpuCoreSample>,
+    pub sysfs_identity: (u64, u64),
+    pub cpu_root_identity: (u64, u64),
+    pub topology: Vec<(u32, SiblingObservation)>,
+    pub threads: Vec<ThreadObservation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,6 +326,7 @@ fn allowed_cpu_ids(list: &str) -> io::Result<Vec<u32>> {
     Ok(cpus)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_cpu_cores(contents: &str, expected: &[u32]) -> io::Result<Vec<CpuCoreSample>> {
     let mut cores = Vec::with_capacity(expected.len());
     for line in contents.lines() {
@@ -355,12 +356,13 @@ fn parse_cpu_cores(contents: &str, expected: &[u32]) -> io::Result<Vec<CpuCoreSa
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SiblingObservation {
-    pub(crate) cpu_identity: (u64, u64),
-    pub(crate) topology_identity: (u64, u64),
-    pub(crate) siblings: Vec<u32>,
+pub struct SiblingObservation {
+    pub cpu_identity: (u64, u64),
+    pub topology_identity: (u64, u64),
+    pub siblings: Vec<u32>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn read_sibling_topology(
     cpu_root: &fs::File,
     allowed: &[u32],
@@ -542,10 +544,10 @@ fn allowed_cpus(status: &str) -> io::Result<&str> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ThreadObservation {
-    pub(crate) id: u32,
-    pub(crate) identity: (u64, u64),
-    pub(crate) allowed: Vec<u32>,
+pub struct ThreadObservation {
+    pub id: u32,
+    pub identity: (u64, u64),
+    pub allowed: Vec<u32>,
 }
 
 fn matching_threads(tasks: &fs::File, pid: u32, membership: &str, leader_allowed: &str) -> io::Result<Vec<ThreadObservation>> {
@@ -744,7 +746,7 @@ fn read_limits(scope: &Scope, mut cpus: u64, mut memory: u64, mut headroom: u64)
     })
 }
 
-pub(crate) fn sample() -> io::Result<ResourceSample> {
+pub fn sample() -> io::Result<ResourceSample> {
     sample_at_with_roots(
         Path::new("/proc"),
         std::process::id(),
@@ -756,7 +758,7 @@ pub(crate) fn sample() -> io::Result<ResourceSample> {
     .map(|(sample, _, _)| sample)
 }
 
-pub(crate) fn sample_for_admission() -> io::Result<(ResourceSample, Vec<CpuQuotaSample>, Option<CpuCoreObservation>)> {
+pub fn sample_for_admission() -> io::Result<(ResourceSample, Vec<CpuQuotaSample>, Option<CpuCoreObservation>)> {
     sample_at(Path::new("/proc"), std::process::id())
 }
 

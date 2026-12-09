@@ -17,6 +17,7 @@ members = [
     "rustfs", # Core file system implementation
     "crates/audit", # Audit target management system with multi-target fan-out
     "crates/build-info", # Isolated shadow-rs build metadata with stable rmeta
+    "crates/cgroup-resources", # Cgroup-aware container resource detection and live cgroup v2 sampling
     "crates/checksums", # client checksums
     "crates/common", # Shared utilities and data structures
     "crates/console-assets", # Isolated rust-embed console static assets
@@ -119,6 +120,7 @@ rustfs-heal-contracts = { path = "crates/heal-contracts", version = "1.1.0" }
 rustfs-scanner-metrics = { path = "crates/scanner-metrics", version = "1.1.0" }
 rustfs-audit = { path = "crates/audit", version = "1.1.0" }
 rustfs-build-info = { path = "crates/build-info", version = "1.1.0" }
+rustfs-cgroup-resources = { path = "crates/cgroup-resources", version = "1.1.0" }
 rustfs-checksums = { path = "crates/checksums", version = "1.1.0" }
 rustfs-common = { path = "crates/common", version = "1.1.0" }
 rustfs-console-assets = { path = "crates/console-assets", version = "1.1.0" }
