@@ -241,7 +241,7 @@ With `RUSTFS_DELETE_LOG_ENABLE=true` on Linux 5.8 or newer in `strict` or `file-
 
 Startup replay materializes the existing recovery format before the drive serves requests. `INTENT` restores a prepared journal. `COMMIT` restores the committed target and leave outstanding cleanup to legacy recovery. Replay preserves matching legacy receipts and independent nested keys.
 
-Admission reserves space for COMMIT and HANDOVER in the active segment. A new INTENT can rotate into a fully prepared spare only if that spare also fits all outstanding reservations. If the log lacks room, the delete uses the existing barriers. Admitted transactions append their completion records without allocating a filesystem segment.
+Admission reserves space for COMMIT and HANDOVER in the active segment. A new INTENT can rotate into a fully prepared spare only if that spare also fits all outstanding reservations. If the log lacks room, the delete uses the existing barriers. Admitted transactions append their completion records without allocating a filesystem segment. Rotation wakes the maintenance worker to prepare the next spare outside the append lock. Segment retirement keeps its periodic schedule.
 
 A later mutation of a key whose delete still depends on the log persists the legacy state and appends `HANDOVER`. Volume deletion drains the bucket’s pending log records under the volume mutation guard. A failed handover returns an error for the affected disk operation and keeps its log evidence for replay. The checkpointer and bucket handover serialize filesystem-wide syncs so writeback failures remain visible before retirement. The checkpointer syncs each segment removal before deleting its successor.
 

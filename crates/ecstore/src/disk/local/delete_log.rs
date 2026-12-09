@@ -59,7 +59,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     io::{self, Read},
-    sync::Weak,
+    sync::{Weak, mpsc},
     time::{Duration, Instant},
 };
 
@@ -680,6 +680,9 @@ pub(super) struct DeleteLog {
     append: Mutex<AppendState>,
     durable: Condvar,
     batch: Condvar,
+    spare_needed: mpsc::SyncSender<()>,
+    #[cfg(test)]
+    spare_ready: Condvar,
     registry: Mutex<Registry>,
     #[cfg(test)]
     syncs: std::sync::atomic::AtomicUsize,
@@ -805,7 +808,7 @@ impl DeleteLog {
     /// Replays any log left by an earlier process on this disk and, if
     /// `enable`, returns the disk's log (one per filesystem root and process).
     pub(super) fn open(io_root: &Path, enable: bool) -> io::Result<Option<Arc<Self>>> {
-        Self::open_with(io_root, enable, segment_len(), group_wait())
+        Self::open_with(io_root, enable, segment_len(), group_wait(), Some(CHECKPOINT_INTERVAL))
     }
 
     pub(super) fn open_with(
@@ -813,6 +816,7 @@ impl DeleteLog {
         enable: bool,
         segment_len: u64,
         group_wait: Duration,
+        checkpoint_interval: Option<Duration>,
     ) -> io::Result<Option<Arc<Self>>> {
         if !cfg!(unix) {
             return Ok(None);
@@ -849,6 +853,7 @@ impl DeleteLog {
         // Two zero-filled segments up front: rotation never waits for one.
         let active = create_segment(&dir_path, last_seq + 1, segment_len)?;
         let spare = create_segment(&dir_path, last_seq + 2, segment_len)?;
+        let (spare_needed, spare_request) = mpsc::sync_channel(1);
         let log = Arc::new(Self {
             io_root,
             queue_root,
@@ -874,24 +879,38 @@ impl DeleteLog {
             }),
             durable: Condvar::new(),
             batch: Condvar::new(),
+            spare_needed,
+            #[cfg(test)]
+            spare_ready: Condvar::new(),
             registry: Mutex::new(Registry::default()),
             #[cfg(test)]
             syncs: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             fail_next_sync: std::sync::atomic::AtomicBool::new(false),
         });
-        let weak = Arc::downgrade(&log);
-        std::thread::Builder::new()
-            .name("rustfs-delete-log".to_owned())
-            .spawn(move || {
-                loop {
-                    std::thread::sleep(CHECKPOINT_INTERVAL);
-                    let Some(log) = weak.upgrade() else {
-                        return;
-                    };
-                    log.checkpoint();
-                }
-            })?;
+        if let Some(interval) = checkpoint_interval {
+            let weak = Arc::downgrade(&log);
+            std::thread::Builder::new()
+                .name("rustfs-delete-log".to_owned())
+                .spawn(move || {
+                    let mut checkpoint_at = Instant::now() + interval;
+                    loop {
+                        let remaining = checkpoint_at.saturating_duration_since(Instant::now());
+                        if spare_request.recv_timeout(remaining) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                            return;
+                        }
+                        let Some(log) = weak.upgrade() else {
+                            return;
+                        };
+                        if Instant::now() >= checkpoint_at {
+                            log.checkpoint();
+                            checkpoint_at = Instant::now() + interval;
+                        } else {
+                            log.prepare_spare();
+                        }
+                    }
+                })?;
+        }
         {
             let mut owners = OWNERS.lock();
             owners.retain(|_, log| log.strong_count() != 0);
@@ -946,7 +965,8 @@ impl DeleteLog {
         {
             return Ok(None);
         }
-        if append.active_end + required > self.segment_len {
+        let rotated = append.active_end + required > self.segment_len;
+        if rotated {
             let Some(next) = append.spare.take() else {
                 return Ok(None);
             };
@@ -969,6 +989,11 @@ impl DeleteLog {
         registry.reserved_bytes += reservation;
         *registry.open_segments.entry(segment).or_default() += 1;
         drop(registry);
+        if rotated {
+            // A queued wake already covers an empty spare. Admission and
+            // completion keep using their existing capacity rules.
+            let _ = self.spare_needed.try_send(());
+        }
         os::register_logged_delete(
             lock,
             Arc::new(PendingHandover {
@@ -1329,9 +1354,13 @@ impl DeleteLog {
             let mut append = self.append.lock();
             append.sealed.retain(|(seq, _)| !retire.contains(seq));
         }
+        self.prepare_spare();
+    }
+
+    fn prepare_spare(&self) {
         let wanted = {
             let mut append = self.append.lock();
-            (append.spare.is_none()).then(|| {
+            (append.spare.is_none() && append.failed.is_none()).then(|| {
                 let seq = append.next_seq;
                 append.next_seq += 1;
                 seq
@@ -1346,6 +1375,8 @@ impl DeleteLog {
                 let mut append = self.append.lock();
                 if append.spare.is_none() && segment.seq > append.active.seq {
                     append.spare = Some(segment);
+                    #[cfg(test)]
+                    self.spare_ready.notify_all();
                 } else {
                     drop(append);
                     let _ = std::fs::remove_file(self.dir_path.join(segment_name(seq)));
@@ -1928,13 +1959,13 @@ mod tests {
         let temp = tempfile::tempdir().expect("root");
         let first_mount = File::open(temp.path()).expect("first mount");
         let first_alias = owned_io_path(&first_mount, temp.path());
-        let log = DeleteLog::open_with(&first_alias, true, HEADER_LEN + 4096, Duration::ZERO)
+        let log = DeleteLog::open_with(&first_alias, true, HEADER_LEN + 4096, Duration::ZERO, None)
             .expect("open")
             .expect("enabled");
         assert_ne!(log.io_root, first_alias);
         let next_mount = File::open(temp.path()).expect("next mount");
         let next_alias = owned_io_path(&next_mount, temp.path());
-        let reopened = DeleteLog::open_with(&next_alias, true, HEADER_LEN + 4096, Duration::ZERO)
+        let reopened = DeleteLog::open_with(&next_alias, true, HEADER_LEN + 4096, Duration::ZERO, None)
             .expect("reopen")
             .expect("enabled");
         assert!(Arc::ptr_eq(&log, &reopened));
@@ -1966,7 +1997,7 @@ mod tests {
     #[test]
     fn delete_log_group_commit_acknowledges_only_after_a_later_sync() {
         let temp = tempfile::tempdir().expect("root");
-        let log = DeleteLog::open_with(temp.path(), true, 1 << 20, Duration::ZERO)
+        let log = DeleteLog::open_with(temp.path(), true, 1 << 20, Duration::ZERO, None)
             .expect("open")
             .expect("enabled");
         let lock = os::lookup_metadata_mutation_lock(&temp.path().join("bucket/a"));
@@ -2155,7 +2186,7 @@ mod tests {
     fn delete_log_intent_must_fit_an_empty_segment() {
         let temp = tempfile::tempdir().expect("root");
         let segment_len = HEADER_LEN + 512;
-        let log = DeleteLog::open_with(temp.path(), true, segment_len, Duration::ZERO)
+        let log = DeleteLog::open_with(temp.path(), true, segment_len, Duration::ZERO, None)
             .expect("open")
             .expect("enabled");
         let object = Path::new("bucket/a");
@@ -2185,7 +2216,7 @@ mod tests {
     fn delete_log_reserves_terminal_records_before_admitting_more_intents() {
         let temp = tempfile::tempdir().expect("root");
         let capacity = 4096;
-        let log = DeleteLog::open_with(temp.path(), true, HEADER_LEN + capacity as u64, Duration::ZERO)
+        let log = DeleteLog::open_with(temp.path(), true, HEADER_LEN + capacity as u64, Duration::ZERO, None)
             .expect("open")
             .expect("enabled");
         let object = Path::new("bucket/a");
@@ -2223,7 +2254,7 @@ mod tests {
     #[test]
     fn delete_log_reuses_a_pending_handover_record() {
         let temp = tempfile::tempdir().expect("root");
-        let log = DeleteLog::open_with(temp.path(), true, HEADER_LEN + 4096, Duration::ZERO)
+        let log = DeleteLog::open_with(temp.path(), true, HEADER_LEN + 4096, Duration::ZERO, None)
             .expect("open")
             .expect("enabled");
         let object = Path::new("bucket/a");
@@ -2254,9 +2285,49 @@ mod tests {
     }
 
     #[test]
+    fn delete_log_replenishes_the_spare_without_waiting_for_checkpoint() {
+        let temp = tempfile::tempdir().expect("root");
+        let log = DeleteLog::open_with(temp.path(), true, HEADER_LEN + 4096, Duration::ZERO, Some(Duration::from_secs(60)))
+            .expect("open")
+            .expect("enabled");
+        let object = Path::new("bucket/a");
+        let lock = os::lookup_metadata_mutation_lock(&temp.path().join(object));
+        let body = vec![7u8; 2200];
+        let first = Uuid::new_v4();
+        let lsn = log
+            .log_intent(&intent_for(first, object, &body, b"original"), &lock)
+            .expect("first append")
+            .expect("first admitted");
+        log.wait(lsn).expect("durable intent");
+        let lsn = log.log_commit(first, object).expect("commit").expect("committed");
+        log.wait(lsn).expect("durable commit");
+        log.finish(first, object);
+
+        let next = Uuid::new_v4();
+        let lsn = log
+            .log_intent(&intent_for(next, object, &body, b"original"), &lock)
+            .expect("append after rotation")
+            .expect("admitted");
+        log.wait(lsn).expect("durable on successor");
+
+        let mut append = log.append.lock();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while append.spare.is_none() {
+            assert!(
+                !log.spare_ready.wait_until(&mut append, deadline).timed_out() || append.spare.is_some(),
+                "rotation must wake the worker before its periodic checkpoint"
+            );
+        }
+        assert_eq!(append.active.seq, 2);
+        assert_eq!(append.spare.as_ref().map(|spare| spare.seq), Some(3));
+        drop(append);
+        assert!(log.segments_for_test().contains(&1), "prefill must leave retirement to the checkpoint");
+    }
+
+    #[test]
     fn delete_log_backpressure_keeps_admitted_commit_possible() {
         let temp = tempfile::tempdir().expect("root");
-        let log = DeleteLog::open_with(temp.path(), true, HEADER_LEN + 4096, Duration::ZERO)
+        let log = DeleteLog::open_with(temp.path(), true, HEADER_LEN + 4096, Duration::ZERO, None)
             .expect("open")
             .expect("enabled");
         let object = Path::new("bucket/a");
@@ -2293,7 +2364,7 @@ mod tests {
     fn delete_log_rotates_and_drops_only_segments_without_live_transactions() {
         let temp = tempfile::tempdir().expect("root");
         let segment_len = HEADER_LEN + 4096;
-        let log = DeleteLog::open_with(temp.path(), true, segment_len, Duration::ZERO)
+        let log = DeleteLog::open_with(temp.path(), true, segment_len, Duration::ZERO, None)
             .expect("open")
             .expect("enabled");
         let lock = os::lookup_metadata_mutation_lock(&temp.path().join("bucket/a"));
