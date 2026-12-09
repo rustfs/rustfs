@@ -1,0 +1,97 @@
+# Copyright 2026 RustFS Team
+# SPDX-License-Identifier: Apache-2.0
+name: R2 package backfill
+
+# One-off recovery lane: re-upload the DEB/RPM assets of an already-published
+# release to the Cloudflare R2 release channel. Use it when a release was
+# published without its packaging upload (for example 1.0.7, whose GitHub
+# release carries the packages but whose R2 channel does not). The workflow
+# never rebuilds anything: it uploads the exact published release bytes and
+# verifies them against the release's SHA256SUMS before and after upload.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag whose packages to backfill (for example 1.0.7)
+        required: true
+        type: string
+      r2_prefix:
+        description: R2 key prefix the packages are written to
+        required: false
+        default: artifacts/rustfs/release/
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r2-package-backfill-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      R2_PREFIX: ${{ inputs.r2_prefix }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      AWS_EC2_METADATA_DISABLED: "true"
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+    steps:
+      - name: Download published packages and checksums
+        run: |
+          mkdir -p download
+          gh release download "$TAG" --repo rustfs/rustfs --dir download \
+            --pattern 'rustfs-linux-*.deb' --pattern 'rustfs-linux-*.rpm' \
+            --pattern 'SHA256SUMS'
+          count=$(find download -name 'rustfs-linux-*.deb' -o -name 'rustfs-linux-*.rpm' | wc -l)
+          echo "Downloaded $count package file(s)"
+          test "$count" -gt 0 || { echo "::error::no package assets matched"; exit 1; }
+
+      - name: Verify downloads against SHA256SUMS
+        run: |
+          cd download
+          sha256sum --check --ignore-missing SHA256SUMS
+
+      - name: Upload to R2 (immutable)
+        run: |
+          uploaded=0
+          for f in download/rustfs-linux-*.deb download/rustfs-linux-*.rpm; do
+            [[ -f "$f" ]] || continue
+            name=$(basename "$f")
+            digest=$(sha256sum "$f" | cut -d' ' -f1)
+            echo "Uploading $name (sha256:$digest)"
+            aws s3api put-object \
+              --bucket "$R2_BUCKET" \
+              --key "${R2_PREFIX}${name}" \
+              --body "$f" \
+              --metadata "sha256=$digest" \
+              --if-none-match '*' \
+              --endpoint-url "$R2_ENDPOINT"
+            uploaded=$((uploaded + 1))
+          done
+          echo "Uploaded $uploaded object(s) to ${R2_PREFIX}"
+
+      - name: Verify readback digests
+        run: |
+          mkdir -p readback
+          for f in download/rustfs-linux-*.deb download/rustfs-linux-*.rpm; do
+            [[ -f "$f" ]] || continue
+            name=$(basename "$f")
+            expected=$(sha256sum "$f" | cut -d' ' -f1)
+            aws s3api get-object \
+              --bucket "$R2_BUCKET" \
+              --key "${R2_PREFIX}${name}" \
+              "readback/$name" \
+              --endpoint-url "$R2_ENDPOINT" >/dev/null
+            actual=$(sha256sum "readback/$name" | cut -d' ' -f1)
+            if [[ "$expected" != "$actual" ]]; then
+              echo "::error::readback digest mismatch for $name (expected $expected, got $actual)"
+              exit 1
+            fi
+            echo "Verified $name (sha256:$actual)"
+          done
