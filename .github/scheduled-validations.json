@@ -1282,6 +1282,32 @@
       "origin": "added"
     },
     {
+      "workflow": ".github/workflows/nightly-kani-mcdc.yml",
+      "name": "Nightly Kani and MC/DC Verification",
+      "roles": [
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [
+        "27 8 * * *"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 36,
+      "never_ran_grace_until": "2026-12-16T00:00:00Z",
+      "result_owner": "nightly-kani-mcdc.yml",
+      "disposition": "nightly Kani bounded model checking harnesses across rustfs-utils, rustfs-filemeta, and rustfs-ecstore plus nightly condition/MC/DC coverage on core pure-Rust suites on ubuntu-latest",
+      "failure_owner": "watchdog",
+      "origin": "added"
+    },
+    {
       "workflow": ".github/workflows/nightly-rdma.yml",
       "name": "Nightly RDMA Build",
       "roles": [

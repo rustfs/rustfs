@@ -744,4 +744,46 @@ mod tests {
         assert_eq!(invalid.hard_errors, 1);
         assert_eq!(invalid.early_stop_decision(), None);
     }
+
+    #[test]
+    fn metadata_quorum_intersection_holds_across_all_supported_erasure_geometries() {
+        for total_disks in 1..=16 {
+            for default_parity_count in 0..=(total_disks / 2) {
+                super::metadata_quorum_verification::assert_quorum_intersection(total_disks, default_parity_count);
+            }
+        }
+    }
+}
+
+#[cfg(any(test, kani))]
+mod metadata_quorum_verification {
+    use super::MetadataQuorumAccumulator;
+
+    pub(super) fn assert_quorum_intersection(total_disks: usize, default_parity_count: usize) {
+        let accumulator = MetadataQuorumAccumulator::new(total_disks, default_parity_count, true);
+        let read_quorum = total_disks - default_parity_count;
+        let write_quorum = accumulator.default_write_quorum();
+        let missing_quorum = accumulator.missing_response_quorum();
+
+        assert!((1..=total_disks).contains(&read_quorum));
+        assert!((1..=total_disks).contains(&write_quorum));
+        assert!(read_quorum + write_quorum > total_disks);
+        assert!(write_quorum + write_quorum > total_disks);
+        assert!((1..=total_disks).contains(&missing_quorum));
+        assert!(missing_quorum + write_quorum >= total_disks);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::metadata_quorum_verification;
+
+    #[kani::proof]
+    fn verify_metadata_quorum_accumulator_write_and_read_intersection() {
+        let total_disks: usize = kani::any();
+        let default_parity_count: usize = kani::any();
+        kani::assume(total_disks >= 1 && total_disks <= 16);
+        kani::assume(default_parity_count <= total_disks / 2);
+        metadata_quorum_verification::assert_quorum_intersection(total_disks, default_parity_count);
+    }
 }

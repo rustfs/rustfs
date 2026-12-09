@@ -1,0 +1,339 @@
+# Copyright 2026 RustFS Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Non-blocking nightly formal verification and condition/MC/DC coverage lane
+# (rustfs/backlog#3491).
+#
+# - `kani` runs Kani bounded model checking proof harnesses (`#[cfg(kani)]`)
+#   against pure safety-critical functions in `rustfs-utils`, `rustfs-filemeta`,
+#   and `rustfs-ecstore`, failing closed if any harness fails or zero harnesses
+#   execute in any verified package.
+# - `mcdc` runs nightly `cargo-llvm-cov` with the strictest boolean-condition
+#   instrumentation supported by the active nightly compiler (`--mcdc` when
+#   upstream rust-lang/rust#124144 restores `-Z coverage-options=mcdc`,
+#   otherwise `-Z coverage-options=condition`, falling back to `--branch`) over
+#   pure-Rust core storage, quorum, filemeta, checksum, and policy unit suites.
+
+name: Nightly Kani and MC/DC Verification
+
+on:
+  schedule:
+    # 08:27 UTC daily — staggered clear of existing nightly and weekly lanes.
+    - cron: "27 8 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  kani:
+    name: Kani bounded model checking
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Reclaim hosted runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust environment
+        uses: ./.github/actions/setup
+        with:
+          rust-version: stable
+          cache-shared-key: ci-kani-hosted
+          cache-save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+          install-build-packaging-tools: 'false'
+          install-test-tools: 'false'
+
+      - name: Install pinned Kani verifier
+        run: |
+          set -euo pipefail
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+          cargo kani --version
+
+      - name: Run Kani proof harnesses
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/kani
+
+          run_kani_pkg() {
+            local pkg="$1"
+            shift
+            local log="artifacts/kani/${pkg}.log"
+            echo "=== Kani verification: ${pkg} ==="
+            cargo kani -p "${pkg}" "$@" --lib 2>&1 | tee "${log}"
+          }
+
+          run_kani_pkg rustfs-utils --no-default-features --features path
+          run_kani_pkg rustfs-filemeta
+          run_kani_pkg rustfs-ecstore
+
+      - name: Verify non-empty Kani execution and write summary
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import pathlib
+          import re
+          import sys
+
+          expected_packages = [
+              ("rustfs-utils", 4),
+              ("rustfs-filemeta", 6),
+              ("rustfs-ecstore", 2),
+          ]
+          pattern = re.compile(
+              r"Complete - (\d+) successfully verified harnesses, (\d+) failures, (\d+) total\."
+          )
+
+          print("## Kani Bounded Model Checking")
+          print("")
+          print("| Package | Verified | Failures | Total |")
+          print("| --- | ---: | ---: | ---: |")
+
+          errors = []
+          grand_total = 0
+          for pkg, min_harnesses in expected_packages:
+              log_path = pathlib.Path("artifacts/kani") / f"{pkg}.log"
+              if not log_path.is_file():
+                  errors.append(f"{pkg}: missing verification log {log_path}")
+                  continue
+              matches = pattern.findall(log_path.read_text(encoding="utf-8", errors="replace"))
+              if not matches:
+                  errors.append(f"{pkg}: zero Kani harnesses executed (missing completion summary)")
+                  continue
+              verified, failures, total = (int(v) for v in matches[-1])
+              print(f"| `{pkg}` | {verified} | {failures} | {total} |")
+              grand_total += total
+              if total == 0 or total < min_harnesses:
+                  errors.append(f"{pkg}: expected at least {min_harnesses} harnesses, ran {total}")
+              if failures != 0 or verified != total:
+                  errors.append(f"{pkg}: {verified}/{total} verified, {failures} failures")
+
+          print("")
+          print(f"Total verified harnesses: **{grand_total}**.")
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Upload Kani verification logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: kani-verification-logs-${{ github.run_number }}-${{ github.run_attempt }}
+          path: artifacts/kani
+          retention-days: 30
+          if-no-files-found: ignore
+
+  mcdc:
+    name: Nightly MC/DC coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - name: Reclaim hosted runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust environment
+        uses: ./.github/actions/setup
+        with:
+          rust-version: nightly
+          cache-shared-key: ci-mcdc-hosted
+          cache-save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+          install-build-packaging-tools: 'false'
+          install-test-tools: 'false'
+
+      - name: Install llvm-tools-preview component
+        run: rustup component add llvm-tools-preview --toolchain nightly
+
+      - name: Install pinned cargo-llvm-cov
+        uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5 # v2
+        with:
+          tool: cargo-llvm-cov@0.9.4
+
+      - name: Run instrumented core unit suites
+        id: run-mcdc
+        run: |
+          set -euo pipefail
+          help_line="$(rustc +nightly -Z help | grep -E 'coverage-options=' || true)"
+          cov_flags=()
+          extra_rustflags=""
+          if printf '%s\n' "$help_line" | grep -qw 'mcdc'; then
+            cov_mode="mcdc"
+            cov_flags=(--mcdc)
+          elif printf '%s\n' "$help_line" | grep -qw 'condition'; then
+            cov_mode="condition"
+            extra_rustflags="-Z coverage-options=condition"
+          else
+            cov_mode="branch"
+            cov_flags=(--branch)
+          fi
+          echo "Selected nightly coverage instrumentation mode: ${cov_mode} (${help_line:-no coverage-options help})"
+          echo "mode=${cov_mode}" >> "$GITHUB_OUTPUT"
+          echo "extra_rustflags=${extra_rustflags}" >> "$GITHUB_OUTPUT"
+
+          if [[ -n "$extra_rustflags" ]]; then
+            export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${extra_rustflags}"
+          fi
+
+          cargo +nightly llvm-cov clean --workspace
+          cargo +nightly llvm-cov --no-clean --no-report ${cov_flags[@]+"${cov_flags[@]}"} -p rustfs-utils --features path,hash,http,string --lib
+          cargo +nightly llvm-cov --no-clean --no-report ${cov_flags[@]+"${cov_flags[@]}"} -p rustfs-filemeta --lib
+          cargo +nightly llvm-cov --no-clean --no-report ${cov_flags[@]+"${cov_flags[@]}"} -p rustfs-checksums --lib
+          cargo +nightly llvm-cov --no-clean --no-report ${cov_flags[@]+"${cov_flags[@]}"} -p rustfs-policy --lib
+          cargo +nightly llvm-cov --no-clean --no-report ${cov_flags[@]+"${cov_flags[@]}"} -p rustfs-ecstore --lib -- metadata_quorum:: error_reduce:: erasure_shard_size_and_range_offset_invariants
+
+      - name: Generate JSON and HTML coverage reports
+        env:
+          EXTRA_RUSTFLAGS: ${{ steps.run-mcdc.outputs.extra_rustflags }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$EXTRA_RUSTFLAGS" ]]; then
+            export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${EXTRA_RUSTFLAGS}"
+          fi
+          mkdir -p target/llvm-cov
+          cargo +nightly llvm-cov report --json --output-path target/llvm-cov/mcdc-coverage.json
+          cargo +nightly llvm-cov report --html --output-dir target/llvm-cov
+
+      - name: Verify non-empty coverage report and write summary
+        env:
+          COVERAGE_MODE: ${{ steps.run-mcdc.outputs.mode }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import os
+          import pathlib
+          import sys
+
+          report_path = pathlib.Path("target/llvm-cov/mcdc-coverage.json")
+          if not report_path.is_file() or report_path.stat().st_size == 0:
+              print("::error::Missing or empty coverage JSON report", file=sys.stderr)
+              sys.exit(1)
+
+          payload = json.loads(report_path.read_text(encoding="utf-8"))
+          data = payload.get("data")
+          if not isinstance(data, list) or not data:
+              print("::error::Coverage JSON report contains no data entries", file=sys.stderr)
+              sys.exit(1)
+
+          totals = data[0].get("totals", {})
+          lines = totals.get("lines", {})
+          branches = totals.get("branches", {})
+          mcdc = totals.get("mcdc", {})
+          mode = os.environ.get("COVERAGE_MODE", "unknown")
+
+          if int(lines.get("count", 0)) <= 0:
+              print("::error::Coverage JSON report recorded zero lines", file=sys.stderr)
+              sys.exit(1)
+          if int(branches.get("count", 0)) <= 0:
+              print("::error::Coverage JSON report recorded zero branch points", file=sys.stderr)
+              sys.exit(1)
+          if mode == "mcdc" and int(mcdc.get("count", 0)) <= 0:
+              print("::error::MC/DC mode enabled but report recorded zero MC/DC conditions", file=sys.stderr)
+              sys.exit(1)
+
+          crates = {}
+          for file_entry in data[0].get("files", []):
+              filename = file_entry.get("filename", "")
+              parts = pathlib.Path(filename).parts
+              crate_name = None
+              if "crates" in parts:
+                  idx = parts.index("crates")
+                  if idx + 1 < len(parts):
+                      crate_name = f"crates/{parts[idx + 1]}"
+              if crate_name is None:
+                  continue
+              bucket = crates.setdefault(
+                  crate_name,
+                  {
+                      "lines_covered": 0,
+                      "lines_count": 0,
+                      "branches_covered": 0,
+                      "branches_count": 0,
+                      "mcdc_covered": 0,
+                      "mcdc_count": 0,
+                  },
+              )
+              summary = file_entry.get("summary", {})
+              for key in ("lines", "branches", "mcdc"):
+                  metric = summary.get(key, {})
+                  bucket[f"{key}_covered"] += int(metric.get("covered", 0))
+                  bucket[f"{key}_count"] += int(metric.get("count", 0))
+
+          def fmt_pct(covered: int, count: int) -> str:
+              if count <= 0:
+                  return "n/a"
+              return f"{(100.0 * covered / count):.2f}% ({covered}/{count})"
+
+          print("## Nightly MC/DC and Condition/Branch Coverage")
+          print("")
+          print(f"- Instrumentation mode: `{mode}`")
+          print(
+              f"- Overall lines: {fmt_pct(int(lines.get('covered', 0)), int(lines.get('count', 0)))}"
+          )
+          print(
+              f"- Overall branches/conditions: {fmt_pct(int(branches.get('covered', 0)), int(branches.get('count', 0)))}"
+          )
+          if int(mcdc.get("count", 0)) > 0:
+              print(
+                  f"- Overall MC/DC: {fmt_pct(int(mcdc.get('covered', 0)), int(mcdc.get('count', 0)))}"
+              )
+          print("")
+          print("| Crate | Lines | Branches / Conditions | MC/DC |")
+          print("| --- | ---: | ---: | ---: |")
+          for crate_name in sorted(crates):
+              stats = crates[crate_name]
+              print(
+                  f"| `{crate_name}` | "
+                  f"{fmt_pct(stats['lines_covered'], stats['lines_count'])} | "
+                  f"{fmt_pct(stats['branches_covered'], stats['branches_count'])} | "
+                  f"{fmt_pct(stats['mcdc_covered'], stats['mcdc_count'])} |"
+              )
+          PY
+
+      - name: Upload MC/DC coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mcdc-coverage-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            target/llvm-cov/mcdc-coverage.json
+            target/llvm-cov/html
+          retention-days: 30
+          if-no-files-found: ignore
