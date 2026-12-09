@@ -2277,14 +2277,26 @@ impl ECStore {
         // One host may participate in several pools after expansion. Resolve the
         // namespace against each erasure set so disks from different pools can
         // never be combined into one bucket quorum.
-        // Bucket validation is request-path IO. Keep the previous peer fanout's
-        // latency shape by probing every set concurrently; scanner listings use
-        // a separate bounded path below because they run continuously.
-        let mut scoped_results = futures::future::join_all(self.bucket_sets().map(|(pool_index, set_index, set)| {
-            let result = probe(set);
-            async move { (pool_index, set_index, result.await) }
-        }))
-        .await;
+        // On small/medium clusters keep the full concurrent fanout latency shape;
+        // on wide clusters (>32 sets, e.g. 256 sets = 4,096 drives) bound concurrent
+        // set probes to avoid 4,096-RPC bursts per node at startup/lookup.
+        const PROBE_BUCKET_SETS_MAX_CONCURRENCY: usize = 32;
+        let sets: Vec<(usize, usize, Arc<SetDisks>)> = self.bucket_sets().collect();
+        let mut scoped_results = if sets.len() > PROBE_BUCKET_SETS_MAX_CONCURRENCY {
+            stream::iter(sets.into_iter().map(|(pool_index, set_index, set)| {
+                let result = probe(set);
+                async move { (pool_index, set_index, result.await) }
+            }))
+            .buffer_unordered(PROBE_BUCKET_SETS_MAX_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await
+        } else {
+            futures::future::join_all(sets.into_iter().map(|(pool_index, set_index, set)| {
+                let result = probe(set);
+                async move { (pool_index, set_index, result.await) }
+            }))
+            .await
+        };
         scoped_results.sort_unstable_by_key(|(pool_index, set_index, _)| (*pool_index, *set_index));
 
         let mut first_success = None;
@@ -2391,6 +2403,7 @@ impl ECStore {
     /// read quorum. Metadata loading still validates persisted configuration;
     /// this listing must not be used as a complete scanner or mutation view.
     pub fn list_buckets_for_metadata_startup(&self) -> futures::future::BoxFuture<'_, Result<Vec<BucketInfo>>> {
+        const STARTUP_BUCKET_LIST_SET_CONCURRENCY: usize = 16;
         Box::pin(async move {
             Ok(self
                 .list_bucket_from_sets(
@@ -2398,7 +2411,7 @@ impl ECStore {
                         no_metadata: true,
                         ..Default::default()
                     },
-                    SCANNER_BUCKET_LIST_SET_CONCURRENCY,
+                    STARTUP_BUCKET_LIST_SET_CONCURRENCY,
                     BucketInfoQuorum::Read,
                     None,
                 )

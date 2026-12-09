@@ -98,6 +98,7 @@ fn preflight_startup_rpc_secret_with(
 
 const LOCAL_DECOMMISSION_RESUME_RETRY_DELAY: Duration = Duration::from_secs(5);
 const LOCAL_DECOMMISSION_WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
+const LOCAL_DECOMMISSION_WATCHDOG_LARGE_CLUSTER_INTERVAL: Duration = Duration::from_secs(60);
 const LOCAL_DECOMMISSION_WATCHDOG_MAX_RETRY_DELAY: Duration = Duration::from_secs(60 * 5);
 const REBALANCE_INITIAL_RESUME_DELAY: Duration = Duration::from_secs(10);
 const REBALANCE_RESUME_RETRY_DELAY: Duration = Duration::from_secs(10);
@@ -322,14 +323,41 @@ where
     write_state.ensure_startup_identity_initialized()
 }
 
-async fn run_local_decommission_watchdog<F, Fut, W, Wait>(rx: CancellationToken, mut reconcile: F, mut wait_for_fleet_proof: W)
+#[cfg(test)]
+async fn run_local_decommission_watchdog<F, Fut, W, Wait>(rx: CancellationToken, reconcile: F, wait_for_fleet_proof: W)
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<()>>,
     W: FnMut(CancellationToken) -> Wait,
     Wait: Future<Output = bool>,
 {
+    run_local_decommission_watchdog_with_schedule(
+        rx,
+        reconcile,
+        wait_for_fleet_proof,
+        Duration::ZERO,
+        LOCAL_DECOMMISSION_WATCHDOG_INTERVAL,
+    )
+    .await;
+}
+
+async fn run_local_decommission_watchdog_with_schedule<F, Fut, W, Wait>(
+    rx: CancellationToken,
+    mut reconcile: F,
+    mut wait_for_fleet_proof: W,
+    initial_delay: Duration,
+    idle_interval: Duration,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<()>>,
+    W: FnMut(CancellationToken) -> Wait,
+    Wait: Future<Output = bool>,
+{
     let mut consecutive_failures = 0_u32;
+
+    if !initial_delay.is_zero() && !wait_for_local_decommission_resume_delay(&rx, initial_delay).await {
+        return;
+    }
 
     loop {
         if rx.is_cancelled() {
@@ -339,7 +367,7 @@ where
         let delay = match reconcile().await {
             Ok(()) => {
                 consecutive_failures = 0;
-                LOCAL_DECOMMISSION_WATCHDOG_INTERVAL
+                idle_interval
             }
             Err(err) if crate::core::pools::is_pool_activation_fleet_proof_error(&err) => {
                 info!(
@@ -402,7 +430,23 @@ async fn reconcile_local_decommission_after_init(store: &Arc<ECStore>, rx: Cance
 }
 
 async fn supervise_local_decommission_after_init(store: Arc<ECStore>, rx: CancellationToken) {
-    run_local_decommission_watchdog(
+    let total_drives: usize = store
+        .pools
+        .iter()
+        .map(|pool| pool.disk_set.iter().map(|set| set.set_drive_count).sum::<usize>())
+        .sum();
+    let has_active_decommission = pool_meta_has_active_decommission(&*store.pool_meta.read().await);
+    let (initial_delay, idle_interval) = if total_drives >= 256 {
+        let initial = if has_active_decommission {
+            Duration::ZERO
+        } else {
+            LOCAL_DECOMMISSION_WATCHDOG_LARGE_CLUSTER_INTERVAL
+        };
+        (initial, LOCAL_DECOMMISSION_WATCHDOG_LARGE_CLUSTER_INTERVAL)
+    } else {
+        (Duration::ZERO, LOCAL_DECOMMISSION_WATCHDOG_INTERVAL)
+    };
+    run_local_decommission_watchdog_with_schedule(
         rx.clone(),
         || {
             let store = store.clone();
@@ -410,6 +454,8 @@ async fn supervise_local_decommission_after_init(store: Arc<ECStore>, rx: Cancel
             async move { reconcile_local_decommission_after_init(&store, worker_rx).await }
         },
         crate::services::notification_sys::wait_for_cross_pool_fence_fleet_proof,
+        initial_delay,
+        idle_interval,
     )
     .await;
 }

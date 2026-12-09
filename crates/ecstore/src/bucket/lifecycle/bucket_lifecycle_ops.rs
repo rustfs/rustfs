@@ -2533,18 +2533,36 @@ pub async fn init_background_expiry(api: Arc<ECStore>) {
         return;
     }
     if cluster_total_drives_for_ilm_recovery(&api) >= 256 {
-        // Delay global `.rustfs.sys/ilm/` sweeps on large clusters so metadata and IAM
-        // startup complete without competing against 256-set walk_dir traffic.
+        // Delay and stagger global `.rustfs.sys/ilm/` sweeps on large clusters so
+        // pool-0 leader metadata and IAM startup complete without competing against
+        // 5 simultaneous 256-set walk_dir scans.
         let cancel_token = api.ctx.background_cancel_token().unwrap_or_default();
         tokio::spawn(async move {
+            let step_delay = StdDuration::from_secs(5);
             select! {
                 _ = cancel_token.cancelled() => return,
-                _ = tokio::time::sleep(StdDuration::from_secs(30)) => {}
+                _ = tokio::time::sleep(StdDuration::from_secs(120)) => {}
             }
             let _ = spawn_tier_free_version_recovery_once(api.clone(), &TIER_FREE_VERSION_RECOVERY_STARTED);
+            select! {
+                _ = cancel_token.cancelled() => return,
+                _ = tokio::time::sleep(step_delay) => {}
+            }
             spawn_tier_delete_journal_recovery_once(api.clone());
+            select! {
+                _ = cancel_token.cancelled() => return,
+                _ = tokio::time::sleep(step_delay) => {}
+            }
             spawn_transition_transaction_recovery_once(api.clone());
+            select! {
+                _ = cancel_token.cancelled() => return,
+                _ = tokio::time::sleep(step_delay) => {}
+            }
             spawn_recovery_disposition_maintenance_once(api.clone());
+            select! {
+                _ = cancel_token.cancelled() => return,
+                _ = tokio::time::sleep(step_delay) => {}
+            }
             spawn_manual_transition_job_recovery_once(api);
         });
         return;
