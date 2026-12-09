@@ -1,0 +1,91 @@
+# Copyright 2024 RustFS Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "rustfs-on-demand-migration"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+homepage.workspace = true
+description = "On-demand migration (read-through, list-through, write-back pull queue, and backfill orchestration) for RustFS."
+keywords = ["migration", "s3", "backfill", "object-storage", "rustfs"]
+categories = ["network-programming", "web-programming"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["gcs"]
+fips = ["rustls/fips", "rustfs-signer/fips", "rustfs-utils/fips"]
+gcs = ["dep:google-cloud-auth", "dep:faster-hex"]
+# Test seams for dependents (such as `rustfs` integration/unit tests). Never enable in a release build.
+test-util = []
+
+[dependencies]
+# Internal contract and utility crates only — zero dependency on `rustfs-ecstore`,
+# `rustfs-obs`, or `s3s`. Running-server storage and outbound-client hooks arrive
+# through `OdmStorageHost` and `BackfillStorage`.
+rustfs-signer = { workspace = true }
+rustfs-storage-api = { workspace = true }
+rustfs-utils = { workspace = true, features = ["egress", "http"] }
+
+async-trait = { workspace = true }
+aws-credential-types = { workspace = true }
+aws-sdk-s3 = { workspace = true, default-features = false, features = ["sigv4a", "default-https-client", "rt-tokio"] }
+aws-smithy-http-client = { workspace = true, default-features = false, features = ["rustls-aws-lc"] }
+aws-smithy-runtime-api = { workspace = true, features = ["http-1x"] }
+aws-smithy-types = { workspace = true }
+base64-simd = { workspace = true }
+bytes = { workspace = true, features = ["serde"] }
+faster-hex = { workspace = true, optional = true }
+futures = { workspace = true }
+google-cloud-auth = { workspace = true, optional = true }
+http = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["http1", "http2"] }
+hyper-rustls = { workspace = true, default-features = false, features = ["native-tokio", "http1", "tls12", "logging", "http2", "aws-lc-rs"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+moka = { workspace = true, features = ["sync"] }
+parking_lot = { workspace = true }
+percent-encoding = { workspace = true }
+quick-xml = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "charset", "json", "stream"] }
+rustls = { workspace = true, default-features = false, features = ["aws-lc-rs", "std"] }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true, features = ["parsing", "formatting", "serde", "macros"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
+tower = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true, features = ["v4", "serde"] }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
+
+[dev-dependencies]
+faster-hex = { workspace = true }
+hmac = { workspace = true }
+proptest = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
+tokio-stream = { workspace = true }
+
+[lib]
+doctest = false

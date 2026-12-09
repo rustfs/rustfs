@@ -50,10 +50,8 @@ use super::source_client::{
     SourceTimeouts,
 };
 use super::stats::{GaugeGuard, OdmStats, OdmStatsSnapshot, PullFailureReason};
-use super::storage_api::remote_s3_client::{
-    PathStyle as ClientPathStyle, RemoteCredentials, RemoteS3ClientError, RemoteS3RetryPolicy,
-};
-use super::storage_api::{BUCKET_ON_DEMAND_MIGRATION_CONFIG, register_bucket_config_subscriber};
+use crate::host::register_bucket_config_subscriber;
+use crate::remote_client::{PathStyle as ClientPathStyle, RemoteCredentials, RemoteS3ClientError, RemoteS3RetryPolicy};
 use futures::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -757,17 +755,13 @@ impl OnDemandMigrationSys {
     /// Subscribes `publish` to the on-demand migration bucket config entry.
     /// Returns `false` when the subscription was already registered.
     pub fn register_config_hook(&'static self) -> bool {
-        register_bucket_config_subscriber(
-            "on-demand-migration",
-            BUCKET_ON_DEMAND_MIGRATION_CONFIG,
-            Box::new(move |bucket, _config_file, stored| {
-                self.publish_stored(bucket, stored.map(|(bytes, _, incarnation)| (bytes, incarnation)));
-            }),
-        )
+        register_bucket_config_subscriber(Box::new(move |bucket, stored| {
+            self.publish_stored(bucket, stored);
+        }))
     }
 
     /// Corrupt persisted bytes withdraw state synchronously, just like deletion.
-    fn publish_stored(&'static self, bucket: &str, stored: Option<(&[u8], uuid::Uuid)>) {
+    pub fn publish_stored(&'static self, bucket: &str, stored: Option<(&[u8], uuid::Uuid)>) {
         let incarnation_id = stored.map(|(_, id)| id).unwrap_or_default();
         match stored.map(|(bytes, _)| OnDemandMigrationConfig::from_json(bytes)).transpose() {
             Ok(config) => self.publish_for_incarnation(bucket, incarnation_id, config.as_ref()),
@@ -827,12 +821,12 @@ impl OnDemandMigrationSys {
 
     /// Installs, rebuilds, or removes the bucket state for `config`.
     /// Idempotent: the same config on an installed bucket is a no-op.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub async fn apply(&self, bucket: &str, config: Option<&OnDemandMigrationConfig>) -> ApplyOutcome {
         self.apply_for_incarnation(bucket, uuid::Uuid::from_u128(1), config).await
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn publish(&'static self, bucket: &str, config: Option<&OnDemandMigrationConfig>) {
         self.publish_for_incarnation(bucket, uuid::Uuid::from_u128(1), config);
     }
@@ -916,7 +910,7 @@ impl OnDemandMigrationSys {
 
     /// One-shot lookup: module switch, bucket state, prefix filter,
     /// client availability, negative cache, breaker, in that order.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn resolve(&self, bucket: &str, key: &str) -> Option<OdmLookup> {
         if !self.is_module_enabled() {
             return None;
@@ -1037,8 +1031,8 @@ impl OnDemandMigrationSys {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::on_demand_migration::breaker::BREAKER_FAILURE_THRESHOLD;
-    use crate::on_demand_migration::config::{FilterConfig, PolicyConfig, SourceCredentials, SourceTimeout, TlsConfig};
+    use crate::breaker::BREAKER_FAILURE_THRESHOLD;
+    use crate::config::{FilterConfig, PolicyConfig, SourceCredentials, SourceTimeout, TlsConfig};
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::Barrier;
 
