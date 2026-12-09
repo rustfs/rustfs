@@ -301,16 +301,18 @@ impl LockedCache {
 
     fn exec<T: Clone>(
         target: &mut Arc<CacheEntity<T>>,
-        t: OffsetDateTime,
         changes: Option<&Arc<Mutex<ReloadChanges>>>,
         partition: CachePartition,
         key: &str,
         mut op: impl FnMut(&mut CacheEntity<T>),
     ) -> bool {
-        if target.load_time >= t {
-            return false;
-        }
-
+        // Reload-vs-mutation ordering is enforced by `write_lock` and the
+        // `ReloadChanges` journal rather than wall-clock comparisons. Gating
+        // incremental updates against a non-monotonic `CLOCK_REALTIME`
+        // `load_time` silently drops both cache-miss loads and credential
+        // revocations whenever the system clock steps backward (e.g. NTP step
+        // or TimeChaos recovery) or two operations share a clock tick.
+        //
         // Detach from published snapshots once per partition and transaction.
         op(Arc::make_mut(target));
         if let Some(changes) = changes {
@@ -432,10 +434,9 @@ impl LockedCache {
         self.dirty = true;
     }
 
-    pub(crate) fn add_or_update_policy_doc(&mut self, key: &str, value: &PolicyDoc, t: OffsetDateTime) {
+    pub(crate) fn add_or_update_policy_doc(&mut self, key: &str, value: &PolicyDoc, _t: OffsetDateTime) {
         self.dirty |= Self::exec(
             &mut self.state.policy_docs,
-            t,
             self.reload_changes.as_ref(),
             CachePartition::PolicyDocs,
             key,
@@ -445,23 +446,15 @@ impl LockedCache {
         );
     }
 
-    pub(crate) fn add_or_update_user(&mut self, key: &str, value: &UserIdentity, t: OffsetDateTime) {
-        self.dirty |= Self::exec(
-            &mut self.state.users,
-            t,
-            self.reload_changes.as_ref(),
-            CachePartition::Users,
-            key,
-            |map| {
-                map.insert(key.to_string(), value.clone());
-            },
-        );
+    pub(crate) fn add_or_update_user(&mut self, key: &str, value: &UserIdentity, _t: OffsetDateTime) {
+        self.dirty |= Self::exec(&mut self.state.users, self.reload_changes.as_ref(), CachePartition::Users, key, |map| {
+            map.insert(key.to_string(), value.clone());
+        });
     }
 
-    pub(crate) fn add_or_update_user_policy(&mut self, key: &str, value: &MappedPolicy, t: OffsetDateTime) {
+    pub(crate) fn add_or_update_user_policy(&mut self, key: &str, value: &MappedPolicy, _t: OffsetDateTime) {
         self.dirty |= Self::exec(
             &mut self.state.user_policies,
-            t,
             self.reload_changes.as_ref(),
             CachePartition::UserPolicies,
             key,
@@ -471,10 +464,9 @@ impl LockedCache {
         );
     }
 
-    pub(crate) fn add_or_update_sts_account(&mut self, key: &str, value: &UserIdentity, t: OffsetDateTime) {
+    pub(crate) fn add_or_update_sts_account(&mut self, key: &str, value: &UserIdentity, _t: OffsetDateTime) {
         self.dirty |= Self::exec(
             &mut self.state.sts_accounts,
-            t,
             self.reload_changes.as_ref(),
             CachePartition::StsAccounts,
             key,
@@ -484,10 +476,9 @@ impl LockedCache {
         );
     }
 
-    pub(crate) fn add_or_update_sts_policy(&mut self, key: &str, value: &MappedPolicy, t: OffsetDateTime) {
+    pub(crate) fn add_or_update_sts_policy(&mut self, key: &str, value: &MappedPolicy, _t: OffsetDateTime) {
         self.dirty |= Self::exec(
             &mut self.state.sts_policies,
-            t,
             self.reload_changes.as_ref(),
             CachePartition::StsPolicies,
             key,
@@ -497,23 +488,15 @@ impl LockedCache {
         );
     }
 
-    pub(crate) fn add_or_update_group(&mut self, key: &str, value: &GroupInfo, t: OffsetDateTime) {
-        self.dirty |= Self::exec(
-            &mut self.state.groups,
-            t,
-            self.reload_changes.as_ref(),
-            CachePartition::Groups,
-            key,
-            |map| {
-                map.insert(key.to_string(), value.clone());
-            },
-        );
+    pub(crate) fn add_or_update_group(&mut self, key: &str, value: &GroupInfo, _t: OffsetDateTime) {
+        self.dirty |= Self::exec(&mut self.state.groups, self.reload_changes.as_ref(), CachePartition::Groups, key, |map| {
+            map.insert(key.to_string(), value.clone());
+        });
     }
 
-    pub(crate) fn add_or_update_user_group_membership(&mut self, key: &str, value: &HashSet<String>, t: OffsetDateTime) {
+    pub(crate) fn add_or_update_user_group_membership(&mut self, key: &str, value: &HashSet<String>, _t: OffsetDateTime) {
         self.dirty |= Self::exec(
             &mut self.state.user_group_memberships,
-            t,
             self.reload_changes.as_ref(),
             CachePartition::UserGroupMemberships,
             key,
@@ -523,10 +506,9 @@ impl LockedCache {
         );
     }
 
-    pub(crate) fn add_or_update_group_policy(&mut self, key: &str, value: &MappedPolicy, t: OffsetDateTime) {
+    pub(crate) fn add_or_update_group_policy(&mut self, key: &str, value: &MappedPolicy, _t: OffsetDateTime) {
         self.dirty |= Self::exec(
             &mut self.state.group_policies,
-            t,
             self.reload_changes.as_ref(),
             CachePartition::GroupPolicies,
             key,
@@ -536,10 +518,9 @@ impl LockedCache {
         );
     }
 
-    pub(crate) fn delete_policy_doc(&mut self, key: &str, t: OffsetDateTime) {
+    pub(crate) fn delete_policy_doc(&mut self, key: &str, _t: OffsetDateTime) {
         self.dirty |= Self::exec(
             &mut self.state.policy_docs,
-            t,
             self.reload_changes.as_ref(),
             CachePartition::PolicyDocs,
             key,
@@ -549,23 +530,15 @@ impl LockedCache {
         );
     }
 
-    pub(crate) fn delete_user(&mut self, key: &str, t: OffsetDateTime) {
-        self.dirty |= Self::exec(
-            &mut self.state.users,
-            t,
-            self.reload_changes.as_ref(),
-            CachePartition::Users,
-            key,
-            |map| {
-                map.remove(key);
-            },
-        );
+    pub(crate) fn delete_user(&mut self, key: &str, _t: OffsetDateTime) {
+        self.dirty |= Self::exec(&mut self.state.users, self.reload_changes.as_ref(), CachePartition::Users, key, |map| {
+            map.remove(key);
+        });
     }
 
-    pub(crate) fn delete_user_policy(&mut self, key: &str, t: OffsetDateTime) {
+    pub(crate) fn delete_user_policy(&mut self, key: &str, _t: OffsetDateTime) {
         self.dirty |= Self::exec(
             &mut self.state.user_policies,
-            t,
             self.reload_changes.as_ref(),
             CachePartition::UserPolicies,
             key,
@@ -575,10 +548,9 @@ impl LockedCache {
         );
     }
 
-    pub(crate) fn delete_user_group_membership(&mut self, key: &str, t: OffsetDateTime) {
+    pub(crate) fn delete_user_group_membership(&mut self, key: &str, _t: OffsetDateTime) {
         self.dirty |= Self::exec(
             &mut self.state.user_group_memberships,
-            t,
             self.reload_changes.as_ref(),
             CachePartition::UserGroupMemberships,
             key,
@@ -588,10 +560,9 @@ impl LockedCache {
         );
     }
 
-    pub(crate) fn delete_sts_account(&mut self, key: &str, t: OffsetDateTime) {
+    pub(crate) fn delete_sts_account(&mut self, key: &str, _t: OffsetDateTime) {
         self.dirty |= Self::exec(
             &mut self.state.sts_accounts,
-            t,
             self.reload_changes.as_ref(),
             CachePartition::StsAccounts,
             key,
@@ -601,10 +572,9 @@ impl LockedCache {
         );
     }
 
-    pub(crate) fn delete_sts_policy(&mut self, key: &str, t: OffsetDateTime) {
+    pub(crate) fn delete_sts_policy(&mut self, key: &str, _t: OffsetDateTime) {
         self.dirty |= Self::exec(
             &mut self.state.sts_policies,
-            t,
             self.reload_changes.as_ref(),
             CachePartition::StsPolicies,
             key,
@@ -614,23 +584,15 @@ impl LockedCache {
         );
     }
 
-    pub(crate) fn delete_group(&mut self, key: &str, t: OffsetDateTime) {
-        self.dirty |= Self::exec(
-            &mut self.state.groups,
-            t,
-            self.reload_changes.as_ref(),
-            CachePartition::Groups,
-            key,
-            |map| {
-                map.remove(key);
-            },
-        );
+    pub(crate) fn delete_group(&mut self, key: &str, _t: OffsetDateTime) {
+        self.dirty |= Self::exec(&mut self.state.groups, self.reload_changes.as_ref(), CachePartition::Groups, key, |map| {
+            map.remove(key);
+        });
     }
 
-    pub(crate) fn delete_group_policy(&mut self, key: &str, t: OffsetDateTime) {
+    pub(crate) fn delete_group_policy(&mut self, key: &str, _t: OffsetDateTime) {
         self.dirty |= Self::exec(
             &mut self.state.group_policies,
-            t,
             self.reload_changes.as_ref(),
             CachePartition::GroupPolicies,
             key,
@@ -968,5 +930,70 @@ mod tests {
         let after = cache.snapshot();
         assert!(after.users.contains_key("snapshot-user"));
         assert!(after.user_policies.contains_key("snapshot-user"));
+    }
+
+    #[tokio::test]
+    async fn incremental_mutations_apply_after_backward_wall_clock_step() {
+        use super::{CacheEntity, CachePartition};
+
+        let cache = Cache::default();
+        let old_user = UserIdentity {
+            version: 1,
+            ..Default::default()
+        };
+        let rotated_user = UserIdentity {
+            version: 2,
+            ..Default::default()
+        };
+        let new_user = UserIdentity {
+            version: 3,
+            ..Default::default()
+        };
+
+        // Simulate a periodic full reload stamped while CLOCK_REALTIME was skewed ahead.
+        cache.with_write_lock(|locked| {
+            locked.replace_users(CacheEntity::new(std::collections::HashMap::from([
+                ("existing".to_string(), old_user.clone()),
+                ("revoked".to_string(), old_user.clone()),
+            ])));
+            locked.replace_user_policies(CacheEntity::new(std::collections::HashMap::new()));
+            locked.replace_sts_accounts(CacheEntity::new(std::collections::HashMap::from([(
+                "sts-revoked".to_string(),
+                old_user.clone(),
+            )])));
+        });
+
+        // After the wall clock steps backward by 120s (e.g., NTP correction or TimeChaos
+        // recovery), incremental mutations carry timestamps earlier than `load_time`.
+        let stepped_back = OffsetDateTime::now_utc() - time::Duration::seconds(120);
+        let reload = cache.begin_reload().await;
+        cache.with_write_lock(|locked| {
+            locked.add_or_update_user("created-after-step", &new_user, stepped_back);
+            locked.add_or_update_user("existing", &rotated_user, stepped_back);
+            locked.add_or_update_user_policy("created-after-step", &MappedPolicy::new("readwrite"), stepped_back);
+            locked.delete_user("revoked", stepped_back);
+            locked.delete_sts_account("sts-revoked", stepped_back);
+        });
+
+        let snapshot = cache.snapshot();
+        assert_eq!(snapshot.users.get("created-after-step").map(|u| u.version), Some(3));
+        assert_eq!(snapshot.users.get("existing").map(|u| u.version), Some(2));
+        assert!(snapshot.user_policies.contains_key("created-after-step"));
+        assert!(!snapshot.users.contains_key("revoked"));
+        assert!(!snapshot.sts_accounts.contains_key("sts-revoked"));
+
+        // Ensure those post-step-back mutations were also journaled into the active reload.
+        let mut stale_loaded = CacheEntity::new(std::collections::HashMap::from([
+            ("existing".to_string(), old_user.clone()),
+            ("revoked".to_string(), old_user),
+        ]));
+        cache.with_write_lock(|locked| {
+            reload.merge_partition(CachePartition::Users, &mut stale_loaded, &locked.state().users);
+            locked.replace_users(stale_loaded);
+        });
+        let merged = cache.snapshot();
+        assert_eq!(merged.users.get("created-after-step").map(|u| u.version), Some(3));
+        assert_eq!(merged.users.get("existing").map(|u| u.version), Some(2));
+        assert!(!merged.users.contains_key("revoked"));
     }
 }
