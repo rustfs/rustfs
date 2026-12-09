@@ -332,7 +332,7 @@ async fn completes_every_upload(server: rustfs::embedded::RustFSServer, divergen
         ),
         (
             "part without a number",
-            "Some(400) Some(\"InvalidPart\") Some(\"Part number 0 must be between 1 and 10000\")",
+            "Some(400) Some(\"InvalidArgument\") Some(\"PartNumber must be >= 1\")",
         ),
         (
             "two checksum headers",
