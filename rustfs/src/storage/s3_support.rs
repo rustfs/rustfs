@@ -28,6 +28,7 @@ use rustfs_gateway_types::persistence::{
     PersistedLambdaFunctionConfiguration, PersistedNotificationConfigurationFilter, PersistedQueueConfiguration,
     PersistedTopicConfiguration,
 };
+use rustfs_gateway_types::{Timestamp, TimestampFormat};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 use rustfs_targets::EventName;
 use rustfs_targets::arn::{TargetID, TargetIDError};
@@ -77,6 +78,15 @@ pub(crate) fn parse_object_version_id(version_id: Option<String>) -> S3Result<Op
 
 pub const RFC1123: &[FormatItem<'_>] =
     format_description!("[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT");
+
+/// Parses an `If-Modified-Since` / `If-Unmodified-Since` value as an RFC 9110 HTTP-date.
+///
+/// HTTP-date accepts the IMF-fixdate form and the two obsolete RFC 850 and asctime forms; a client
+/// that sends one is still a client. The gateway's wire decoder and its canonical precondition
+/// evaluator read the same grammar, so this reuses that parser rather than a second, narrower one.
+fn parse_http_date_condition(value: &str) -> Option<Timestamp> {
+    Timestamp::parse(value, TimestampFormat::HttpDate).ok()
+}
 
 fn format_object_lock_timestamp(timestamp: OffsetDateTime) -> String {
     timestamp.format(&Rfc3339).unwrap_or_default()
@@ -643,8 +653,8 @@ pub(crate) fn evaluate_read_preconditions(
     if if_match.is_none()
         && let Some(t) = mod_time
         && let Some(if_unmodified_since) = if_unmodified_since
-        && let Ok(given_time) = time::PrimitiveDateTime::parse(if_unmodified_since, &RFC1123).map(|dt| dt.assume_utc())
-        && t.unix_timestamp() > given_time.unix_timestamp()
+        && let Some(given_time) = parse_http_date_condition(if_unmodified_since)
+        && t.unix_timestamp() > given_time.secs()
     {
         return Err(S3ErrorCode::PreconditionFailed);
     }
@@ -656,14 +666,14 @@ pub(crate) fn evaluate_read_preconditions(
         return Err(S3ErrorCode::NotModified);
     }
 
-    // If-Modified-Since (only when If-None-Match is absent — semantics per RFC 7232; dates use RFC 1123 format).
+    // If-Modified-Since (only when If-None-Match is absent — semantics per RFC 7232).
     // S3 ignores a date later than the current time and serves the object (the rule of RFC 2616 section 14.25).
     if if_none_match.is_none()
         && let Some(t) = mod_time
         && let Some(if_modified_since) = if_modified_since
-        && let Ok(given_time) = time::PrimitiveDateTime::parse(if_modified_since, &RFC1123).map(|dt| dt.assume_utc())
-        && given_time <= OffsetDateTime::now_utc()
-        && t.unix_timestamp() <= given_time.unix_timestamp()
+        && let Some(given_time) = parse_http_date_condition(if_modified_since)
+        && given_time <= Timestamp::from_secs(OffsetDateTime::now_utc().unix_timestamp())
+        && t.unix_timestamp() <= given_time.secs()
     {
         return Err(S3ErrorCode::NotModified);
     }
