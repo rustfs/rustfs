@@ -724,9 +724,9 @@ impl HealManager {
         let config = self.config.clone();
         let notify = self.notify.clone();
         let cancelled = self.cancel_token.clone();
+        let runtime = self.runtime.clone();
         work.spawn(move |_| async move {
-            let mut ticker = interval(config.read().await.heal_interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut ticker = runtime.interval_skip(config.read().await.heal_interval);
             while !pending.is_empty() {
                 tokio::select! {
                     _ = cancelled.cancelled() => return,

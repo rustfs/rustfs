@@ -591,6 +591,7 @@ async fn torn_intent_recovery_cas_preserves_a_concurrent_valid_binding() {
         throttle: Mutex::new(PersistThrottle::new()),
         persistence_lock: tokio::sync::Mutex::new(()),
         state_file: ResumeStateFile::ReplacementIntent,
+        runtime: HealRuntime::prod(),
     };
     let error = match loser.publish_new_replacement_intent(Some(expected)).await {
         Ok(()) => panic!("a stale torn-intent recovery must not overwrite a concurrent valid binding"),

@@ -26,6 +26,7 @@ use crate::heal::{
     },
     storage::{HealBucketUsageBaseline, HealStorageAPI, next_heal_listing_token},
 };
+use crate::sys::{HealClock as _, HealInstant, HealRuntime};
 use crate::{Error, Result};
 use metrics::{counter, histogram};
 use rustfs_common::trace_bus::{TraceEvent, TraceFunc, TraceKind, trace_emit};
@@ -40,7 +41,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
@@ -417,6 +418,24 @@ impl HealRequest {
         Self::with_id(Uuid::new_v4().to_string(), heal_type, options, priority)
     }
 
+    pub fn new_with_runtime(heal_type: HealType, options: HealOptions, priority: HealPriority, runtime: &HealRuntime) -> Self {
+        let now = runtime.now_system();
+        Self {
+            id: runtime.gen_uuid_v4().to_string(),
+            heal_type,
+            bucket_incarnation_id: None,
+            expected_mrf_bucket_incarnation_id: None,
+            options,
+            priority,
+            source: HealRequestSource::Internal,
+            force_start: false,
+            retry_attempts: 0,
+            heal_endpoints: Vec::new(),
+            created_at: now,
+            enqueued_at: now,
+        }
+    }
+
     pub(crate) fn with_id(id: String, heal_type: HealType, options: HealOptions, priority: HealPriority) -> Self {
         let now = SystemTime::now();
         Self {
@@ -558,7 +577,9 @@ pub struct HealTask {
     /// Completed time
     pub completed_at: Arc<RwLock<Option<SystemTime>>>,
     /// Task start instant for timeout calculation (monotonic)
-    task_start_instant: Arc<RwLock<Option<Instant>>>,
+    task_start_instant: Arc<RwLock<Option<HealInstant>>>,
+    /// Zero-overhead clock/timer/RNG runtime facade.
+    runtime: HealRuntime,
     /// Cancel token
     pub cancel_token: tokio_util::sync::CancellationToken,
     /// Storage layer interface
@@ -624,6 +645,7 @@ impl HealTask {
             started_at: Arc::new(RwLock::new(None)),
             completed_at: Arc::new(RwLock::new(None)),
             task_start_instant: Arc::new(RwLock::new(None)),
+            runtime: HealRuntime::default(),
             cancel_token: tokio_util::sync::CancellationToken::new(),
             storage,
             mainline_pacer: None,
@@ -741,13 +763,13 @@ impl HealTask {
             retry_attempts: self.retry_attempts.saturating_add(1),
             heal_endpoints: self.heal_endpoints.clone(),
             created_at: self.created_at,
-            enqueued_at: SystemTime::now(),
+            enqueued_at: self.runtime.now_system(),
         }
     }
 
     #[cfg(test)]
     pub(crate) async fn set_execution_elapsed_for_test(&self, elapsed: Duration) {
-        *self.task_start_instant.write().await = Some(Instant::now() - elapsed);
+        *self.task_start_instant.write().await = Some(self.runtime.now_instant() - elapsed);
     }
 
     pub(crate) async fn retry_request_with_remaining_timeout(&self) -> Result<HealRequest> {
@@ -773,6 +795,15 @@ impl HealTask {
     pub(crate) fn with_mainline_pacer(mut self, pacer: Option<super::pacing::ForegroundPacing>) -> Self {
         self.mainline_pacer = pacer;
         self
+    }
+
+    pub fn with_runtime(mut self, runtime: HealRuntime) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    pub fn runtime(&self) -> &HealRuntime {
+        &self.runtime
     }
 
     pub(crate) fn with_admin_recovery(mut self, recovery: Arc<super::manager::root_recovery::RootHealRecovery>) -> Self {
@@ -1031,7 +1062,7 @@ impl HealTask {
         if let Some(total) = self.options.timeout {
             let start_instant = { *self.task_start_instant.read().await };
             if let Some(started_at) = start_instant {
-                let elapsed = started_at.elapsed();
+                let elapsed = self.runtime.elapsed(started_at);
                 if elapsed >= total {
                     return Err(Error::TaskTimeout);
                 }
@@ -1074,7 +1105,7 @@ impl HealTask {
             let mut fut = Box::pin(fut);
             tokio::select! {
                 _ = cancel_token.cancelled() => Err(Error::TaskCancelled),
-                _ = tokio::time::sleep(remaining) => Err(Error::TaskTimeout),
+                _ = self.runtime.sleep(remaining) => Err(Error::TaskTimeout),
                 result = &mut fut => result,
             }
         } else {
@@ -1231,8 +1262,11 @@ impl HealTask {
             return false;
         }
 
-        self.record_deferred_object(HealDeferredReason::DanglingDeleteGrace, err.dangling_delete_retry_not_before())
-            .await;
+        self.record_deferred_object(
+            HealDeferredReason::DanglingDeleteGrace,
+            err.dangling_delete_retry_not_before_at(self.runtime.now_system()),
+        )
+        .await;
 
         warn!(
             target: "rustfs::heal::task",
@@ -1287,8 +1321,8 @@ impl HealTask {
     async fn execute_inner(&self, parent: Option<super::manager::HealWork>) -> Result<()> {
         self.outcome.write().await.start();
         // update status and timestamps atomically to avoid race conditions
-        let now = SystemTime::now();
-        let start_instant = Instant::now();
+        let now = self.runtime.now_system();
+        let start_instant = self.runtime.now_instant();
         let queue_delay = now.duration_since(self.enqueued_at).unwrap_or_default();
         let type_label = self.metric_type_label().to_string();
         let set_label = self.metric_set_label();
@@ -1476,7 +1510,7 @@ impl HealTask {
         // update completed time and status
         {
             let mut completed_at = self.completed_at.write().await;
-            *completed_at = Some(SystemTime::now());
+            *completed_at = Some(self.runtime.now_system());
         }
 
         match &result {
@@ -1571,7 +1605,7 @@ impl HealTask {
             .as_ref()
             .err()
             .filter(|error| !matches!(error, Error::LegacyMrfUnverified { .. }));
-        self.emit_trace_task_state(terminal_state, start_instant.elapsed(), terminal_error);
+        self.emit_trace_task_state(terminal_state, self.runtime.elapsed(start_instant), terminal_error);
 
         result
     }

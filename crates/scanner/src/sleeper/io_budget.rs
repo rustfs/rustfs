@@ -33,13 +33,16 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
+use crate::sys::{ScannerClock as _, ScannerInstant, ScannerRuntime};
 use rustfs_config::{
     DEFAULT_SCANNER_DISK_IO_BUDGET_FLASH_BYTES_PER_SEC, DEFAULT_SCANNER_DISK_IO_BUDGET_FLASH_IOPS,
     DEFAULT_SCANNER_DISK_IO_BUDGET_ROTATIONAL_BYTES_PER_SEC, DEFAULT_SCANNER_DISK_IO_BUDGET_ROTATIONAL_IOPS, ScannerSpeed,
 };
 use rustfs_scanner_metrics::metrics::global_metrics;
 use serde::Serialize;
-use tokio::time::{Duration, Instant};
+use tokio::time::Duration;
+#[cfg(test)]
+use tokio::time::Instant;
 use tracing::info;
 
 const LOG_COMPONENT_SCANNER: &str = "scanner";
@@ -184,11 +187,11 @@ struct TokenBucket {
     rate_per_sec: f64,
     capacity: f64,
     tokens: f64,
-    refilled_at: Instant,
+    refilled_at: ScannerInstant,
 }
 
 impl TokenBucket {
-    fn new(rate_per_sec: u64, now: Instant) -> Self {
+    fn new(rate_per_sec: u64, now: ScannerInstant) -> Self {
         let rate_per_sec = count_as_f64(rate_per_sec);
         let capacity = Self::capacity_for(rate_per_sec);
         Self {
@@ -203,14 +206,14 @@ impl TokenBucket {
         (rate_per_sec * BURST_WINDOW_SECS).max(1.0)
     }
 
-    fn reconfigure(&mut self, rate_per_sec: u64, now: Instant) {
+    fn reconfigure(&mut self, rate_per_sec: u64, now: ScannerInstant) {
         self.refill(now);
         self.rate_per_sec = count_as_f64(rate_per_sec);
         self.capacity = Self::capacity_for(self.rate_per_sec);
         self.tokens = self.tokens.min(self.capacity);
     }
 
-    fn refill(&mut self, now: Instant) {
+    fn refill(&mut self, now: ScannerInstant) {
         let elapsed = now.saturating_duration_since(self.refilled_at).as_secs_f64();
         self.tokens = (self.tokens + elapsed * self.rate_per_sec).min(self.capacity);
         self.refilled_at = now;
@@ -220,7 +223,7 @@ impl TokenBucket {
     /// bucket is non-negative again, capped at the max wait. Debt is bounded
     /// to one burst window so an oversized charge costs at most the max wait
     /// plus one window, never a permanent stall.
-    fn charge(&mut self, amount: f64, now: Instant) -> Duration {
+    fn charge(&mut self, amount: f64, now: ScannerInstant) -> Duration {
         self.refill(now);
         self.tokens -= amount;
         if self.tokens >= 0.0 {
@@ -246,7 +249,7 @@ struct BudgetState {
 }
 
 impl BudgetState {
-    fn new(limits: ScannerDiskIoBudgetLimits, now: Instant) -> Self {
+    fn new(limits: ScannerDiskIoBudgetLimits, now: ScannerInstant) -> Self {
         Self {
             limits,
             iops: limits.iops.map(|rate| TokenBucket::new(rate, now)),
@@ -254,13 +257,13 @@ impl BudgetState {
         }
     }
 
-    fn reconfigure(&mut self, limits: ScannerDiskIoBudgetLimits, now: Instant) {
+    fn reconfigure(&mut self, limits: ScannerDiskIoBudgetLimits, now: ScannerInstant) {
         Self::reconfigure_axis(&mut self.iops, limits.iops, now);
         Self::reconfigure_axis(&mut self.bytes, limits.bytes_per_sec, now);
         self.limits = limits;
     }
 
-    fn reconfigure_axis(bucket: &mut Option<TokenBucket>, rate: Option<u64>, now: Instant) {
+    fn reconfigure_axis(bucket: &mut Option<TokenBucket>, rate: Option<u64>, now: ScannerInstant) {
         match (bucket.as_mut(), rate) {
             (Some(bucket), Some(rate)) => bucket.reconfigure(rate, now),
             (None, Some(rate)) => *bucket = Some(TokenBucket::new(rate, now)),
@@ -279,10 +282,33 @@ pub struct ScannerDiskIoBudget {
     wait_millis: AtomicU64,
     charged_ops: AtomicU64,
     charged_bytes: AtomicU64,
+    runtime: ScannerRuntime,
 }
 
 impl ScannerDiskIoBudget {
-    fn new(disk: String, media: ScannerDiskMedia, limits: ScannerDiskIoBudgetLimits, now: Instant) -> Self {
+    #[cfg(test)]
+    fn new(disk: String, media: ScannerDiskMedia, limits: ScannerDiskIoBudgetLimits, now: impl Into<ScannerInstant>) -> Self {
+        Self::new_with_runtime_at(disk, media, limits, now.into(), ScannerRuntime::prod())
+    }
+
+    /// Construct a disk I/O budget bound to an explicit [`ScannerRuntime`].
+    pub fn new_with_runtime(
+        disk: String,
+        media: ScannerDiskMedia,
+        limits: ScannerDiskIoBudgetLimits,
+        runtime: ScannerRuntime,
+    ) -> Self {
+        let now = runtime.now_instant();
+        Self::new_with_runtime_at(disk, media, limits, now, runtime)
+    }
+
+    fn new_with_runtime_at(
+        disk: String,
+        media: ScannerDiskMedia,
+        limits: ScannerDiskIoBudgetLimits,
+        now: ScannerInstant,
+        runtime: ScannerRuntime,
+    ) -> Self {
         Self {
             disk,
             media,
@@ -291,6 +317,7 @@ impl ScannerDiskIoBudget {
             wait_millis: AtomicU64::new(0),
             charged_ops: AtomicU64::new(0),
             charged_bytes: AtomicU64::new(0),
+            runtime,
         }
     }
 
@@ -309,7 +336,7 @@ impl ScannerDiskIoBudget {
     }
 
     pub(super) fn reconfigure(&self, limits: ScannerDiskIoBudgetLimits) {
-        let now = Instant::now();
+        let now = self.runtime.now_instant();
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -321,7 +348,7 @@ impl ScannerDiskIoBudget {
     pub fn charge(&self, ops: u64, bytes: u64) -> Duration {
         self.charged_ops.fetch_add(ops, Ordering::Relaxed);
         self.charged_bytes.fetch_add(bytes, Ordering::Relaxed);
-        let now = Instant::now();
+        let now = self.runtime.now_instant();
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut wait = Duration::ZERO;
         if ops > 0
@@ -344,7 +371,7 @@ impl ScannerDiskIoBudget {
         if wait.is_zero() {
             return;
         }
-        tokio::time::sleep(wait).await;
+        self.runtime.sleep(wait).await;
         self.record_wait(wait);
     }
 
@@ -406,7 +433,7 @@ pub(crate) fn disk_io_budget_for(disk_path: &Path) -> Arc<ScannerDiskIoBudget> {
     let media = detect_disk_media(disk_path);
     let config = current_disk_io_budget_config();
     let limits = resolve_disk_io_budget(config, media);
-    let budget = Arc::new(ScannerDiskIoBudget::new(key.clone(), media, limits, Instant::now()));
+    let budget = Arc::new(ScannerDiskIoBudget::new_with_runtime(key.clone(), media, limits, ScannerRuntime::prod()));
     info!(
         target: "rustfs::scanner",
         event = EVENT_SCANNER_DISK_IO_BUDGET,

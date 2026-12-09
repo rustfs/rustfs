@@ -32,7 +32,7 @@ impl Drop for IdleGuard {
 #[test]
 fn debt_boundaries_and_overflow() {
     let config = DynamicSleeper::new(ScannerSpeed::Default).read_config();
-    let now = Instant::now();
+    let now = ScannerRuntime::prod().now_instant();
     let mut debt = PacingDebt::default();
     debt.charge(Duration::ZERO, now);
     assert!(!debt.due(config, now));

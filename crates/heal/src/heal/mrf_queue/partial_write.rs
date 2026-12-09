@@ -16,6 +16,7 @@ use super::{
     HealManager, MrfConsumerConfig, MrfDurableRepairAnchor, MrfIntent, MrfKind, MrfLegacyRiskAcceptanceRequest, MrfQueueKey,
     queue_key, submit_mrf_heal_request,
 };
+use crate::sys::{HealClock as _, HealInstant, HealRuntime};
 use rustfs_common::mrf_channel::{
     MrfDurableAdmissionError, MrfIngressResult, MrfVerifiedRepairDisposition, MrfVerifiedRepairEvent, release_mrf_intent,
     try_rearm_mrf_replay_intent,
@@ -24,8 +25,7 @@ use rustfs_heal_contracts::heal_channel::HealAdmissionResult;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::time::Instant;
+use std::time::Duration;
 use uuid::Uuid;
 
 const MAX_OPERATOR_REASON_BYTES: usize = 1024;
@@ -239,7 +239,7 @@ struct Responsibility {
     last_operator_acceptance: Option<MrfOperatorAcceptance>,
     state: ResponsibilityState,
     retry_queued: bool,
-    next_attempt: Instant,
+    next_attempt: HealInstant,
     // Process-local pacing does not alter the durable proof obligation.
     attempt_in_flight: bool,
     consecutive_unverified_attempts: u32,
@@ -264,7 +264,7 @@ impl Responsibility {
         self.state.is_parked() || self.generation_unobserved()
     }
 
-    fn defer_unverified_attempt(&mut self, now: Instant, base: Duration) {
+    fn defer_unverified_attempt(&mut self, now: HealInstant, base: Duration) {
         self.attempt_in_flight = false;
         self.consecutive_unverified_attempts = self.consecutive_unverified_attempts.saturating_add(1);
         let shift = self.consecutive_unverified_attempts.saturating_sub(1).min(31);
@@ -284,12 +284,12 @@ impl Responsibility {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct HeldAbsenceBacklog {
     pub due: usize,
-    pub oldest_due: Option<Instant>,
+    pub oldest_due: Option<HealInstant>,
 }
 
 /// The state and scope conditions shared by the probe scheduler and the
 /// backlog gauge, so the two cannot drift.
-fn is_held_absence_probe_candidate(entry: &Responsibility, now: Instant) -> bool {
+fn is_held_absence_probe_candidate(entry: &Responsibility, now: HealInstant) -> bool {
     matches!(entry.state, ResponsibilityState::HeldUnverifiedLegacy { .. })
         && entry.intent.kind == MrfKind::PartialWrite
         && entry.intent.scope.is_some()
@@ -329,7 +329,7 @@ pub(super) struct PartialWriteLifecycleSummary {
 pub(super) struct PendingLifecycleTransition {
     pub intent: MrfIntent,
     pub record: ResponsibilityCheckpoint,
-    pub next_attempt: Instant,
+    pub next_attempt: HealInstant,
 }
 
 /// Durable storage responsibilities have no guaranteed rediscovery producer.
@@ -341,13 +341,20 @@ pub(super) struct PartialWrites {
     retry_index: HashSet<PartialWriteKey>,
     identity_probe_order: VecDeque<PartialWriteKey>,
     identity_probe_index: HashSet<PartialWriteKey>,
-    retirement_checks: HashMap<BucketGeneration, (Instant, bool)>,
+    retirement_checks: HashMap<BucketGeneration, (HealInstant, bool)>,
     unresolved_generation_candidate: Option<PartialWriteKey>,
     pub(super) pending_lifecycle_transition: Option<PendingLifecycleTransition>,
     bytes: usize,
+    pub(super) runtime: HealRuntime,
 }
 
 impl PartialWrites {
+    pub(super) fn with_runtime(runtime: HealRuntime) -> Self {
+        Self {
+            runtime,
+            ..Self::default()
+        }
+    }
     pub(super) fn cost(intent: &MrfIntent) -> usize {
         Self::cost_with_state(intent, &ResponsibilityState::Active {})
     }
@@ -424,12 +431,12 @@ impl PartialWrites {
                 intent,
                 anchor: None,
                 persisted: false,
-                responsibility_id: Uuid::new_v4(),
+                responsibility_id: self.runtime.gen_uuid_v4(),
                 source_bucket_incarnation_id,
                 last_operator_acceptance: None,
                 state: ResponsibilityState::Active {},
                 retry_queued,
-                next_attempt: Instant::now()
+                next_attempt: self.runtime.now_instant()
                     + if source_bucket_incarnation_id.is_none() {
                         MAX_UNVERIFIED_RETRY_BACKOFF
                     } else {
@@ -467,7 +474,7 @@ impl PartialWrites {
         probe_retirement: bool,
         probe_held: bool,
     ) -> (Option<BucketGeneration>, Option<MrfDurableRepairAnchor>) {
-        let now = Instant::now();
+        let now = self.runtime.now_instant();
         let mut due_generation = None;
         let mut held = None;
         let mut generations = HashMap::new();
@@ -539,7 +546,7 @@ impl PartialWrites {
     /// probe, and the oldest scheduled time among them. The scheduler starts at
     /// most one probe per second, so a sustained due count shows probe backlog
     /// rather than records retained by a storage or delete-history check.
-    pub(super) fn held_absence_backlog(&self, now: Instant) -> HeldAbsenceBacklog {
+    pub(super) fn held_absence_backlog(&self, now: HealInstant) -> HeldAbsenceBacklog {
         let mut backlog = HeldAbsenceBacklog::default();
         for entry in self.entries.values() {
             if !entry.persisted {
@@ -589,22 +596,24 @@ impl PartialWrites {
     }
 
     pub(super) fn park_unverified_legacy(&mut self, anchor: &MrfDurableRepairAnchor) -> bool {
+        let since_ms = self.runtime.now_unix_millis();
         self.park(
             anchor,
             ResponsibilityState::HeldUnverifiedLegacy {
                 bucket_incarnation_id: anchor.bucket_incarnation_id,
-                since_ms: unix_now_ms(),
+                since_ms,
             },
         )
     }
 
     pub(super) fn park_delete_generation_conflict(&mut self, anchor: &MrfDurableRepairAnchor, transaction: Uuid) -> bool {
+        let since_ms = self.runtime.now_unix_millis();
         self.park(
             anchor,
             ResponsibilityState::BlockedDeleteGenerationConflict {
                 bucket_incarnation_id: anchor.bucket_incarnation_id,
                 transaction,
-                since_ms: unix_now_ms(),
+                since_ms,
             },
         )
     }
@@ -713,9 +722,9 @@ impl PartialWrites {
             ..
         } = &entry.state
         {
-            let delay = Duration::from_millis(next_probe_at_ms.saturating_sub(unix_now_ms()))
+            let delay = Duration::from_millis(next_probe_at_ms.saturating_sub(self.runtime.now_unix_millis()))
                 .clamp(MRF_RETIREMENT_PROOF_RECHECK_INTERVAL, MAX_UNVERIFIED_RETRY_BACKOFF);
-            entry.next_attempt = Instant::now() + delay;
+            entry.next_attempt = self.runtime.now_instant() + delay;
             entry.consecutive_unverified_attempts = *probe_attempts;
         }
         self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
@@ -831,7 +840,7 @@ impl PartialWrites {
         let previous = entry.state.clone();
         let previous_acceptance = entry.last_operator_acceptance.clone();
         let old_cost = Self::entry_cost(entry);
-        let accepted_at_ms = unix_now_ms();
+        let accepted_at_ms = self.runtime.now_unix_millis();
         let acceptance = MrfOperatorAcceptance {
             accepted_at_ms,
             actor: actor.clone(),
@@ -898,7 +907,7 @@ impl PartialWrites {
         entry.state = ResponsibilityState::Active {};
         self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
         entry.persisted = false;
-        entry.next_attempt = Instant::now();
+        entry.next_attempt = self.runtime.now_instant();
         entry.attempt_in_flight = false;
         entry.consecutive_unverified_attempts = 0;
         if !entry.retry_queued {
@@ -914,7 +923,7 @@ impl PartialWrites {
     fn wake_entry(
         key: &PartialWriteKey,
         entry: &mut Responsibility,
-        now: Instant,
+        now: HealInstant,
         in_flight: Option<&HashSet<MrfDurableRepairAnchor>>,
         retry_index: &mut HashSet<PartialWriteKey>,
         retry_order: &mut VecDeque<PartialWriteKey>,
@@ -955,7 +964,7 @@ impl PartialWrites {
         if recovered_scopes.is_empty() {
             return false;
         }
-        let now = Instant::now();
+        let now = self.runtime.now_instant();
         let mut woke = false;
         for (key, entry) in &mut self.entries {
             let scope_matches = entry
@@ -970,7 +979,7 @@ impl PartialWrites {
     }
 
     pub(super) fn wake_all_active_scopes(&mut self, in_flight: Option<&HashSet<MrfDurableRepairAnchor>>) -> bool {
-        let now = Instant::now();
+        let now = self.runtime.now_instant();
         let mut woke = false;
         for (key, entry) in &mut self.entries {
             if Self::wake_entry(key, entry, now, in_flight, &mut self.retry_index, &mut self.retry_order) {
@@ -1024,7 +1033,7 @@ impl PartialWrites {
             {
                 continue;
             }
-            let row = Self::responsibility_row(entry);
+            let row = self.responsibility_row(entry);
             selected.insert(entry.responsibility_id, row);
             if selected.len() > limit + 1 {
                 selected.pop_last();
@@ -1045,10 +1054,10 @@ impl PartialWrites {
         self.entries
             .values()
             .find(|entry| entry.responsibility_id == id)
-            .map(Self::responsibility_row)
+            .map(|entry| self.responsibility_row(entry))
     }
 
-    fn responsibility_row(entry: &Responsibility) -> MrfLegacyResponsibility {
+    fn responsibility_row(&self, entry: &Responsibility) -> MrfLegacyResponsibility {
         let (status, bucket_incarnation_id, held_since_ms) = match &entry.state {
             ResponsibilityState::Active {} if entry.generation_unobserved() => ("legacy_generation_unobserved", None, None),
             ResponsibilityState::Active {} => ("active", None, None),
@@ -1106,8 +1115,14 @@ impl PartialWrites {
             last_identity_probe_result: entry.last_identity_probe_result.map(str::to_string),
             last_identity_probe_at_ms: entry.last_identity_probe_at_ms,
             next_identity_probe_at_ms: entry.generation_unobserved().then(|| {
-                unix_now_ms().saturating_add(
-                    u64::try_from(entry.next_attempt.saturating_duration_since(Instant::now()).as_millis()).unwrap_or(u64::MAX),
+                self.runtime.now_unix_millis().saturating_add(
+                    u64::try_from(
+                        entry
+                            .next_attempt
+                            .saturating_duration_since(self.runtime.now_instant())
+                            .as_millis(),
+                    )
+                    .unwrap_or(u64::MAX),
                 )
             }),
         }
@@ -1145,7 +1160,7 @@ impl PartialWrites {
                     None => return Err("source incarnation changed while refreshing responsibility"),
                 },
                 observed_bucket_incarnation_id,
-                detected_at_ms: unix_now_ms(),
+                detected_at_ms: self.runtime.now_unix_millis(),
             };
             self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
             entry.retry_queued = false;
@@ -1157,7 +1172,7 @@ impl PartialWrites {
                     detected_at_ms: since_ms,
                     ..
                 } => since_ms,
-                _ => unix_now_ms(),
+                _ => self.runtime.now_unix_millis(),
             };
             entry.state = ResponsibilityState::LegacyGenerationUnknown {
                 observed_bucket_incarnation_id,
@@ -1179,8 +1194,9 @@ impl PartialWrites {
             return None;
         }
         let since_ms = entry.first_unresolved_at_ms?;
-        let next_probe_at_ms = unix_now_ms().saturating_add(
-            u64::try_from(entry.next_attempt.saturating_duration_since(Instant::now()).as_millis()).unwrap_or(u64::MAX),
+        let now_instant = self.runtime.now_instant();
+        let next_probe_at_ms = self.runtime.now_unix_millis().saturating_add(
+            u64::try_from(entry.next_attempt.saturating_duration_since(now_instant).as_millis()).unwrap_or(u64::MAX),
         );
         Some(PendingLifecycleTransition {
             intent: entry.intent.clone(),
@@ -1195,7 +1211,7 @@ impl PartialWrites {
                     probe_attempts: entry.consecutive_unverified_attempts,
                 },
             },
-            next_attempt: Instant::now(),
+            next_attempt: now_instant,
         })
     }
 
@@ -1210,15 +1226,15 @@ impl PartialWrites {
         manager: &HealManager,
         config: &MrfConsumerConfig,
     ) -> bool {
-        let now = Instant::now();
+        let now = self.runtime.now_instant();
         let mut lifecycle_changed = self.probe_unknown_generation(manager, config).await;
-        let cooling_sets = manager.read_quorum_cooling_sets(Instant::now());
+        let cooling_sets = manager.read_quorum_cooling_sets(self.runtime.now_instant());
         let ready = self.ready_keys_for_sets(now, config.replay_batch, &cooling_sets);
         if ready.is_empty() {
             return lifecycle_changed;
         }
         let in_flight = manager.try_in_flight_durable_mrf_anchors();
-        let identity_cutoff = Instant::now() + MRF_DISPATCH_IDENTITY_START_BUDGET;
+        let identity_cutoff = self.runtime.now_instant() + MRF_DISPATCH_IDENTITY_START_BUDGET;
         let mut observed_buckets = HashMap::new();
         for key in &ready {
             let Some(entry) = self.entries.get_mut(key) else {
@@ -1227,12 +1243,12 @@ impl PartialWrites {
             if entry.attempt_in_flight {
                 if let Some(in_flight) = in_flight.as_ref() {
                     if entry.anchor.as_ref().is_some_and(|anchor| in_flight.contains(anchor)) {
-                        entry.next_attempt = Instant::now() + config.admission_backoff;
+                        entry.next_attempt = self.runtime.now_instant() + config.admission_backoff;
                         continue;
                     }
                     // A terminal attempt without proof remains owned by the journal.
                     // Count that completion once, rather than once per consumer tick.
-                    entry.defer_unverified_attempt(Instant::now(), config.admission_backoff);
+                    entry.defer_unverified_attempt(self.runtime.now_instant(), config.admission_backoff);
                     continue;
                 }
                 if Self::is_cooled_partial_write(entry, &cooling_sets) {
@@ -1248,7 +1264,7 @@ impl PartialWrites {
                 match observed_buckets.entry(bucket) {
                     Entry::Occupied(observation) => *observation.get(),
                     Entry::Vacant(observation) => {
-                        if Instant::now() >= identity_cutoff {
+                        if self.runtime.now_instant() >= identity_cutoff {
                             // Leave unexamined work due in the rotated retry queue.
                             continue;
                         }
@@ -1263,9 +1279,7 @@ impl PartialWrites {
                     && source_bucket_incarnation_id != anchor.bucket_incarnation_id
                 {
                     let old_cost = Self::entry_cost(entry);
-                    let detected_at_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+                    let detected_at_ms = self.runtime.now_unix_millis();
                     entry.state = ResponsibilityState::BucketIncarnationChanged {
                         source_bucket_incarnation_id,
                         observed_bucket_incarnation_id: anchor.bucket_incarnation_id,
@@ -1281,14 +1295,15 @@ impl PartialWrites {
                 // the lifecycle checkpoint determines whether this process
                 // retries or waits for an explicit operator action.
                 let admission = submit_mrf_heal_request(manager, &entry.intent, Some(anchor)).await;
-                entry.next_attempt = Instant::now() + config.admission_backoff;
+                let attempt_now = self.runtime.now_instant();
+                entry.next_attempt = attempt_now + config.admission_backoff;
                 match admission {
                     Ok(HealAdmissionResult::Accepted | HealAdmissionResult::Merged) => entry.attempt_in_flight = true,
                     Ok(HealAdmissionResult::Full | HealAdmissionResult::Dropped(_)) => {}
-                    Err(_) => entry.defer_unverified_attempt(Instant::now(), config.admission_backoff),
+                    Err(_) => entry.defer_unverified_attempt(attempt_now, config.admission_backoff),
                 }
             } else {
-                entry.defer_unverified_attempt(Instant::now(), config.admission_backoff);
+                entry.defer_unverified_attempt(self.runtime.now_instant(), config.admission_backoff);
             }
         }
         lifecycle_changed
@@ -1299,7 +1314,7 @@ impl PartialWrites {
         if config.replay_batch == 0 {
             return false;
         }
-        let now = Instant::now();
+        let now = self.runtime.now_instant();
         // At most one bounded identity lookup per dispatch round. These keys
         // never enter the object-heal retry path or acquire a repair anchor.
         for _ in 0..self.identity_probe_order.len().min(config.replay_batch) {
@@ -1326,26 +1341,29 @@ impl PartialWrites {
                     .admission_backoff
                     .clamp(MRF_RETIREMENT_PROOF_RECHECK_INTERVAL, MAX_UNVERIFIED_RETRY_BACKOFF),
             );
+            let now_ms = self.runtime.now_unix_millis();
             let (lifecycle_changed, detected_at_ms) = match &mut entry.state {
                 ResponsibilityState::SourceAndCurrentGenerationUnknown {
                     since_ms,
                     next_probe_at_ms,
                     probe_attempts,
                 } => {
-                    *next_probe_at_ms = unix_now_ms().saturating_add(
+                    *next_probe_at_ms = now_ms.saturating_add(
                         u64::try_from(entry.next_attempt.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX),
                     );
                     *probe_attempts = entry.consecutive_unverified_attempts;
                     (true, *since_ms)
                 }
-                _ => (false, unix_now_ms()),
+                _ => (false, now_ms),
             };
-            let result = tokio::time::timeout(
-                MRF_IDENTITY_PROBE_TIMEOUT,
-                manager.mrf_bucket_incarnation_id(entry.intent.bucket.as_ref()),
-            )
-            .await;
-            let observed_at_ms = unix_now_ms();
+            let result = self
+                .runtime
+                .timeout(
+                    MRF_IDENTITY_PROBE_TIMEOUT,
+                    manager.mrf_bucket_incarnation_id(entry.intent.bucket.as_ref()),
+                )
+                .await;
+            let observed_at_ms = self.runtime.now_unix_millis();
             entry.last_identity_probe_at_ms = Some(observed_at_ms);
             match result {
                 Ok(Ok(Some(observed_bucket_incarnation_id))) => {
@@ -1384,13 +1402,13 @@ impl PartialWrites {
     }
 
     #[cfg(test)]
-    fn ready_keys(&mut self, now: Instant, limit: usize) -> Vec<PartialWriteKey> {
+    fn ready_keys(&mut self, now: HealInstant, limit: usize) -> Vec<PartialWriteKey> {
         self.ready_keys_for_sets(now, limit, &HashSet::new())
     }
 
     fn ready_keys_for_sets(
         &mut self,
-        now: Instant,
+        now: HealInstant,
         limit: usize,
         cooling_sets: &HashSet<(usize, usize)>,
     ) -> Vec<PartialWriteKey> {
@@ -1514,10 +1532,9 @@ pub struct MrfOperatorAcceptance {
     pub acknowledged_incarnation_mismatch: bool,
 }
 
+#[cfg(test)]
 fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+    HealRuntime::prod().now_unix_millis()
 }
 
 #[cfg(test)]
@@ -1526,6 +1543,7 @@ mod tests {
     use crate::heal::mrf_queue::MrfLegacyRiskAcceptanceRequest;
     use crate::heal::storage::{ECStoreHealStorage, HealStorageAPI};
     use crate::heal::storage_api::storage::{BucketOperations as _, DeleteBucketOptions};
+    use crate::sys::HealInstant as Instant;
     use rustfs_common::mrf_channel::{MrfKind, MrfScope, MrfVerifiedRepairDisposition, MrfVerifiedRepairEvent};
     use serial_test::serial;
     use std::sync::Arc;

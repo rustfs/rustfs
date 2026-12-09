@@ -38,11 +38,11 @@
 use crate::error::{HealErrorClass, classify_heal_error};
 use crate::heal::outcome::HealObjectDisposition;
 use crate::heal::task::{HealTask, HealType};
+use crate::sys::{HealClock as _, HealInstant};
 use metrics::{counter, gauge};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex as StdMutex, MutexGuard as StdMutexGuard};
 use std::time::Duration;
-use tokio::time::Instant;
 
 /// Default upper bound on retained entries.
 pub(crate) const DEFAULT_DISPOSITION_CACHE_CAPACITY: usize = 100_000;
@@ -103,7 +103,7 @@ pub(crate) struct HealDispositionEntry {
     pub(crate) kind: HealDispositionKind,
     /// Consecutive records of the same kind for this key.
     pub(crate) count: u32,
-    pub(crate) recorded_at: Instant,
+    pub(crate) recorded_at: HealInstant,
     /// Task that produced the latest record; returned to producers as the receipt pointer.
     pub(crate) task_id: String,
     sequence: u64,
@@ -185,7 +185,7 @@ impl HealDispositionCache {
     }
 
     /// Decide whether a resubmission for `key` may enter the queue at `now`.
-    pub(crate) fn consult(&mut self, key: &HealDispositionKey, now: Instant) -> HealDispositionVerdict {
+    pub(crate) fn consult(&mut self, key: &HealDispositionKey, now: HealInstant) -> HealDispositionVerdict {
         let Some(entry) = self.entries.get(key) else {
             return HealDispositionVerdict::Admit;
         };
@@ -222,7 +222,7 @@ impl HealDispositionCache {
     ///
     /// A repeat of the same kind increments `count`; a different kind starts
     /// a fresh count, because the backoff schedule belongs to one failure mode.
-    pub(crate) fn record(&mut self, key: HealDispositionKey, kind: HealDispositionKind, task_id: &str, now: Instant) {
+    pub(crate) fn record(&mut self, key: HealDispositionKey, kind: HealDispositionKind, task_id: &str, now: HealInstant) {
         let sequence = self.next_sequence();
         let count = match self.entries.get(&key) {
             Some(existing) if existing.kind == kind && now.saturating_duration_since(existing.recorded_at) < self.ttl => {
@@ -351,12 +351,16 @@ pub(crate) async fn record_task_disposition(
             HealErrorClass::Permanent => HealDispositionKind::Permanent,
         },
     };
-    lock_disposition_cache(cache).record(key, kind, &task.id, Instant::now());
+    lock_disposition_cache(cache).record(key, kind, &task.id, task.runtime().now_instant());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_now() -> HealInstant {
+        crate::sys::HealRuntime::default().now_instant()
+    }
 
     fn key(object: &str) -> HealDispositionKey {
         HealDispositionKey::new("bucket", object, None, None, None)
@@ -365,7 +369,7 @@ mod tests {
     #[test]
     fn disposition_cache_absent_hit_until_ttl_expires() {
         let mut cache = HealDispositionCache::with_limits(10, Duration::from_secs(60));
-        let now = Instant::now();
+        let now = test_now();
         cache.record(key("gone"), HealDispositionKind::Absent, "task-1", now);
         assert_eq!(
             cache.consult(&key("gone"), now + Duration::from_secs(59)),
@@ -382,7 +386,7 @@ mod tests {
     #[test]
     fn disposition_cache_retry_exhausted_backs_off_exponentially_up_to_one_hour() {
         let mut cache = HealDispositionCache::with_limits(10, Duration::from_secs(24 * 60 * 60));
-        let now = Instant::now();
+        let now = test_now();
         cache.record(key("flaky"), HealDispositionKind::RetryExhausted, "task-1", now);
         // The fourth submission (first after the task's own three retries) is backed off.
         assert_eq!(
@@ -420,7 +424,7 @@ mod tests {
     #[test]
     fn disposition_cache_evicts_least_recently_used_when_full() {
         let mut cache = HealDispositionCache::with_limits(3, Duration::from_secs(600));
-        let now = Instant::now();
+        let now = test_now();
         for object in ["a", "b", "c"] {
             cache.record(key(object), HealDispositionKind::Absent, "task", now);
         }
@@ -443,7 +447,7 @@ mod tests {
     #[test]
     fn disposition_cache_success_clears_the_entry() {
         let mut cache = HealDispositionCache::with_limits(10, Duration::from_secs(600));
-        let now = Instant::now();
+        let now = test_now();
         cache.record(key("fixed"), HealDispositionKind::Permanent, "task-1", now);
         cache.clear(&key("fixed"));
         assert_eq!(cache.consult(&key("fixed"), now), HealDispositionVerdict::Admit);
@@ -453,7 +457,7 @@ mod tests {
     #[test]
     fn disposition_cache_recency_queue_stays_bounded_under_repeated_hits() {
         let mut cache = HealDispositionCache::with_limits(4, Duration::from_secs(600));
-        let now = Instant::now();
+        let now = test_now();
         cache.record(key("hot"), HealDispositionKind::Absent, "task", now);
         for _ in 0..10_000 {
             assert!(matches!(cache.consult(&key("hot"), now), HealDispositionVerdict::Absent { .. }));

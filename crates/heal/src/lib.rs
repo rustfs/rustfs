@@ -16,6 +16,7 @@
 
 mod error;
 pub mod heal;
+pub mod sys;
 
 pub use error::{Error, Result};
 use futures::{

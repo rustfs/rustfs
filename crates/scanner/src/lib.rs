@@ -80,6 +80,7 @@ pub mod scanner_io;
 pub mod segment_invalidation;
 pub mod sleeper;
 pub(crate) mod storage_api;
+pub mod sys;
 mod workload_admission;
 
 pub use data_usage_define::*;
@@ -432,6 +433,8 @@ impl ScannerVersioningConfigExt for rustfs_gateway_types::persistence::Persisted
 pub(crate) trait ScannerDiskExt {
     async fn disk_info(&self, opts: &DiskInfoOptions) -> DiskResult<DiskInfo>;
     async fn read_metadata(&self, volume: &str, path: &str) -> DiskResult<DiskBytes>;
+    async fn list_dir(&self, orig_volume: &str, volume: &str, dir_path: &str, count: i32) -> DiskResult<Vec<String>>;
+    async fn list_volume_names(&self) -> DiskResult<Vec<String>>;
     fn is_local(&self) -> bool;
     fn host_name(&self) -> String;
     fn path(&self) -> PathBuf;
@@ -449,6 +452,16 @@ where
 
     async fn read_metadata(&self, volume: &str, path: &str) -> DiskResult<DiskBytes> {
         EcstoreDiskAPI::read_metadata(self, volume, path).await
+    }
+
+    async fn list_dir(&self, orig_volume: &str, volume: &str, dir_path: &str, count: i32) -> DiskResult<Vec<String>> {
+        EcstoreDiskAPI::list_dir(self, orig_volume, volume, dir_path, count).await
+    }
+
+    async fn list_volume_names(&self) -> DiskResult<Vec<String>> {
+        EcstoreDiskAPI::list_volumes(self)
+            .await
+            .map(|volumes| volumes.into_iter().map(|volume| volume.name).collect())
     }
 
     fn is_local(&self) -> bool {
@@ -470,6 +483,14 @@ where
     fn start_scan(&self) -> ScanGuard {
         EcstoreDiskAPI::start_scan(self)
     }
+}
+
+/// Returns `true` when `disk` is not a host-local filesystem disk (for example
+/// a remote disk or a DST virtual `Disk::Sim` drive) and must enumerate via
+/// `DiskAPI` instead of direct `std::fs` calls on host paths.
+#[inline(always)]
+pub(crate) fn is_virtual_or_non_local_disk(disk: &Disk) -> bool {
+    !matches!(disk, Disk::Local(_))
 }
 
 pub(crate) async fn apply_transition_rule(

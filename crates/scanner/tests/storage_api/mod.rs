@@ -44,6 +44,7 @@ pub(crate) use rustfs_ecstore::api::tier::test_util::{
 };
 use rustfs_storage_api as storage_contracts;
 
+#[allow(unused_imports)]
 pub(crate) mod lifecycle {
     pub(crate) use super::storage_contracts::{
         BucketOperations, BucketOptions, CompletePart, ListOperations, MakeBucketOptions, MultipartOperations, NamespaceLocking,
@@ -61,4 +62,11 @@ pub(crate) mod lifecycle {
         recover_transition_transaction_records_at, register_mock_tier_util, update_bucket_metadata,
         wait_for_free_version_absence,
     };
+}
+
+#[cfg(feature = "dst")]
+#[allow(unused_imports)]
+pub(crate) mod dst {
+    pub(crate) use rustfs_ecstore::api::disk::{Disk, DiskAPI};
+    pub(crate) use rustfs_ecstore::api::dst::DstSimDisk;
 }
