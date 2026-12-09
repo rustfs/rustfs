@@ -17,6 +17,8 @@
 
 #[cfg(feature = "core")]
 mod core;
+mod http1_etag;
+pub use http1_etag::fuzz_http1_etag;
 #[cfg(feature = "core")]
 mod extract_quota;
 #[cfg(feature = "core")]
@@ -56,10 +58,8 @@ pub use storage_ranges::{fuzz_erasure_range_decode, fuzz_multipart_read_ranges};
 #[cfg(feature = "core")]
 pub use stream_integrity::{fuzz_compression_stream, fuzz_multipart_checksum};
 
-#[cfg(any(feature = "core", feature = "s3-select"))]
 use std::sync::OnceLock;
 
-#[cfg(any(feature = "core", feature = "s3-select"))]
 fn shared_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {

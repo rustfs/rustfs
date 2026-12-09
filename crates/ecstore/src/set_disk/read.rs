@@ -1257,7 +1257,27 @@ impl SetDisks {
         let metadata_fanout_complete = metadata_read.is_complete();
         let condition_stopped = metadata_read.condition_stopped;
         let verified_inline_body = metadata_read.verified_inline_body.take();
-        let (mut parts_metadata, errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
+        let (mut parts_metadata, mut errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
+        // If metadata quorum would fail while one or more remote disks were speculatively
+        // bypassed (`Offline`/`Returning` or host-timeout `PeerHealthState::is_degraded`),
+        // run one bounded on-demand recovery probe and retry only those bypassed slots before
+        // returning 503 (`ErasureReadQuorum`).
+        if parts_metadata.len() > 1 {
+            let parities = Self::list_object_parities(&parts_metadata, &errs);
+            if Self::common_parity(&parities, self.default_parity_count as i32) < 0 {
+                self.rescue_bypassed_metadata_quorum_slots(
+                    &disks,
+                    &mut parts_metadata,
+                    &mut errs,
+                    bucket,
+                    object,
+                    vid,
+                    opts,
+                    read_data,
+                )
+                .await;
+            }
+        }
         let check_local_absence = |error| check_absence(error, metadata_fanout_complete.then_some(errs.as_slice()));
         metadata_fanout_diagnostics.record(metadata_metrics_path);
         // warn!("get_object_fileinfo parts_metadata {:?}", &parts_metadata);
@@ -1491,6 +1511,100 @@ impl SetDisks {
         }
         snapshot.condition_stopped = condition_stopped;
         Ok(snapshot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rescue_bypassed_metadata_quorum_slots(
+        &self,
+        disks: &[Option<DiskStore>],
+        parts_metadata: &mut [FileInfo],
+        errs: &mut [Option<DiskError>],
+        bucket: &str,
+        object: &str,
+        vid: &str,
+        opts: &ObjectOptions,
+        read_data: bool,
+    ) -> bool {
+        let candidate_indices: Vec<usize> = errs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, err)| {
+                if !matches!(err, Some(DiskError::Timeout | DiskError::FaultyDisk | DiskError::FaultyRemoteDisk)) {
+                    return None;
+                }
+                let disk = disks.get(idx).and_then(Option::as_ref)?;
+                disk.is_quorum_recovery_bypassed().then_some(idx)
+            })
+            .collect();
+        if candidate_indices.is_empty() {
+            return false;
+        }
+
+        let mut probes = FuturesUnordered::new();
+        let mut probed_degraded_addrs = std::collections::HashSet::new();
+        for &idx in &candidate_indices {
+            let Some(disk) = disks.get(idx).and_then(Option::as_ref) else {
+                continue;
+            };
+            if !disk.is_faulty()
+                && let Some(addr) = disk.remote_peer_addr()
+                && !probed_degraded_addrs.insert(addr.to_owned())
+            {
+                continue;
+            }
+            probes.push(disk.probe_quorum_recovery_if_bypassed());
+        }
+        let mut recovered_any = false;
+        while let Some(recovered) = probes.next().await {
+            recovered_any |= recovered;
+        }
+        if !recovered_any {
+            return false;
+        }
+
+        let read_opts = ReadOptions {
+            incl_free_versions: opts.incl_free_versions,
+            read_data,
+            healing: false,
+        };
+        let mut retries = FuturesUnordered::new();
+        for &idx in &candidate_indices {
+            let Some(disk) = disks.get(idx).and_then(Option::as_ref) else {
+                continue;
+            };
+            if disk.is_quorum_recovery_bypassed() {
+                continue;
+            }
+            let read_opts_ref = &read_opts;
+            retries.push(async move {
+                let res = match tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    disk.read_version("", bucket, object, vid, read_opts_ref),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(DiskError::Timeout),
+                };
+                (idx, res)
+            });
+        }
+        let mut updated = false;
+        while let Some((idx, res)) = retries.next().await {
+            match res {
+                Ok(fi) => {
+                    parts_metadata[idx] = fi;
+                    errs[idx] = None;
+                    updated = true;
+                }
+                Err(err) => {
+                    parts_metadata[idx] = FileInfo::default();
+                    errs[idx] = Some(err);
+                    updated = true;
+                }
+            }
+        }
+        updated
     }
 
     /// A latest read whose split cannot reach read quorum may still have a
@@ -2321,17 +2435,25 @@ impl SetDisks {
 
             // If read quorum is about to fail because some remote disks are still in `Returning`
             // or `Offline` (e.g. immediately after a peer restarted in a rolling upgrade/rollback),
-            // probe those faulty drives on demand once before failing with 503.
+            // or speculatively fast-failed by host-timeout degradation, probe those bypassed
+            // drives on demand once before failing with 503.
             if reader_setup.available_shards() < erasure.data_shards {
                 let mut probes = None;
+                let mut probed_degraded_addrs = std::collections::HashSet::new();
                 for (index, err) in reader_setup.errors.iter().enumerate() {
-                    if matches!(err, Some(DiskError::FaultyDisk | DiskError::FaultyRemoteDisk))
+                    if matches!(err, Some(DiskError::FaultyDisk | DiskError::FaultyRemoteDisk | DiskError::Timeout))
                         && let Some(disk) = disks.get(index).and_then(Option::as_ref)
-                        && disk.is_faulty()
+                        && disk.is_quorum_recovery_bypassed()
                     {
+                        if !disk.is_faulty()
+                            && let Some(addr) = disk.remote_peer_addr()
+                            && !probed_degraded_addrs.insert(addr.to_owned())
+                        {
+                            continue;
+                        }
                         probes
                             .get_or_insert_with(FuturesUnordered::new)
-                            .push(disk.probe_quorum_recovery_if_faulty());
+                            .push(disk.probe_quorum_recovery_if_bypassed());
                     }
                 }
                 if let Some(mut probes) = probes {

@@ -73,6 +73,8 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
   - Exercises `xl.meta` version identity, order, delete markers, and reclaim of a shared data directory after the last owner is deleted.
 - `fuzz_lifecycle_version_selection`
   - Exercises count-based noncurrent expiration against retention, replication, legal hold, and a changed or removed rule.
+- `fuzz_http1_etag`
+  - Drives the vendored Hyper HTTP/1 server over an in-memory connection and checks exact ETag field spelling, values, and multiplicity without changing adjacent fields.
 - `fuzz_multipart_checksum`
   - Exercises the multipart completion checksum record for FULL_OBJECT and COMPOSITE digests and per-part checksums.
 - `fuzz_multipart_read_ranges`

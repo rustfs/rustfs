@@ -577,7 +577,13 @@ impl Server {
 
             #[inline]
             fn write_header_name(&mut self, dst: &mut Vec<u8>, name: &HeaderName) {
-                extend(dst, name.as_str().as_bytes());
+                // Some S3 clients look up the UploadPart response field by exact spelling.
+                let wire_name = if *name == header::ETAG {
+                    b"ETag"
+                } else {
+                    name.as_str().as_bytes()
+                };
+                extend(dst, wire_name);
             }
         }
 

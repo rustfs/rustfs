@@ -612,14 +612,21 @@ impl RemoteClient {
         }
     }
 
-    pub async fn get_client(&self) -> Result<NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>> {
+    async fn get_client_checked(
+        &self,
+    ) -> std::result::Result<NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>, (LockError, bool)>
+    {
         // P3-2 offline bypass (now covering the lock path too): fast-fail a peer already marked
         // offline instead of paying the connect timeout, so dsync reaches quorum sooner. Does not
         // change quorum; the self-healing re-probe keeps the peer recoverable.
         if let Some(reason) = crate::cluster::rpc::remote_disk::internode_offline_bypass_reason(&self.addr) {
-            return Err(LockError::internal(reason));
+            return Err((LockError::internal(reason), true));
         }
-        self.get_client_for_cleanup().await
+        self.get_client_for_cleanup().await.map_err(|err| (err, false))
+    }
+
+    pub async fn get_client(&self) -> Result<NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>> {
+        self.get_client_checked().await.map_err(|(err, _)| err)
     }
 
     async fn get_client_for_cleanup(
@@ -2010,11 +2017,19 @@ impl RemoteClient {
 
         let rpc_timeout = Self::rpc_timeout();
         let bounded_request = Self::bounded_acquire_request(request, rpc_timeout);
-        let mut client = match self.get_client().await {
+        let mut client = match self.get_client_checked().await {
             Ok(client) => client,
-            Err(err) => {
-                self.record_request_timeout("lock", rpc_timeout, admission.admission);
-                return Err(err);
+            Err((err, offline_bypassed)) => {
+                // Local offline-bypass rejections return instantaneously before any RPC is
+                // dispatched; do not record them as full RPC timeouts or poison the 30s
+                // lock request breaker. Return `RpcErr` (matching `execute_rpc` and
+                // `acquire_locks_batch_with_budget`) so `DistributedLock` classifies dial
+                // and offline-bypass failures as retryable RPC errors rather than
+                // `NonRetryable`.
+                if !offline_bypassed {
+                    self.record_request_timeout("lock", rpc_timeout, admission.admission);
+                }
+                return Ok(AcquireLockAttempt::RpcErr(err));
             }
         };
         let resource_summary = request.resource.to_string();
@@ -5000,6 +5015,72 @@ mod tests {
         assert!(
             lock_peer_health_for_test(addr).request_backoff_until.is_none(),
             "successful probe closes the breaker"
+        );
+        reset_lock_peer_health_for_test(addr);
+    }
+
+    #[tokio::test]
+    async fn acquire_lock_offline_bypass_returns_retryable_rpc_failure_without_poisoning_breaker() {
+        let addr = "http://127.0.0.1:49995";
+        reset_lock_peer_health_for_test(addr);
+        let client = RemoteClient::new(addr.to_string());
+        let request = test_lock_request(Duration::from_millis(200));
+
+        // 1. With internode offline bypass enabled, repeated instant offline-bypass rejections
+        // must return `Ok(LockResponse { success: false })` with the retryable
+        // `"Remote lock RPC failed: ..."` prefix rather than `Err(LockError)` (which
+        // `DistributedLock` treats as `NonRetryable`), and must not advance consecutive
+        // timeout counts or open the 30s lock request breaker.
+        temp_env::async_with_vars([(rustfs_config::ENV_INTERNODE_OFFLINE_BYPASS, Some("true"))], async {
+            rustfs_io_metrics::internode_metrics::record_peer_unreachable(addr, 1);
+            // Consume the initial self-healing reprobe slot so subsequent calls deterministically
+            // hit the local offline-bypass fast-fail path.
+            let _ = rustfs_io_metrics::internode_metrics::cluster_peer_should_bypass(addr, Duration::from_secs(60));
+
+            for _ in 0..(LOCK_RPC_REQUEST_BACKOFF_THRESHOLD + 2) {
+                let response = client
+                    .acquire_lock(&request)
+                    .await
+                    .expect("offline-bypass lock failure must return Ok(LockResponse), not Err");
+                assert!(!response.success);
+                let err_msg = response.error.as_deref().unwrap_or("");
+                assert!(
+                    err_msg.starts_with("Remote lock RPC failed:"),
+                    "expected retryable RPC failure prefix, got: {err_msg}"
+                );
+            }
+
+            let health = lock_peer_health_for_test(addr);
+            assert_eq!(
+                health.request_consecutive_timeouts, 0,
+                "instant offline-bypass rejection must not record request timeouts"
+            );
+            assert!(
+                health.request_backoff_until.is_none(),
+                "instant offline-bypass rejection must not open the peer lock request breaker"
+            );
+            assert_eq!(health.request_in_flight, 0, "guard must release in-flight counter");
+            rustfs_io_metrics::internode_metrics::record_peer_reachable(addr);
+        })
+        .await;
+
+        // 2. Even on a real `get_client()` dial error (offline bypass disabled), `acquire_lock`
+        // must still return `Ok(LockResponse { success: false })` with `"Remote lock RPC failed:"`
+        // instead of `Err(LockError::Internal)` (`NonRetryable`).
+        reset_lock_peer_health_for_test(addr);
+        let dial_resp = client
+            .acquire_lock(&request)
+            .await
+            .expect("dial error must return Ok(LockResponse), not NonRetryable Err");
+        assert!(!dial_resp.success);
+        assert!(
+            dial_resp
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("Remote lock RPC failed:"),
+            "expected retryable RPC failure prefix on dial error, got: {:?}",
+            dial_resp.error
         );
         reset_lock_peer_health_for_test(addr);
     }

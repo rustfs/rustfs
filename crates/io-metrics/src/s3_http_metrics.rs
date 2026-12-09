@@ -328,6 +328,14 @@ pub fn observe_s3_http_503_subcause(classify: impl FnOnce() -> &'static str) {
     });
 }
 
+/// Read the bounded 503 subcause recorded for the current external S3 request, if any.
+pub fn current_s3_http_503_subcause() -> Option<&'static str> {
+    CURRENT_OPERATION
+        .try_with(|current| current.get().subcause_503)
+        .ok()
+        .flatten()
+}
+
 /// Record a 503-equivalent error embedded inside an HTTP 200 multi-object
 /// response (such as `DeleteObjects` `<Error>` entries) under the current
 /// external S3 request operation.
@@ -1021,5 +1029,17 @@ mod tests {
             assert!(isolated.as_mut().poll(&mut cx).is_ready());
         });
         outer.response(200);
+    }
+
+    #[test]
+    fn current_s3_http_503_subcause_reads_active_request_scope() {
+        assert_eq!(current_s3_http_503_subcause(), None);
+        let mut request = S3HttpRequestGuard::new("PUT");
+        request.in_scope(|| {
+            assert_eq!(current_s3_http_503_subcause(), None);
+            observe_s3_http_503_subcause(|| "namespace_lock_timeout");
+            assert_eq!(current_s3_http_503_subcause(), Some("namespace_lock_timeout"));
+        });
+        assert_eq!(current_s3_http_503_subcause(), None);
     }
 }
