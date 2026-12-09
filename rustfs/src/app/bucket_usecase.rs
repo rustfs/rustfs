@@ -93,6 +93,7 @@ use futures::{FutureExt as _, future::BoxFuture};
 use http::StatusCode;
 use metrics::counter;
 use rustfs_config::RUSTFS_REGION;
+use rustfs_gateway_types::OpaqueString;
 use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration, PersistedTagging};
 use rustfs_gateway_types::dto as gateway_dto;
 use rustfs_gateway_types::persistence::{
@@ -561,6 +562,109 @@ fn acquire_managed_bucket_incarnation_fence_checked<'a>(
     .boxed()
 }
 
+const LIST_BUCKETS_DEFAULT_MAX: usize = 10_000;
+const LIST_BUCKETS_MAX: i32 = 10_000;
+
+#[derive(Debug)]
+struct ListBucketsPagination {
+    prefix: Option<String>,
+    max_buckets: usize,
+    start_after: Option<String>,
+    bucket_region: Option<String>,
+    parameterized: bool,
+}
+
+/// The region this deployment reports for its buckets.
+///
+/// Kept in step with `HeadBucket`'s `x-amz-bucket-region`: the primary region,
+/// falling back to `RUSTFS_REGION` when none is configured.
+fn list_buckets_deployment_region(region: Option<Region>) -> String {
+    region.map_or_else(|| RUSTFS_REGION.to_owned(), |region| region.to_string())
+}
+
+/// Validates a requested `bucket-region` against this deployment's endpoint.
+///
+/// AWS rejects a request whose `bucket-region` does not match the regional
+/// endpoint it was sent to with `InvalidArgument` (400); it does not answer an
+/// empty page. The comparison is ASCII case-insensitive, as on AWS.
+fn validate_list_buckets_region(requested: Option<&str>, deployment_region: &str) -> rustfs_s3_types::S3Result<()> {
+    let Some(requested) = requested else {
+        return Ok(());
+    };
+    if requested.eq_ignore_ascii_case(deployment_region) {
+        return Ok(());
+    }
+    if Region::new(requested.to_ascii_lowercase()).is_err() {
+        return Err(rustfs_s3_types::s3_error!(
+            InvalidArgument,
+            "Argument value {requested} is not a valid AWS Region"
+        ));
+    }
+    Err(rustfs_s3_types::s3_error!(
+        InvalidArgument,
+        "Requests with bucket-region specified must be made to the corresponding regional endpoint"
+    ))
+}
+
+fn decode_list_buckets_continuation_token(token: &str) -> rustfs_s3_types::S3Result<String> {
+    let bytes = base64_simd::STANDARD
+        .decode_to_vec(token.as_bytes())
+        .map_err(|_| rustfs_s3_types::s3_error!(InvalidArgument, "Invalid continuation token"))?;
+    String::from_utf8(bytes).map_err(|_| rustfs_s3_types::s3_error!(InvalidArgument, "Invalid continuation token"))
+}
+
+fn parse_list_buckets_pagination(
+    prefix: Option<String>,
+    continuation_token: Option<OpaqueString>,
+    max_buckets: Option<i32>,
+    bucket_region: Option<String>,
+) -> rustfs_s3_types::S3Result<ListBucketsPagination> {
+    let token_text = continuation_token.as_ref().map(OpaqueString::as_str);
+    let parameterized =
+        prefix.is_some() || token_text.is_some_and(|token| !token.is_empty()) || max_buckets.is_some() || bucket_region.is_some();
+    let max_buckets = match max_buckets {
+        Some(value) if (1..=LIST_BUCKETS_MAX).contains(&value) => usize::try_from(value).unwrap_or(LIST_BUCKETS_DEFAULT_MAX),
+        Some(_) => {
+            return Err(rustfs_s3_types::s3_error!(InvalidArgument, "max-buckets must be between 1 and 10000"));
+        }
+        None => LIST_BUCKETS_DEFAULT_MAX,
+    };
+    let start_after = match token_text {
+        Some("") | None => None,
+        Some(token) => Some(decode_list_buckets_continuation_token(token)?),
+    };
+    Ok(ListBucketsPagination {
+        prefix,
+        max_buckets,
+        start_after,
+        bucket_region,
+        parameterized,
+    })
+}
+
+fn page_list_buckets(
+    buckets: Vec<gateway_dto::Bucket>,
+    params: &ListBucketsPagination,
+) -> (Vec<gateway_dto::Bucket>, Option<String>, Option<String>) {
+    let mut buckets = buckets;
+    if let Some(prefix) = params.prefix.as_deref() {
+        buckets.retain(|bucket| bucket.name.as_str().starts_with(prefix));
+    }
+    buckets.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
+    if let Some(start_after) = params.start_after.as_deref() {
+        buckets.retain(|bucket| bucket.name.as_str() > start_after);
+    }
+    let continuation_token = if buckets.len() > params.max_buckets {
+        buckets.truncate(params.max_buckets);
+        buckets
+            .last()
+            .map(|bucket| encode_list_objects_v2_continuation_token(bucket.name.as_str()))
+    } else {
+        None
+    };
+    (buckets, continuation_token, params.prefix.clone())
+}
+
 impl DefaultBucketUsecase {
     fn validate_managed_bucket_deployment(&self, account: &AccountNamespaceId, region: &str) -> Result<(), BucketResolveError> {
         if self.context.is_none() {
@@ -946,18 +1050,22 @@ impl DefaultBucketUsecase {
     ///
     /// The access phase must have installed the caller's `ReqInfo`. A caller allowed
     /// `s3:ListAllMyBuckets` sees every bucket; any other caller sees the buckets it may list or
-    /// locate. `_input` is not read: RustFS answers one unpaginated listing and ignores `prefix`,
-    /// `max-buckets`, `continuation-token` and `bucket-region`.
+    /// locate. `prefix`, `max-buckets`, `continuation-token` and `bucket-region` are honored. A
+    /// `bucket-region` that does not name this deployment's endpoint region is `InvalidArgument`,
+    /// as AWS answers a request sent to the wrong regional endpoint. A parameterized listing
+    /// reports this deployment's region on every bucket; an unparameterized listing omits it.
     ///
     /// # Errors
     ///
-    /// `AccessDenied` for an anonymous caller and for one that may see no bucket; `InternalError`
-    /// when the store or IAM is not initialized or the access phase did not run; otherwise the
-    /// storage error of the listing.
+    /// `AccessDenied` for an anonymous caller and for one that may see no bucket; `InvalidArgument`
+    /// for `max-buckets` outside `1..=10000`, an undecodable continuation token, or a
+    /// `bucket-region` that is not this deployment's endpoint region; `InternalError` when the
+    /// store or IAM is not initialized or the access phase did not run; otherwise the storage
+    /// error of the listing.
     pub fn execute_list_buckets(
         &self,
         envelope: RequestEnvelope,
-        _input: gateway_dto::ListBucketsInput,
+        input: gateway_dto::ListBucketsInput,
     ) -> BoxFuture<'_, rustfs_s3_types::S3Result<gateway_dto::ListBucketsOutput>> {
         async move {
             let Some(store) = self.object_store() else {
@@ -971,6 +1079,10 @@ impl DefaultBucketUsecase {
                 return Err(rustfs_s3_types::s3_error!(AccessDenied, "Access Denied"));
             }
 
+            let pagination =
+                parse_list_buckets_pagination(input.prefix, input.continuation_token, input.max_buckets, input.bucket_region)?;
+            let deployment_region = list_buckets_deployment_region(self.global_region());
+            validate_list_buckets_region(pagination.bucket_region.as_deref(), &deployment_region)?;
             let iam_authorization = prepare_list_buckets_iam_authorization(&envelope).await?;
             let bucket_infos = if iam_authorization.is_allowed("", S3Action::ListAllMyBucketsAction).await {
                 store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?
@@ -1010,15 +1122,21 @@ impl DefaultBucketUsecase {
                     Ok(gateway_dto::Bucket {
                         name: dto_values::stored_bucket_name(&info.name)?,
                         creation_date: dto_values::timestamp(info.created.unwrap_or(time::OffsetDateTime::UNIX_EPOCH)),
+                        bucket_region: pagination.parameterized.then(|| deployment_region.clone()),
                         ..Default::default()
                     })
                 })
                 .collect::<rustfs_s3_types::S3Result<_>>()?;
+            let (buckets, continuation_token, prefix) = if pagination.parameterized {
+                page_list_buckets(buckets, &pagination)
+            } else {
+                (buckets, None, None)
+            };
             Ok(gateway_dto::ListBucketsOutput {
                 buckets,
                 owner: dto_values::owner(),
-                continuation_token: None,
-                prefix: None,
+                continuation_token: continuation_token.map(OpaqueString::from),
+                prefix,
             })
         }
         .instrument(tracing::debug_span!("execute_list_buckets"))
@@ -1697,6 +1815,105 @@ mod tests {
         assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InternalError);
     }
 
+    fn listed_bucket(name: &str) -> gateway_dto::Bucket {
+        gateway_dto::Bucket {
+            name: rustfs_gateway_types::BucketName::new(name).expect("valid bucket name"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn list_buckets_pagination_rejects_out_of_range_max_buckets() {
+        for value in [0, -1, LIST_BUCKETS_MAX + 1] {
+            let error = parse_list_buckets_pagination(None, None, Some(value), None).expect_err("invalid max-buckets");
+            assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn list_buckets_pagination_decodes_and_validates_the_continuation_token() {
+        let token = encode_list_objects_v2_continuation_token("bucket-b");
+        let params = parse_list_buckets_pagination(None, Some(OpaqueString::from(token)), None, None).expect("valid token");
+        assert!(params.parameterized);
+        assert_eq!(params.start_after.as_deref(), Some("bucket-b"));
+
+        let empty =
+            parse_list_buckets_pagination(None, Some(OpaqueString::from("")), None, None).expect("empty token is ignored");
+        assert!(!empty.parameterized);
+        assert_eq!(empty.start_after, None);
+
+        let error =
+            parse_list_buckets_pagination(None, Some(OpaqueString::from("not-base64")), None, None).expect_err("invalid token");
+        assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn list_buckets_region_filter_is_parameterized_and_validates_the_endpoint_region() {
+        let params =
+            parse_list_buckets_pagination(None, None, None, Some(RUSTFS_REGION.to_owned())).expect("valid region filter");
+        assert!(params.parameterized);
+        assert_eq!(params.bucket_region.as_deref(), Some(RUSTFS_REGION));
+
+        let unfiltered = parse_list_buckets_pagination(None, None, None, None).expect("no region filter");
+        assert!(!unfiltered.parameterized);
+
+        assert!(validate_list_buckets_region(None, RUSTFS_REGION).is_ok());
+        assert!(validate_list_buckets_region(Some(RUSTFS_REGION), RUSTFS_REGION).is_ok());
+        let upper = RUSTFS_REGION.to_ascii_uppercase();
+        assert!(validate_list_buckets_region(Some(upper.as_str()), RUSTFS_REGION).is_ok());
+
+        let wrong = validate_list_buckets_region(Some("eu-west-1"), RUSTFS_REGION).expect_err("wrong endpoint region");
+        assert_eq!(wrong.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+        let invalid = validate_list_buckets_region(Some("not a region"), RUSTFS_REGION).expect_err("invalid region");
+        assert_eq!(invalid.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn list_buckets_pagination_sorts_prefixes_pages_and_emits_the_next_token() {
+        let buckets = vec![
+            listed_bucket("delta"),
+            listed_bucket("alpha"),
+            listed_bucket("beta"),
+            listed_bucket("alpine"),
+        ];
+        let params = ListBucketsPagination {
+            prefix: Some("al".into()),
+            max_buckets: 1,
+            start_after: None,
+            bucket_region: None,
+            parameterized: true,
+        };
+        let (page, token, prefix) = page_list_buckets(buckets, &params);
+        assert_eq!(page.iter().map(|bucket| bucket.name.as_str()).collect::<Vec<_>>(), vec!["alpha"]);
+        assert_eq!(prefix.as_deref(), Some("al"));
+        assert_eq!(token, Some(encode_list_objects_v2_continuation_token("alpha")));
+
+        let next = ListBucketsPagination {
+            prefix: Some("al".into()),
+            max_buckets: 1,
+            start_after: Some("alpha".into()),
+            bucket_region: None,
+            parameterized: true,
+        };
+        let (page, token, _) = page_list_buckets(vec![listed_bucket("alpine"), listed_bucket("alpha")], &next);
+        assert_eq!(page.iter().map(|bucket| bucket.name.as_str()).collect::<Vec<_>>(), vec!["alpine"]);
+        assert!(token.is_none());
+    }
+
+    #[test]
+    fn list_buckets_pagination_omits_the_token_when_the_page_is_exact() {
+        let params = ListBucketsPagination {
+            prefix: None,
+            max_buckets: 2,
+            start_after: None,
+            bucket_region: None,
+            parameterized: true,
+        };
+        let (page, token, _) = page_list_buckets(vec![listed_bucket("bravo"), listed_bucket("alpha")], &params);
+        assert_eq!(page.iter().map(|bucket| bucket.name.as_str()).collect::<Vec<_>>(), vec!["alpha", "bravo"]);
+        assert!(token.is_none());
+    }
+
     struct LegacyDiskBucketGuard {
         disk_paths: Vec<std::path::PathBuf>,
         bucket: String,
@@ -1774,6 +1991,113 @@ mod tests {
                 .iter()
                 .all(|bucket| bucket.name.as_str() != access.bucket().storage_bucket_id().as_str())
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn execute_list_buckets_validates_bucket_region_against_the_endpoint() {
+        crate::app::gating_test_env::shared_gating_ambient().await;
+        let (request, _access, store, _reset) = crate::app::object::managed_request_fixture().await;
+        let server = request.server_context().expect("server context").clone();
+        let context = server.installed_app_context().expect("installed context");
+        let general = format!("general-region-{}", uuid::Uuid::new_v4().simple());
+        store
+            .make_bucket(&general, &MakeBucketOptions::default())
+            .await
+            .expect("ordinary bucket");
+
+        let envelope = || {
+            let mut extensions = http::Extensions::new();
+            extensions.insert(ReqInfo {
+                cred: Some(rustfs_credentials::Credentials {
+                    access_key: "managed-list-owner".into(),
+                    ..Default::default()
+                }),
+                is_owner: true,
+                ..Default::default()
+            });
+            extensions.insert(server.clone());
+            RequestEnvelope::from_parts(
+                crate::app::RequestHead {
+                    method: Method::GET,
+                    uri: http::Uri::from_static("/"),
+                    headers: http::HeaderMap::new(),
+                    credentials: Some(
+                        crate::app::RequestCredentials::new("managed-list-owner".into(), "managed-list-test-secret".into(), None)
+                            .expect("nonempty test secret"),
+                    ),
+                    region: None,
+                    service: None,
+                },
+                extensions,
+            )
+        };
+
+        let usecase = DefaultBucketUsecase::with_context(Some(context));
+        let deployment_region = usecase
+            .global_region()
+            .map_or_else(|| RUSTFS_REGION.to_owned(), |region| region.to_string());
+        let matching = usecase
+            .execute_list_buckets(
+                envelope(),
+                gateway_dto::ListBucketsInput {
+                    bucket_region: Some(deployment_region.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("matching region listing");
+        assert!(matching.buckets.iter().any(|bucket| bucket.name.as_str() == general));
+        assert!(matching.continuation_token.is_none());
+        assert!(matching.prefix.is_none());
+        assert!(
+            matching
+                .buckets
+                .iter()
+                .all(|bucket| bucket.bucket_region.as_deref() == Some(deployment_region.as_str())),
+            "a parameterized listing carries the deployment region on every bucket"
+        );
+
+        let unpaginated = usecase
+            .execute_list_buckets(envelope(), gateway_dto::ListBucketsInput::default())
+            .await
+            .expect("unparameterized listing");
+        assert!(unpaginated.buckets.iter().any(|bucket| bucket.name.as_str() == general));
+        assert!(
+            unpaginated.buckets.iter().all(|bucket| bucket.bucket_region.is_none()),
+            "an unparameterized listing omits the per-bucket region"
+        );
+
+        let upper = usecase
+            .execute_list_buckets(
+                envelope(),
+                gateway_dto::ListBucketsInput {
+                    bucket_region: Some(deployment_region.to_ascii_uppercase()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("uppercase endpoint region listing");
+        assert!(upper.buckets.iter().any(|bucket| bucket.name.as_str() == general));
+        assert!(
+            upper
+                .buckets
+                .iter()
+                .all(|bucket| bucket.bucket_region.as_deref() == Some(deployment_region.as_str())),
+            "the canonical deployment region is reported for an uppercase request"
+        );
+
+        let wrong = usecase
+            .execute_list_buckets(
+                envelope(),
+                gateway_dto::ListBucketsInput {
+                    bucket_region: Some(format!("not-{deployment_region}")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("a different endpoint region is rejected");
+        assert_eq!(wrong.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
     }
 
     #[test]
