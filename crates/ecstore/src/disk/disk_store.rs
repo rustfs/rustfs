@@ -86,7 +86,7 @@ const EVENT_DISK_OPERATION_SLOW: &str = "disk_operation_slow";
 const SLOW_DISK_OPERATION_THRESHOLD: Duration = Duration::from_secs(5);
 const LOCAL_DISK_ID_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const LOCAL_DISK_ID_STALL_FAILURE_DELAY: Duration = Duration::from_secs(2);
-const LOCAL_DISK_MAX_IN_FLIGHT_OPS: usize = 32;
+const LOCAL_DISK_MAX_IN_FLIGHT_OPS: usize = 128;
 const LOCAL_DISK_SLOT_ACQUIRE_STALL_TIMEOUT: Duration = Duration::from_millis(500);
 const LOCAL_DISK_ABANDONED_OP_COOLDOWN: Duration = Duration::from_millis(500);
 /// Maximum acceptable latency for a local disk recovery probe (write + read + delete).
@@ -3910,6 +3910,49 @@ impl DiskAPI for LocalDiskWrapper {
             self.metrics.record_operation_call("disk_info");
             self.metrics.record_availability_error();
             return Err(DiskError::FaultyDisk);
+        }
+
+        // Fast path for cached `disk_info` (`!opts.fresh_capacity`, BUG-NEW-20):
+        // `LocalDisk::disk_info` serves from its in-memory `disk_info_cache` without
+        // blocking disk I/O. Running it through `in_flight_ops_gate` allowed 255 remote
+        // peers' `disk_info` RPCs to saturate local I/O slots, hit 5s `operation_slot_timeout`,
+        // and falsely mark healthy local drives `FaultyDisk` on 256-node / 4,096-drive clusters.
+        if !opts.fresh_capacity {
+            let started = time::Instant::now();
+            self.metrics.record_operation_call("disk_info");
+            let probe = async {
+                #[cfg(test)]
+                if let Ok(delay) = DISK_INFO_PROBE_DELAY_FOR_TEST.try_with(|delay| *delay) {
+                    tokio::time::sleep(delay).await;
+                }
+                let result = self.disk.disk_info(opts).await?;
+                if let Some(current_disk_id) = *self.disk_id.read().await
+                    && Some(current_disk_id) != result.id
+                {
+                    return Err(DiskError::DiskNotFound);
+                }
+                Ok(result)
+            };
+            let timeout = get_drive_disk_info_timeout();
+            let result = if timeout.is_zero() {
+                probe.await
+            } else {
+                match time::timeout(timeout, probe).await {
+                    Ok(res) => res,
+                    Err(_) => Err(DiskError::Timeout),
+                }
+            };
+            self.metrics.record_operation_latency("disk_info", started.elapsed());
+            self.record_result_error_metrics(&result);
+            if result.is_ok() {
+                self.health.record_operation_success(&self.endpoint(), "disk_info_cached");
+            }
+            return result.map(|mut info| {
+                if opts.metrics {
+                    info.metrics = self.metrics_snapshot();
+                }
+                info
+            });
         }
 
         let result = self
