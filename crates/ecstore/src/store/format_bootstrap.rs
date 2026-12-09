@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::init_format::{
-    check_format_erasure_values, formats_match_reference_slots, legacy_format_max_bytes, read_legacy_format_bytes,
-    retain_format_quorum_members_with_mode, write_format_file,
+    FormatJsonTemplate, check_format_erasure_values, formats_match_reference_slots, legacy_format_max_bytes,
+    read_legacy_format_bytes, retain_format_quorum_members_with_mode, write_format_file,
 };
 use crate::disk::{DiskAPI, DiskStore, RUSTFS_META_BUCKET, error::DiskError, format::FormatV3};
 use crate::error::{Error, Result};
@@ -137,10 +137,16 @@ pub(super) async fn write_format_bootstrap_intents_from_reference(
         Err(DiskError::FileNotFound) => {
             let reads = stream::iter(disks.iter().skip(1).cloned().map(|disk| async move {
                 let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
-                match disk.read_format_control(RUSTFS_META_BUCKET, FORMAT_BOOTSTRAP_FILE).await {
-                    Err(DiskError::FileNotFound) => Ok(()),
-                    Ok(_) => Err(DiskError::CorruptedFormat),
-                    Err(error) => Err(error),
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    disk.read_format_control(RUSTFS_META_BUCKET, FORMAT_BOOTSTRAP_FILE),
+                )
+                .await
+                {
+                    Ok(Err(DiskError::FileNotFound)) => Ok(()),
+                    Ok(Ok(_)) => Err(DiskError::CorruptedFormat),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(DiskError::Timeout),
                 }
             }))
             .buffer_unordered(FORMAT_BOOTSTRAP_READ_CONCURRENCY);
@@ -151,25 +157,33 @@ pub(super) async fn write_format_bootstrap_intents_from_reference(
         }
         Err(error) => return Err(error.into()),
     }
+    let template = FormatJsonTemplate::from_reference(reference).ok().map(Arc::new);
     {
-        let mut anchor = reference.clone();
-        anchor.erasure.this = slot_ids[0];
-        first
-            .write_format_control(FORMAT_BOOTSTRAP_FILE, anchor.to_json()?.into_bytes().into())
-            .await?;
+        let payload = if let Some(template) = template.as_ref() {
+            template.render_for_slot(slot_ids[0])
+        } else {
+            let mut anchor = reference.clone();
+            anchor.erasure.this = slot_ids[0];
+            anchor.to_json()?.into_bytes().into()
+        };
+        first.write_format_control(FORMAT_BOOTSTRAP_FILE, payload).await?;
     }
     let shared_ref = Arc::new(reference.clone());
     let writes = stream::iter((1..disks.len()).map(|idx| {
         let disk = disks[idx].clone();
         let slot_id = slot_ids[idx];
+        let template = template.clone();
         let shared_ref = Arc::clone(&shared_ref);
         async move {
             let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
-            let mut slot_format = (*shared_ref).clone();
-            slot_format.erasure.this = slot_id;
-            let json = slot_format.to_json()?;
-            disk.write_format_control(FORMAT_BOOTSTRAP_FILE, json.into_bytes().into())
-                .await
+            let payload = if let Some(template) = template.as_ref() {
+                template.render_for_slot(slot_id)
+            } else {
+                let mut slot_format = (*shared_ref).clone();
+                slot_format.erasure.this = slot_id;
+                slot_format.to_json()?.into_bytes().into()
+            };
+            disk.write_format_control(FORMAT_BOOTSTRAP_FILE, payload).await
         }
     }))
     .buffer_unordered(FORMAT_BOOTSTRAP_WRITE_CONCURRENCY);

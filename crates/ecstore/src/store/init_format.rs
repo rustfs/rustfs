@@ -42,11 +42,68 @@ use tokio::io::AsyncReadExt;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-const LEGACY_FORMAT_READ_CONCURRENCY: usize = 16;
+const LEGACY_FORMAT_READ_CONCURRENCY: usize = 64;
 const FORMAT_DISK_IO_CONCURRENCY: usize = 64;
 const LARGE_CLUSTER_FOLLOWER_PROBE_MIN_DISKS: usize = 256;
+const STARTUP_FORMAT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const LEGACY_FORMAT_BASE_MAX_BYTES: usize = 16 * 1024;
 const LEGACY_FORMAT_MAX_BYTES_PER_DISK: usize = 64;
+
+/// Pre-serialized `FormatV3` JSON template splitting around the 36-byte
+/// `erasure.this` UUID so 4,096-drive clusters can both serialize and validate
+/// byte-identical peer `format.json` payloads in O(1) without 16.8M redundant
+/// JSON/UUID parses per node.
+pub(super) struct FormatJsonTemplate {
+    prefix: Vec<u8>,
+    suffix: Vec<u8>,
+}
+
+impl FormatJsonTemplate {
+    pub(super) fn from_reference(reference: &FormatV3) -> disk::error::Result<Self> {
+        let mut sentinel = reference.clone();
+        sentinel.erasure.this = Uuid::nil();
+        let template = sentinel.to_json()?;
+        let needle = "\"this\":\"00000000-0000-0000-0000-000000000000\"";
+        let Some(pos) = template.find(needle) else {
+            return Err(DiskError::CorruptedFormat);
+        };
+        let uuid_start = pos + "\"this\":\"".len();
+        let uuid_end = uuid_start + 36;
+        if template[uuid_end..].contains(needle) {
+            return Err(DiskError::CorruptedFormat);
+        }
+        Ok(Self {
+            prefix: template.as_bytes()[..uuid_start].to_vec(),
+            suffix: template.as_bytes()[uuid_end..].to_vec(),
+        })
+    }
+
+    pub(super) fn render_for_slot(&self, slot_id: Uuid) -> bytes::Bytes {
+        let mut uuid_buf = Uuid::encode_buffer();
+        let uuid_str = slot_id.as_hyphenated().encode_lower(&mut uuid_buf);
+        let mut out = Vec::with_capacity(self.prefix.len() + uuid_str.len() + self.suffix.len());
+        out.extend_from_slice(&self.prefix);
+        out.extend_from_slice(uuid_str.as_bytes());
+        out.extend_from_slice(&self.suffix);
+        out.into()
+    }
+
+    fn try_parse_matching_slot(&self, raw: &[u8]) -> Option<Uuid> {
+        let expected_len = self.prefix.len() + 36 + self.suffix.len();
+        if raw.len() != expected_len {
+            return None;
+        }
+        if &raw[..self.prefix.len()] != self.prefix.as_slice() {
+            return None;
+        }
+        let uuid_end = self.prefix.len() + 36;
+        if &raw[uuid_end..] != self.suffix.as_slice() {
+            return None;
+        }
+        let uuid_str = std::str::from_utf8(&raw[self.prefix.len()..uuid_end]).ok()?;
+        Uuid::parse_str(uuid_str).ok()
+    }
+}
 
 #[allow(clippy::type_complexity)]
 pub fn init_disks<'a>(
@@ -201,36 +258,64 @@ async fn connect_load_init_formats_inner(
     deployment_id: Option<Uuid>,
     staged_mode: bool,
 ) -> Result<LoadedFormat> {
-    // Large-cluster cold-boot fast-path (BUG-NEW-12):
-    // When a non-first node (`!first_disk`) in a >=256-drive cluster has all local drives
-    // unformatted AND the first disk (`disks[0]`) is reachable and still `UnformattedDisk`,
-    // avoid issuing an O(N*D) 1M-RPC storm while the elected creator (`first_disk`) is still
-    // formatting the cluster. As soon as `disks[0]` publishes `format.json` (or is unreachable),
-    // we fall through to the full bounded-concurrency quorum load below.
+    // Large-cluster cold-boot fast-path (BUG-NEW-12 / BUG-NEW-28):
+    // When a non-first node (`!first_disk`) in a >=256-drive cluster sees either
+    // its local drives unformatted or the elected creator still formatting the
+    // pool (`disks[0]` or `disks.last()` is `UnformattedDisk`), avoid issuing an
+    // O(N*D) 1M-RPC / 169 GiB storm while the elected creator is mid-format.
     if !first_disk && disks.len() >= LARGE_CLUSTER_FOLLOWER_PROBE_MIN_DISKS {
         let local_disks: Vec<&DiskStore> = disks.iter().flatten().filter(|d| d.is_local()).collect();
-        if !local_disks.is_empty() {
-            let mut all_local_unformatted = true;
-            for local in local_disks {
-                let mut route = false;
-                if !matches!(
-                    load_format_erasure_observing_bootstrap_route(local, false, &mut route).await,
-                    Err(DiskError::UnformattedDisk)
-                ) {
-                    all_local_unformatted = false;
-                    break;
-                }
-            }
-            if all_local_unformatted && let Some(first_slot) = disks.first().and_then(Option::as_ref) {
-                let mut route = false;
-                if matches!(
-                    load_format_erasure_observing_bootstrap_route(first_slot, false, &mut route).await,
-                    Err(DiskError::UnformattedDisk)
-                ) {
-                    return Err(Error::NotFirstDisk);
-                }
+        let mut any_local_unformatted = false;
+        let mut all_local_unformatted = !local_disks.is_empty();
+        for local in &local_disks {
+            let mut route = false;
+            if matches!(
+                load_format_erasure_observing_bootstrap_route(local, false, &mut route).await,
+                Err(DiskError::UnformattedDisk)
+            ) {
+                any_local_unformatted = true;
+            } else {
+                all_local_unformatted = false;
             }
         }
+        if any_local_unformatted {
+            let first_unformatted = match disks.first().and_then(Option::as_ref) {
+                Some(first_slot) => {
+                    let mut route = false;
+                    matches!(
+                        load_format_erasure_observing_bootstrap_route(first_slot, false, &mut route).await,
+                        Err(DiskError::UnformattedDisk)
+                    )
+                }
+                None => false,
+            };
+            let last_unformatted = match disks.last().and_then(Option::as_ref) {
+                Some(last_slot) => {
+                    let mut route = false;
+                    matches!(
+                        load_format_erasure_observing_bootstrap_route(last_slot, false, &mut route).await,
+                        Err(DiskError::UnformattedDisk)
+                    )
+                }
+                None => false,
+            };
+            if (all_local_unformatted && first_unformatted) || last_unformatted {
+                return Err(Error::NotFirstDisk);
+            }
+        } else if let Some(last_slot) = disks.last().and_then(Option::as_ref) {
+            let mut route = false;
+            if matches!(
+                load_format_erasure_observing_bootstrap_route(last_slot, false, &mut route).await,
+                Err(DiskError::UnformattedDisk)
+            ) {
+                return Err(Error::NotFirstDisk);
+            }
+        }
+        // Spread the initial full-quorum format load across followers on wide
+        // clusters so hundreds of nodes do not pull 661 MiB of `format.json`
+        // in lockstep on the exact same millisecond after `first_disk` finishes.
+        let stagger_ms = (Uuid::new_v4().as_u128() as u64) % 8_000;
+        tokio::time::sleep(std::time::Duration::from_millis(stagger_ms)).await;
     }
 
     let (formats, errs, unformatted_bootstrap_routes) = load_format_erasure_all_observing_bootstrap_routes(disks, false).await;
@@ -411,9 +496,19 @@ async fn connect_load_init_formats_inner(
     )
     .await?;
 
+    // Only the elected pool creator (`first_disk`) can exercise legacy MinIO
+    // pool-metadata adoption authority. Skipping this probe on non-first nodes
+    // eliminates >1M redundant `.minio.sys/format.json` RPCs during 4,096-drive
+    // startup (BUG-NEW-27).
+    let pool_meta_bootstrap_authority = if first_disk {
+        verified_legacy_adoption_source(disks, &formats, set_count, set_drive_count).await?
+    } else {
+        PoolMetaBootstrapAuthority::None
+    };
+
     Ok(LoadedFormat {
         format: fm,
-        pool_meta_bootstrap_authority: verified_legacy_adoption_source(disks, &formats, set_count, set_drive_count).await?,
+        pool_meta_bootstrap_authority,
     })
 }
 
@@ -728,10 +823,16 @@ async fn try_migrate_format(
                 {
                     return (index, Some(Err(error.clone())));
                 }
-                let reader = match disk.read_format_control(MIGRATING_META_BUCKET, FORMAT_CONFIG_FILE).await {
-                    Ok(reader) => reader,
-                    Err(DiskError::FileNotFound | DiskError::VolumeNotFound) => return (index, None),
-                    Err(err) => return (index, Some(Err(err))),
+                let reader = match tokio::time::timeout(
+                    STARTUP_FORMAT_READ_TIMEOUT,
+                    disk.read_format_control(MIGRATING_META_BUCKET, FORMAT_CONFIG_FILE),
+                )
+                .await
+                {
+                    Ok(Ok(reader)) => reader,
+                    Ok(Err(DiskError::FileNotFound | DiskError::VolumeNotFound)) => return (index, None),
+                    Ok(Err(err)) => return (index, Some(Err(err))),
+                    Err(_) => return (index, Some(Err(DiskError::Timeout))),
                 };
                 let data = match read_legacy_format_bytes(reader, legacy_format_max_bytes).await {
                     Ok(data) => data,
@@ -1157,15 +1258,25 @@ async fn load_format_erasure_all_observing_bootstrap_routes(
     let mut datas = vec![None; count];
     let mut errors = vec![None; count];
     let mut unformatted_bootstrap_routes = vec![false; count];
+    let template_cache: Arc<std::sync::OnceLock<(FormatV3, FormatJsonTemplate)>> = Arc::new(std::sync::OnceLock::new());
 
-    let mut results = stream::iter(disks.iter().cloned().enumerate().map(|(index, disk)| async move {
-        let mut unformatted_bootstrap_route = false;
-        let result = if let Some(disk) = disk.as_ref() {
-            load_format_erasure_observing_bootstrap_route(disk, heal, &mut unformatted_bootstrap_route).await
-        } else {
-            Err(DiskError::DiskNotFound)
-        };
-        (index, result, unformatted_bootstrap_route)
+    let mut results = stream::iter(disks.iter().cloned().enumerate().map(|(index, disk)| {
+        let template_cache = Arc::clone(&template_cache);
+        async move {
+            let mut unformatted_bootstrap_route = false;
+            let result = if let Some(disk) = disk.as_ref() {
+                load_format_erasure_observing_bootstrap_route_with_template(
+                    disk,
+                    heal,
+                    &mut unformatted_bootstrap_route,
+                    Some(&template_cache),
+                )
+                .await
+            } else {
+                Err(DiskError::DiskNotFound)
+            };
+            (index, result, unformatted_bootstrap_route)
+        }
     }))
     .buffer_unordered(FORMAT_DISK_IO_CONCURRENCY);
 
@@ -1214,9 +1325,18 @@ async fn load_format_erasure_observing_bootstrap_route(
     heal: bool,
     unformatted_bootstrap_route: &mut bool,
 ) -> disk::error::Result<FormatV3> {
-    let data = disk
-        .read_all(RUSTFS_META_BUCKET, FORMAT_CONFIG_FILE)
+    load_format_erasure_observing_bootstrap_route_with_template(disk, heal, unformatted_bootstrap_route, None).await
+}
+
+async fn load_format_erasure_observing_bootstrap_route_with_template(
+    disk: &DiskStore,
+    heal: bool,
+    unformatted_bootstrap_route: &mut bool,
+    template_cache: Option<&std::sync::OnceLock<(FormatV3, FormatJsonTemplate)>>,
+) -> disk::error::Result<FormatV3> {
+    let data = tokio::time::timeout(STARTUP_FORMAT_READ_TIMEOUT, disk.read_all(RUSTFS_META_BUCKET, FORMAT_CONFIG_FILE))
         .await
+        .unwrap_or(Err(DiskError::Timeout))
         .inspect_err(|error| {
             // Do not use the normalized error below: DiskNotFound can mean a
             // stale UUID or unavailable routing, not an absent local format.
@@ -1232,7 +1352,23 @@ async fn load_format_erasure_observing_bootstrap_route(
             }
         })?;
 
-    let mut fm = FormatV3::try_from(data.as_ref())?;
+    let mut fm = if let Some(cache) = template_cache
+        && let Some((reference, template)) = cache.get()
+        && let Some(slot_id) = template.try_parse_matching_slot(data.as_ref())
+    {
+        let mut cloned = reference.clone();
+        cloned.erasure.this = slot_id;
+        cloned
+    } else {
+        let parsed = FormatV3::try_from(data.as_ref())?;
+        if let Some(cache) = template_cache
+            && cache.get().is_none()
+            && let Ok(template) = FormatJsonTemplate::from_reference(&parsed)
+        {
+            let _ = cache.set((parsed.clone(), template));
+        }
+        parsed
+    };
 
     if heal {
         let info = disk
@@ -1283,18 +1419,25 @@ async fn write_format_file_all_from_reference(disks: &[Option<DiskStore>], refer
     if disks.len() != slot_ids.len() {
         return Err(DiskError::CorruptedFormat);
     }
+    let template = FormatJsonTemplate::from_reference(reference).ok().map(Arc::new);
     let shared_ref = Arc::new(reference.clone());
     let mut errors = vec![None; disks.len()];
     let mut results = stream::iter((0..disks.len()).map(|index| {
         let disk = disks[index].clone();
         let slot_id = slot_ids[index];
+        let template = template.clone();
         let shared_ref = Arc::clone(&shared_ref);
         async move {
             let outcome = async {
                 let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
-                let mut slot_format = (*shared_ref).clone();
-                slot_format.erasure.this = slot_id;
-                write_format_file(disk, &slot_format).await
+                if let Some(template) = template.as_ref() {
+                    disk.write_format_control(FORMAT_CONFIG_FILE, template.render_for_slot(slot_id))
+                        .await
+                } else {
+                    let mut slot_format = (*shared_ref).clone();
+                    slot_format.erasure.this = slot_id;
+                    write_format_file(disk, &slot_format).await
+                }
             }
             .await;
             (index, outcome)
