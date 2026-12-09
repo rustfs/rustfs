@@ -201,7 +201,7 @@ impl DefaultMultipartUsecase {
                         .map_err(|_| rustfs_s3_types::s3_error!(InvalidArgument, "invalid query: part-number-marker: {marker}"))
                 })
                 .transpose()?;
-            let params = parse_list_parts_params(marker, fields.max_parts)?;
+            let params = parse_list_parts_params_with_aws_bounds(marker, fields.max_parts)?;
 
             let Some(store) = self.object_store() else {
                 return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
@@ -431,13 +431,28 @@ mod tests {
     async fn execute_list_parts_rejects_negative_part_number_marker_before_store_lookup() {
         let err = list_parts_refusal(Some("-1"), Some(0)).await;
         assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-        assert_eq!(err.message(), Some("part-number-marker must be non-negative"));
+        assert_eq!(
+            err.message(),
+            Some("Argument part-number-marker must be an integer between 0 and 2147483647")
+        );
     }
 
     #[tokio::test]
-    async fn execute_list_parts_rejects_invalid_max_parts_before_store_lookup() {
-        let err = list_parts_refusal(None, Some(1001)).await;
+    async fn execute_list_parts_rejects_negative_max_parts_before_store_lookup() {
+        let err = list_parts_refusal(None, Some(-1)).await;
         assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
-        assert_eq!(err.message(), Some("max-parts must be between 1 and 1000"));
+        assert_eq!(err.message(), Some("Argument max-parts must be an integer between 0 and 2147483647"));
+    }
+
+    #[tokio::test]
+    async fn execute_list_parts_accepts_aws_max_parts_boundaries() {
+        for max_parts in [0, 1001, i32::MAX] {
+            let err = list_parts_refusal(None, Some(max_parts)).await;
+            assert_eq!(
+                err.code(),
+                &S3ErrorCode::InternalError,
+                "max-parts {max_parts} must reach the store lookup"
+            );
+        }
     }
 }

@@ -53,7 +53,8 @@ use super::storage_api::multipart_usecase::options::{
 };
 use super::storage_api::multipart_usecase::request_context::spawn_traced_join;
 use super::storage_api::multipart_usecase::s3_api::multipart::{
-    ListMultipartUploadsParams, parse_list_multipart_uploads_params, parse_list_parts_params, parse_upload_part_number,
+    ListMultipartUploadsParams, parse_list_multipart_uploads_params, parse_list_parts_params_with_aws_bounds,
+    parse_upload_part_number,
 };
 use super::storage_api::multipart_usecase::set_disk::is_valid_storage_class;
 use super::storage_api::multipart_usecase::sse::{
