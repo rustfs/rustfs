@@ -10683,6 +10683,7 @@ dependencies = [
  "rustfs-audit",
  "rustfs-bucket-engine",
  "rustfs-build-info",
+ "rustfs-cgroup-resources",
  "rustfs-common",
  "rustfs-concurrency",
  "rustfs-config",
@@ -10823,6 +10824,15 @@ version = "1.1.0"
 dependencies = [
  "const-str",
  "shadow-rs",
+]
+
+[[package]]
+name = "rustfs-cgroup-resources"
+version = "1.1.0"
+dependencies = [
+ "rustix",
+ "sysinfo",
+ "tracing",
 ]
 
 [[package]]
