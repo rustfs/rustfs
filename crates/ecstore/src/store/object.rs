@@ -13316,7 +13316,10 @@ mod tests {
             ));
         }
         for disk in before.iter().skip(12).flatten() {
-            disk.close().await.expect("stop stale member health monitoring");
+            let crate::disk::Disk::Local(local) = disk.as_ref() else {
+                panic!("fixture must provide a local disk");
+            };
+            local.stop_monitoring().await;
             disk.force_offline_for_test();
         }
         for version in historical {
@@ -13380,7 +13383,6 @@ mod tests {
                 .expect("durable retirement")
         );
         for disk in before.iter().skip(12).flatten() {
-            disk.close().await.expect("stop returning member health monitoring");
             disk.force_offline_for_test();
         }
         store
@@ -13502,7 +13504,6 @@ mod tests {
             }
         }
         let offline = before[15].as_ref().expect("cleanup target must exist");
-        offline.close().await.expect("stop cleanup target health monitoring");
         offline.force_offline_for_test();
         let incomplete = store
             .heal_object_with_proof(bucket, object, &marker.to_string(), &heal)

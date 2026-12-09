@@ -14,6 +14,7 @@
 use super::disposition::record_task_disposition;
 /// The heal scheduler: queue consumption loop and its skip/metric helpers.
 use super::*;
+use rustfs_heal_contracts::read_quorum::ReadQuorumWindow;
 
 pub(super) fn retry_admission_delay(
     grace_deadline: Option<u64>,
@@ -53,7 +54,95 @@ pub(super) fn running_mainline_pacer(
     })
 }
 
+pub(super) type QuorumCooldowns = StdMutex<HashMap<(usize, usize), ReadQuorumWindow>>;
+
+fn request_bypasses_quorum_cooldown(request: &HealRequest) -> bool {
+    request.force_start || request.source == HealRequestSource::Admin || request.priority > HealPriority::Normal
+}
+
+fn cooldown_scope(request: &HealRequest) -> Option<(usize, usize)> {
+    if !matches!(request.heal_type, HealType::Object { .. }) || request_bypasses_quorum_cooldown(request) {
+        return None;
+    }
+    request.options.pool_index.zip(request.options.set_index)
+}
+
+fn cooling_sets(cooldowns: &QuorumCooldowns, now: tokio::time::Instant) -> HashSet<(usize, usize)> {
+    let mut windows = cooldowns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    windows.retain(|_, window| window.expires_at() > now);
+    windows
+        .iter()
+        .filter_map(|(&set, window)| window.cooling_until(now).map(|_| set))
+        .collect()
+}
+
+fn cooling(request: &HealRequest, sets: &HashSet<(usize, usize)>) -> bool {
+    !sets.is_empty() && cooldown_scope(request).is_some_and(|set| sets.contains(&set))
+}
+
+fn record_read_quorum_failure(cooldowns: &QuorumCooldowns, set: (usize, usize), key: (&str, &str), now: tokio::time::Instant) {
+    use std::collections::hash_map::Entry;
+    let mut windows = cooldowns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match windows.entry(set) {
+        Entry::Occupied(mut entry) => entry.get_mut().observe_failure(key.0, key.1, now),
+        Entry::Vacant(entry) => {
+            entry.insert(ReadQuorumWindow::first_failure(key.0, key.1, now));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn heal_quorum_cooldown_preserves_healthy_sets_and_expires() {
+    let now = tokio::time::Instant::now();
+    let windows = QuorumCooldowns::default();
+    let request = |pool, set| {
+        let mut request = HealRequest::new(
+            HealType::Object {
+                bucket: "bucket".to_owned(),
+                object: "key".to_owned(),
+                version_id: None,
+            },
+            HealOptions {
+                pool_index: Some(pool),
+                set_index: Some(set),
+                ..Default::default()
+            },
+            HealPriority::Normal,
+        );
+        request.source = HealRequestSource::Mrf;
+        request
+    };
+    let degraded = request(0, 0);
+    record_read_quorum_failure(&windows, (0, 0), ("bucket", "first"), now);
+    record_read_quorum_failure(&windows, (0, 0), ("bucket", "first"), now);
+    assert!(!cooling(&degraded, &cooling_sets(&windows, now)));
+    record_read_quorum_failure(&windows, (0, 0), ("bucket", "second"), now);
+    record_read_quorum_failure(&windows, (0, 0), ("bucket", "late"), now + Duration::from_secs(1));
+    let snapshot = cooling_sets(&windows, now);
+    assert!(cooling(&degraded, &snapshot));
+    let mut internal_background = degraded.clone();
+    internal_background.source = HealRequestSource::Internal;
+    assert!(cooling(&internal_background, &snapshot));
+    assert!(!cooling(&request(0, 1), &snapshot));
+    assert!(!cooling(&request(1, 0), &snapshot));
+    assert!(!cooling(&degraded, &cooling_sets(&windows, now + Duration::from_secs(2))));
+    let mut admin = degraded.clone();
+    admin.source = HealRequestSource::Admin;
+    assert!(!cooling(&admin, &snapshot));
+    let mut forced = degraded.clone();
+    forced.force_start = true;
+    assert!(!cooling(&forced, &snapshot));
+    let mut urgent = degraded;
+    urgent.priority = HealPriority::Urgent;
+    assert!(!cooling(&urgent, &snapshot));
+}
+
 impl HealManager {
+    pub(in crate::heal) fn read_quorum_cooling_sets(&self, now: tokio::time::Instant) -> HashSet<(usize, usize)> {
+        cooling_sets(&self.quorum_cooldowns, now)
+    }
+
     /// Start scheduler
     pub(super) async fn start_scheduler(&self) -> Result<()> {
         let config = self.config.clone();
@@ -74,11 +163,20 @@ impl HealManager {
         let workload_provider = self.workload_provider.clone();
         let disposition_cache = self.disposition_cache.clone();
 
+        let quorum_cooldowns = self.quorum_cooldowns.clone();
+
         self.workers.spawn_fixed(0, move |parent| async move {
             let mut interval = interval(config.read().await.heal_interval);
 
             loop {
                 let event_driven_scheduler_enable = config.read().await.event_driven_scheduler_enable;
+                let now = tokio::time::Instant::now();
+                let next_cooldown = quorum_cooldowns
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .values()
+                    .filter_map(|window| window.cooling_until(now))
+                    .min();
                 tokio::select! {
                     _ = cancel_token.cancelled() => {
                         info!(
@@ -91,51 +189,40 @@ impl HealManager {
                         );
                         break;
                     }
-                    _ = notify.notified(), if event_driven_scheduler_enable => {
-                        Self::process_owned_heal_queue(HealQueueContext {
-                            heal_queue: &heal_queue,
-                            active_heals: &active_heals,
-                            completed_heals: &completed_heals,
-                            displaced_terminals: &displaced_terminals,
-                            task_aliases: &task_aliases,
-                            retrying_heals: &retrying_heals,
-                            queued_pool_metadata: &queued_pool_metadata,
-                            mrf_repair_notice_targets: &mrf_repair_notice_targets,
-                            replacement_recovery_anchors: &replacement_recovery_anchors,
-                            root_recovery: &root_recovery,
-                            config: &config,
-                            statistics: &statistics,
-                            storage: &storage,
-                            notify: &notify,
-                            cancel_token: &cancel_token,
-                            workload_provider: &workload_provider,
-                            disposition_cache: &disposition_cache,
-                        }, &parent)
-                        .await;
-                    }
-                    _ = interval.tick() => {
-                        Self::process_owned_heal_queue(HealQueueContext {
-                            heal_queue: &heal_queue,
-                            active_heals: &active_heals,
-                            completed_heals: &completed_heals,
-                            displaced_terminals: &displaced_terminals,
-                            task_aliases: &task_aliases,
-                            retrying_heals: &retrying_heals,
-                            queued_pool_metadata: &queued_pool_metadata,
-                            mrf_repair_notice_targets: &mrf_repair_notice_targets,
-                            replacement_recovery_anchors: &replacement_recovery_anchors,
-                            root_recovery: &root_recovery,
-                            config: &config,
-                            statistics: &statistics,
-                            storage: &storage,
-                            notify: &notify,
-                            cancel_token: &cancel_token,
-                            workload_provider: &workload_provider,
-                            disposition_cache: &disposition_cache,
-                        }, &parent)
-                        .await;
-                    }
+                    _ = notify.notified(), if event_driven_scheduler_enable => {}
+                    _ = interval.tick() => {}
+                    _ = async {
+                        if let Some(deadline) = next_cooldown {
+                            tokio::time::sleep_until(deadline).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
                 }
+                Self::process_heal_queue_inner(
+                    HealQueueContext {
+                        heal_queue: &heal_queue,
+                        active_heals: &active_heals,
+                        completed_heals: &completed_heals,
+                        displaced_terminals: &displaced_terminals,
+                        task_aliases: &task_aliases,
+                        retrying_heals: &retrying_heals,
+                        queued_pool_metadata: &queued_pool_metadata,
+                        mrf_repair_notice_targets: &mrf_repair_notice_targets,
+                        replacement_recovery_anchors: &replacement_recovery_anchors,
+                        root_recovery: &root_recovery,
+                        config: &config,
+                        statistics: &statistics,
+                        storage: &storage,
+                        notify: &notify,
+                        cancel_token: &cancel_token,
+                        workload_provider: &workload_provider,
+                        disposition_cache: &disposition_cache,
+                    },
+                    Some(&parent),
+                    &quorum_cooldowns,
+                )
+                .await;
             }
         })?;
 
@@ -145,15 +232,15 @@ impl HealManager {
     /// Process heal queue
     /// Processes multiple tasks per cycle when capacity allows and queue has high-priority items
     #[cfg(test)]
-    pub(super) async fn process_heal_queue(context: HealQueueContext<'_>) {
-        Self::process_heal_queue_inner(context, None).await;
+    pub(super) async fn process_heal_queue(&self, context: HealQueueContext<'_>) {
+        Self::process_heal_queue_inner(context, None, &self.quorum_cooldowns).await;
     }
 
-    async fn process_owned_heal_queue(context: HealQueueContext<'_>, parent: &HealWork) {
-        Self::process_heal_queue_inner(context, Some(parent)).await;
-    }
-
-    async fn process_heal_queue_inner(context: HealQueueContext<'_>, parent: Option<&HealWork>) {
+    async fn process_heal_queue_inner(
+        context: HealQueueContext<'_>,
+        parent: Option<&HealWork>,
+        quorum_cooldowns: &Arc<QuorumCooldowns>,
+    ) {
         let HealQueueContext {
             heal_queue,
             active_heals,
@@ -192,6 +279,8 @@ impl HealManager {
         let available_slots = config.max_concurrent_heals - active_count;
 
         let mut queue = heal_queue.lock().await;
+        // Snapshot under the active-task lock, in the same order as completion.
+        let cooldowns = cooling_sets(quorum_cooldowns, tokio::time::Instant::now());
         let has_deferred_metadata = !queued_pool_metadata.lock().deferred.is_empty();
         if has_deferred_metadata {
             let mut retrying = retrying_heals.lock().await;
@@ -218,6 +307,9 @@ impl HealManager {
                 let mut metadata_payloads = queued_pool_metadata.lock();
                 let (selected_request, skipped_sets) = queue.pop_runnable_with_fairness(
                     |request| {
+                        if cooling(request, &cooldowns) {
+                            return false;
+                        }
                         // Physical metadata repair requires exclusive use of its set
                         // even when the configurable user-object bulkhead is off.
                         let is_metadata_repair = metadata_payloads.contains_key(&request.id);
@@ -228,7 +320,11 @@ impl HealManager {
                         let mainline_allowed = mainline_pressure.is_none() || Self::request_bypasses_mainline_throttle(request);
                         set_allowed && mainline_allowed
                     },
-                    |request| heal_request_set_key(request).map(|_| heal_request_set_metric_label(request)),
+                    |request| {
+                        (!cooling(request, &cooldowns))
+                            .then(|| heal_request_set_key(request))
+                            .flatten()
+                    },
                 );
                 let metadata_disks = selected_request
                     .as_ref()
@@ -256,6 +352,7 @@ impl HealManager {
                     .get(&request.id)
                     .cloned();
                 let mainline_pacer = running_mainline_pacer(&request, &config, workload_provider);
+                let quorum_scope = cooldown_scope(&request).map(|set| (set, quorum_cooldowns.clone()));
                 let mut task = HealTask::from_replacement_recovery_request(request, storage.clone(), replacement_resume_endpoint)
                     .with_mainline_pacer(mainline_pacer)
                     .with_admin_recovery(root_recovery.clone());
@@ -351,6 +448,7 @@ impl HealManager {
                             );
                         }
                         Err(e) => {
+                            let (bucket, object, version_id) = task.heal_type.failure_identity();
                             let will_retry = retry_request.is_some();
                             if will_retry {
                                 demote_to_debug_when!(task.heal_type.is_per_object(), warn, target: "rustfs::heal::manager", {
@@ -360,6 +458,9 @@ impl HealManager {
                                     task_id,
                                     heal_type = %task_type_label,
                                     set = %task_set_label,
+                                    bucket,
+                                    object,
+                                    version_id = ?version_id,
                                     state = "task_retrying",
                                     retry_attempt = task.retry_attempts.saturating_add(1),
                                     error = %e,
@@ -374,6 +475,9 @@ impl HealManager {
                                     task_id,
                                     heal_type = %task_type_label,
                                     set = %task_set_label,
+                                    bucket,
+                                    object,
+                                    version_id = ?version_id,
                                     error = %e,
                                     "Heal scheduler task failed"
                                 });
@@ -403,6 +507,19 @@ impl HealManager {
                     let mut active_heals_guard = active_heals_clone.lock().await;
                     let current_owner = active_heals_guard.get(&task_id);
                     let owns_completion = current_owner.is_some_and(|owner| Arc::ptr_eq(owner, &task));
+                    if owns_completion
+                        && let Some((set, cooldowns)) = quorum_scope
+                        && let HealType::Object { bucket, object, .. } = &task.heal_type
+                        && matches!(
+                            &result,
+                            Err(Error::Storage(
+                                crate::heal::StorageError::ErasureReadQuorum
+                                    | crate::heal::StorageError::InsufficientReadQuorum(..)
+                            )) | Err(Error::Disk(crate::heal::DiskError::ErasureReadQuorum))
+                        )
+                    {
+                        record_read_quorum_failure(&cooldowns, set, (bucket, object), tokio::time::Instant::now());
+                    }
                     if !owns_completion {
                         retry_request_for_queue = None;
                     }

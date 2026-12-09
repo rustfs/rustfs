@@ -288,7 +288,8 @@ jobs:
           overwrite: true
           if-no-files-found: error
           retention-days: 1
-          compression-level: 0
+          # Every smoke runner downloads this group of symbolized binaries.
+          compression-level: 1
 
   # ──────────────────────────────────────────────────────────────
   # Phase 2 (Smoke / PR / Merge Queue): Run selected targets in parallel.

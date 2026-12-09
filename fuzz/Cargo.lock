@@ -6495,6 +6495,7 @@ dependencies = [
  "jiff 1.1.0",
  "libfuzzer-sys",
  "quick-xml 0.42.0",
+ "rustfs-common",
  "rustfs-concurrency",
  "rustfs-ecstore",
  "rustfs-filemeta",

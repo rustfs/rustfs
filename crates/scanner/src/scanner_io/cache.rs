@@ -80,6 +80,15 @@ where
     S: ScannerObjectIO + ScannerConfigObjectDelete,
     F: ScannerObjectIO,
 {
+    // The fault test drives the worker's RetryBucket arm through a real checkpoint
+    // arrival: the select's checkpoint branch reaches this call, and the caller
+    // answers the disposition exactly as a CAS conflict would.
+    #[cfg(test)]
+    if let Some((bucket, _)) = cache_name.split_once('/')
+        && super::tests::checkpoint_retry::take(bucket)
+    {
+        return ScannerCheckpointPersistResult::RetryBucket(StorageError::PreconditionFailed);
+    }
     if crate::remote_scanner::validate_remote_scanner_request_fence_with_store(
         context.cycle,
         context.leader_epoch,

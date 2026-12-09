@@ -2631,6 +2631,13 @@ async fn run_mrf_consumer_with_stop(
                     runtime.replay_readable && retirement_probe.is_empty(),
                     can_probe,
                 );
+                let held_backlog = runtime.partial_writes.held_absence_backlog(now);
+                gauge!("rustfs_heal_mrf_unverified_legacy_due").set(metric_f64(held_backlog.due));
+                let oldest_due_seconds = held_backlog
+                    .oldest_due
+                    .map(|due| usize::try_from(now.saturating_duration_since(due).as_secs()).unwrap_or(usize::MAX))
+                    .unwrap_or_default();
+                gauge!("rustfs_heal_mrf_unverified_legacy_oldest_due_seconds").set(metric_f64(oldest_due_seconds));
                 if let Some(generation) = retirement {
                     let manager = manager.clone();
                     retirement_probe.spawn(async move {

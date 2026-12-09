@@ -47,12 +47,15 @@ fn open_discovery_entries(path: &Path) -> std::io::Result<DiscoveryEntries> {
 
 pub(crate) struct DiscoverySession {
     disk_root: PathBuf,
+    #[cfg(target_os = "linux")]
+    mount_identity: Option<ReplacementMountIdentity>,
     volume: String,
     object: Option<String>,
     root: PathBuf,
     _mount: std::fs::File,
     frames: Vec<(String, DiscoveryEntries)>,
     touched: Instant,
+    unread_page: Option<(Vec<DeleteTransactionId>, bool)>,
     #[cfg(test)]
     metadata_stats: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -100,13 +103,23 @@ impl DiscoverySession {
     /// of the scope, or `should_stop` (checked before every entry); any early
     /// stop returns the remaining traversal as continuation state.
     fn advance_bounded(
-        mut self,
+        self,
         limit: u32,
         max_entries: u32,
         should_stop: &dyn Fn() -> bool,
     ) -> std::io::Result<(Vec<DeleteTransactionId>, Option<Self>, u32)> {
+        let (transactions, session, complete, visited) = self.advance_step(limit, max_entries, should_stop)?;
+        Ok((transactions, (!complete).then_some(session), visited))
+    }
+
+    fn advance_step(
+        mut self,
+        limit: u32,
+        max_entries: u32,
+        should_stop: &dyn Fn() -> bool,
+    ) -> std::io::Result<(Vec<DeleteTransactionId>, Self, bool, u32)> {
         if should_stop() {
-            return Ok((Vec::new(), Some(self), 0));
+            return Ok((Vec::new(), self, false, 0));
         }
         if self.frames.is_empty() {
             #[cfg(target_os = "linux")]
@@ -124,7 +137,7 @@ impl DiscoverySession {
             match entries {
                 Ok(entries) => self.frames.push((String::new(), entries)),
                 Err(err) if err.kind() == ErrorKind::NotFound => {
-                    return Ok((Vec::new(), None, 0));
+                    return Ok((Vec::new(), self, true, 0));
                 }
                 Err(err) => return Err(err),
             }
@@ -370,8 +383,22 @@ impl DiscoverySession {
             .into_iter()
             .map(|(object, transaction)| DeleteTransactionId { object, transaction })
             .collect();
-        let next = (!self.frames.is_empty()).then_some(self);
-        Ok((transactions, next, visited))
+        let complete = self.frames.is_empty();
+        Ok((transactions, self, complete, visited))
+    }
+
+    fn advance_background(
+        self,
+        limit: u32,
+        cancel: &tokio_util::sync::CancellationToken,
+        retired: &tokio_util::sync::CancellationToken,
+    ) -> Result<(Vec<DeleteTransactionId>, Self, bool)> {
+        let deadline = Instant::now() + BACKGROUND_DISCOVERY_SLICE;
+        let should_stop = || cancel.is_cancelled() || retired.is_cancelled() || Instant::now() >= deadline;
+        let (transactions, session, complete, _) = self
+            .advance_step(limit, DISCOVERY_STEP_ENTRIES, &should_stop)
+            .map_err(to_file_error)?;
+        Ok((transactions, session, complete))
     }
 
     async fn has_evidence(mut self, disk: &LocalDisk, path: &Path) -> Result<bool> {
@@ -388,8 +415,97 @@ impl DiscoverySession {
     }
 }
 
-static DISCOVERY_SESSIONS: std::sync::LazyLock<ParkingLotMutex<HashMap<Uuid, DiscoverySession>>> =
-    std::sync::LazyLock::new(|| ParkingLotMutex::new(HashMap::new()));
+const DISCOVERY_SESSION_TTL: Duration = Duration::from_secs(300);
+const MAX_DISCOVERY_SESSIONS: usize = 128;
+
+#[derive(Default)]
+struct DiscoverySessions {
+    slots: HashMap<Uuid, Option<DiscoverySession>>,
+    // A removed or renewed session can leave an earlier deadline here. It
+    // cannot hide a parked session that expires before this deadline.
+    next_expiry: Option<Instant>,
+}
+
+impl DiscoverySessions {
+    fn park(&mut self, token: Uuid, session: DiscoverySession) -> Option<DiscoverySession> {
+        let expires = session.touched + DISCOVERY_SESSION_TTL;
+        self.next_expiry = Some(self.next_expiry.map_or(expires, |previous| previous.min(expires)));
+        self.slots.insert(token, Some(session)).flatten()
+    }
+
+    fn reap_expired(&mut self, now: Instant) -> Vec<DiscoverySession> {
+        if self.next_expiry.is_none_or(|expires| now <= expires) {
+            return Vec::new();
+        }
+
+        let mut next_expiry: Option<Instant> = None;
+        let expired = self
+            .slots
+            .extract_if(|_, slot| {
+                let Some(session) = slot.as_ref() else {
+                    return false;
+                };
+                let expires = session.touched + DISCOVERY_SESSION_TTL;
+                if now > expires {
+                    return true;
+                }
+                next_expiry = Some(next_expiry.map_or(expires, |previous| previous.min(expires)));
+                false
+            })
+            .filter_map(|(_, session)| session)
+            .collect();
+        self.next_expiry = next_expiry;
+        expired
+    }
+}
+
+static DISCOVERY_SESSIONS: std::sync::LazyLock<ParkingLotMutex<DiscoverySessions>> =
+    std::sync::LazyLock::new(|| ParkingLotMutex::new(DiscoverySessions::default()));
+
+// A continued scan reserves its cursor slot until the caller takes the page.
+// If the waiter times out, its next call can replay the undelivered evidence.
+pub(in crate::disk) struct PublicDeleteDiscoveryPage {
+    token: Uuid,
+    resumed: bool,
+    session: Option<DiscoverySession>,
+    page: Option<(Vec<DeleteTransactionId>, bool)>,
+}
+
+impl PublicDeleteDiscoveryPage {
+    pub(in crate::disk) fn finish(mut self) -> Result<DeleteRecoveryPage> {
+        let (transactions, complete) = self.page.take().ok_or(DiskError::FileCorrupt)?;
+        let session = self.session.take().filter(|_| !complete);
+        let result = LocalDisk::finish_delete_discovery_page(self.token, transactions, session);
+        // An EOF has no next session. Drop releases an existing reservation.
+        if !complete && result.is_ok() {
+            self.resumed = false;
+        }
+        result
+    }
+}
+
+impl Drop for PublicDeleteDiscoveryPage {
+    fn drop(&mut self) {
+        if !self.resumed {
+            return;
+        }
+        if let Some(mut session) = self.session.take() {
+            if let Some((mut transactions, mut complete)) = self.page.take() {
+                if let Some((remainder, remainder_complete)) = session.unread_page.take() {
+                    transactions.extend(remainder);
+                    complete = remainder_complete;
+                }
+                session.unread_page = Some((transactions, complete));
+                session.touched = Instant::now();
+            }
+            let displaced = DISCOVERY_SESSIONS.lock().park(self.token, session);
+            drop(displaced);
+        } else {
+            let removed = DISCOVERY_SESSIONS.lock().slots.remove(&self.token);
+            drop(removed);
+        }
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2098,12 +2214,75 @@ impl LocalDisk {
             None => self.new_delete_discovery_session(volume, None, &path)?,
         };
         self.validate_delete_discovery_owner(&session)?;
-        let deadline = Instant::now() + BACKGROUND_DISCOVERY_SLICE;
-        let should_stop = || cancel.is_cancelled() || retired.is_cancelled() || Instant::now() >= deadline;
-        let (transactions, next, _) = session
-            .advance_bounded(limit, DISCOVERY_STEP_ENTRIES, &should_stop)
-            .map_err(to_file_error)?;
-        Ok((transactions, next))
+        let (transactions, session, complete) = session.advance_background(limit, cancel, retired)?;
+        if retired.is_cancelled() {
+            return Err(DiskError::DiskNotFound);
+        }
+        Ok((transactions, (!complete).then_some(session)))
+    }
+
+    pub(in crate::disk) fn reserve_public_delete_discovery(
+        &self,
+        volume: &str,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<PublicDeleteDiscoveryPage> {
+        if !safe_path(volume, false) || volume.contains('/') {
+            return Err(DiskError::InvalidPath);
+        }
+        let resumed = cursor.is_some();
+        let (token, session) = self.take_delete_discovery_cursor(volume, None, cursor, limit, true)?;
+        Ok(PublicDeleteDiscoveryPage {
+            token,
+            resumed,
+            session,
+            page: None,
+        })
+    }
+
+    pub(in crate::disk) fn advance_public_delete_discovery(
+        &self,
+        volume: &str,
+        mut reply: PublicDeleteDiscoveryPage,
+        limit: u32,
+        cancel: &tokio_util::sync::CancellationToken,
+        retired: &tokio_util::sync::CancellationToken,
+    ) -> Result<PublicDeleteDiscoveryPage> {
+        if retired.is_cancelled() {
+            return Err(DiskError::DiskNotFound);
+        }
+        if cancel.is_cancelled() {
+            return Err(DiskError::DiskOngoingReq);
+        }
+        let path = self.delete_discovery_path(volume, None)?;
+        if let Some(session) = reply.session.as_ref() {
+            self.validate_delete_discovery_owner(session)?;
+        }
+        if cancel.is_cancelled() {
+            return Err(DiskError::DiskOngoingReq);
+        }
+        let mut session = match reply.session.take() {
+            Some(session) => session,
+            None => self.new_delete_discovery_session(volume, None, &path)?,
+        };
+        let (transactions, session, complete) = match session.unread_page.take() {
+            Some((mut transactions, complete)) => {
+                let limit = usize::try_from(limit).map_err(|_| DiskError::InvalidPath)?;
+                if transactions.len() > limit {
+                    session.unread_page = Some((transactions.split_off(limit), complete));
+                    (transactions, session, false)
+                } else {
+                    (transactions, session, complete)
+                }
+            }
+            None => session.advance_background(limit, cancel, retired)?,
+        };
+        reply.session = Some(session);
+        reply.page = Some((transactions, complete));
+        if retired.is_cancelled() {
+            return Err(DiskError::DiskNotFound);
+        }
+        Ok(reply)
     }
 
     fn delete_discovery_path(&self, volume: &str, object: Option<&str>) -> Result<PathBuf> {
@@ -2147,12 +2326,15 @@ impl LocalDisk {
         let (mount, root) = (std::fs::File::open(self.io_root()).map_err(to_file_error)?, path.to_owned());
         Ok(DiscoverySession {
             disk_root: self.io_root().to_path_buf(),
+            #[cfg(target_os = "linux")]
+            mount_identity: self.mount_lease_identity,
             volume: volume.to_owned(),
             object: object.map(str::to_owned),
             root,
             _mount: mount,
             frames: Vec::new(),
             touched: Instant::now(),
+            unread_page: None,
             #[cfg(test)]
             metadata_stats: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
@@ -2161,6 +2343,12 @@ impl LocalDisk {
     fn validate_delete_discovery_owner(&self, session: &DiscoverySession) -> Result<()> {
         if session.disk_root != self.io_root() {
             return Err(DiskError::InvalidPath);
+        }
+        #[cfg(target_os = "linux")]
+        if session.mount_identity.is_some() && session.mount_identity == self.mount_lease_identity {
+            // These identities belong to pinned directory descriptors, so a
+            // replacement of the configured path cannot change either identity.
+            return Ok(());
         }
         #[cfg(unix)]
         {
@@ -2197,7 +2385,9 @@ impl LocalDisk {
     pub(crate) fn public_delete_discovery_sessions_for_test(&self) -> usize {
         DISCOVERY_SESSIONS
             .lock()
+            .slots
             .values()
+            .flatten()
             .filter(|session| session.disk_root == self.io_root())
             .count()
     }
@@ -2244,34 +2434,76 @@ impl LocalDisk {
         cursor: Option<DeleteRecoveryCursor>,
         limit: u32,
     ) -> Result<DeleteRecoveryPage> {
+        let path = self.delete_discovery_path(volume, object)?;
+        let (token, session) = self.take_delete_discovery_cursor(volume, object, cursor, limit, false)?;
+        let session = match session {
+            Some(session) => session,
+            None => self.new_delete_discovery_session(volume, object, &path)?,
+        };
+        let (transactions, session) = self.advance_delete_discovery(&path, session, limit).await?;
+        Self::finish_delete_discovery_page(token, transactions, session)
+    }
+
+    fn take_delete_discovery_cursor(
+        &self,
+        volume: &str,
+        object: Option<&str>,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
+        reserve: bool,
+    ) -> Result<(Uuid, Option<DiscoverySession>)> {
         if !(1..=256).contains(&limit) {
             return Err(DiskError::InvalidPath);
         }
-        let path = self.delete_discovery_path(volume, object)?;
-        let (token, session) = if let Some(cursor) = cursor {
-            let session = DISCOVERY_SESSIONS
-                .lock()
-                .remove(&cursor.token)
-                .ok_or(DiskError::FileNotFound)?;
-            if session.volume != volume
-                || session.object.as_deref() != object
-                || session.touched.elapsed() > Duration::from_secs(300)
-            {
-                return Err(DiskError::InvalidPath);
-            }
-            (cursor.token, session)
-        } else {
-            (Uuid::new_v4(), self.new_delete_discovery_session(volume, object, &path)?)
+        let Some(cursor) = cursor else {
+            return Ok((Uuid::new_v4(), None));
         };
-        let (transactions, session) = self.advance_delete_discovery(&path, session, limit).await?;
+        let mut sessions = DISCOVERY_SESSIONS.lock();
+        let slot = sessions.slots.get_mut(&cursor.token).ok_or(DiskError::FileNotFound)?;
+        let session = slot.as_ref().ok_or(DiskError::DiskOngoingReq)?;
+        if session.disk_root != self.io_root()
+            || session.volume != volume
+            || session.object.as_deref() != object
+            || session.touched.elapsed() > DISCOVERY_SESSION_TTL
+        {
+            return Err(DiskError::InvalidPath);
+        }
+        #[cfg(target_os = "linux")]
+        if let (Some(original), Some(current)) = (session.mount_identity, self.mount_lease_identity)
+            && original != current
+        {
+            return Err(DiskError::InvalidPath);
+        }
+        let session = slot.take().ok_or(DiskError::FileNotFound)?;
+        if !reserve {
+            sessions.slots.remove(&cursor.token);
+        }
+        Ok((cursor.token, Some(session)))
+    }
+
+    fn finish_delete_discovery_page(
+        token: Uuid,
+        transactions: Vec<DeleteTransactionId>,
+        session: Option<DiscoverySession>,
+    ) -> Result<DeleteRecoveryPage> {
         let next = if let Some(mut session) = session {
-            session.touched = Instant::now();
-            let mut sessions = DISCOVERY_SESSIONS.lock();
-            sessions.retain(|_, session| session.touched.elapsed() <= Duration::from_secs(300));
-            if sessions.len() >= 128 {
-                return Err(DiskError::Io(std::io::Error::from(ErrorKind::WouldBlock)));
-            }
-            sessions.insert(token, session);
+            let now = Instant::now();
+            session.touched = now;
+            // Expired sessions can own directory descriptors. Keep their
+            // destruction outside the shared cursor lock.
+            let (retired, stored) = {
+                let mut sessions = DISCOVERY_SESSIONS.lock();
+                let mut retired = sessions.reap_expired(now);
+                let stored = if sessions.slots.len() >= MAX_DISCOVERY_SESSIONS && !sessions.slots.contains_key(&token) {
+                    Err(DiskError::Io(std::io::Error::from(ErrorKind::WouldBlock)))
+                } else {
+                    retired.extend(sessions.park(token, session));
+                    Ok(())
+                };
+                (retired, stored)
+            };
+            drop(retired);
+            stored?;
             Some(DeleteRecoveryCursor { token })
         } else {
             None
@@ -8571,7 +8803,9 @@ mod tests {
         assert!(
             DISCOVERY_SESSIONS
                 .lock()
+                .slots
                 .values()
+                .flatten()
                 .all(|session| session.disk_root != disk.io_root())
         );
     }
@@ -8587,7 +8821,9 @@ mod tests {
         assert!(
             DISCOVERY_SESSIONS
                 .lock()
+                .slots
                 .values()
+                .flatten()
                 .all(|session| session.disk_root != disk.io_root())
         );
         drop(lease);
@@ -8613,7 +8849,9 @@ mod tests {
         assert!(
             DISCOVERY_SESSIONS
                 .lock()
+                .slots
                 .values()
+                .flatten()
                 .all(|session| session.disk_root != disk.io_root()),
             "early positive probes must not consume any public cursor slots"
         );
@@ -8675,7 +8913,9 @@ mod tests {
         assert!(
             DISCOVERY_SESSIONS
                 .lock()
+                .slots
                 .values()
+                .flatten()
                 .all(|session| session.disk_root != disk.io_root()),
             "private continuation never enters the public cursor table"
         );
@@ -8696,7 +8936,9 @@ mod tests {
         assert!(
             DISCOVERY_SESSIONS
                 .lock()
+                .slots
                 .values()
+                .flatten()
                 .all(|session| session.disk_root != disk.io_root()),
             "cancelling before a page runs must not retain a global cursor"
         );
@@ -8709,7 +8951,9 @@ mod tests {
         assert!(
             DISCOVERY_SESSIONS
                 .lock()
+                .slots
                 .values()
+                .flatten()
                 .all(|session| session.disk_root != disk.io_root())
         );
     }
@@ -8756,6 +9000,119 @@ mod tests {
                 "a cursor cannot cross object scopes"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn raw_delete_discovery_cursor_reaps_only_due_parked_sessions() {
+        let (_root, disk, _, _) = fixture().await;
+        let path = disk.delete_discovery_path("recovery", None).expect("raw discovery path");
+        let now = Instant::now();
+        let old = Uuid::new_v4();
+        let new = Uuid::new_v4();
+        let in_flight = Uuid::new_v4();
+        let mut older = disk
+            .new_delete_discovery_session("recovery", None, &path)
+            .expect("first session");
+        older.touched = now;
+        let mut newer = disk
+            .new_delete_discovery_session("recovery", None, &path)
+            .expect("second session");
+        newer.touched = now + Duration::from_secs(10);
+
+        let mut registry = DiscoverySessions::default();
+        registry.slots.insert(in_flight, None);
+        assert!(registry.park(old, older).is_none());
+        assert!(registry.park(new, newer).is_none());
+        assert!(registry.reap_expired(now + DISCOVERY_SESSION_TTL).is_empty());
+        assert_eq!(
+            registry
+                .reap_expired(now + DISCOVERY_SESSION_TTL + Duration::from_secs(1))
+                .len(),
+            1
+        );
+        assert!(!registry.slots.contains_key(&old));
+        assert!(registry.slots.get(&new).is_some_and(Option::is_some));
+        assert!(registry.slots.get(&in_flight).is_some_and(Option::is_none));
+        assert_eq!(registry.next_expiry, Some(now + DISCOVERY_SESSION_TTL + Duration::from_secs(10)));
+        assert_eq!(
+            registry
+                .reap_expired(now + DISCOVERY_SESSION_TTL + Duration::from_secs(11))
+                .len(),
+            1
+        );
+        assert_eq!(registry.slots.len(), 1);
+        assert!(registry.next_expiry.is_none());
+    }
+
+    #[tokio::test]
+    async fn raw_delete_recovery_replays_an_undelivered_page() {
+        let (temp, disk, _, _) = fixture().await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        for index in 0..4 {
+            let proof = temp
+                .path()
+                .join("recovery")
+                .join(format!("key-{index}"))
+                .join(Uuid::new_v4().to_string());
+            std::fs::create_dir_all(&proof).expect("transaction directory");
+            std::fs::write(proof.join(STORAGE_FORMAT_FILE_BACKUP), b"legacy backup").expect("discoverable backup");
+        }
+        let first = disk
+            .reserve_public_delete_discovery("recovery", None, 1)
+            .expect("reserve new scan");
+        let initial = disk
+            .advance_public_delete_discovery("recovery", first, 1, &cancel, &cancel)
+            .expect("first page")
+            .finish()
+            .expect("publish initial cursor");
+        let cursor = initial.next.expect("there are more keys");
+        let (_other_root, other_disk, _, _) = fixture().await;
+        assert!(matches!(
+            other_disk.reserve_public_delete_discovery("recovery", Some(cursor.clone()), 2),
+            Err(DiskError::InvalidPath)
+        ));
+        let reserved = disk
+            .reserve_public_delete_discovery("recovery", Some(cursor.clone()), 2)
+            .expect("reserve cursor");
+        let abandoned = disk
+            .advance_public_delete_discovery("recovery", reserved, 2, &cancel, &cancel)
+            .expect("native walk completes before the caller receives it");
+        let expected = abandoned.page.as_ref().expect("page was produced").0.clone();
+        assert_eq!(expected.len(), 2);
+        assert!(matches!(
+            disk.reserve_public_delete_discovery("recovery", Some(cursor.clone()), 2),
+            Err(DiskError::DiskOngoingReq)
+        ));
+        drop(abandoned);
+
+        let reserved = disk
+            .reserve_public_delete_discovery("recovery", Some(cursor), 1)
+            .expect("reserve retry");
+        let replay = disk
+            .advance_public_delete_discovery("recovery", reserved, 1, &cancel, &cancel)
+            .expect("retry the same cursor with a smaller page")
+            .finish()
+            .expect("publish replay");
+        assert_eq!(replay.transactions, expected[..1]);
+        let reserved = disk
+            .reserve_public_delete_discovery("recovery", replay.next, 1)
+            .expect("reserve remainder");
+        let remainder = disk
+            .advance_public_delete_discovery("recovery", reserved, 1, &cancel, &cancel)
+            .expect("retry retains the remainder")
+            .finish()
+            .expect("publish the remainder");
+        assert_eq!(remainder.transactions, expected[1..]);
+        let reserved = disk
+            .reserve_public_delete_discovery("recovery", remainder.next, 256)
+            .expect("reserve final page");
+        let last = disk
+            .advance_public_delete_discovery("recovery", reserved, 256, &cancel, &cancel)
+            .expect("continue the actual traversal")
+            .finish()
+            .expect("finish traversal");
+        assert_eq!(last.transactions.len(), 1);
+        assert!(last.next.is_none());
     }
 
     #[tokio::test]

@@ -269,6 +269,23 @@ impl Responsibility {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HeldAbsenceBacklog {
+    pub due: usize,
+    pub oldest_due: Option<Instant>,
+}
+
+/// The state and scope conditions shared by the probe scheduler and the
+/// backlog gauge, so the two cannot drift.
+fn is_held_absence_probe_candidate(entry: &Responsibility, now: Instant) -> bool {
+    matches!(entry.state, ResponsibilityState::HeldUnverifiedLegacy { .. })
+        && entry.intent.kind == MrfKind::PartialWrite
+        && entry.intent.scope.is_some()
+        && entry.intent.version_id.is_none_or(|version| version == [0; 16])
+        && !entry.intent.object.ends_with('/')
+        && entry.next_attempt <= now
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct PartialWriteLifecycleSummary {
     pub held_count: usize,
@@ -462,15 +479,7 @@ impl PartialWrites {
                 continue;
             }
 
-            if probe_held
-                && matches!(entry.state, ResponsibilityState::HeldUnverifiedLegacy { .. })
-                && entry.intent.kind == MrfKind::PartialWrite
-                && entry.intent.scope.is_some()
-                && entry.intent.version_id.is_none_or(|version| version == [0; 16])
-                && !entry.intent.object.ends_with('/')
-                && entry.next_attempt <= now
-                && held.is_none_or(|(_, due)| entry.next_attempt < due)
-            {
+            if probe_held && is_held_absence_probe_candidate(entry, now) && held.is_none_or(|(_, due)| entry.next_attempt < due) {
                 held = Some((key, entry.next_attempt));
             }
         }
@@ -495,6 +504,40 @@ impl PartialWrites {
             Some(anchor)
         });
         (retirement, held)
+    }
+
+    /// Count held legacy responsibilities that are due for the bounded absence
+    /// probe, and the oldest scheduled time among them. The scheduler starts at
+    /// most one probe per second, so a sustained due count shows probe backlog
+    /// rather than records retained by a storage or delete-history check.
+    pub(super) fn held_absence_backlog(&self, now: Instant) -> HeldAbsenceBacklog {
+        let mut backlog = HeldAbsenceBacklog::default();
+        for entry in self.entries.values() {
+            if !entry.persisted {
+                continue;
+            }
+            let Some(source) = entry.source_bucket_incarnation_id else {
+                continue;
+            };
+            if !MrfDurableRepairAnchor::is_eligible_for_source(&entry.intent, source)
+                || self
+                    .retirement_checks
+                    .get(&(entry.intent.bucket.clone(), source))
+                    .is_some_and(|(_, retired)| *retired)
+            {
+                continue;
+            }
+            if !is_held_absence_probe_candidate(entry, now) {
+                continue;
+            }
+            backlog.due = backlog.due.saturating_add(1);
+            backlog.oldest_due = Some(
+                backlog
+                    .oldest_due
+                    .map_or(entry.next_attempt, |oldest| oldest.min(entry.next_attempt)),
+            );
+        }
+        backlog
     }
 
     pub(super) fn note_bucket_retired(&mut self, generation: &BucketGeneration) {
@@ -1081,7 +1124,8 @@ impl PartialWrites {
     ) -> bool {
         let now = Instant::now();
         let mut lifecycle_changed = self.probe_unknown_generation(manager, config).await;
-        let ready = self.ready_keys(now, config.replay_batch);
+        let cooling_sets = manager.read_quorum_cooling_sets(Instant::now());
+        let ready = self.ready_keys_for_sets(now, config.replay_batch, &cooling_sets);
         if ready.is_empty() {
             return lifecycle_changed;
         }
@@ -1092,17 +1136,20 @@ impl PartialWrites {
             let Some(entry) = self.entries.get_mut(key) else {
                 continue;
             };
-            if entry.attempt_in_flight
-                && let Some(in_flight) = in_flight.as_ref()
-            {
-                if entry.anchor.as_ref().is_some_and(|anchor| in_flight.contains(anchor)) {
-                    entry.next_attempt = Instant::now() + config.admission_backoff;
+            if entry.attempt_in_flight {
+                if let Some(in_flight) = in_flight.as_ref() {
+                    if entry.anchor.as_ref().is_some_and(|anchor| in_flight.contains(anchor)) {
+                        entry.next_attempt = Instant::now() + config.admission_backoff;
+                        continue;
+                    }
+                    // A terminal attempt without proof remains owned by the journal.
+                    // Count that completion once, rather than once per consumer tick.
+                    entry.defer_unverified_attempt(Instant::now(), config.admission_backoff);
                     continue;
                 }
-                // A terminal attempt without proof remains owned by the journal.
-                // Count that completion once, rather than once per consumer tick.
-                entry.defer_unverified_attempt(Instant::now(), config.admission_backoff);
-                continue;
+                if Self::is_cooled_partial_write(entry, &cooling_sets) {
+                    continue;
+                }
             }
             // The observation belongs to this batch. The storage repair
             // still acquires its own fence for the expected incarnation.
@@ -1237,7 +1284,28 @@ impl PartialWrites {
         false
     }
 
+    fn is_cooled_partial_write(entry: &Responsibility, cooling_sets: &HashSet<(usize, usize)>) -> bool {
+        !cooling_sets.is_empty()
+            && entry.intent.kind == MrfKind::PartialWrite
+            && entry.intent.scope.is_some_and(|scope| {
+                usize::try_from(scope.pool_index)
+                    .ok()
+                    .zip(usize::try_from(scope.set_index).ok())
+                    .is_some_and(|set| cooling_sets.contains(&set))
+            })
+    }
+
+    #[cfg(test)]
     fn ready_keys(&mut self, now: Instant, limit: usize) -> Vec<PartialWriteKey> {
+        self.ready_keys_for_sets(now, limit, &HashSet::new())
+    }
+
+    fn ready_keys_for_sets(
+        &mut self,
+        now: Instant,
+        limit: usize,
+        cooling_sets: &HashSet<(usize, usize)>,
+    ) -> Vec<PartialWriteKey> {
         let mut ready = Vec::with_capacity(limit.min(self.entries.len()));
         // Rotation prevents a permanently failing prefix from starving the
         // rest of a backlog larger than one retry interval's batch budget.
@@ -1248,23 +1316,26 @@ impl PartialWrites {
             let Some(key) = self.retry_order.pop_front() else {
                 break;
             };
-            self.retry_index.remove(&key);
             let Some(entry) = self.entries.get_mut(&key) else {
+                self.retry_index.remove(&key);
                 continue;
             };
-            entry.retry_queued = false;
             if entry.is_parked() {
-                // Held obligations remain in the durable responsibility map,
-                // but leave the hot retry index until a new generation arrives.
+                // Held obligations remain durable but leave the hot retry index.
+                self.retry_index.remove(&key);
+                entry.retry_queued = false;
                 continue;
             }
             let due = entry.persisted && entry.next_attempt <= now;
             entry.retry_queued = true;
-            self.retry_index.insert(key.clone());
-            self.retry_order.push_back(key.clone());
             if due {
-                ready.push(key);
+                // Keep journal ownership and reconcile attempts already in flight.
+                let cooled = !entry.attempt_in_flight && Self::is_cooled_partial_write(entry, cooling_sets);
+                if !cooled {
+                    ready.push(key.clone());
+                }
             }
+            self.retry_order.push_back(key);
         }
         ready
     }
@@ -2061,6 +2132,25 @@ mod tests {
             "c",
             "the old prefix becoming due again cannot starve the next member"
         );
+    }
+
+    #[test]
+    fn partial_write_retention_preserves_batch_capacity_for_healthy_sets() {
+        let mut writes = PartialWrites::default();
+        for (object, set_index) in [("cooling", 0), ("healthy", 1)] {
+            let mut intent = intent(object);
+            intent.scope.as_mut().expect("scoped test intent").set_index = set_index;
+            writes
+                .admit_with_source_incarnation(intent, Some(Uuid::new_v4()), 2, 8192)
+                .expect("durable backlog should fit");
+        }
+        writes.mark_persisted();
+        let now = Instant::now();
+        let ready = writes.ready_keys_for_sets(now, 1, &HashSet::from([(0, 0)]));
+        assert_eq!(ready[0].identity.object.as_ref(), "healthy");
+        assert_eq!(writes.depth(), 2);
+        let ready = writes.ready_keys_for_sets(now, 2, &HashSet::new());
+        assert!(ready.iter().any(|key| key.identity.object.as_ref() == "cooling"));
     }
 
     #[test]

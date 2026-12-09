@@ -22,6 +22,7 @@ const OBSERVATION: &str = "buckets/.usage.observed.json";
 
 fn missing_storage(outcome: MockHealObjectOutcome) -> Arc<MockStorage> {
     Arc::new(MockStorage {
+        bucket_incarnation_id: Mutex::new(Some(Uuid::new_v4())),
         object_exists: Mutex::new(Some(false)),
         heal_object_outcome: Mutex::new(Some(outcome)),
         ..Default::default()
@@ -212,7 +213,6 @@ async fn recreate_missing_mrf_durable_repair_still_requires_storage_proof() {
     // The durable MRF path is unchanged: absence without an exact receipt
     // cannot retire the responsibility.
     let storage = missing_storage(MockHealObjectOutcome::MissingObject { outer: false });
-    *storage.bucket_incarnation_id.lock().expect("bucket incarnation") = Some(Uuid::new_v4());
     let task = object_task(RUSTFS_META_BUCKET, OBSERVATION, None, HealRequestSource::Mrf, true, storage);
     task.execute()
         .await
