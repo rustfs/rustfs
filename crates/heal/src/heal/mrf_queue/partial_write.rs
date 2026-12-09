@@ -298,6 +298,22 @@ fn is_held_absence_probe_candidate(entry: &Responsibility, now: Instant) -> bool
         && entry.next_attempt <= now
 }
 
+/// The bucket generation whose retirement releases this responsibility.
+///
+/// A bound source is exact. Entries written before incarnations existed carry
+/// no source; for them the identity probe's observed generation is the only
+/// generation whose deletion can prove the object's bucket is gone. A live
+/// generation still refuses retirement.
+fn retirement_source(entry: &Responsibility) -> Option<Uuid> {
+    entry.source_bucket_incarnation_id.or_else(|| match &entry.state {
+        ResponsibilityState::LegacyGenerationUnknown {
+            observed_bucket_incarnation_id,
+            ..
+        } => Some(*observed_bucket_incarnation_id).filter(|incarnation| !incarnation.is_nil()),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct PartialWriteLifecycleSummary {
     pub held_count: usize,
@@ -459,7 +475,7 @@ impl PartialWrites {
             if !entry.persisted {
                 continue;
             }
-            let Some(source) = entry.source_bucket_incarnation_id else {
+            let Some(source) = retirement_source(entry) else {
                 continue;
             };
             if !MrfDurableRepairAnchor::is_eligible_for_source(&entry.intent, source) {

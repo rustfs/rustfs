@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tokio::time::{Instant, interval};
 use tracing::warn;
 
 use crate::LockError;
@@ -25,6 +24,7 @@ use crate::fast_lock::{
     shard::LockShard,
     types::{BatchLockRequest, BatchLockResult, LockConfig, LockResult, ObjectKey, ObjectLockInfo, ObjectLockRequest},
 };
+use crate::sys::{LockClock as _, LockRuntime};
 
 /// High-performance object lock manager
 #[derive(Debug)]
@@ -32,6 +32,7 @@ pub struct FastObjectLockManager {
     pub shards: Vec<Arc<LockShard>>,
     shard_mask: usize,
     config: LockConfig,
+    runtime: LockRuntime,
     metrics: Arc<GlobalMetrics>,
     cleanup_handle: RwLock<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -44,6 +45,28 @@ impl FastObjectLockManager {
 
     /// Create new lock manager with custom config
     pub fn with_config(config: LockConfig) -> Self {
+        Self::with_config_and_runtime(config, LockRuntime::default())
+    }
+
+    /// Create new lock manager with custom config, returning an explicit error for invalid input.
+    pub fn try_with_config(config: LockConfig) -> crate::Result<Self> {
+        Self::validate_config(&config)?;
+        Ok(Self::build(config, LockRuntime::default()))
+    }
+
+    /// Create a lock manager bound to a deterministic simulation clock.
+    #[cfg(feature = "dst")]
+    pub fn with_dst_clock(clock: crate::sys::DstLockClock) -> Self {
+        Self::with_config_and_dst_clock(LockConfig::default(), clock)
+    }
+
+    /// Create a lock manager with custom config and a deterministic simulation clock.
+    #[cfg(feature = "dst")]
+    pub fn with_config_and_dst_clock(config: LockConfig, clock: crate::sys::DstLockClock) -> Self {
+        Self::with_config_and_runtime(config, LockRuntime::from_dst(clock))
+    }
+
+    pub(crate) fn with_config_and_runtime(config: LockConfig, runtime: LockRuntime) -> Self {
         if let Err(err) = Self::validate_config(&config) {
             warn!(
                 error = %err,
@@ -51,16 +74,14 @@ impl FastObjectLockManager {
                 fallback_shard_count = crate::fast_lock::DEFAULT_SHARD_COUNT,
                 "Invalid lock manager configuration, falling back to defaults"
             );
-            return Self::build(LockConfig::default());
+            return Self::build(LockConfig::default(), runtime);
         }
 
-        Self::build(config)
+        Self::build(config, runtime)
     }
 
-    /// Create new lock manager with custom config, returning an explicit error for invalid input.
-    pub fn try_with_config(config: LockConfig) -> crate::Result<Self> {
-        Self::validate_config(&config)?;
-        Ok(Self::build(config))
+    pub(crate) fn runtime(&self) -> &LockRuntime {
+        &self.runtime
     }
 
     fn validate_config(config: &LockConfig) -> crate::Result<()> {
@@ -73,17 +94,20 @@ impl FastObjectLockManager {
         Ok(())
     }
 
-    fn build(config: LockConfig) -> Self {
+    fn build(config: LockConfig, runtime: LockRuntime) -> Self {
         let shard_count = config.shard_count;
 
-        let shards: Vec<Arc<LockShard>> = (0..shard_count).map(|i| Arc::new(LockShard::new(i))).collect();
+        let shards: Vec<Arc<LockShard>> = (0..shard_count)
+            .map(|i| Arc::new(LockShard::with_runtime(i, runtime.clone())))
+            .collect();
 
-        let metrics = Arc::new(GlobalMetrics::new(shard_count));
+        let metrics = Arc::new(GlobalMetrics::with_runtime(shard_count, runtime.clone()));
 
         let manager = Self {
             shards,
             shard_mask: shard_count - 1,
             config,
+            runtime,
             metrics,
             cleanup_handle: RwLock::new(None),
         };
@@ -416,15 +440,16 @@ impl FastObjectLockManager {
         let shards = self.shards.clone();
         let metrics = self.metrics.clone();
         let cleanup_interval = self.config.cleanup_interval;
+        let runtime = self.runtime.clone();
         let _max_idle_time = self.config.max_idle_time;
 
         let handle = handle.spawn(async move {
-            let mut interval = interval(cleanup_interval);
+            let mut interval = runtime.interval_skip(cleanup_interval);
 
             loop {
                 interval.tick().await;
 
-                let start = Instant::now();
+                let start = runtime.now_instant();
                 let mut total_cleaned = 0;
 
                 // Use adaptive cleanup for better performance
@@ -434,7 +459,7 @@ impl FastObjectLockManager {
 
                 if total_cleaned > 0 {
                     metrics.record_cleanup_run(total_cleaned);
-                    tracing::debug!("Cleanup completed: {} objects cleaned in {:?}", total_cleaned, start.elapsed());
+                    tracing::debug!("Cleanup completed: {} objects cleaned in {:?}", total_cleaned, runtime.elapsed(start));
                 }
             }
         });
@@ -470,6 +495,7 @@ impl Clone for FastObjectLockManager {
             shards: self.shards.clone(),
             shard_mask: self.shard_mask,
             config: self.config.clone(),
+            runtime: self.runtime.clone(),
             metrics: self.metrics.clone(),
             cleanup_handle: RwLock::new(None), // Don't clone the cleanup task
         }

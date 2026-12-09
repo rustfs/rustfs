@@ -119,7 +119,6 @@ pub(crate) mod contract {
 }
 
 pub(crate) type StorageDeletedObject = contract::object::DeletedObject;
-pub(crate) type StorageGetObjectReader = super::GetObjectReader;
 pub(crate) type StorageObjectInfo = super::ObjectInfo;
 pub(crate) type StorageObjectLockDeleteOptions = contract::object::ObjectLockDeleteOptions;
 pub(crate) type StorageObjectOptions = super::ObjectOptions;
@@ -548,7 +547,8 @@ pub(crate) mod ecstore_bucket {
 pub(crate) mod ecstore_capacity {
     pub(crate) use rustfs_ecstore::api::capacity::{
         DecommissionUnresolvedEntry, PoolAdminDiagnostic, PoolDecommissionInfo, PoolMeta, PoolStatus, get_total_usable_capacity,
-        get_total_usable_capacity_free, is_pool_activation_fleet_proof_error, is_reserved_or_invalid_bucket,
+        get_total_usable_capacity_free, is_pool_activation_fleet_proof_error, is_pool_activation_lock_timeout,
+        is_reserved_or_invalid_bucket,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::capacity::{PoolAvailability, PoolCapacityStatus, PoolDiagnosticStatus};
@@ -836,11 +836,6 @@ pub(crate) mod ecstore_tier {
 pub(crate) const BUCKET_ACCELERATE_CONFIG: &str = ecstore_bucket::metadata::BUCKET_ACCELERATE_CONFIG;
 pub(crate) const BUCKET_LOGGING_CONFIG: &str = ecstore_bucket::metadata::BUCKET_LOGGING_CONFIG;
 pub(crate) const BUCKET_REQUEST_PAYMENT_CONFIG: &str = ecstore_bucket::metadata::BUCKET_REQUEST_PAYMENT_CONFIG;
-pub(crate) const BUCKET_TABLE_CATALOG_META_PREFIX: &str = ecstore_bucket::metadata::BUCKET_TABLE_CATALOG_META_PREFIX;
-pub(crate) const BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX: &str =
-    ecstore_bucket::metadata::BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX;
-pub(crate) const BUCKET_TABLE_CONFIG: &str = ecstore_bucket::metadata::BUCKET_TABLE_CONFIG;
-pub(crate) const BUCKET_TABLE_RESERVED_PREFIX: &str = ecstore_bucket::metadata::BUCKET_TABLE_RESERVED_PREFIX;
 pub(crate) const BUCKET_WEBSITE_CONFIG: &str = ecstore_bucket::metadata::BUCKET_WEBSITE_CONFIG;
 pub(crate) const DEFAULT_READ_BUFFER_SIZE: usize = ecstore_set_disk::DEFAULT_READ_BUFFER_SIZE;
 pub(crate) const PEER_RESTDRY_RUN: &str = ecstore_rpc::PEER_RESTDRY_RUN;
@@ -2246,30 +2241,8 @@ pub(crate) mod managed {
     pub(crate) use rustfs_heal_contracts::heal_channel::HealOpts;
 
     pub(crate) type BucketIncarnationFenceGuard = ecstore_bucket::BucketIncarnationFenceGuard;
-
-    #[async_trait::async_trait]
-    pub(crate) trait ManagedBucketStorage: Send + Sync {
-        async fn get_managed_bucket_metadata(&self, bucket: &str) -> Result<Arc<BucketMetadata>>;
-
-        async fn acquire_managed_bucket_fence(&self, bucket: &str, expected: uuid::Uuid) -> Result<BucketIncarnationFenceGuard>;
-
-        fn validate_managed_bucket_fence(&self, guard: &BucketIncarnationFenceGuard, bucket: &str) -> Result<()>;
-    }
-
-    #[async_trait::async_trait]
-    impl ManagedBucketStorage for ECStore {
-        async fn get_managed_bucket_metadata(&self, bucket: &str) -> Result<Arc<BucketMetadata>> {
-            get_bucket_metadata(self, bucket).await
-        }
-
-        async fn acquire_managed_bucket_fence(&self, bucket: &str, expected: uuid::Uuid) -> Result<BucketIncarnationFenceGuard> {
-            acquire_bucket_incarnation_fence(self, bucket, expected).await
-        }
-
-        fn validate_managed_bucket_fence(&self, guard: &BucketIncarnationFenceGuard, bucket: &str) -> Result<()> {
-            self.validate_bucket_incarnation_fence(guard, bucket)
-        }
-    }
+    #[cfg(test)]
+    pub(crate) use rustfs_table_catalog::ManagedBucketStorage;
 
     pub(crate) fn get_bucket_metadata<'a>(
         store: &'a ECStore,
@@ -2862,10 +2835,6 @@ pub(crate) fn verify_tonic_mutation_body_digest_reject_unsigned<T>(
 #[cfg(test)]
 pub(crate) fn set_tonic_canonical_body_digest<T>(request: &mut tonic::Request<T>, canonical_body: &[u8]) -> std::io::Result<()> {
     ecstore_rpc::set_tonic_canonical_body_digest(request, canonical_body)
-}
-
-pub(crate) fn table_catalog_path_hash(value: &str) -> String {
-    ecstore_bucket::metadata::table_catalog_path_hash(value)
 }
 
 pub(crate) fn get_lock_acquire_timeout() -> std::time::Duration {

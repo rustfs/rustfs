@@ -35,10 +35,10 @@ zstd-safe = { version = "8.4.0", features = ["seekable"] }
 toml = "1.2.3"
 semver = "1.0.28"
 apache-avro.workspace = true
-arrow-array = "58.4.2"
-arrow-ipc = { version = "58.4.2", features = ["zstd"] }
-arrow-schema = "58.4.2"
-parquet = { version = "58.4.2", default-features = false, features = ["arrow", "zstd"] }
+arrow-array = "59.3.3"
+arrow-ipc = { version = "59.3.3", features = ["zstd"] }
+arrow-schema = "59.3.3"
+parquet = { version = "59.3.3", default-features = false, features = ["arrow", "zstd"] }
 kafka-protocol = { version = "0.18.0", default-features = false, features = ["zstd"] }
 bytes.workspace = true
 

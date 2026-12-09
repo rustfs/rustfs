@@ -6784,6 +6784,14 @@ impl PublicationRoot {
         )
     }
 
+    /// Opens a directory below the root as an `O_PATH` handle for `*at`
+    /// lookups relative to it, refusing symlinks on the way like every other
+    /// open here.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_path_directory(&self, path: &Path) -> io::Result<std::fs::File> {
+        self.open_relative(path, rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY, rustix::fs::Mode::empty())
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn open_directory_and_readonly_child(
         &self,

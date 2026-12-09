@@ -346,6 +346,15 @@ impl NamespaceLock {
         }
     }
 
+    /// Attach a deterministic simulation clock to a distributed namespace lock.
+    #[cfg(feature = "dst")]
+    pub fn with_dst_clock(self, clock: crate::sys::DstLockClock) -> Self {
+        match self {
+            Self::Distributed(lock) => Self::Distributed(lock.with_dst_clock(clock)),
+            Self::Local(lock) => Self::Local(lock),
+        }
+    }
+
     /// Get namespace identifier
     pub fn namespace(&self) -> &str {
         match self {

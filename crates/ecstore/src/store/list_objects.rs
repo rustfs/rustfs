@@ -57,8 +57,8 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+    Arc, LazyLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
 use tokio::sync::mpsc::{self, Receiver, Sender};
@@ -883,6 +883,137 @@ fn last_scanned_entry_name(entries: &MetaCacheEntriesSorted) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Fewest entries worth handing to a blocking thread when converting a page.
+const LISTED_INFOS_MIN_CHUNK: usize = 128;
+
+/// Threads a page conversion may spread over, read once: on Linux the
+/// answer comes from cgroup files.
+static LISTED_INFOS_PARALLELISM: LazyLock<usize> = LazyLock::new(|| {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    threads.min(8)
+});
+
+/// Set while a page converts on several threads. Only one page at a time
+/// does: with concurrent listings every core already has a page to convert,
+/// and splitting them further would only add thread handoffs.
+static LISTED_INFOS_PARALLEL_PAGE: AtomicBool = AtomicBool::new(false);
+
+/// The right to convert one page on several threads, released on drop.
+struct ParallelListedInfos;
+
+impl ParallelListedInfos {
+    fn try_start() -> Option<Self> {
+        LISTED_INFOS_PARALLEL_PAGE
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for ParallelListedInfos {
+    fn drop(&mut self) {
+        LISTED_INFOS_PARALLEL_PAGE.store(false, Ordering::Release);
+    }
+}
+
+/// The objects a page lists, exactly as
+/// [`ObjectInfo::from_meta_cache_entries_sorted_infos`] builds them.
+///
+/// Decoding every entry's `xl.meta` and building its `ObjectInfo` is the CPU
+/// a page spends after its walk, all of it before the response is written.
+/// Without a delimiter each entry converts on its own, so a large page is cut
+/// into contiguous chunks converted on the blocking pool, while this task
+/// converts the first one, and the results are joined back in page order.
+/// Delimiter pages fold entries into prefixes in order and keep the serial
+/// conversion, as do pages converted while another page holds the threads.
+async fn listed_object_infos(
+    entries: MetaCacheEntriesSorted,
+    bucket: &str,
+    prefix: &str,
+    delimiter: Option<String>,
+) -> Result<Vec<ObjectInfo>> {
+    let parallel = if delimiter.is_none() && entries.o.0.len() >= 2 * LISTED_INFOS_MIN_CHUNK {
+        ParallelListedInfos::try_start()
+    } else {
+        None
+    };
+    let parallelism = if parallel.is_some() { *LISTED_INFOS_PARALLELISM } else { 1 };
+    let objects = listed_object_infos_on(entries, bucket, prefix, delimiter, parallelism).await;
+    drop(parallel);
+    objects
+}
+
+async fn listed_object_infos_on(
+    entries: MetaCacheEntriesSorted,
+    bucket: &str,
+    prefix: &str,
+    delimiter: Option<String>,
+    parallelism: usize,
+) -> Result<Vec<ObjectInfo>> {
+    let len = entries.o.0.len();
+    let chunks = parallelism.min(len / LISTED_INFOS_MIN_CHUNK);
+    if delimiter.is_some() || chunks < 2 {
+        let objects = ObjectInfo::from_meta_cache_entries_sorted_infos(&entries, bucket, prefix, delimiter).await;
+        return Ok(objects);
+    }
+
+    let versioning = Arc::new(get_versioning_config(bucket).await.ok().map(|(config, _)| config));
+    let chunk_len = len.div_ceil(chunks);
+    let mut page = entries.o.0.into_iter();
+    let first: Vec<_> = page.by_ref().take(chunk_len).collect();
+    let mut workers = Vec::with_capacity(chunks - 1);
+    loop {
+        let chunk: Vec<_> = page.by_ref().take(chunk_len).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        let bucket = bucket.to_owned();
+        let versioning = Arc::clone(&versioning);
+        let span = tracing::Span::current();
+        workers.push(tokio::task::spawn_blocking(move || {
+            span.in_scope(|| listed_object_infos_chunk(chunk, &bucket, (*versioning).as_ref()))
+        }));
+    }
+
+    let mut objects = listed_object_infos_chunk(first, bucket, (*versioning).as_ref());
+    for worker in workers {
+        match worker.await {
+            Ok(chunk) => objects.extend(chunk),
+            Err(err) if err.is_panic() => return Err(Error::other("listing conversion worker panicked")),
+            Err(_) => return Err(Error::other("listing conversion worker unexpectedly cancelled")),
+        }
+    }
+    Ok(objects)
+}
+
+/// One chunk of [`listed_object_infos`]: the object branch of
+/// [`ObjectInfo::from_meta_cache_entries_sorted_infos`] without a delimiter.
+fn listed_object_infos_chunk(
+    entries: Vec<Option<MetaCacheEntry>>,
+    bucket: &str,
+    versioning: Option<&PersistedVersioningConfiguration>,
+) -> Vec<ObjectInfo> {
+    let mut objects = Vec::with_capacity(entries.len());
+    for entry in entries.into_iter().flatten() {
+        if !entry.is_object() {
+            continue;
+        }
+        let fi = match entry.to_fileinfo(bucket) {
+            Ok(fi) => fi,
+            Err(err) => {
+                warn!("file_info_versions err {:?}", err);
+                continue;
+            }
+        };
+        if !fi.version_purge_status().is_empty() {
+            continue;
+        }
+        let versioned = versioning.is_some_and(|config| config.versioned(&entry.name));
+        objects.push(ObjectInfo::from_owned_file_info(fi, bucket, &entry.name, versioned));
+    }
+    objects
+}
+
 fn filter_versions_common_prefixes_after_marker(objects: &mut Vec<ObjectInfo>, delimiter: Option<&str>, marker: Option<&str>) {
     if delimiter.is_some()
         && let Some(marker) = marker
@@ -1399,16 +1530,16 @@ impl ECStore {
         // Last RAW scanned key, captured before folding, so `list_objects_paginate`
         // can advance past a fully-collapsed common-prefix page (ECA-03 / #944).
         let last_scanned_key = last_scanned_entry_name(&page.entries);
+        let skipped_hidden_entries = page.entries.last_skipped_entry.is_some();
 
-        let get_objects =
-            ObjectInfo::from_meta_cache_entries_sorted_infos(&page.entries, bucket, prefix, delimiter.clone()).await;
+        let get_objects = listed_object_infos(std::mem::take(&mut page.entries), bucket, prefix, delimiter.clone()).await?;
 
         let has_lookahead = get_objects.len() > max_keys.max(0) as usize;
         let (objects, prefixes, is_truncated, mut next_marker, _) =
             list_objects_paginate(get_objects, &delimiter, max_keys, disk_has_more, false, last_scanned_key.as_deref());
         if is_truncated
             && !has_lookahead
-            && page.entries.last_skipped_entry.is_some()
+            && skipped_hidden_entries
             && delimiter.as_deref().is_some_and(|delimiter| !delimiter.is_empty())
             && let Some(after) = last_scanned_key.as_deref()
         {
@@ -4325,6 +4456,79 @@ mod test {
             o: MetaCacheEntries(names.iter().map(|name| Some(test_meta_entry(name))).collect()),
             ..Default::default()
         }
+    }
+
+    /// A page mixing every entry the serial projection treats differently:
+    /// decoded and pre-decoded objects, latest delete markers, versions
+    /// pending purge, unreadable metadata, directories and holes.
+    fn mixed_listing_page(len: usize) -> MetaCacheEntriesSorted {
+        let mod_time = time::OffsetDateTime::from_unix_timestamp(1_705_312_500).expect("valid timestamp");
+        let entries = (0..len)
+            .map(|i| {
+                let name = format!("obj-{i:05}");
+                Some(match i % 9 {
+                    0 => test_object_meta_entry(&name),
+                    1 => MetaCacheEntry {
+                        cached: None,
+                        ..test_object_meta_entry(&name)
+                    },
+                    2 => test_delete_marker_meta_entry(&name, mod_time),
+                    3 => test_pending_version_purge_meta_entry("bucket", &name).0,
+                    4 => MetaCacheEntry {
+                        name,
+                        metadata: vec![1, 2, 3],
+                        ..Default::default()
+                    },
+                    5 => test_dir_meta_entry(&format!("{name}/")),
+                    6 => return None,
+                    _ => MetaCacheEntry {
+                        cached: None,
+                        ..test_object_meta_entry_with_erasure_versions(&name, &[(mod_time, "etag-v", 2, 2)])
+                    },
+                })
+            })
+            .collect();
+        MetaCacheEntriesSorted {
+            o: MetaCacheEntries(entries),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn listed_object_infos_match_the_serial_projection_in_page_order() {
+        // Page sizes around the chunk boundaries, including the 1,001 entries
+        // of a 1,000-key page with its lookahead.
+        for len in [0, 1, 255, 256, 257, 640, 1_001] {
+            for parallelism in [1, 2, 3, 8] {
+                let expected =
+                    ObjectInfo::from_meta_cache_entries_sorted_infos(&mixed_listing_page(len), "bucket", "", None).await;
+                let listed = super::listed_object_infos_on(mixed_listing_page(len), "bucket", "", None, parallelism)
+                    .await
+                    .expect("a page converts");
+                assert_eq!(
+                    format!("{expected:?}"),
+                    format!("{listed:?}"),
+                    "len {len}, parallelism {parallelism}: objects, fields and order must match the serial projection"
+                );
+                // Every plain object of every chunk is listed, in page order.
+                let plain: Vec<String> = (0..len).filter(|i| i % 9 < 2).map(|i| format!("obj-{i:05}")).collect();
+                let listed_plain: Vec<&str> = listed
+                    .iter()
+                    .map(|object| object.name.as_str())
+                    .filter(|name| plain.iter().any(|object| object == name))
+                    .collect();
+                assert_eq!(listed_plain, plain, "len {len}, parallelism {parallelism}");
+            }
+        }
+
+        // Delimiter pages fold entries in order and keep the serial projection.
+        let delimiter = Some("/".to_owned());
+        let page = mixed_listing_page(1_001);
+        let serial = ObjectInfo::from_meta_cache_entries_sorted_infos(&page, "bucket", "", delimiter.clone()).await;
+        let listed = super::listed_object_infos_on(page, "bucket", "", delimiter, 8)
+            .await
+            .expect("a delimiter page converts");
+        assert_eq!(format!("{serial:?}"), format!("{listed:?}"));
     }
 
     #[tokio::test]

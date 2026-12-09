@@ -36,7 +36,7 @@ Bucket listing retains the existing public-name ordering and full metadata scan.
 
 ## Verification
 
-`rustfs/src/vector/pagination/tests.rs` covers signatures, public identifier forgery, binding changes, expiry and persisted-state integrity. `rustfs/src/vector/lance/pagination_service_tests.rs` covers fixed snapshots, concurrent data changes, replay, segments and renewed authorization. `rustfs/src/app/vector_usecase/tests/sdk_acceptance/pagination.rs` exercises signed AWS SDK requests through separate Gateway instances sharing native storage. `rustfs/src/app/vector_usecase/maintenance/pagination_session_tests.rs` exercises native session writes and Catalog-authorized collection with observable modification-time injection.
+`rustfs/src/vector/pagination/tests.rs` covers signatures, public identifier forgery, binding changes, expiry and persisted-state integrity. `rustfs/src/vector/service/pagination_service_tests.rs` covers fixed snapshots, concurrent data changes, replay, segments and renewed authorization. `rustfs/src/app/vector_usecase/tests/sdk_acceptance/pagination.rs` exercises signed AWS SDK requests through separate Gateway instances sharing native storage. `rustfs/src/app/vector_usecase/maintenance/pagination_session_tests.rs` exercises native session writes and Catalog-authorized collection with observable modification-time injection.
 
 Resource-list coverage includes bounded parsing, Catalog ordering, exact last-item and parent identities, current authorization, SDK continuation across nodes and restart, and parent-bucket recreation after verified cleanup.
 

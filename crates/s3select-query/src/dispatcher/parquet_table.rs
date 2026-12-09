@@ -347,7 +347,7 @@ impl TableProvider for ParquetSelectTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        if state.config_options().execution.batch_size != 1 || state.config_options().execution.coalesce_batches {
+        if state.config_options().execution.batch_size.get() != 1 || state.config_options().execution.coalesce_batches {
             return Err(DataFusionError::Plan(
                 "S3 Select Parquet requires single-row execution without batch coalescing".into(),
             ));

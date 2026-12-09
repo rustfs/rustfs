@@ -590,6 +590,114 @@ fn read_listing_metadata_entry_std(
     }
 }
 
+/// Stamps object directories for the listing cache, reusing one handle on
+/// their parent directory while consecutive objects share it.
+#[derive(Default)]
+struct ListingStamper {
+    #[cfg(target_os = "linux")]
+    parent: Option<StamperParent>,
+}
+
+/// An `O_PATH` handle on a parent directory and the RustFS generation of its
+/// path when it was opened.
+#[cfg(target_os = "linux")]
+struct StamperParent {
+    path: PathBuf,
+    dir: std::fs::File,
+    slot: usize,
+    generation: u64,
+}
+
+impl ListingStamper {
+    #[cfg(target_os = "linux")]
+    fn stamps(&mut self, root: &os::PublicationRoot, object_dir: &Path) -> std::io::Result<dir_listing_cache::ObjectStamps> {
+        let (Some(parent), Some(name)) = (object_dir.parent(), object_dir.file_name()) else {
+            return Err(std::io::Error::new(ErrorKind::InvalidInput, "object directory without a parent"));
+        };
+        // The handle follows the directory it was opened on. Once RustFS
+        // renames or removes that directory (a prefix delete moves it to the
+        // trash), the path may name another one, so stamps taken through the
+        // old handle would describe objects the path no longer leads to.
+        // Every such mutation bumps the generation of the parent's path, so
+        // the handle is reused only while that generation is unchanged with
+        // nothing in flight; otherwise the next object opens a fresh one.
+        let reusable = self
+            .parent
+            .as_ref()
+            .is_some_and(|open| open.path.as_path() == parent && dir_listing_cache::observe(open.slot) == (open.generation, 0));
+        if !reusable {
+            self.parent = None;
+            let slot = dir_listing_cache::directory_slot(parent)
+                .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "object parent outside a disk root"))?;
+            // Observed before the open: a mutation after it shows at the next reuse check.
+            let (generation, _) = dir_listing_cache::observe(slot);
+            let dir = root.open_path_directory(parent)?;
+            self.parent = Some(StamperParent {
+                path: parent.to_path_buf(),
+                dir,
+                slot,
+                generation,
+            });
+        }
+        let Some(open) = &self.parent else {
+            return Err(std::io::Error::new(ErrorKind::NotFound, "object parent directory"));
+        };
+        let dir = dir_listing_cache::Stamp::at(&open.dir, Path::new(name))?;
+        let mut meta_path = PathBuf::from(name);
+        meta_path.push(STORAGE_FORMAT_FILE);
+        let meta = dir_listing_cache::Stamp::at(&open.dir, &meta_path)?;
+        Ok(dir_listing_cache::ObjectStamps { dir, meta })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn stamps(&mut self, _root: &os::PublicationRoot, object_dir: &Path) -> std::io::Result<dir_listing_cache::ObjectStamps> {
+        Ok(dir_listing_cache::ObjectStamps {
+            dir: dir_listing_cache::Stamp::of(object_dir)?,
+            meta: dir_listing_cache::Stamp::of(&object_dir.join(STORAGE_FORMAT_FILE))?,
+        })
+    }
+}
+
+/// [`read_listing_metadata_entry_std`], served from memory while the object
+/// directory and its `xl.meta` keep the stamps and the generation they were
+/// read under (see `dir_listing_cache`).
+fn read_listing_metadata_entry_cached(
+    root: &os::PublicationRoot,
+    object_dir: &Path,
+    stamper: &mut ListingStamper,
+) -> core::result::Result<ListingMetadataRead, ReadAllError> {
+    let Some(slot) = dir_listing_cache::directory_slot(object_dir) else {
+        return read_listing_metadata_entry_std(root, object_dir);
+    };
+    // Ticket, then stamps, then the read: a change after the stamps either
+    // shows in the generation or leaves the stamps behind.
+    let ticket = dir_listing_cache::ReadTicket::start(slot);
+    let stamps = stamper.stamps(root, object_dir).ok();
+    if let Some(stamps) = &stamps
+        && let Some(cached) = dir_listing_cache::lookup_object(object_dir, slot, stamps)
+    {
+        let cached = cached.read();
+        return Ok(ListingMetadataRead {
+            bytes: cached.bytes.to_vec(),
+            #[cfg(test)]
+            file_meta: FileMeta::load(&cached.bytes).ok(),
+            data_dirs: cached.data_dirs.to_vec(),
+            has_namespace_child_candidate: cached.has_namespace_child_candidate,
+            counts_toward_limit: cached.counts_toward_limit,
+        });
+    }
+    let read = read_listing_metadata_entry_std(root, object_dir)?;
+    if let Some(stamps) = stamps {
+        dir_listing_cache::install_object(object_dir, ticket, stamps, || dir_listing_cache::ObjectRead {
+            bytes: read.bytes.as_slice().into(),
+            data_dirs: read.data_dirs.as_slice().into(),
+            has_namespace_child_candidate: read.has_namespace_child_candidate,
+            counts_toward_limit: read.counts_toward_limit,
+        });
+    }
+    Ok(read)
+}
+
 pub(crate) fn inline_metadata_rollback_dir(version_id: Uuid, meta: &FileMeta) -> Uuid {
     let mut data_dirs = smallvec::SmallVec::<[_; 4]>::with_capacity(meta.versions.len());
     if meta
@@ -4470,10 +4578,10 @@ async fn read_dir_entries_with_walk_stall(path: &Path, count: i32, stall: Option
 }
 
 /// Kernel stamp of a directory, read off the async workers.
-async fn directory_stamp(path: &Path) -> Result<dir_listing_cache::DirStamp> {
+async fn directory_stamp(path: &Path) -> Result<dir_listing_cache::Stamp> {
     let path = path.to_path_buf();
     let io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
-    spawn_blocking_with_disk_io_permit(io_permit, move || dir_listing_cache::DirStamp::of(&path).map_err(to_file_error))
+    spawn_blocking_with_disk_io_permit(io_permit, move || dir_listing_cache::Stamp::of(&path).map_err(to_file_error))
         .await
         .map_err(DiskError::from)?
         .map_err(DiskError::from)
@@ -12537,9 +12645,18 @@ impl LocalDisk {
         let mount_lease = self.mount_lease.clone();
         let volume_str = volume.to_owned();
         let root = self.publication_root.clone();
+        let use_object_cache = dir_listing_cache::objects_enabled();
         let remaining = object_names.len();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(spawn_blocking_with_disk_io_permit(io_permit, move || {
+            let mut stamper = ListingStamper::default();
+            let mut read_entry = |object_dir: &Path| {
+                if use_object_cache {
+                    read_listing_metadata_entry_cached(&root, object_dir, &mut stamper)
+                } else {
+                    read_listing_metadata_entry_std(&root, object_dir)
+                }
+            };
             stream_listing_metadata_batch(&object_names, tx, |object_name| {
                 let (bucket_path, object_dir) = build_local_disk_object_path(&io_root, &volume_str, object_name);
                 #[cfg(target_os = "linux")]
@@ -12547,7 +12664,7 @@ impl LocalDisk {
                     if let Err(err) = check_local_disk_object_path_components(&io_root, &bucket_path, &object_dir) {
                         return Err(ReadAllError::Disk(err));
                     }
-                    match read_listing_metadata_entry_std(&root, &object_dir) {
+                    match read_entry(&object_dir) {
                         Ok(read) => Ok(read),
                         Err(err) => {
                             if let Err(path_err) =
@@ -12563,7 +12680,7 @@ impl LocalDisk {
                 #[cfg(not(target_os = "linux"))]
                 {
                     match check_local_disk_valid_object_path(&io_root, &bucket_path, &object_dir) {
-                        Ok(()) => read_listing_metadata_entry_std(&root, &object_dir),
+                        Ok(()) => read_entry(&object_dir),
                         Err(err) => Err(ReadAllError::Disk(err)),
                     }
                 }

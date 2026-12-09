@@ -680,6 +680,72 @@ async fn unknown_source_deleted_bucket_writer_does_not_promote_errors_or_disable
     }
 }
 
+#[test]
+#[serial]
+fn dispatch_lifecycle_change_is_persisted_by_the_next_flush() {
+    with_writer_fixture(|| async {
+        let source = Uuid::new_v4();
+        let changed = Uuid::new_v4();
+        let storage = Arc::new(ProbeStorage {
+            lookup: Mutex::new(Lookup::Identity(Some(changed))),
+            calls: AtomicUsize::new(0),
+        });
+        let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), None);
+        let mut runtime = runtime();
+        let original = intent("deferred-lifecycle-flush");
+        let key = PartialWriteKey::new(&original, Some(source));
+        runtime
+            .admit_partial_write(original, Some(source))
+            .expect("retain the old-incarnation responsibility");
+        assert!(runtime.flush().await, "commit the initial lifecycle");
+        let before = runtime.partial_writes.checkpoint_records(super::super::super::intent_digest);
+        assert_eq!(before.len(), 1);
+        assert!(matches!(before[0].state, ResponsibilityState::Active {}));
+        let (owner, sequence) = runtime.runtime_checkpoint.expect("initial checkpoint");
+        runtime
+            .partial_writes
+            .entries
+            .get_mut(&key)
+            .expect("retained entry")
+            .next_attempt = Instant::now();
+
+        runtime.dispatch_partial_writes(&manager).await;
+
+        assert!(runtime.dirty, "a dispatch lifecycle change must be queued for persistence");
+        assert!(matches!(
+            runtime.partial_writes.entries[&key].state,
+            ResponsibilityState::BucketIncarnationChanged { .. }
+        ));
+        let on_disk = super::super::super::read_mrf_lifecycle_checkpoint(
+            owner,
+            sequence,
+            runtime.config.journal_max_bytes,
+            runtime.config.journal_max_bytes * 4,
+        )
+        .await
+        .expect("read the committed lifecycle")
+        .expect("lifecycle companion");
+        assert_eq!(
+            on_disk.records, before,
+            "dispatch must not synchronously rewrite the lifecycle on the foreground admission path"
+        );
+
+        assert!(runtime.flush().await, "the next flush persists the lifecycle change");
+        let (owner, sequence) = runtime.runtime_checkpoint.expect("successor checkpoint");
+        let persisted = super::super::super::read_mrf_lifecycle_checkpoint(
+            owner,
+            sequence,
+            runtime.config.journal_max_bytes,
+            runtime.config.journal_max_bytes * 4,
+        )
+        .await
+        .expect("read the successor lifecycle")
+        .expect("successor lifecycle companion");
+        assert!(matches!(persisted.records[0].state, ResponsibilityState::BucketIncarnationChanged { .. }));
+        assert!(!runtime.dirty, "a successful flush clears the pending lifecycle change");
+    });
+}
+
 #[tokio::test(start_paused = true)]
 async fn unknown_source_deleted_bucket_writer_without_fleet_proof_keeps_v1_visible_and_backed_off() {
     let storage = Arc::new(ProbeStorage {

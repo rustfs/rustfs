@@ -57,6 +57,11 @@ impl FastLockGuard {
         shard: Arc<LockShard>,
         contended: bool,
     ) -> Self {
+        #[cfg(feature = "dst")]
+        let guard_id = shard
+            .next_dst_guard_id()
+            .unwrap_or_else(|| GUARD_ID_COUNTER.fetch_add(1, Ordering::Relaxed));
+        #[cfg(not(feature = "dst"))]
         let guard_id = GUARD_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
         record_lock_held_acquire(mode);
         Self {

@@ -2119,8 +2119,12 @@ impl MrfRuntime {
             counter!("rustfs_heal_mrf_lifecycle_writer_blocked_total", "reason" => "reader_fleet").increment(1);
         }
         if changed {
+            // Leave the transition for the next flush: the admission batch's
+            // own flush already persisted the responsibility, and the flush
+            // tick bounds the in-memory window. Flushing here rewrote the
+            // full snapshot and lifecycle a second time per admission batch
+            // (rustfs/rustfs#10211).
             self.dirty = true;
-            self.flush().await;
         }
     }
 

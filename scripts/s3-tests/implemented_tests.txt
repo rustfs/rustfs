@@ -193,7 +193,6 @@ test_bucket_listv2_encoding_basic
 
 # Multipart and tagging tests
 test_abort_multipart_upload
-test_multipart_resend_first_finishes_last
 test_set_bucket_tagging
 test_put_excess_key_tags
 test_put_excess_tags

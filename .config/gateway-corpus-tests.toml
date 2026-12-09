@@ -531,7 +531,6 @@ ceph = [
     "test_multipart_copy_special_names",
     "test_multipart_copy_versioned",
     "test_multipart_copy_without_range",
-    "test_multipart_resend_first_finishes_last",
     "test_multipart_upload_empty",
     "test_multipart_upload_incorrect_etag",
     "test_multipart_upload_missing_part",

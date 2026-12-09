@@ -657,10 +657,19 @@ impl ECStore {
         Box::pin(async move {
             #[cfg(test)]
             crate::core::pools::observe_pool_activation_start_attempt(crate::core::pools::PoolActivationStartKind::Rebalance);
-            let fleet_proof = acquire_pool_activation_fleet_proof(&self.ctx).await?;
-            let mut pool_meta_guard = self.pool_meta_save_gate.write().await;
-            pool_meta_guard.ensure_write_safe(stage)?;
-            let activation_fence = acquire_pool_rebalance_activation_locks(pool.clone(), fleet_proof).await?;
+            const REBALANCE_ACTIVATION_LOCK_MAX_ATTEMPTS: usize = 3;
+            let max_attempts = rebalance_max_attempts().min(REBALANCE_ACTIVATION_LOCK_MAX_ATTEMPTS);
+            let (mut pool_meta_guard, activation_fence) = retry_rebalance_metadata_access(None, max_attempts, || {
+                let pool = Arc::clone(&pool);
+                async move {
+                    let fleet_proof = acquire_pool_activation_fleet_proof(&self.ctx).await?;
+                    let pool_meta_guard = self.pool_meta_save_gate.write().await;
+                    pool_meta_guard.ensure_write_safe(stage)?;
+                    let activation_fence = acquire_pool_rebalance_activation_locks(pool, fleet_proof).await?;
+                    Ok((pool_meta_guard, activation_fence))
+                }
+            })
+            .await?;
             let pool_meta = self
                 .load_runtime_pool_meta_under_activation_fence(&mut pool_meta_guard, &activation_fence, stage)
                 .await?;
@@ -3923,5 +3932,60 @@ mod tests {
         let meta = store.rebalance_meta.read().await;
         let meta = meta.as_ref().expect("local rebalance metadata should remain present");
         assert_eq!(meta.pool_stats[0].info.status, RebalStatus::Completed);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn save_rebalance_activation_meta_retries_transient_pool_meta_lock_timeout() {
+        use crate::core::pools::POOL_META_NAME;
+        use crate::disk::RUSTFS_META_BUCKET;
+        use crate::storage_api_contracts::namespace::NamespaceLocking as _;
+
+        temp_env::async_with_vars(
+            [
+                (rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1")),
+                ("RUSTFS_REBALANCE_MAX_ATTEMPTS", Some("3")),
+            ],
+            async {
+                let (_temp_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores(None).await;
+                let pool_lock = store.pools[0]
+                    .new_ns_lock(RUSTFS_META_BUCKET, POOL_META_NAME)
+                    .await
+                    .expect("pool metadata lock should be created");
+                let shared_holder = pool_lock
+                    .get_read_lock(std::time::Duration::from_secs(5))
+                    .await
+                    .expect("shared holder should acquire pool.bin read lock");
+
+                let releaser = tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    drop(shared_holder);
+                });
+
+                let mut meta = RebalanceMeta {
+                    id: Uuid::new_v4().to_string(),
+                    pool_stats: vec![
+                        RebalanceStats {
+                            init_capacity: 100,
+                            init_free_space: 10,
+                            ..Default::default()
+                        },
+                        RebalanceStats {
+                            init_capacity: 100,
+                            init_free_space: 90,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let now = OffsetDateTime::now_utc();
+                store
+                    .save_rebalance_activation_meta_with_merge(Arc::clone(&store.pools[0]), &mut meta, now, "init_rebalance_meta")
+                    .await
+                    .expect("activation metadata save should retry after transient pool.bin shared lock timeout");
+                releaser.await.expect("shared lock releaser should complete");
+            },
+        )
+        .await;
     }
 }

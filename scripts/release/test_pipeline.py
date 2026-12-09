@@ -618,5 +618,124 @@ class HelmWorkflowTests(unittest.TestCase):
         self.assertIn("inputs_sha256", source)
 
 
+class CertificationVerdictIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.linux_dir = self.root / "linux"
+        self.linux_dir.mkdir()
+        self.value, self.runs = fixture(self.linux_dir, "linux")
+        c.write_json(self.linux_dir / "inputs.json", self.value)
+        _, summary = pipeline.certify(self.value, self.linux_dir, {70: self.runs[70]}, "linux")
+        c.write_json(
+            self.linux_dir / "linux-manifest.json",
+            {
+                "schema": 1,
+                "stage": "linux",
+                "inputs_sha256": c.digest(self.value),
+                "files": pipeline.file_records(self.linux_dir),
+                "summary": summary,
+            },
+        )
+        self.manifest_sha = c.file_digest(self.linux_dir / "linux-manifest.json")
+        self.gnu_pkg_sha = c.read_json(self.linux_dir / "record-linux-x86_64-gnu.json")["sha256"]
+
+    def _write_verdict(self, *, package_sha256=None, gates=None, name="release-cert-verdict.json"):
+        import test_verify_cert_verdict as tv
+        from datetime import datetime, timezone
+
+        fresh = datetime.now(timezone.utc).isoformat()
+        doc = tv.make_verdict(
+            gates_to_pass=gates or tv.vcv.ALL_GATES,
+            generated_at=fresh,
+            gate_generated_at=fresh,
+            version=self.value["version"],
+            source_sha=self.value["source_sha"],
+            package_sha256=package_sha256 or self.gnu_pkg_sha,
+        )
+        path = self.root / name
+        digest = tv.write_json(path, doc)
+        return path, digest
+
+    def test_pipeline_verify_cert_subcommand_binds_directory_and_fails_closed(self):
+        verdict_path, verdict_sha = self._write_verdict()
+        receipt_path = self.root / "verify-receipt.json"
+        pipeline.main(
+            [
+                "verify-cert",
+                "--verdict",
+                str(verdict_path),
+                "--sha256",
+                verdict_sha,
+                "--directory",
+                str(self.linux_dir),
+                "--receipt",
+                str(receipt_path),
+            ]
+        )
+        receipt = c.read_json(receipt_path)
+        self.assertTrue(receipt["verified"])
+        self.assertEqual(receipt["verdict_sha256"], verdict_sha)
+
+        # Missing candidate manifests in --directory must fail closed (never fail open).
+        empty_dir = self.root / "empty"
+        empty_dir.mkdir()
+        with self.assertRaisesRegex(ValueError, "INVALID_CANDIDATE_INPUT"):
+            pipeline.verify_cert(verdict_path, directory=empty_dir)
+
+        # Wrong verdict digest pin fails closed.
+        with self.assertRaisesRegex(ValueError, "VERDICT_DIGEST_MISMATCH"):
+            pipeline.verify_cert(verdict_path, verdict_sha256="0" * 64, directory=self.linux_dir)
+
+    def test_complete_prepare_keeps_optional_contract_and_enforces_verdict_when_supplied(self):
+        report = "https://github.com/rustfs/backlog/issues/3491"
+        gh_output = self.root / "github_output.txt"
+        verdict_path, verdict_sha = self._write_verdict()
+        bad_verdict_path, bad_verdict_sha = self._write_verdict(package_sha256="f" * 64, name="bad-verdict.json")
+
+        with patch.dict(os.environ, {"GITHUB_OUTPUT": str(gh_output)}), \
+                patch.object(pipeline, "current_run", return_value=self.runs[80]), \
+                patch.object(pipeline, "load_linux", return_value=(self.value, self.runs[70])), \
+                patch.object(pipeline, "certify", return_value=({}, {"state": "pass", "publish_allowed": False})):
+            # 1. Existing callers without --cert-verdict continue working unchanged.
+            pipeline.complete_prepare(70, self.manifest_sha, report, self.linux_dir)
+            self.assertIn(f"version={self.value['version']}\n", gh_output.read_text(encoding="utf-8"))
+
+            # 2. Supplying --cert-verdict-sha256 without --cert-verdict fails closed.
+            with self.assertRaisesRegex(ValueError, "--cert-verdict"):
+                pipeline.complete_prepare(
+                    70, self.manifest_sha, report, self.linux_dir, cert_verdict_sha256=verdict_sha
+                )
+
+            # 3. Valid --cert-verdict + matching --cert-verdict-sha256 succeeds and emits receipt.
+            receipt_path = self.root / "prepare-receipt.json"
+            gh_output.write_text("", encoding="utf-8")
+            pipeline.complete_prepare(
+                70,
+                self.manifest_sha,
+                report,
+                self.linux_dir,
+                cert_verdict=verdict_path,
+                cert_verdict_sha256=verdict_sha,
+                cert_receipt=receipt_path,
+            )
+            self.assertTrue(c.read_json(receipt_path)["verified"])
+            self.assertIn(f"version={self.value['version']}\n", gh_output.read_text(encoding="utf-8"))
+
+            # 4. Mismatched package_sha256 fails closed BEFORE emitting GITHUB_OUTPUT.
+            gh_output.write_text("", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "PROVENANCE_MISMATCH"):
+                pipeline.complete_prepare(
+                    70,
+                    self.manifest_sha,
+                    report,
+                    self.linux_dir,
+                    cert_verdict=bad_verdict_path,
+                    cert_verdict_sha256=bad_verdict_sha,
+                )
+            self.assertEqual(gh_output.read_text(encoding="utf-8"), "")
+
+
 if __name__ == "__main__":
     unittest.main()

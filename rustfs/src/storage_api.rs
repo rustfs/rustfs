@@ -20,7 +20,9 @@ use rustfs_storage_api as storage_contracts;
 pub(crate) use crate::storage::storage_api::set_build_commit_id;
 
 pub(crate) mod capacity {
-    pub(crate) use crate::storage::storage_api::ecstore_capacity::is_pool_activation_fleet_proof_error;
+    pub(crate) use crate::storage::storage_api::ecstore_capacity::{
+        is_pool_activation_fleet_proof_error, is_pool_activation_lock_timeout,
+    };
 
     pub(crate) mod service {
         pub(crate) use crate::storage::storage_api::{all_local_disk, disk_drive_path, disk_endpoint};
@@ -561,11 +563,12 @@ pub(crate) mod vector {
         AccountNamespaceId, BucketIncarnation, BucketPublicName, StorageBucketId,
     };
     pub(crate) use crate::storage::storage_api::managed::{
-        BucketHandle, BucketIdentityError, BucketKind, ManagedObjectAccess, ManagedObjectOperation, ManagedTableId,
+        BucketHandle, BucketKind, ManagedObjectAccess, ManagedObjectOperation, ManagedTableId,
     };
 }
 
 pub(crate) mod table {
+    #[cfg(test)]
     pub(crate) mod managed {
         pub(crate) use crate::storage::storage_api::managed::{
             AccountNamespaceId, BucketHandle, BucketIncarnation, BucketIncarnationFenceGuard, BucketKind, BucketPublicName,
@@ -573,50 +576,23 @@ pub(crate) mod table {
         };
     }
 
-    pub(crate) use crate::storage::storage_api::ecstore_bucket::utils::check_valid_bucket_name_strict;
-    pub(crate) use crate::storage::storage_api::ecstore_object::{WriteCommitGuard, WriteCompletion};
-    pub(crate) use crate::storage::storage_api::request_context_consumer::spawn_traced_join;
+    #[cfg(test)]
     pub(crate) mod contract {
-        pub(crate) mod http {
-            pub(crate) use super::super::super::storage_contracts::HTTPPreconditions;
-        }
-
-        pub(crate) mod list {
-            pub(crate) use super::super::super::storage_contracts::{
-                AuthoritativeListOperations, ListObjectVersionsInfo, ListObjectsV2Info, ListOperations, ObjectInfoOrErr,
-                WalkOptions,
-            };
-        }
-
-        pub(crate) mod namespace {
-            pub(crate) use super::super::super::storage_contracts::NamespaceLocking;
-        }
-
-        pub(crate) mod multipart {
-            pub(crate) use super::super::super::storage_contracts::MultipartUploadInspection;
-        }
-
         pub(crate) mod object {
-            pub(crate) use super::super::super::storage_contracts::{ObjectIO, ObjectOperations};
-        }
-
-        pub(crate) mod range {
-            pub(crate) use super::super::super::storage_contracts::HTTPRangeSpec;
+            pub(crate) use super::super::super::storage_contracts::ObjectIO;
         }
     }
 
+    pub(crate) use crate::storage::storage_api::get_bucket_metadata;
+    #[cfg(test)]
     pub(crate) use crate::storage::storage_api::{
-        BUCKET_TABLE_CATALOG_META_PREFIX, BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX, BUCKET_TABLE_CONFIG,
-        BUCKET_TABLE_RESERVED_PREFIX, Error, RUSTFS_META_BUCKET, StorageDeletedObject, StorageError, StorageGetObjectReader,
-        StorageObjectInfo, StorageObjectOptions, StorageObjectToDelete, StoragePutObjReader, get_bucket_metadata,
-        get_lock_acquire_timeout, table_catalog_path_hash,
+        RUSTFS_META_BUCKET, StorageError, StorageObjectOptions, StorageObjectToDelete, StoragePutObjReader,
+        get_lock_acquire_timeout,
     };
 
     #[cfg(test)]
     pub(crate) mod test_support {
-        pub(crate) use crate::storage::storage_api::contract::bucket::{
-            BUCKET_LIFECYCLE_LOCK_OBJECT, BucketOperations, MakeBucketOptions,
-        };
+        pub(crate) use crate::storage::storage_api::contract::bucket::{BucketOperations, MakeBucketOptions};
         pub(crate) use crate::storage::storage_api::managed::HealOpts;
     }
 }

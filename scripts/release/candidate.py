@@ -44,6 +44,7 @@ RECIPE_PATHS = (
     "scripts/release/deliver.py",
     "scripts/release/publish.py",
     "scripts/release/release_gate.py",
+    "scripts/release/verify_cert_verdict.py",
     "scripts/release/package_versions.sh",
     "scripts/release/package_service_scripts.sh",
     "scripts/release/build_deb.sh",

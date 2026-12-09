@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::fast_lock::state::ObjectLockState;
+use crate::sys::{LockClock as _, LockRuntime};
 use crossbeam_queue::SegQueue;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct ObjectStatePool {
     pool: SegQueue<Box<ObjectLockState>>,
     stats: PoolStats,
+    runtime: LockRuntime,
 }
 
 #[derive(Debug)]
@@ -32,6 +34,10 @@ struct PoolStats {
 
 impl ObjectStatePool {
     pub fn new() -> Self {
+        Self::with_runtime(LockRuntime::default())
+    }
+
+    pub(crate) fn with_runtime(runtime: LockRuntime) -> Self {
         Self {
             pool: SegQueue::new(),
             stats: PoolStats {
@@ -39,6 +45,7 @@ impl ObjectStatePool {
                 misses: AtomicU64::new(0),
                 releases: AtomicU64::new(0),
             },
+            runtime,
         }
     }
 
@@ -50,7 +57,7 @@ impl ObjectStatePool {
             obj
         } else {
             self.stats.misses.fetch_add(1, Ordering::Relaxed);
-            Box::new(ObjectLockState::new())
+            Box::new(ObjectLockState::with_runtime(self.runtime.clone()))
         }
     }
 
@@ -93,7 +100,7 @@ impl ObjectLockState {
     /// Reset state for reuse from pool
     pub fn reset_for_reuse(&mut self) {
         // Reset atomic state
-        self.atomic_state = crate::fast_lock::state::AtomicLockState::new();
+        self.atomic_state = crate::fast_lock::state::AtomicLockState::new_at(self.runtime.now_system());
 
         self.admission = std::sync::OnceLock::new();
 
@@ -107,7 +114,7 @@ impl ObjectLockState {
         // Reset per-lock notifications so stale permits cannot leak across recycled entries
         self.read_notify = tokio::sync::Notify::new();
         self.write_notify = tokio::sync::Notify::new();
-        self.optimized_notify = crate::fast_lock::optimized_notify::OptimizedNotify::new();
+        self.optimized_notify = crate::fast_lock::optimized_notify::OptimizedNotify::new_for_runtime(&self.runtime);
     }
 }
 
