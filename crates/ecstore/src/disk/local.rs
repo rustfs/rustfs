@@ -647,14 +647,13 @@ struct ListingStamper {
     parent: Option<StamperParent>,
 }
 
-/// An `O_PATH` handle on a parent directory and the RustFS generation of its
-/// path when it was opened.
+/// An `O_PATH` handle on a parent directory and the RustFS generations of its
+/// path and of every ancestor below the disk root when it was opened.
 #[cfg(target_os = "linux")]
 struct StamperParent {
     path: PathBuf,
     dir: std::fs::File,
-    slot: usize,
-    generation: u64,
+    generations: Vec<(usize, u64)>,
 }
 
 impl ListingStamper {
@@ -664,28 +663,32 @@ impl ListingStamper {
             return Err(std::io::Error::new(ErrorKind::InvalidInput, "object directory without a parent"));
         };
         // The handle follows the directory it was opened on. Once RustFS
-        // renames or removes that directory (a prefix delete moves it to the
-        // trash), the path may name another one, so stamps taken through the
-        // old handle would describe objects the path no longer leads to.
-        // Every such mutation bumps the generation of the parent's path, so
-        // the handle is reused only while that generation is unchanged with
-        // nothing in flight; otherwise the next object opens a fresh one.
-        let reusable = self
-            .parent
-            .as_ref()
-            .is_some_and(|open| open.path.as_path() == parent && dir_listing_cache::observe(open.slot) == (open.generation, 0));
+        // renames or removes that directory or any directory above it (a
+        // prefix delete moves it to the trash), the path may name another
+        // directory or none, so stamps taken through the old handle would
+        // describe objects the path no longer leads to. Such a mutation bumps
+        // the generation of the path it moves and of its ancestors, never of
+        // what lies below, so the handle is reused only while the generations
+        // of the parent's path and of every ancestor below the disk root are
+        // unchanged with nothing in flight; otherwise the next object opens a
+        // fresh one.
+        let reusable = self.parent.as_ref().is_some_and(|open| {
+            open.path.as_path() == parent
+                && open
+                    .generations
+                    .iter()
+                    .all(|&(slot, generation)| dir_listing_cache::observe(slot) == (generation, 0))
+        });
         if !reusable {
             self.parent = None;
-            let slot = dir_listing_cache::directory_slot(parent)
-                .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "object parent outside a disk root"))?;
             // Observed before the open: a mutation after it shows at the next reuse check.
-            let (generation, _) = dir_listing_cache::observe(slot);
+            let generations = dir_listing_cache::path_generations(parent)
+                .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "object parent outside a disk root"))?;
             let dir = root.open_path_directory(parent)?;
             self.parent = Some(StamperParent {
                 path: parent.to_path_buf(),
                 dir,
-                slot,
-                generation,
+                generations,
             });
         }
         let Some(open) = &self.parent else {
@@ -722,6 +725,10 @@ fn read_listing_metadata_entry_cached(
     // shows in the generation or leaves the stamps behind.
     let ticket = dir_listing_cache::ReadTicket::start(slot);
     let stamps = stamper.stamps(root, object_dir).ok();
+    // Tests freeze the stamps of an object that still exists, so only the
+    // generation can tell a change, as after a wall-clock step back.
+    #[cfg(test)]
+    let stamps = stamps.map(|real| dir_listing_cache::frozen_object_stamps(object_dir).unwrap_or(real));
     if let Some(stamps) = &stamps
         && let Some(cached) = dir_listing_cache::lookup_object(object_dir, slot, stamps)
     {
@@ -13157,8 +13164,9 @@ impl LocalDisk {
                     || should_fail_after_delete_data_staged(path))
             {
                 let rollback_path = object_dir.join(rollback_dir.to_string());
-                os::record_native_publication(&rollback_path);
-                if let Err(err) = fs::create_dir_all(&rollback_path).await {
+                // A namespace mutation of the object directory, like the
+                // single-version path: listings must not keep its old read.
+                if let Err(err) = os::create_dir_all_with_namespace_owner(&rollback_path, namespace_owner.clone()).await {
                     let err: DiskError = to_file_error(err).into();
                     if reserved_version_delete {
                         return Err(self
@@ -13835,12 +13843,17 @@ impl LocalDisk {
             #[cfg(test)]
             run_owned_file_before_open(&path);
 
-            let (mut file, parent_handle) = if sync == SyncMode::FileAndDir {
-                root.create_truncate_with_parent(&path)?
-            } else {
-                (root.create_truncate(&path)?, None)
-            };
-            std::io::Write::write_all(&mut file, data.as_ref())?;
+            // Creating or rewriting a file in place (`xl.meta` through the
+            // DiskAPI, say) changes what listings read from its directory.
+            let (file, parent_handle) = dir_listing_cache::with_namespace_change([path.as_path()], || {
+                let (mut file, parent_handle) = if sync == SyncMode::FileAndDir {
+                    root.create_truncate_with_parent(&path)?
+                } else {
+                    (root.create_truncate(&path)?, None)
+                };
+                std::io::Write::write_all(&mut file, data.as_ref())?;
+                Ok::<_, std::io::Error>((file, parent_handle))
+            })?;
             if sync != SyncMode::None {
                 file.sync_data()?;
                 // FileOnly callers rename the file away, so the tmp

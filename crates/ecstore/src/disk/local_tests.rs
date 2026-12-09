@@ -14927,6 +14927,112 @@ async fn scan_dir_object_cache_lists_every_overwrite_like_a_fresh_read() {
     assert!(!dir_listing_cache::is_object_cached(&object_dir("o-030")));
 }
 
+/// Every RustFS route that rewrites an object's `xl.meta` or adds to its
+/// directory bumps the object's generation: with the object's stamps frozen,
+/// as after a wall-clock step back, the next listing still shows what a
+/// fresh read shows. Add new write routes here.
+#[tokio::test]
+async fn scan_dir_object_cache_follows_every_metadata_route_with_frozen_stamps() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "frozen-objects";
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    ensure_test_volume(&disk, bucket).await;
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+    let routes = [
+        "write_metadata",
+        "rename_data",
+        "delete_version",
+        "delete_versions",
+        "write_all",
+        "rename_file",
+    ];
+    for route in routes {
+        put_listed_object(&disk, bucket, route, 1, 8).await;
+    }
+    let object_dir = |name: &str| build_local_disk_object_path(disk.io_root(), bucket, name).1;
+    // A canonical delete marker: no size, parts, data dir or erasure layout.
+    let marker = |name: &str| FileInfo {
+        name: name.to_string(),
+        version_id: Some(Uuid::new_v4()),
+        deleted: true,
+        mod_time: Some(OffsetDateTime::now_utc()),
+        ..Default::default()
+    };
+    let tmp = dir.path().join(RUSTFS_META_TMP_BUCKET);
+    let mut stale = Vec::new();
+    for route in routes {
+        let stamps = ListingStamper::default()
+            .stamps(&disk.publication_root, &object_dir(route))
+            .expect("stamps");
+        let _frozen = dir_listing_cache::freeze_object_stamps(&object_dir(route), stamps);
+        // Generation slots are shared by hash: a concurrent test can briefly hold this one.
+        for _ in 0..100 {
+            let _ = scan_cached_entries(&disk, bucket, None, 0).await;
+            if dir_listing_cache::is_object_cached(&object_dir(route)) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dir_listing_cache::is_object_cached(&object_dir(route)),
+            "{route}: a quiet object must be cached"
+        );
+        let meta_path = format!("{route}/{STORAGE_FORMAT_FILE}");
+        match route {
+            "write_metadata" => put_listed_object(&disk, bucket, route, 2, 8).await,
+            "rename_data" => {
+                let data_dir = Uuid::new_v4();
+                let staged = tmp.join("staged-object").join(data_dir.to_string());
+                std::fs::create_dir_all(&staged).expect("staged data dir");
+                std::fs::write(staged.join("part.1"), b"data").expect("staged data");
+                let fi = test_file_info(route, Uuid::new_v4(), Some(data_dir), None);
+                disk.rename_data(RUSTFS_META_TMP_BUCKET, "staged-object", fi, bucket, route)
+                    .await
+                    .expect("rename_data");
+            }
+            "delete_version" => disk
+                .delete_version(bucket, route, marker(route), false, DeleteOptions::default())
+                .await
+                .expect("delete marker"),
+            "delete_versions" => disk
+                .delete_versions_internal(bucket, route, &[marker(route)], &DeleteOptions::default(), None)
+                .await
+                .expect("batch delete marker"),
+            "write_all" => {
+                // A listing reads the object right before the in-place write.
+                let target = disk.io_get_object_path(bucket, &meta_path).expect("target path");
+                let root = disk.publication_root.clone();
+                let reader_dir = object_dir(route);
+                set_owned_file_before_open(&target, move || {
+                    let _ = read_listing_metadata_entry_cached(&root, &reader_dir, &mut ListingStamper::default());
+                });
+                disk.write_all(
+                    bucket,
+                    &meta_path,
+                    Bytes::from(listed_object_bytes(route, 3, 8, OffsetDateTime::now_utc())),
+                )
+                .await
+                .expect("write_all");
+            }
+            "rename_file" => {
+                std::fs::write(tmp.join("staged-xl"), listed_object_bytes(route, 4, 8, OffsetDateTime::now_utc()))
+                    .expect("staged metadata");
+                disk.rename_file(RUSTFS_META_TMP_BUCKET, "staged-xl", bucket, &meta_path)
+                    .await
+                    .expect("rename_file");
+            }
+            _ => unreachable!(),
+        }
+        let cached = scan_cached_entries(&disk, bucket, None, 0).await;
+        let fresh = dir_listing_cache::bypassed(scan_cached_entries(&disk, bucket, None, 0)).await;
+        if listed_pairs(&cached) != listed_pairs(&fresh) {
+            stale.push(route);
+        }
+    }
+    assert!(stale.is_empty(), "routes the object cache missed with frozen stamps: {stale:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scan_dir_object_cache_never_lists_a_version_older_than_an_acknowledged_overwrite() {
     use std::collections::HashMap;
@@ -15052,6 +15158,112 @@ async fn listing_stamper_reopens_a_parent_that_rustfs_moved_away() {
         .expect("fresh stamps");
     assert_eq!(after, fresh, "stamps must describe the object the path leads to now");
     assert_ne!(after, before, "the new object is another inode");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn listing_stamper_reopens_a_parent_whose_ancestor_rustfs_moved_away() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "stamped-ancestor";
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    ensure_test_volume(&disk, bucket).await;
+    let bucket_dir = dir.path().join(bucket);
+    let object_dir = |name: &str| build_local_disk_object_path(disk.io_root(), bucket, name).1;
+    let move_away = |prefix: &str| {
+        let from = bucket_dir.join(prefix);
+        let to = dir.path().join(format!("trash-{prefix}"));
+        dir_listing_cache::with_namespace_change([from.as_path(), to.as_path()], || std::fs::rename(&from, &to))
+            .expect("move the prefix away");
+    };
+
+    // A prefix delete two levels up moves `a` to the trash while the batch
+    // still has `a/b/two` to stamp. It bumps `a` and its ancestors, not `a/b`.
+    put_raw_object(&bucket_dir, "a/b/one");
+    put_raw_object(&bucket_dir, "a/b/two");
+    let mut stamper = ListingStamper::default();
+    stamper
+        .stamps(&disk.publication_root, &object_dir("a/b/one"))
+        .expect("stamps");
+    move_away("a");
+    let gone = stamper
+        .stamps(&disk.publication_root, &object_dir("a/b/two"))
+        .expect_err("the path leads nowhere now");
+    assert_eq!(gone.kind(), ErrorKind::NotFound, "stamps must not come from the trashed directory");
+
+    // Same move, then a new object takes the path.
+    put_raw_object(&bucket_dir, "x/y/obj");
+    let mut stamper = ListingStamper::default();
+    let before = stamper
+        .stamps(&disk.publication_root, &object_dir("x/y/obj"))
+        .expect("stamps");
+    move_away("x");
+    put_raw_object(&bucket_dir, "x/y/obj");
+    let after = stamper
+        .stamps(&disk.publication_root, &object_dir("x/y/obj"))
+        .expect("stamps");
+    let fresh = ListingStamper::default()
+        .stamps(&disk.publication_root, &object_dir("x/y/obj"))
+        .expect("fresh stamps");
+    assert_eq!(after, fresh, "stamps must describe the object the path leads to now");
+    assert_ne!(after, before, "the new object is another inode");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn batch_version_delete_creates_its_rollback_dir_as_a_listing_mutation() {
+    use crate::disk::os::prepared_publication_test_hooks as hooks;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let bucket = "batch-rollback";
+    let object = "dir/object";
+    ensure_test_volume(&disk, bucket).await;
+    let object_dir = dir.path().join(bucket).join(object);
+    let data_dir = Uuid::new_v4();
+    let rollback_dir = Uuid::new_v4();
+    fs::create_dir_all(object_dir.join(data_dir.to_string()))
+        .await
+        .expect("data dir");
+    fs::write(object_dir.join(data_dir.to_string()).join("part.1"), b"x")
+        .await
+        .expect("part");
+    let fi = test_file_info(object, Uuid::new_v4(), Some(data_dir), None);
+    fs::write(object_dir.join(STORAGE_FORMAT_FILE), test_meta(fi.clone()))
+        .await
+        .expect("metadata");
+
+    // The batch delete stages the data dir under a new rollback directory in
+    // the object directory. Record whether the object directory's generation
+    // slot has a mutation in flight while that directory is created.
+    let (_, xl_path) = disk
+        .io_get_bucket_and_object_path(bucket, &format!("{object}/{STORAGE_FORMAT_FILE}"))
+        .expect("I/O path");
+    let io_object_dir = xl_path.parent().expect("object dir").to_path_buf();
+    let slot = dir_listing_cache::directory_slot(&io_object_dir).expect("object slot");
+    let seen = Arc::new(Mutex::new(None));
+    let record = Arc::clone(&seen);
+    let _hook = hooks::install_at(hooks::Stage::CreateDirectory, &io_object_dir.join(rollback_dir.to_string()), move || {
+        *record.lock().expect("record") = Some(dir_listing_cache::observe(slot).1);
+    });
+    disk.delete_versions_internal(
+        bucket,
+        object,
+        &[fi],
+        &DeleteOptions {
+            old_data_dir: Some(rollback_dir),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .expect("batch delete");
+    let in_flight = seen.lock().expect("record").take();
+    assert!(
+        in_flight.is_some_and(|n| n > 0),
+        "the rollback directory must be created as a namespace mutation of the object directory, saw {in_flight:?}"
+    );
 }
 
 #[tokio::test]

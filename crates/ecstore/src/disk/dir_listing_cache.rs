@@ -259,6 +259,17 @@ pub(crate) fn observe(slot: usize) -> (u64, u64) {
     (generation, in_flight)
 }
 
+/// Generation slots of `path` and of each of its ancestors below the disk
+/// root, with their current generations; `None` outside a registered root.
+/// The disk root itself is left out: every mutation on the disk bumps it.
+#[cfg(target_os = "linux")]
+pub(crate) fn path_generations(path: &Path) -> Option<Vec<(usize, u64)>> {
+    let mut slots = Vec::new();
+    ancestor_slots(path, &mut slots);
+    let (_root, below_root) = slots.split_first()?;
+    Some(below_root.iter().map(|&slot| (slot, observe(slot).0)).collect())
+}
+
 /// Marks a namespace mutation of some paths, from creation until drop. Hold
 /// it for as long as the mutating system calls can still run, including after
 /// the async caller is cancelled.
@@ -640,6 +651,43 @@ pub(crate) struct ObjectRead {
 pub(crate) struct ObjectStamps {
     pub(crate) dir: Stamp,
     pub(crate) meta: Stamp,
+}
+
+/// Frozen stamps of object directories, by path.
+#[cfg(test)]
+static FROZEN_OBJECTS: Mutex<Vec<(PathBuf, ObjectStamps)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn frozen_object_stamps(dir: &Path) -> Option<ObjectStamps> {
+    FROZEN_OBJECTS
+        .lock()
+        .iter()
+        .find(|(frozen, _)| frozen == dir)
+        .map(|(_, stamps)| *stamps)
+}
+
+/// Until dropped, listings see the object directory `dir`, while it exists,
+/// with `stamps` back-dated an hour: it looks quiet, and no change to it
+/// shows in its stamps, as after a wall-clock step back. Only the RustFS
+/// generation can then invalidate its cached read.
+#[cfg(test)]
+pub(crate) struct FrozenObject(PathBuf);
+
+#[cfg(test)]
+pub(crate) fn freeze_object_stamps(dir: &Path, mut stamps: ObjectStamps) -> FrozenObject {
+    for stamp in [&mut stamps.dir, &mut stamps.meta] {
+        stamp.mtime = (stamp.mtime.0 - 3600, stamp.mtime.1);
+        stamp.ctime = stamp.mtime;
+    }
+    FROZEN_OBJECTS.lock().push((dir.to_path_buf(), stamps));
+    FrozenObject(dir.to_path_buf())
+}
+
+#[cfg(test)]
+impl Drop for FrozenObject {
+    fn drop(&mut self) {
+        FROZEN_OBJECTS.lock().retain(|(frozen, _)| *frozen != self.0);
+    }
 }
 
 pub(crate) struct CachedObject {
