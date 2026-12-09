@@ -1061,6 +1061,12 @@ impl ECStore {
         let wait_sec = 5;
         let join_wait_timeout = Duration::from_secs(rustfs_utils::get_env_u64("RUSTFS_POOL_JOIN_WAIT_TIMEOUT_SECS", 1800));
         let join_wait_started = tokio::time::Instant::now();
+        let total_drives: usize = ec
+            .pools
+            .iter()
+            .map(|pool| pool.disk_set.iter().map(|set| set.set_drive_count).sum::<usize>())
+            .sum();
+        let max_init_retries: usize = if total_drives >= 256 { 60 } else { 10 };
         let mut exit_count = 0;
         let mut standby_iters = 0_u64;
         loop {
@@ -1117,7 +1123,7 @@ impl ECStore {
                     _ = sleep(Duration::from_secs(wait_sec)) => {}
                 }
 
-                if exit_count > 10 {
+                if exit_count > max_init_retries {
                     return Err(Error::other("store init failed: init retry budget exhausted"));
                 }
 
