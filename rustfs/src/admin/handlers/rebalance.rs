@@ -117,6 +117,17 @@ fn rebalance_fleet_proof_unavailable_error() -> S3Error {
     err
 }
 
+fn rebalance_activation_lock_busy_error(err: &StorageError) -> S3Error {
+    let mut response = S3Error::with_message(
+        S3ErrorCode::ServiceUnavailable,
+        format!("rebalance start is temporarily busy waiting for pool metadata lock; retry later: {err}"),
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(http::header::RETRY_AFTER, HeaderValue::from_static(REBALANCE_START_RETRY_AFTER_SECS));
+    response.set_headers(headers);
+    response
+}
+
 fn is_rebalance_start_fleet_proof_retryable(err: &StorageError) -> bool {
     crate::storage_api::capacity::is_pool_activation_fleet_proof_error(err)
         && err.to_string().contains(REBALANCE_START_FLEET_PROOF_MARKER)
@@ -125,6 +136,9 @@ fn is_rebalance_start_fleet_proof_retryable(err: &StorageError) -> bool {
 fn rebalance_init_failure_error(err: &StorageError) -> S3Error {
     if is_rebalance_start_fleet_proof_retryable(err) {
         return rebalance_fleet_proof_unavailable_error();
+    }
+    if crate::storage_api::capacity::is_pool_activation_lock_timeout(err) {
+        return rebalance_activation_lock_busy_error(err);
     }
     s3_error!(InternalError, "failed to initialize rebalance: {}", err)
 }
@@ -1684,6 +1698,23 @@ mod rebalance_handler_tests {
                 assert!(response.message().is_some_and(|message| message.contains(&original)));
             }
         }
+    }
+
+    #[test]
+    fn test_rebalance_init_lock_timeout_returns_503_with_retry_after() {
+        let err = StorageError::Lock(rustfs_lock::LockError::timeout(
+            ".rustfs.sys/pool.bin@latest",
+            std::time::Duration::from_secs(5),
+        ));
+        let response = rebalance_init_failure_error(&err);
+        assert_eq!(response.status_code(), Some(StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(
+            response
+                .headers()
+                .and_then(|headers| headers.get(http::header::RETRY_AFTER))
+                .and_then(|value| value.to_str().ok()),
+            Some(super::REBALANCE_START_RETRY_AFTER_SECS)
+        );
     }
 
     #[test]
