@@ -623,7 +623,7 @@ impl PartialWrites {
             anchor,
             ResponsibilityState::BlockedDeleteLegacyAmbiguous {
                 bucket_incarnation_id: anchor.bucket_incarnation_id,
-                since_ms: unix_now_ms(),
+                since_ms: self.runtime.now_unix_millis(),
             },
         )
     }
