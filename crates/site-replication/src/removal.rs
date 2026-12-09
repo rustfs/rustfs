@@ -15,91 +15,74 @@
 //! Durable decommissioning contract shared by admin admission and peer delivery.
 
 use super::*;
-use crate::storage_api::site_replication::NamespaceLocking;
 use rustfs_madmin::{SRRemoveV2Req, SRRemoveV2Status};
 use rustfs_s3_types::s3_error;
 use sha2::{Digest, Sha256};
 
-pub(crate) const SITE_PEER_REMOVE_V2_PATH: &str = "/rustfs/admin/v3/site-replication/peer/remove-v2";
-pub(crate) const SITE_REMOVE_V2_CAPABILITY_PATH: &str = "/rustfs/admin/v3/site-replication/remove-v2/capabilities";
+pub const SITE_PEER_REMOVE_V2_PATH: &str = "/rustfs/admin/v3/site-replication/peer/remove-v2";
+pub const SITE_REMOVE_V2_CAPABILITY_PATH: &str = "/rustfs/admin/v3/site-replication/remove-v2/capabilities";
 /// This lock precedes bucket admission and the state transaction. Join admission uses the same lock.
-pub(crate) const SITE_REMOVE_V2_ADMISSION_LOCK: &str = "config/site-replication/join-admission.lock";
-
-/// Acquire lifecycle read admission without moving the caller to another task.
-/// Notification context and cancellation/fault hooks belong to the calling task.
-pub(crate) fn acquire_site_removal_read_admission(
-    store: Arc<ECStore>,
-) -> BoxFuture<'static, S3Result<rustfs_lock::NamespaceLockGuard>> {
-    Box::pin(async move {
-        let lock = store
-            .new_ns_lock(crate::storage_api::site_replication::RUSTFS_META_BUCKET, SITE_REMOVE_V2_ADMISSION_LOCK)
-            .await
-            .map_err(ApiError::from)?;
-        lock.get_read_lock(crate::storage_api::site_replication::get_lock_acquire_timeout())
-            .await
-            .map_err(|error| S3Error::with_message(S3ErrorCode::SlowDown, format!("site removal admission unavailable: {error}")))
-    })
-}
+pub const SITE_REMOVE_V2_ADMISSION_LOCK: &str = "config/site-replication/join-admission.lock";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct SiteRemovalPlan {
-    pub(crate) id: String,
-    pub(crate) coordinator: String,
-    pub(crate) original_peers: BTreeMap<String, PeerInfo>,
-    pub(crate) removed: BTreeSet<String>,
-    pub(crate) decommissioned: BTreeSet<String>,
+pub struct SiteRemovalPlan {
+    pub id: String,
+    pub coordinator: String,
+    pub original_peers: BTreeMap<String, PeerInfo>,
+    pub removed: BTreeSet<String>,
+    pub decommissioned: BTreeSet<String>,
     #[serde(with = "time::serde::rfc3339")]
-    pub(crate) topology_at: OffsetDateTime,
-    pub(crate) base_fingerprint: String,
+    pub topology_at: OffsetDateTime,
+    pub base_fingerprint: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct PendingRemoveV2 {
-    pub(crate) plan: SiteRemovalPlan,
-    pub(crate) coordinator: bool,
-    pub(crate) access_key: String,
+pub struct PendingRemoveV2 {
+    pub plan: SiteRemovalPlan,
+    pub coordinator: bool,
+    pub access_key: String,
     #[serde(default)]
-    pub(crate) secret_candidates: Vec<String>,
+    pub secret_candidates: Vec<String>,
     #[serde(default)]
-    pub(crate) cleaned_peers: BTreeSet<String>,
+    pub cleaned_peers: BTreeSet<String>,
     #[serde(default)]
-    pub(crate) committed_peers: BTreeSet<String>,
+    pub committed_peers: BTreeSet<String>,
     #[serde(default)]
-    pub(crate) local_cleanup_complete: bool,
+    pub local_cleanup_complete: bool,
     #[serde(default)]
-    pub(crate) commit_decided: bool,
+    pub commit_decided: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct SiteRemovalReceipt {
-    pub(crate) digest: String,
-    pub(crate) plan: SiteRemovalPlan,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct SiteRemovalPeerRequest {
-    pub(crate) phase: String,
-    pub(crate) plan: SiteRemovalPlan,
+pub struct SiteRemovalReceipt {
+    pub digest: String,
+    pub plan: SiteRemovalPlan,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct SiteRemovalPeerResponse {
-    pub(crate) contract_version: u32,
-    pub(crate) operation_id: String,
-    pub(crate) digest: String,
-    pub(crate) cleanup_complete: bool,
-    pub(crate) committed: bool,
+pub struct SiteRemovalPeerRequest {
+    pub phase: String,
+    pub plan: SiteRemovalPlan,
 }
 
-pub(crate) fn site_removal_digest(plan: &SiteRemovalPlan) -> S3Result<String> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SiteRemovalPeerResponse {
+    pub contract_version: u32,
+    pub operation_id: String,
+    pub digest: String,
+    pub cleanup_complete: bool,
+    pub committed: bool,
+}
+
+pub fn site_removal_digest(plan: &SiteRemovalPlan) -> S3Result<String> {
     let data = serde_json::to_vec(plan).map_err(|_| s3_error!(InternalError, "cannot encode site removal plan"))?;
     Ok(URL_SAFE_NO_PAD.encode_to_string(Sha256::digest(data)))
 }
 
-pub(crate) fn site_removal_preflight_token(plan: &SiteRemovalPlan, key: &[u8]) -> S3Result<String> {
+pub fn site_removal_preflight_token(plan: &SiteRemovalPlan, key: &[u8]) -> S3Result<String> {
     if key.is_empty() {
         return Err(s3_error!(InternalError, "empty decommission preflight signing key"));
     }
@@ -147,11 +130,7 @@ fn resolve_removal_names(peers: &BTreeMap<String, PeerInfo>, names: &[String]) -
     Ok(ids)
 }
 
-pub(crate) fn plan_site_removal(
-    state: &SiteReplicationState,
-    local: &PeerInfo,
-    req: &SRRemoveV2Req,
-) -> S3Result<SiteRemovalPlan> {
+pub fn plan_site_removal(state: &SiteReplicationState, local: &PeerInfo, req: &SRRemoveV2Req) -> S3Result<SiteRemovalPlan> {
     if !matches!(req.mode.as_str(), "dry-run" | "execute") {
         return Err(s3_error!(InvalidRequest, "mode must be dry-run or execute"));
     }
@@ -231,7 +210,7 @@ pub(crate) fn plan_site_removal(
     })
 }
 
-pub(crate) fn next_site_removal_timestamp(state: &SiteReplicationState, now: OffsetDateTime) -> S3Result<OffsetDateTime> {
+pub fn next_site_removal_timestamp(state: &SiteReplicationState, now: OffsetDateTime) -> S3Result<OffsetDateTime> {
     Ok(state
         .updated_at
         .into_iter()
@@ -267,7 +246,7 @@ fn validate_removal_request_matches(plan: &SiteRemovalPlan, req: &SRRemoveV2Req)
     Ok(())
 }
 
-pub(crate) fn required_removal_peers(plan: &SiteRemovalPlan) -> BTreeSet<String> {
+pub fn required_removal_peers(plan: &SiteRemovalPlan) -> BTreeSet<String> {
     plan.original_peers
         .keys()
         .filter(|id| **id != plan.coordinator && !plan.decommissioned.contains(*id))
@@ -275,7 +254,7 @@ pub(crate) fn required_removal_peers(plan: &SiteRemovalPlan) -> BTreeSet<String>
         .collect()
 }
 
-pub(crate) fn validate_removal_plan(plan: &SiteRemovalPlan, local_id: &str) -> S3Result<()> {
+pub fn validate_removal_plan(plan: &SiteRemovalPlan, local_id: &str) -> S3Result<()> {
     if Uuid::parse_str(&plan.id).is_err()
         || !plan.original_peers.contains_key(&plan.coordinator)
         || !plan.original_peers.contains_key(local_id)
@@ -295,7 +274,7 @@ pub(crate) fn validate_removal_plan(plan: &SiteRemovalPlan, local_id: &str) -> S
     Ok(())
 }
 
-pub(crate) fn admit_site_removal(
+pub fn admit_site_removal(
     state: &mut SiteReplicationState,
     plan: SiteRemovalPlan,
     local_id: &str,
@@ -374,7 +353,7 @@ pub(crate) fn admit_site_removal(
     Ok(())
 }
 
-pub(crate) fn finish_site_removal(state: &mut SiteReplicationState, id: &str) -> S3Result<()> {
+pub fn finish_site_removal(state: &mut SiteReplicationState, id: &str) -> S3Result<()> {
     let Some(pending) = state.pending_remove_v2.as_ref().filter(|pending| pending.plan.id == id) else {
         return Err(s3_error!(PreconditionFailed, "site removal changed before completion"));
     };
@@ -404,7 +383,7 @@ pub(crate) fn finish_site_removal(state: &mut SiteReplicationState, id: &str) ->
     Ok(())
 }
 
-pub(crate) fn site_removal_status(
+pub fn site_removal_status(
     plan: &SiteRemovalPlan,
     pending: Option<&PendingRemoveV2>,
     token: String,

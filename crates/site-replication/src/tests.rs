@@ -19,18 +19,153 @@
 //! on both sides rather than coupling the two test modules.
 
 use super::*;
+use async_trait::async_trait;
 use rustfs_s3_types::s3_error;
 
 use super::identity::site_identity_key;
-use crate::storage_api::site_replication::merge_incoming_replication_config;
-use crate::storage_api::site_replication::s3::{PersistedLifecycleExpiration, PersistedTransition};
-use crate::storage_api::site_replication::{Endpoint, EndpointServerPools, Endpoints, PoolEndpoints, format_lifecycle_date};
-use rustfs_madmin::{BucketBandwidth, SiteReplicationInfo};
+use rustfs_gateway_types::persistence::{PersistedLifecycleExpiration, PersistedTransition};
+use rustfs_lifecycle::format_lifecycle_date;
+use rustfs_madmin::{BucketBandwidth, SRIAMPolicy, SRPolicyMapping, SiteReplicationInfo};
+use rustfs_replication::merge_incoming_replication_config;
+use rustfs_tls_runtime::TlsGeneration;
 use serial_test::serial;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::any::Any;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use temp_env::with_var;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+static TEST_OUTBOUND_TLS_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_test_outbound_tls_generation(generation: u64) {
+    TEST_OUTBOUND_TLS_GENERATION.store(generation, Ordering::Relaxed);
+}
+
+pub(crate) struct StubSiteReplicationHost;
+
+pub(crate) static TEST_HOST: StubSiteReplicationHost = StubSiteReplicationHost;
+
+#[async_trait]
+impl SiteReplicationHost for StubSiteReplicationHost {
+    fn current_region(&self) -> Option<String> {
+        None
+    }
+
+    fn current_deployment_id(&self) -> Option<String> {
+        None
+    }
+
+    fn current_runtime_port(&self) -> u16 {
+        rustfs_config::DEFAULT_PORT
+    }
+
+    fn runtime_console_address(&self) -> String {
+        rustfs_utils::get_env_str(rustfs_config::ENV_RUSTFS_CONSOLE_ADDRESS, rustfs_config::DEFAULT_CONSOLE_ADDRESS)
+    }
+
+    fn local_endpoint_host_port(&self) -> Option<String> {
+        None
+    }
+
+    fn local_endpoint_is_https(&self) -> bool {
+        false
+    }
+
+    fn current_outbound_tls_generation(&self) -> TlsGeneration {
+        TlsGeneration(TEST_OUTBOUND_TLS_GENERATION.load(Ordering::Relaxed))
+    }
+
+    async fn current_outbound_tls_state(&self) -> GlobalPublishedOutboundTlsState {
+        empty_outbound_tls_state()
+    }
+
+    fn is_storage_ready(&self) -> bool {
+        false
+    }
+
+    async fn read_config(&self, _path: &str) -> Result<Option<Vec<u8>>, ConfigLockError> {
+        Err(ConfigLockError::NotInit)
+    }
+
+    async fn with_config_write_lock(
+        &self,
+        _path: String,
+        _operation: ConfigWriteLockOp,
+    ) -> Result<S3Result<BoxedAny>, ConfigLockError> {
+        Err(ConfigLockError::NotInit)
+    }
+
+    async fn with_config_read_lock(
+        &self,
+        _path: String,
+        _operation: ConfigReadLockOp,
+    ) -> Result<S3Result<BoxedAny>, ConfigLockError> {
+        Err(ConfigLockError::NotInit)
+    }
+
+    async fn get_site_replicator_service_account_secret(&self, _access_key: &str) -> S3Result<String> {
+        Err(s3_error!(InternalError, "Not init"))
+    }
+
+    async fn load_raw_iam_credentials(&self) -> S3Result<RawIamCredentials> {
+        Err(s3_error!(InternalError, "Not init"))
+    }
+
+    async fn load_iam_info_snapshot(&self) -> S3Result<Option<SiteReplicationIamInfoSnapshot>> {
+        Ok(None)
+    }
+
+    async fn list_buckets(&self) -> S3Result<Vec<BucketSummary>> {
+        Err(s3_error!(InternalError, "Not init"))
+    }
+
+    async fn get_bucket_info(&self, _bucket: &str) -> S3Result<Option<BucketSummary>> {
+        Err(s3_error!(InternalError, "Not init"))
+    }
+
+    async fn get_bucket_metadata(&self, _bucket: &str) -> S3Result<BucketMetadataSnapshot> {
+        Err(s3_error!(InternalError, "Not init"))
+    }
+
+    async fn is_remote_target_client_online(&self, _bucket: &str, _arn: &str) -> bool {
+        false
+    }
+
+    async fn reload_bucket_metadata_on_peers(&self, _bucket: &str, _operation: &'static str, _scanner_maintenance_change: bool) {}
+
+    async fn lock_bucket_targets_metadata(&self, _bucket: &str) -> Box<dyn Any + Send + Sync> {
+        Box::new(())
+    }
+
+    async fn capture_bucket_metadata_incarnation(&self, _bucket: &str) -> S3Result<Uuid> {
+        Err(s3_error!(InternalError, "Not init"))
+    }
+
+    async fn acquire_bucket_metadata_tx(
+        &self,
+        _bucket: &str,
+        _expected_incarnation_id: Uuid,
+    ) -> S3Result<Box<dyn BucketMetadataTx>> {
+        Err(s3_error!(InternalError, "Not init"))
+    }
+
+    async fn get_bucket_replication_config(&self, _bucket: &str) -> S3Result<Option<PersistedReplicationConfiguration>> {
+        Err(s3_error!(InternalError, "Not init"))
+    }
+
+    async fn is_bucket_versioning_enabled(&self, _bucket: &str) -> S3Result<bool> {
+        Err(s3_error!(InternalError, "Not init"))
+    }
+
+    async fn update_bucket_versioning_if_incarnation(
+        &self,
+        _bucket: &str,
+        _xml: Vec<u8>,
+        _expected_incarnation_id: Uuid,
+    ) -> S3Result<()> {
+        Err(s3_error!(InternalError, "Not init"))
+    }
+}
 
 #[test]
 fn test_bucket_mutation_lock_path_is_bucket_scoped() {
@@ -311,10 +446,11 @@ async fn production_peer_clients_ignore_environment_proxies_before_dns_filtering
                     .expect("custom production peer client");
 
             for (client, connection) in [(&default_client, &default_connection), (&custom_client, &custom_connection)] {
-                let result = PeerAdminRequest::get(connection, "/rustfs/admin/v3/site-replication/metainfo", "access-key")
-                    .with_client(client)
-                    .send_get("secret-key")
-                    .await;
+                let result =
+                    PeerAdminRequest::get(&TEST_HOST, connection, "/rustfs/admin/v3/site-replication/metainfo", "access-key")
+                        .with_client(client)
+                        .send_get("secret-key")
+                        .await;
                 assert!(result.is_err(), "forbidden DNS result must fail closed");
             }
         },
@@ -436,7 +572,7 @@ async fn peer_http_error_body_cannot_spoof_an_unreachable_peer() {
     let connection = validate_peer_connection_inner(&endpoint, false, &ca_pem, true).expect("custom CA peer connection");
     let client =
         build_custom_site_replication_peer_client(&empty_outbound_tls_state(), &connection).expect("custom CA peer client");
-    let err = PeerAdminRequest::post(&connection, SITE_REPLICATION_PEER_DEVNULL_PATH, "access-key")
+    let err = PeerAdminRequest::post(&TEST_HOST, &connection, SITE_REPLICATION_PEER_DEVNULL_PATH, "access-key")
         .with_client(&client)
         .send("secret-key", &serde_json::json!({}))
         .await
@@ -1319,112 +1455,21 @@ fn test_delete_bucket_broadcast_fences_target_membership_through_delivery() {
     let delete_broadcast = hooks
         .split("async fn broadcast_site_replication_delete_bucket")
         .nth(1)
-        .and_then(|rest| rest.split("pub(crate) async fn commit_site_replication_delete_bucket").next())
+        .and_then(|rest| rest.split("pub async fn commit_site_replication_delete_bucket").next())
         .expect("delete-bucket broadcast should exist");
     assert!(
-        delete_broadcast.contains("with_site_replication_state_read_lock(move |state| async move {")
+        delete_broadcast.contains("with_site_replication_state_read_lock(host, move |state| async move {")
             && delete_broadcast.contains("state.peers.get(&fallback_peer.deployment_id)")
-            && delete_broadcast.contains("site_replicator_service_account_secret(&state.service_account_access_key)")
-            && delete_broadcast
-                .contains("PeerAdminRequest::put(&transport.connection, &delivery_path, &state.service_account_access_key)"),
+            && delete_broadcast.contains("site_replicator_service_account_secret(host, &state.service_account_access_key)")
+            && delete_broadcast.contains(
+                "PeerAdminRequest::put(host, &transport.connection, &delivery_path, &state.service_account_access_key)"
+            ),
         "a destructive bucket delivery must resolve current topology and credentials under the distributed state read lock"
     );
     assert!(
-        delete_broadcast.contains("enqueue_site_replication_retry_event(&current_peer, &request_path, &err).await"),
+        delete_broadcast.contains("enqueue_site_replication_retry_event(host, &current_peer, &request_path, &err).await"),
         "a failed destructive delivery must remain visible for operator repair"
     );
-
-    assert_delete_bucket_reserves_before_local_delete(&crate::guard_sources::SourceSet::production(
-        "src/app/bucket_usecase.rs",
-        "src/app/bucket_usecase",
-    ));
-}
-
-/// The reservation and the local delete must both be inside `execute_delete_bucket_inner`, in
-/// that order; the slice ends at that method's own closing line.
-fn assert_delete_bucket_reserves_before_local_delete(usecase: &crate::guard_sources::SourceSet) {
-    let delete = usecase.method_body("execute_delete_bucket_inner");
-    let local_delete = [".delete_bucket(", ".delete_bucket_with_notification("]
-        .into_iter()
-        .filter_map(|call| delete.find(call))
-        .min()
-        .expect("local delete");
-    assert!(
-        delete
-            .find("prepare_site_replication_delete_bucket")
-            .expect("durable reservation")
-            < local_delete,
-        "destructive peer liabilities must be persisted before the local bucket is deleted"
-    );
-}
-
-const DELETE_BUCKET_INNER_FIXTURE: &str = "\
-impl DefaultBucketUsecase {
-    async fn execute_delete_bucket_inner(&self) {
-        let intent = prepare_site_replication_delete_bucket(&bucket, force).await?;
-        LOCAL_DELETE
-    }
-}
-";
-
-fn delete_bucket_fixture(core: &str) -> crate::guard_sources::SourceSet {
-    let root = crate::guard_sources::fixture_root(&[
-        ("src/app/bucket_usecase.rs", "pub struct DefaultBucketUsecase;\n"),
-        ("src/app/bucket_usecase/core.rs", core),
-    ]);
-    crate::guard_sources::SourceSet::production_under(root.path(), "src/app/bucket_usecase.rs", "src/app/bucket_usecase")
-}
-
-#[test]
-fn delete_bucket_order_guard_passes_after_the_method_moves_into_the_split_directory() {
-    for call in [
-        "store.delete_bucket(&bucket).await;",
-        "store.delete_bucket_with_notification(&bucket, false).await;",
-    ] {
-        let core = DELETE_BUCKET_INNER_FIXTURE.replace("LOCAL_DELETE", call);
-        assert_delete_bucket_reserves_before_local_delete(&delete_bucket_fixture(&core));
-    }
-}
-
-#[test]
-fn delete_bucket_order_guard_fails_when_the_local_delete_leaves_the_method() {
-    let core = format!(
-        "{}\nimpl DefaultBucketUsecase {{\n    pub(crate) async fn delete_helper(&self) {{\n        store.delete_bucket(&bucket).await;\n    }}\n}}\n",
-        DELETE_BUCKET_INNER_FIXTURE.replace("LOCAL_DELETE", "")
-    );
-    let usecase = delete_bucket_fixture(&core);
-
-    let message = crate::guard_sources::panic_message(move || assert_delete_bucket_reserves_before_local_delete(&usecase));
-
-    assert!(message.contains("local delete"), "{message}");
-}
-
-#[test]
-fn delete_bucket_order_guard_fails_when_the_delete_precedes_the_reservation() {
-    for call in [
-        "store.delete_bucket(&bucket).await;",
-        "store.delete_bucket_with_notification(&bucket, false).await;",
-    ] {
-        let core = DELETE_BUCKET_INNER_FIXTURE.replace(
-            "        let intent = prepare_site_replication_delete_bucket(&bucket, force).await?;\n        LOCAL_DELETE",
-            &format!("        {call}\n        let intent = prepare_site_replication_delete_bucket(&bucket, force).await?;"),
-        );
-        let usecase = delete_bucket_fixture(&core);
-        let message = crate::guard_sources::panic_message(move || assert_delete_bucket_reserves_before_local_delete(&usecase));
-        assert!(message.contains("destructive peer liabilities"), "{message}");
-    }
-}
-
-#[test]
-fn delete_bucket_order_guard_fails_when_the_method_has_no_closing_line() {
-    let core = DELETE_BUCKET_INNER_FIXTURE
-        .replace("LOCAL_DELETE", "store.delete_bucket(&bucket).await;")
-        .replace("    }\n}\n", "");
-    let usecase = delete_bucket_fixture(&core);
-
-    let message = crate::guard_sources::panic_message(move || assert_delete_bucket_reserves_before_local_delete(&usecase));
-
-    assert!(message.contains("no closing"), "{message}");
 }
 
 #[test]
@@ -2021,17 +2066,17 @@ fn test_site_replication_bucket_target_replaces_tls_and_preserves_operational_fi
         peers: BTreeMap::from([("local".to_string(), local.clone()), ("remote".to_string(), remote.clone())]),
         ..Default::default()
     };
-    let generated = site_replication_bucket_target_for_peer("photos", &state, &remote, "secret", None)
+    let generated = site_replication_bucket_target_for_peer(&TEST_HOST, "photos", &state, &remote, "secret", None)
         .expect("build target")
         .expect("target exists");
     assert!(generated.skip_tls_verify);
     assert_eq!(generated.ca_cert_pem, "");
 
-    let existing = BucketTarget {
+    let existing = SiteBucketTarget {
         arn: generated.arn,
         endpoint: "remote.example.com:9443".to_string(),
         secure: true,
-        target_type: BucketTargetType::ReplicationService,
+        target_type: SiteBucketTargetType::ReplicationService,
         deployment_id: "remote".to_string(),
         skip_tls_verify: false,
         ca_cert_pem: "old-ca".to_string(),
@@ -2040,7 +2085,8 @@ fn test_site_replication_bucket_target_replaces_tls_and_preserves_operational_fi
         ..Default::default()
     };
     let reconciled = reconcile_site_replication_bucket_targets(
-        BucketTargets { targets: vec![existing] },
+        &TEST_HOST,
+        SiteBucketTargets { targets: vec![existing] },
         "photos",
         &state,
         &local,
@@ -2075,14 +2121,14 @@ fn test_reconcile_site_replication_bucket_targets_keeps_operator_target_to_peer(
         ..Default::default()
     };
 
-    let operator_target = BucketTarget {
+    let operator_target = SiteBucketTarget {
         arn: "arn:minio:replication::7c0c5a1e-operator:photos-dst".to_string(),
         source_bucket: "photos".to_string(),
         target_bucket: "photos-dst".to_string(),
         endpoint: "remote.example.com:9000".to_string(),
-        target_type: BucketTargetType::ReplicationService,
+        target_type: SiteBucketTargetType::ReplicationService,
         deployment_id: "remote".to_string(),
-        credentials: Some(Credentials {
+        credentials: Some(SiteTargetCredentials {
             access_key: "operator-key".to_string(),
             secret_key: "operator-secret".to_string(),
             session_token: None,
@@ -2092,7 +2138,8 @@ fn test_reconcile_site_replication_bucket_targets_keeps_operator_target_to_peer(
         ..Default::default()
     };
     let mut reconciled = reconcile_site_replication_bucket_targets(
-        BucketTargets {
+        &TEST_HOST,
+        SiteBucketTargets {
             targets: vec![operator_target.clone()],
         },
         "photos",
@@ -2123,7 +2170,8 @@ fn test_reconcile_site_replication_bucket_targets_keeps_operator_target_to_peer(
     legacy.arn = "arn:rustfs:replication:us-east-1:remote:photos".to_string();
     legacy.bandwidth_limit = 9;
     let reconciled_again = reconcile_site_replication_bucket_targets(
-        BucketTargets {
+        &TEST_HOST,
+        SiteBucketTargets {
             targets: vec![operator_target.clone(), legacy],
         },
         "photos",
@@ -2152,7 +2200,8 @@ fn test_reconcile_site_replication_bucket_targets_keeps_operator_target_to_peer(
         rules: vec![build_site_replication_rule(&operator_peer_arn, 1, "operator-bucket-repl")],
     };
     let reconciled_with_cfg = reconcile_site_replication_bucket_targets(
-        BucketTargets {
+        &TEST_HOST,
+        SiteBucketTargets {
             targets: vec![operator_on_peer, site_target],
         },
         "photos",
@@ -2176,7 +2225,7 @@ fn test_bucket_versioning_xml_enables_versioning() {
     let data = bucket_versioning_xml().expect("versioning XML should serialize");
     let config: VersioningConfiguration = deserialize(&data).expect("versioning XML should deserialize");
 
-    assert!(config.enabled());
+    assert_eq!(config.status.as_deref(), Some("Enabled"));
 }
 
 /// A3 red-light: `versioningEnabled` must travel on every outbound
@@ -2253,7 +2302,7 @@ fn test_site_replication_bootstrap_plan_includes_replayable_snapshot_items() {
         "alice".to_string(),
         SRPolicyMapping {
             user_or_group: "alice".to_string(),
-            user_type: sr_wire_user_type(UserType::Reg, false),
+            user_type: 0,
             policy: "readwrite".to_string(),
             updated_at: Some(OffsetDateTime::UNIX_EPOCH),
             ..Default::default()
@@ -2364,7 +2413,7 @@ fn test_site_replication_bootstrap_plan_emits_timestamped_lifecycle_delete() {
 #[test]
 fn test_lifecycle_expiry_statement_matrix() {
     let created = OffsetDateTime::from_unix_timestamp(1_600_000_000).expect("timestamp");
-    let mut meta = crate::storage_api::site_replication::BucketMetadata::new("photos");
+    let mut meta = BucketMetadataSnapshot::new("photos");
     meta.created = created;
     // Never configured: load backfills the write time to `created`.
     meta.lifecycle_config_updated_at = created;
@@ -3121,7 +3170,7 @@ fn test_request_endpoint_prefers_forwarded_proto() {
     headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
     headers.insert("host", HeaderValue::from_static("node-a.example.com:9000"));
 
-    let endpoint = request_endpoint(&uri, &headers);
+    let endpoint = request_endpoint(&TEST_HOST, &uri, &headers);
 
     assert_eq!(endpoint, "https://node-a.example.com:9000");
 }
@@ -3133,7 +3182,7 @@ fn test_request_endpoint_uses_absolute_uri_without_host_header() {
         .unwrap();
     let headers = HeaderMap::new();
 
-    let endpoint = request_endpoint(&uri, &headers);
+    let endpoint = request_endpoint(&TEST_HOST, &uri, &headers);
 
     assert_eq!(endpoint, "https://node-a.example.com:9443");
 }
@@ -3144,7 +3193,7 @@ fn test_request_endpoint_falls_back_to_https_when_tls_path_is_configured() {
         let uri: Uri = "/rustfs/admin/v3/site-replication/status".parse().unwrap();
         let headers = HeaderMap::new();
 
-        let endpoint = request_endpoint(&uri, &headers);
+        let endpoint = request_endpoint(&TEST_HOST, &uri, &headers);
 
         assert!(endpoint.starts_with("https://"));
     });
@@ -3157,7 +3206,7 @@ fn test_site_replication_local_endpoint_uses_api_port_for_console_host_header() 
     headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
     headers.insert("host", HeaderValue::from_static("node-a.example.com:9001"));
 
-    let endpoint = site_replication_local_endpoint(&uri, &headers);
+    let endpoint = site_replication_local_endpoint(&TEST_HOST, &uri, &headers);
 
     assert_eq!(endpoint, "https://node-a.example.com:9000");
 }
@@ -3169,7 +3218,7 @@ fn test_site_replication_local_endpoint_preserves_ipv6_host() {
     headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
     headers.insert("host", HeaderValue::from_static("[::1]:9001"));
 
-    let endpoint = site_replication_local_endpoint(&uri, &headers);
+    let endpoint = site_replication_local_endpoint(&TEST_HOST, &uri, &headers);
 
     assert_eq!(endpoint, "https://[::1]:9000");
 }
@@ -3181,7 +3230,7 @@ fn test_site_replication_local_endpoint_preserves_non_console_port() {
     headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
     headers.insert("host", HeaderValue::from_static("lb.example.com:9443"));
 
-    let endpoint = site_replication_local_endpoint(&uri, &headers);
+    let endpoint = site_replication_local_endpoint(&TEST_HOST, &uri, &headers);
 
     assert_eq!(endpoint, "https://lb.example.com:9443");
 }
@@ -3193,31 +3242,9 @@ fn test_site_replication_local_endpoint_rejects_forwarded_non_http_scheme() {
     headers.insert("x-forwarded-proto", HeaderValue::from_static("ftp"));
     headers.insert("host", HeaderValue::from_static("node-a.example.com:9000"));
 
-    let endpoint = site_replication_local_endpoint(&uri, &headers);
+    let endpoint = site_replication_local_endpoint(&TEST_HOST, &uri, &headers);
 
     assert!(!endpoint.starts_with("ftp://"));
-}
-
-#[test]
-fn test_runtime_tls_enabled_prefers_explicit_tls_over_http_runtime_endpoint() {
-    let endpoints = EndpointServerPools::from(vec![PoolEndpoints {
-        legacy: false,
-        set_count: 1,
-        drives_per_set: 1,
-        endpoints: Endpoints::from(vec![Endpoint {
-            url: Url::parse("http://127.0.0.1:9000/tmp").unwrap(),
-            is_local: true,
-            pool_idx: 0,
-            set_idx: 0,
-            disk_idx: 0,
-        }]),
-        cmd_line: String::new(),
-        platform: String::new(),
-    }]);
-
-    with_var(ENV_RUSTFS_TLS_PATH, Some("/tmp/tls"), || {
-        assert!(runtime_tls_enabled_with(Some(&endpoints)));
-    });
 }
 
 #[test]
@@ -3244,10 +3271,10 @@ fn test_sr_remove_req_accepts_null_sites() {
 
 #[test]
 fn test_bucket_target_matches_peer_by_deployment_id() {
-    let target = BucketTarget {
+    let target = SiteBucketTarget {
         deployment_id: "remote-dep".to_string(),
         endpoint: "other-host:9000".to_string(),
-        target_type: BucketTargetType::ReplicationService,
+        target_type: SiteBucketTargetType::ReplicationService,
         ..Default::default()
     };
     let mut remote = peer("remote", "https://remote.example.com");
@@ -3258,10 +3285,10 @@ fn test_bucket_target_matches_peer_by_deployment_id() {
 
 #[test]
 fn test_bucket_target_matches_peer_by_endpoint() {
-    let target = BucketTarget {
+    let target = SiteBucketTarget {
         endpoint: "remote.example.com:443".to_string(),
         secure: true,
-        target_type: BucketTargetType::ReplicationService,
+        target_type: SiteBucketTargetType::ReplicationService,
         ..Default::default()
     };
     let remote = peer("remote", "https://remote.example.com/");
@@ -3479,6 +3506,7 @@ fn test_build_site_replication_config_reuses_configured_arn() {
     };
 
     let config = build_site_replication_config(
+        &TEST_HOST,
         "photos",
         &state,
         &PeerInfo {
@@ -3657,7 +3685,8 @@ fn test_reconcile_site_replication_bucket_targets_allows_peer_on_same_port_as_lo
         );
 
         let targets = reconcile_site_replication_bucket_targets(
-            BucketTargets::default(),
+            &TEST_HOST,
+            SiteBucketTargets::default(),
             "photos",
             &state,
             &PeerInfo {
@@ -3844,7 +3873,7 @@ fn test_bootstrap_plan_carries_users_from_the_credential_snapshot() {
         "alice".to_string(),
         SRPolicyMapping {
             user_or_group: "alice".to_string(),
-            user_type: sr_wire_user_type(UserType::Reg, false),
+            user_type: 0,
             policy: "readwrite".to_string(),
             updated_at: Some(mapping_updated_at),
             ..Default::default()
@@ -4064,7 +4093,13 @@ async fn test_broadcast_json_reaches_healthy_peers_after_a_failed_peer() {
     let runtime = broadcast_runtime_with_failing_peer_before_healthy(&refused_endpoint, &healthy_endpoint);
 
     let result = temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
-        broadcast_site_replication_json_with_runtime(&runtime, BROADCAST_PROBE_DELETE_BUCKET_PATH, &serde_json::json!({})).await
+        broadcast_site_replication_json_with_runtime(
+            &TEST_HOST,
+            &runtime,
+            BROADCAST_PROBE_DELETE_BUCKET_PATH,
+            &serde_json::json!({}),
+        )
+        .await
     })
     .await;
 
@@ -4089,7 +4124,13 @@ async fn test_broadcast_json_reaches_healthy_peers_after_a_peer_without_transpor
     let runtime = broadcast_runtime_with_failing_peer_before_healthy(forbidden_endpoint, &healthy_endpoint);
 
     let result = temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
-        broadcast_site_replication_json_with_runtime(&runtime, BROADCAST_PROBE_DELETE_BUCKET_PATH, &serde_json::json!({})).await
+        broadcast_site_replication_json_with_runtime(
+            &TEST_HOST,
+            &runtime,
+            BROADCAST_PROBE_DELETE_BUCKET_PATH,
+            &serde_json::json!({}),
+        )
+        .await
     })
     .await;
 

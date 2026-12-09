@@ -13,41 +13,41 @@
 // limitations under the License.
 
 use super::*;
-use futures::{StreamExt, stream};
+use futures::{FutureExt as _, StreamExt, stream};
 
-pub(crate) const SITE_REPLICATION_RETRY_QUEUE_LIMIT: usize = 256;
+pub const SITE_REPLICATION_RETRY_QUEUE_LIMIT: usize = 256;
 
 /// Attempts before an entry reports as `failed` in retryStats. Visibility
 /// only: a `failed` entry stays drain-eligible, and the reachability probe
 /// short-circuits its backoff once the peer answers again — so an early
 /// `failed` mark is a timely operator signal, not a dead end.
-pub(crate) const SITE_REPLICATION_RETRY_FAILED_AFTER: u32 = 3;
+pub const SITE_REPLICATION_RETRY_FAILED_AFTER: u32 = 3;
 
-pub(crate) const SITE_REPLICATION_ENDPOINT_REFRESH_RETRY_PATH: &str = "internal:endpoint-target-refresh";
+pub const SITE_REPLICATION_ENDPOINT_REFRESH_RETRY_PATH: &str = "internal:endpoint-target-refresh";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub(crate) struct SiteReplicationRetryEvent {
-    pub(crate) id: String,
-    pub(crate) peer_deployment_id: String,
-    pub(crate) peer_endpoint: String,
-    pub(crate) path: String,
-    pub(crate) retry_count: u32,
-    pub(crate) failed: bool,
-    pub(crate) last_error: String,
+pub struct SiteReplicationRetryEvent {
+    pub id: String,
+    pub peer_deployment_id: String,
+    pub peer_endpoint: String,
+    pub path: String,
+    pub retry_count: u32,
+    pub failed: bool,
+    pub last_error: String,
     #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
-    pub(crate) updated_at: Option<OffsetDateTime>,
+    pub updated_at: Option<OffsetDateTime>,
     /// Peer-edit generation whose delivery failed, when the failing send
     /// carried one. Settling a *later* success for the same (peer, path) must
     /// not erase a failure recorded for a NEWER generation — see
     /// [`settle_site_replication_retry_events`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) edit_generation: Option<u64>,
+    pub edit_generation: Option<u64>,
     /// The latest delivery failure happened before an authenticated peer
     /// response was received (connect, DNS, or TLS). Such failures
     /// may bypass the expensive replay backoff only after a cheap devnull
     /// reachability probe proves the peer is back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) peer_unreachable: bool,
+    pub peer_unreachable: bool,
     /// Whether every failure folded into this collapsed IAM entry had its
     /// deletion body (if it was a deletion) recorded in
     /// [`SiteReplicationState::iam_deletion_replays`]. Only then may a
@@ -59,18 +59,18 @@ pub(crate) struct SiteReplicationRetryEvent {
     /// (serde default `false`), or one degraded by record overflow, keeps the
     /// escalation semantics because an unrecorded deletion may hide in it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) deletions_recorded: bool,
+    pub deletions_recorded: bool,
 }
 
-pub(crate) fn retry_event_matches(event: &SiteReplicationRetryEvent, peer: &PeerInfo, path: &str) -> bool {
+pub fn retry_event_matches(event: &SiteReplicationRetryEvent, peer: &PeerInfo, path: &str) -> bool {
     (event.peer_deployment_id == peer.deployment_id || event.peer_endpoint == peer.endpoint) && event.path == path
 }
 
-pub(crate) const SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH: &str = "internal:retry-snapshot:iam";
+pub const SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH: &str = "internal:retry-snapshot:iam";
 
-pub(crate) const SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH: &str = "internal:retry-snapshot:bucket-metadata";
+pub const SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH: &str = "internal:retry-snapshot:bucket-metadata";
 
-pub(crate) fn collapsed_retry_queue_path(path: &str) -> Option<&'static str> {
+pub fn collapsed_retry_queue_path(path: &str) -> Option<&'static str> {
     let base_path = path.split_once('?').map(|(base, _)| base).unwrap_or(path);
     match base_path {
         "/rustfs/admin/v3/site-replication/peer/iam-item" | SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH => {
@@ -83,7 +83,7 @@ pub(crate) fn collapsed_retry_queue_path(path: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicationRetryEvent>) -> bool {
+pub fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicationRetryEvent>) -> bool {
     let mut changed = false;
     let mut normalized: Vec<SiteReplicationRetryEvent> = Vec::with_capacity(queue.len());
     for mut event in queue.drain(..) {
@@ -128,9 +128,9 @@ pub(crate) fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicat
     changed
 }
 
-pub(crate) fn migrate_collapsed_retry_queue_paths() -> BoxFuture<'static, S3Result<()>> {
+pub fn migrate_collapsed_retry_queue_paths(host: &'static dyn SiteReplicationHost) -> BoxFuture<'static, S3Result<()>> {
     Box::pin(async move {
-        update_site_replication_state_when_changed(|state| {
+        update_site_replication_state_when_changed(host, |state| {
             Ok(if normalize_collapsed_retry_queue_paths(&mut state.retry_queue) {
                 StateCommit::Changed(())
             } else {
@@ -141,12 +141,8 @@ pub(crate) fn migrate_collapsed_retry_queue_paths() -> BoxFuture<'static, S3Resu
     })
 }
 
-#[cfg(test)]
-pub(crate) fn dequeue_site_replication_retry_events(
-    queue: &mut Vec<SiteReplicationRetryEvent>,
-    peer: &PeerInfo,
-    path: &str,
-) -> usize {
+#[cfg(any(test, feature = "test-util"))]
+pub fn dequeue_site_replication_retry_events(queue: &mut Vec<SiteReplicationRetryEvent>, peer: &PeerInfo, path: &str) -> usize {
     settle_site_replication_retry_events(queue, peer, path, None)
 }
 
@@ -154,7 +150,7 @@ pub(crate) fn dequeue_site_replication_retry_events(
 /// repair is the operator's explicit accountability transfer for the
 /// possibly-unreplayed deletion the marker records; ordinary delivery
 /// successes must not clear it (see [`settle_site_replication_retry_events`]).
-pub(crate) fn dequeue_site_replication_retry_events_including_escalated(
+pub fn dequeue_site_replication_retry_events_including_escalated(
     queue: &mut Vec<SiteReplicationRetryEvent>,
     peer: &PeerInfo,
     path: &str,
@@ -176,7 +172,7 @@ pub(crate) fn dequeue_site_replication_retry_events_including_escalated(
 /// stamped with a NEWER generation survives. `None` settles unconditionally —
 /// the broadcast paths that carry no generation, whose retry events live under
 /// their own paths and never collide with peer-edit deliveries.
-pub(crate) fn settle_site_replication_retry_events(
+pub fn settle_site_replication_retry_events(
     queue: &mut Vec<SiteReplicationRetryEvent>,
     peer: &PeerInfo,
     path: &str,
@@ -209,7 +205,7 @@ pub(crate) fn settle_site_replication_retry_events(
     before.saturating_sub(queue.len())
 }
 
-pub(crate) fn settle_observed_site_replication_retry_event(
+pub fn settle_observed_site_replication_retry_event(
     queue: &mut Vec<SiteReplicationRetryEvent>,
     peer: &PeerInfo,
     observed: &SiteReplicationRetryEvent,
@@ -230,7 +226,7 @@ pub(crate) fn settle_observed_site_replication_retry_event(
 /// import and escalate a healthy peer to `failed` after
 /// [`SITE_REPLICATION_RETRY_FAILED_AFTER`] of them, with the scheduling note
 /// shown to operators as `lastError`.
-pub(crate) fn ensure_site_replication_retry_event(
+pub fn ensure_site_replication_retry_event(
     queue: &mut Vec<SiteReplicationRetryEvent>,
     peer: &PeerInfo,
     path: &str,
@@ -243,7 +239,7 @@ pub(crate) fn ensure_site_replication_retry_event(
     push_site_replication_retry_event(queue, peer, path, summarize_peer_error_detail(reason), false, None)
 }
 
-pub(crate) fn upsert_site_replication_retry_event(
+pub fn upsert_site_replication_retry_event(
     queue: &mut Vec<SiteReplicationRetryEvent>,
     peer: &PeerInfo,
     path: &str,
@@ -324,7 +320,7 @@ fn push_site_replication_retry_event(
     Ok(evicted)
 }
 
-pub(crate) fn is_destructive_bucket_retry_path(path: &str) -> bool {
+pub fn is_destructive_bucket_retry_path(path: &str) -> bool {
     matches!(
         retry_bucket_operation(path).as_deref(),
         Some("delete-bucket" | "force-delete-bucket" | "purge-deleted-bucket")
@@ -341,7 +337,7 @@ fn retry_event_is_safely_replayable(event: &SiteReplicationRetryEvent) -> bool {
     )
 }
 
-pub(crate) fn retry_error_indicates_peer_unreachable(error: &str) -> bool {
+pub fn retry_error_indicates_peer_unreachable(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     let Some((_, request)) = error.split_once("peer request to ") else {
         return false;
@@ -352,7 +348,7 @@ pub(crate) fn retry_error_indicates_peer_unreachable(error: &str) -> bool {
     failure.starts_with("(connect):") || failure.starts_with("(dns resolution):") || failure.starts_with("(tls handshake):")
 }
 
-pub(crate) fn retry_stats_for_state(state: &SiteReplicationState) -> Option<SRRetryStats> {
+pub fn retry_stats_for_state(state: &SiteReplicationState) -> Option<SRRetryStats> {
     if state.retry_queue.is_empty() {
         return None;
     }
@@ -370,15 +366,17 @@ pub(crate) fn retry_stats_for_state(state: &SiteReplicationState) -> Option<SRRe
     })
 }
 
-pub(crate) fn enqueue_site_replication_retry_event<'a>(
+pub fn enqueue_site_replication_retry_event<'a>(
+    host: &'static dyn SiteReplicationHost,
     peer: &'a PeerInfo,
     path: &'a str,
     error: &'a S3Error,
 ) -> BoxFuture<'a, ()> {
-    enqueue_site_replication_retry_event_for_generation(peer, path, error, None)
+    enqueue_site_replication_retry_event_for_generation(host, peer, path, error, None)
 }
 
-pub(crate) fn enqueue_site_replication_retry_event_for_generation<'a>(
+pub fn enqueue_site_replication_retry_event_for_generation<'a>(
+    host: &'static dyn SiteReplicationHost,
     peer: &'a PeerInfo,
     path: &'a str,
     error: &'a S3Error,
@@ -388,7 +386,7 @@ pub(crate) fn enqueue_site_replication_retry_event_for_generation<'a>(
         let peer_owned = peer.clone();
         let path_owned = path.to_string();
         let error_text = error.to_string();
-        let result = update_site_replication_state(move |state| {
+        let result = update_site_replication_state(host, move |state| {
             // A peer that left the state can never drain its entries again
             // (remove_sites already pruned them); recording a late failure for it
             // would only pollute retry_stats until the queue cap evicts it.
@@ -417,11 +415,7 @@ pub(crate) fn enqueue_site_replication_retry_event_for_generation<'a>(
 /// will not carry this scheduling: the marker records a deletion that a
 /// snapshot cannot replay, and only a repair settles it, so clearing it to make
 /// the entry drainable again would drop that liability.
-pub(crate) fn record_iam_snapshot_retries(
-    state: &mut SiteReplicationState,
-    local_peer: &PeerInfo,
-    reason: &str,
-) -> S3Result<usize> {
+pub fn record_iam_snapshot_retries(state: &mut SiteReplicationState, local_peer: &PeerInfo, reason: &str) -> S3Result<usize> {
     let peers = state
         .peers
         .values()
@@ -446,16 +440,19 @@ pub(crate) fn record_iam_snapshot_retries(
 
 /// Schedule one collapsed full-IAM snapshot per remote peer after a bulk
 /// local mutation such as `import-iam`.
-pub(crate) fn enqueue_site_replication_iam_snapshot(reason: &str) -> BoxFuture<'_, S3Result<()>> {
+pub fn enqueue_site_replication_iam_snapshot<'a>(
+    host: &'static dyn SiteReplicationHost,
+    reason: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
-        let state = load_site_replication_state().await?;
+        let state = load_site_replication_state(host).await?;
         if !state.enabled() {
             return Ok(());
         }
-        let local_peer = current_local_runtime_peer(&state);
+        let local_peer = current_local_runtime_peer(host, &state);
         let reason = reason.to_string();
         let escalated =
-            update_site_replication_state(move |state| record_iam_snapshot_retries(state, &local_peer, &reason)).await?;
+            update_site_replication_state(host, move |state| record_iam_snapshot_retries(state, &local_peer, &reason)).await?;
         if escalated > 0 {
             warn!(
                 component = LOG_COMPONENT_ADMIN,
@@ -470,28 +467,28 @@ pub(crate) fn enqueue_site_replication_iam_snapshot(reason: &str) -> BoxFuture<'
     })
 }
 
-pub(crate) const SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH: &str = "/rustfs/admin/v3/site-replication/peer/iam-item";
+pub const SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH: &str = "/rustfs/admin/v3/site-replication/peer/iam-item";
 
 /// Per-peer cap on recorded deletion bodies. Beyond it the peer's collapsed
 /// IAM entry degrades to the escalation semantics (an unrecorded deletion may
 /// exist), so the list stays bounded without silently dropping liability.
-pub(crate) const SITE_REPLICATION_IAM_DELETION_REPLAY_LIMIT_PER_PEER: usize = 256;
+pub const SITE_REPLICATION_IAM_DELETION_REPLAY_LIMIT_PER_PEER: usize = 256;
 
 /// One IAM deletion event whose delivery to `peer` failed, kept verbatim so
 /// the retry drain can replay it before the snapshot resend. `entity`
 /// collapses repeated deletions of the same entity into the newest body.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub(crate) struct SiteReplicationIamDeletionReplay {
-    pub(crate) id: String,
-    pub(crate) peer_deployment_id: String,
-    pub(crate) peer_endpoint: String,
-    pub(crate) entity: String,
-    pub(crate) item: Value,
+pub struct SiteReplicationIamDeletionReplay {
+    pub id: String,
+    pub peer_deployment_id: String,
+    pub peer_endpoint: String,
+    pub entity: String,
+    pub item: Value,
     #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
-    pub(crate) recorded_at: Option<OffsetDateTime>,
+    pub recorded_at: Option<OffsetDateTime>,
 }
 
-pub(crate) fn iam_deletion_replay_matches(record: &SiteReplicationIamDeletionReplay, peer: &PeerInfo) -> bool {
+pub fn iam_deletion_replay_matches(record: &SiteReplicationIamDeletionReplay, peer: &PeerInfo) -> bool {
     record.peer_deployment_id == peer.deployment_id || record.peer_endpoint == peer.endpoint
 }
 
@@ -500,7 +497,7 @@ pub(crate) fn iam_deletion_replay_matches(record: &SiteReplicationIamDeletionRep
 /// resend and need no record). Group member removal keys on the removed
 /// member set: two removals from the same group are distinct events, not a
 /// newer revision of one another.
-pub(crate) fn iam_item_deletion_entity(item: &SRIAMItem) -> Option<String> {
+pub fn iam_item_deletion_entity(item: &SRIAMItem) -> Option<String> {
     match item.r#type.as_str() {
         "policy" if item.policy.is_none() => Some(iam_policy_deletion_mark_entity(&item.name)),
         "iam-user" => item
@@ -536,7 +533,7 @@ pub(crate) fn iam_item_deletion_entity(item: &SRIAMItem) -> Option<String> {
 /// gone (backlog#2291); empty for creates and updates. Group member removal
 /// yields one entity per removed member so a stale re-add of that member can
 /// be judged, and a group delete (no members) yields the group itself.
-pub(crate) fn iam_item_deletion_mark_entities(item: &SRIAMItem) -> Vec<String> {
+pub fn iam_item_deletion_mark_entities(item: &SRIAMItem) -> Vec<String> {
     if item.r#type == "group-info" {
         let Some(update) = item
             .group_info
@@ -558,24 +555,24 @@ pub(crate) fn iam_item_deletion_mark_entities(item: &SRIAMItem) -> Vec<String> {
     iam_item_deletion_entity(item).into_iter().collect()
 }
 
-pub(crate) fn iam_policy_deletion_mark_entity(name: &str) -> String {
+pub fn iam_policy_deletion_mark_entity(name: &str) -> String {
     format!("policy:{name}")
 }
 
-pub(crate) fn iam_user_deletion_mark_entity(access_key: &str) -> String {
+pub fn iam_user_deletion_mark_entity(access_key: &str) -> String {
     format!("iam-user:{access_key}")
 }
 
 /// `user_type` is the SR wire integer, as carried by the item on both sides.
-pub(crate) fn iam_policy_mapping_deletion_mark_entity(user_or_group: &str, user_type: i64, is_group: bool) -> String {
+pub fn iam_policy_mapping_deletion_mark_entity(user_or_group: &str, user_type: i64, is_group: bool) -> String {
     format!("policy-mapping:{user_or_group}:{user_type}:{is_group}")
 }
 
-pub(crate) fn iam_group_deletion_mark_entity(group: &str) -> String {
+pub fn iam_group_deletion_mark_entity(group: &str) -> String {
     format!("group:{group}")
 }
 
-pub(crate) fn iam_group_member_deletion_mark_entity(group: &str, member: &str) -> String {
+pub fn iam_group_member_deletion_mark_entity(group: &str, member: &str) -> String {
     format!("group-member:{group}:{member}")
 }
 
@@ -586,21 +583,28 @@ pub(crate) fn iam_group_member_deletion_mark_entity(group: &str, member: &str) -
 /// later items. Called before a local deletion is broadcast and after a
 /// replicated deletion is applied, so both sides out-rank a stale grant that
 /// arrives later.
-pub(crate) fn record_iam_deletion_marks_for_item(item: &SRIAMItem) -> BoxFuture<'_, S3Result<()>> {
+pub fn record_iam_deletion_marks_for_item<'a>(
+    host: &'static dyn SiteReplicationHost,
+    item: &'a SRIAMItem,
+) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
         let entities = iam_item_deletion_mark_entities(item);
         let Some(deleted_at) = item.updated_at.filter(|_| !entities.is_empty()) else {
             return Ok(());
         };
-        commit_iam_deletion_marks(entities, deleted_at).await
+        commit_iam_deletion_marks(host, entities, deleted_at).await
     })
 }
 
 /// [`record_iam_deletion_marks`] under the state transaction; the write is
 /// skipped when no mark moves.
-pub(crate) fn commit_iam_deletion_marks(entities: Vec<String>, deleted_at: OffsetDateTime) -> BoxFuture<'static, S3Result<()>> {
+pub fn commit_iam_deletion_marks(
+    host: &'static dyn SiteReplicationHost,
+    entities: Vec<String>,
+    deleted_at: OffsetDateTime,
+) -> BoxFuture<'static, S3Result<()>> {
     Box::pin(async move {
-        update_site_replication_state_when_changed(move |state| {
+        update_site_replication_state_when_changed(host, move |state| {
             Ok(if record_iam_deletion_marks(state, &entities, deleted_at) {
                 StateCommit::Changed(())
             } else {
@@ -616,7 +620,7 @@ pub(crate) fn commit_iam_deletion_marks(entities: Vec<String>, deleted_at: Offse
 /// live in the same state so the caller commits them in one transaction — a
 /// retry entry can never exist whose deletion body was lost to a separate
 /// failed write.
-pub(crate) fn record_failed_iam_delivery(
+pub fn record_failed_iam_delivery(
     state: &mut SiteReplicationState,
     peer: &PeerInfo,
     item: &SRIAMItem,
@@ -681,7 +685,7 @@ pub(crate) fn record_failed_iam_delivery(
     Ok(())
 }
 
-pub(crate) fn degrade_iam_retry_event_to_escalation(state: &mut SiteReplicationState, peer: &PeerInfo) {
+pub fn degrade_iam_retry_event_to_escalation(state: &mut SiteReplicationState, peer: &PeerInfo) {
     if let Some(event) = state
         .retry_queue
         .iter_mut()
@@ -691,10 +695,7 @@ pub(crate) fn degrade_iam_retry_event_to_escalation(state: &mut SiteReplicationS
     }
 }
 
-pub(crate) fn iam_deletion_replays_for_peer(
-    state: &SiteReplicationState,
-    peer: &PeerInfo,
-) -> Vec<SiteReplicationIamDeletionReplay> {
+pub fn iam_deletion_replays_for_peer(state: &SiteReplicationState, peer: &PeerInfo) -> Vec<SiteReplicationIamDeletionReplay> {
     let mut records: Vec<SiteReplicationIamDeletionReplay> = state
         .iam_deletion_replays
         .iter()
@@ -707,13 +708,14 @@ pub(crate) fn iam_deletion_replays_for_peer(
     records
 }
 
-pub(crate) fn clear_iam_deletion_replays_for_peer(state: &mut SiteReplicationState, peer: &PeerInfo) {
+pub fn clear_iam_deletion_replays_for_peer(state: &mut SiteReplicationState, peer: &PeerInfo) {
     state
         .iam_deletion_replays
         .retain(|record| !iam_deletion_replay_matches(record, peer));
 }
 
-pub(crate) fn record_failed_site_replication_iam_delivery<'a>(
+pub fn record_failed_site_replication_iam_delivery<'a>(
+    host: &'static dyn SiteReplicationHost,
     peer: &'a PeerInfo,
     item: &'a SRIAMItem,
     error: &'a S3Error,
@@ -723,7 +725,7 @@ pub(crate) fn record_failed_site_replication_iam_delivery<'a>(
         let item_owned = item.clone();
         let error_text = error.to_string();
         let deletion_entity = iam_item_deletion_entity(item);
-        let result = update_site_replication_state(move |state| {
+        let result = update_site_replication_state(host, move |state| {
             // A departed peer can never drain its entries again (remove_sites
             // already pruned them) — mirror enqueue_site_replication_retry_event.
             if state.peers.contains_key(&peer_owned.deployment_id) {
@@ -769,7 +771,7 @@ pub(crate) fn record_failed_site_replication_iam_delivery<'a>(
 /// Anything else falls back to the escalation marker, and a failure stamped
 /// after `snapshot_updated_at` keeps the entry drain-eligible untouched.
 /// Returns whether the entry was fully settled.
-pub(crate) fn settle_replayed_iam_retry_events(
+pub fn settle_replayed_iam_retry_events(
     state: &mut SiteReplicationState,
     peer: &PeerInfo,
     observed: &SiteReplicationRetryEvent,
@@ -808,7 +810,8 @@ pub(crate) fn settle_replayed_iam_retry_events(
     false
 }
 
-pub(crate) fn settle_replayed_site_replication_iam_retry_event<'a>(
+pub fn settle_replayed_site_replication_iam_retry_event<'a>(
+    host: &'static dyn SiteReplicationHost,
     peer: &'a PeerInfo,
     observed: &'a SiteReplicationRetryEvent,
     replayed_record_ids: Vec<String>,
@@ -816,7 +819,7 @@ pub(crate) fn settle_replayed_site_replication_iam_retry_event<'a>(
     Box::pin(async move {
         let peer_owned = peer.clone();
         let observed_owned = observed.clone();
-        let result = update_site_replication_state(move |state| {
+        let result = update_site_replication_state(host, move |state| {
             Ok(settle_replayed_iam_retry_events(
                 state,
                 &peer_owned,
@@ -858,11 +861,15 @@ pub(crate) fn settle_replayed_site_replication_iam_retry_event<'a>(
 /// Drop a deletion record whose body no longer deserializes (it can never be
 /// replayed) and degrade the peer's entry to escalation so the liability
 /// stays operator-visible instead of silently settling.
-pub(crate) fn drop_corrupt_iam_deletion_replay<'a>(peer: &'a PeerInfo, record_id: &'a str) -> BoxFuture<'a, ()> {
+pub fn drop_corrupt_iam_deletion_replay<'a>(
+    host: &'static dyn SiteReplicationHost,
+    peer: &'a PeerInfo,
+    record_id: &'a str,
+) -> BoxFuture<'a, ()> {
     Box::pin(async move {
         let peer_owned = peer.clone();
         let record_id_owned = record_id.to_string();
-        let result = update_site_replication_state(move |state| {
+        let result = update_site_replication_state(host, move |state| {
             state.iam_deletion_replays.retain(|record| record.id != record_id_owned);
             degrade_iam_retry_event_to_escalation(state, &peer_owned);
             Ok(())
@@ -884,7 +891,7 @@ pub(crate) fn drop_corrupt_iam_deletion_replay<'a>(peer: &'a PeerInfo, record_id
     })
 }
 
-pub(crate) fn retry_bucket_operation(path: &str) -> Option<String> {
+pub fn retry_bucket_operation(path: &str) -> Option<String> {
     let (base_path, query) = path.split_once('?')?;
     if base_path != SITE_REPLICATION_PEER_BUCKET_OPS_PATH {
         return None;
@@ -893,7 +900,7 @@ pub(crate) fn retry_bucket_operation(path: &str) -> Option<String> {
     form_urlencoded::parse(query.as_bytes()).find_map(|(key, value)| (key == "operation").then(|| value.into_owned()))
 }
 
-pub(crate) fn retry_event_replayed_by_bootstrap(event: &SiteReplicationRetryEvent) -> bool {
+pub fn retry_event_replayed_by_bootstrap(event: &SiteReplicationRetryEvent) -> bool {
     matches!(
         retry_bucket_operation(&event.path).as_deref(),
         Some(SITE_REPLICATION_BUCKET_OP_MAKE_WITH_VERSIONING | SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION)
@@ -901,29 +908,29 @@ pub(crate) fn retry_event_replayed_by_bootstrap(event: &SiteReplicationRetryEven
 }
 
 /// Exponential backoff base for the background retry drain, aligned with the
-/// reconcile cadence (`site_replication_reconcile::RECONCILE_INTERVAL`).
-pub(crate) const SITE_REPLICATION_RETRY_DRAIN_BASE_BACKOFF_SECS: i64 = 600;
+/// reconcile cadence (`RECONCILE_INTERVAL`).
+pub const SITE_REPLICATION_RETRY_DRAIN_BASE_BACKOFF_SECS: i64 = 600;
 
 /// Backoff ceiling for *replay attempts*: a permanently failed peer still
 /// gets a full replay daily. Reachability is separately probed every tick
 /// ([`promote_reachable_deferred_retry_events`]), so a peer that recovers
 /// converges at the next tick instead of waiting out this ceiling.
-pub(crate) const SITE_REPLICATION_RETRY_DRAIN_MAX_BACKOFF_SECS: i64 = 86_400;
+pub const SITE_REPLICATION_RETRY_DRAIN_MAX_BACKOFF_SECS: i64 = 86_400;
 
 /// Bound a background drain round to one complete bucket bootstrap chain:
 /// make, at most nine metadata records, then replication configuration.
 /// Larger snapshots and topology edits remain queued for operator repair.
-pub(crate) const SITE_REPLICATION_RETRY_DRAIN_MAX_REQUESTS_PER_PEER: usize = 11;
+pub const SITE_REPLICATION_RETRY_DRAIN_MAX_REQUESTS_PER_PEER: usize = 11;
 
 /// Bound sockets for every retry pass. The lightweight pass also admits at
 /// most this many peer request chains per round, bounding its lock hold time.
-pub(crate) const SITE_REPLICATION_RETRY_DRAIN_PEER_CONCURRENCY: usize = 4;
+pub const SITE_REPLICATION_RETRY_DRAIN_PEER_CONCURRENCY: usize = 4;
 
 /// Rotate the bounded lightweight window instead of always admitting the
 /// lexicographically first peers. Advancing by one full window per scheduler
 /// round gives every queued peer a turn within `ceil(peer_count / limit)`
 /// rounds, even when earlier peers each have a large bucket backlog.
-pub(crate) fn lightweight_retry_peer_rotation(peer_count: usize, round: i64) -> usize {
+pub fn lightweight_retry_peer_rotation(peer_count: usize, round: i64) -> usize {
     if peer_count == 0 {
         return 0;
     }
@@ -935,7 +942,7 @@ pub(crate) fn lightweight_retry_peer_rotation(peer_count: usize, round: i64) -> 
 /// lightweight 30-second scheduler admits only bounded bucket-op chains;
 /// snapshot and topology-wide work remains operator territory.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RetryDrainAction {
+pub enum RetryDrainAction {
     /// Constant-path IAM item deliveries collapse into one queue entry per
     /// peer and their bodies are not persisted; the only faithful replay is
     /// the current IAM snapshot from the bootstrap plan.
@@ -950,18 +957,18 @@ pub(crate) enum RetryDrainAction {
     PeerEdit,
 }
 
-pub(crate) fn is_lightweight_retry_drain_action(action: &RetryDrainAction) -> bool {
+pub fn is_lightweight_retry_drain_action(action: &RetryDrainAction) -> bool {
     matches!(action, RetryDrainAction::BucketOpReplay { .. })
 }
 
 #[derive(Clone)]
-pub(crate) enum RetrySnapshot {
+pub enum RetrySnapshot {
     Iam(Vec<SRIAMItem>),
     BucketMetadata(Vec<SRBucketMeta>),
 }
 
 impl RetrySnapshot {
-    pub(crate) fn from_plan(action: &RetryDrainAction, plan: &SiteReplicationBootstrapPlan) -> Option<Self> {
+    pub fn from_plan(action: &RetryDrainAction, plan: &SiteReplicationBootstrapPlan) -> Option<Self> {
         match action {
             RetryDrainAction::IamSnapshot => Some(Self::Iam(plan.iam_items.clone())),
             RetryDrainAction::BucketMetadataSnapshot => Some(Self::BucketMetadata(plan.bucket_items.clone())),
@@ -969,7 +976,7 @@ impl RetrySnapshot {
         }
     }
 
-    pub(crate) fn fingerprint(&self) -> S3Result<Vec<Vec<u8>>> {
+    pub fn fingerprint(&self) -> S3Result<Vec<Vec<u8>>> {
         let mut payloads = match self {
             Self::Iam(items) => items.iter().map(canonical_json_vec).collect::<Result<Vec<_>, _>>(),
             Self::BucketMetadata(items) => items.iter().map(canonical_json_vec).collect::<Result<Vec<_>, _>>(),
@@ -979,7 +986,7 @@ impl RetrySnapshot {
         Ok(payloads)
     }
 
-    pub(crate) fn replay_after_change(previous: &Self, fresh: &Self, observed_at: OffsetDateTime) -> Self {
+    pub fn replay_after_change(previous: &Self, fresh: &Self, observed_at: OffsetDateTime) -> Self {
         match (previous, fresh) {
             (Self::Iam(previous), Self::Iam(fresh)) => {
                 let fresh_keys: HashSet<IamSnapshotKey> = fresh.iter().filter_map(iam_snapshot_key).collect();
@@ -1008,8 +1015,9 @@ impl RetrySnapshot {
         }
     }
 
-    pub(crate) fn send<'a>(
+    pub fn send<'a>(
         &'a self,
+        host: &'static dyn SiteReplicationHost,
         peer: &'a PeerInfo,
         transport: &'a PeerTransport,
         access_key: &'a str,
@@ -1020,6 +1028,7 @@ impl RetrySnapshot {
                 Self::Iam(items) => {
                     for item in items {
                         if !send_retry_task_if_peer_current(
+                            host,
                             peer,
                             &SiteReplicationRepairTask::Iam(item),
                             transport,
@@ -1035,6 +1044,7 @@ impl RetrySnapshot {
                 Self::BucketMetadata(items) => {
                     for item in items {
                         if !send_retry_task_if_peer_current(
+                            host,
                             peer,
                             &SiteReplicationRepairTask::BucketMetadata(item),
                             transport,
@@ -1053,7 +1063,8 @@ impl RetrySnapshot {
     }
 }
 
-pub(crate) fn send_retry_task_if_peer_current<'a>(
+pub fn send_retry_task_if_peer_current<'a>(
+    host: &'static dyn SiteReplicationHost,
     peer: &'a PeerInfo,
     task: &'a SiteReplicationRepairTask<'a>,
     transport: &'a PeerTransport,
@@ -1067,11 +1078,12 @@ pub(crate) fn send_retry_task_if_peer_current<'a>(
             SiteReplicationRepairTask::BucketMake(_) | SiteReplicationRepairTask::Replication(_) => Ok(serde_json::json!({})),
         }
         .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize retry task failed: {err}")))?;
-        send_retry_request_if_peer_current(peer, transport, task.path(), access_key, secret_key, body).await
+        send_retry_request_if_peer_current(host, peer, transport, task.path(), access_key, secret_key, body).await
     })
 }
 
-pub(crate) fn send_retry_request_if_peer_current<'a>(
+pub fn send_retry_request_if_peer_current<'a>(
+    host: &'static dyn SiteReplicationHost,
     peer: &'a PeerInfo,
     transport: &'a PeerTransport,
     path: &'a str,
@@ -1085,7 +1097,7 @@ pub(crate) fn send_retry_request_if_peer_current<'a>(
         let path = path.to_string();
         let access_key = access_key.to_string();
         let secret_key = secret_key.to_string();
-        with_site_replication_state_read_lock(move |state| async move {
+        with_site_replication_state_read_lock(host, move |state| async move {
             let current = state
                 .peers
                 .get(&peer.deployment_id)
@@ -1093,7 +1105,7 @@ pub(crate) fn send_retry_request_if_peer_current<'a>(
             if !current {
                 return Ok(false);
             }
-            PeerAdminRequest::put(&transport.connection, &path, &access_key)
+            PeerAdminRequest::put(host, &transport.connection, &path, &access_key)
                 .with_client(&transport.client)
                 .send(&secret_key, &body)
                 .await?;
@@ -1104,6 +1116,7 @@ pub(crate) fn send_retry_request_if_peer_current<'a>(
 }
 
 fn send_peer_edit_retry_if_peer_current<'a>(
+    host: &'static dyn SiteReplicationHost,
     peer: &'a PeerInfo,
     transport: &'a PeerTransport,
     path: &'a str,
@@ -1113,7 +1126,7 @@ fn send_peer_edit_retry_if_peer_current<'a>(
 ) -> BoxFuture<'a, S3Result<bool>> {
     Box::pin(async move {
         let peer_owned = peer.clone();
-        let current = with_site_replication_state_read_lock(move |state| async move {
+        let current = with_site_replication_state_read_lock(host, move |state| async move {
             Ok(state
                 .peers
                 .get(&peer_owned.deployment_id)
@@ -1128,7 +1141,7 @@ fn send_peer_edit_retry_if_peer_current<'a>(
         // and B -> A retries from waiting on each other's write lock. The edit
         // generation carried by `path` fences a delivery overtaken by a newer
         // topology commit after this check.
-        PeerAdminRequest::put(&transport.connection, path, access_key)
+        PeerAdminRequest::put(host, &transport.connection, path, access_key)
             .with_client(&transport.client)
             .send(secret_key, &body)
             .await?;
@@ -1137,7 +1150,7 @@ fn send_peer_edit_retry_if_peer_current<'a>(
 }
 
 #[derive(Hash, PartialEq, Eq)]
-pub(crate) enum IamSnapshotKey {
+pub enum IamSnapshotKey {
     Policy(String),
     User(String),
     Group(String),
@@ -1145,7 +1158,7 @@ pub(crate) enum IamSnapshotKey {
     ServiceAccount(String),
 }
 
-pub(crate) fn iam_snapshot_key(item: &SRIAMItem) -> Option<IamSnapshotKey> {
+pub fn iam_snapshot_key(item: &SRIAMItem) -> Option<IamSnapshotKey> {
     match item.r#type.as_str() {
         "policy" => Some(IamSnapshotKey::Policy(item.name.clone())),
         "iam-user" => item
@@ -1170,7 +1183,7 @@ pub(crate) fn iam_snapshot_key(item: &SRIAMItem) -> Option<IamSnapshotKey> {
     }
 }
 
-pub(crate) fn iam_snapshot_tombstones(item: &SRIAMItem, observed_at: OffsetDateTime) -> Vec<SRIAMItem> {
+pub fn iam_snapshot_tombstones(item: &SRIAMItem, observed_at: OffsetDateTime) -> Vec<SRIAMItem> {
     let mut tombstone = item.clone();
     tombstone.updated_at = Some(observed_at);
     match item.r#type.as_str() {
@@ -1223,7 +1236,7 @@ pub(crate) fn iam_snapshot_tombstones(item: &SRIAMItem, observed_at: OffsetDateT
     vec![tombstone]
 }
 
-pub(crate) fn bucket_metadata_snapshot_tombstone(item: &SRBucketMeta, observed_at: OffsetDateTime) -> SRBucketMeta {
+pub fn bucket_metadata_snapshot_tombstone(item: &SRBucketMeta, observed_at: OffsetDateTime) -> SRBucketMeta {
     SRBucketMeta {
         r#type: item.r#type.clone(),
         bucket: item.bucket.clone(),
@@ -1235,9 +1248,9 @@ pub(crate) fn bucket_metadata_snapshot_tombstone(item: &SRBucketMeta, observed_a
     }
 }
 
-pub(crate) const SITE_REPLICATION_RETRY_SNAPSHOT_STABILITY_ATTEMPTS: usize = 3;
+pub const SITE_REPLICATION_RETRY_SNAPSHOT_STABILITY_ATTEMPTS: usize = 3;
 
-pub(crate) fn classify_site_replication_retry_event(event: &SiteReplicationRetryEvent) -> Option<RetryDrainAction> {
+pub fn classify_site_replication_retry_event(event: &SiteReplicationRetryEvent) -> Option<RetryDrainAction> {
     let snapshot_action = match event.path.as_str() {
         SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH => Some(RetryDrainAction::IamSnapshot),
         SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH => Some(RetryDrainAction::BucketMetadataSnapshot),
@@ -1281,13 +1294,13 @@ pub(crate) fn classify_site_replication_retry_event(event: &SiteReplicationRetry
     }
 }
 
-pub(crate) fn retry_bucket_name(path: &str) -> Option<String> {
+pub fn retry_bucket_name(path: &str) -> Option<String> {
     let (_, query) = path.split_once('?')?;
     form_urlencoded::parse(query.as_bytes())
         .find_map(|(key, value)| (key == "bucket" && !value.is_empty()).then(|| value.into_owned()))
 }
 
-pub(crate) fn bucket_op_retry_replay_tasks<'a>(
+pub fn bucket_op_retry_replay_tasks<'a>(
     plan: &'a SiteReplicationBootstrapPlan,
     operation: &str,
     bucket: &str,
@@ -1338,7 +1351,7 @@ pub(crate) fn bucket_op_retry_replay_tasks<'a>(
     }
 }
 
-pub(crate) fn retry_drain_request_count(action: &RetryDrainAction, plan: Option<&SiteReplicationBootstrapPlan>) -> usize {
+pub fn retry_drain_request_count(action: &RetryDrainAction, plan: Option<&SiteReplicationBootstrapPlan>) -> usize {
     match action {
         RetryDrainAction::BucketOpReplay { operation, bucket } => plan
             .and_then(|plan| bucket_op_retry_replay_tasks(plan, operation, bucket).ok())
@@ -1352,13 +1365,13 @@ pub(crate) fn retry_drain_request_count(action: &RetryDrainAction, plan: Option<
 /// failed deletion, so remote absence remains operator-visible. Collapsed
 /// failures use an internal queue path so ordinary successes and older nodes
 /// cannot settle an unrelated entity's liability.
-pub(crate) const SITE_REPLICATION_RETRY_SNAPSHOT_REPLAYED_MARKER: &str = "snapshot replayed; a failed deletion cannot be replayed from a snapshot — run site replication repair or re-deliver to settle";
+pub const SITE_REPLICATION_RETRY_SNAPSHOT_REPLAYED_MARKER: &str = "snapshot replayed; a failed deletion cannot be replayed from a snapshot — run site replication repair or re-deliver to settle";
 
 /// Escalate a collapsed retry event after its snapshot resend succeeded,
 /// unless a newer failure was recorded after `snapshot_updated_at` (that
 /// failure belongs to a newer local commit the snapshot did not contain and
 /// must keep the entry drain-eligible).
-pub(crate) fn escalate_site_replication_retry_events_up_to(
+pub fn escalate_site_replication_retry_events_up_to(
     queue: &mut Vec<SiteReplicationRetryEvent>,
     peer: &PeerInfo,
     path: &str,
@@ -1406,7 +1419,8 @@ pub(crate) fn escalate_site_replication_retry_events_up_to(
     1
 }
 
-pub(crate) fn escalate_site_replication_retry_event_up_to<'a>(
+pub fn escalate_site_replication_retry_event_up_to<'a>(
+    host: &'static dyn SiteReplicationHost,
     peer: &'a PeerInfo,
     path: &'a str,
     snapshot_updated_at: Option<OffsetDateTime>,
@@ -1414,7 +1428,7 @@ pub(crate) fn escalate_site_replication_retry_event_up_to<'a>(
     Box::pin(async move {
         let peer_owned = peer.clone();
         let path_owned = path.to_string();
-        let result = update_site_replication_state(move |state| {
+        let result = update_site_replication_state(host, move |state| {
             escalate_site_replication_retry_events_up_to(&mut state.retry_queue, &peer_owned, &path_owned, snapshot_updated_at);
             Ok(())
         })
@@ -1436,7 +1450,7 @@ pub(crate) fn escalate_site_replication_retry_event_up_to<'a>(
 }
 
 /// Whether the drain may attempt this event now.
-pub(crate) fn site_replication_retry_backoff_elapsed(event: &SiteReplicationRetryEvent, now: OffsetDateTime) -> bool {
+pub fn site_replication_retry_backoff_elapsed(event: &SiteReplicationRetryEvent, now: OffsetDateTime) -> bool {
     let Some(updated_at) = event.updated_at else {
         return true;
     };
@@ -1453,8 +1467,12 @@ pub(crate) fn site_replication_retry_backoff_elapsed(event: &SiteReplicationRetr
 /// extra interval for every δ > 0 — a first replay landed at T+1200 rather
 /// than T+600 (backlog#2367 A-1). Evaluating at the midpoint bounds the slip
 /// to half an interval either way; timestamps written back stay real time.
-pub(crate) fn heavyweight_retry_drain_horizon(now: OffsetDateTime) -> OffsetDateTime {
-    let half_interval = crate::site_replication_reconcile::RECONCILE_INTERVAL / 2;
+pub fn heavyweight_retry_drain_horizon(now: OffsetDateTime) -> OffsetDateTime {
+    heavyweight_retry_drain_horizon_for(now, RECONCILE_INTERVAL)
+}
+
+pub fn heavyweight_retry_drain_horizon_for(now: OffsetDateTime, reconcile_interval: Duration) -> OffsetDateTime {
+    let half_interval = reconcile_interval / 2;
     now + time::Duration::seconds(i64::try_from(half_interval.as_secs()).unwrap_or(i64::MAX))
 }
 
@@ -1463,7 +1481,7 @@ pub(crate) fn heavyweight_retry_drain_horizon(now: OffsetDateTime) -> OffsetDate
 /// the heavyweight tick then replays, so an IAM or bucket-metadata snapshot
 /// owed to a peer that came back is resent at the next tick instead of
 /// after its own backoff has fully elapsed (backlog#2367 A-1).
-pub(crate) fn lightweight_retry_drain_partition(
+pub fn lightweight_retry_drain_partition(
     state: &SiteReplicationState,
     now: OffsetDateTime,
 ) -> (Vec<SiteReplicationRetryEvent>, Vec<SiteReplicationRetryEvent>) {
@@ -1475,7 +1493,7 @@ pub(crate) fn lightweight_retry_drain_partition(
 }
 
 /// The subset of the retry queue the background drain is allowed to touch.
-pub(crate) fn actionable_site_replication_retry_events(
+pub fn actionable_site_replication_retry_events(
     state: &SiteReplicationState,
     now: OffsetDateTime,
 ) -> Vec<SiteReplicationRetryEvent> {
@@ -1497,7 +1515,7 @@ pub(crate) fn actionable_site_replication_retry_events(
 /// the normal replay backoff elapses; request timeouts and application
 /// failures still wait at least one base interval so a reachable peer that
 /// keeps rejecting a replay is not hammered faster than before.
-pub(crate) fn deferred_site_replication_retry_events(
+pub fn deferred_site_replication_retry_events(
     state: &SiteReplicationState,
     now: OffsetDateTime,
 ) -> Vec<SiteReplicationRetryEvent> {
@@ -1526,17 +1544,19 @@ pub(crate) fn deferred_site_replication_retry_events(
 /// Peer link-check upload drain: a bodiless-in-spirit POST every peer accepts
 /// with the replication service account, discarding the payload. The cheapest
 /// authenticated proof that the peer is reachable again.
-pub(crate) const SITE_REPLICATION_PEER_DEVNULL_PATH: &str = "/rustfs/admin/v3/site-replication/devnull";
+pub const SITE_REPLICATION_PEER_DEVNULL_PATH: &str = "/rustfs/admin/v3/site-replication/devnull";
 
-pub(crate) fn probe_site_replication_peer_reachable<'a>(
+pub fn probe_site_replication_peer_reachable<'a>(
+    host: &'static dyn SiteReplicationHost,
     runtime: &'a SiteReplicationRuntime,
     peer: &'a PeerInfo,
 ) -> BoxFuture<'a, bool> {
     Box::pin(async move {
-        let Ok(transport) = PeerTransport::for_runtime_peer(peer).await else {
+        let Ok(transport) = PeerTransport::for_runtime_peer(host, peer).await else {
             return false;
         };
         PeerAdminRequest::post(
+            host,
             &transport.connection,
             SITE_REPLICATION_PEER_DEVNULL_PATH,
             &runtime.state.service_account_access_key,
@@ -1552,10 +1572,7 @@ pub(crate) fn probe_site_replication_peer_reachable<'a>(
 /// every peer that answers. A probe failure advances nothing: retry counts
 /// only move on real delivery attempts, so the per-event backoff is intact
 /// when the peer is genuinely down.
-pub(crate) fn mark_reachable_deferred_retry_events(
-    state: &mut SiteReplicationState,
-    recovered: &[SiteReplicationRetryEvent],
-) -> usize {
+pub fn mark_reachable_deferred_retry_events(state: &mut SiteReplicationState, recovered: &[SiteReplicationRetryEvent]) -> usize {
     let mut promoted = 0;
     for recovered in recovered {
         if let Some(current) = state.retry_queue.iter_mut().find(|current| {
@@ -1572,7 +1589,8 @@ pub(crate) fn mark_reachable_deferred_retry_events(
     promoted
 }
 
-pub(crate) fn promote_reachable_deferred_retry_events<'a>(
+pub fn promote_reachable_deferred_retry_events<'a>(
+    host: &'static dyn SiteReplicationHost,
     runtime: &'a SiteReplicationRuntime,
     actionable: &'a [SiteReplicationRetryEvent],
     deferred: Vec<SiteReplicationRetryEvent>,
@@ -1599,7 +1617,7 @@ pub(crate) fn promote_reachable_deferred_retry_events<'a>(
                 return None;
             }
             Some(async move {
-                let reachable = probe_site_replication_peer_reachable(runtime, peer).await;
+                let reachable = probe_site_replication_peer_reachable(host, runtime, peer).await;
                 (deployment_id, peer.endpoint.clone(), events, reachable)
             })
         });
@@ -1626,7 +1644,7 @@ pub(crate) fn promote_reachable_deferred_retry_events<'a>(
         if recovered.is_empty() {
             return Ok(());
         }
-        update_site_replication_state_when_changed(move |state| {
+        update_site_replication_state_when_changed(host, move |state| {
             let promoted = mark_reachable_deferred_retry_events(state, &recovered);
             Ok(if promoted == 0 {
                 StateCommit::Unchanged(())
@@ -1641,7 +1659,7 @@ pub(crate) fn promote_reachable_deferred_retry_events<'a>(
 /// Operator-visible per-tick alert for retry entries that no longer converge
 /// on their own: `failed` deliveries deep in backoff and snapshot-escalated
 /// markers awaiting a repair. Healthy pending entries stay silent.
-pub(crate) fn log_site_replication_retry_liabilities(state: &SiteReplicationState) {
+pub fn log_site_replication_retry_liabilities(state: &SiteReplicationState) {
     let escalated = state
         .retry_queue
         .iter()
@@ -1677,20 +1695,9 @@ pub(crate) fn log_site_replication_retry_liabilities(state: &SiteReplicationStat
 }
 
 /// Background consumer for the retry queue, run from the reconcile tick.
-///
-/// Scope: this settles "delivered once and failed" entries whose replay is
-/// faithful (bucket ops, peer edits). Collapsed iam-item entries replay the
-/// recorded deletion bodies and then the snapshot, which together cover every
-/// failure the hook recorded, so a fully-recorded entry settles; an entry
-/// with an unrecorded deletion (legacy rows, record overflow) is *escalated*
-/// instead — remote absence stays unproven until a later delivery or a
-/// manual repair. Collapsed bucket-meta entries keep the escalate-only
-/// semantics. A hook that never fired (crash between the local commit and
-/// the send) leaves no entry at all, so the drain is not a full cross-site
-/// diff-heal; manual repair remains the authoritative catch-all.
-pub(crate) fn drain_site_replication_retry_queue() -> BoxFuture<'static, ()> {
+pub fn drain_site_replication_retry_queue(host: &'static dyn SiteReplicationHost) -> BoxFuture<'static, ()> {
     Box::pin(async move {
-        if let Err(err) = drain_site_replication_retry_queue_inner().await {
+        if let Err(err) = drain_site_replication_retry_queue_inner(host).await {
             warn!(
                 event = EVENT_ADMIN_SITE_REPLICATION_STATE,
                 component = LOG_COMPONENT_ADMIN,
@@ -1706,9 +1713,9 @@ pub(crate) fn drain_site_replication_retry_queue() -> BoxFuture<'static, ()> {
 /// Fast outage-recovery pass used by the 30-second scheduler. It limits work
 /// to one bounded bucket-op chain per peer, builds no site-wide snapshot, and
 /// runs reachability probes concurrently with replay for other peers.
-pub(crate) fn drain_site_replication_retry_queue_lightweight() -> BoxFuture<'static, ()> {
+pub fn drain_site_replication_retry_queue_lightweight(host: &'static dyn SiteReplicationHost) -> BoxFuture<'static, ()> {
     Box::pin(async move {
-        if let Err(err) = drain_site_replication_retry_queue_lightweight_inner().await {
+        if let Err(err) = drain_site_replication_retry_queue_lightweight_inner(host).await {
             warn!(
                 event = EVENT_ADMIN_SITE_REPLICATION_STATE,
                 component = LOG_COMPONENT_ADMIN,
@@ -1721,9 +1728,18 @@ pub(crate) fn drain_site_replication_retry_queue_lightweight() -> BoxFuture<'sta
     })
 }
 
-fn drain_site_replication_retry_queue_lightweight_inner() -> BoxFuture<'static, S3Result<()>> {
+fn map_drain_lock_error(err: ConfigLockError) -> S3Error {
+    match err {
+        ConfigLockError::NotInit => S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()),
+        ConfigLockError::Storage { s3_error, .. } => s3_error,
+    }
+}
+
+fn drain_site_replication_retry_queue_lightweight_inner(
+    host: &'static dyn SiteReplicationHost,
+) -> BoxFuture<'static, S3Result<()>> {
     Box::pin(async move {
-        let Some(runtime) = runtime_site_replication_targets().await? else {
+        let Some(runtime) = runtime_site_replication_targets(host).await? else {
             return Ok(());
         };
         log_site_replication_retry_liabilities(&runtime.state);
@@ -1738,58 +1754,60 @@ fn drain_site_replication_retry_queue_lightweight_inner() -> BoxFuture<'static, 
         if actionable.is_empty() && deferred.is_empty() {
             return Ok(());
         }
-        let Some(store) = current_object_store_handle() else {
+        if !host.is_storage_ready() {
             return Ok(());
-        };
+        }
 
         // Probes are read-only and can consume the full request timeout. Keep
         // them outside repair coordination; promotion is fenced by event id and
         // timestamp, and the locked reload below decides what may actually send.
-        promote_reachable_deferred_retry_events(&runtime, &actionable, deferred).await?;
+        promote_reachable_deferred_retry_events(host, &runtime, &actionable, deferred).await?;
 
-        with_config_object_write_lock(
-            store,
-            SITE_REPLICATION_REPAIR_EXECUTION_LOCK_PATH.to_string(),
-            move |_write_guard| async move {
-                let Some(runtime) = runtime_site_replication_targets().await? else {
-                    return Ok(());
+        let op: ConfigWriteLockOp = Box::new(move |_write_tx| {
+            async move {
+                let Some(runtime) = runtime_site_replication_targets(host).await? else {
+                    return Ok(Box::new(()) as BoxedAny);
                 };
                 if runtime.state.pending_endpoint_refresh.is_some()
                     || runtime.state.removal_pending()
                     || runtime.state.pending_rotation.is_some()
                 {
-                    return Ok(());
+                    return Ok(Box::new(()) as BoxedAny);
                 }
                 let now = OffsetDateTime::now_utc();
                 let (actionable, _) = lightweight_retry_drain_partition(&runtime.state, now);
                 if actionable.is_empty() {
-                    return Ok(());
+                    return Ok(Box::new(()) as BoxedAny);
                 }
-                drain_site_replication_retry_queue_lightweight_locked(Arc::new(runtime), actionable, now).await
-            },
-        )
-        .await
-        .map_err(ApiError::from)?
+                drain_site_replication_retry_queue_lightweight_locked(host, Arc::new(runtime), actionable, now).await?;
+                Ok(Box::new(()) as BoxedAny)
+            }
+            .boxed()
+        });
+        host.with_config_write_lock(SITE_REPLICATION_REPAIR_EXECUTION_LOCK_PATH.to_string(), op)
+            .await
+            .map_err(map_drain_lock_error)??;
+        Ok(())
     })
 }
 
-pub(crate) fn drain_site_replication_retry_queue_inner() -> BoxFuture<'static, S3Result<()>> {
+pub fn drain_site_replication_retry_queue_inner(host: &'static dyn SiteReplicationHost) -> BoxFuture<'static, S3Result<()>> {
     Box::pin(async move {
-        let Some(runtime) = runtime_site_replication_targets().await? else {
+        let Some(runtime) = runtime_site_replication_targets(host).await? else {
             return Ok(());
         };
         // The alert must fire even when nothing is drainable this tick —
         // escalated markers are exactly the entries the drain skips.
         log_site_replication_retry_liabilities(&runtime.state);
-        let horizon = heavyweight_retry_drain_horizon(OffsetDateTime::now_utc());
+        let horizon = heavyweight_retry_drain_horizon_for(OffsetDateTime::now_utc(), host.reconcile_interval());
         let actionable = actionable_site_replication_retry_events(&runtime.state, horizon);
         let deferred = deferred_site_replication_retry_events(&runtime.state, horizon);
         if actionable.is_empty() && deferred.is_empty() {
             return Ok(());
         }
-        let Some(store) = current_object_store_handle() else {
+        if !host.is_storage_ready() {
             return Ok(());
-        };
+        }
         if runtime.state.pending_endpoint_refresh.is_some()
             || runtime.state.removal_pending()
             || runtime.state.pending_rotation.is_some()
@@ -1803,48 +1821,42 @@ pub(crate) fn drain_site_replication_retry_queue_inner() -> BoxFuture<'static, S
         // Persist successful recovery probes without monopolizing repair
         // coordination. The locked reload below observes those promotions and
         // replays them in this same round.
-        promote_reachable_deferred_retry_events(&runtime, &actionable, deferred).await?;
+        promote_reachable_deferred_retry_events(host, &runtime, &actionable, deferred).await?;
 
-        // Serialize against operator repair execution. Peer membership is
-        // re-checked from a distributed state snapshot immediately before each
-        // network request, so the caller need not hold the lifecycle guard while
-        // a large snapshot is replayed. This does NOT close the
-        // dry-run -> execute window (dry-run takes no lock): a drain settling a
-        // replayable bucket-op entry in that window changes the preflight token
-        // and execute fails safe with "preflight is stale" — the operator
-        // re-runs the dry-run. The lock elects one server to replay the queue;
-        // after acquiring it, reload state so a settled event or deleted bucket
-        // cannot be replayed from this admission snapshot.
-        with_config_object_write_lock(
-            store,
-            SITE_REPLICATION_REPAIR_EXECUTION_LOCK_PATH.to_string(),
-            move |_write_guard| async move {
+        // Serialize against operator repair execution.
+        let op: ConfigWriteLockOp = Box::new(move |_write_tx| {
+            async move {
                 // Runtime and queue snapshots captured before this distributed lock
                 // are only admission hints. Another node may have settled the event,
                 // or a local bucket may have been deleted, while this node waited.
-                let Some(runtime) = runtime_site_replication_targets().await? else {
-                    return Ok(());
+                let Some(runtime) = runtime_site_replication_targets(host).await? else {
+                    return Ok(Box::new(()) as BoxedAny);
                 };
                 if runtime.state.pending_endpoint_refresh.is_some()
                     || runtime.state.removal_pending()
                     || runtime.state.pending_rotation.is_some()
                 {
-                    return Ok(());
+                    return Ok(Box::new(()) as BoxedAny);
                 }
-                let horizon = heavyweight_retry_drain_horizon(OffsetDateTime::now_utc());
+                let horizon = heavyweight_retry_drain_horizon_for(OffsetDateTime::now_utc(), host.reconcile_interval());
                 let actionable = actionable_site_replication_retry_events(&runtime.state, horizon);
                 if actionable.is_empty() {
-                    return Ok(());
+                    return Ok(Box::new(()) as BoxedAny);
                 }
-                drain_site_replication_retry_queue_locked(runtime, actionable).await
-            },
-        )
-        .await
-        .map_err(ApiError::from)?
+                drain_site_replication_retry_queue_locked(host, runtime, actionable).await?;
+                Ok(Box::new(()) as BoxedAny)
+            }
+            .boxed()
+        });
+        host.with_config_write_lock(SITE_REPLICATION_REPAIR_EXECUTION_LOCK_PATH.to_string(), op)
+            .await
+            .map_err(map_drain_lock_error)??;
+        Ok(())
     })
 }
 
 fn drain_site_replication_retry_queue_lightweight_locked(
+    host: &'static dyn SiteReplicationHost,
     runtime: Arc<SiteReplicationRuntime>,
     events: Vec<SiteReplicationRetryEvent>,
     now: OffsetDateTime,
@@ -1870,7 +1882,7 @@ fn drain_site_replication_retry_queue_lightweight_locked(
                 Some((peer, peer_events))
             })
             .collect::<Vec<_>>();
-        let interval_secs = crate::site_replication_reconcile::RETRY_DRAIN_INTERVAL.as_secs() as i64;
+        let interval_secs = host.retry_drain_interval().as_secs() as i64;
         let round = now.unix_timestamp().div_euclid(interval_secs);
         let rotation = lightweight_retry_peer_rotation(peer_groups.len(), round);
         peer_groups.rotate_left(rotation);
@@ -1891,6 +1903,7 @@ fn drain_site_replication_retry_queue_lightweight_locked(
                         return (0, 0);
                     };
                     let plan = match site_replication_bucket_retry_plan(
+                        host,
                         &bucket,
                         site_replication_state_replicates_ilm_expiry(&runtime.state),
                     )
@@ -1898,21 +1911,23 @@ fn drain_site_replication_retry_queue_lightweight_locked(
                     {
                         Ok(plan) => plan,
                         Err(err) => {
-                            enqueue_site_replication_retry_event(&peer, &event.path, &err).await;
+                            enqueue_site_replication_retry_event(host, &peer, &event.path, &err).await;
                             return (0, 1);
                         }
                     };
                     if retry_drain_request_count(&action, Some(&plan)) > SITE_REPLICATION_RETRY_DRAIN_MAX_REQUESTS_PER_PEER {
                         return (0, 0);
                     }
-                    let transport = match PeerTransport::for_runtime_peer(&peer).await {
+                    let transport = match PeerTransport::for_runtime_peer(host, &peer).await {
                         Ok(transport) => transport,
                         Err(err) => {
-                            enqueue_site_replication_retry_event(&peer, &event.path, &err).await;
+                            enqueue_site_replication_retry_event(host, &peer, &event.path, &err).await;
                             return (0, 1);
                         }
                     };
-                    match drain_one_site_replication_retry_event(&runtime, &peer, &transport, &event, action, Some(&plan)).await {
+                    match drain_one_site_replication_retry_event(host, &runtime, &peer, &transport, &event, action, Some(&plan))
+                        .await
+                    {
                         Ok(true) => (1, 0),
                         Ok(false) => (0, 0),
                         Err(_) => (0, 1),
@@ -1946,7 +1961,8 @@ fn drain_site_replication_retry_queue_lightweight_locked(
     })
 }
 
-pub(crate) fn drain_site_replication_retry_queue_locked(
+pub fn drain_site_replication_retry_queue_locked(
+    host: &'static dyn SiteReplicationHost,
     runtime: SiteReplicationRuntime,
     events: Vec<SiteReplicationRetryEvent>,
 ) -> BoxFuture<'static, S3Result<()>> {
@@ -1957,8 +1973,8 @@ pub(crate) fn drain_site_replication_retry_queue_locked(
         // The plan is a full local snapshot (buckets + IAM); build it once per
         // tick and only when a snapshot resend is actually due.
         let plan = if needs_plan {
-            let info = build_sr_info(&runtime.state, &runtime.local_peer).await?;
-            Some(build_site_replication_bootstrap_plan(&info).await?)
+            let info = build_sr_info(host, &runtime.state, &runtime.local_peer).await?;
+            Some(build_site_replication_bootstrap_plan(host, &info).await?)
         } else {
             None
         };
@@ -1985,13 +2001,13 @@ pub(crate) fn drain_site_replication_retry_queue_locked(
             Some(async move {
                 let mut settled = 0usize;
                 let mut failures = 0usize;
-                let transport = match PeerTransport::for_runtime_peer(&peer).await {
+                let transport = match PeerTransport::for_runtime_peer(host, &peer).await {
                     Ok(transport) => transport,
                     Err(err) => {
                         // Record the attempt so backoff advances for an unreachable
                         // peer instead of re-dialing it every tick.
                         for event in &peer_events {
-                            enqueue_site_replication_retry_event(&peer, &event.path, &err).await;
+                            enqueue_site_replication_retry_event(host, &peer, &event.path, &err).await;
                         }
                         return (0, peer_events.len());
                     }
@@ -2000,8 +2016,16 @@ pub(crate) fn drain_site_replication_retry_queue_locked(
                     let Some(action) = classify_site_replication_retry_event(&event) else {
                         continue;
                     };
-                    match drain_one_site_replication_retry_event(&runtime, &peer, &transport, &event, action, plan.as_deref())
-                        .await
+                    match drain_one_site_replication_retry_event(
+                        host,
+                        &runtime,
+                        &peer,
+                        &transport,
+                        &event,
+                        action,
+                        plan.as_deref(),
+                    )
+                    .await
                     {
                         Ok(true) => settled += 1,
                         Ok(false) => {}
@@ -2042,7 +2066,8 @@ pub(crate) fn drain_site_replication_retry_queue_locked(
 /// event was settled (delivered, or provably stale), `Ok(false)` when it was
 /// skipped, and `Err` after a failed delivery (already re-queued with an
 /// incremented retry count).
-pub(crate) fn drain_one_site_replication_retry_event<'a>(
+pub fn drain_one_site_replication_retry_event<'a>(
+    host: &'static dyn SiteReplicationHost,
     runtime: &'a SiteReplicationRuntime,
     peer: &'a PeerInfo,
     transport: &'a PeerTransport,
@@ -2067,10 +2092,11 @@ pub(crate) fn drain_one_site_replication_retry_event<'a>(
                 if is_iam {
                     for record in iam_deletion_replays_for_peer(&runtime.state, peer) {
                         let Ok(item) = serde_json::from_value::<SRIAMItem>(record.item.clone()) else {
-                            drop_corrupt_iam_deletion_replay(peer, &record.id).await;
+                            drop_corrupt_iam_deletion_replay(host, peer, &record.id).await;
                             continue;
                         };
                         match send_retry_task_if_peer_current(
+                            host,
                             peer,
                             &SiteReplicationRepairTask::Iam(&item),
                             transport,
@@ -2082,7 +2108,7 @@ pub(crate) fn drain_one_site_replication_retry_event<'a>(
                             Ok(true) => {}
                             Ok(false) => return Ok(false),
                             Err(err) => {
-                                enqueue_site_replication_retry_event(peer, &event.path, &err).await;
+                                enqueue_site_replication_retry_event(host, peer, &event.path, &err).await;
                                 return Err(err);
                             }
                         }
@@ -2093,22 +2119,22 @@ pub(crate) fn drain_one_site_replication_retry_event<'a>(
                 let mut replay = current_snapshot.clone();
                 for _ in 0..SITE_REPLICATION_RETRY_SNAPSHOT_STABILITY_ATTEMPTS {
                     let current_fingerprint = current_snapshot.fingerprint()?;
-                    match replay.send(peer, transport, access_key, secret_key).await {
+                    match replay.send(host, peer, transport, access_key, secret_key).await {
                         Ok(true) => {}
                         Ok(false) => return Ok(false),
                         Err(err) => {
-                            enqueue_site_replication_retry_event(peer, &event.path, &err).await;
+                            enqueue_site_replication_retry_event(host, peer, &event.path, &err).await;
                             return Err(err);
                         }
                     }
-                    let fresh_info = build_sr_info(&runtime.state, &runtime.local_peer).await?;
-                    let fresh_plan = build_site_replication_bootstrap_plan(&fresh_info).await?;
+                    let fresh_info = build_sr_info(host, &runtime.state, &runtime.local_peer).await?;
+                    let fresh_plan = build_site_replication_bootstrap_plan(host, &fresh_info).await?;
                     let fresh_snapshot = RetrySnapshot::from_plan(&action, &fresh_plan).expect("snapshot action has a snapshot");
                     if fresh_snapshot.fingerprint()? == current_fingerprint {
                         if is_iam {
-                            settle_replayed_site_replication_iam_retry_event(peer, event, replayed_record_ids).await;
+                            settle_replayed_site_replication_iam_retry_event(host, peer, event, replayed_record_ids).await;
                         } else {
-                            escalate_site_replication_retry_event_up_to(peer, &event.path, event.updated_at).await;
+                            escalate_site_replication_retry_event_up_to(host, peer, &event.path, event.updated_at).await;
                         }
                         return Ok(true);
                     }
@@ -2127,26 +2153,26 @@ pub(crate) fn drain_one_site_replication_retry_event<'a>(
                 let tasks = match bucket_op_retry_replay_tasks(plan, &operation, &bucket) {
                     Ok(tasks) => tasks,
                     Err(err) => {
-                        enqueue_site_replication_retry_event(peer, &event.path, &err).await;
+                        enqueue_site_replication_retry_event(host, peer, &event.path, &err).await;
                         return Err(err);
                     }
                 };
                 if tasks.is_empty() {
                     // The bucket left the plan (deleted, or replication no longer
                     // configured): the recorded intent is stale, settle it.
-                    return Ok(dequeue_observed_site_replication_retry_event(peer, event).await);
+                    return Ok(dequeue_observed_site_replication_retry_event(host, peer, event).await);
                 }
                 for task in &tasks {
-                    match send_retry_task_if_peer_current(peer, task, transport, access_key, secret_key).await {
+                    match send_retry_task_if_peer_current(host, peer, task, transport, access_key, secret_key).await {
                         Ok(true) => {}
                         Ok(false) => return Ok(false),
                         Err(err) => {
-                            enqueue_site_replication_retry_event(peer, &event.path, &err).await;
+                            enqueue_site_replication_retry_event(host, peer, &event.path, &err).await;
                             return Err(err);
                         }
                     }
                 }
-                Ok(dequeue_observed_site_replication_retry_event(peer, event).await)
+                Ok(dequeue_observed_site_replication_retry_event(host, peer, event).await)
             }
             RetryDrainAction::PeerEdit => {
                 // The recorded generation is stale by definition — the receiver
@@ -2155,7 +2181,7 @@ pub(crate) fn drain_one_site_replication_retry_event<'a>(
                 // upserts), all inside one state transaction so the fence and the
                 // bodies agree.
                 let target_id = peer.deployment_id.clone();
-                let (generation, bodies) = update_site_replication_state(move |state| {
+                let (generation, bodies) = update_site_replication_state(host, move |state| {
                     if !state.peers.contains_key(&target_id) {
                         return Ok((None, Vec::new()));
                     }
@@ -2174,11 +2200,14 @@ pub(crate) fn drain_one_site_replication_retry_event<'a>(
                     let body = serde_json::to_value(body).map_err(|err| {
                         S3Error::with_message(S3ErrorCode::InternalError, format!("serialize retry peer edit failed: {err}"))
                     })?;
-                    match send_peer_edit_retry_if_peer_current(peer, transport, &edit_path, access_key, secret_key, body).await {
+                    match send_peer_edit_retry_if_peer_current(host, peer, transport, &edit_path, access_key, secret_key, body)
+                        .await
+                    {
                         Ok(true) => {}
                         Ok(false) => return Ok(false),
                         Err(err) => {
                             enqueue_site_replication_retry_event_for_generation(
+                                host,
                                 peer,
                                 SITE_REPLICATION_PEER_EDIT_PATH,
                                 &err,
@@ -2189,7 +2218,8 @@ pub(crate) fn drain_one_site_replication_retry_event<'a>(
                         }
                     }
                 }
-                dequeue_site_replication_retry_event_for_generation(peer, SITE_REPLICATION_PEER_EDIT_PATH, delivery_fence).await;
+                dequeue_site_replication_retry_event_for_generation(host, peer, SITE_REPLICATION_PEER_EDIT_PATH, delivery_fence)
+                    .await;
                 Ok(true)
             }
         }
@@ -2199,23 +2229,28 @@ pub(crate) fn drain_one_site_replication_retry_event<'a>(
 /// Remove a retry event for (peer, path) from the queue on successful delivery.
 /// This is a no-op (load + no-op persist skipped) when no matching entry exists,
 /// avoiding unnecessary I/O on the common path.
-pub(crate) fn dequeue_site_replication_retry_event<'a>(peer: &'a PeerInfo, path: &'a str) -> BoxFuture<'a, ()> {
-    dequeue_site_replication_retry_event_for_generation(peer, path, None)
+pub fn dequeue_site_replication_retry_event<'a>(
+    host: &'static dyn SiteReplicationHost,
+    peer: &'a PeerInfo,
+    path: &'a str,
+) -> BoxFuture<'a, ()> {
+    dequeue_site_replication_retry_event_for_generation(host, peer, path, None)
 }
 
-pub(crate) fn dequeue_observed_site_replication_retry_event<'a>(
+pub fn dequeue_observed_site_replication_retry_event<'a>(
+    host: &'static dyn SiteReplicationHost,
     peer: &'a PeerInfo,
     observed: &'a SiteReplicationRetryEvent,
 ) -> BoxFuture<'a, bool> {
     Box::pin(async move {
         let result = async {
-            let mut probe = load_site_replication_state().await?;
+            let mut probe = load_site_replication_state(host).await?;
             if settle_observed_site_replication_retry_event(&mut probe.retry_queue, peer, observed) == 0 {
                 return Ok(false);
             }
             let peer_owned = peer.clone();
             let observed_owned = observed.clone();
-            update_site_replication_state(move |state| {
+            update_site_replication_state(host, move |state| {
                 Ok(settle_observed_site_replication_retry_event(&mut state.retry_queue, &peer_owned, &observed_owned) > 0)
             })
             .await
@@ -2242,7 +2277,8 @@ pub(crate) fn dequeue_observed_site_replication_retry_event<'a>(
     })
 }
 
-pub(crate) fn dequeue_site_replication_retry_event_for_generation<'a>(
+pub fn dequeue_site_replication_retry_event_for_generation<'a>(
+    host: &'static dyn SiteReplicationHost,
     peer: &'a PeerInfo,
     path: &'a str,
     generation: Option<u64>,
@@ -2252,13 +2288,13 @@ pub(crate) fn dequeue_site_replication_retry_event_for_generation<'a>(
             // Fast path: this sits on every successful hook broadcast, so probe
             // with a plain read first and only enter the locked RMW on a hit
             // (the transaction re-checks under the lock).
-            let mut probe = load_site_replication_state().await?;
+            let mut probe = load_site_replication_state(host).await?;
             if settle_site_replication_retry_events(&mut probe.retry_queue, peer, path, generation) == 0 {
                 return Ok(());
             }
             let peer_owned = peer.clone();
             let path_owned = path.to_string();
-            update_site_replication_state(move |state| {
+            update_site_replication_state(host, move |state| {
                 settle_site_replication_retry_events(&mut state.retry_queue, &peer_owned, &path_owned, generation);
                 Ok(())
             })
