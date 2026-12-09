@@ -99,6 +99,16 @@ const LAMBDA_WEBHOOK_SUB_SYS: &str = "lambda_webhook";
 const WEBHOOK_RESPONSE_HEADER_TIMEOUT: &str = "response_header_timeout";
 const OBJECT_LAMBDA_PRESIGN_EXPIRES_SECS: i64 = 3600;
 
+fn has_bucket_and_object_path(path: &str) -> bool {
+    let Some(path) = path.strip_prefix('/') else {
+        return false;
+    };
+    let Some((bucket, object)) = path.split_once('/') else {
+        return false;
+    };
+    !bucket.is_empty() && !object.is_empty()
+}
+
 fn extract_bucket_object_path(path: &str) -> Option<(String, String)> {
     let path = path.strip_prefix('/')?;
     let (bucket, object) = path.split_once('/')?;
@@ -108,9 +118,27 @@ fn extract_bucket_object_path(path: &str) -> Option<(String, String)> {
     Some((bucket.to_string(), object.to_string()))
 }
 
+fn has_lambda_arn_query_key(uri: &Uri) -> bool {
+    let Some(query) = uri.query() else {
+        return false;
+    };
+    if !query.contains("lambdaArn") && !query.contains('%') {
+        return false;
+    }
+    form_urlencoded::parse(query.as_bytes()).any(|(k, _)| k.as_ref() == "lambdaArn")
+}
+
+/// Fast check for `GET /{bucket}/{key}?lambdaArn=…` routing precedence.
+///
+/// Avoids query parsing and allocation whenever the query string contains neither
+/// a literal `"lambdaArn"` substring nor a `'%'` percent-escape.
+pub(crate) fn is_object_lambda_request(method: &Method, uri: &Uri) -> bool {
+    method == Method::GET && has_lambda_arn_query_key(uri) && has_bucket_and_object_path(uri.path())
+}
+
 /// The bucket and key an object lambda request names: `GET /{bucket}/{key}?lambdaArn=…`.
 fn parse_object_lambda_request(method: &Method, uri: &Uri) -> Option<(String, String)> {
-    if method != Method::GET || query_value_exact(uri, "lambdaArn").is_none() {
+    if method != Method::GET || !has_lambda_arn_query_key(uri) {
         return None;
     }
     extract_bucket_object_path(uri.path())
@@ -904,7 +932,7 @@ pub struct S3Router<T> {
 /// routes and every control-plane route.
 pub(crate) fn claims_route(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
     s3_extension::route_key(method, uri).is_some()
-        || parse_object_lambda_request(method, uri).is_some()
+        || is_object_lambda_request(method, uri)
         || is_control_plane_route(method, uri, headers)
 }
 
@@ -925,9 +953,7 @@ pub(crate) const NATIVE_ADMIN_READS: &[RouteRecord] = &[
 
 /// Console paths whose requests do not belong to an earlier extension route.
 pub(crate) fn claims_native_console_route(method: &Method, uri: &Uri) -> bool {
-    is_console_path(uri.path())
-        && parse_object_lambda_request(method, uri).is_none()
-        && s3_extension::route_key(method, uri).is_none()
+    is_console_path(uri.path()) && !is_object_lambda_request(method, uri) && s3_extension::route_key(method, uri).is_none()
 }
 
 fn is_public_health_path(path: &str) -> bool {
@@ -1793,6 +1819,38 @@ mod tests {
         assert!(parse_object_lambda_request(&Method::GET, &bucket_without_object).is_none());
         assert!(parse_object_lambda_request(&Method::PUT, &wrong_method_lambda).is_none());
         assert!(parse_object_lambda_request(&Method::GET, &listen).is_none());
+    }
+
+    #[test]
+    fn is_object_lambda_request_matches_exact_query_oracle_across_encodings() {
+        let cases = [
+            (Method::GET, "/b/k"),
+            (Method::GET, "/b/k?prefix=a%2Fb&list-type=2"),
+            (Method::GET, "/b/k?lambdaArn=arn:aws:s3:us-east-1:123:target"),
+            (Method::GET, "/b/k?lambdaArn"),
+            (Method::GET, "/b/k?lambdaArn="),
+            (Method::GET, "/b/k?foo=1&lambdaArn=a&lambdaArn=b"),
+            (Method::GET, "/b/k?%6cambdaArn=arn"),
+            (Method::GET, "/b/k?lambda%41rn=arn"),
+            (Method::GET, "/b/k?lambdaArn=%ZZ"),
+            (Method::GET, "/b/k?%ZZ=1&lambdaArn=arn"),
+            (Method::GET, "/b/k?lambda+Arn=arn"),
+            (Method::GET, "/b/k?LAMBDAARN=arn"),
+            (Method::GET, "/b/k/?lambdaArn=arn"),
+            (Method::GET, "/b/?lambdaArn=arn"),
+            (Method::GET, "//k?lambdaArn=arn"),
+            (Method::GET, "/b?lambdaArn=arn"),
+            (Method::HEAD, "/b/k?lambdaArn=arn"),
+            (Method::POST, "/b/k?lambdaArn=arn"),
+        ];
+        for (method, raw_uri) in cases {
+            let uri: Uri = raw_uri.parse().expect("uri should parse");
+            let oracle = method == Method::GET
+                && query_value_exact(&uri, "lambdaArn").is_some()
+                && extract_bucket_object_path(uri.path()).is_some();
+            assert_eq!(is_object_lambda_request(&method, &uri), oracle, "{method} {raw_uri}");
+            assert_eq!(parse_object_lambda_request(&method, &uri).is_some(), oracle, "{method} {raw_uri}");
+        }
     }
 
     #[test]

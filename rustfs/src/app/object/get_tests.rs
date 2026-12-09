@@ -4486,6 +4486,38 @@ async fn disk_read_admission_unread_file_bodies_cannot_exhaust_both_lanes() {
     assert_eq!(actual, payload, "a fresh reader must read the real file after recovery");
 }
 
+#[tokio::test(start_paused = true)]
+async fn disk_read_watchdog_stale_slot_drop_does_not_cancel_replacement_reader() {
+    use tokio::io::AsyncReadExt;
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit_a = semaphore.clone().acquire_owned().await.unwrap();
+    let reader_a = DiskReadPermitReader::with_idle_timeout(
+        AdmissionReadProbe { reads: Arc::default() },
+        permit_a.into(),
+        GET_DISK_READ_IDLE_TIMEOUT,
+    );
+    tokio::time::advance(GET_DISK_READ_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+    let permit_b = tokio::time::timeout(Duration::from_secs(1), semaphore.clone().acquire_owned())
+        .await
+        .expect("reader_a expiry must release permit")
+        .unwrap();
+
+    // Register replacement reader_b while expired reader_a is still alive, then drop reader_a.
+    let mut reader_b = DiskReadPermitReader::with_idle_timeout(
+        AdmissionReadProbe { reads: Arc::default() },
+        permit_b.into(),
+        GET_DISK_READ_IDLE_TIMEOUT,
+    );
+    drop(reader_a);
+
+    tokio::time::advance(GET_DISK_READ_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+    let _permit_c = tokio::time::timeout(Duration::from_secs(1), semaphore.clone().acquire_owned())
+        .await
+        .expect("dropping expired reader_a must not cancel reader_b's timeout protection")
+        .unwrap();
+    assert_eq!(reader_b.read(&mut [0_u8; 1]).await.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+}
+
 #[tokio::test]
 async fn disk_read_permit_reader_holds_permit_until_reader_is_dropped() {
     let semaphore = Arc::new(tokio::sync::Semaphore::new(1));

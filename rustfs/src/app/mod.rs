@@ -46,7 +46,7 @@ pub(crate) mod website;
 // Request-scoped facts are not AppContext resolution, so consumers import them
 // from here rather than through `app::context`.
 pub(crate) use answered::Answered;
-pub(crate) use context::RequestHead;
+pub(crate) use context::{DirectEnvelopeParts, EarlyHandoffEnvelopeParts, RequestHead};
 pub use context::{RequestCredentials, RequestEnvelope};
 pub(crate) use context::{authorize_owned_internal_object_request, authorize_owned_request};
 

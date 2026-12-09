@@ -866,31 +866,40 @@ struct InFlightService<S> {
     inner: S,
 }
 
+pin_project_lite::pin_project! {
+    struct InFlightFuture<F> {
+        #[pin]
+        inner: F,
+        _guard: InFlightGuard,
+    }
+}
+
+impl<F: Future> Future for InFlightFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.project().inner.poll(cx)
+    }
+}
+
 impl<S, B, ResBody> Service<HttpRequest<B>> for InFlightService<S>
 where
-    S: Service<HttpRequest<B>, Response = Response<ResBody>> + Clone + Send + 'static,
-    S::Future: Send + 'static,
-    B: Send + 'static,
+    S: Service<HttpRequest<B>, Response = Response<ResBody>>,
 {
     type Response = Response<ResBody>;
     type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+    type Future = InFlightFuture<S::Future>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
     fn call(&mut self, req: HttpRequest<B>) -> Self::Future {
-        // Clone-and-replace so the guard lives for exactly THIS request's
-        // future (the standard tower pattern for a `Clone` inner service). The
-        // guard is dropped when the future resolves to a response (any status)
-        // or a service error, or if the future is cancelled — decrementing the
-        // gauge exactly once in every case.
-        let mut inner = self.inner.clone();
-        Box::pin(async move {
-            let _guard = InFlightGuard::new();
-            inner.call(req).await
-        })
+        let guard = InFlightGuard::new();
+        InFlightFuture {
+            inner: self.inner.call(req),
+            _guard: guard,
+        }
     }
 }
 
@@ -1360,7 +1369,7 @@ where
     B: http_body::Body<Data = Bytes> + Unpin,
 {
     inner: Option<B>,
-    state: Arc<EarlyResponseBodyState<B>>,
+    state: Option<Arc<EarlyResponseBodyState<B>>>,
     complete: bool,
 }
 
@@ -1368,7 +1377,7 @@ impl<B> EarlyResponseBody<B>
 where
     B: http_body::Body<Data = Bytes> + Unpin,
 {
-    fn new(body: B, state: Arc<EarlyResponseBodyState<B>>) -> Self {
+    fn new(body: B, state: Option<Arc<EarlyResponseBodyState<B>>>) -> Self {
         Self {
             inner: Some(body),
             state,
@@ -1392,7 +1401,9 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        self.state.mark_polled();
+        if let Some(state) = self.state.as_ref() {
+            state.mark_polled();
+        }
         let Some(body) = self.inner.as_mut() else {
             self.complete = true;
             return Poll::Ready(None);
@@ -1426,7 +1437,9 @@ where
         if self.complete {
             return;
         }
-
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
         let Some(body) = self.inner.take() else {
             return;
         };
@@ -1434,7 +1447,7 @@ where
             return;
         }
 
-        self.state.abandon(body);
+        state.abandon(body);
     }
 }
 
@@ -1600,7 +1613,6 @@ fn has_expect_100_continue(headers: &HeaderMap) -> bool {
 impl<S, B, ResBody, ServiceError> Service<HttpRequest<B>> for EarlyResponseBodyService<S>
 where
     S: Service<HttpRequest<ObservedBody<EarlyResponseBody<B>>>, Response = Response<ResBody>, Error = ServiceError>
-        + Clone
         + Send
         + 'static,
     <S as Service<HttpRequest<ObservedBody<EarlyResponseBody<B>>>>>::Future: Send + 'static,
@@ -1617,8 +1629,7 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: HttpRequest<B>) -> Self::Future {
-        let task_owner = self.task_owner.clone();
+    fn call(&mut self, mut req: HttpRequest<B>) -> Self::Future {
         let version = req.version();
         let is_http1 = matches!(version, Version::HTTP_10 | Version::HTTP_11);
         let body_is_empty = req.body().is_end_stream();
@@ -1630,35 +1641,45 @@ where
         // PUT until client read_timeout. Close the HTTP/1.x connection cleanly without affecting
         // HTTP/2, HTTP/3, or normal non-empty uploads whose body is polled.
         let expect_continue = is_http1 && has_expect_100_continue(req.headers());
-        let mut inner = self.inner.clone();
-        let mut req = req;
         let control = BodyReadControl::default();
         req.extensions_mut().insert(control.clone());
 
-        let mut drain_context = EarlyResponseBodyDrainContext::from_request(&req, self.idle_timeout);
-        let state = Arc::new(EarlyResponseBodyState::default());
+        let (state, drain_context, task_owner) = if preserve_on_drop {
+            (
+                Some(Arc::new(EarlyResponseBodyState::default())),
+                Some(EarlyResponseBodyDrainContext::from_request(&req, self.idle_timeout)),
+                self.task_owner.clone(),
+            )
+        } else {
+            (None, None, None)
+        };
         let guarded_req = req.map({
-            let state = Arc::clone(&state);
+            let state = state.clone();
             move |body| ObservedBody::new(EarlyResponseBody::new(body, state), control)
         });
+        let inner_fut = self.inner.call(guarded_req);
 
         Box::pin(async move {
-            let result = inner.call(guarded_req).await;
-            if let Some(abandoned) = state.take_abandoned() {
+            let result = inner_fut.await;
+            if let Some(state) = state.as_ref()
+                && let Some(abandoned) = state.take_abandoned()
+            {
                 if !preserve_on_drop {
                     return result;
                 }
                 return match result {
                     Ok(mut response) => {
                         response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
-                        drain_context.status_code = response.status().as_u16();
-                        spawn_early_response_body_drain(abandoned, drain_context, task_owner);
+                        if let Some(mut drain_context) = drain_context {
+                            drain_context.status_code = response.status().as_u16();
+                            spawn_early_response_body_drain(abandoned, drain_context, task_owner);
+                        }
                         Ok(response)
                     }
                     Err(err) => Err(err),
                 };
             }
-            if expect_continue && (body_is_empty || !state.was_polled()) {
+            if expect_continue && (body_is_empty || state.as_ref().is_some_and(|s| !s.was_polled())) {
                 return result.map(|mut response| {
                     response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
                     response
@@ -1672,9 +1693,15 @@ where
 /// The error of the S3 service under the middleware.
 pub(crate) type EdgeError = Box<dyn std::error::Error + Send + Sync>;
 
+enum EdgeBodyInner {
+    Empty,
+    Gateway(rustfs_gateway::Body),
+    Boxed(http_body_util::combinators::UnsyncBoxBody<Bytes, EdgeError>),
+}
+
 /// The body of the S3 service under the middleware: whatever the gateway, the native console or a
 /// refusal written in this file answers, behind one type the middleware is written against.
-pub(crate) struct EdgeBody(http_body_util::combinators::UnsyncBoxBody<Bytes, EdgeError>);
+pub(crate) struct EdgeBody(EdgeBodyInner);
 
 impl EdgeBody {
     pub(super) fn new<B>(body: B) -> Self
@@ -1683,19 +1710,27 @@ impl EdgeBody {
         B::Error: Into<EdgeError>,
     {
         use http_body_util::BodyExt;
-        Self(body.map_err(Into::into).boxed_unsync())
+        Self(EdgeBodyInner::Boxed(body.map_err(Into::into).boxed_unsync()))
+    }
+
+    pub(super) fn from_gateway(body: rustfs_gateway::Body) -> Self {
+        Self(EdgeBodyInner::Gateway(body))
     }
 }
 
 impl Default for EdgeBody {
     fn default() -> Self {
-        Self::new(http_body_util::Empty::new())
+        Self(EdgeBodyInner::Empty)
     }
 }
 
 impl From<Bytes> for EdgeBody {
     fn from(bytes: Bytes) -> Self {
-        Self::new(http_body_util::Full::new(bytes))
+        if bytes.is_empty() {
+            Self(EdgeBodyInner::Empty)
+        } else {
+            Self::new(http_body_util::Full::new(bytes))
+        }
     }
 }
 
@@ -1713,15 +1748,29 @@ impl http_body::Body for EdgeBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.0).poll_frame(cx)
+        match &mut self.0 {
+            EdgeBodyInner::Empty => Poll::Ready(None),
+            EdgeBodyInner::Gateway(body) => Pin::new(body)
+                .poll_frame(cx)
+                .map(|opt| opt.map(|res| res.map_err(Into::into))),
+            EdgeBodyInner::Boxed(body) => Pin::new(body).poll_frame(cx),
+        }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.0.is_end_stream()
+        match &self.0 {
+            EdgeBodyInner::Empty => true,
+            EdgeBodyInner::Gateway(body) => body.is_end_stream(),
+            EdgeBodyInner::Boxed(body) => body.is_end_stream(),
+        }
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
-        self.0.size_hint()
+        match &self.0 {
+            EdgeBodyInner::Empty => http_body::SizeHint::with_exact(0),
+            EdgeBodyInner::Gateway(body) => body.size_hint(),
+            EdgeBodyInner::Boxed(body) => body.size_hint(),
+        }
     }
 }
 
@@ -1744,6 +1793,32 @@ type S3EdgeService =
 #[derive(Clone)]
 struct GatewayEdgeService(GatewayStack);
 
+#[cfg(not(feature = "corpus-record"))]
+impl crate::server::stack::StatelessReadyService for GatewayEdgeService {}
+
+pin_project_lite::pin_project! {
+    struct GatewayEdgeFuture<F> {
+        #[pin]
+        inner: F,
+    }
+}
+
+impl<F> Future for GatewayEdgeFuture<F>
+where
+    F: Future<Output = Response<rustfs_gateway::Body>>,
+{
+    type Output = std::result::Result<Response<EdgeBody>, EdgeError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.project()
+            .inner
+            .poll(cx)
+            .map(|response| Ok(response.map(EdgeBody::from_gateway)))
+    }
+}
+
+type GatewayStackFuture = Pin<Box<dyn Future<Output = Response<rustfs_gateway::Body>> + Send>>;
+
 impl<B> Service<HttpRequest<B>> for GatewayEdgeService
 where
     B: http_body::Body<Data = Bytes> + Send + 'static,
@@ -1751,15 +1826,16 @@ where
 {
     type Response = Response<EdgeBody>;
     type Error = EdgeError;
-    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+    type Future = GatewayEdgeFuture<GatewayStackFuture>;
 
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, request: HttpRequest<B>) -> Self::Future {
-        let answer = self.0.call(request);
-        Box::pin(async move { Ok(answer.await.map(EdgeBody::new)) })
+        GatewayEdgeFuture {
+            inner: Box::pin(self.0.call(request)),
+        }
     }
 }
 
@@ -1768,6 +1844,9 @@ struct NativeConsoleEdgeService {
     router: axum::Router,
     server_ctx: Arc<ServerContextSlot>,
 }
+
+#[cfg(not(feature = "corpus-record"))]
+impl crate::server::stack::StatelessReadyService for NativeConsoleEdgeService {}
 
 impl NativeConsoleEdgeService {
     fn for_config(config: &config::Config, server_ctx: Arc<ServerContextSlot>) -> Option<Self> {
@@ -1808,6 +1887,9 @@ where
 /// The website host on the gateway stack: the owned host RustFS serves on its website domains.
 #[derive(Clone)]
 struct NativeWebsiteEdgeService(Arc<crate::app::website::WebsiteHost>);
+
+#[cfg(not(feature = "corpus-record"))]
+impl crate::server::stack::StatelessReadyService for NativeWebsiteEdgeService {}
 
 impl NativeWebsiteEdgeService {
     /// The website service and the requests it claims, when website domains are configured
@@ -1874,12 +1956,15 @@ fn assemble_s3_stack(
             reserved_console.map(Either::Right),
         )
     };
-    Ok(S3StackService::new(s3)
+    let stack = S3StackService::new(s3)
         .with_native_console(NativeConsoleEdgeService::for_config(config, server_ctx))
         .with_reserved_console(reserved_console)
         .with_native_website(NativeWebsiteEdgeService::claiming(website))
         .with_native_admin(Some(native_admin))
-        .with_control_plane(Some(control_plane)))
+        .with_control_plane(Some(control_plane));
+    #[cfg(not(feature = "corpus-record"))]
+    let stack = stack.with_stateless_ready();
+    Ok(stack)
 }
 
 /// Gates S3 data-plane write requests (`PUT`, `POST`, `DELETE`) against the exact per-instance
@@ -2003,8 +2088,8 @@ fn make_http_trace_span<ReqBody>(request: &HttpRequest<ReqBody>) -> Span {
         span_id = %span_id,
         status_code = tracing::field::Empty,
         method = %request.method(),
-        peer_addr = %request_peer_addr(request),
-        uri = %redact_sensitive_uri_query(request.uri()),
+        peer_addr = tracing::field::Empty,
+        uri = tracing::field::Empty,
         version = ?request.version(),
         user_agent = tracing::field::Empty,
         content_type = tracing::field::Empty,
@@ -2013,20 +2098,26 @@ fn make_http_trace_span<ReqBody>(request: &HttpRequest<ReqBody>) -> Span {
     if span.is_disabled() {
         return span;
     }
-    let parent_context =
-        global::get_text_map_propagator(|propagator| propagator.extract(&HeaderMapCarrier::new(request.headers())));
-    if let Err(e) = span.set_parent(parent_context) {
-        debug!(component = LOG_COMPONENT_SERVER, subsystem = LOG_SUBSYSTEM_HTTP, error = ?e, "Failed to propagate tracing context");
-    }
-    for (header_name, header_value) in request.headers() {
-        let value = header_value.to_str().unwrap_or("invalid");
-        if header_name == "user-agent" {
-            span.record("user_agent", value);
-        } else if header_name == "content-type" {
-            span.record("content_type", value);
-        } else if header_name == "content-length" {
-            span.record("content_length", value);
+    span.record("peer_addr", tracing::field::display(request_peer_addr(request)));
+    span.record("uri", tracing::field::display(redact_sensitive_uri_query(request.uri())));
+    let headers = request.headers();
+    if headers.contains_key(http::header::HeaderName::from_static("traceparent"))
+        || headers.contains_key(http::header::HeaderName::from_static("tracestate"))
+        || headers.contains_key(http::header::HeaderName::from_static("baggage"))
+    {
+        let parent_context = global::get_text_map_propagator(|propagator| propagator.extract(&HeaderMapCarrier::new(headers)));
+        if let Err(e) = span.set_parent(parent_context) {
+            debug!(component = LOG_COMPONENT_SERVER, subsystem = LOG_SUBSYSTEM_HTTP, error = ?e, "Failed to propagate tracing context");
         }
+    }
+    if let Some(value) = headers.get(http::header::USER_AGENT) {
+        span.record("user_agent", value.to_str().unwrap_or("invalid"));
+    }
+    if let Some(value) = headers.get(http::header::CONTENT_TYPE) {
+        span.record("content_type", value.to_str().unwrap_or("invalid"));
+    }
+    if let Some(value) = headers.get(http::header::CONTENT_LENGTH) {
+        span.record("content_length", value.to_str().unwrap_or("invalid"));
     }
 
     span
