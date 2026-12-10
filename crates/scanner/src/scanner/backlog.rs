@@ -1941,29 +1941,12 @@ where
     // here would create equal-size or competing source/target commit proofs
     // that block decommission retirement (`HandoffConflict`). Defer writer
     // bootstrap until decommission hands off and retires the source replica.
-    let writable_pools = loaded
-        .replicas
-        .iter()
-        .map(|replica| replica.id.pool_index)
-        .collect::<BTreeSet<_>>();
-    let mut retiring_by_pool: std::collections::BTreeMap<usize, Vec<Arc<SetDisks>>> = std::collections::BTreeMap::new();
+    let writable_ids = loaded.replicas.iter().map(|replica| replica.id).collect::<BTreeSet<_>>();
+    let mut retiring_sets = Vec::new();
     for set in storeapi.all_set_disks() {
         let id = ScannerPauseBacklogReplicaId::from_set(&set).map_err(|err| err.to_string())?;
-        if !writable_pools.contains(&id.pool_index) {
-            retiring_by_pool.entry(id.pool_index).or_default().push(set);
-        }
-    }
-    let mut retiring_sets = Vec::new();
-    for (_, mut sets) in retiring_by_pool {
-        sets.sort_by_key(|set| set.set_index);
-        if sets.len() <= 4 {
-            retiring_sets.extend(sets);
-        } else {
-            let mid = sets.len() / 2;
-            let last = sets.len() - 1;
-            retiring_sets.push(Arc::clone(&sets[0]));
-            retiring_sets.push(Arc::clone(&sets[mid]));
-            retiring_sets.push(Arc::clone(&sets[last]));
+        if !writable_ids.contains(&id) {
+            retiring_sets.push(set);
         }
     }
     if !retiring_sets.is_empty() {
@@ -2739,6 +2722,41 @@ mod tests {
             assert_eq!(surviving.ledger, expected);
             assert!(surviving.all_current_replicas_stable());
             shutdown_native_retirement_store(reordered).await;
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn native_wide_pool_upgrade_recovers_full_membership_commit_before_stabilization() {
+        run_native_retirement_test(async || {
+            let (_root, store) = native_pause_backlog_store(1, 5).await;
+            let now = unix_now();
+            let stable = durable_ledger(now);
+            let committed = claim_scanner_pause_backlog_writer(&stable, now + 1).expect("next durable generation");
+            let members = native_replica_ids(&store);
+            assert_eq!(members.len(), 5);
+            let record = replica_record_for_members(&stable, &committed, &members);
+            for member in &members {
+                replace_native_pause_backlog_replica(&store, *member, record.clone()).await;
+            }
+
+            // Older writers acknowledge a complete commit even if stabilization
+            // fails. An upgrade must read every member of that existing proof.
+            let recovered = load_scanner_pause_backlog(Arc::clone(&store))
+                .await
+                .expect("recover old complete commit");
+            assert_eq!(
+                recovered.ledger, committed,
+                "a committed generation must not roll back to its older stable value"
+            );
+            assert_eq!(recovered.replica_count, members.len());
+            assert_eq!(recovered.persistence_state, "committed_pending_stabilization");
+            let stabilized = stabilize_scanner_pause_backlog(Arc::clone(&store), &recovered)
+                .await
+                .expect("stabilize every legacy member");
+            assert_eq!(stabilized.ledger, committed);
+            assert!(stabilized.all_current_replicas_stable());
+            shutdown_native_retirement_store(store).await;
         });
     }
 
