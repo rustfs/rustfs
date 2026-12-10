@@ -106,6 +106,7 @@ pub const SUFFIX_REPLICATION_DELETE_MARKER_VERSION_ARN_PREFIX: &str = "replicati
 /// Per-target data-version ids, one key per target ARN: the version a
 /// replication target that mints its own ids assigned to this object version
 /// (rustfs/backlog#2340). Absent on targets that adopt the source id.
+pub const SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX: &str = "replication-expired-retention-";
 pub const SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX: &str = "replication-target-version-";
 
 // On-demand migration provenance. Written by the migration write-back onto

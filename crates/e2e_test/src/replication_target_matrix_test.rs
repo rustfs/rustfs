@@ -31,7 +31,7 @@
 //! Adding a target behavior the fleet has shown: add the mode to the fake
 //! target, add a row here, and record any cell that is red before the fix.
 
-use crate::common::{init_logging, replication_fast_env};
+use crate::common::{RustFSTestEnvironment, init_logging, replication_fast_env};
 use crate::fake_s3_target::{BucketMode, FAKE_ACCESS_KEY, FAKE_SECRET_KEY};
 use crate::fake_s3_target::{FakeS3Target, FaultAction as FakeTargetFault, Operation as FakeTargetOperation, RequestRecord};
 use crate::on_demand_migration::common::{OdmEnvOptions, OdmTestEnv, fake_source_client};
@@ -235,8 +235,8 @@ impl ObjectShape {
                     .await?;
                 Ok(body)
             }
-            ObjectShape::Multipart => multipart_put(client, bucket, key, 0x44, false).await,
-            ObjectShape::LockedMultipart => multipart_put(client, bucket, key, 0x55, true).await,
+            ObjectShape::Multipart => multipart_put(client, bucket, key, 0x44, None).await,
+            ObjectShape::LockedMultipart => multipart_put(client, bucket, key, 0x55, Some(retain_until())).await,
             ObjectShape::OdmPreservedMd5Multipart => odm_preserved_md5_multipart(env, bucket, key).await,
             ObjectShape::Checksummed => {
                 let body = payload(40 * 1024, 0x66);
@@ -313,6 +313,124 @@ fn expectation(mode: TargetMode, shape: ObjectShape) -> Expectation {
 #[tokio::test]
 async fn matrix_mint_own_version_ids_redrive_does_not_duplicate() -> TestResult {
     run_redrive_does_not_duplicate(RedriveObjects::Plaintext).await
+}
+
+#[tokio::test]
+async fn expired_retention_replication_stops_automatic_redrive_after_restart() -> TestResult {
+    init_logging();
+    let target = FakeS3Target::start().await?;
+    let target_bucket = "expired-retention-target";
+    target.create_bucket_with_object_lock(target_bucket);
+    let mut env = replication_fast_env();
+    env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    env.extend_from_slice(&[
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("HTTP_PROXY", ""),
+        ("HTTPS_PROXY", ""),
+        ("RUSTFS_SCANNER_CYCLE", "1"),
+        ("RUSTFS_SCANNER_START_DELAY_SECS", "1"),
+    ]);
+    let mut source = RustFSTestEnvironment::new().await?;
+    source.start_rustfs_server_with_env(vec![], &env).await?;
+    let client = source.create_s3_client();
+    let bucket = "expired-retention-source";
+    client
+        .create_bucket()
+        .bucket(bucket)
+        .object_lock_enabled_for_bucket(true)
+        .send()
+        .await?;
+    enable_bucket_versioning(&source, bucket).await?;
+
+    let expired = "expired.bin";
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let deadline = DateTime::from_secs(i64::try_from(now)? + 8);
+    client
+        .put_object()
+        .bucket(bucket)
+        .key(expired)
+        .object_lock_mode(ObjectLockMode::Compliance)
+        .object_lock_retain_until_date(deadline)
+        .body(ByteStream::from_static(b"retained payload"))
+        .send()
+        .await?;
+    let expired_multipart = "expired-multipart.bin";
+    multipart_put(&client, bucket, expired_multipart, 0x66, Some(deadline)).await?;
+    sleep(Duration::from_secs(9)).await;
+
+    let writes = [
+        (expired, FakeTargetOperation::PutObject),
+        (expired_multipart, FakeTargetOperation::CreateMultipartUpload),
+    ];
+    for (key, op) in writes {
+        target.inject_for_key(op, key, FakeTargetFault::ExpiredRetention, 16);
+    }
+    let arn = set_replication_target_with_options(
+        &source,
+        bucket,
+        ReplicationTargetOptions {
+            endpoint: &target.address(),
+            access_key: FAKE_ACCESS_KEY,
+            secret_key: FAKE_SECRET_KEY,
+            target_bucket,
+            secure: false,
+            skip_tls_verify: false,
+            ca_cert_pem: None,
+        },
+    )
+    .await?;
+    put_bucket_replication(&source, bucket, &arn).await?;
+    for (key, _) in writes {
+        assert_eq!(wait_for_terminal_replication_status(&client, bucket, key).await?, "FAILED");
+    }
+
+    let count = |key, op| {
+        target
+            .requests()
+            .iter()
+            .filter(|request| request.operation == op && request.key.as_deref() == Some(key))
+            .count()
+    };
+    for (key, op) in writes {
+        assert_eq!(count(key, op), 1, "{key}");
+    }
+
+    // A validation error with identical code and text on an unlocked version
+    // is retryable. Its success also confirms a healthy worker and target.
+    let unlocked = "unlocked.bin";
+    target.inject_for_key(FakeTargetOperation::PutObject, unlocked, FakeTargetFault::ExpiredRetention, 1);
+    client
+        .put_object()
+        .bucket(bucket)
+        .key(unlocked)
+        .body(ByteStream::from_static(b"plain"))
+        .send()
+        .await?;
+    wait_for_replication_status_and_single_version(&client, bucket, &target, target_bucket, unlocked).await?;
+    let heads = writes.map(|(key, _)| count(key, FakeTargetOperation::HeadObject));
+    source.restart_server_preserving_data(vec![], &env).await?;
+    sleep(Duration::from_secs(6)).await;
+    for ((key, op), head_count) in writes.into_iter().zip(heads) {
+        assert_eq!(count(key, FakeTargetOperation::HeadObject), head_count, "{key}");
+        assert_eq!(count(key, op), 1, "{key}");
+        assert_eq!(wait_for_terminal_replication_status(&client, bucket, key).await?, "FAILED");
+    }
+
+    let (reset_arn, _) = start_bucket_replication_reset(&source, bucket).await?;
+    assert_eq!(reset_arn, arn);
+    timeout(Duration::from_secs(30), async {
+        while writes.iter().any(|&(key, op)| count(key, op) < 2) {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?;
+    sleep(Duration::from_secs(3)).await;
+    for (key, op) in writes {
+        assert_eq!(count(key, op), 2, "{key}");
+        assert_eq!(wait_for_terminal_replication_status(&client, bucket, key).await?, "FAILED");
+    }
+    assert_eq!(count(expired_multipart, FakeTargetOperation::UploadPart), 0);
+    Ok(())
 }
 
 /// The same re-drives for SSE-KMS objects against a target that also computes
@@ -1314,15 +1432,15 @@ async fn multipart_put(
     bucket: &str,
     key: &str,
     fill: u8,
-    locked: bool,
+    lock_deadline: Option<DateTime>,
 ) -> Result<Bytes, Box<dyn Error + Send + Sync>> {
     let part_one = payload(5 * 1024 * 1024, fill);
     let part_two = payload(256 * 1024, fill.wrapping_add(1));
     let mut create = client.create_multipart_upload().bucket(bucket).key(key);
-    if locked {
+    if let Some(lock_deadline) = lock_deadline {
         create = create
             .object_lock_mode(ObjectLockMode::Governance)
-            .object_lock_retain_until_date(retain_until());
+            .object_lock_retain_until_date(lock_deadline);
     }
     let upload_id = create
         .send()

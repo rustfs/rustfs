@@ -435,6 +435,9 @@ pub struct ReplicatedTargetInfo {
     pub endpoint: String,
     pub secure: bool,
     pub error: Option<String>,
+    /// Source retention deadline the target refused, published with FAILED.
+    #[serde(skip)]
+    pub expired_retention_rejection: Option<String>,
     /// Version the target assigned to the delete marker it just created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_delete_marker_version_id: Option<String>,

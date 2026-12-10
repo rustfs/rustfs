@@ -6067,6 +6067,7 @@ dependencies = [
  "rustfs-lifecycle",
  "rustfs-notify",
  "rustfs-policy",
+ "rustfs-replication",
  "rustfs-rio",
  "rustfs-s3select-api",
  "rustfs-s3select-query",

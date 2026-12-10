@@ -1013,7 +1013,7 @@ fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
             })
         } else {
             let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type());
-            if replicate_object_with_outcome(&roi, storage.clone())
+            if replicate_object_with_outcome(&roi, storage.clone(), false)
                 .await
                 .1
                 .consumes_mrf_entry()
@@ -3137,7 +3137,7 @@ fn process_replication_operation_with_retry<'a, S: ReplicationStorage>(
                 let retry_key = ReplicationInFlightKey::from(obj_info.as_ref());
                 let retry_entry = obj_info.to_mrf_entry();
                 let obj_for_retry = *obj_info;
-                let (_, disposition) = replicate_object_with_outcome(&obj_for_retry, storage).await;
+                let (_, disposition) = replicate_object_with_outcome(&obj_for_retry, storage, false).await;
                 handle_object_replication_disposition(
                     disposition,
                     ObjectRetryDispositionContext {
@@ -3868,11 +3868,12 @@ pub(crate) fn schedule_replication<S: ReplicationStorage>(
 
 fn replicate_object_info_from_object_info(
     oi: ObjectInfo,
-    dsc: ReplicateDecision,
+    mut dsc: ReplicateDecision,
     op_type: ReplicationType,
     notification_bucket_incarnation: Option<uuid::Uuid>,
 ) -> ReplicateObjectInfo {
-    let tgt_statuses = replication_statuses_map(&oi.replication_status_internal.clone().unwrap_or_default());
+    let tgt_statuses = replication_statuses_map(oi.replication_status_internal.as_deref().unwrap_or_default());
+    super::replication_resyncer::filter_expired_retention_retries(&oi, &tgt_statuses, &mut dsc, None);
     let purge_statuses = version_purge_statuses_map(&oi.version_purge_status_internal.clone().unwrap_or_default());
     let replication_generation = oi.replication_generation_snapshot();
     let tm = replication_generation
@@ -4035,6 +4036,9 @@ pub fn queue_replication_metadata(bucket: &str, oi: ObjectInfo, retry_count: u32
 
         let mut roi = replicate_object_info_from_object_info(oi, dsc, ReplicationType::Metadata, None);
         roi.retry_count = retry_count;
+        if !roi.dsc.replicate_any() {
+            return ReplicationQueueAdmission::Skipped;
+        }
         if let Some(pool) = runtime_sources::replication_pool() {
             pool.queue_replica_task(roi).await
         } else {
@@ -4103,6 +4107,12 @@ pub(crate) fn queue_replication_heal_internal(
             }
         };
         roi.retry_count = retry_count;
+        super::replication_resyncer::filter_expired_retention_retries(
+            &oi,
+            &roi.target_statuses,
+            &mut roi.dsc,
+            Some(&mut roi.existing_obj_resync),
+        );
 
         match replication_heal_queue_action(&mut roi) {
             ReplicationHealQueueAction::Skip => ReplicationHealQueueResult {

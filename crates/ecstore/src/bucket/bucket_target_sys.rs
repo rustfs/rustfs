@@ -2778,6 +2778,7 @@ impl TargetClient {
                 }
                 Err(e) => match e {
                     SdkError::ServiceError(service_err) => {
+                        let status = StatusCode::from_u16(service_err.raw().status().as_u16()).ok();
                         let err = service_err.into_err();
                         let meta = err.meta();
                         if is_put_version_id_query_rejected(meta.code(), meta.message()) {
@@ -2791,7 +2792,7 @@ impl TargetClient {
                         };
                         Err(S3ClientError::with_metadata(
                             error,
-                            None,
+                            status,
                             meta.code().map(ToOwned::to_owned),
                             meta.message().map(ToOwned::to_owned),
                         ))
@@ -2849,13 +2850,19 @@ impl TargetClient {
             {
                 Ok(res) => Ok(res.upload_id.unwrap_or_default()),
                 Err(e) => {
-                    if let SdkError::ServiceError(service_err) = &e {
-                        let meta = service_err.err().meta();
+                    if let SdkError::ServiceError(service_err) = e {
+                        let status = StatusCode::from_u16(service_err.raw().status().as_u16()).ok();
+                        let err = service_err.into_err();
+                        let meta = err.meta();
                         if is_put_version_id_query_rejected(meta.code(), meta.message()) {
                             self.record_put_version_id_query_rejected();
                         }
+                        let mut error = S3ClientError::from(err);
+                        error.status_code = status;
+                        Err(error)
+                    } else {
+                        Err(e.into())
                     }
-                    Err(e.into())
                 }
             }
         })
