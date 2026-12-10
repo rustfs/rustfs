@@ -91,7 +91,7 @@ use rmp_serde;
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
 use rustfs_s3_types::EventName;
 use rustfs_utils::http::{
-    AMZ_OBJECT_LOCK_LEGAL_HOLD, AMZ_OBJECT_LOCK_MODE, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE,
+    AMZ_OBJECT_LOCK_LEGAL_HOLD, AMZ_OBJECT_LOCK_MODE, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER,
     SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX, SUFFIX_REPLICATION_RESET, SUFFIX_REPLICATION_RESET_ARN_PREFIX,
     SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX, get_consistent_str, has_internal_suffix, insert_str,
     replication_target_versions,
@@ -933,7 +933,8 @@ fn upload_target_error(error: S3ClientError, retain_until: OffsetDateTime) -> st
 fn source_retention_deadline(source: &ObjectInfo) -> Option<&str> {
     source
         .user_defined
-        .get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE)
+        .get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER)
+        .or_else(|| source.user_defined.get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE))
         .map(String::as_str)
         .filter(|deadline| !deadline.is_empty())
 }
@@ -6663,7 +6664,7 @@ mod tests {
     #[test]
     fn expired_retention_filters_only_failed_targets_for_the_recorded_deadline() {
         let expired = "2001-01-01T00:00:00Z";
-        let mut metadata = HashMap::from([(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), expired.to_string())]);
+        let mut metadata = HashMap::from([("x-amz-object-lock-retain-until-date".to_string(), expired.to_string())]);
         let suffix = format!("{SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX}arn:rejected");
         insert_str(&mut metadata, &suffix, expired.to_string());
         let mut source = ObjectInfo {
@@ -6693,7 +6694,7 @@ mod tests {
         assert_eq!(journal_replay.replicate_target_arns(), ["arn:done", "arn:transient"]);
 
         Arc::make_mut(&mut source.user_defined)
-            .insert(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), "2100-01-01T00:00:00Z".to_string());
+            .insert("x-amz-object-lock-retain-until-date".to_string(), "2100-01-01T00:00:00Z".to_string());
         let mut new_retention = replicate_decision_for_admitted_targets(&admitted);
         filter_expired_retention_retries(&source, &statuses, &mut new_retention, None);
         assert_eq!(new_retention.replicate_target_arns().len(), 3);
