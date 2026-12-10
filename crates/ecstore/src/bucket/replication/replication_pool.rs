@@ -3041,8 +3041,7 @@ impl FastRetryContext {
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_fast_object_retry(
-    obj_info: ReplicateObjectInfo,
-    retry_entry: MrfReplicateEntry,
+    obj_info: Box<ReplicateObjectInfo>,
     retry_key: ReplicationInFlightKey,
     stats: Arc<ReplicationStats>,
     in_flight: Arc<ReplicationInFlight>,
@@ -3062,7 +3061,7 @@ fn spawn_fast_object_retry(
         let target_arns = obj_info.admitted_target_arns();
         stats.inc_q(&obj_info.bucket, obj_info.size, obj_info.delete_marker, obj_info.op_type);
         stats.inc_target_q(&obj_info.bucket, &target_arns, obj_info.size);
-        if let Err(err) = fast_retry.retry_tx.try_send(ReplicationOperation::Object(Box::new(obj_info))) {
+        if let Err(err) = fast_retry.retry_tx.try_send(ReplicationOperation::Object(obj_info)) {
             let ReplicationOperation::Object(obj_info) = err.into_inner() else {
                 unreachable!("object fast retry must preserve object operation");
             };
@@ -3070,7 +3069,7 @@ fn spawn_fast_object_retry(
             stats.dec_target_q(&obj_info.bucket, &target_arns, obj_info.size);
             in_flight.finish(&obj_info);
             fast_retry.clear_attempts(&retry_key);
-            queue_mrf_save_entry(&mrf_save_tx, retry_entry, "object_source_deferred").await;
+            queue_mrf_save_entry(&mrf_save_tx, obj_info.to_mrf_entry(), "object_source_deferred").await;
         }
     });
 }
@@ -3127,9 +3126,7 @@ fn process_replication_operation<S: ReplicationStorage>(
 }
 
 struct ObjectRetryDispositionContext<'a> {
-    obj_for_retry: ReplicateObjectInfo,
-    retry_entry: MrfReplicateEntry,
-    retry_key: ReplicationInFlightKey,
+    object: Box<ReplicateObjectInfo>,
     stats: Arc<ReplicationStats>,
     in_flight: Arc<ReplicationInFlight>,
     mrf_save_tx: &'a Sender<MrfReplicateEntry>,
@@ -3138,49 +3135,42 @@ struct ObjectRetryDispositionContext<'a> {
     in_flight_guard: ReplicationInFlightGuard,
 }
 
-fn handle_object_replication_disposition<'a>(
+async fn handle_object_replication_disposition(
     disposition: ReplicationAttemptDisposition,
-    ctx: ObjectRetryDispositionContext<'a>,
-) -> BoxFuture<'a, ()> {
-    Box::pin(async move {
-        match disposition {
-            ReplicationAttemptDisposition::Retry | ReplicationAttemptDisposition::LockBusy => {
-                if let Some(fast_retry) = ctx.fast_retry
-                    && let Some((delay, permit)) = fast_retry.try_reserve_retry(&ctx.retry_key)
-                {
-                    drop(ctx.in_flight_guard);
-                    drop(ctx.backlog);
-                    spawn_fast_object_retry(
-                        ctx.obj_for_retry,
-                        ctx.retry_entry,
-                        ctx.retry_key,
-                        ctx.stats,
-                        ctx.in_flight,
-                        ctx.mrf_save_tx.clone(),
-                        fast_retry.clone(),
-                        delay,
-                        permit,
-                    );
-                } else {
-                    if let Some(fast_retry) = ctx.fast_retry {
-                        fast_retry.clear_attempts(&ctx.retry_key);
-                    }
-                    queue_mrf_save_entry(ctx.mrf_save_tx, ctx.retry_entry, "object_source_deferred").await;
-                }
-            }
-            ReplicationAttemptDisposition::PersistedTargetOffline => {
-                if let Some(fast_retry) = ctx.fast_retry {
-                    fast_retry.clear_attempts(&ctx.retry_key);
-                }
-                queue_mrf_save_entry(ctx.mrf_save_tx, ctx.retry_entry, "object_target_offline").await;
-            }
-            ReplicationAttemptDisposition::Persisted | ReplicationAttemptDisposition::Superseded => {
-                if let Some(fast_retry) = ctx.fast_retry {
-                    fast_retry.clear_attempts(&ctx.retry_key);
-                }
-            }
+    ctx: ObjectRetryDispositionContext<'_>,
+) {
+    let journal_reason = match disposition {
+        ReplicationAttemptDisposition::Retry | ReplicationAttemptDisposition::LockBusy => Some("object_source_deferred"),
+        ReplicationAttemptDisposition::PersistedTargetOffline => Some("object_target_offline"),
+        ReplicationAttemptDisposition::Persisted | ReplicationAttemptDisposition::Superseded => None,
+    };
+    if let (Some(fast_retry), Some(retry_key)) = (ctx.fast_retry, ctx.in_flight_guard.key.as_ref()) {
+        if matches!(
+            disposition,
+            ReplicationAttemptDisposition::Retry | ReplicationAttemptDisposition::LockBusy
+        ) && let Some((delay, permit)) = fast_retry.try_reserve_retry(retry_key)
+        {
+            let retry_key = retry_key.clone();
+            drop(ctx.in_flight_guard);
+            drop(ctx.backlog);
+            spawn_fast_object_retry(
+                ctx.object,
+                retry_key,
+                ctx.stats,
+                ctx.in_flight,
+                ctx.mrf_save_tx.clone(),
+                fast_retry.clone(),
+                delay,
+                permit,
+            );
+            return;
         }
-    })
+        fast_retry.clear_attempts(retry_key);
+    }
+
+    if let Some(reason) = journal_reason {
+        queue_mrf_save_entry(ctx.mrf_save_tx, ctx.object.to_mrf_entry(), reason).await;
+    }
 }
 
 fn process_replication_operation_with_retry<'a, S: ReplicationStorage>(
@@ -3196,16 +3186,11 @@ fn process_replication_operation_with_retry<'a, S: ReplicationStorage>(
             ReplicationOperation::Object(obj_info) => {
                 let backlog = ReplicationBacklogGuard::for_object(stats.clone(), obj_info.as_ref());
                 let in_flight_guard = ReplicationInFlightGuard::new(in_flight.clone(), obj_info.as_ref());
-                let retry_key = ReplicationInFlightKey::from(obj_info.as_ref());
-                let retry_entry = obj_info.to_mrf_entry();
-                let obj_for_retry = *obj_info;
-                let (_, disposition) = replicate_object_with_outcome(&obj_for_retry, storage, false).await;
+                let (_, disposition) = replicate_object_with_outcome(obj_info.as_ref(), storage, false).await;
                 handle_object_replication_disposition(
                     disposition,
                     ObjectRetryDispositionContext {
-                        obj_for_retry,
-                        retry_entry,
-                        retry_key,
+                        object: obj_info,
                         stats,
                         in_flight,
                         mrf_save_tx,
@@ -9141,7 +9126,6 @@ mod tests {
             ..Default::default()
         };
         let retry_key = ReplicationInFlightKey::from(&obj);
-        let retry_entry = obj.to_mrf_entry();
         let backlog = ReplicationBacklogGuard::for_object(stats.clone(), &obj);
         let in_flight_guard = ReplicationInFlightGuard::new(in_flight.clone(), &obj);
 
@@ -9149,9 +9133,7 @@ mod tests {
         handle_object_replication_disposition(
             ReplicationAttemptDisposition::PersistedTargetOffline,
             ObjectRetryDispositionContext {
-                obj_for_retry: obj.clone(),
-                retry_entry,
-                retry_key: retry_key.clone(),
+                object: Box::new(obj.clone()),
                 stats: stats.clone(),
                 in_flight: in_flight.clone(),
                 mrf_save_tx: &mrf_save_tx,
@@ -9180,14 +9162,14 @@ mod tests {
             ReplicationAttemptDisposition::Persisted,
             ReplicationAttemptDisposition::Superseded,
         ] {
+            let (_, permit) = fast_retry.try_reserve_retry(&retry_key).expect("seed an in-process retry");
+            drop(permit);
             let backlog = ReplicationBacklogGuard::for_object(stats.clone(), &obj);
             let in_flight_guard = ReplicationInFlightGuard::new(in_flight.clone(), &obj);
             handle_object_replication_disposition(
                 disposition,
                 ObjectRetryDispositionContext {
-                    obj_for_retry: obj.clone(),
-                    retry_entry: obj.to_mrf_entry(),
-                    retry_key: retry_key.clone(),
+                    object: Box::new(obj.clone()),
                     stats: stats.clone(),
                     in_flight: in_flight.clone(),
                     mrf_save_tx: &mrf_save_tx,
@@ -9199,6 +9181,54 @@ mod tests {
             .await;
             assert!(mrf_save_rx.try_recv().is_err());
             assert!(retry_rx.try_recv().is_err());
+            assert!(fast_retry.attempts.lock().expect("fast retry attempts").is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn object_fast_retry_with_closed_queue_journals_original_admission() {
+        let (retry_tx, retry_rx) = mpsc::channel(1);
+        drop(retry_rx);
+        let (mrf_save_tx, mut mrf_save_rx) = mpsc::channel(1);
+        let fast_retry = FastRetryContext::with_config(retry_tx, 1, Duration::ZERO);
+        let stats = Arc::new(ReplicationStats::new());
+        let in_flight = Arc::new(ReplicationInFlight::default());
+        let object = ReplicateObjectInfo {
+            bucket: "source".to_owned(),
+            name: "closed-worker".to_owned(),
+            size: 4096,
+            version_id: Some(Uuid::new_v4()),
+            op_type: ReplicationType::Metadata,
+            retry_count: 2,
+            dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
+            ..Default::default()
+        };
+        let expected = object.to_mrf_entry();
+        stats.inc_q(&object.bucket, object.size, object.delete_marker, object.op_type);
+        stats.inc_target_q(&object.bucket, &expected.target_arns, object.size);
+        assert!(in_flight.try_begin(&object));
+        let backlog = ReplicationBacklogGuard::for_object(stats.clone(), &object);
+        let in_flight_guard = ReplicationInFlightGuard::new(in_flight.clone(), &object);
+
+        handle_object_replication_disposition(
+            ReplicationAttemptDisposition::Retry,
+            ObjectRetryDispositionContext {
+                object: Box::new(object),
+                stats,
+                in_flight: in_flight.clone(),
+                mrf_save_tx: &mrf_save_tx,
+                fast_retry: Some(&fast_retry),
+                backlog,
+                in_flight_guard,
+            },
+        )
+        .await;
+        let entry = tokio::time::timeout(Duration::from_secs(2), mrf_save_rx.recv())
+            .await
+            .expect("fast retry should fall back to the journal")
+            .expect("journal channel should contain the original admission");
+        assert_eq!(entry, expected);
+        assert_eq!(in_flight.len(), 0);
+        assert!(fast_retry.attempts.lock().expect("fast retry attempts").is_empty());
     }
 }
