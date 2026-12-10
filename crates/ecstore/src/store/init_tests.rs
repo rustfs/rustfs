@@ -6633,6 +6633,7 @@ async fn existing_multipart_uploads_remain_readable_and_fenced_during_rebalance(
     assert!(replayed.multipart_completion_replayed);
     assert_eq!(replayed.version_id, Some(replay_version));
     let replay_versions = store
+        .clone()
         .inner_list_object_versions(bucket, "replaying", None, None, None, 100)
         .await
         .expect("list versions after completion replay");
