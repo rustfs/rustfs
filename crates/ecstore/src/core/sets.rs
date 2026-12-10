@@ -584,19 +584,24 @@ impl Sets {
     }
 
     async fn delete_prefix(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<()> {
-        let mut futures = Vec::new();
         let mut opt = opts.clone();
         opt.delete_prefix = true;
 
-        for set in self.disk_set.iter() {
-            futures.push(set.delete_object(bucket, object, opt.clone()));
-        }
-
-        let errs = join_all(futures)
+        let set_count = self.disk_set.len();
+        let results = if set_count > 32 {
+            let limit = if set_count > 64 { 16 } else { 32 };
+            stream::iter(self.disk_set.iter().cloned().map(|set| {
+                let opt = opt.clone();
+                async move { set.delete_object(bucket, object, opt).await }
+            }))
+            .buffer_unordered(limit)
+            .collect::<Vec<_>>()
             .await
-            .into_iter()
-            .map(|result| result.err())
-            .collect::<Vec<_>>();
+        } else {
+            join_all(self.disk_set.iter().map(|set| set.delete_object(bucket, object, opt.clone()))).await
+        };
+
+        let errs = results.into_iter().map(|result| result.err()).collect::<Vec<_>>();
         if is_all_volume_not_found(&errs) {
             return Err(StorageError::BucketNotFound(bucket.to_string()));
         }
