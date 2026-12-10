@@ -1336,24 +1336,6 @@ fn decommission_capacity_blocked_error(message: impl Display) -> Error {
     }
 }
 
-/// Returns true when a durable decommission target mutation failed
-/// deterministically before entering `rename_data`, proving this attempt
-/// committed no bytes on the target pool so any pending intent freshly added
-/// by this call can be released instead of blocking all other objects on that
-/// target pool until routine restart.
-fn is_decommission_capacity_definite_no_commit_error(err: &Error) -> bool {
-    matches!(
-        err,
-        Error::PreconditionFailed
-            | Error::DataMovementOverwriteErr(_, _, _)
-            | Error::BucketNotFound(_)
-            | Error::ObjectNotFound(_, _)
-            | Error::VersionNotFound(_, _, _)
-            | Error::FileNotFound
-            | Error::FileVersionNotFound
-    )
-}
-
 fn is_decommission_capacity_blocked_error(err: &Error) -> bool {
     if matches!(
         err,
@@ -15882,19 +15864,6 @@ impl ECStore {
                 mutation_id,
                 now,
             )?
-        } else if let Err(err) = &result
-            && pending_added > 0
-            && is_decommission_capacity_definite_no_commit_error(err)
-        {
-            resolve_decommission_target_pending(&mut snapshot, source_pool_index, target_pool_index, pending_added, mutation_id)?;
-            record_decommission_target_observation(
-                &mut snapshot,
-                source_pool_index,
-                target_pool_index,
-                observed_physical_bytes,
-                now,
-            )?;
-            true
         } else {
             record_decommission_target_observation(
                 &mut snapshot,
@@ -28918,101 +28887,6 @@ mod tests {
             "unexpected reconciliation error: {err}"
         );
         assert_eq!(leftover_intent_test_target(&store, 1).await, before);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn decommission_definite_pre_commit_rejection_releases_fresh_pending_intent() {
-        let (_temp_dirs, store, _other_store) = crate::services::rebalance::test_two_pool_stores(None).await;
-        start_leftover_intent_test_decommission(&store, Vec::new(), DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION).await;
-
-        for (label, err_factory) in [
-            ("PreconditionFailed", (|| Error::PreconditionFailed) as fn() -> Error),
-            ("DataMovementOverwriteErr", || {
-                Error::DataMovementOverwriteErr("bkt".to_string(), "obj".to_string(), String::new())
-            }),
-            ("BucketNotFound", || Error::BucketNotFound("bkt".to_string())),
-            ("ObjectNotFound", || Error::ObjectNotFound("bkt".to_string(), "obj".to_string())),
-        ] {
-            let rejected = uuid::Uuid::new_v4();
-            let rejected_owner = leftover_intent_test_owner(&store, rejected).await;
-            let err = store
-                .run_decommission_capacity_admitted_mutation_with_capacity_lease(1, Some(rejected_owner), Some(10), |_| async {
-                    Err::<(), Error>(err_factory())
-                })
-                .await
-                .expect_err("definite pre-commit rejection must propagate");
-            assert!(!is_decommission_capacity_blocked_error(&err), "{label}: unexpected error {err}");
-
-            let target = leftover_intent_test_target(&store, 1).await;
-            assert_eq!(
-                target.pending_physical_bytes, 0,
-                "{label}: fresh pending intent must be released after definite pre-commit rejection"
-            );
-            assert_eq!(
-                target.pending_mutation_id, None,
-                "{label}: pending mutation id must be cleared so subsequent mutations are not blocked"
-            );
-
-            // A different mutation targeting the same pool must proceed immediately
-            // without hitting `unresolved target capacity intent`.
-            let next = uuid::Uuid::new_v4();
-            let next_owner = leftover_intent_test_owner(&store, next).await;
-            store
-                .run_decommission_capacity_admitted_mutation_with_capacity_lease(1, Some(next_owner), Some(10), |_| async {
-                    Ok(())
-                })
-                .await
-                .unwrap_or_else(|e| panic!("{label}: subsequent mutation should not be blocked: {e}"));
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn decommission_ambiguous_error_and_prior_pending_intent_stay_retained() {
-        let (_temp_dirs, store, _other_store) = crate::services::rebalance::test_two_pool_stores(None).await;
-        start_leftover_intent_test_decommission(&store, Vec::new(), DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION).await;
-
-        // 1. An ambiguous error (e.g. ErasureWriteQuorum) must retain its pending intent.
-        let ambiguous = uuid::Uuid::new_v4();
-        let ambiguous_owner = leftover_intent_test_owner(&store, ambiguous).await;
-        let err = store
-            .run_decommission_capacity_admitted_mutation_with_capacity_lease(1, Some(ambiguous_owner), Some(16), |_| async {
-                Err::<(), Error>(Error::ErasureWriteQuorum)
-            })
-            .await
-            .expect_err("ambiguous error must propagate");
-        assert!(matches!(err, Error::ErasureWriteQuorum));
-        let target = leftover_intent_test_target(&store, 1).await;
-        assert_eq!(target.pending_mutation_id, Some(ambiguous));
-        assert_eq!(target.pending_physical_bytes, 16);
-
-        // 2. A retry of the SAME mutation whose prior intent already existed
-        // (`pending_added == 0`) must keep that prior intent even on PreconditionFailed
-        // so equivalent-target reconciliation can settle it into consumption.
-        let retry_err = store
-            .run_decommission_capacity_admitted_mutation_with_capacity_lease(1, Some(ambiguous_owner), Some(16), |_| async {
-                Err::<(), Error>(Error::PreconditionFailed)
-            })
-            .await
-            .expect_err("retry precondition error must propagate");
-        assert!(matches!(retry_err, Error::PreconditionFailed));
-        let target_after_retry = leftover_intent_test_target(&store, 1).await;
-        assert_eq!(
-            target_after_retry.pending_mutation_id,
-            Some(ambiguous),
-            "prior pending intent must not be cleared when pending_added == 0"
-        );
-        assert_eq!(target_after_retry.pending_physical_bytes, 16);
-
-        store
-            .reconcile_decommission_capacity_after_equivalent_target(ambiguous_owner, 1, 16)
-            .await
-            .expect("equivalent-target reconciliation must settle the retained prior intent");
-        let settled = leftover_intent_test_target(&store, 1).await;
-        assert_eq!(settled.pending_mutation_id, None);
-        assert_eq!(settled.pending_physical_bytes, 0);
-        assert_eq!(settled.consumed_physical_bytes, 16);
     }
 
     #[tokio::test]
