@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::replication_config_store::ReplicationConfigStore;
+use super::replication_delete_retry;
 use super::replication_error_boundary::{Error as EcstoreError, is_err_object_not_found, is_err_version_not_found};
 use super::replication_filemeta_boundary::{
     MrfOpKind, MrfReplicateEntry, REPLICATE_HEAL_DELETE, ReplicateDecision, ReplicateObjectInfo, ReplicatedTargetInfo,
@@ -78,6 +79,7 @@ use tracing::{debug, info, warn};
 
 type ForceDeleteIntentsRead = (Vec<MrfReplicateEntry>, HTTPPreconditions, bool);
 
+const EVENT_REPLICATION_DELETE_RETRY_JOURNAL: &str = "replication_delete_retry_journal";
 const EVENT_REPLICATION_WORKER_RESIZE_SKIPPED: &str = "replication_worker_resize_skipped";
 const EVENT_REPLICATION_WORKER_RESIZED: &str = "replication_worker_resized";
 const EVENT_REPLICATION_BACKPRESSURE: &str = "replication_backpressure";
@@ -1157,14 +1159,37 @@ fn replay_mrf_journal<S: ReplicationStorage>(
             return MrfReplayOutcome::SkippedOrLocked;
         }
 
-        let Some(entries) = load_mrf_recovery_entries(storage).await else {
-            return MrfReplayOutcome::Drained;
+        let entries = load_mrf_recovery_entries(storage).await;
+        if let Some(entries) = entries.as_ref() {
+            set_durable_mrf_backlog_snapshot(durable_mrf_backlog_summary_from_entries(entries));
+        }
+        let entries = entries.unwrap_or_default();
+        // A guarded delete row can exist even when the legacy journal is absent.
+        // The leader lock gates both readers.
+        let guarded_pending = match replication_delete_retry::replay(&recovery_guard).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                warn!(
+                    event = EVENT_REPLICATION_DELETE_RETRY_JOURNAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    operation = "replay",
+                    error = %error,
+                    "Replication delete retry journal could not be replayed"
+                );
+                true
+            }
         };
-        if !entries.is_empty() {
+        if guarded_pending || !entries.is_empty() {
             write_mrf_replay_stamp(storage, started_ms).await;
         }
-        set_durable_mrf_backlog_snapshot(durable_mrf_backlog_summary_from_entries(&entries));
-
+        if entries.is_empty() {
+            return if guarded_pending {
+                MrfReplayOutcome::RetainedPending
+            } else {
+                MrfReplayOutcome::Drained
+            };
+        }
         let total = entries.len();
         let mut queued_count = 0usize;
         let mut retry_entries = Vec::new();
@@ -1195,7 +1220,7 @@ fn replay_mrf_journal<S: ReplicationStorage>(
                 "Replayed MRF entries admitted for retry"
             );
         }
-        if retained.is_empty() {
+        if retained.is_empty() && !guarded_pending {
             MrfReplayOutcome::Drained
         } else {
             MrfReplayOutcome::RetainedPending
@@ -1873,6 +1898,40 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
     /// Queues a replica delete task
     pub fn queue_replica_delete_task(&self, doi: DeletedObjectReplicationInfo) -> BoxFuture<'_, ReplicationQueueAdmission> {
         Box::pin(async move {
+            let guarded = if replication_delete_retry::is_live_client_delete(&doi) {
+                replication_delete_retry::admit(&self.storage, &doi).await
+            } else if doi.op_type == ReplicationType::Heal {
+                replication_delete_retry::owns(&self.storage, &doi).await
+            } else {
+                Ok(false)
+            };
+            match guarded {
+                Ok(true) => {
+                    self.mrf_replay_notify.notify_one();
+                    return if doi.op_type == ReplicationType::Heal {
+                        ReplicationQueueAdmission::Skipped
+                    } else {
+                        ReplicationQueueAdmission::Queued
+                    };
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(
+                        event = EVENT_REPLICATION_DELETE_RETRY_JOURNAL,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION,
+                        operation = "admit",
+                        bucket = %doi.bucket,
+                        object = %doi.delete_object.object_name,
+                        error = %error,
+                        "Replication delete retry journal state could not be verified"
+                    );
+                    // A healer cannot prove exclusive ownership of this delete.
+                    if doi.op_type == ReplicationType::Heal {
+                        return ReplicationQueueAdmission::Skipped;
+                    }
+                }
+            }
             // A cancelled wait for the worker list has no worker to release an in-flight key.
             let Some(channel) = self
                 .worker_queue_channel(&doi.op_type, &doi.bucket, &doi.delete_object.object_name, 0)
@@ -3166,6 +3225,15 @@ fn process_replication_operation_with_retry<'a, S: ReplicationStorage>(
                 // memory when possible and journal it for MRF replay otherwise.
                 let retry_entry = del_info.to_mrf_entry();
                 let del_for_retry = *del_info;
+                if let Ok(true) = replication_delete_retry::owns(&storage, &del_for_retry).await {
+                    if let Some(pool) = runtime_sources::replication_pool() {
+                        pool.notify_mrf_replay();
+                    }
+                    if let Some(fast_retry) = fast_retry {
+                        fast_retry.clear_attempts(&retry_key);
+                    }
+                    return;
+                }
                 if replicate_delete_attempt(&del_for_retry, storage, true).await == DeleteReplicationAttempt::SourceDeferred {
                     if is_version_purge {
                         // Always journal version purges immediately for crash durability.

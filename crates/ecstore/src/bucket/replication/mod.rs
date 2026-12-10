@@ -16,6 +16,7 @@ pub(crate) mod replication_audit_repair;
 mod replication_bandwidth_boundary;
 mod replication_config_boundary;
 mod replication_config_store;
+mod replication_delete_retry;
 mod replication_error_boundary;
 mod replication_event_sink;
 mod replication_filemeta_boundary;
