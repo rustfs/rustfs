@@ -414,12 +414,71 @@ pub fn ssec_passthrough_evidence_present(sse_customer_algorithm: Option<&str>) -
     sse_customer_algorithm.is_some_and(|algo| !algo.is_empty())
 }
 
+/// Recognizes the S3 validation response for a lock deadline that has passed.
+pub fn expired_retention_rejection(
+    retain_until: time::OffsetDateTime,
+    now: time::OffsetDateTime,
+    status: Option<u16>,
+    code: Option<&str>,
+    message: Option<&str>,
+) -> bool {
+    retain_until != time::OffsetDateTime::UNIX_EPOCH
+        && retain_until <= now
+        && status == Some(400)
+        && matches!(code, Some("InvalidArgument" | "InvalidRequest"))
+        && message.is_some_and(|message| {
+            message
+                .trim()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case("the retain until date must be in the future")
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ObjectLockIntegrity, object_lock_put_integrity};
 
     const SOURCE_MD5: &str = "9a0364b9e99bb480dd25e1f0284c8555";
     const FRAMED_MD5: &str = "0f343b0931126a20f133d67c2b018a3b";
+
+    #[test]
+    fn expired_retention_rejection_requires_specific_s3_validation() {
+        let deadline = time::macros::datetime!(2026-01-01 0:00 UTC);
+        let message = Some("The retain until date must be in the future.");
+        let code = Some("InvalidArgument");
+        assert!(super::expired_retention_rejection(deadline, deadline, Some(400), code, message));
+        assert!(!super::expired_retention_rejection(
+            deadline,
+            deadline - time::Duration::SECOND,
+            Some(400),
+            code,
+            message
+        ));
+        assert!(!super::expired_retention_rejection(
+            time::OffsetDateTime::UNIX_EPOCH,
+            deadline,
+            Some(400),
+            code,
+            message
+        ));
+        for status in [None, Some(403), Some(429), Some(500)] {
+            assert!(!super::expired_retention_rejection(deadline, deadline, status, code, message));
+        }
+        assert!(!super::expired_retention_rejection(
+            deadline,
+            deadline,
+            Some(400),
+            code,
+            Some("Unrelated invalid argument")
+        ));
+        assert!(!super::expired_retention_rejection(
+            deadline,
+            deadline,
+            Some(400),
+            Some("AccessDenied"),
+            message
+        ));
+    }
 
     #[test]
     fn single_part_replica_mismatch_is_only_decided_on_plain_md5_pairs() {

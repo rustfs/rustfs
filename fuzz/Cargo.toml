@@ -22,6 +22,7 @@ core = [
     "dep:rustfs-lifecycle",
     "dep:rustfs-notify",
     "dep:rustfs-policy",
+    "rustfs-replication",
     "dep:rustfs-rio",
     "dep:rustfs-storage-api",
     "dep:rustfs-security-governance",
@@ -47,6 +48,7 @@ rustfs-kms = { path = "../crates/kms", default-features = false, features = ["fu
 rustfs-lifecycle = { path = "../crates/lifecycle", optional = true }
 rustfs-notify = { path = "../crates/notify", optional = true }
 rustfs-policy = { path = "../crates/policy", optional = true }
+rustfs-replication = { path = "../crates/replication", optional = true }
 rustfs-rio = { path = "../crates/rio", optional = true }
 rustfs-storage-api = { path = "../crates/storage-api", optional = true }
 rustfs-s3select-api = { path = "../crates/s3select-api", default-features = false, optional = true }
@@ -277,6 +279,14 @@ bench = false
 name = "fuzz_extract_quota"
 path = "fuzz_targets/fuzz_extract_quota.rs"
 required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "replication_expired_retention"
+path = "fuzz_targets/replication_expired_retention.rs"
+required-features = ["rustfs-replication"]
 test = false
 doc = false
 bench = false

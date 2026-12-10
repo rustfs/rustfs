@@ -103,6 +103,8 @@ pub const SUFFIX_TIER_SKIP_FV_ID: &str = "tier-skip-fvid";
 
 /// Per-target delete-marker version ids are stored one key per target ARN.
 pub const SUFFIX_REPLICATION_DELETE_MARKER_VERSION_ARN_PREFIX: &str = "replication-delete-marker-version-";
+/// Destination fingerprint and retention deadline rejected by each target.
+pub const SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX: &str = "replication-expired-retention-";
 /// Per-target data-version ids, one key per target ARN: the version a
 /// replication target that mints its own ids assigned to this object version
 /// (rustfs/backlog#2340). Absent on targets that adopt the source id.

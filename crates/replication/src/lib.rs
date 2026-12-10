@@ -105,3 +105,5 @@ pub use stats::{
 };
 pub use storage_api::{DeletedObject, ObjectToDelete};
 pub use tagging::{ReplicationTagFilter, decode_tags_to_map};
+
+pub use object::expired_retention_rejection;

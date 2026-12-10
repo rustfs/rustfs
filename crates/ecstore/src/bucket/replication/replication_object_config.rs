@@ -14,7 +14,6 @@
 
 use std::{collections::HashMap, fmt, sync::Arc};
 
-use super::replication_filemeta_boundary::metadata_keys;
 use crate::bucket::metadata::BucketMetadata;
 use rustfs_gateway_types::dto::Status;
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
@@ -341,13 +340,11 @@ impl ReplicationConfig {
             return self.resync_internal(oi, dsc, status);
         }
 
-        let mut user_defined = (*oi.user_defined).clone();
-        user_defined.remove(metadata_keys::REPLICATION_STATUS);
-
         let dsc = must_replicate(
             oi.bucket.as_str(),
             &oi.name,
-            MustReplicateOptions::new(&user_defined, (*oi.user_tags).clone(), ReplicationType::ExistingObject, false),
+            MustReplicateOptions::new(&oi.user_defined, (*oi.user_tags).clone(), ReplicationType::ExistingObject, false)
+                .without_replication_status_header(),
         )
         .await;
 

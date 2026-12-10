@@ -170,7 +170,7 @@ pub(crate) fn ssec_passthrough_evidence_present(head: &HeadObjectOutput) -> bool
 /// Bind the configured destination to the same endpoint representation as its live client.
 pub(crate) fn configured_delete_retry_target(target: &BucketTarget) -> DeleteRetryTarget {
     DeleteRetryTarget {
-        fingerprint: delete_retry_target_fingerprint(
+        fingerprint: destination_fingerprint(
             &RemoteS3EndpointSpec::from(target).endpoint_url(),
             &target.target_bucket,
             target.deployment_id.trim(),
@@ -181,11 +181,17 @@ pub(crate) fn configured_delete_retry_target(target: &BucketTarget) -> DeleteRet
 }
 
 pub(crate) fn delete_retry_target_matches(recorded: &DeleteRetryTarget, target: &TargetClient) -> bool {
-    recorded.fingerprint
-        == delete_retry_target_fingerprint(&target.endpoint, &target.bucket, &target.site_peer_deployment_id, target.secure)
+    recorded.fingerprint == replication_destination_fingerprint(target)
 }
 
-fn delete_retry_target_fingerprint(endpoint: &str, bucket: &str, deployment: &str, secure: bool) -> [u8; 32] {
+pub(crate) fn replication_destination_fingerprint(target: &TargetClient) -> [u8; 32] {
+    *target
+        .capabilities
+        .destination_fingerprint
+        .get_or_init(|| destination_fingerprint(&target.endpoint, &target.bucket, &target.site_peer_deployment_id, target.secure))
+}
+
+fn destination_fingerprint(endpoint: &str, bucket: &str, deployment: &str, secure: bool) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update([u8::from(secure)]);
     for part in [endpoint, bucket, deployment] {

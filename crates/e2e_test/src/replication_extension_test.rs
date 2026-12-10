@@ -3262,7 +3262,7 @@ async fn test_set_remote_target_update_rejects_missing_target() -> Result<(), Bo
     Ok(())
 }
 
-async fn send_set_replication_target_update_request(
+pub(crate) async fn send_set_replication_target_update_request(
     source_env: &RustFSTestEnvironment,
     source_bucket: &str,
     ops: &[&str],

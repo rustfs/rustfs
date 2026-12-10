@@ -280,6 +280,8 @@ pub enum FaultAction {
     /// with the S3 error code a real service would pair with it (404
     /// `NoSuchKey`, 429 `SlowDown`, 500 `InternalError`, ...).
     ResponseStatus(u16),
+    /// Reject a write carrying a past Object Lock deadline.
+    ExpiredRetention,
     /// GetObject only: announce the full `Content-Length`, send the first N
     /// body bytes, then abort the connection so the client observes a short
     /// read. Ignored by every other operation.
@@ -1716,6 +1718,7 @@ async fn apply_non_body_fault(fault: Option<&RequestFault>, control: &Mutex<Cont
         Some(action @ (FaultAction::Status(_) | FaultAction::ResponseStatus(_))) => {
             Err(scripted_status_error(scripted_status(action).expect("status faults carry a valid code")))
         }
+        Some(FaultAction::ExpiredRetention) => Err(s3_error!(InvalidArgument, "The retain until date must be in the future")),
         Some(FaultAction::Delay(duration)) => {
             sleep(*duration).await;
             Ok(())
@@ -1759,6 +1762,9 @@ async fn collect_stream(
         match fault.map(|fault| &fault.action) {
             Some(action @ (FaultAction::Status(_) | FaultAction::ResponseStatus(_))) => {
                 return Err(scripted_status_error(scripted_status(action).expect("status faults carry a valid code")));
+            }
+            Some(FaultAction::ExpiredRetention) => {
+                return Err(s3_error!(InvalidArgument, "The retain until date must be in the future"));
             }
             Some(FaultAction::Delay(_)) => {}
             Some(FaultAction::DisconnectAfterBytes(limit)) => {

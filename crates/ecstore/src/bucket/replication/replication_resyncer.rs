@@ -23,9 +23,8 @@ use super::replication_filemeta_boundary::ReplicationGenerationSnapshot;
 use super::replication_filemeta_boundary::metadata_keys;
 use super::replication_filemeta_boundary::{
     REPLICATE_EXISTING, ReplicateDecision, ReplicateObjectInfo, ReplicatedInfos, ReplicatedTargetInfo, ReplicationAction,
-    ReplicationState, ReplicationStatusType, ReplicationType, VersionPurgeStatusType, get_replication_state,
-    parse_replicate_decision, replicate_decision_for_admitted_targets, replication_statuses_map, target_reset_header,
-    version_purge_statuses_map,
+    ReplicationState, ReplicationStatusType, ReplicationType, ResyncDecision, VersionPurgeStatusType, get_replication_state,
+    parse_replicate_decision, replicate_decision_for_admitted_targets, replication_statuses_map, version_purge_statuses_map,
 };
 use super::replication_lock_boundary::{ReplicationLockTiming, acquire_object_write_lock};
 use super::replication_logging::{EVENT_RESYNC_CONFIG_LOOKUP_SKIPPED, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REPLICATION_RESYNC};
@@ -35,11 +34,11 @@ use super::replication_msgp_boundary::ReplicationMsgpCodec;
 use super::replication_object_config::{ReplicationConfig, get_replication_config, must_replicate};
 use super::replication_object_decision_boundary::{
     MustReplicateOptions, ReplicationMultipartPartInput, delete_marker_purge_mrf_entry, delete_marker_purge_version_id,
-    delete_replication_creates_marker, delete_replication_target_version_id, heal_uses_delete_replication_path,
-    is_object_lock_denied_delete, is_retryable_delete_replication_head_error, is_version_delete_replication,
-    replicate_delete_outcome, replication_multipart_complete_actual_size, replication_multipart_part_plan,
-    replication_single_put_size_error, resync_existing_delete_replication_info, should_retry_delete_marker_purge,
-    single_part_replica_etag_mismatch,
+    delete_replication_creates_marker, delete_replication_target_version_id, expired_retention_rejection,
+    heal_uses_delete_replication_path, is_object_lock_denied_delete, is_retryable_delete_replication_head_error,
+    is_version_delete_replication, replicate_delete_outcome, replication_multipart_complete_actual_size,
+    replication_multipart_part_plan, replication_single_put_size_error, resync_existing_delete_replication_info,
+    should_retry_delete_marker_purge, single_part_replica_etag_mismatch,
 };
 use super::replication_queue_boundary::{DeletedObjectReplicationInfo, ReplicationQueueAdmission};
 use super::replication_resync_boundary::ResyncStatusType;
@@ -66,10 +65,11 @@ use super::replication_target_boundary::{
     ReplicaIdentity, ReplicaLocation, ReplicaOriginIndeterminate, ReplicationTargetStore, S3ClientError,
     SsecPassthroughCapability, SsecPassthroughGate, TargetClient, VersionIdentityCapability, delete_retry_target_matches,
     is_replication_target_offline_error, replication_action_for_target_head, replication_complete_multipart_options,
-    replication_delete_marker_purge_remove_options, replication_delete_remove_options, replication_force_delete_remove_options,
-    replication_object_is_ssec_encrypted, replication_put_object_header_size, replication_put_object_options_for_target,
-    replication_source_etag_is_comparable, replication_target_head_is_newer_null_version, resolve_read_api_version_id,
-    ssec_passthrough_evidence_present, ssec_passthrough_gate, version_identity_capability_from_put, version_identity_drifted,
+    replication_delete_marker_purge_remove_options, replication_delete_remove_options, replication_destination_fingerprint,
+    replication_force_delete_remove_options, replication_object_is_ssec_encrypted, replication_put_object_header_size,
+    replication_put_object_options_for_target, replication_source_etag_is_comparable,
+    replication_target_head_is_newer_null_version, resolve_read_api_version_id, ssec_passthrough_evidence_present,
+    ssec_passthrough_gate, version_identity_capability_from_put, version_identity_drifted,
 };
 use super::replication_versioning_boundary::ReplicationVersioningStore;
 use super::runtime_boundary as runtime_sources;
@@ -90,9 +90,10 @@ use rmp_serde;
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
 use rustfs_s3_types::EventName;
 use rustfs_utils::http::{
-    AMZ_OBJECT_LOCK_LEGAL_HOLD, AMZ_OBJECT_LOCK_MODE, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE, SUFFIX_REPLICATION_RESET,
-    SUFFIX_REPLICATION_RESET_ARN_PREFIX, SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX,
-    contains_key_str, get_consistent_str, has_internal_suffix, insert_str, replication_target_versions,
+    AMZ_OBJECT_LOCK_LEGAL_HOLD, AMZ_OBJECT_LOCK_MODE, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER,
+    SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX, SUFFIX_REPLICATION_RESET_ARN_PREFIX, SUFFIX_REPLICATION_STATUS,
+    SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX, contains_key_str, get_consistent_str, insert_str, replication_target_versions,
+    strip_internal_prefix_preserving_case,
 };
 use rustfs_utils::{DEFAULT_SIP_HASH_KEY, get_env_usize, sip_hash};
 use std::collections::{HashMap, HashSet};
@@ -912,6 +913,143 @@ fn user_defined_value<'a>(user_defined: &'a HashMap<String, String>, name: &str)
         .filter(|value| !value.is_empty())
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct ExpiredRetentionRejection(String);
+
+fn upload_target_error(error: S3ClientError, retain_until: OffsetDateTime) -> std::io::Error {
+    if expired_retention_rejection(
+        retain_until,
+        OffsetDateTime::now_utc(),
+        error.status_code.map(|status| status.as_u16()),
+        error.code.as_deref(),
+        error.message.as_deref(),
+    ) {
+        return std::io::Error::other(ExpiredRetentionRejection(error.to_string()));
+    }
+    std::io::Error::other(error.to_string())
+}
+
+fn source_retention_deadline(source: &ObjectInfo) -> Option<&str> {
+    source
+        .user_defined
+        .get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER)
+        .or_else(|| source.user_defined.get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE))
+        .map(String::as_str)
+        .filter(|deadline| !deadline.is_empty())
+}
+
+/// Borrow the ARN and decode the destination from each alias for this deadline.
+fn retention_rejection_aliases<'a>(
+    source: &'a ObjectInfo,
+    deadline: &'a str,
+) -> impl Iterator<Item = (&'a str, Option<[u8; 32]>)> {
+    let prefix = SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX;
+    source.user_defined.iter().filter_map(move |(key, value)| {
+        let suffix = strip_internal_prefix_preserving_case(key)?;
+        let (stored_prefix, arn) = suffix.split_at_checked(prefix.len())?;
+        if !stored_prefix.eq_ignore_ascii_case(prefix) || arn.is_empty() {
+            return None;
+        }
+        // Date-only records cannot identify the destination that rejected them.
+        let fingerprint = value.split_once('|').and_then(|(fingerprint, stored_deadline)| {
+            if stored_deadline != deadline || fingerprint.len() != 64 {
+                return None;
+            }
+            let mut bytes = [0; 32];
+            faster_hex::hex_decode(fingerprint.as_bytes(), &mut bytes).ok()?;
+            Some(bytes)
+        });
+        Some((arn, fingerprint))
+    })
+}
+
+fn recorded_retention_rejection(source: &ObjectInfo, arn: &str) -> Option<[u8; 32]> {
+    let deadline = source_retention_deadline(source)?;
+    if source.target_replication_status(arn) != ReplicationStatusType::Failed {
+        return None;
+    }
+
+    let mut aliases =
+        retention_rejection_aliases(source, deadline).filter_map(|(target, fingerprint)| (target == arn).then_some(fingerprint));
+    let fingerprint = aliases.next()??;
+    aliases.all(|alias| alias == Some(fingerprint)).then_some(fingerprint)
+}
+
+fn target_retention_retry_blocked(source: &ObjectInfo, target: &TargetClient) -> bool {
+    recorded_retention_rejection(source, &target.arn)
+        .is_some_and(|fingerprint| fingerprint == replication_destination_fingerprint(target))
+}
+
+pub(super) async fn filter_expired_retention_retries(
+    source: &ObjectInfo,
+    statuses: &HashMap<String, ReplicationStatusType>,
+    decision: &mut ReplicateDecision,
+    mut resync: Option<&mut ResyncDecision>,
+) {
+    if source.delete_marker || !source.version_purge_status.is_empty() {
+        return;
+    }
+    let Some(deadline) = source_retention_deadline(source) else {
+        return;
+    };
+    if !statuses.values().any(|status| *status == ReplicationStatusType::Failed) {
+        return;
+    }
+
+    let mut aliases = HashMap::new();
+    for (arn, fingerprint) in retention_rejection_aliases(source, deadline) {
+        if statuses.get(arn) == Some(&ReplicationStatusType::Failed) {
+            aliases
+                .entry(arn)
+                .and_modify(|recorded| {
+                    if *recorded != fingerprint {
+                        *recorded = None;
+                    }
+                })
+                .or_insert(fingerprint);
+        }
+    }
+
+    let mut suppressed = false;
+    for (arn, fingerprint) in aliases {
+        let Some(fingerprint) = fingerprint else { continue };
+        if !ReplicationTargetStore::remote_target_client(&source.bucket, arn)
+            .await
+            .is_some_and(|client| replication_destination_fingerprint(&client) == fingerprint)
+        {
+            continue;
+        }
+        suppressed |= decision.targets_map.remove(arn).is_some();
+        if let Some(resync) = resync.as_deref_mut() {
+            suppressed |= resync.targets.remove(arn).is_some();
+        }
+    }
+
+    if suppressed && let Some(resync) = resync {
+        decision.targets_map.retain(|arn, _| {
+            !matches!(
+                statuses.get(arn),
+                Some(ReplicationStatusType::Completed | ReplicationStatusType::CompletedLegacy)
+            ) || resync.must_resync_target(arn)
+        });
+    }
+}
+
+fn record_expired_retention_rejection(
+    rinfo: &mut ReplicatedTargetInfo,
+    source: &ObjectInfo,
+    target: &TargetClient,
+    err: &std::io::Error,
+) {
+    if err.get_ref().is_some_and(|error| error.is::<ExpiredRetentionRejection>()) {
+        rinfo.expired_retention_rejection = source_retention_deadline(source).map(|deadline| {
+            let fingerprint = rustfs_utils::crypto::hex(replication_destination_fingerprint(target));
+            format!("{fingerprint}|{deadline}")
+        });
+    }
+}
+
 /// Bring a located replica's tags and Object Lock state in line with the
 /// source version through the metadata-only S3 operations, addressing the
 /// version the target assigned.
@@ -1001,7 +1139,22 @@ async fn sync_drifted_replica_metadata(
                             aws_sdk_s3::primitives::DateTime::from_secs(retain_until.unix_timestamp()),
                         )
                         .await
-                        .map_err(|e| ReplicaMetadataSyncError::io("put_object_retention", e))?;
+                        .map_err(|e| {
+                            if let SdkError::ServiceError(service) = e.as_ref()
+                                && expired_retention_rejection(
+                                    retain_until,
+                                    OffsetDateTime::now_utc(),
+                                    Some(service.raw().status().as_u16()),
+                                    service.err().code(),
+                                    service.err().message(),
+                                )
+                            {
+                                return std::io::Error::other(ExpiredRetentionRejection(
+                                    "put_object_retention: retain until date must be in the future".to_string(),
+                                ));
+                            }
+                            ReplicaMetadataSyncError::io("put_object_retention", e)
+                        })?;
                     applied = true;
                 }
             }
@@ -2231,7 +2384,7 @@ async fn resync_worker_replicate_object<S: ReplicationStorage>(
 
     roi.op_type = ReplicationType::ExistingObject;
     roi.event_type = REPLICATE_EXISTING.to_string();
-    let (_, disposition) = replicate_object_with_outcome(roi, storage.clone(), false).await;
+    let (_, disposition) = replicate_object_with_outcome(roi, storage.clone(), ReplicationAttemptOrigin::ManualResync).await;
     disposition == ReplicationAttemptDisposition::LockBusy && roi.version_id.is_some_and(|id| !id.is_nil())
 }
 
@@ -2362,7 +2515,6 @@ fn spawn_resync_object_workers<S: ReplicationStorage>(
 
 pub async fn get_heal_replicate_object_info(oi: &ObjectInfo, rcfg: &ReplicationConfig) -> Result<ReplicateObjectInfo> {
     let mut oi = oi.clone();
-    let mut user_defined = (*oi.user_defined).clone();
     let delete_path = heal_uses_delete_replication_path(oi.delete_marker, &oi.version_purge_status);
     let stored_delete_decision = if delete_path && !oi.replication_decision.is_empty() {
         Some(parse_replicate_decision(&oi.bucket, &oi.replication_decision)?)
@@ -2380,17 +2532,6 @@ pub async fn get_heal_replicate_object_info(oi: &ObjectInfo, rcfg: &ReplicationC
 
         if oi.replication_status_internal.is_none() && !oi.replication_status.is_empty() {
             oi.replication_status_internal = Some(format!("{role}={};", oi.replication_status.as_str()));
-        }
-
-        let keys_to_update: Vec<_> = user_defined
-            .iter()
-            .filter(|(k, _)| has_internal_suffix(k, SUFFIX_REPLICATION_RESET))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-
-        for (k, v) in keys_to_update {
-            user_defined.remove(&k);
-            user_defined.insert(target_reset_header(role), v);
         }
     }
 
@@ -2423,13 +2564,13 @@ pub async fn get_heal_replicate_object_info(oi: &ObjectInfo, rcfg: &ReplicationC
         must_replicate(
             oi.bucket.as_str(),
             &oi.name,
-            MustReplicateOptions::new(&user_defined, (*oi.user_tags).clone(), ReplicationType::Heal, false),
+            MustReplicateOptions::new(&oi.user_defined, (*oi.user_tags).clone(), ReplicationType::Heal, false),
         )
         .await
     };
 
-    let target_statuses = replication_statuses_map(&oi.replication_status_internal.clone().unwrap_or_default());
-    let target_purge_statuses = version_purge_statuses_map(&oi.version_purge_status_internal.clone().unwrap_or_default());
+    let target_statuses = replication_statuses_map(oi.replication_status_internal.as_deref().unwrap_or_default());
+    let target_purge_statuses = version_purge_statuses_map(oi.version_purge_status_internal.as_deref().unwrap_or_default());
     // A version purge is owed to the targets its purge state names, whatever
     // the configuration says now: the decision string is not persisted, so a
     // heal after restart (or after the configuration was removed or edited)
@@ -2483,7 +2624,7 @@ pub async fn get_heal_replicate_object_info(oi: &ObjectInfo, rcfg: &ReplicationC
         target_purge_statuses,
         replication_timestamp: None,
         replication_generation,
-        ssec: replication_object_is_ssec_encrypted(&user_defined),
+        ssec: replication_object_is_ssec_encrypted(&oi.user_defined),
         user_tags: (*oi.user_tags).clone(),
         checksum: oi.checksum.clone(),
         retry_count: 0,
@@ -3928,7 +4069,9 @@ fn scoped_version_purge_source(
     history: &[ObjectInfo],
     decision: &ReplicateDecision,
 ) -> Option<VersionPurgeSource> {
-    if !is_version_delete_replication(&delete.delete_object) || source.delete_marker {
+    // Pending data purges project as deleted for visibility, while their
+    // version history still holds the payload geometry and replica ledger.
+    if !is_version_delete_replication(&delete.delete_object) || source.data_blocks == 0 {
         return None;
     }
     let (ledger, corrupt) = replication_target_versions(&source.user_defined);
@@ -4477,7 +4620,9 @@ async fn replicate_delete_to_target_inner<'a>(
 }
 
 pub async fn replicate_object<S: ReplicationStorage>(roi: ReplicateObjectInfo, storage: Arc<S>) -> ReplicationState {
-    replicate_object_with_outcome(&roi, storage, false).await.0
+    replicate_object_with_outcome(&roi, storage, ReplicationAttemptOrigin::Live)
+        .await
+        .0
 }
 
 enum ReplicationStatePersistOutcome {
@@ -4548,6 +4693,7 @@ struct ReplicationStatusWriteback<'a> {
     target_version_ledger: &'a [(String, String)],
     /// `(arn, resync stamp)` for targets this attempt resynced.
     resync_stamps: &'a [(String, String)],
+    expired_retention_rejections: &'a [(String, String)],
 }
 
 /// Publish a worker's status with a storage-enforced compare-and-set token.
@@ -4564,6 +4710,7 @@ fn replication_status_writeback_options(
         replication_internal,
         target_version_ledger,
         resync_stamps,
+        expired_retention_rejections,
     } = writeback;
     let mut eval_metadata = HashMap::new();
     if let Some(status) = replication_internal {
@@ -4584,6 +4731,13 @@ fn replication_status_writeback_options(
     // re-queues it on every cycle.
     for (arn, stamp) in resync_stamps {
         insert_str(&mut eval_metadata, &format!("{SUFFIX_REPLICATION_RESET_ARN_PREFIX}{arn}"), stamp.clone());
+    }
+    for (arn, deadline) in expired_retention_rejections {
+        insert_str(
+            &mut eval_metadata,
+            &format!("{SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX}{arn}"),
+            deadline.clone(),
+        );
     }
     let mut write_opts = ObjectOptions {
         version_id: roi.version_id.map(|version_id| version_id.to_string()),
@@ -4664,6 +4818,7 @@ async fn prepare_replica_origin<S: ReplicationStorage>(
             replication_internal: None,
             target_version_ledger: &[],
             resync_stamps: &[],
+            expired_retention_rejections: &[],
         },
         ReplicationStatusWritebackMode::Update,
     );
@@ -4674,10 +4829,17 @@ async fn prepare_replica_origin<S: ReplicationStorage>(
     Ok(false)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplicationAttemptOrigin {
+    Live,
+    MrfReplay,
+    ManualResync,
+}
+
 pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
     roi: &ReplicateObjectInfo,
     storage: Arc<S>,
-    from_mrf: bool,
+    origin: ReplicationAttemptOrigin,
 ) -> (ReplicationState, ReplicationAttemptDisposition) {
     // Conflicting compatibility aliases, empty opaque timestamps, and invalid
     // mutation UUIDs are corruption, not evidence that another generation
@@ -4691,6 +4853,14 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
     let object = roi.name.clone();
 
     let tgt_arns = roi.admitted_target_arns();
+    if tgt_arns.is_empty() {
+        return (
+            roi.replication_state.clone().unwrap_or_default(),
+            ReplicationAttemptDisposition::Persisted,
+        );
+    }
+    let manual_resync = origin == ReplicationAttemptOrigin::ManualResync;
+    let target_count = tgt_arns.len();
 
     // Acquire a per-object namespace lock so that at most one worker (across all cluster
     // nodes and MRF retry goroutines) replicates this object version at a time.
@@ -4787,10 +4957,10 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
         join_set.spawn(async move {
             let tgt_info = if roi_clone.op_type == ReplicationType::Object {
                 roi_clone
-                    .replicate_object(storage_clone, tgt_client, from_mrf, &replication_lock_guard)
+                    .replicate_object(storage_clone, tgt_client, origin, &replication_lock_guard)
                     .await
             } else {
-                roi_clone.replicate_all(storage_clone, tgt_client).await
+                roi_clone.replicate_all(storage_clone, tgt_client, manual_resync).await
             };
             let source = if is_site_peer {
                 rustfs_scanner_metrics::metrics::ScannerWorkSource::SiteReplication
@@ -4838,6 +5008,15 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
         }
     }
 
+    let missing_target_outcome = rinfos.targets.len() != target_count;
+    if rinfos.targets.iter().all(ReplicatedTargetInfo::is_empty) {
+        let disposition = if missing_target_outcome {
+            ReplicationAttemptDisposition::Retry
+        } else {
+            ReplicationAttemptDisposition::Persisted
+        };
+        return (roi.replication_state.clone().unwrap_or_default(), disposition);
+    }
     let version_id = roi.version_id.map(|v| v.to_string());
 
     let previous_state = roi.replication_state.clone().unwrap_or_default();
@@ -4846,7 +5025,11 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
     let new_replication_internal = merged_state.replication_status_internal.clone();
     let mut object_info = roi.to_object_info();
     let any_target_needs_retry = rinfos.targets.iter().any(target_requires_mrf_retry);
-    let mut disposition = ReplicationAttemptDisposition::Persisted;
+    let mut disposition = if missing_target_outcome {
+        ReplicationAttemptDisposition::Retry
+    } else {
+        ReplicationAttemptDisposition::Persisted
+    };
     let mut suppress_terminal_publication = false;
     let target_version_ledger: Vec<(String, String)> = rinfos
         .targets
@@ -4860,9 +5043,24 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
         .filter(|target| !target.is_empty() && !target.resync_timestamp.is_empty())
         .map(|target| (target.arn.clone(), target.resync_timestamp.clone()))
         .collect();
+    let expired_retention_rejections: Vec<_> = rinfos
+        .targets
+        .iter()
+        .filter(|target| !target.is_empty())
+        .filter_map(|target| {
+            let deadline = target.expired_retention_rejection.clone().or_else(|| {
+                (manual_resync
+                    && target.replication_status == ReplicationStatusType::Completed
+                    && target.prev_replication_status == ReplicationStatusType::Failed)
+                    .then(String::new)
+            })?;
+            Some((target.arn.clone(), deadline))
+        })
+        .collect();
     let state_update_needed = roi.replication_status_internal != new_replication_internal
         || rinfos.replication_resynced()
-        || !target_version_ledger.is_empty();
+        || !target_version_ledger.is_empty()
+        || !expired_retention_rejections.is_empty();
     let writeback_mode = replication_status_writeback_mode(state_update_needed);
 
     match persist_replication_state_if_current(
@@ -4873,6 +5071,7 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
             replication_internal: new_replication_internal.as_ref(),
             target_version_ledger: &target_version_ledger,
             resync_stamps: &resync_stamps,
+            expired_retention_rejections: &expired_retention_rejections,
         },
         writeback_mode,
         &mut object_info,
@@ -4880,7 +5079,7 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
     .await
     {
         Ok(ReplicationStatePersistOutcome::Updated) => {
-            if any_target_needs_retry {
+            if any_target_needs_retry && !missing_target_outcome {
                 disposition = ReplicationAttemptDisposition::PersistedTargetNeedsRetry;
             }
         }
@@ -5078,10 +5277,15 @@ trait ReplicateObjectInfoExt {
         &self,
         storage: Arc<S>,
         tgt_client: Arc<TargetClient>,
-        from_mrf: bool,
+        origin: ReplicationAttemptOrigin,
         replication_lock_guard: &rustfs_lock::NamespaceLockGuard,
     ) -> ReplicatedTargetInfo;
-    async fn replicate_all<S: ReplicationStorage>(&self, storage: Arc<S>, tgt_client: Arc<TargetClient>) -> ReplicatedTargetInfo;
+    async fn replicate_all<S: ReplicationStorage>(
+        &self,
+        storage: Arc<S>,
+        tgt_client: Arc<TargetClient>,
+        manual_resync: bool,
+    ) -> ReplicatedTargetInfo;
     fn to_object_info(&self) -> ObjectInfo;
 }
 
@@ -5090,7 +5294,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         &self,
         storage: Arc<S>,
         tgt_client: Arc<TargetClient>,
-        from_mrf: bool,
+        origin: ReplicationAttemptOrigin,
         replication_lock_guard: &rustfs_lock::NamespaceLockGuard,
     ) -> ReplicatedTargetInfo {
         let bucket = self.bucket.clone();
@@ -5165,7 +5369,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
             ..Default::default()
         };
 
-        let reconcile_origin = if from_mrf {
+        let reconcile_origin = if origin == ReplicationAttemptOrigin::MrfReplay {
             true
         } else if tgt_client.uses_replica_source_version_marker() && self.version_id.is_some_and(|id| !id.is_nil()) {
             match prepare_replica_origin(self, storage.as_ref(), &tgt_client, &obj_opts, replication_lock_guard).await {
@@ -5179,7 +5383,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
             false
         };
 
-        let mut gr = match storage
+        let gr = match storage
             .get_object_reader(&bucket, &object, None, HeaderMap::new(), &obj_opts)
             .await
         {
@@ -5213,6 +5417,9 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         };
 
         let object_info = gr.object_info.clone();
+        if target_retention_retry_blocked(&object_info, &tgt_client) {
+            return ReplicatedTargetInfo::default();
+        }
 
         rinfo.prev_replication_status = object_info.target_replication_status(&tgt_client.arn);
 
@@ -5432,42 +5639,28 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         }
 
         let source_version_id = self.version_id;
-        let assigned_version_id = if is_multipart {
-            replicate_object_with_multipart(MultipartReplicationContext {
-                storage: storage.clone(),
-                cli: tgt_client.clone(),
-                src_bucket: &bucket,
-                dst_bucket: &tgt_client.bucket,
+        let assigned_version_id = replicate_payload_to_target(
+            ReplicationPayloadContext {
+                storage: &storage,
+                tgt_client: &tgt_client,
+                bucket: &bucket,
                 object: &object,
                 object_info: &object_info,
                 obj_opts: &obj_opts,
                 arn: &rinfo.arn,
+                transfer_size,
+                is_multipart,
                 put_opts,
-                full_stream: Some(gr.stream),
-            })
-            .await
-        } else {
-            gr.stream = wrap_with_bandwidth_monitor(gr.stream, &put_opts, &bucket, &rinfo.arn);
-            let byte_stream = async_read_to_bytestream(gr.stream);
-            tgt_client
-                .put_object(&tgt_client.bucket, &object, transfer_size, byte_stream, &put_opts)
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))
-                .and_then(|response| {
-                    audit_target_version_identity(
-                        &tgt_client,
-                        &put_opts.internal.source_version_id,
-                        response.version_id.as_deref(),
-                    );
-                    verify_single_part_replica(&object_info, &response, obj_opts.raw_data_movement_read)
-                        .map(|()| response.version_id)
-                })
-        };
+            },
+            gr,
+        )
+        .await;
         let assigned_version_id = match assigned_version_id {
             Ok(assigned_version_id) => assigned_version_id,
             Err(err) => {
                 rinfo.replication_status = ReplicationStatusType::Failed;
                 rinfo.error = Some(err.to_string());
+                record_expired_retention_rejection(&mut rinfo, &object_info, &tgt_client, &err);
                 warn!(
                     event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
                     component = LOG_COMPONENT_ECSTORE,
@@ -5501,7 +5694,12 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         rinfo
     }
 
-    async fn replicate_all<S: ReplicationStorage>(&self, storage: Arc<S>, tgt_client: Arc<TargetClient>) -> ReplicatedTargetInfo {
+    async fn replicate_all<S: ReplicationStorage>(
+        &self,
+        storage: Arc<S>,
+        tgt_client: Arc<TargetClient>,
+        manual_resync: bool,
+    ) -> ReplicatedTargetInfo {
         let start_time = OffsetDateTime::now_utc();
 
         let bucket = self.bucket.clone();
@@ -5548,6 +5746,9 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         };
 
         let object_info = gr.object_info.clone();
+        if !manual_resync && target_retention_retry_blocked(&object_info, &tgt_client) {
+            return ReplicatedTargetInfo::default();
+        }
 
         rinfo.prev_replication_status = object_info.target_replication_status(&tgt_client.arn);
 
@@ -5622,8 +5823,8 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
             }
         };
 
-        match replicate_all_payload_to_target(
-            ReplicateAllPayloadContext {
+        match replicate_payload_to_target(
+            ReplicationPayloadContext {
                 storage: &storage,
                 tgt_client: &tgt_client,
                 bucket: &bucket,
@@ -5643,6 +5844,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                 rinfo.target_version_id = assigned_target_version_id(assigned_version_id, self.version_id);
             }
             Err(err) => {
+                record_expired_retention_rejection(&mut rinfo, &object_info, &tgt_client, &err);
                 fail_replicate_all_put_object(&mut rinfo, &tgt_client, &bucket, &object, &err, start_time).await;
                 return rinfo;
             }
@@ -6017,6 +6219,7 @@ async fn resolve_replicate_all_action(
                             {
                                 rinfo.replication_status = ReplicationStatusType::Failed;
                                 rinfo.error = Some(err.to_string());
+                                record_expired_retention_rejection(rinfo, &object_info, tgt_client, &err);
                                 warn!(
                                     event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
                                     component = LOG_COMPONENT_ECSTORE,
@@ -6156,7 +6359,7 @@ fn fail_replicate_all_put_options(
 
 /// Borrowed inputs shared by both transports of the `replicate_all` payload
 /// transfer step.
-struct ReplicateAllPayloadContext<'a, S: ReplicationObjectIO> {
+struct ReplicationPayloadContext<'a, S: ReplicationObjectIO> {
     storage: &'a Arc<S>,
     tgt_client: &'a Arc<TargetClient>,
     bucket: &'a str,
@@ -6182,8 +6385,8 @@ fn assigned_target_version_id(assigned_version_id: Option<String>, source_versio
 /// Ship the object payload to the replication target over the multipart or
 /// single-put transport. Returns the version id the target assigned (when it
 /// reported one), or the transport error when the upload fails.
-async fn replicate_all_payload_to_target<S: ReplicationObjectIO>(
-    ctx: ReplicateAllPayloadContext<'_, S>,
+async fn replicate_payload_to_target<S: ReplicationObjectIO>(
+    ctx: ReplicationPayloadContext<'_, S>,
     mut gr: GetObjectReader,
 ) -> std::io::Result<Option<String>> {
     // Fail before streaming a body the target is required to reject: an S3
@@ -6215,7 +6418,7 @@ async fn replicate_all_payload_to_target<S: ReplicationObjectIO>(
         ctx.tgt_client
             .put_object(&ctx.tgt_client.bucket, ctx.object, ctx.transfer_size, byte_stream, &ctx.put_opts)
             .await
-            .map_err(|e| std::io::Error::other(e.to_string()))
+            .map_err(|e| upload_target_error(e, ctx.put_opts.retain_until_date))
             .and_then(|response| {
                 audit_target_version_identity(
                     ctx.tgt_client,
@@ -6299,8 +6502,9 @@ async fn replicate_object_with_multipart<S: ReplicationObjectIO>(
             }
             Err(e) => {
                 attempts += 1;
-                if attempts > 3 {
-                    return Err(std::io::Error::other(e.to_string()));
+                let error = upload_target_error(e, ctx.put_opts.retain_until_date);
+                if attempts > 3 || error.get_ref().is_some_and(|error| error.is::<ExpiredRetentionRejection>()) {
+                    return Err(error);
                 }
 
                 tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -6672,6 +6876,99 @@ async fn replicate_multipart_parts_and_complete<S: ReplicationObjectIO>(
 mod tests {
     use super::super::replication_filemeta_boundary::ReplicateTargetDecision;
     use super::super::replication_object_decision_boundary::ReplicationMultipartPlanError;
+
+    #[test]
+    fn guarded_data_purge_preserves_ledger_for_hidden_payload_versions() {
+        let version = Uuid::from_u128(1);
+        let arn = "arn:rustfs:replication:target";
+        let mut metadata = HashMap::new();
+        insert_str(
+            &mut metadata,
+            &format!("{SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX}{arn}"),
+            "assigned-version".to_owned(),
+        );
+        let delete = DeletedObjectReplicationInfo {
+            delete_object: super::super::replication_storage_boundary::ReplicationDeletedObject {
+                version_id: Some(version),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let source = ObjectInfo {
+            version_id: Some(version),
+            delete_marker: true,
+            data_blocks: 1,
+            etag: Some("source-etag".to_owned()),
+            user_defined: Arc::new(metadata),
+            ..Default::default()
+        };
+        let decision = replicate_decision_for_admitted_targets(&[arn.to_owned()]);
+        let purge_source = scoped_version_purge_source(&delete, &source, &[], &decision)
+            .expect("hidden payload keeps its exact replica identity");
+        assert_eq!(purge_source.ledger[arn], "assigned-version");
+        assert_eq!(purge_source.etag.as_deref(), Some("source-etag"));
+
+        let marker = ObjectInfo {
+            data_blocks: 0,
+            ..source
+        };
+        assert!(scoped_version_purge_source(&delete, &marker, &[], &decision).is_none());
+    }
+
+    #[test]
+    fn retention_retry_admission_requires_agreeing_aliases_for_the_exact_target() {
+        let deadline = "2001-01-01T00:00:00Z";
+        let fingerprint = [42_u8; 32];
+        let upper_arn = "arn:target:A";
+        let lower_arn = "arn:target:a";
+        let suffix = format!("{SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX}{upper_arn}");
+        let mut metadata = HashMap::from([(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_owned(), deadline.to_owned())]);
+        insert_str(&mut metadata, &suffix, format!("{}|{deadline}", rustfs_utils::crypto::hex(fingerprint)));
+        let mut source = ObjectInfo {
+            user_defined: Arc::new(metadata),
+            replication_status_internal: Some(format!("{upper_arn}=FAILED;{lower_arn}=FAILED;")),
+            ..Default::default()
+        };
+        assert_eq!(recorded_retention_rejection(&source, upper_arn), Some(fingerprint));
+        assert_eq!(recorded_retention_rejection(&source, lower_arn), None);
+
+        // A differently cased compatibility prefix still participates in comparison.
+        Arc::make_mut(&mut source.user_defined).insert(
+            format!("X-Minio-Internal-{suffix}"),
+            format!("{}|{deadline}", rustfs_utils::crypto::hex([11_u8; 32])),
+        );
+        assert_eq!(recorded_retention_rejection(&source, upper_arn), None);
+    }
+
+    #[test]
+    fn expired_retention_requires_a_failed_target_with_current_deadline_and_bound_destination() {
+        let deadline = "2001-01-01T00:00:00Z";
+        let arn = "arn:target";
+        let suffix = format!("{SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX}{arn}");
+        let fingerprint = [42_u8; 32];
+        let mut metadata = HashMap::from([(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_owned(), deadline.to_owned())]);
+        insert_str(&mut metadata, &suffix, deadline.to_owned());
+        let mut source = ObjectInfo {
+            user_defined: Arc::new(metadata),
+            replication_status_internal: Some(format!("{arn}=FAILED;")),
+            ..Default::default()
+        };
+        assert_eq!(recorded_retention_rejection(&source, arn), None);
+
+        insert_str(
+            Arc::make_mut(&mut source.user_defined),
+            &suffix,
+            format!("{}|{deadline}", rustfs_utils::crypto::hex(fingerprint)),
+        );
+        assert_eq!(recorded_retention_rejection(&source, arn), Some(fingerprint));
+        source.replication_status_internal = Some(format!("{arn}=COMPLETED;"));
+        assert_eq!(recorded_retention_rejection(&source, arn), None);
+
+        source.replication_status_internal = Some(format!("{arn}=FAILED;"));
+        Arc::make_mut(&mut source.user_defined)
+            .insert(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_owned(), "2100-01-01T00:00:00Z".to_owned());
+        assert_eq!(recorded_retention_rejection(&source, arn), None);
+    }
 
     #[test]
     fn verify_single_part_replica_exempts_managed_sse_sources() {
@@ -10512,8 +10809,8 @@ mod tests {
             }
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(30),
-                replicate_all_payload_to_target(
-                    ReplicateAllPayloadContext {
+                replicate_payload_to_target(
+                    ReplicationPayloadContext {
                         storage: &source,
                         tgt_client: &target,
                         bucket: "source",
@@ -10731,8 +11028,8 @@ mod tests {
                 .expect("open the existing full-object stream");
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(30),
-                replicate_all_payload_to_target(
-                    ReplicateAllPayloadContext {
+                replicate_payload_to_target(
+                    ReplicationPayloadContext {
                         storage: &source,
                         tgt_client: &target,
                         bucket: "source",

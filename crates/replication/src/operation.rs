@@ -31,7 +31,9 @@ use crate::{
 
 #[derive(Debug, Clone, Default)]
 pub struct MustReplicateOptions {
-    meta: HashMap<String, String>,
+    header_status: ReplicationStatusType,
+    user_tags: String,
+    target_statuses: Option<String>,
     status: ReplicationStatusType,
     op_type: ReplicationType,
     replication_request: bool,
@@ -39,13 +41,25 @@ pub struct MustReplicateOptions {
 
 impl MustReplicateOptions {
     pub fn new(meta: &HashMap<String, String>, user_tags: String, op_type: ReplicationType, replication_request: bool) -> Self {
-        let mut meta = meta.clone();
-        if !user_tags.is_empty() {
-            meta.insert(AMZ_OBJECT_TAGGING.to_string(), user_tags);
-        }
+        let header_status = meta
+            .get(AMZ_BUCKET_REPLICATION_STATUS)
+            .map(|status| ReplicationStatusType::from(status.as_str()))
+            .unwrap_or_default();
+        let user_tags = if user_tags.is_empty() {
+            meta.get(AMZ_OBJECT_TAGGING).cloned().unwrap_or_default()
+        } else {
+            user_tags
+        };
+        let target_statuses = if op_type == ReplicationType::Metadata {
+            get_consistent_internal_metadata(meta, SUFFIX_REPLICATION_STATUS).map(str::to_owned)
+        } else {
+            None
+        };
 
         Self {
-            meta,
+            header_status,
+            user_tags,
+            target_statuses,
             status: ReplicationStatusType::default(),
             op_type,
             replication_request,
@@ -57,14 +71,18 @@ impl MustReplicateOptions {
         self
     }
 
+    /// Treats a version as a source candidate when evaluating existing-object rules.
+    pub fn without_replication_status_header(mut self) -> Self {
+        self.header_status = ReplicationStatusType::default();
+        self
+    }
+
     pub fn replication_status(&self) -> ReplicationStatusType {
-        if let Some(rs) = self.meta.get(AMZ_BUCKET_REPLICATION_STATUS) {
-            let status = ReplicationStatusType::from(rs.as_str());
-            if !status.is_empty() {
-                return status;
-            }
+        if self.header_status.is_empty() {
+            self.status.clone()
+        } else {
+            self.header_status.clone()
         }
-        self.status.clone()
     }
 
     pub fn is_existing_object_replication(&self) -> bool {
@@ -80,7 +98,7 @@ impl MustReplicateOptions {
     }
 
     pub fn user_tags(&self) -> &str {
-        self.meta.get(AMZ_OBJECT_TAGGING).map(String::as_str).unwrap_or_default()
+        &self.user_tags
     }
 
     pub fn metadata_target_is_eligible(&self, arn: &str) -> bool {
@@ -99,7 +117,7 @@ impl MustReplicateOptions {
             return true;
         }
 
-        let Some(statuses) = get_consistent_internal_metadata(&self.meta, SUFFIX_REPLICATION_STATUS) else {
+        let Some(statuses) = self.target_statuses.as_deref() else {
             return false;
         };
         let mut admitted = None;
@@ -355,7 +373,8 @@ mod tests {
         should_use_existing_delete_replication_info, should_use_existing_delete_replication_source,
     };
     use crate::http::{
-        AMZ_BUCKET_REPLICATION_STATUS, SSEC_ALGORITHM_HEADER, SUFFIX_REPLICATION_STATUS, insert_internal_metadata,
+        AMZ_BUCKET_REPLICATION_STATUS, AMZ_OBJECT_TAGGING, SSEC_ALGORITHM_HEADER, SUFFIX_REPLICATION_STATUS,
+        insert_internal_metadata,
     };
     use crate::storage_api::ObjectToDelete;
     use crate::{ReplicationStatusType, ReplicationType, VersionPurgeStatusType, target_reset_header};
@@ -392,6 +411,19 @@ mod tests {
             .with_replication_status(ReplicationStatusType::Replica);
 
         assert_eq!(options.replication_status(), ReplicationStatusType::Replica);
+    }
+
+    #[test]
+    fn existing_object_options_preserve_tags_when_ignoring_the_replica_header() {
+        let meta = HashMap::from([
+            (AMZ_BUCKET_REPLICATION_STATUS.to_owned(), "REPLICA".to_owned()),
+            (AMZ_OBJECT_TAGGING.to_owned(), "env=prod".to_owned()),
+        ]);
+        let options = MustReplicateOptions::new(&meta, String::new(), ReplicationType::ExistingObject, false);
+        assert_eq!(options.replication_status(), ReplicationStatusType::Replica);
+        let options = options.without_replication_status_header();
+        assert!(options.replication_status().is_empty());
+        assert_eq!(options.user_tags(), "env=prod");
     }
 
     #[test]
