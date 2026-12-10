@@ -4,7 +4,7 @@ description: Prepare an exact RustFS Cargo version or align installation referen
 ---
 # Release Version Files
 
-Require an exact target; ask if missing or ambiguous. Reject targets containing `-preview`: those identify candidates, not product versions or new public tags. Infer `post-release` only from an explicit request or parent workflow; otherwise use `prepare`. Delivery defaults to local edit/verify; commit, push, PR, and merge follow existing authorization and [Git rules](../../references/pull-requests.md).
+Require an exact target; ask if missing or ambiguous. An explicitly requested public `X.Y.Z-preview.N` is a product prerelease. Distinguish it from the additional `-preview.<run_number>` on an internal candidate ID; never use an internal candidate ID as a product version or public tag. Infer `post-release` only from an explicit request or parent workflow; otherwise use `prepare`. Delivery defaults to local edit/verify; commit, push, PR, and merge follow existing authorization and [Git rules](../../references/pull-requests.md).
 
 | Stage | Files and constraints |
 |---|---|

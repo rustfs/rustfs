@@ -176,6 +176,15 @@ class InputIdentityTests(unittest.TestCase):
     def test_valid_frozen_candidate(self):
         self.assertEqual(candidate.validate_inputs(inputs()), inputs())
 
+    def test_public_preview_version_is_distinct_from_internal_candidate(self):
+        record = inputs()
+        record["version"] = "1.1.0-preview.1"
+        record["candidate_id"] = "1.1.0-preview.1-preview.7"
+        self.assertEqual(candidate.validate_inputs(record), record)
+        for version in ("1.1.0-preview.01", "1.1.0-preview", "1.1.0-preview.1-preview.7"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                candidate.validate_inputs(dict(record, version=version))
+
     def test_moving_or_injected_inputs_rejected(self):
         changes = [("source_sha", "main"), ("version", "1.2.3\nTAG=bad"), ("version", "01.2.3"),
                    ("candidate_id", "1.2.3-preview.8"), ("toolchain", "stable"), ("origin_run_id", True),
