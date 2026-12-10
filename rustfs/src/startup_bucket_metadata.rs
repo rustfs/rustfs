@@ -185,7 +185,18 @@ fn metadata_startup_error_is_retryable(error: &IoError) -> bool {
     error
         .get_ref()
         .and_then(|source| source.downcast_ref::<StorageError>())
-        .is_some_and(StorageError::is_quorum_error)
+        .is_some_and(|err| {
+            err.is_quorum_error()
+                || matches!(
+                    err,
+                    StorageError::Timeout
+                        | StorageError::FaultyRemoteDisk
+                        | StorageError::FaultyDisk
+                        | StorageError::DiskNotFound
+                        | StorageError::Lock(_)
+                        | StorageError::NamespaceLockQuorumUnavailable { .. }
+                )
+        })
 }
 
 /// Publishes the on-demand migration module switch, installs the app-layer
@@ -465,6 +476,39 @@ mod tests {
         ] {
             assert!(!metadata_startup_error_is_retryable(&error));
         }
+    }
+
+    #[tokio::test]
+    async fn metadata_startup_retries_typed_timeout_and_remote_disk_errors() {
+        for transient in [
+            StorageError::Timeout,
+            StorageError::FaultyRemoteDisk,
+            StorageError::DiskNotFound,
+        ] {
+            assert!(
+                metadata_startup_error_is_retryable(&IoError::other(transient)),
+                "typed transient startup storage error must be retryable"
+            );
+        }
+
+        let mut attempts = 0;
+        retry_metadata_startup_with(
+            &CancellationToken::new(),
+            "list_buckets",
+            &mut || {
+                attempts += 1;
+                std::future::ready(if attempts == 1 {
+                    Err(IoError::other(StorageError::Timeout))
+                } else {
+                    Ok(())
+                })
+            },
+            2,
+            Duration::ZERO,
+        )
+        .await
+        .expect("transient timeout during peer restart must be retried");
+        assert_eq!(attempts, 2);
     }
 
     #[tokio::test(start_paused = true)]
