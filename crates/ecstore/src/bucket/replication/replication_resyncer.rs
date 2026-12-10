@@ -24,7 +24,7 @@ use super::replication_filemeta_boundary::metadata_keys;
 use super::replication_filemeta_boundary::{
     REPLICATE_EXISTING, ReplicateDecision, ReplicateObjectInfo, ReplicatedInfos, ReplicatedTargetInfo, ReplicationAction,
     ReplicationState, ReplicationStatusType, ReplicationType, ResyncDecision, VersionPurgeStatusType, get_replication_state,
-    parse_replicate_decision, replicate_decision_for_admitted_targets, replication_statuses_map, version_purge_statuses_map,
+    parse_replicate_decision, replicate_decision_for_admitted_targets,
 };
 use super::replication_lock_boundary::{ReplicationLockTiming, acquire_object_write_lock};
 use super::replication_logging::{EVENT_RESYNC_CONFIG_LOOKUP_SKIPPED, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REPLICATION_RESYNC};
@@ -964,11 +964,11 @@ fn retention_rejection_aliases<'a>(
     })
 }
 
-fn recorded_retention_rejection(source: &ObjectInfo, arn: &str) -> Option<[u8; 32]> {
-    let deadline = source_retention_deadline(source)?;
-    if source.target_replication_status(arn) != ReplicationStatusType::Failed {
+fn recorded_retention_rejection(source: &ObjectInfo, arn: &str, status: &ReplicationStatusType) -> Option<[u8; 32]> {
+    if *status != ReplicationStatusType::Failed {
         return None;
     }
+    let deadline = source_retention_deadline(source)?;
 
     let mut aliases =
         retention_rejection_aliases(source, deadline).filter_map(|(target, fingerprint)| (target == arn).then_some(fingerprint));
@@ -976,8 +976,8 @@ fn recorded_retention_rejection(source: &ObjectInfo, arn: &str) -> Option<[u8; 3
     aliases.all(|alias| alias == Some(fingerprint)).then_some(fingerprint)
 }
 
-fn target_retention_retry_blocked(source: &ObjectInfo, target: &TargetClient) -> bool {
-    recorded_retention_rejection(source, &target.arn)
+fn target_retention_retry_blocked(source: &ObjectInfo, target: &TargetClient, status: &ReplicationStatusType) -> bool {
+    recorded_retention_rejection(source, &target.arn, status)
         .is_some_and(|fingerprint| fingerprint == replication_destination_fingerprint(target))
 }
 
@@ -2632,8 +2632,7 @@ pub fn get_heal_replicate_object_info<'a>(
             .await
         };
 
-        let target_statuses = replication_statuses_map(oi.replication_status_internal.as_deref().unwrap_or_default());
-        let target_purge_statuses = version_purge_statuses_map(oi.version_purge_status_internal.as_deref().unwrap_or_default());
+        let mut replication_state = oi.replication_state();
         // A version purge is owed to the targets its purge state names, whatever
         // the configuration says now: the decision string is not persisted, so a
         // heal after restart (or after the configuration was removed or edited)
@@ -2641,7 +2640,8 @@ pub fn get_heal_replicate_object_info<'a>(
         // block DeleteBucket forever (rustfs/backlog#2340). The delete worker
         // settles a target the configuration no longer names as abandoned.
         let dsc = if delete_path && !dsc.replicate_any() {
-            let owed: Vec<String> = target_purge_statuses
+            let owed: Vec<String> = replication_state
+                .purge_targets
                 .iter()
                 .filter(|(_, status)| matches!(status, VersionPurgeStatusType::Pending | VersionPurgeStatusType::Failed))
                 .map(|(arn, _)| arn.clone())
@@ -2657,9 +2657,10 @@ pub fn get_heal_replicate_object_info<'a>(
         let existing_obj_resync = if delete_path && !has_stored_delete_decision && !delete_state.0 && !delete_state.1 {
             Default::default()
         } else {
-            rcfg.resync(oi.clone(), dsc.clone(), &target_statuses).await
+            rcfg.resync(oi.clone(), dsc.clone(), &replication_state.targets).await
         };
-        let mut replication_state = oi.replication_state();
+        let target_statuses = replication_state.targets.clone();
+        let target_purge_statuses = replication_state.purge_targets.clone();
         replication_state.replicate_decision_str = dsc.to_string();
         let actual_size = oi.get_actual_size_or_physical();
         let replication_generation = oi.replication_generation_snapshot();
@@ -5470,12 +5471,11 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                 }
             };
 
-            let object_info = gr.object_info.clone();
-            if target_retention_retry_blocked(&object_info, &tgt_client) {
+            let GetObjectReader { object_info, stream, .. } = gr;
+            rinfo.prev_replication_status = object_info.target_replication_status(&tgt_client.arn);
+            if target_retention_retry_blocked(&object_info, &tgt_client, &rinfo.prev_replication_status) {
                 return ReplicatedTargetInfo::default();
             }
-
-            rinfo.prev_replication_status = object_info.target_replication_status(&tgt_client.arn);
 
             let size = match object_info.get_actual_size() {
                 Ok(size) => size,
@@ -5672,7 +5672,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
             };
 
             if let Some(reason) = replication_single_put_size_error(is_multipart, transfer_size, object_info.etag.as_deref()) {
-                drop(gr);
+                drop(stream);
                 rinfo.replication_status = ReplicationStatusType::Failed;
                 rinfo.error = Some(reason.clone());
                 warn!(
@@ -5713,7 +5713,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                     is_multipart,
                     put_opts,
                 },
-                gr,
+                stream,
             )
             .await;
             let assigned_version_id = match assigned_version_id {
@@ -5815,12 +5815,11 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
             }
         };
 
-        let object_info = gr.object_info.clone();
-        if !manual_resync && target_retention_retry_blocked(&object_info, &tgt_client) {
+        let GetObjectReader { object_info, stream, .. } = gr;
+        rinfo.prev_replication_status = object_info.target_replication_status(&tgt_client.arn);
+        if !manual_resync && target_retention_retry_blocked(&object_info, &tgt_client, &rinfo.prev_replication_status) {
             return ReplicatedTargetInfo::default();
         }
-
-        rinfo.prev_replication_status = object_info.target_replication_status(&tgt_client.arn);
 
         let size = match object_info.get_actual_size() {
             Ok(size) => size,
@@ -5912,7 +5911,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                 is_multipart,
                 put_opts,
             },
-            gr,
+            stream,
         )
         .await
         {
@@ -6462,11 +6461,9 @@ fn assigned_target_version_id(assigned_version_id: Option<String>, source_versio
 /// reported one), or the transport error when the upload fails.
 fn replicate_payload_to_target<'a, S: ReplicationObjectIO>(
     ctx: ReplicationPayloadContext<'a, S>,
-    gr: GetObjectReader,
+    stream: Box<dyn AsyncRead + Unpin + Send + Sync>,
 ) -> BoxFuture<'a, std::io::Result<Option<String>>> {
     Box::pin(async move {
-        let mut gr = gr;
-
         if ctx.is_multipart {
             replicate_object_with_multipart(MultipartReplicationContext {
                 storage: ctx.storage.clone(),
@@ -6478,12 +6475,12 @@ fn replicate_payload_to_target<'a, S: ReplicationObjectIO>(
                 obj_opts: ctx.obj_opts,
                 arn: ctx.arn,
                 put_opts: ctx.put_opts,
-                full_stream: Some(gr.stream),
+                full_stream: Some(stream),
             })
             .await
         } else {
-            gr.stream = wrap_with_bandwidth_monitor(gr.stream, &ctx.put_opts, ctx.bucket, ctx.arn);
-            let byte_stream = async_read_to_bytestream(gr.stream);
+            let stream = wrap_with_bandwidth_monitor(stream, &ctx.put_opts, ctx.bucket, ctx.arn);
+            let byte_stream = async_read_to_bytestream(stream);
             ctx.tgt_client
                 .put_object(&ctx.tgt_client.bucket, ctx.object, ctx.transfer_size, byte_stream, &ctx.put_opts)
                 .await
@@ -7008,15 +7005,24 @@ mod tests {
             replication_status_internal: Some(format!("{upper_arn}=FAILED;{lower_arn}=FAILED;")),
             ..Default::default()
         };
-        assert_eq!(recorded_retention_rejection(&source, upper_arn), Some(fingerprint));
-        assert_eq!(recorded_retention_rejection(&source, lower_arn), None);
+        assert_eq!(
+            recorded_retention_rejection(&source, upper_arn, &source.target_replication_status(upper_arn)),
+            Some(fingerprint)
+        );
+        assert_eq!(
+            recorded_retention_rejection(&source, lower_arn, &source.target_replication_status(lower_arn)),
+            None
+        );
 
         // A differently cased compatibility prefix still participates in comparison.
         Arc::make_mut(&mut source.user_defined).insert(
             format!("X-Minio-Internal-{suffix}"),
             format!("{}|{deadline}", rustfs_utils::crypto::hex([11_u8; 32])),
         );
-        assert_eq!(recorded_retention_rejection(&source, upper_arn), None);
+        assert_eq!(
+            recorded_retention_rejection(&source, upper_arn, &source.target_replication_status(upper_arn)),
+            None
+        );
     }
 
     #[test]
@@ -7032,21 +7038,24 @@ mod tests {
             replication_status_internal: Some(format!("{arn}=FAILED;")),
             ..Default::default()
         };
-        assert_eq!(recorded_retention_rejection(&source, arn), None);
+        assert_eq!(recorded_retention_rejection(&source, arn, &source.target_replication_status(arn)), None);
 
         insert_str(
             Arc::make_mut(&mut source.user_defined),
             &suffix,
             format!("{}|{deadline}", rustfs_utils::crypto::hex(fingerprint)),
         );
-        assert_eq!(recorded_retention_rejection(&source, arn), Some(fingerprint));
+        assert_eq!(
+            recorded_retention_rejection(&source, arn, &source.target_replication_status(arn)),
+            Some(fingerprint)
+        );
         source.replication_status_internal = Some(format!("{arn}=COMPLETED;"));
-        assert_eq!(recorded_retention_rejection(&source, arn), None);
+        assert_eq!(recorded_retention_rejection(&source, arn, &source.target_replication_status(arn)), None);
 
         source.replication_status_internal = Some(format!("{arn}=FAILED;"));
         Arc::make_mut(&mut source.user_defined)
             .insert(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_owned(), "2100-01-01T00:00:00Z".to_owned());
-        assert_eq!(recorded_retention_rejection(&source, arn), None);
+        assert_eq!(recorded_retention_rejection(&source, arn, &source.target_replication_status(arn)), None);
     }
 
     #[test]
@@ -10910,7 +10919,7 @@ mod tests {
                         is_multipart,
                         put_opts,
                     },
-                    reader,
+                    reader.stream,
                 ),
             )
             .await;
@@ -11129,7 +11138,7 @@ mod tests {
                         is_multipart,
                         put_opts,
                     },
-                    reader,
+                    reader.stream,
                 ),
             )
             .await;

@@ -18,7 +18,7 @@ use super::replication_error_boundary::{Error as EcstoreError, is_err_object_not
 use super::replication_filemeta_boundary::{
     MrfOpKind, MrfReplicateEntry, REPLICATE_HEAL_DELETE, ReplicateDecision, ReplicateObjectInfo, ReplicatedTargetInfo,
     ReplicationGenerationSnapshot, ReplicationStatusType, ReplicationType, ReplicationWorkerOperation, ResyncDecision,
-    replicate_decision_for_admitted_targets, replication_statuses_map, version_purge_statuses_map,
+    replicate_decision_for_admitted_targets,
 };
 use super::replication_lock_boundary::ReplicationLockTiming;
 use super::replication_logging::{EVENT_REPLICATION_CONFIG_LOOKUP_SKIPPED, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REPLICATION};
@@ -3934,15 +3934,15 @@ async fn replicate_object_info_from_object_info(
     op_type: ReplicationType,
     notification_bucket_incarnation: Option<uuid::Uuid>,
 ) -> ReplicateObjectInfo {
-    let tgt_statuses = replication_statuses_map(oi.replication_status_internal.as_deref().unwrap_or_default());
-    super::replication_resyncer::filter_expired_retention_retries(&oi, &tgt_statuses, &mut dsc, None).await;
-    let purge_statuses = version_purge_statuses_map(&oi.version_purge_status_internal.clone().unwrap_or_default());
+    let mut rstate = oi.replication_state();
+    super::replication_resyncer::filter_expired_retention_retries(&oi, &rstate.targets, &mut dsc, None).await;
+    let target_statuses = rstate.targets.clone();
+    let target_purge_statuses = rstate.purge_targets.clone();
     let replication_generation = oi.replication_generation_snapshot();
     let tm = replication_generation
         .timestamp
         .as_deref()
         .map(|value| OffsetDateTime::parse(value, &Rfc3339).unwrap_or(OffsetDateTime::UNIX_EPOCH));
-    let mut rstate = oi.replication_state();
     rstate.replicate_decision_str = dsc.to_string();
     let asz = oi.get_actual_size_or_physical();
     let ssec = replication_object_is_ssec_encrypted(&oi.user_defined);
@@ -3966,8 +3966,8 @@ async fn replicate_object_info_from_object_info(
         replication_state: Some(rstate),
         op_type,
         dsc,
-        target_statuses: tgt_statuses,
-        target_purge_statuses: purge_statuses,
+        target_statuses,
+        target_purge_statuses,
         replication_timestamp: tm,
         replication_generation,
         user_tags: (*oi.user_tags).clone(),
