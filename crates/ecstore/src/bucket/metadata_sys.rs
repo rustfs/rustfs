@@ -116,6 +116,18 @@ fn publish_bucket_config(bucket: &str, config_file: &str, stored: Option<(&[u8],
 }
 
 const BUCKET_METADATA_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const BUCKET_METADATA_REFRESH_WIDE_CLUSTER_MIN_DRIVES: usize = 256;
+const BUCKET_METADATA_REFRESH_WIDE_CLUSTER_MAX_JITTER_SECS: u64 = 180;
+const BUCKET_METADATA_REFRESH_MAX_CONCURRENT_BUCKETS: usize = 32;
+
+fn bucket_metadata_refresh_wait_duration(total_drives: usize, jitter_seed: u64) -> Duration {
+    if total_drives >= BUCKET_METADATA_REFRESH_WIDE_CLUSTER_MIN_DRIVES {
+        let jitter = jitter_seed % (BUCKET_METADATA_REFRESH_WIDE_CLUSTER_MAX_JITTER_SECS + 1);
+        BUCKET_METADATA_REFRESH_INTERVAL + Duration::from_secs(jitter)
+    } else {
+        BUCKET_METADATA_REFRESH_INTERVAL
+    }
+}
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 const LOG_SUBSYSTEM_BUCKET_METADATA: &str = "bucket_metadata";
 const EVENT_BUCKET_METADATA_LOAD_FAILED: &str = "bucket_metadata_load_failed";
@@ -487,7 +499,18 @@ fn start_refresh_buckets_metadata_loop(sys: Arc<RwLock<BucketMetadataSys>>) {
 
 async fn refresh_buckets_metadata_loop(sys: Weak<RwLock<BucketMetadataSys>>, cancel_token: CancellationToken) {
     loop {
-        if !wait_refresh_interval_or_cancel(&cancel_token, BUCKET_METADATA_REFRESH_INTERVAL).await {
+        let total_drives = if let Some(strong) = sys.upgrade() {
+            strong
+                .read()
+                .await
+                .object_store_if_live()
+                .and_then(|store| store.active_topology_node_and_drive_counts().map(|(_, drives)| drives))
+                .unwrap_or(0)
+        } else {
+            break;
+        };
+        let wait_interval = bucket_metadata_refresh_wait_duration(total_drives, rand::random::<u64>());
+        if !wait_refresh_interval_or_cancel(&cancel_token, wait_interval).await {
             break;
         }
         let Some(sys) = sys.upgrade() else {
@@ -516,7 +539,7 @@ async fn refresh_buckets_metadata_once(sys: Arc<RwLock<BucketMetadataSys>>) {
     let count = runtime_sources::endpoint_erasure_set_count()
         .map(|count| count * 10)
         .unwrap_or(10)
-        .max(1);
+        .clamp(1, BUCKET_METADATA_REFRESH_MAX_CONCURRENT_BUCKETS);
     let mut failed_buckets = HashSet::new();
 
     for chunk in buckets.chunks(count) {
@@ -9132,5 +9155,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bucket_metadata_refresh_wait_duration_staggers_wide_clusters() {
+        assert_eq!(bucket_metadata_refresh_wait_duration(16, 12345), BUCKET_METADATA_REFRESH_INTERVAL);
+        assert_eq!(bucket_metadata_refresh_wait_duration(255, 12345), BUCKET_METADATA_REFRESH_INTERVAL);
+        assert_eq!(bucket_metadata_refresh_wait_duration(256, 0), BUCKET_METADATA_REFRESH_INTERVAL);
+        let staggered = bucket_metadata_refresh_wait_duration(4096, 97);
+        assert_eq!(staggered, BUCKET_METADATA_REFRESH_INTERVAL + Duration::from_secs(97));
+        let max_staggered = bucket_metadata_refresh_wait_duration(4096, BUCKET_METADATA_REFRESH_WIDE_CLUSTER_MAX_JITTER_SECS);
+        assert_eq!(
+            max_staggered,
+            BUCKET_METADATA_REFRESH_INTERVAL + Duration::from_secs(BUCKET_METADATA_REFRESH_WIDE_CLUSTER_MAX_JITTER_SECS)
+        );
     }
 }
