@@ -24,7 +24,7 @@
 
 ## Expired Object Lock retention
 
-If a target explicitly rejects a version because its retain-until date has passed, RustFS records `FAILED` for that target and stops automatic retries for the same retention deadline. RustFS preserves the source retention and legal hold and continues replication to other eligible targets. A new retention deadline or an explicit bucket replication resync can attempt the copy again.
+If a target explicitly rejects a version because its retain-until date has passed, RustFS records `FAILED` for that target and stops automatic retries for the same retention deadline. RustFS preserves the source retention and legal hold and continues replication to other eligible targets. A new retention deadline, a replacement destination under the same target ARN, or an explicit bucket replication resync makes the version eligible for another attempt.
 
 ## Environment knobs
 

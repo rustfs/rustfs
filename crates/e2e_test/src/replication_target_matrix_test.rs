@@ -31,7 +31,7 @@
 //! Adding a target behavior the fleet has shown: add the mode to the fake
 //! target, add a row here, and record any cell that is red before the fix.
 
-use crate::common::{RustFSTestEnvironment, init_logging, replication_fast_env};
+use crate::common::{RustFSTestEnvironment, admin_request, init_logging, replication_fast_env};
 use crate::fake_s3_target::{BucketMode, FAKE_ACCESS_KEY, FAKE_SECRET_KEY};
 use crate::fake_s3_target::{FakeS3Target, FaultAction as FakeTargetFault, Operation as FakeTargetOperation, RequestRecord};
 use crate::on_demand_migration::common::{OdmEnvOptions, OdmTestEnv, fake_source_client};
@@ -409,7 +409,27 @@ async fn expired_retention_replication_stops_automatic_redrive_after_restart() -
     wait_for_replication_status_and_single_version(&client, bucket, &target, target_bucket, unlocked).await?;
     let heads = writes.map(|(key, _)| count(key, FakeTargetOperation::HeadObject));
     source.restart_server_preserving_data(vec![], &env).await?;
-    sleep(Duration::from_secs(6)).await;
+    // The restarted server has one bucket with three one-version objects. Require
+    // a completed physical scan covering all three before checking the request counts.
+    wait_until("post-restart scan of the replication bucket", || async {
+        let (status, body) = admin_request(
+            &source.url,
+            http::Method::GET,
+            "/rustfs/admin/v3/scanner/status",
+            None,
+            &source.access_key,
+            &source.secret_key,
+        )
+        .await?;
+        assert_eq!(status, http::StatusCode::OK);
+        let report: serde_json::Value = serde_json::from_str(&body)?;
+        let metrics = &report["metrics"];
+        Ok(metrics["last_cycle_result"].as_str() == Some("success")
+            && metrics["last_cycle_objects_scanned"]
+                .as_u64()
+                .is_some_and(|scanned| scanned >= 3))
+    })
+    .await?;
     for ((key, op), head_count) in writes.into_iter().zip(heads) {
         assert_eq!(count(key, FakeTargetOperation::HeadObject), head_count, "{key}");
         assert_eq!(count(key, op), 1, "{key}");
@@ -437,7 +457,7 @@ async fn expired_retention_replication_stops_automatic_redrive_after_restart() -
     let response = send_set_replication_target_update_request(
         &source,
         bucket,
-        &["credentials"],
+        &["creds"],
         serde_json::json!({
             "arn": arn,
             "endpoint": replacement.address(),
