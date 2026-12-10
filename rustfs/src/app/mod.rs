@@ -40,6 +40,7 @@ mod select_object;
 pub(crate) mod select_request;
 pub(crate) mod storage_api;
 pub(crate) mod table_list_isolation;
+pub(crate) mod table_usecase;
 pub(crate) mod vector_usecase;
 pub(crate) mod website;
 

@@ -9,8 +9,8 @@
 //! and dispatching `s3tables` `/buckets` requests while ordinary S3 requests keep the S3 stack.
 
 use super::gateway_stack::{ServerIam, attach_host_facts, live_root, service_config};
-use crate::admin::handlers::table_catalog::control_plane as tables;
 use crate::app::RequestEnvelope;
+use crate::app::table_usecase::control_plane as tables;
 use crate::runtime_sources::ServerContextSlot;
 use crate::storage_api::server::http::access::{VerifiedSignature, resolve_req_info};
 use rustfs_gateway::sig::SigLocation;
@@ -21,13 +21,13 @@ use rustfs_gateway::{
 use rustfs_gateway_adapter::{IamCredentials, RootCredentials};
 use rustfs_gateway_core::DialectError;
 use rustfs_s3_types::S3Error;
+#[cfg(test)]
+pub(crate) use rustfs_s3tables_protocol::s3tables::dialect;
 use rustfs_s3tables_protocol::s3tables::{
     Backend, CreateTableBucketResponse, ListTableBucketsResponse, MAX_BODY_BYTES, SERVICE, TableBucketError,
     TablesGatewayService, TablesRequest, TablesResponse, access_denied, bad_request, claims_tables_control_plane, internal,
     not_found, register, rest_json_error, serves,
 };
-#[cfg(test)]
-pub(crate) use rustfs_s3tables_protocol::s3tables::dialect;
 use std::sync::Arc;
 use std::time::Duration;
 use tower::{Service, ServiceExt};
@@ -136,9 +136,7 @@ impl TablesGatewayService for LiveTablesUsecase {
             match request {
                 TablesRequest::CreateTableBucket(input) => {
                     let created = tables::create_table_bucket(&envelope, &credentials, is_owner, region, &input.name).await?;
-                    Ok(TablesResponse::CreateTableBucket(CreateTableBucketResponse {
-                        arn: created.arn,
-                    }))
+                    Ok(TablesResponse::CreateTableBucket(CreateTableBucketResponse { arn: created.arn }))
                 }
                 TablesRequest::ListTableBuckets(query) => {
                     if !query.include_customer {

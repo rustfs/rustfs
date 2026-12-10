@@ -11,12 +11,13 @@
 //! Upstream: the S3 Tables gateway service. Downstream: the bucket and catalog stores.
 
 use super::*;
-use crate::admin::storage_api::contract::bucket::{BucketOperations, BucketOptions, DeleteBucketOptions, MakeBucketOptions};
+use crate::app::storage_api::table_usecase::contract::bucket::{
+    BucketOperations, BucketOptions, DeleteBucketOptions, MakeBucketOptions,
+};
 use crate::table_catalog::TableCatalogObjectBackend as _;
 use rustfs_credentials::Credentials;
-pub(crate) use rustfs_s3tables_protocol::s3tables::{
-    TABLE_BUCKET_ACCOUNT_ID, TABLE_BUCKET_ARN_SERVICE, TableBucketError, TableBucketSummary, table_bucket_arn,
-    table_bucket_name_from_arn, table_bucket_summary, validate_table_bucket_name,
+use rustfs_s3tables_protocol::s3tables::{
+    TableBucketError, TableBucketSummary, table_bucket_summary, validate_table_bucket_name,
 };
 
 const fn const_str_eq(left: &str, right: &str) -> bool {
@@ -37,7 +38,7 @@ const fn const_str_eq(left: &str, right: &str) -> bool {
 
 const _: () = assert!(const_str_eq(
     rustfs_s3tables_protocol::s3tables::BUCKET_VECTOR_STORAGE_PREFIX,
-    crate::admin::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX,
+    crate::app::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX,
 ));
 
 fn table_bucket_error_from_s3(error: S3Error) -> TableBucketError {
@@ -81,7 +82,7 @@ pub(crate) async fn create_table_bucket(
             .make_bucket(&name_owned, &MakeBucketOptions::default())
             .await
             .map_err(|error| match error {
-                crate::admin::storage_api::error::StorageError::BucketExists(_) => {
+                crate::app::storage_api::table_usecase::StorageError::BucketExists(_) => {
                     TableBucketError::Conflict(format!("table bucket {name_owned} already exists"))
                 }
                 error => TableBucketError::Internal(format!("failed to create table bucket {name_owned}: {error}")),
@@ -236,10 +237,10 @@ pub(crate) async fn delete_table_bucket(
 
 /// The delete decision and mutation, serialized against same-name bucket mutations.
 async fn delete_table_bucket_locked(
-    object_store: std::sync::Arc<crate::admin::storage_api::runtime::ECStore>,
-    backend: crate::table_catalog::EcStoreTableCatalogObjectBackend<crate::admin::storage_api::runtime::ECStore>,
-    app_context: Option<std::sync::Arc<crate::storage::runtime_sources::AppContext>>,
-    request_context: Option<crate::storage::request_context::RequestContext>,
+    object_store: std::sync::Arc<crate::app::storage_api::table_usecase::ECStore>,
+    backend: crate::table_catalog::EcStoreTableCatalogObjectBackend<crate::app::storage_api::table_usecase::ECStore>,
+    app_context: Option<std::sync::Arc<crate::app::runtime_sources::AppContext>>,
+    request_context: Option<crate::app::storage_api::table_usecase::RequestContext>,
     name: String,
 ) -> Result<(), TableBucketError> {
     let store = table_catalog_store_from_backend(backend.clone()).map_err(table_bucket_error_from_s3)?;
@@ -284,7 +285,7 @@ async fn delete_table_bucket_locked(
         .delete_bucket_with_notification_under_publication_lock(&name, false)
         .await;
     match delete_result {
-        Ok(_) | Err(crate::admin::storage_api::error::StorageError::BucketNotFound(_)) => {
+        Ok(_) | Err(crate::app::storage_api::table_usecase::StorageError::BucketNotFound(_)) => {
             drop(fence);
             // A concurrent delete that won after retirement converges to success,
             // and either way peers must drop their cached bucket metadata.
@@ -309,8 +310,8 @@ async fn delete_table_bucket_locked(
             )
             .await;
             Err(match error {
-                crate::admin::storage_api::error::StorageError::BucketNotEmpty(_)
-                | crate::admin::storage_api::error::StorageError::BucketNotEmptyWithDetails { .. } => {
+                crate::app::storage_api::table_usecase::StorageError::BucketNotEmpty(_)
+                | crate::app::storage_api::table_usecase::StorageError::BucketNotEmptyWithDetails { .. } => {
                     TableBucketError::Conflict(format!("table bucket {name} is not empty"))
                 }
                 error => TableBucketError::Internal(format!("failed to delete table bucket {name}: {error}")),
@@ -320,14 +321,14 @@ async fn delete_table_bucket_locked(
 }
 
 async fn table_bucket_enabled(
-    object_store: &crate::admin::storage_api::runtime::ECStore,
+    object_store: &crate::app::storage_api::table_usecase::ECStore,
     name: &str,
 ) -> Result<bool, TableBucketError> {
     match object_store.table_bucket_enabled(name).await {
         Ok(enabled) => Ok(enabled),
         Err(
-            crate::admin::storage_api::error::StorageError::BucketNotFound(_)
-            | crate::admin::storage_api::error::StorageError::ConfigNotFound,
+            crate::app::storage_api::table_usecase::StorageError::BucketNotFound(_)
+            | crate::app::storage_api::table_usecase::StorageError::ConfigNotFound,
         ) => Ok(false),
         Err(error) => Err(TableBucketError::Internal(format!("failed to read table bucket {name}: {error}"))),
     }
@@ -346,15 +347,31 @@ async fn authorize(
     let app_context = server_ctx
         .installed_app_context()
         .ok_or_else(|| TableBucketError::Unavailable("application context is not ready".to_owned()))?;
-    validate_admin_action_with_bucket_object_for_iam(
-        app_context.iam().handle(),
+    let conditions = crate::auth::get_condition_values_with_client_info(
         envelope.headers(),
         credentials,
-        is_owner,
-        Action::AdminAction(action),
-        envelope,
-        AdminResourceScope::bucket(bucket),
-    )
-    .await
-    .map_err(table_bucket_error_from_s3)
+        None,
+        None,
+        envelope.policy_source_addr(),
+        envelope.client_info(),
+    );
+    let allowed = app_context
+        .iam()
+        .handle()
+        .is_allowed(&rustfs_policy::policy::Args {
+            account: &credentials.access_key,
+            groups: &credentials.groups,
+            action: Action::AdminAction(action),
+            conditions: &conditions,
+            is_owner,
+            claims: credentials.claims_or_empty(),
+            deny_only: false,
+            bucket,
+            object: "",
+        })
+        .await;
+    if !allowed {
+        return Err(TableBucketError::AccessDenied);
+    }
+    Ok(())
 }

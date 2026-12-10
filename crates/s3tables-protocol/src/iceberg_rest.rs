@@ -605,17 +605,13 @@ pub fn parse_snapshot_selection_query(uri: &http::Uri) -> Result<RestTableSnapsh
                 continue;
             }
             if selection.is_some() {
-                return Err(IcebergProtocolError::bad_request(
-                    "snapshots query parameter must not be repeated",
-                ));
+                return Err(IcebergProtocolError::bad_request("snapshots query parameter must not be repeated"));
             }
             selection = Some(match value.as_ref() {
                 "all" => RestTableSnapshotSelection::All,
                 "refs" => RestTableSnapshotSelection::Refs,
                 _ => {
-                    return Err(IcebergProtocolError::bad_request(
-                        "snapshots query parameter must be all or refs",
-                    ));
+                    return Err(IcebergProtocolError::bad_request("snapshots query parameter must be all or refs"));
                 }
             });
         }
@@ -661,26 +657,20 @@ pub fn rest_pagination_from_query(uri: &http::Uri, context: RestPageContext<'_>)
             match key.as_ref() {
                 REST_PAGE_TOKEN_QUERY_PARAMETER => {
                     if page_token_seen {
-                        return Err(IcebergProtocolError::bad_request(
-                            "pageToken query parameter must not be repeated",
-                        ));
+                        return Err(IcebergProtocolError::bad_request("pageToken query parameter must not be repeated"));
                     }
                     page_token_seen = true;
                     page_token = Some(value.into_owned());
                 }
                 REST_PAGE_SIZE_QUERY_PARAMETER => {
                     if page_size.is_some() {
-                        return Err(IcebergProtocolError::bad_request(
-                            "pageSize query parameter must not be repeated",
-                        ));
+                        return Err(IcebergProtocolError::bad_request("pageSize query parameter must not be repeated"));
                     }
                     let value = value
                         .parse::<usize>()
                         .map_err(|_| IcebergProtocolError::bad_request("pageSize query parameter must be a positive integer"))?;
                     if value == 0 {
-                        return Err(IcebergProtocolError::bad_request(
-                            "pageSize query parameter must be greater than zero",
-                        ));
+                        return Err(IcebergProtocolError::bad_request("pageSize query parameter must be greater than zero"));
                     }
                     page_size = Some(value.min(REST_MAX_PAGE_SIZE));
                 }
@@ -763,10 +753,7 @@ mod tests {
             decode_namespace_path_segments("sales%1fdept.one").expect("%1f wins over literal dot"),
             vec!["sales", "dept.one"]
         );
-        assert_eq!(
-            decode_namespace_path_segments("sales.q1").expect("legacy dotted"),
-            vec!["sales", "q1"]
-        );
+        assert_eq!(decode_namespace_path_segments("sales.q1").expect("legacy dotted"), vec!["sales", "q1"]);
     }
 
     #[test]
@@ -809,10 +796,7 @@ mod tests {
     fn access_delegation_header_recognises_vended_credentials_in_csv() {
         let mut headers = HeaderMap::new();
         assert!(!requests_vended_credentials(&headers));
-        headers.append(
-            ICEBERG_ACCESS_DELEGATION_HEADER,
-            "remote-signing, vended-credentials".parse().unwrap(),
-        );
+        headers.append(ICEBERG_ACCESS_DELEGATION_HEADER, "remote-signing, vended-credentials".parse().unwrap());
         assert!(requests_vended_credentials(&headers));
     }
 
