@@ -1506,6 +1506,16 @@ pub struct ObjectOptions {
     /// replication-authorized options builders may set this.
     pub preserve_ciphertext: bool,
     pub delete_marker: bool,
+    /// An authorized replication DELETE that names the delete marker to
+    /// create through the source-version headers and carries no `versionId`
+    /// query. Only a marker creation has this shape: a version purge
+    /// addresses the version in the query. A marker that is already present
+    /// is therefore kept, so a re-delivered creation stays a creation.
+    ///
+    /// A request that carries both the query and the delete-marker header is
+    /// not covered: that shape is also used to purge a marker version, so it
+    /// keeps removing a marker that is present.
+    pub replica_delete_marker_create: bool,
     pub synthetic_version_id: bool,
 
     pub transition: TransitionOptions,
@@ -1681,6 +1691,7 @@ impl std::fmt::Debug for ObjectOptions {
             .field("replication_legalhold_timestamp", &self.replication_legalhold_timestamp)
             .field("preserve_ciphertext", &self.preserve_ciphertext)
             .field("delete_marker", &self.delete_marker)
+            .field("replica_delete_marker_create", &self.replica_delete_marker_create)
             .field("synthetic_version_id", &self.synthetic_version_id)
             .field(
                 "transition",
