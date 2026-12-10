@@ -93,9 +93,11 @@ use super::storage_api::object_usecase::object_cache::GetObjectBodySource;
 #[cfg(test)]
 use super::storage_api::object_usecase::object_cache::lookup_get_object_body_cache_hook;
 use super::storage_api::object_usecase::object_cache::{GetObjectBodyCacheHookLookup, get_object_body_cache_plaintext_len};
+#[cfg(test)]
+use super::storage_api::object_usecase::options::filter_object_metadata;
 use super::storage_api::object_usecase::options::{
-    copy_dst_opts_with_replication_authorization, copy_src_opts, del_opts_with_versioning, extract_metadata,
-    extract_metadata_from_mime_with_object_name, filter_object_metadata, get_content_sha256_with_query, get_opts,
+    collect_object_metadata_btree, copy_dst_opts_with_replication_authorization, copy_src_opts, del_opts_with_versioning,
+    extract_metadata, extract_metadata_from_mime_with_object_name, get_content_sha256_with_query, get_opts,
     has_replication_retention_update, namespace_reserved_user_metadata, normalize_content_encoding_for_storage,
     preserve_unclassified_user_metadata, put_opts_with_replication_authorization, validate_archive_content_encoding,
 };

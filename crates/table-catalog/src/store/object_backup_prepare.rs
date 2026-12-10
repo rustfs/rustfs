@@ -12,12 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(test)]
-use super::super::backup_types::TableCatalogBackupObjectPreparationStatus;
 use super::*;
 use futures::future::BoxFuture;
 
-pub(crate) enum BackupObjectPreparationRestoreGate {
+pub enum BackupObjectPreparationRestoreGate {
     Unblocked { version: Option<String> },
     Pending { controls: [(String, String); 2] },
 }
@@ -40,7 +38,7 @@ impl<B> ObjectTableCatalogStore<B>
 where
     B: TableCatalogObjectBackend,
 {
-    pub(crate) fn backup_object_preparation_restore_gate<'a>(
+    pub fn backup_object_preparation_restore_gate<'a>(
         &'a self,
         table_bucket: &'a str,
         backup: &'a ObjectCatalogBackup,
@@ -91,7 +89,7 @@ where
         })
     }
 
-    pub(crate) fn finish_backup_object_preparation_gate<'a>(
+    pub fn finish_backup_object_preparation_gate<'a>(
         &'a self,
         table_bucket: &'a str,
         gate: &'a BackupObjectPreparationRestoreGate,
@@ -116,7 +114,7 @@ where
         })
     }
 
-    pub(crate) fn read_stable_preparation_object<'a>(
+    pub fn read_stable_preparation_object<'a>(
         &'a self,
         table_bucket: &'a str,
         object: &'a str,
@@ -152,7 +150,3 @@ where
         })
     }
 }
-
-#[cfg(test)]
-#[path = "object_backup_prepare_tests.rs"]
-mod tests;

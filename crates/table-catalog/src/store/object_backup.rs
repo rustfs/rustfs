@@ -31,36 +31,36 @@ mod maintenance;
 #[path = "object_backup_prepare.rs"]
 mod prepare;
 
-pub(crate) use inventory::validate_object_catalog_backup_reference_shape;
-pub(crate) use inventory::{
+pub use inventory::validate_object_catalog_backup_reference_shape;
+pub use inventory::{
     OBJECT_CATALOG_BACKUP_REFERENCE_HASH_MAX_SIZE, OBJECT_CATALOG_BACKUP_REFERENCE_MAX_OBJECTS, ObjectCatalogBackupReference,
     ObjectCatalogBackupReferenceKind,
 };
 
 const OBJECT_CATALOG_BACKUP_VERSION: u16 = 1;
-pub(crate) const OBJECT_CATALOG_BACKUP_INVENTORY_VERSION: u16 = 2;
-pub(crate) const OBJECT_CATALOG_BACKUP_MAX_SIZE: usize = 64 * 1024 * 1024;
+pub const OBJECT_CATALOG_BACKUP_INVENTORY_VERSION: u16 = 2;
+pub const OBJECT_CATALOG_BACKUP_MAX_SIZE: usize = 64 * 1024 * 1024;
 const OBJECT_CATALOG_BACKUP_MAX_OBJECTS: usize = 1_000_000;
-pub(crate) const OBJECT_CATALOG_BACKUP_OBJECT_MAX_SIZE: usize = 16 * 1024 * 1024;
-pub(crate) const OBJECT_CATALOG_RESTORE_STATE_VERSION: u16 = 2;
+pub const OBJECT_CATALOG_BACKUP_OBJECT_MAX_SIZE: usize = 16 * 1024 * 1024;
+pub const OBJECT_CATALOG_RESTORE_STATE_VERSION: u16 = 2;
 const OBJECT_CATALOG_RESTORE_STATE_MAX_SIZE: usize = 16 * 1024;
 const OBJECT_CATALOG_RESTORE_INTENT_MAX_SIZE: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ObjectCatalogBackup {
-    pub(crate) version: u16,
-    pub(crate) backup_id: String,
-    pub(crate) table_bucket: String,
-    pub(crate) created_at: String,
-    pub(crate) source_catalog_etag: String,
-    pub(crate) objects: Vec<ObjectCatalogBackupObject>,
+pub struct ObjectCatalogBackup {
+    pub version: u16,
+    pub backup_id: String,
+    pub table_bucket: String,
+    pub created_at: String,
+    pub source_catalog_etag: String,
+    pub objects: Vec<ObjectCatalogBackupObject>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_backup_references"
     )]
-    pub(crate) references: Option<Vec<ObjectCatalogBackupReference>>,
+    pub references: Option<Vec<ObjectCatalogBackupReference>>,
 }
 
 fn deserialize_backup_references<'de, D>(deserializer: D) -> Result<Option<Vec<ObjectCatalogBackupReference>>, D::Error>
@@ -73,18 +73,18 @@ where
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ObjectCatalogBackupObject {
-    pub(crate) bucket: String,
-    pub(crate) object: String,
-    size_bytes: u64,
-    etag: Option<String>,
-    sha256: String,
-    pub(crate) data: Vec<u8>,
+pub struct ObjectCatalogBackupObject {
+    pub bucket: String,
+    pub object: String,
+    pub size_bytes: u64,
+    pub etag: Option<String>,
+    pub sha256: String,
+    pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub(crate) enum ObjectCatalogRestoreStateKind {
+pub enum ObjectCatalogRestoreStateKind {
     Prepared,
     Applying,
     CatalogApplied,
@@ -93,64 +93,64 @@ pub(crate) enum ObjectCatalogRestoreStateKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ObjectCatalogRestoreWrite {
-    pub(crate) bucket: String,
-    pub(crate) object: String,
-    pub(crate) expected_etag: Option<String>,
-    pub(crate) already_present: bool,
+pub struct ObjectCatalogRestoreWrite {
+    pub bucket: String,
+    pub object: String,
+    pub expected_etag: Option<String>,
+    pub already_present: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ObjectCatalogRestoreDelete {
-    pub(crate) object: String,
-    pub(crate) expected_etag: String,
+pub struct ObjectCatalogRestoreDelete {
+    pub object: String,
+    pub expected_etag: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ObjectCatalogRestoreState {
-    pub(crate) version: u16,
-    pub(crate) table_bucket: String,
-    pub(crate) restore_epoch: String,
-    pub(crate) restore_id: String,
-    pub(crate) backup_id: String,
-    pub(crate) request_fingerprint: String,
-    pub(crate) state: ObjectCatalogRestoreStateKind,
+pub struct ObjectCatalogRestoreState {
+    pub version: u16,
+    pub table_bucket: String,
+    pub restore_epoch: String,
+    pub restore_id: String,
+    pub backup_id: String,
+    pub request_fingerprint: String,
+    pub state: ObjectCatalogRestoreStateKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) completed_intent_etag: Option<String>,
+    pub completed_intent_etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) backup_etag: Option<String>,
+    pub backup_etag: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ObjectCatalogRestoreIntent {
-    pub(crate) version: u16,
-    pub(crate) table_bucket: String,
-    pub(crate) restore_epoch: String,
-    pub(crate) restore_id: String,
-    pub(crate) backup_id: String,
-    pub(crate) request_fingerprint: String,
-    pub(crate) expected_catalog_etag: Option<String>,
-    pub(crate) allow_replace: bool,
-    pub(crate) source_catalog_etag: String,
-    pub(crate) state: ObjectCatalogRestoreStateKind,
-    pub(crate) previous_snapshot_etag: Option<String>,
-    pub(crate) restored_snapshot_etag: String,
-    pub(crate) object_count: usize,
-    pub(crate) maintenance_object_count: usize,
-    pub(crate) writes: Vec<ObjectCatalogRestoreWrite>,
-    pub(crate) deletes: Vec<ObjectCatalogRestoreDelete>,
-    pub(crate) created_at: String,
-    pub(crate) updated_at: String,
+pub struct ObjectCatalogRestoreIntent {
+    pub version: u16,
+    pub table_bucket: String,
+    pub restore_epoch: String,
+    pub restore_id: String,
+    pub backup_id: String,
+    pub request_fingerprint: String,
+    pub expected_catalog_etag: Option<String>,
+    pub allow_replace: bool,
+    pub source_catalog_etag: String,
+    pub state: ObjectCatalogRestoreStateKind,
+    pub previous_snapshot_etag: Option<String>,
+    pub restored_snapshot_etag: String,
+    pub object_count: usize,
+    pub maintenance_object_count: usize,
+    pub writes: Vec<ObjectCatalogRestoreWrite>,
+    pub deletes: Vec<ObjectCatalogRestoreDelete>,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
-pub(crate) fn backup_sha256(data: &[u8]) -> String {
+pub fn backup_sha256(data: &[u8]) -> String {
     hex_simd::encode_to_string(Sha256::digest(data), hex_simd::AsciiCase::Lower)
 }
 
-pub(crate) fn safe_object_key(object: &str) -> bool {
+pub fn safe_object_key(object: &str) -> bool {
     !object.is_empty()
         && !object.starts_with('/')
         && !object.contains("..")
@@ -158,7 +158,7 @@ pub(crate) fn safe_object_key(object: &str) -> bool {
         && !object.bytes().any(|byte| byte.is_ascii_control())
 }
 
-pub(crate) fn catalog_backup_fingerprint(objects: &[ObjectCatalogBackupObject]) -> TableCatalogStoreResult<String> {
+pub fn catalog_backup_fingerprint(objects: &[ObjectCatalogBackupObject]) -> TableCatalogStoreResult<String> {
     let identity = serde_json::to_vec(
         &objects
             .iter()
@@ -179,7 +179,7 @@ fn catalog_backup_identity(
     Ok(backup_sha256(&data))
 }
 
-pub(crate) fn catalog_backup_inventory_identity(
+pub fn catalog_backup_inventory_identity(
     table_bucket: &str,
     fingerprint: &str,
     objects: &[ObjectCatalogBackupObject],
@@ -190,7 +190,7 @@ pub(crate) fn catalog_backup_inventory_identity(
     Ok(backup_sha256(&data))
 }
 
-pub(crate) fn catalog_backup_verification_totals(backup: &ObjectCatalogBackup) -> TableCatalogStoreResult<(usize, u64)> {
+pub fn catalog_backup_verification_totals(backup: &ObjectCatalogBackup) -> TableCatalogStoreResult<(usize, u64)> {
     let add_size = |total: u64, size: u64| {
         total
             .checked_add(size)
@@ -213,7 +213,7 @@ pub(crate) fn catalog_backup_verification_totals(backup: &ObjectCatalogBackup) -
     Ok((count, bytes?))
 }
 
-pub(crate) fn append_backup_object(
+pub fn append_backup_object(
     objects: &mut Vec<ObjectCatalogBackupObject>,
     encoded_bytes: &mut usize,
     object: ObjectCatalogBackupObject,
@@ -236,7 +236,7 @@ pub(crate) fn append_backup_object(
     Ok(())
 }
 
-pub(crate) fn restore_request_fingerprint(
+pub fn restore_request_fingerprint(
     table_bucket: &str,
     restore_id: &str,
     backup_id: &str,
@@ -248,19 +248,11 @@ pub(crate) fn restore_request_fingerprint(
     Ok(backup_sha256(&encoded))
 }
 
-#[cfg(test)]
-#[path = "object_backup_version_tests.rs"]
-mod version_tests;
-
 impl<B> ObjectTableCatalogStore<B>
 where
     B: TableCatalogObjectBackend,
 {
-    pub(crate) fn decode_object_catalog_backup(
-        &self,
-        table_bucket: &str,
-        data: &[u8],
-    ) -> TableCatalogStoreResult<ObjectCatalogBackup> {
+    pub fn decode_object_catalog_backup(&self, table_bucket: &str, data: &[u8]) -> TableCatalogStoreResult<ObjectCatalogBackup> {
         if data.len() > OBJECT_CATALOG_BACKUP_MAX_SIZE {
             return Err(TableCatalogStoreError::Invalid(
                 "catalog backup exceeds the encoded size limit".to_string(),
@@ -313,12 +305,12 @@ where
         Ok(backup)
     }
 
-    pub(crate) fn is_catalog_directory_sidecar(&self, table_bucket: &str, object: &str) -> bool {
+    pub fn is_catalog_directory_sidecar(&self, table_bucket: &str, object: &str) -> bool {
         object == self.paths.backing_migration_fence_path(table_bucket)
             || object.starts_with(&self.paths.table_directory_prefix(table_bucket))
     }
 
-    pub(crate) fn validate_object_catalog_backup_objects(
+    pub fn validate_object_catalog_backup_objects(
         &self,
         table_bucket: &str,
         objects: &[ObjectCatalogBackupObject],
@@ -450,7 +442,7 @@ where
         Ok(state)
     }
 
-    pub(crate) fn read_object_catalog_restore_intent<'a>(
+    pub fn read_object_catalog_restore_intent<'a>(
         &'a self,
         table_bucket: &'a str,
         restore_id: &'a str,
@@ -509,7 +501,7 @@ where
         })
     }
 
-    pub(crate) fn reject_legacy_catalog_control_state<'a>(
+    pub fn reject_legacy_catalog_control_state<'a>(
         &'a self,
         table_bucket: &'a str,
     ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
@@ -537,7 +529,7 @@ where
         })
     }
 
-    pub(crate) fn read_object_catalog_restore_state<'a>(
+    pub fn read_object_catalog_restore_state<'a>(
         &'a self,
         table_bucket: &'a str,
     ) -> BoxFuture<'a, TableCatalogStoreResult<Option<(ObjectCatalogRestoreState, String)>>> {
@@ -563,7 +555,7 @@ where
         })
     }
 
-    pub(crate) fn write_object_catalog_restore_state<'a>(
+    pub fn write_object_catalog_restore_state<'a>(
         &'a self,
         table_bucket: &'a str,
         state: &'a ObjectCatalogRestoreState,
@@ -583,7 +575,7 @@ where
         })
     }
 
-    pub(crate) fn write_object_catalog_restore_intent<'a>(
+    pub fn write_object_catalog_restore_intent<'a>(
         &'a self,
         intent: &'a ObjectCatalogRestoreIntent,
         precondition: TableCatalogPutPrecondition,
@@ -632,7 +624,7 @@ where
         })
     }
 
-    pub(crate) fn ensure_no_active_restore<'a>(&'a self, table_bucket: &'a str) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+    pub fn ensure_no_active_restore<'a>(&'a self, table_bucket: &'a str) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
         Box::pin(async move { self.catalog_restore_read_version(table_bucket).await.map(|_| ()) })
     }
 
@@ -718,7 +710,7 @@ where
         })
     }
 
-    pub(crate) fn restore_report_from_state(
+    pub fn restore_report_from_state(
         &self,
         state: &ObjectCatalogRestoreIntent,
         status: TableCatalogRestoreStatus,
@@ -734,7 +726,7 @@ where
         }
     }
 
-    pub(crate) fn acquire_object_backup_fence<'a>(
+    pub fn acquire_object_backup_fence<'a>(
         &'a self,
         table_bucket: &'a str,
     ) -> BoxFuture<'a, TableCatalogStoreResult<Vec<TableCatalogLockGuard>>> {
@@ -756,11 +748,11 @@ where
         })
     }
 
-    pub(crate) fn object_backup_mutation_fence(guards: &[TableCatalogLockGuard]) -> TableCatalogObjectMutationFence {
+    pub fn object_backup_mutation_fence(guards: &[TableCatalogLockGuard]) -> TableCatalogObjectMutationFence {
         TableCatalogObjectMutationFence::from_signals(guards.iter().map(TableCatalogLockGuard::lock_lost_signal))
     }
 
-    pub(crate) fn capture_backup_object<'a>(
+    pub fn capture_backup_object<'a>(
         &'a self,
         bucket: &'a str,
         object: &'a str,
@@ -793,7 +785,7 @@ where
         })
     }
 
-    pub(crate) fn validate_restore_plan(
+    pub fn validate_restore_plan(
         &self,
         backup: &ObjectCatalogBackup,
         intent: &ObjectCatalogRestoreIntent,
@@ -837,7 +829,7 @@ where
         Ok(())
     }
 
-    pub(crate) fn apply_object_catalog_restore_plan<'a>(
+    pub fn apply_object_catalog_restore_plan<'a>(
         &'a self,
         backup: &'a ObjectCatalogBackup,
         state: &'a ObjectCatalogRestoreIntent,

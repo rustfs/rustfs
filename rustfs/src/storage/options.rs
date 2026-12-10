@@ -934,12 +934,23 @@ pub fn extract_metadata_from_mime_with_object_name(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn filter_object_metadata(metadata: &HashMap<String, String>) -> Option<HashMap<String, String>> {
     let visible: HashMap<_, _> = metadata
         .iter()
         .filter_map(|(key, value)| Some((s3_user_metadata_key(key)?.to_owned(), value.clone())))
         .collect();
     (!visible.is_empty()).then_some(visible)
+}
+
+pub(crate) fn collect_object_metadata_btree(metadata: &HashMap<String, String>) -> std::collections::BTreeMap<String, String> {
+    let mut visible = std::collections::BTreeMap::new();
+    for (key, value) in metadata {
+        if let Some(user_key) = s3_user_metadata_key(key) {
+            visible.insert(user_key.to_owned(), value.clone());
+        }
+    }
+    visible
 }
 
 /// Detects content type from object name based on file extension.

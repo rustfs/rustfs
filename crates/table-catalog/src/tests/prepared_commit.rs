@@ -348,30 +348,6 @@ async fn catalog_rename_recovery_discovery_preserves_scope_and_bucket_type() {
 }
 
 #[tokio::test]
-async fn catalog_vector_scope_rejects_table_backup() {
-    let fixture = prepared_fixture().await;
-    assert_matches!(
-        fixture
-            .store
-            .create_object_catalog_backup(fixture.bucket.storage_bucket_id().as_str(), None)
-            .await,
-        Err(TableCatalogStoreError::Unsupported(_))
-    );
-    let paths = TableCatalogObjectPaths::default();
-    assert!(
-        fixture
-            .backend
-            .state
-            .lock()
-            .await
-            .objects
-            .keys()
-            .all(|(bucket, key)| bucket != RUSTFS_META_BUCKET
-                || !key.starts_with(&paths.namespace_entries_prefix(fixture.bucket.storage_bucket_id().as_str())))
-    );
-}
-
-#[tokio::test]
 async fn catalog_prepared_commit_rejects_body_revision_replacement() {
     let fixture = prepared_fixture().await;
     let commit_id = "ec1c1a6d-e352-4c3f-b14f-b40ad3a4a448";
@@ -3154,12 +3130,14 @@ pub(crate) struct NativeVectorParentFixture {
     pub(crate) guard: Arc<crate::storage_api::table::managed::BucketIncarnationFenceGuard>,
 }
 
-async fn shared_native_vector_ecstore() -> Arc<NativeVectorParentStorage> {
+pub(crate) async fn shared_native_vector_ecstore_env() -> &'static rustfs_test_utils::TestECStoreEnv {
     static ENV: tokio::sync::OnceCell<rustfs_test_utils::TestECStoreEnv> = tokio::sync::OnceCell::const_new();
-    let env = ENV
-        .get_or_init(|| async { rustfs_test_utils::TestECStoreEnv::builder().build().await })
-        .await;
-    Arc::clone(&env.ecstore)
+    ENV.get_or_init(|| async { rustfs_test_utils::TestECStoreEnv::builder().build().await })
+        .await
+}
+
+async fn shared_native_vector_ecstore() -> Arc<NativeVectorParentStorage> {
+    Arc::clone(&shared_native_vector_ecstore_env().await.ecstore)
 }
 
 pub(crate) async fn native_vector_parent_fixture() -> (NativeVectorParentFixture, impl Send) {

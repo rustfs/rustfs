@@ -20,4 +20,6 @@ pub(crate) mod access_core;
 pub(crate) mod engine;
 pub(crate) mod pagination;
 pub(crate) mod protocol;
+#[cfg(test)]
+mod protocol_access_tests;
 pub(crate) mod service;

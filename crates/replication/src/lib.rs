@@ -55,9 +55,10 @@ pub use filemeta::{
     replicate_decision_for_admitted_targets, replication_statuses_map, target_reset_header, version_purge_statuses_map,
 };
 pub use mrf::{
-    MRF_ENVELOPE_FORMAT, MRF_ENVELOPE_VERSION, MRF_V2_FILE, MRF_V2_FORMAT, MRF_V2_NAMESPACE, MRF_V2_VERSION, MrfCapabilities,
-    MrfCapability, MrfEnvelope, MrfEnvelopeError, MrfOpKind, MrfProtocolCapabilities, MrfReplicateEntry, MrfV2Capabilities,
-    MrfV2Envelope, MrfV2Error, MrfV2Reader, MrfV2Readiness, decode_mrf_file, encode_mrf_file,
+    DeleteRetryRecord, DeleteRetryTarget, MRF_ENVELOPE_FORMAT, MRF_ENVELOPE_VERSION, MRF_V2_FILE, MRF_V2_FORMAT,
+    MRF_V2_NAMESPACE, MRF_V2_VERSION, MrfCapabilities, MrfCapability, MrfEnvelope, MrfEnvelopeError, MrfOpKind,
+    MrfProtocolCapabilities, MrfReplicateEntry, MrfV2Capabilities, MrfV2Envelope, MrfV2Error, MrfV2Reader, MrfV2Readiness,
+    decode_mrf_file, encode_mrf_file,
 };
 pub use multipart::{
     REPLICATION_MAX_SINGLE_PUT_SIZE, ReplicationMultipartPartInput, ReplicationMultipartPartPlan, ReplicationMultipartPlanError,

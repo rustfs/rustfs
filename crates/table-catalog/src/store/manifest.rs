@@ -14,7 +14,7 @@
 
 use super::*;
 
-pub(crate) fn table_catalog_backing_manifest(
+pub fn table_catalog_backing_manifest(
     paths: &TableCatalogObjectPaths,
     namespace: &Namespace,
     table: &IdentifierSegment,

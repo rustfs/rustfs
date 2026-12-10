@@ -15,7 +15,7 @@
 use super::replication_bandwidth_boundary;
 use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt as _, effective_role_target_arn};
 use super::replication_config_store::ReplicationConfigStore;
-use super::replication_delete_retry::{DeleteRetryFence, DeleteRetryTarget};
+use super::replication_delete_retry::DeleteRetryFence;
 use super::replication_error_boundary::{Error, Result, is_err_object_not_found, is_err_version_not_found};
 use super::replication_event_sink::{EventArgs, send_event, send_local_event};
 #[cfg(test)]
@@ -46,9 +46,9 @@ use super::replication_resync_boundary::ResyncStatusType;
 #[cfg(test)]
 use super::replication_resync_boundary::should_count_head_proxy_failure;
 use super::replication_resync_boundary::{
-    BucketReplicationResyncStatus, ResyncOpts, TargetReplicationResyncStatus, decode_resync_file, encode_resync_file,
-    is_version_id_mismatch, resync_state_accepts_update, resync_status_duration, sanitize_resync_error_detail,
-    should_auto_resume_resync,
+    BucketReplicationResyncStatus, DeleteRetryTarget, ResyncOpts, TargetReplicationResyncStatus, decode_resync_file,
+    encode_resync_file, is_version_id_mismatch, resync_state_accepts_update, resync_status_duration,
+    sanitize_resync_error_detail, should_auto_resume_resync,
 };
 #[cfg(test)]
 use super::replication_resync_boundary::{RESYNC_META_FORMAT, RESYNC_META_VERSION, WIRE_ZERO_TIME_UNIX};
@@ -64,10 +64,10 @@ use super::replication_target_boundary::{
     ERR_REPLICATION_SSEC_PASSTHROUGH_UNSUPPORTED, EncryptedReplicaShape, HeadObjectSdkError, PutObjectOptions,
     PutObjectPartOptions, RemotePutObjectResponse, ReplicaCandidates, ReplicaEvidence, ReplicaIdentity, ReplicaLocation,
     ReplicationTargetStore, S3ClientError, SsecPassthroughCapability, SsecPassthroughGate, TargetClient,
-    VersionIdentityCapability, is_replication_target_offline_error, replication_action_for_target_head,
-    replication_complete_multipart_options, replication_delete_marker_purge_remove_options, replication_delete_remove_options,
-    replication_force_delete_remove_options, replication_object_is_ssec_encrypted, replication_put_object_header_size,
-    replication_put_object_options_for_target, replication_source_etag_is_comparable,
+    VersionIdentityCapability, delete_retry_target_matches, is_replication_target_offline_error,
+    replication_action_for_target_head, replication_complete_multipart_options, replication_delete_marker_purge_remove_options,
+    replication_delete_remove_options, replication_force_delete_remove_options, replication_object_is_ssec_encrypted,
+    replication_put_object_header_size, replication_put_object_options_for_target, replication_source_etag_is_comparable,
     replication_target_head_is_newer_null_version, resolve_read_api_version_id, ssec_passthrough_evidence_present,
     ssec_passthrough_gate, version_identity_capability_from_put, version_identity_drifted,
 };
@@ -2982,7 +2982,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 let authorization = if let Some(replay) = scoped.as_ref() {
                     let fence = &replay.fence;
                     let serialization = replay.serialization;
-                    let Some(target) = fence.target(&tgt_entry.arn).filter(|target| target.matches(&tgt_client)) else {
+                    let Some(target) = fence.target(&tgt_entry.arn).filter(|target| delete_retry_target_matches(target, &tgt_client)) else {
                         let mut result = unavailable_delete_target_info(dobj, &tgt_entry.arn);
                         result.error = Some("target identity changed after the source delete".to_string());
                         rinfos.targets.push(result);
@@ -4230,7 +4230,7 @@ fn replicate_delete_to_target_inner<'a>(
             false
         } else if tgt_client.is_site_replication_peer()
             || capability == VersionIdentityCapability::Adopts
-            || target.adopts_source_version()
+            || target.adopts_source_version
         {
             true
         } else {

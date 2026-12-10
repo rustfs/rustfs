@@ -22,6 +22,24 @@ pub(crate) const HOURLY_LIFECYCLE_CONFIG_PREFIX: &str = "hourly-lifecycle";
 
 pub(super) type HourlyLifecycleCache = moka::future::Cache<(String, Uuid), Arc<OnceCell<Arc<HourlyLifecycleConfiguration>>>>;
 
+struct HourlyLifecycleLookupKey<'a>(&'a str, Uuid);
+
+impl std::hash::Hash for HourlyLifecycleLookupKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        self.1.hash(state);
+    }
+}
+
+impl moka::Equivalent<(String, Uuid)> for HourlyLifecycleLookupKey<'_> {
+    fn equivalent(&self, key: &(String, Uuid)) -> bool {
+        self.1 == key.1 && self.0 == key.0
+    }
+}
+
+static EMPTY_NIL_HOURLY_CONFIG: std::sync::LazyLock<Arc<HourlyLifecycleConfiguration>> =
+    std::sync::LazyLock::new(|| Arc::new(empty_config(Uuid::nil())));
+
 fn config_path(bucket: &str, incarnation: Uuid) -> String {
     format!("{BUCKET_META_PREFIX}/{bucket}/{HOURLY_LIFECYCLE_CONFIG_PREFIX}/{incarnation}.json")
 }
@@ -97,9 +115,26 @@ impl BucketMetadataSys {
     /// Returns an error when bucket metadata or the hourly rule configuration is unreadable.
     pub async fn get_hourly_lifecycle_config(&self, bucket: &str) -> Result<Arc<HourlyLifecycleConfiguration>> {
         let (metadata, _) = self.get_config(bucket).await?;
+        self.get_hourly_lifecycle_config_for_metadata(bucket, &metadata).await
+    }
+
+    pub(super) async fn get_hourly_lifecycle_config_for_metadata(
+        &self,
+        bucket: &str,
+        metadata: &crate::bucket::metadata::BucketMetadata,
+    ) -> Result<Arc<HourlyLifecycleConfiguration>> {
         let incarnation = metadata.bucket_incarnation_id;
         if !metadata.bucket_incarnation_sidecar || incarnation.is_nil() {
+            if incarnation.is_nil() {
+                return Ok(Arc::clone(&EMPTY_NIL_HOURLY_CONFIG));
+            }
             return Ok(Arc::new(empty_config(incarnation)));
+        }
+        let lookup = HourlyLifecycleLookupKey(bucket, incarnation);
+        if let Some(cell) = self.hourly_lifecycle_cache.get(&lookup).await
+            && let Some(config) = cell.get()
+        {
+            return Ok(Arc::clone(config));
         }
         let cache_key = (bucket.to_owned(), incarnation);
         // Invalidation detaches the OnceCell even when a reader is still
@@ -247,6 +282,32 @@ mod tests {
         assert_ne!(config_path("cache", first), config_path("cache", second));
         assert_eq!(empty_config(first).revision, first);
         assert_eq!(empty_config(second).revision, second);
+    }
+
+    #[tokio::test]
+    async fn hourly_lifecycle_lookup_key_matches_owned_tuple_hash_and_cache_entry() {
+        use std::hash::BuildHasher as _;
+        let hasher = std::collections::hash_map::RandomState::new();
+        let id = Uuid::new_v4();
+        let owned = ("bench-bucket".to_owned(), id);
+        let borrowed = HourlyLifecycleLookupKey("bench-bucket", id);
+        assert_eq!(hasher.hash_one(&owned), hasher.hash_one(&borrowed));
+
+        let cache: HourlyLifecycleCache = moka::future::Cache::new(16);
+        let cell = Arc::new(OnceCell::new());
+        let expected = Arc::new(empty_config(id));
+        cell.set(Arc::clone(&expected)).expect("set cell");
+        cache.insert(owned, cell).await;
+
+        let hit = cache.get(&borrowed).await.and_then(|c| c.get().cloned());
+        assert!(hit.is_some_and(|cfg| Arc::ptr_eq(&cfg, &expected)));
+        assert!(cache.get(&HourlyLifecycleLookupKey("other-bucket", id)).await.is_none());
+        assert!(
+            cache
+                .get(&HourlyLifecycleLookupKey("bench-bucket", Uuid::new_v4()))
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]

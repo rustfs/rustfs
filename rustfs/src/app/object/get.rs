@@ -4903,11 +4903,26 @@ impl DefaultObjectUsecase {
 
         let output_version_id = s3_response_version_id(info.version_id);
 
+        let has_amz_meta = info.user_defined.len() > 8
+            || info
+                .user_defined
+                .keys()
+                .any(|k| rustfs_utils::http::starts_with_ignore_ascii_case(k, "x-amz-"));
+        let has_std_resp_meta = info.user_defined.len() > 8
+            || info
+                .user_defined
+                .keys()
+                .any(|k| matches!(k.as_str(), "cache-control" | "content-disposition" | "content-language"));
+
         // x-amz-restore: extract from object metadata
-        let restore = info.user_defined.get(AMZ_RESTORE).and_then(|v| {
-            let rs = parse_restore_obj_status(v).ok()?;
-            Some(rs.to_string2())
-        });
+        let restore = has_amz_meta
+            .then(|| {
+                info.user_defined.get(AMZ_RESTORE).and_then(|v| {
+                    let rs = parse_restore_obj_status(v).ok()?;
+                    Some(rs.to_string2())
+                })
+            })
+            .flatten();
 
         // x-amz-expiration: predict from lifecycle configuration
         let lifecycle_expiration_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
@@ -4918,11 +4933,18 @@ impl DefaultObjectUsecase {
             .expires
             .map(|value| value.format(RFC1123).map_err(S3Error::internal_error))
             .transpose()?;
-        let cache_control = info.user_defined.get("cache-control").cloned();
-        let content_disposition = info.user_defined.get("content-disposition").cloned();
+        let (cache_control, content_disposition, content_language) = if has_std_resp_meta {
+            (
+                info.user_defined.get("cache-control").cloned(),
+                info.user_defined.get("content-disposition").cloned(),
+                info.user_defined.get("content-language").cloned(),
+            )
+        } else {
+            (None, None, None)
+        };
 
         let metadata_filter_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
-        let metadata = filter_object_metadata(&info.user_defined);
+        let metadata = collect_object_metadata_btree(&info.user_defined);
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_METADATA_FILTER, metadata_filter_start);
         let output_struct_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let parts_count = Self::get_object_parts_count(part_number, &info);
@@ -4939,16 +4961,20 @@ impl DefaultObjectUsecase {
                 last_modified: last_modified.map(timestamp),
                 content_type: content_type.map(|value| value.to_string()),
                 content_encoding: info.content_encoding.clone(),
-                content_language: info.user_defined.get("content-language").cloned(),
+                content_language,
                 cache_control,
                 expires: expires.map(Into::into),
                 content_disposition,
                 content_range,
                 parts_count,
-                metadata: metadata.unwrap_or_default().into_iter().collect(),
-                website_redirect_location: envelope
-                    .website_read()
-                    .and_then(|_| info.user_defined.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned()),
+                metadata,
+                website_redirect_location: has_amz_meta
+                    .then(|| {
+                        envelope
+                            .website_read()
+                            .and_then(|_| info.user_defined.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned())
+                    })
+                    .flatten(),
                 server_side_encryption: server_side_encryption.map(gateway_dto::ServerSideEncryption::custom),
                 sse_customer_algorithm,
                 sse_customer_key_md5,

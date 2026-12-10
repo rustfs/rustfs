@@ -612,7 +612,7 @@ pub struct RequestLoggingService<S> {
     inner: S,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct RequestLogContext {
     request_started_at: Option<RequestContext>,
     fallback_request_id: Option<String>,
@@ -622,6 +622,7 @@ struct RequestLogContext {
     uri: Uri,
     fallback_start: Instant,
     has_s3_accounting: bool,
+    watchdog_cancelled: AtomicBool,
 }
 
 impl RequestLogContext {
@@ -643,6 +644,7 @@ impl RequestLogContext {
             uri: req.uri().clone(),
             fallback_start: Instant::now(),
             has_s3_accounting: S3HttpRequestGuard::is_active(),
+            watchdog_cancelled: AtomicBool::new(false),
         }
     }
 
@@ -913,6 +915,7 @@ fn watchdog_shard_for(handle: &tokio::runtime::Handle) -> (Arc<RuntimeWatchdog>,
 
 struct InflightWatchdogGuard {
     shard: Arc<WatchdogShard>,
+    context: Arc<RequestLogContext>,
     key: WatchdogKey,
 }
 
@@ -950,42 +953,59 @@ impl InflightWatchdogGuard {
         } else if wake {
             shard.notify.notify_one();
         }
-        Some(Self { shard, key })
+        Some(Self {
+            shard,
+            context: Arc::clone(context),
+            key,
+        })
     }
 }
 
 impl Drop for InflightWatchdogGuard {
     fn drop(&mut self) {
+        self.context.watchdog_cancelled.store(true, Ordering::Release);
         let entry = self.shard.entries.lock().remove(&self.key);
         drop(entry);
     }
 }
 
+fn pop_due_watchdog_entries(
+    shard: &WatchdogShard,
+    now: tokio::time::Instant,
+) -> (Vec<WatchdogEntry>, Option<tokio::time::Instant>) {
+    let mut due = Vec::new();
+    let mut entries = shard.entries.lock();
+    while let Some((&(deadline, _), _)) = entries.first_key_value() {
+        if deadline <= now {
+            if let Some((_, entry)) = entries.pop_first() {
+                due.push(entry);
+            }
+        } else {
+            break;
+        }
+    }
+    let next_deadline = entries.first_key_value().map(|(&(deadline, _), _)| deadline);
+    (due, next_deadline)
+}
+
+fn emit_due_watchdog_entries(due: Vec<WatchdogEntry>) {
+    for entry in due {
+        if entry.context.watchdog_cancelled.load(Ordering::Acquire) {
+            continue;
+        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            tracing::dispatcher::with_default(&entry.dispatch, || {
+                let _enter = entry.span.enter();
+                entry.context.log_slow_inflight();
+            });
+        }));
+    }
+}
+
 async fn run_inflight_watchdog(shard: Arc<WatchdogShard>) {
     loop {
-        let mut due = Vec::new();
-        let next_deadline = {
-            let mut entries = shard.entries.lock();
-            let now = tokio::time::Instant::now();
-            while let Some((&(deadline, _), _)) = entries.first_key_value() {
-                if deadline <= now {
-                    if let Some((_, entry)) = entries.pop_first() {
-                        due.push(entry);
-                    }
-                } else {
-                    break;
-                }
-            }
-            entries.first_key_value().map(|(&(deadline, _), _)| deadline)
-        };
-        for entry in due {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                tracing::dispatcher::with_default(&entry.dispatch, || {
-                    let _enter = entry.span.enter();
-                    entry.context.log_slow_inflight();
-                });
-            }));
-        }
+        let (due, next_deadline) = pop_due_watchdog_entries(&shard, tokio::time::Instant::now());
+        emit_due_watchdog_entries(due);
         match next_deadline {
             Some(deadline) => {
                 tokio::select! {
@@ -4198,6 +4218,74 @@ pub(in crate::server) mod tests {
         assert_eq!(output.matches(HTTP_REQUEST_INFLIGHT_SLOW_EVENT).count(), 2, "{output}");
         assert!(output.contains("/second"), "{output}");
         drop(second);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_logging_watchdog_skips_entries_cancelled_after_batch_extraction() {
+        let writer = SharedWriter::default();
+        let captured = writer.buffer.clone();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(writer)
+                .finish(),
+        );
+        assert!(tracing::enabled!(target: HTTP_SERVER_LOG_TARGET, Level::WARN));
+
+        let shard = Arc::new(WatchdogShard::default());
+        let deadline = tokio::time::Instant::now();
+        let ctx_live = Arc::new(RequestLogContext::from_request(
+            &HttpRequest::builder().uri("/still-pending").body(()).expect("req"),
+        ));
+        let ctx_cancelled = Arc::new(RequestLogContext::from_request(
+            &HttpRequest::builder().uri("/completed-during-batch").body(()).expect("req"),
+        ));
+        let guard_live = {
+            let key = (deadline, NEXT_WATCHDOG_ID.fetch_add(1, Ordering::Relaxed));
+            shard.entries.lock().insert(
+                key,
+                WatchdogEntry {
+                    context: Arc::clone(&ctx_live),
+                    dispatch: tracing::dispatcher::get_default(Clone::clone),
+                    span: tracing::Span::current(),
+                },
+            );
+            InflightWatchdogGuard {
+                shard: Arc::clone(&shard),
+                context: Arc::clone(&ctx_live),
+                key,
+            }
+        };
+        let guard_cancelled = {
+            let key = (deadline, NEXT_WATCHDOG_ID.fetch_add(1, Ordering::Relaxed));
+            shard.entries.lock().insert(
+                key,
+                WatchdogEntry {
+                    context: Arc::clone(&ctx_cancelled),
+                    dispatch: tracing::dispatcher::get_default(Clone::clone),
+                    span: tracing::Span::current(),
+                },
+            );
+            InflightWatchdogGuard {
+                shard: Arc::clone(&shard),
+                context: Arc::clone(&ctx_cancelled),
+                key,
+            }
+        };
+
+        let (due, next_deadline) = pop_due_watchdog_entries(&shard, deadline);
+        assert_eq!(due.len(), 2);
+        assert!(next_deadline.is_none());
+
+        drop(guard_cancelled);
+        emit_due_watchdog_entries(due);
+
+        let output = String::from_utf8(captured.lock().expect("logs").clone()).expect("UTF-8 logs");
+        assert_eq!(output.matches(HTTP_REQUEST_INFLIGHT_SLOW_EVENT).count(), 1, "{output}");
+        assert!(output.contains("/still-pending"), "{output}");
+        assert!(!output.contains("/completed-during-batch"), "{output}");
+        drop(guard_live);
     }
 
     #[tokio::test]

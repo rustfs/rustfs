@@ -1459,10 +1459,38 @@ impl GetObjectFileInfo {
         }
     }
 
+    fn cached_object_info(&self, bucket: &str, object: &str, versioned: bool) -> Option<ObjectInfo> {
+        if versioned {
+            return None;
+        }
+        let entry = match (&self.owned, &self.shared) {
+            (
+                Some(OwnedGetObjectFileInfo {
+                    payload: OwnedGetObjectFileInfoPayload::Published(entry),
+                    ..
+                }),
+                None,
+            ) => entry,
+            (None, Some(entry)) => entry,
+            _ => return None,
+        };
+        let (cached_object, cached_info) = entry.cached_object_info.as_deref()?;
+        (cached_info.bucket == bucket && cached_object == object).then(|| cached_info.clone())
+    }
+
     fn into_object_info(self, bucket: &str, object: &str, versioned: bool) -> ObjectInfo {
         match self.into_payload().0 {
             OwnedGetObjectFileInfoPayload::Direct { fi, .. } => ObjectInfo::from_owned_file_info(fi, bucket, object, versioned),
-            OwnedGetObjectFileInfoPayload::Published(entry) => ObjectInfo::from_file_info(&entry.fi, bucket, object, versioned),
+            OwnedGetObjectFileInfoPayload::Published(entry) => {
+                if !versioned
+                    && let Some((cached_object, cached_info)) = entry.cached_object_info.as_deref()
+                    && cached_info.bucket == bucket
+                    && cached_object == object
+                {
+                    return cached_info.clone();
+                }
+                ObjectInfo::from_file_info(&entry.fi, bucket, object, versioned)
+            }
         }
     }
 
@@ -1573,6 +1601,17 @@ fn build_get_object_info(fi: &FileInfo, bucket: &str, object: &str, versioned: b
         conversions.fetch_add(1, Ordering::Relaxed);
     });
     ObjectInfo::from_file_info(fi, bucket, object, versioned)
+}
+
+fn build_get_object_info_from_snapshot(snapshot: &GetObjectFileInfo, bucket: &str, object: &str, versioned: bool) -> ObjectInfo {
+    if let Some(cached) = snapshot.cached_object_info(bucket, object, versioned) {
+        #[cfg(test)]
+        let _ = GET_OBJECT_INFO_CONVERSIONS.try_with(|conversions| {
+            conversions.fetch_add(1, Ordering::Relaxed);
+        });
+        return cached;
+    }
+    build_get_object_info(snapshot.fi(), bucket, object, versioned)
 }
 
 fn take_prepared_get_object_metadata() -> Option<PreparedGetObjectMetadata> {
@@ -1905,6 +1944,7 @@ mod prepared_get_object_metadata_tests {
             fi,
             online_disks: vec![None],
             shuffled_non_inline: None,
+            cached_object_info: None,
             read_quorum: 0,
             verified_inline_body: None,
             distributed_fence_proof: None,
@@ -3292,7 +3332,8 @@ impl SetDisks {
         let snapshot = self
             .get_object_fileinfo_for_object_read(bucket, object, opts, true, false)
             .await?;
-        let object_info = build_get_object_info(snapshot.fi(), bucket, object, opts.versioned || opts.version_suspended);
+        let object_info =
+            build_get_object_info_from_snapshot(&snapshot, bucket, object, opts.versioned || opts.version_suspended);
         Ok(PreparedGetObjectMetadata {
             snapshot,
             object_info: Some(object_info),
@@ -3311,7 +3352,8 @@ impl SetDisks {
         let snapshot = self
             .get_object_fileinfo_for_get_object_reader(bucket, object, opts, true, allow_early_stop)
             .await?;
-        let object_info = build_get_object_info(snapshot.fi(), bucket, object, opts.versioned || opts.version_suspended);
+        let object_info =
+            build_get_object_info_from_snapshot(&snapshot, bucket, object, opts.versioned || opts.version_suspended);
         Ok(PreparedGetObjectMetadata {
             snapshot,
             object_info: Some(object_info),
@@ -5557,6 +5599,8 @@ struct GetObjectMetadataCacheEntry {
     parts_metadata: Vec<FileInfo>,
     online_disks: Vec<Option<DiskStore>>,
     shuffled_non_inline: Option<ShuffledNonInlineMetadata>,
+    // Precomputed for `versioned = false` under the exact `(bucket, object)` key published.
+    cached_object_info: Option<Arc<(String, ObjectInfo)>>,
     read_quorum: usize,
     capability: GetObjectMetadataCacheCapability,
     verified_inline_body: Option<Bytes>,

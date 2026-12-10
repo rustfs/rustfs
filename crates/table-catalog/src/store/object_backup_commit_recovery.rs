@@ -25,7 +25,7 @@ where
     /// fences and validate ordinary artifact hashes and metadata separately.
     /// Recovery classification is shared with the normal commit-recovery API;
     /// this check never finalizes a log, repairs an index, or changes a pointer.
-    pub(crate) fn validate_backup_commit_recovery(
+    pub fn validate_backup_commit_recovery(
         &self,
         table_bucket: &str,
         objects: &[ObjectCatalogBackupObject],
@@ -150,7 +150,3 @@ fn backup_commit_recovery_required(reason: &str) -> TableCatalogStoreError {
         "commit recovery required before backup or restore: {reason}; inspect the persisted commit and idempotency records, recover the existing request, then capture a stable backup"
     ))
 }
-
-#[cfg(test)]
-#[path = "object_backup_commit_recovery_tests.rs"]
-mod tests;

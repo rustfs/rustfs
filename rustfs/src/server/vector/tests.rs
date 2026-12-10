@@ -93,6 +93,21 @@ fn presigned_routing_uses_the_decoded_credential_name_and_scope() {
     }
 }
 
+#[test]
+fn authorization_header_with_non_ascii_bytes_does_not_claim_vector_service() {
+    for raw in [
+        "AWS4-HMAC-SHA256 Credential=test/20261121/us-east-1/s3vectors/aws4_request, Signature=é".as_bytes(),
+        "AWS4-HMAC-SHA256 Bad=é, Credential=test/20261121/us-east-1/s3vectors/aws4_request".as_bytes(),
+        b"AWS4-HMAC-SHA256 Credential=test/20261121/us-east-1/s3vectors/aws4_request, Bad=\xff",
+    ] {
+        let mut request = http::Request::builder().uri("/ListVectorBuckets").body(()).unwrap();
+        request
+            .headers_mut()
+            .insert(http::header::AUTHORIZATION, http::HeaderValue::from_bytes(raw).unwrap());
+        assert!(!claims_vector_service(&request));
+    }
+}
+
 #[tokio::test]
 async fn pre_readiness_dispatch_returns_service_unavailable() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));

@@ -10730,6 +10730,8 @@ dependencies = [
  "rustfs-s3-types",
  "rustfs-s3select-api",
  "rustfs-s3select-query",
+ "rustfs-s3tables-protocol",
+ "rustfs-s3vectors-protocol",
  "rustfs-scanner",
  "rustfs-scanner-metrics",
  "rustfs-security-governance",
@@ -10738,6 +10740,7 @@ dependencies = [
  "rustfs-sse",
  "rustfs-storage-api",
  "rustfs-table-catalog",
+ "rustfs-table-iceberg",
  "rustfs-targets",
  "rustfs-test-utils",
  "rustfs-tls-runtime",
@@ -12346,6 +12349,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustfs-s3tables-protocol"
+version = "1.1.0"
+dependencies = [
+ "base64-simd",
+ "bytes",
+ "hex-simd",
+ "http",
+ "percent-encoding",
+ "proptest",
+ "rustfs-gateway",
+ "rustfs-gateway-core",
+ "rustfs-gateway-types",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "rustfs-s3vectors-protocol"
+version = "1.1.0"
+dependencies = [
+ "base64-simd",
+ "bytes",
+ "hex-simd",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "percent-encoding",
+ "rand 0.10.4",
+ "regex",
+ "rustfs-gateway",
+ "rustfs-gateway-core",
+ "rustfs-utils",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "rustfs-scanner"
 version = "1.1.0"
 dependencies = [
@@ -12527,12 +12579,9 @@ dependencies = [
 name = "rustfs-table-catalog"
 version = "1.1.0"
 dependencies = [
- "apache-avro",
  "async-trait",
  "base64-simd",
  "bytes",
- "datafusion",
- "flate2",
  "futures",
  "futures-util",
  "hex-simd",
@@ -12554,9 +12603,45 @@ dependencies = [
  "rustfs-lock",
  "rustfs-policy",
  "rustfs-s3-ops",
- "rustfs-s3select-api",
  "rustfs-storage-api",
  "rustfs-test-utils",
+ "rustfs-utils",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "sha2 0.11.3",
+ "temp-env",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "rustfs-table-iceberg"
+version = "1.1.0"
+dependencies = [
+ "apache-avro",
+ "async-trait",
+ "bytes",
+ "datafusion",
+ "flate2",
+ "futures",
+ "hex-simd",
+ "hotpath",
+ "http",
+ "parking_lot 0.13.0",
+ "rand 0.10.4",
+ "rustfs-credentials",
+ "rustfs-io-metrics",
+ "rustfs-keystone",
+ "rustfs-s3select-api",
+ "rustfs-storage-api",
+ "rustfs-table-catalog",
  "rustfs-utils",
  "serde",
  "serde_json",
