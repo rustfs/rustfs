@@ -611,7 +611,6 @@ where
         })
     }
 
-
     fn capture_object_catalog_backup_objects<'a>(
         &'a self,
         table_bucket: &'a str,

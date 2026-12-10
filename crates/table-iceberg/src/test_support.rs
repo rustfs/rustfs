@@ -15,8 +15,8 @@
 #[path = "real_maintenance.rs"]
 pub mod real_maintenance;
 
-use rustfs_table_catalog::test_support::{TestCatalogObjectBackend, TestCatalogPublishPause};
 use crate::*;
+use rustfs_table_catalog::test_support::{TestCatalogObjectBackend, TestCatalogPublishPause};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -340,7 +340,6 @@ pub fn manifest_avro_bytes_with_entry_sequences(files: &[ManifestEntryWithSequen
     writer.into_inner().expect("manifest avro bytes should flush")
 }
 
-
 // --- TableCatalogStore test doubles (backlog#1837 PR3) ---
 //
 // Two deliberately different shapes, per the issue's ruling: NoopTableCatalogStore
@@ -600,11 +599,7 @@ impl TableCatalogStore for TestTableCatalogStore {
             .collect())
     }
 
-    async fn get_namespace(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-    ) -> TableCatalogStoreResult<Option<NamespaceEntry>> {
+    async fn get_namespace(&self, table_bucket: &str, namespace: &str) -> TableCatalogStoreResult<Option<NamespaceEntry>> {
         Ok(self
             .namespaces
             .lock()
@@ -712,12 +707,7 @@ impl TableCatalogStore for TestTableCatalogStore {
             .collect())
     }
 
-    async fn load_table(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
-    ) -> TableCatalogStoreResult<Option<TableEntry>> {
+    async fn load_table(&self, table_bucket: &str, namespace: &str, table: &str) -> TableCatalogStoreResult<Option<TableEntry>> {
         Ok(self
             .tables
             .lock()
@@ -763,12 +753,7 @@ impl TableCatalogStore for TestTableCatalogStore {
             .collect())
     }
 
-    async fn load_view(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        view: &str,
-    ) -> TableCatalogStoreResult<Option<ViewEntry>> {
+    async fn load_view(&self, table_bucket: &str, namespace: &str, view: &str) -> TableCatalogStoreResult<Option<ViewEntry>> {
         Ok(self
             .views
             .lock()

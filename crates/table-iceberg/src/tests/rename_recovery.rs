@@ -207,7 +207,8 @@ async fn background_rename_recovery_drains_on_shutdown_and_serializes_competing_
         .await;
     let cancellation = CancellationToken::new();
     let worker_store = store.clone();
-    let mut runtime = CatalogBackgroundTask::start(&cancellation, |stop| rustfs_table_catalog::rename_recovery::run(worker_store, stop));
+    let mut runtime =
+        CatalogBackgroundTask::start(&cancellation, |stop| rustfs_table_catalog::rename_recovery::run(worker_store, stop));
     tokio::time::timeout(TABLE_CATALOG_TEST_TIMEOUT, pause.wait_started())
         .await
         .unwrap();
@@ -453,7 +454,8 @@ async fn background_rename_recovery_backs_off_and_retries_without_client_mutatio
     let reads_before = backend.state.lock().await.read_attempts[&key];
     let cancellation = CancellationToken::new();
     let worker_store = store.clone();
-    let mut runtime = CatalogBackgroundTask::start(&cancellation, |stop| rustfs_table_catalog::rename_recovery::run(worker_store, stop));
+    let mut runtime =
+        CatalogBackgroundTask::start(&cancellation, |stop| rustfs_table_catalog::rename_recovery::run(worker_store, stop));
     while backend.state.lock().await.read_attempts[&key] == reads_before {
         tokio::task::yield_now().await;
     }
@@ -570,7 +572,8 @@ async fn background_rename_recovery_continues_beyond_one_scan_batch() {
     backend.reset_call_counts().await;
     let cancellation = CancellationToken::new();
     let worker_store = store.clone();
-    let mut runtime = CatalogBackgroundTask::start(&cancellation, |stop| rustfs_table_catalog::rename_recovery::run(worker_store, stop));
+    let mut runtime =
+        CatalogBackgroundTask::start(&cancellation, |stop| rustfs_table_catalog::rename_recovery::run(worker_store, stop));
     while backend.list_call_count().await < 32 {
         tokio::task::yield_now().await;
     }

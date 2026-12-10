@@ -1550,11 +1550,7 @@ impl TableCatalogObjectPaths {
     }
 
     /// Returns the table maintenance directory and record name for a canonical catalog path.
-    pub fn historical_table_maintenance_path<'a>(
-        &self,
-        table_bucket: &str,
-        object: &'a str,
-    ) -> Option<(&'a str, &'a str)> {
+    pub fn historical_table_maintenance_path<'a>(&self, table_bucket: &str, object: &'a str) -> Option<(&'a str, &'a str)> {
         let namespace_prefix = self.namespace_entries_prefix(table_bucket);
         let relative = object.strip_prefix(&namespace_prefix)?;
         let (head, tail) = relative.rsplit_once(&format!("/{MAINTENANCE_ROOT}/"))?;

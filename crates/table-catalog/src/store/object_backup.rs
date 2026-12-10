@@ -252,11 +252,7 @@ impl<B> ObjectTableCatalogStore<B>
 where
     B: TableCatalogObjectBackend,
 {
-    pub fn decode_object_catalog_backup(
-        &self,
-        table_bucket: &str,
-        data: &[u8],
-    ) -> TableCatalogStoreResult<ObjectCatalogBackup> {
+    pub fn decode_object_catalog_backup(&self, table_bucket: &str, data: &[u8]) -> TableCatalogStoreResult<ObjectCatalogBackup> {
         if data.len() > OBJECT_CATALOG_BACKUP_MAX_SIZE {
             return Err(TableCatalogStoreError::Invalid(
                 "catalog backup exceeds the encoded size limit".to_string(),

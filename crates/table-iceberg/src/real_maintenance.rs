@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{IcebergTableMaintenanceExt, 
-    ObjectTableCatalogStore, TableCatalogObjectBackend, TableCatalogStoreError, TableCatalogStoreResult,
-    TableMetadataMaintenanceReport,
+use crate::{
+    IcebergTableMaintenanceExt, ObjectTableCatalogStore, TableCatalogObjectBackend, TableCatalogStoreError,
+    TableCatalogStoreResult, TableMetadataMaintenanceReport,
 };
 use std::time::Duration;
 use tokio::sync::oneshot;

@@ -16,9 +16,8 @@ use super::*;
 use crate::catalog_test_support::TestCatalogObjectBackend;
 
 async fn inventory_backup_fixture() -> ObjectCatalogBackup {
-    let mut backup: ObjectCatalogBackup =
-        serde_json::from_slice(include_bytes!("fixtures/object-catalog-backup-v1.json"))
-            .expect("captured historical v1 artifact");
+    let mut backup: ObjectCatalogBackup = serde_json::from_slice(include_bytes!("fixtures/object-catalog-backup-v1.json"))
+        .expect("captured historical v1 artifact");
     let backend = TestCatalogObjectBackend::default();
     for object in &backup.objects {
         backend.seed_object(&object.bucket, &object.object, object.data.clone()).await;

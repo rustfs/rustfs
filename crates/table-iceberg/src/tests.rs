@@ -3,8 +3,10 @@ use super::identifier::{
     default_table_lifecycle_path, default_table_marker_path, default_table_root_prefix, is_valid_table_metadata_file_name,
     namespace_name_from_marker_path, table_name_from_marker_path,
 };
-use crate::catalog_test_support::{NoopTableCatalogStore, TestCatalogObjectBackend, test_bucket_entry, test_namespace_entry, test_table_entry};
 use super::*;
+use crate::catalog_test_support::{
+    NoopTableCatalogStore, TestCatalogObjectBackend, test_bucket_entry, test_namespace_entry, test_table_entry,
+};
 use datafusion::{
     arrow::{
         array::{Array, Int32Array, Int64Array},
@@ -172,7 +174,11 @@ async fn empty_catalog_cleanup_rejects_persisted_restore_with_held_read_permit()
             .await,
         Err(TableCatalogStoreError::Internal(_))
     ));
-    let barrier = backend.read_object(CATALOG_META_BUCKET, &barrier_path).await.unwrap().unwrap();
+    let barrier = backend
+        .read_object(CATALOG_META_BUCKET, &barrier_path)
+        .await
+        .unwrap()
+        .unwrap();
     let intent = backend
         .read_object(CATALOG_META_BUCKET, &paths.catalog_restore_intent_path(bucket, restore_id))
         .await
@@ -711,7 +717,10 @@ async fn conditional_maintenance_worker_terminal_repair_requires_exact_running_p
             let fixture = ConditionalMaintenanceFixture::new(mode, 2).await;
             let paths = fixture.report_paths();
             let attempt = fixture.backend.put_attempt_count(CATALOG_META_BUCKET, &paths[1]).await + 2;
-            fixture.backend.fail_put_attempt(CATALOG_META_BUCKET, &paths[1], attempt).await;
+            fixture
+                .backend
+                .fail_put_attempt(CATALOG_META_BUCKET, &paths[1], attempt)
+                .await;
             fixture
                 .run("worker-a", 0, fixture.now)
                 .await
@@ -1803,7 +1812,6 @@ async fn disable_empty_table_bucket_failure_keeps_active_catalog() {
         restarted.disable_empty_table_bucket(test_bucket_entry(bucket)).await.unwrap();
     }
 }
-
 
 #[test]
 fn catalog_entry_structures_serialize_stable_fields() {
@@ -4712,8 +4720,6 @@ fn parquet_i32_values(data: Vec<u8>) -> Vec<i32> {
     values
 }
 
-
-
 fn test_view_entry(bucket: &str, namespace: &Namespace, view: &IdentifierSegment, metadata_location: String) -> ViewEntry {
     ViewEntry {
         version: TABLE_CATALOG_ENTRY_VERSION,
@@ -5674,7 +5680,10 @@ async fn object_catalog_registration_cache_preserves_identity_and_overlap_checks
     existing.warehouse_location = "s3://analytics/shared/orders".to_string();
     store.create_table(existing.clone()).await.expect("initial table is created");
     backend
-        .delete_object(CATALOG_META_BUCKET, &store.paths.warehouse_index_entry_path("analytics", "shared/orders/"))
+        .delete_object(
+            CATALOG_META_BUCKET,
+            &store.paths.warehouse_index_entry_path("analytics", "shared/orders/"),
+        )
         .await
         .expect("simulate a missing materialized warehouse index");
 
@@ -15425,7 +15434,11 @@ async fn object_catalog_source_recreation_after_rename_preserves_the_original_id
             .unwrap();
         let renamed_path = restarted.paths.table_entry_path(bucket, &destination, &destination_table);
         let index_path = restarted.paths.warehouse_index_entry_path(bucket, "tables/table-id/");
-        let before_entry = backend.read_object(CATALOG_META_BUCKET, &renamed_path).await.unwrap().unwrap();
+        let before_entry = backend
+            .read_object(CATALOG_META_BUCKET, &renamed_path)
+            .await
+            .unwrap()
+            .unwrap();
         let before_index = backend.read_object(CATALOG_META_BUCKET, &index_path).await.unwrap().unwrap();
         let before_current = backend.read_object(bucket, &current).await.unwrap().unwrap();
         let before_next = backend.read_object(bucket, &next).await.unwrap().unwrap();
@@ -15440,7 +15453,8 @@ async fn object_catalog_source_recreation_after_rename_preserves_the_original_id
         replacement.table_id = "replacement-table-id".to_string();
         replacement.table_uuid = "replacement-table-uuid".to_string();
         replacement.warehouse_location = "s3://analytics/tables/replacement-table-id".to_string();
-        let replacement_json = crate::catalog_test_support::table_metadata_json(&replacement.table_uuid, &replacement.warehouse_location);
+        let replacement_json =
+            crate::catalog_test_support::table_metadata_json(&replacement.table_uuid, &replacement.warehouse_location);
         backend
             .seed_object(bucket, &replacement_metadata, serde_json::to_vec(&replacement_json).unwrap())
             .await;
@@ -16117,7 +16131,9 @@ async fn backup_and_restore_treat_directory_objects_as_derived() {
     let table = IdentifierSegment::parse("aborted").unwrap();
     let target = store.paths.table_entry_path("warehouse", &namespace, &table);
     let candidate = store.paths.table_directory_candidate(&orphan).unwrap();
-    backend.seed_object(CATALOG_META_BUCKET, &candidate, target.into_bytes()).await;
+    backend
+        .seed_object(CATALOG_META_BUCKET, &candidate, target.into_bytes())
+        .await;
     for _ in 0..100 {
         let status = store
             .advance_table_directory_with_confirmation("warehouse", true, true)
@@ -16247,7 +16263,8 @@ async fn publication_deadline_commit_metadata_read_does_not_publish_object_backi
     );
     pause.release();
     let current_entry = store.load_table("analytics", "sales", "orders").await.unwrap().unwrap();
-    let mut metadata = crate::catalog_test_support::table_metadata_json(&current_entry.table_uuid, &current_entry.warehouse_location);
+    let mut metadata =
+        crate::catalog_test_support::table_metadata_json(&current_entry.table_uuid, &current_entry.warehouse_location);
     metadata["properties"]["padding"] = serde_json::json!("x".repeat(1024 * 1024));
     backend
         .seed_object("analytics", &request.new_metadata_location, serde_json::to_vec(&metadata).unwrap())

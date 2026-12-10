@@ -107,11 +107,7 @@ async fn publication_deadline_registration_inventory_releases_fence_without_writ
         .unwrap();
 }
 
-async fn commit_fixture() -> (
-    TestCatalogObjectBackend,
-    Arc<ObjectTableCatalogStore<TestCatalogObjectBackend>>,
-    (),
-) {
+async fn commit_fixture() -> (TestCatalogObjectBackend, Arc<ObjectTableCatalogStore<TestCatalogObjectBackend>>, ()) {
     let backend = TestCatalogObjectBackend::default();
     let store: Arc<ObjectTableCatalogStore<TestCatalogObjectBackend>> = Arc::new(ObjectTableCatalogStore::new(backend.clone()));
     let namespace = Namespace::parse("sales").unwrap();

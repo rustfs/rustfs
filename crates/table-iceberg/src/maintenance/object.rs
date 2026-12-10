@@ -39,7 +39,7 @@ pub trait IcebergTableMaintenanceExt<B: TableCatalogObjectBackend> {
         config: TableSnapshotExpirationConfig,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableSnapshotExpirationReport>>
     where
-        P: TableCatalogObjectBackend,;
+        P: TableCatalogObjectBackend;
 
     fn plan_table_snapshot_expiration_for_entry_with_backend<'a, P>(
         &'a self,
@@ -48,7 +48,7 @@ pub trait IcebergTableMaintenanceExt<B: TableCatalogObjectBackend> {
         config: TableSnapshotExpirationConfig,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableSnapshotExpirationReport>>
     where
-        P: TableCatalogObjectBackend,;
+        P: TableCatalogObjectBackend;
 
     fn plan_table_compaction<'a>(
         &'a self,
@@ -1669,7 +1669,6 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
         })
     }
 
-
     fn run_table_metadata_maintenance_worker_once_conditionally<'a>(
         &'a self,
         table_bucket: &'a str,
@@ -2016,7 +2015,6 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
             .await
         })
     }
-
 }
 
 pub trait IcebergConfiguredTableMaintenanceExt<B: TableCatalogObjectBackend> {

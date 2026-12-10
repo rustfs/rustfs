@@ -143,7 +143,13 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogBackupExt for ObjectTableCatalo
             let path = self.paths.catalog_backup_path(table_bucket, &backup_id);
             let status = match self
                 .backend
-                .put_object_fenced(CATALOG_META_BUCKET, &path, encoded, TableCatalogPutPrecondition::IfAbsent, &mutation_fence)
+                .put_object_fenced(
+                    CATALOG_META_BUCKET,
+                    &path,
+                    encoded,
+                    TableCatalogPutPrecondition::IfAbsent,
+                    &mutation_fence,
+                )
                 .await
             {
                 Ok(()) => TableCatalogBackupStatus::Created,

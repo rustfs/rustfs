@@ -906,7 +906,11 @@ mod tests {
         )
         .unwrap();
         backend
-            .seed_object(CATALOG_META_BUCKET, &inactive_expired_path, serde_json::to_vec(&inactive_receipt).unwrap())
+            .seed_object(
+                CATALOG_META_BUCKET,
+                &inactive_expired_path,
+                serde_json::to_vec(&inactive_receipt).unwrap(),
+            )
             .await;
 
         assert!(
@@ -916,7 +920,13 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert!(backend.read_object(CATALOG_META_BUCKET, &active_path).await.unwrap().is_some());
+        assert!(
+            backend
+                .read_object(CATALOG_META_BUCKET, &active_path)
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         let mut scheduler = PeriodicMaintenanceScheduler::new(
             store.clone(),
@@ -936,7 +946,11 @@ mod tests {
             "periodic pass must reap expired REST idempotency receipts on active buckets"
         );
         assert!(
-            backend.read_object(CATALOG_META_BUCKET, &active_path).await.unwrap().is_some(),
+            backend
+                .read_object(CATALOG_META_BUCKET, &active_path)
+                .await
+                .unwrap()
+                .is_some(),
             "periodic pass must preserve unexpired REST idempotency receipts"
         );
         assert!(
@@ -953,9 +967,12 @@ mod tests {
             .await
             .expect("disable empty active-reap bucket");
         assert!(
-            backend.read_object(CATALOG_META_BUCKET, &active_path).await.unwrap().is_none(),
+            backend
+                .read_object(CATALOG_META_BUCKET, &active_path)
+                .await
+                .unwrap()
+                .is_none(),
             "disabling an empty table bucket must purge its warehouse-scoped REST idempotency receipts"
         );
     }
 }
-

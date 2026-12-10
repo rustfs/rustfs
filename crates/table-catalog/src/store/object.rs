@@ -1925,10 +1925,7 @@ where
         })
     }
 
-    pub fn ensure_no_active_table_rename<'a>(
-        &'a self,
-        table_bucket: &'a str,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+    pub fn ensure_no_active_table_rename<'a>(&'a self, table_bucket: &'a str) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
         Box::pin(async move { self.table_rename_read_version(table_bucket).await.map(|_| ()) })
     }
 
@@ -2974,10 +2971,7 @@ where
         })
     }
 
-    pub fn delete_table_warehouse_index<'a>(
-        &'a self,
-        entry: &'a TableEntry,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+    pub fn delete_table_warehouse_index<'a>(&'a self, entry: &'a TableEntry) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
         Box::pin(async move {
             let Ok(index) = table_warehouse_index_entry(entry) else {
                 return Ok(());
@@ -4660,7 +4654,6 @@ where
         })
     }
 
-
     pub fn apply_table_maintenance_quarantine_operation<'a>(
         &'a self,
         table_bucket: &'a str,
@@ -5055,7 +5048,6 @@ where
             Ok(TableMaintenanceSchedulerPreflight::Ready(effective))
         })
     }
-
 
     pub fn table_metadata_maintenance_worker_preflight<'a>(
         &'a self,

@@ -19,8 +19,8 @@ use std::{
 };
 
 use bytes::Bytes;
-pub(crate) use rustfs_table_catalog::{identifier, store};
 use rustfs_table_catalog::*;
+pub(crate) use rustfs_table_catalog::{identifier, store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
@@ -30,8 +30,8 @@ use uuid::Uuid;
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod catalog_test_support {
-    pub(crate) use rustfs_table_catalog::test_support::*;
     pub(crate) use crate::test_support::*;
+    pub(crate) use rustfs_table_catalog::test_support::*;
 }
 
 mod backup;

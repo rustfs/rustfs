@@ -331,8 +331,7 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogCommit for ObjectTableCatalogSt
         graph: ValidatedIcebergSnapshotGraph,
         publication: &(dyn IcebergGraphPublication + Sync),
     ) -> TableCatalogStoreResult<TableCommitResult> {
-        commit_iceberg_with_graph(self, request, publication, Some((&graph, publication)))
-            .await
+        commit_iceberg_with_graph(self, request, publication, Some((&graph, publication))).await
     }
 
     async fn replace_view(&self, request: ViewCommitRequest) -> TableCatalogStoreResult<ViewCommitResult> {

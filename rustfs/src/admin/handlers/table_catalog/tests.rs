@@ -24,8 +24,7 @@ use std::sync::Arc;
 
 use crate::table_catalog::test_support::{
     IcebergTestCatalogObjectBackendExt as _, TestCatalogObjectBackend as TestTableCatalogObjectBackend, TestCatalogObjectRecord,
-    TestCatalogPublishPause,
-    TestTableCatalogStore, manifest_avro_bytes as test_manifest_avro_bytes,
+    TestCatalogPublishPause, TestTableCatalogStore, manifest_avro_bytes as test_manifest_avro_bytes,
     manifest_avro_bytes_with_nullable_sequences as test_manifest_avro_bytes_with_nullable_sequences,
     manifest_list_avro_bytes as test_manifest_list_avro_bytes, manifest_list_avro_entries as test_manifest_list_avro_entries,
     table_metadata_json as test_table_metadata_json,

@@ -150,4 +150,3 @@ fn backup_commit_recovery_required(reason: &str) -> TableCatalogStoreError {
         "commit recovery required before backup or restore: {reason}; inspect the persisted commit and idempotency records, recover the existing request, then capture a stable backup"
     ))
 }
-

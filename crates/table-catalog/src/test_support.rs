@@ -1278,7 +1278,6 @@ impl TestCatalogPublishPause {
     }
 }
 
-
 pub fn test_bucket_entry(bucket: &str) -> TableBucketEntry {
     TableBucketEntry {
         vector_bucket_binding: None,
@@ -1307,12 +1306,7 @@ pub fn test_namespace_entry(bucket: &str, namespace: &Namespace) -> NamespaceEnt
     }
 }
 
-pub fn test_table_entry(
-    bucket: &str,
-    namespace: &Namespace,
-    table: &IdentifierSegment,
-    metadata_location: String,
-) -> TableEntry {
+pub fn test_table_entry(bucket: &str, namespace: &Namespace, table: &IdentifierSegment, metadata_location: String) -> TableEntry {
     TableEntry {
         vector_maintenance_binding: None,
         vector_index_definition: None,

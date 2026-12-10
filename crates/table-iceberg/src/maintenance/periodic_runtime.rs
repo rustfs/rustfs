@@ -15,8 +15,8 @@
 use super::periodic::PeriodicMaintenanceScheduler;
 use crate::{
     CatalogBackgroundTask, CatalogServerContext, ConfiguredTableCatalogStore, EcStoreTableCatalogObjectBackend,
-    ObjectTableCatalogStore, TableCatalogBackingMode, TableCatalogStoreError, TableCatalogStoreResult,
-    finish_owned_catalog_pass, tick_delay, validate_catalog_bucket_name, wait_for_tick,
+    ObjectTableCatalogStore, TableCatalogBackingMode, TableCatalogStoreError, TableCatalogStoreResult, finish_owned_catalog_pass,
+    tick_delay, validate_catalog_bucket_name, wait_for_tick,
 };
 use futures::future::BoxFuture;
 use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
