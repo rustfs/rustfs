@@ -387,6 +387,7 @@ fn scanner_segment_reuse_activation_replays_cold_durable_baseline() {
                 scan_plan_digest: Some(scan_plan_digest.0),
                 complete: true,
                 tombstone: false,
+                observation_only: false,
                 segment_invalidation_proof: Some(segment_proof.clone()),
             })
             .collect(),
@@ -3062,6 +3063,7 @@ fn complete_usage_baseline(
             scan_plan_digest: Some(scan_plan_digest.0),
             complete: true,
             tombstone: false,
+            observation_only: false,
             segment_invalidation_proof: None,
         }],
         ..Default::default()
@@ -3100,6 +3102,7 @@ fn complete_segment_reuse_baseline(
             scan_plan_digest: Some(scan_plan_digest.0),
             complete: true,
             tombstone: false,
+            observation_only: false,
             segment_invalidation_proof: Some(proof),
         }],
         ..Default::default()

@@ -181,6 +181,10 @@ fn complete_and_mixed_sources_keep_the_primary_counter_unchanged() {
     .expect("mixed and fresh contributions");
     assert_eq!(data.buckets_usage["bucket"].objects_count, 3);
     assert_eq!(data.usage_snapshot_bucket_observations["bucket"].usage.objects_count, 5);
+    assert!(!data.usage_snapshot_set_states[0].observation_only);
+    assert!(data.usage_snapshot_set_states[1].observation_only);
+    assert_eq!(data.usage_snapshot_set_states[1].scanner_cycle, Some(8));
+    assert!(data.is_valid_partial_snapshot());
 }
 
 #[test]
