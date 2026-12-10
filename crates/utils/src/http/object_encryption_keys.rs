@@ -279,6 +279,21 @@ pub type KmsContextRecoder = fn(&str) -> Option<String>;
 /// encryption envelope, under either the RustFS-branded or the MinIO-branded
 /// internal keys.
 pub fn contains_managed_encryption_metadata(metadata: &HashMap<String, String>) -> bool {
+    if metadata.is_empty() {
+        return false;
+    }
+    if metadata.len() <= 8 {
+        return metadata.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                INTERNAL_ENCRYPTION_KEY_HEADER
+                    | MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER
+                    | MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER
+                    | MINIO_INTERNAL_ENCRYPTION_KMS_DATA_KEY_HEADER
+                    | MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER
+            )
+        });
+    }
     metadata.contains_key(INTERNAL_ENCRYPTION_KEY_HEADER)
         || metadata.contains_key(MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER)
         || metadata.contains_key(MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER)

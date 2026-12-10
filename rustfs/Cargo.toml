@@ -64,7 +64,7 @@ path = "tests/embedded_gateway_stack_test/main.rs"
 [features]
 internode-transport = ["rustfs-ecstore/internode-transport", "rustfs-rio/internode-transport"]
 default = ["ftps", "webdav", "gcs"]
-fips = ["rustls/fips", "tokio-rustls/fips", "rustfs-tls-runtime/fips", "rustfs-ecstore/fips", "rustfs-on-demand-migration/fips", "rustfs-protocols/fips", "rustfs-s3-client/fips", "rustfs-site-replication/fips", "rustfs-targets/fips", "rustfs-utils/fips", "rustfs-gateway-adapter/fips", "rustfs-gateway/fips", "rustfs-gateway-http/fips", "rustfs-connect/fips"]
+fips = ["rustls/fips", "tokio-rustls/fips", "rustfs-tls-runtime/fips", "rustfs-ecstore/fips", "rustfs-on-demand-migration/fips", "rustfs-protocols/fips", "rustfs-s3-client/fips", "rustfs-site-replication/fips", "rustfs-targets/fips", "rustfs-utils/fips", "rustfs-gateway-adapter/fips", "rustfs-gateway/fips", "rustfs-gateway-http/fips", "rustfs-connect/fips", "rustfs-s3vectors-protocol/fips", "rustfs-s3tables-protocol/fips"]
 gcs = ["rustfs-ecstore/gcs", "rustfs-on-demand-migration/gcs"]
 metrics-gpu = ["rustfs-obs/gpu"]
 ftps = ["rustfs-protocols/ftps"]
@@ -147,13 +147,16 @@ hotpath = [
     "rustfs-rio/hotpath",
     "rustfs-s3-ops/hotpath",
     "rustfs-s3-types/hotpath",
+    "rustfs-s3tables-protocol/hotpath",
     "rustfs-s3select-api/hotpath",
     "rustfs-s3select-query/hotpath",
+    "rustfs-s3vectors-protocol/hotpath",
     "rustfs-scanner/hotpath",
     "rustfs-security-governance/hotpath",
     "rustfs-signer/hotpath",
     "rustfs-storage-api/hotpath",
     "rustfs-table-catalog/hotpath",
+    "rustfs-table-iceberg/hotpath",
     "rustfs-targets/hotpath",
     "rustfs-tls-runtime/hotpath",
     "rustfs-trusted-proxies/hotpath",
@@ -192,13 +195,16 @@ hotpath-alloc = [
     "rustfs-rio/hotpath-alloc",
     "rustfs-s3-ops/hotpath-alloc",
     "rustfs-s3-types/hotpath-alloc",
+    "rustfs-s3tables-protocol/hotpath-alloc",
     "rustfs-s3select-api/hotpath-alloc",
     "rustfs-s3select-query/hotpath-alloc",
+    "rustfs-s3vectors-protocol/hotpath-alloc",
     "rustfs-scanner/hotpath-alloc",
     "rustfs-security-governance/hotpath-alloc",
     "rustfs-signer/hotpath-alloc",
     "rustfs-storage-api/hotpath-alloc",
     "rustfs-table-catalog/hotpath-alloc",
+    "rustfs-table-iceberg/hotpath-alloc",
     "rustfs-targets/hotpath-alloc",
     "rustfs-tls-runtime/hotpath-alloc",
     "rustfs-trusted-proxies/hotpath-alloc",
@@ -237,13 +243,16 @@ hotpath-cpu = [
     "rustfs-rio/hotpath-cpu",
     "rustfs-s3-ops/hotpath-cpu",
     "rustfs-s3-types/hotpath-cpu",
+    "rustfs-s3tables-protocol/hotpath-cpu",
     "rustfs-s3select-api/hotpath-cpu",
     "rustfs-s3select-query/hotpath-cpu",
+    "rustfs-s3vectors-protocol/hotpath-cpu",
     "rustfs-scanner/hotpath-cpu",
     "rustfs-security-governance/hotpath-cpu",
     "rustfs-signer/hotpath-cpu",
     "rustfs-storage-api/hotpath-cpu",
     "rustfs-table-catalog/hotpath-cpu",
+    "rustfs-table-iceberg/hotpath-cpu",
     "rustfs-targets/hotpath-cpu",
     "rustfs-tls-runtime/hotpath-cpu",
     "rustfs-trusted-proxies/hotpath-cpu",
@@ -296,18 +305,21 @@ rustfs-rio = { workspace = true }
 rustfs-s3-client = { workspace = true }
 rustfs-s3-types = { workspace = true }
 rustfs-s3-ops = { workspace = true }
+rustfs-s3tables-protocol = { workspace = true }
 rustfs-site-replication = { workspace = true }
 rustfs-sse = { workspace = true }
 rustfs-security-governance = { workspace = true }
 rustfs-data-usage = { workspace = true }
 rustfs-s3select-api = { workspace = true, default-features = true }
 rustfs-s3select-query = { workspace = true }
+rustfs-s3vectors-protocol = { workspace = true }
 rustfs-bucket-engine = { workspace = true }
 rustfs-kvcache = { workspace = true, optional = true }
 rustfs-extension-schema = { workspace = true }
 rustfs-targets = { workspace = true }
 rustfs-storage-api = { workspace = true }
 rustfs-table-catalog = { workspace = true }
+rustfs-table-iceberg = { workspace = true }
 rustfs-tls-runtime = { workspace = true }
 rustfs-trusted-proxies = { workspace = true }
 rustfs-utils = { workspace = true, features = ["compress", "crypto", "egress", "hash", "http", "io", "net", "obj", "os", "path", "string"] }
@@ -438,6 +450,7 @@ aws-smithy-http-client = { workspace = true, features = ["default-client", "rt-t
 aws-smithy-runtime-api = { workspace = true, features = ["http-1x"] }
 rustfs-targets = { workspace = true, features = ["test-support"] }
 rustfs-table-catalog = { workspace = true, features = ["test-support"] }
+rustfs-table-iceberg = { workspace = true, features = ["test-support"] }
 uuid = { workspace = true, features = ["v4", "v5", "fast-rng", "macro-diagnostics"] }
 rustfs-iam = { workspace = true, features = ["test-util"] }
 rustfs-on-demand-migration = { workspace = true, features = ["test-util"] }

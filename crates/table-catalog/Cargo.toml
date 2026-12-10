@@ -48,7 +48,6 @@ hotpath = [
     "rustfs-keystone/hotpath",
     "rustfs-lock/hotpath",
     "rustfs-policy/hotpath",
-    "rustfs-s3select-api/hotpath",
     "rustfs-storage-api/hotpath",
     "rustfs-utils/hotpath",
 ]
@@ -64,7 +63,6 @@ hotpath-alloc = [
     "rustfs-keystone/hotpath-alloc",
     "rustfs-lock/hotpath-alloc",
     "rustfs-policy/hotpath-alloc",
-    "rustfs-s3select-api/hotpath-alloc",
     "rustfs-storage-api/hotpath-alloc",
     "rustfs-utils/hotpath-alloc",
 ]
@@ -80,7 +78,6 @@ hotpath-cpu = [
     "rustfs-keystone/hotpath-cpu",
     "rustfs-lock/hotpath-cpu",
     "rustfs-policy/hotpath-cpu",
-    "rustfs-s3select-api/hotpath-cpu",
     "rustfs-storage-api/hotpath-cpu",
     "rustfs-utils/hotpath-cpu",
 ]
@@ -96,16 +93,12 @@ rustfs-io-metrics = { workspace = true }
 rustfs-keystone = { workspace = true }
 rustfs-lock = { workspace = true }
 rustfs-policy = { workspace = true }
-rustfs-s3select-api = { workspace = true, default-features = true }
 rustfs-storage-api = { workspace = true }
 rustfs-utils = { workspace = true, features = ["crypto", "path"] }
 
-apache-avro = { workspace = true }
 async-trait = { workspace = true }
 base64-simd = { workspace = true }
 bytes = { workspace = true, features = ["serde"] }
-datafusion = { workspace = true, default-features = false, features = ["parquet", "recursive_protection", "sql"] }
-flate2 = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
 hex-simd = { workspace = true }
@@ -118,14 +111,12 @@ regex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
-snap = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true, features = ["parsing", "formatting", "serde", "macros"] }
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "io-util"] }
 tokio-util = { workspace = true, features = ["io", "time", "rt"] }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v5", "fast-rng", "macro-diagnostics", "serde"] }
-zstd = { workspace = true }
 
 [dev-dependencies]
 rustfs-credentials = { workspace = true }

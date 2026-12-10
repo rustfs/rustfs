@@ -2086,6 +2086,25 @@ pub async fn get_lifecycle_config(bucket: &str) -> Result<(PersistedLifecycleCon
     bucket_meta_sys.get_lifecycle_config(bucket).await
 }
 
+/// Resolves non-empty standard and hourly lifecycle rules for object expiration prediction in one
+/// bucket-metadata lookup, avoiding `ConfigNotFound` error construction and duplicate `RwLock`
+/// reads when no lifecycle policy is configured.
+///
+/// Absent or reserved bucket metadata resolves to `Ok((None, None))`. Unreadable or invalid
+/// persisted standard lifecycle XML propagates `Err`, while hourly sidecar read failures degrade
+/// to `None`.
+pub async fn get_expiration_lifecycle_configs(
+    bucket: &str,
+) -> Result<(
+    Option<PersistedLifecycleConfiguration>,
+    Option<Arc<rustfs_lifecycle::HourlyLifecycleConfiguration>>,
+)> {
+    let bucket_meta_sys_lock = get_bucket_metadata_sys()?;
+    let bucket_meta_sys = bucket_meta_sys_lock.read().await;
+
+    bucket_meta_sys.get_expiration_lifecycle_configs(bucket).await
+}
+
 pub async fn get_sse_config(bucket: &str) -> Result<(ServerSideEncryptionConfiguration, OffsetDateTime)> {
     let bucket_meta_sys_lock = get_bucket_metadata_sys()?;
     let bucket_meta_sys = bucket_meta_sys_lock.read().await;
@@ -4785,6 +4804,37 @@ impl BucketMetadataSys {
             Some(config) if !config.rules.is_empty() => Ok((config.clone(), bm.lifecycle_config_updated_at)),
             _ => Err(Error::ConfigNotFound),
         }
+    }
+
+    /// Returns non-empty standard and hourly lifecycle configs in one bucket-metadata lookup.
+    ///
+    /// Absent or reserved bucket metadata returns `Ok((None, None))`; corrupt persisted standard
+    /// lifecycle XML returns `Err`; hourly sidecar read failures degrade to `None`.
+    pub async fn get_expiration_lifecycle_configs(
+        &self,
+        bucket: &str,
+    ) -> Result<(
+        Option<PersistedLifecycleConfiguration>,
+        Option<Arc<rustfs_lifecycle::HourlyLifecycleConfiguration>>,
+    )> {
+        let bm = match self.get_config(bucket).await {
+            Ok((bm, _)) => bm,
+            Err(Error::ConfigNotFound) => return Ok((None, None)),
+            Err(err) => return Err(err),
+        };
+        let standard = ConfigState::of(&bm.lifecycle_config_xml, &bm.lifecycle_config)
+            .require(bucket, BUCKET_LIFECYCLE_CONFIG)?
+            .filter(|config| !config.rules.is_empty())
+            .cloned();
+        let hourly = if bm.bucket_incarnation_sidecar && !bm.bucket_incarnation_id.is_nil() {
+            self.get_hourly_lifecycle_config_for_metadata(bucket, &bm)
+                .await
+                .ok()
+                .filter(|config| !config.rules.is_empty())
+        } else {
+            None
+        };
+        Ok((standard, hourly))
     }
 
     pub async fn get_notification_config(&self, bucket: &str) -> Result<Option<NotificationConfiguration>> {

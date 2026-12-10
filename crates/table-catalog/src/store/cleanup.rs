@@ -16,13 +16,13 @@ use super::object::{next_table_catalog_update_time, validate_commit_idempotency_
 use super::*;
 use futures::future::BoxFuture;
 
-pub(crate) struct TableBucketDisablement {
-    pub(crate) entry: TableBucketEntry,
+pub struct TableBucketDisablement {
+    pub entry: TableBucketEntry,
     guards: Vec<TableCatalogLockGuard>,
 }
 
 impl TableBucketDisablement {
-    pub(crate) fn extend_mutation_fence(&self, fence: &mut TableCatalogObjectMutationFence) {
+    pub fn extend_mutation_fence(&self, fence: &mut TableCatalogObjectMutationFence) {
         fence
             .signals
             .extend(self.guards.iter().filter_map(TableCatalogLockGuard::lock_lost_signal));
@@ -39,7 +39,7 @@ pub struct EmptyTableBucketCleanup {
 }
 
 impl EmptyTableBucketCleanup {
-    pub(crate) fn from_validated_references(
+    pub fn from_validated_references(
         disablement: TableBucketDisablement,
         metadata: Vec<(String, String)>,
         indexes: Vec<(String, String)>,
@@ -66,12 +66,12 @@ impl EmptyTableBucketCleanup {
     }
 }
 
-pub(crate) fn cleanup_conflict(message: impl Into<String>) -> TableCatalogStoreError {
+pub fn cleanup_conflict(message: impl Into<String>) -> TableCatalogStoreError {
     TableCatalogStoreError::Conflict(message.into())
 }
 
 impl TableCatalogCleanupObject {
-    pub(crate) fn ensure_unversioned_catalog_record(&self) -> TableCatalogStoreResult<()> {
+    pub fn ensure_unversioned_catalog_record(&self) -> TableCatalogStoreResult<()> {
         if self.delete_marker || self.version_id.as_deref().is_some_and(|v| !v.is_empty() && v != "null") {
             return Err(cleanup_conflict("catalog contains versioned or deleted records"));
         }
@@ -80,7 +80,7 @@ impl TableCatalogCleanupObject {
 }
 
 impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
-    pub(crate) fn commit_history_cleanup_etag<'a>(
+    pub fn commit_history_cleanup_etag<'a>(
         &'a self,
         bucket: &'a str,
         key: &'a str,
@@ -130,7 +130,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub(crate) fn begin_table_bucket_disablement(
+    pub fn begin_table_bucket_disablement(
         &self,
         mut entry: TableBucketEntry,
         publication: Option<&dyn TableCommitPublication>,

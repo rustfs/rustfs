@@ -304,33 +304,53 @@ pub(crate) fn claims_scope_service<B>(request: &http::Request<B>, service: &str)
             (Some(_), Some(_), Some(_), Some(found), Some("aws4_request"), None) if found == service
         )
     }
-    if request.headers().contains_key(http::header::AUTHORIZATION) {
-        return request.headers().get_all(http::header::AUTHORIZATION).iter().any(|value| {
-            value
-                .to_str()
-                .ok()
-                .and_then(|value| value.strip_prefix("AWS4-HMAC-SHA256 "))
-                .is_some_and(|value| {
-                    value.split(',').any(|field| {
-                        field
-                            .trim()
-                            .strip_prefix("Credential=")
-                            .is_some_and(|credential| names_service(credential, service))
-                    })
-                })
-        });
+
+    fn names_service_bytes(credential: &[u8], service: &[u8]) -> bool {
+        let mut components = credential.split(|&b| b == b'/');
+        matches!(
+            (
+                components.next(),
+                components.next(),
+                components.next(),
+                components.next(),
+                components.next(),
+                components.next()
+            ),
+            (Some(_), Some(_), Some(_), Some(found), Some(b"aws4_request"), None) if found == service
+        )
+    }
+
+    fn header_claims_service(value: &http::HeaderValue, service: &str) -> bool {
+        let Some(rest) = value.as_bytes().strip_prefix(b"AWS4-HMAC-SHA256 ") else {
+            return false;
+        };
+        let service_bytes = service.as_bytes();
+        for field in rest.split(|&b| b == b',') {
+            if let Some(credential) = field.trim_ascii().strip_prefix(b"Credential=")
+                && names_service_bytes(credential, service_bytes)
+            {
+                return value.to_str().is_ok();
+            }
+        }
+        false
+    }
+
+    let mut auth_headers = request.headers().get_all(http::header::AUTHORIZATION).iter();
+    if let Some(first) = auth_headers.next() {
+        return header_claims_service(first, service) || auth_headers.any(|value| header_claims_service(value, service));
     }
     request.uri().query().is_some_and(|query| {
-        query.split('&').any(|pair| {
-            let Some((key, _)) = pair.split_once('=') else { return false };
-            (key == "X-Amz-Credential" || key.contains('%'))
-                && rustfs_gateway::sig::RawQuery::new(pair)
-                    .decoded_value("X-Amz-Credential")
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    .is_some_and(|credential| names_service(credential, service))
-        })
+        (query.contains("X-Amz-Credential") || query.contains('%'))
+            && query.split('&').any(|pair| {
+                let Some((key, _)) = pair.split_once('=') else { return false };
+                (key == "X-Amz-Credential" || key.contains('%'))
+                    && rustfs_gateway::sig::RawQuery::new(pair)
+                        .decoded_value("X-Amz-Credential")
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        .is_some_and(|credential| names_service(credential, service))
+            })
     })
 }
 

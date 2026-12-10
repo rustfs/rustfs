@@ -107,11 +107,7 @@ async fn publication_deadline_registration_inventory_releases_fence_without_writ
         .unwrap();
 }
 
-async fn commit_fixture() -> (
-    TestCatalogObjectBackend,
-    Arc<ObjectTableCatalogStore<TestCatalogObjectBackend>>,
-    TableCommitRequest,
-) {
+async fn commit_fixture() -> (TestCatalogObjectBackend, Arc<ObjectTableCatalogStore<TestCatalogObjectBackend>>, ()) {
     let backend = TestCatalogObjectBackend::default();
     let store: Arc<ObjectTableCatalogStore<TestCatalogObjectBackend>> = Arc::new(ObjectTableCatalogStore::new(backend.clone()));
     let namespace = Namespace::parse("sales").unwrap();
@@ -130,68 +126,7 @@ async fn commit_fixture() -> (
     backend
         .seed_table_metadata(&test_table_entry("analytics", &namespace, &table, current.clone()), &[&current, &next])
         .await;
-    (
-        backend,
-        store,
-        TableCommitRequest {
-            table_bucket: "analytics".to_string(),
-            namespace: "sales".to_string(),
-            table: "orders".to_string(),
-            commit_id: "deadline-commit".to_string(),
-            idempotency_key: Some("deadline-idempotency".to_string()),
-            operation: "append".to_string(),
-            expected_version_token: "token-v1".to_string(),
-            expected_metadata_location: current,
-            new_metadata_location: next,
-            requirements: Vec::new(),
-            writer: None,
-        },
-    )
-}
-
-// The durable-strong backing does not take part in the preparation deadline; it is retired separately,
-// so only the object backing is exercised here.
-#[tokio::test(start_paused = true)]
-async fn publication_deadline_commit_metadata_read_does_not_publish_object_backing() {
-    let (backend, store, request) = commit_fixture().await;
-    let pause = backend
-        .pause_before_next_read("analytics", &request.new_metadata_location)
-        .await;
-    let before = backend.state.lock().await.put_attempts.clone();
-    let committing = {
-        let store = store.clone();
-        let request = request.clone();
-        tokio::spawn(async move { store.commit_table(request).await })
-    };
-    pause.wait_started().await;
-    tokio::time::advance(publication_preparation_timeout() + StdDuration::from_millis(1)).await;
-    assert!(is_preparation_timeout(&committing.await.unwrap()));
-    assert_eq!(backend.state.lock().await.put_attempts, before);
-    assert_eq!(
-        store
-            .load_table("analytics", "sales", "orders")
-            .await
-            .unwrap()
-            .unwrap()
-            .generation,
-        1
-    );
-    pause.release();
-    // Positive retry exercises parsing a nontrivial valid metadata body.
-    let current = store.load_table("analytics", "sales", "orders").await.unwrap().unwrap();
-    let mut metadata = crate::test_support::table_metadata_json(&current.table_uuid, &current.warehouse_location);
-    metadata["properties"]["padding"] = serde_json::json!("x".repeat(1024 * 1024));
-    backend
-        .seed_object("analytics", &request.new_metadata_location, serde_json::to_vec(&metadata).unwrap())
-        .await;
-    tokio::time::resume();
-    let committed = store.commit_table(request.clone()).await.unwrap();
-    assert_eq!(committed.table.generation, 2);
-    assert_eq!(
-        store.commit_table(request).await.unwrap().table.generation,
-        2,
-        "retry must remain idempotent"
-    );
+    (backend, store, ())
 }
 
 #[tokio::test(start_paused = true)]

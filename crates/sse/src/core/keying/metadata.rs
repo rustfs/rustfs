@@ -84,6 +84,17 @@ pub fn normalize_encryption_metadata_case(
         MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER,
     ];
 
+    if metadata.len() <= 8
+        && !metadata.keys().any(|key| {
+            key.len() >= INTERNAL_ENCRYPTION_IV_HEADER.len()
+                && !key.starts_with("x-amz-meta-")
+                && key != "x-rustfs-internal-inline-data"
+                && key != "x-minio-internal-inline-data"
+        })
+    {
+        return Ok(Cow::Borrowed(metadata));
+    }
+
     let mut aliases = [None; CANONICAL_KEYS.len()];
     let mut first_conflict = CANONICAL_KEYS.len();
     for (key, value) in metadata {
@@ -279,8 +290,16 @@ pub fn mark_encrypted_multipart_metadata(metadata: &mut HashMap<String, String>)
 /// the resolver's fail-closed diagnosis instead of demanding customer keys
 /// they could not use.
 pub fn stored_ssec_metadata(metadata: &HashMap<String, String>) -> bool {
-    !metadata.is_empty()
-        && (metadata.contains_key("x-amz-server-side-encryption-customer-algorithm") || minio_sealed_ssec_metadata(metadata))
+    if metadata.is_empty() {
+        return false;
+    }
+    if metadata.len() <= 8 {
+        return metadata.keys().any(|key| {
+            key == "x-amz-server-side-encryption-customer-algorithm"
+                || (cfg!(feature = "m-compatible") && key == MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER)
+        });
+    }
+    metadata.contains_key("x-amz-server-side-encryption-customer-algorithm") || minio_sealed_ssec_metadata(metadata)
 }
 
 /// True when the object carries MinIO's SSE-C sealed-key slot — the shape that
