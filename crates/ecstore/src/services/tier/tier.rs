@@ -657,8 +657,8 @@ impl TierMutationRecoverySnapshot {
     }
 
     /// True when neither prefix contains any intent record and no mutation blocks
-    /// are active, so all reconciliation/recovery steps are guaranteed no-ops and
-    /// a second full-cluster intent rescan can be skipped (BUG-NEW-43).
+    /// are active, so reconciliation/recovery steps are guaranteed no-ops.
+    /// A final intent rescan is still required to detect another coordinator's prepare.
     fn is_empty_without_recovery_work(&self) -> bool {
         self.coordinator_intents.is_empty() && self.intents.is_empty() && self.allowance.mutation_ids.is_empty()
     }
@@ -5214,19 +5214,19 @@ impl TierConfigMgr {
                     if config_lock.is_some() {
                         Self::recover_expired_peer_only_prepares(api.clone(), &snapshot).await?;
                     }
+                }
 
-                    snapshot = Self::load_and_reconcile_mutation_recovery_snapshot(handle, api.clone(), true).await?;
-                    if snapshot.requires_config_lock() && config_lock.is_none() {
-                        config_lock = Some(
-                            Self::acquire_tier_config_write_lock(api.clone())
-                                .await
-                                .map_err(|err| match err {
-                                    TierConfigUpdateError::Load(err) => err,
-                                    other => io::Error::other(format!("{other:?}")),
-                                })?,
-                        );
-                        continue;
-                    }
+                snapshot = Self::load_and_reconcile_mutation_recovery_snapshot(handle, api.clone(), true).await?;
+                if snapshot.requires_config_lock() && config_lock.is_none() {
+                    config_lock = Some(
+                        Self::acquire_tier_config_write_lock(api.clone())
+                            .await
+                            .map_err(|err| match err {
+                                TierConfigUpdateError::Load(err) => err,
+                                other => io::Error::other(format!("{other:?}")),
+                            })?,
+                    );
+                    continue;
                 }
 
                 let preloaded_recovery = if config_lock.is_some() {

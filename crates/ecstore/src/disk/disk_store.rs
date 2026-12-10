@@ -464,6 +464,14 @@ tokio::task_local! {
     pub(crate) static DISK_INFO_PROBE_DELAY_FOR_TEST: Duration;
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+struct DiskIdProbeCompletionPause {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+    finished: tokio::sync::oneshot::Sender<()>,
+}
+
 fn get_drive_timeout_profile() -> DriveTimeoutProfile {
     #[cfg(test)]
     {
@@ -2003,6 +2011,8 @@ pub struct LocalDiskWrapper {
     /// Single-flight gate for `format.json` identity probes so a hung mount never
     /// accumulates blocking threads across repeated `is_online()` / stale checks.
     disk_id_probe_gate: Arc<Semaphore>,
+    #[cfg(test)]
+    disk_id_probe_completion_pause: Arc<std::sync::Mutex<Option<DiskIdProbeCompletionPause>>>,
     /// Per-drive foreground concurrency cap so a hung local mount cannot spawn
     /// unbounded Tokio blocking threads under sustained traffic.
     in_flight_ops_gate: Arc<Semaphore>,
@@ -2220,6 +2230,8 @@ impl LocalDiskWrapper {
             retired: CancellationToken::new(),
             disk_id: Arc::new(RwLock::new(None)),
             disk_id_probe_gate: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            disk_id_probe_completion_pause: Arc::new(std::sync::Mutex::new(None)),
             in_flight_ops_gate: Arc::new(Semaphore::new(LOCAL_DISK_MAX_IN_FLIGHT_OPS)),
             timeout_health_policy: get_drive_timeout_health_policy(),
             #[cfg(test)]
@@ -2871,37 +2883,52 @@ impl LocalDiskWrapper {
         let cancel_token = self.cancel_token.clone();
         let resource_unit = current_resource_unit();
         let completed_before = health.completed_ops();
-        tokio::spawn(with_optional_resource_unit(resource_unit, async move {
-            let _permit = permit;
-            let probe = disk.get_disk_id();
-            tokio::pin!(probe);
-            let mut stall_marks = 0u32;
-            let stall_limit = get_drive_suspect_failure_threshold();
-            let res = loop {
-                tokio::select! {
-                    biased;
-                    res = &mut probe => break res,
-                    _ = time::sleep(LOCAL_DISK_ID_STALL_FAILURE_DELAY), if stall_marks < stall_limit => {
-                        stall_marks += 1;
-                        if health.mark_failure_unless_progressed(
-                            &disk.endpoint(),
-                            "disk_id_probe_stalled",
-                            completed_before,
-                        ) == Some(true)
-                            && health_check
-                            && !cancel_token.is_cancelled()
-                        {
-                            Self::spawn_local_recovery_monitor(
-                                Arc::clone(&disk),
-                                Arc::clone(&health),
-                                cancel_token.clone(),
-                            );
+        #[cfg(test)]
+        let completion_pause = self
+            .disk_id_probe_completion_pause
+            .lock()
+            .expect("probe completion hook lock")
+            .take();
+        tokio::spawn(async move {
+            let res = with_optional_resource_unit(resource_unit, async move {
+                let _permit = permit;
+                let probe = disk.get_disk_id();
+                tokio::pin!(probe);
+                let mut stall_marks = 0u32;
+                let stall_limit = get_drive_suspect_failure_threshold();
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut probe => break res,
+                        _ = time::sleep(LOCAL_DISK_ID_STALL_FAILURE_DELAY), if stall_marks < stall_limit => {
+                            stall_marks += 1;
+                            if health.mark_failure_unless_progressed(
+                                &disk.endpoint(),
+                                "disk_id_probe_stalled",
+                                completed_before,
+                            ) == Some(true)
+                                && health_check
+                                && !cancel_token.is_cancelled()
+                            {
+                                Self::spawn_local_recovery_monitor(
+                                    Arc::clone(&disk),
+                                    Arc::clone(&health),
+                                    cancel_token.clone(),
+                                );
+                            }
                         }
                     }
                 }
-            };
+            })
+            .await;
             let _ = tx.send(res);
-        }));
+            #[cfg(test)]
+            if let Some(pause) = completion_pause {
+                let _ = pause.arrived.send(());
+                let _ = pause.release.await;
+                let _ = pause.finished.send(());
+            }
+        });
 
         match time::timeout(timeout_duration, rx).await {
             Ok(Ok(result)) => result,
@@ -3921,17 +3948,21 @@ impl DiskAPI for LocalDiskWrapper {
             let started = time::Instant::now();
             self.metrics.record_operation_call("disk_info");
             let probe = async {
-                #[cfg(test)]
-                if let Ok(delay) = DISK_INFO_PROBE_DELAY_FOR_TEST.try_with(|delay| *delay) {
-                    tokio::time::sleep(delay).await;
-                }
-                let result = self.disk.disk_info(opts).await?;
-                if let Some(current_disk_id) = *self.disk_id.read().await
-                    && Some(current_disk_id) != result.id
-                {
-                    return Err(DiskError::DiskNotFound);
-                }
-                Ok(result)
+                self.with_native_resources(async {
+                    self.check_disk_stale().await?;
+                    #[cfg(test)]
+                    if let Ok(delay) = DISK_INFO_PROBE_DELAY_FOR_TEST.try_with(|delay| *delay) {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let result = self.disk.disk_info(opts).await?;
+                    if let Some(current_disk_id) = *self.disk_id.read().await
+                        && Some(current_disk_id) != result.id
+                    {
+                        return Err(DiskError::DiskNotFound);
+                    }
+                    Ok(result)
+                })
+                .await?
             };
             let timeout = get_drive_disk_info_timeout();
             let result = if timeout.is_zero() {
@@ -5584,6 +5615,119 @@ mod tests {
         );
     }
 
+    async fn formatted_identity_probe_wrapper() -> (tempfile::TempDir, Arc<LocalDiskWrapper>, Uuid) {
+        let dir = tempfile::tempdir().expect("identity probe fixture");
+        let mut endpoint = Endpoint::try_from(dir.path().to_str().expect("fixture path")).expect("local endpoint");
+        endpoint.set_pool_index(0);
+        endpoint.set_set_index(0);
+        endpoint.set_disk_index(0);
+        let meta = dir.path().join(RUSTFS_META_BUCKET);
+        tokio::fs::create_dir_all(&meta).await.expect("metadata directory");
+        let mut format = FormatV3::new(1, 1);
+        format.erasure.this = format.erasure.sets[0][0];
+        tokio::fs::write(meta.join(FORMAT_CONFIG_FILE), format.to_json().expect("format bytes"))
+            .await
+            .expect("write format");
+        let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("formatted disk"));
+        disk.format_info.write().await.last_check = None;
+        (dir, Arc::new(LocalDiskWrapper::new(disk, false)), format.erasure.this)
+    }
+
+    #[tokio::test]
+    async fn local_disk_identity_probe_releases_unit_before_publishing_completion() {
+        use crate::disk::io_admission::with_background_resource_unit;
+        use rustfs_concurrency::adaptive::AdaptiveAdmission;
+        use std::num::NonZeroU16;
+
+        for fail in [false, true] {
+            let (_dir, wrapper, expected_id) = formatted_identity_probe_wrapper().await;
+            if fail {
+                tokio::fs::remove_file(wrapper.disk.path().join(RUSTFS_META_BUCKET).join(FORMAT_CONFIG_FILE))
+                    .await
+                    .expect("remove format for the native error result");
+            }
+            let gate = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
+            let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+            *wrapper
+                .disk_id_probe_completion_pause
+                .lock()
+                .expect("probe completion hook lock") = Some(DiskIdProbeCompletionPause {
+                arrived: arrived_tx,
+                release: release_rx,
+                finished: finished_tx,
+            });
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                with_background_resource_unit(gate.acquire().await, wrapper.get_disk_id()),
+            )
+            .await;
+            let paused = tokio::time::timeout(Duration::from_secs(5), arrived_rx).await;
+            let retained = gate.snapshot().active;
+            let available = wrapper.disk_id_probe_gate.available_permits();
+            drop(release_tx);
+            let finished = tokio::time::timeout(Duration::from_secs(5), finished_rx).await;
+
+            paused.expect("sender reached completion pause").expect("completion signal");
+            finished.expect("sender cleanup finished").expect("cleanup signal");
+            let result = result.expect("probe response arrives before sender cleanup");
+            if fail {
+                assert_eq!(result.expect_err("missing format must reach the caller"), DiskError::UnformattedDisk);
+            } else {
+                assert_eq!(result.expect("native probe succeeds"), Some(expected_id));
+            }
+            assert_eq!(retained, 0, "completed probe must release its native unit before sending");
+            assert_eq!(available, 1, "completed probe must release its single-flight permit before sending");
+        }
+    }
+
+    #[tokio::test]
+    async fn local_disk_identity_probe_timeout_keeps_unit_until_native_completion() {
+        use crate::disk::io_admission::with_background_resource_unit;
+        use rustfs_concurrency::adaptive::AdaptiveAdmission;
+        use std::num::NonZeroU16;
+
+        let (_dir, wrapper, expected_id) = formatted_identity_probe_wrapper().await;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        wrapper.disk.install_format_probe_hook(false, move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.blocking_recv();
+        });
+        let gate = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
+        let task = tokio::spawn({
+            let wrapper = wrapper.clone();
+            let unit = gate.acquire().await;
+            async move { with_background_resource_unit(unit, wrapper.get_disk_id()).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("native identity probe starts")
+            .expect("native probe signal");
+        let result = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let retained = gate.snapshot().active;
+        let available = wrapper.disk_id_probe_gate.available_permits();
+        drop(release_tx);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while gate.snapshot().active != 0 || wrapper.disk_id_probe_gate.available_permits() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("completed native probe returns both permits");
+
+        assert_eq!(
+            result
+                .expect("bounded probe returns")
+                .expect("probe task joins")
+                .expect("cached fallback"),
+            Some(expected_id)
+        );
+        assert_eq!(retained, 1, "timeout fallback must retain the ongoing native probe's unit");
+        assert_eq!(available, 0, "timeout fallback must not admit another native probe");
+    }
+
     #[tokio::test]
     async fn local_disk_resource_identity_probes_keep_only_their_native_device_after_cancel() {
         assert_native_identity_probe_cancellation(false).await;
@@ -5601,8 +5745,16 @@ mod tests {
         };
         use std::num::NonZeroU16;
 
+        #[derive(Clone, Copy, Debug)]
+        enum Probe {
+            DiskId,
+            Online,
+            CachedDiskInfo,
+            ColdDiskInfo,
+        }
+
         for read in [false, true] {
-            for online in [false, true] {
+            for probe in [Probe::DiskId, Probe::Online, Probe::CachedDiskInfo, Probe::ColdDiskInfo] {
                 let dir = tempfile::tempdir().expect("format probe fixture");
                 let mut endpoint = Endpoint::try_from(dir.path().to_str().expect("fixture path")).expect("local endpoint");
                 endpoint.set_pool_index(0);
@@ -5612,10 +5764,19 @@ mod tests {
                 tokio::fs::create_dir_all(&meta).await.expect("metadata directory");
                 let mut format = FormatV3::new(1, 1);
                 format.erasure.this = format.erasure.sets[0][0];
+                // Capacity caches capture the ID at open; a cold cache must start before format publication.
+                let cold_disk = if matches!(probe, Probe::ColdDiskInfo) {
+                    Some(Arc::new(LocalDisk::new(&endpoint, false).await.expect("cold disk")))
+                } else {
+                    None
+                };
                 tokio::fs::write(meta.join(FORMAT_CONFIG_FILE), format.to_json().expect("format bytes"))
                     .await
                     .expect("write format");
-                let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("formatted disk"));
+                let disk = match cold_disk {
+                    Some(disk) => disk,
+                    None => Arc::new(LocalDisk::new(&endpoint, false).await.expect("formatted disk")),
+                };
                 {
                     let mut cache = disk.format_info.write().await;
                     cache.last_check = None;
@@ -5630,6 +5791,11 @@ mod tests {
                     let _ = release_rx.blocking_recv();
                 });
                 let wrapper = Arc::new(LocalDiskWrapper::new(disk, false));
+                if matches!(probe, Probe::CachedDiskInfo) {
+                    wrapper.set_disk_id_state(Some(format.erasure.this)).await;
+                } else if matches!(probe, Probe::ColdDiskInfo) {
+                    assert!(wrapper.disk_id.read().await.is_none(), "cold capacity probe has no wrapper identity");
+                }
                 let a = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
                 let b = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
                 let shared = AdaptivePermitSetOwner::new(NonZeroU16::MIN, vec![a.clone(), b.clone()]).expect("catalog");
@@ -5653,10 +5819,17 @@ mod tests {
                     let node = node.clone();
                     async move {
                         let operation = async {
-                            if online {
-                                assert!(wrapper.is_online().await);
-                            } else {
-                                wrapper.get_disk_id().await.expect("disk identity");
+                            match probe {
+                                Probe::DiskId => {
+                                    wrapper.get_disk_id().await.expect("disk identity");
+                                }
+                                Probe::Online => assert!(wrapper.is_online().await),
+                                Probe::CachedDiskInfo | Probe::ColdDiskInfo => {
+                                    wrapper
+                                        .disk_info(&DiskInfoOptions::default())
+                                        .await
+                                        .expect("cached disk info");
+                                }
                             }
                         };
                         if remote {
@@ -5688,7 +5861,7 @@ mod tests {
                 })
                 .await
                 .expect("native probe releases its device");
-                assert_eq!(held, [0, 1, 0], "read={read}, online={online}");
+                assert_eq!(held, [0, 1, 0], "read={read}, probe={probe:?}");
                 assert!(healthy_available);
                 assert_eq!([node.completed(), a.completed(), b.completed()], [Some(0), Some(0), Some(0)]);
                 assert_eq!(wrapper.get_disk_id().await.expect("format remains readable"), Some(format.erasure.this));
