@@ -181,6 +181,15 @@ deb_file=rustfs-linux-aarch64-musl-v1.2.3-rc.4.deb
 rpm_file=rustfs-linux-aarch64-musl-v1.2.3-rc.4.rpm
 zip_file=rustfs-linux-aarch64-musl-v1.2.3-rc.4.zip
 """,
+            ("1.1.0-preview.1", "x86_64", "gnu"): """\
+build_type=prerelease
+deb_version=1.1.0~preview.1
+rpm_version=1.1.0~preview.1
+rpm_release=1
+deb_file=rustfs-linux-x86_64-gnu-v1.1.0-preview.1.deb
+rpm_file=rustfs-linux-x86_64-gnu-v1.1.0-preview.1.rpm
+zip_file=rustfs-linux-x86_64-gnu-v1.1.0-preview.1.zip
+""",
         }
         for (version, arch, libc), expected in cases.items():
             with self.subTest(version=version, arch=arch, libc=libc):
@@ -189,7 +198,7 @@ zip_file=rustfs-linux-aarch64-musl-v1.2.3-rc.4.zip
                 self.assertEqual(result.stdout, expected)
 
     def test_invalid_versions_fail_without_stdout(self):
-        for version in ("", "v1.2.3", "1.2", "01.2.3", "1.2.3-preview.1", "1.2.3-alpha",
+        for version in ("", "v1.2.3", "1.2", "01.2.3", "1.2.3-preview.01", "1.2.3-alpha",
                         "1.2.3-rc.01", "1.2.3-rc.1-extra", "1.2.3 ", "1.2.3$(id)", "dev-abcdef"):
             with self.subTest(version=version):
                 result = run_script("validate", "--version", version, "--arch", "x86_64", "--libc", "gnu")

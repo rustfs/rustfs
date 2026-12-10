@@ -46,7 +46,7 @@ case "$libc" in
 esac
 
 semver_core='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
-prerelease_id='(alpha|beta|rc)\.(0|[1-9][0-9]*)'
+prerelease_id='(alpha|beta|rc|preview)\.(0|[1-9][0-9]*)'
 # Every SemVer pre-release separator becomes '~' in both package formats.
 # dpkg and rpm (>= 4.10) both treat '~' as "sorts before anything, even the
 # empty string", so 1.0.0~rc.5 < 1.0.0 and 1.0.0~rc.5~preview.2 < 1.0.0~rc.5.
@@ -81,7 +81,7 @@ case "$build_type" in
   prerelease)
     [[ -z "$dev_sequence" ]] || fail "prerelease must not have a development sequence"
     [[ "$source_version" =~ ^${semver_core}-${prerelease_id}$ ]] ||
-      fail "prerelease version must be strict alpha, beta, or rc SemVer"
+      fail "prerelease version must be strict alpha, beta, rc, or preview SemVer"
 
     deb_version=${source_version//-/$tilde}
     rpm_version=${source_version//-/$tilde}
