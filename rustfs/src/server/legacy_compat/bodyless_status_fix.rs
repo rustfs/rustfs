@@ -23,7 +23,6 @@
 use crate::server::hybrid::HybridBody;
 use bytes::Bytes;
 use http::{Request as HttpRequest, Response, StatusCode};
-use http_body::Body;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -52,64 +51,78 @@ pub struct BodylessStatusFixService<S> {
     inner: S,
 }
 
+pin_project_lite::pin_project! {
+    pub struct BodylessStatusFixFuture<F> {
+        #[pin]
+        inner: F,
+    }
+}
+
+impl<F, RestBody, GrpcBody, E> Future for BodylessStatusFixFuture<F>
+where
+    F: Future<Output = Result<Response<HybridBody<RestBody, GrpcBody>>, E>>,
+    RestBody: From<Bytes>,
+{
+    type Output = Result<Response<HybridBody<RestBody, GrpcBody>>, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let response = match self.project().inner.poll(cx) {
+            Poll::Ready(Ok(response)) => response,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => return Poll::Pending,
+        };
+        if !is_bodyless_status(response.status()) {
+            return Poll::Ready(Ok(response));
+        }
+        let (mut parts, body) = response.into_parts();
+        let response = match body {
+            HybridBody::Rest { .. } => {
+                parts.headers.remove(http::header::CONTENT_LENGTH);
+                parts.headers.remove(http::header::CONTENT_TYPE);
+                parts.headers.remove(http::header::TRANSFER_ENCODING);
+                Response::from_parts(
+                    parts,
+                    HybridBody::Rest {
+                        rest_body: RestBody::from(Bytes::new()),
+                    },
+                )
+            }
+            HybridBody::Grpc {
+                grpc_body,
+                first_frame_started,
+                body_started,
+                first_frame_recorded,
+            } => Response::from_parts(
+                parts,
+                HybridBody::Grpc {
+                    grpc_body,
+                    first_frame_started,
+                    body_started,
+                    first_frame_recorded,
+                },
+            ),
+        };
+        Poll::Ready(Ok(response))
+    }
+}
+
 impl<S, ReqBody, RestBody, GrpcBody> Service<HttpRequest<ReqBody>> for BodylessStatusFixService<S>
 where
-    S: Service<HttpRequest<ReqBody>, Response = Response<HybridBody<RestBody, GrpcBody>>> + Clone + Send + 'static,
-    S::Future: Send + 'static,
-    S::Error: Send + 'static,
-    ReqBody: Send + 'static,
-    RestBody: Body<Data = Bytes> + From<Bytes> + Send + 'static,
-    RestBody::Error: Into<S::Error> + Send + 'static,
-    GrpcBody: Send + 'static,
+    S: Service<HttpRequest<ReqBody>, Response = Response<HybridBody<RestBody, GrpcBody>>>,
+    RestBody: From<Bytes>,
 {
     type Response = Response<HybridBody<RestBody, GrpcBody>>;
     type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = BodylessStatusFixFuture<S::Future>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
     fn call(&mut self, req: HttpRequest<ReqBody>) -> Self::Future {
-        let mut inner = self.inner.clone();
-
-        Box::pin(async move {
-            let response = inner.call(req).await?;
-            if !is_bodyless_status(response.status()) {
-                return Ok(response);
-            }
-
-            let (mut parts, body) = response.into_parts();
-            let response = match body {
-                HybridBody::Rest { .. } => {
-                    parts.headers.remove(http::header::CONTENT_LENGTH);
-                    parts.headers.remove(http::header::CONTENT_TYPE);
-                    parts.headers.remove(http::header::TRANSFER_ENCODING);
-                    Response::from_parts(
-                        parts,
-                        HybridBody::Rest {
-                            rest_body: RestBody::from(Bytes::new()),
-                        },
-                    )
-                }
-                HybridBody::Grpc {
-                    grpc_body,
-                    first_frame_started,
-                    body_started,
-                    first_frame_recorded,
-                } => Response::from_parts(
-                    parts,
-                    HybridBody::Grpc {
-                        grpc_body,
-                        first_frame_started,
-                        body_started,
-                        first_frame_recorded,
-                    },
-                ),
-            };
-
-            Ok(response)
-        })
+        BodylessStatusFixFuture {
+            inner: self.inner.call(req),
+        }
     }
 }
 
@@ -124,6 +137,7 @@ fn is_bodyless_status(status: StatusCode) -> bool {
 mod tests {
     use super::*;
     use http::Request;
+    use http_body::Body;
     use http_body_util::Empty;
     use http_body_util::{BodyExt, Full};
     use std::convert::Infallible;

@@ -188,6 +188,16 @@ pub trait LocalNodeNameInterface: Send + Sync {
 pub trait ActionCredentialInterface: Send + Sync {
     fn get(&self) -> Option<Credentials>;
 
+    /// Return a shared reference to the current action credentials.
+    ///
+    /// Implementations backed by a stable `Arc<Credentials>` (such as
+    /// [`crate::app::context::ActionCredentialHandle`]) must allocate a new `Arc`
+    /// whenever credentials rotate so callers can fast-path unchanged snapshots
+    /// via `Arc::ptr_eq` and fall back to constant-time key comparison otherwise.
+    fn get_shared(&self) -> Option<Arc<Credentials>> {
+        self.get().map(Arc::new)
+    }
+
     /// Publish this context's action credentials (backlog#1052 S3).
     ///
     /// Returns `false` if the process global was already initialized *and*

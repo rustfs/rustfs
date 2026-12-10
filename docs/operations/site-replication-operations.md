@@ -4,9 +4,7 @@
 outage or incomplete topology change, changing a site's address, pairing sites
 that already contain data, or planning an upgrade.
 
-**Source of truth:** `rustfs/src/admin/handlers/site_replication.rs`,
-`rustfs/src/site_replication/`, and the bucket-replication worker under
-`crates/ecstore/src/bucket/replication/`.
+**Source of truth:** `rustfs/src/admin/handlers/site_replication.rs`, `crates/site-replication/` (`rustfs/src/site_replication.rs` for server host wiring), and the bucket-replication worker under `crates/ecstore/src/bucket/replication/`.
 
 Site replication combines two different convergence paths:
 

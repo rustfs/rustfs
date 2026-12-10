@@ -48,6 +48,8 @@ pub struct IcebergRestErrorCompatService<S> {
     inner: S,
 }
 
+type BoxServiceFuture<R, E> = Pin<Box<dyn Future<Output = Result<R, E>> + Send>>;
+
 impl<S, ReqBody, RestBody, GrpcBody> Service<HttpRequest<ReqBody>> for IcebergRestErrorCompatService<S>
 where
     S: Service<HttpRequest<ReqBody>, Response = Response<HybridBody<RestBody, GrpcBody>>> + Clone + Send + 'static,
@@ -60,20 +62,23 @@ where
 {
     type Response = Response<HybridBody<RestBody, GrpcBody>>;
     type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = futures::future::Either<S::Future, BoxServiceFuture<Self::Response, Self::Error>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
     fn call(&mut self, req: HttpRequest<ReqBody>) -> Self::Future {
-        let catalog_path =
-            (req.method() != Method::HEAD && is_table_catalog_path(req.uri().path())).then(|| req.uri().path().to_string());
-        let mut inner = self.inner.clone();
+        let Some(catalog_path) =
+            (req.method() != Method::HEAD && is_table_catalog_path(req.uri().path())).then(|| req.uri().path().to_string())
+        else {
+            return futures::future::Either::Left(self.inner.call(req));
+        };
+        let inner_fut = self.inner.call(req);
 
-        Box::pin(async move {
-            let response = inner.call(req).await?;
-            if catalog_path.is_none() || response.status().is_success() || !is_xml_response(response.headers()) {
+        futures::future::Either::Right(Box::pin(async move {
+            let response = inner_fut.await?;
+            if response.status().is_success() || !is_xml_response(response.headers()) {
                 return Ok(response);
             }
 
@@ -84,13 +89,9 @@ where
                     Response::from_parts(parts, HybridBody::Rest { rest_body })
                 }
                 HybridBody::Rest { rest_body } => {
-                    let (rest_body, converted_status) = convert_iceberg_error_in_xml(
-                        rest_body,
-                        parts.status,
-                        catalog_path.as_deref().expect("catalog path was checked"),
-                    )
-                    .await
-                    .map_err(Into::into)?;
+                    let (rest_body, converted_status) = convert_iceberg_error_in_xml(rest_body, parts.status, &catalog_path)
+                        .await
+                        .map_err(Into::into)?;
                     let mut parts = parts;
                     if let Some(status) = converted_status {
                         parts.status = status;
@@ -118,7 +119,7 @@ where
             };
 
             Ok(response)
-        })
+        }))
     }
 }
 

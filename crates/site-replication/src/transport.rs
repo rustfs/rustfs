@@ -15,80 +15,80 @@
 use super::*;
 use rustfs_s3_types::s3_error;
 
-pub(crate) const SITE_REPLICATION_PEER_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub const SITE_REPLICATION_PEER_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub(crate) const SITE_REPLICATION_PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+pub const SITE_REPLICATION_PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
-pub(crate) const SITE_REPLICATION_PEER_ERROR_DETAIL_LIMIT: usize = 256;
+pub const SITE_REPLICATION_PEER_ERROR_DETAIL_LIMIT: usize = 256;
 
-pub(crate) const MAX_PEER_CA_CERT_PEM_SIZE: usize = 256 * 1024;
+pub const MAX_PEER_CA_CERT_PEM_SIZE: usize = 256 * 1024;
 
-pub(crate) const ALLOW_LOOPBACK_REPLICATION_TARGET_ENV: &str = "RUSTFS_REPLICATION_ALLOW_LOOPBACK_TARGET";
+pub const ALLOW_LOOPBACK_REPLICATION_TARGET_ENV: &str = "RUSTFS_REPLICATION_ALLOW_LOOPBACK_TARGET";
 
-pub(crate) const SITE_REPLICATION_PEER_DERIVED_RULE_CONTRACT_CAPABILITY_PATH: &str =
+pub const SITE_REPLICATION_PEER_DERIVED_RULE_CONTRACT_CAPABILITY_PATH: &str =
     "/rustfs/admin/v3/site-replication/peer/edit-capabilities?capability=derived-rule-contract";
 
-pub(crate) const RUSTFS_ADMIN_V3_PREFIX: &str = "/rustfs/admin/v3";
+pub const RUSTFS_ADMIN_V3_PREFIX: &str = "/rustfs/admin/v3";
 
-pub(crate) const MINIO_ADMIN_V3_PREFIX: &str = "/minio/admin/v3";
+pub const MINIO_ADMIN_V3_PREFIX: &str = "/minio/admin/v3";
 
-pub(crate) const MINIO_SITE_REPLICATION_PEER_JOIN_PATH: &str = "/minio/admin/v3/site-replication/peer/join";
+pub const MINIO_SITE_REPLICATION_PEER_JOIN_PATH: &str = "/minio/admin/v3/site-replication/peer/join";
 
 #[derive(Clone)]
-pub(crate) enum SiteReplicationPeerClientCacheEntry {
+pub enum SiteReplicationPeerClientCacheEntry {
     Ready(reqwest::Client),
     Failed(String),
 }
 
 #[derive(Clone)]
-pub(crate) struct SiteReplicationPeerClientCache {
-    pub(crate) generation: u64,
-    pub(crate) entry: SiteReplicationPeerClientCacheEntry,
+pub struct SiteReplicationPeerClientCache {
+    pub generation: u64,
+    pub entry: SiteReplicationPeerClientCacheEntry,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PeerConnection {
-    pub(crate) endpoint: Url,
-    pub(crate) skip_tls_verify: bool,
-    pub(crate) ca_cert_pem: String,
+pub struct PeerConnection {
+    pub endpoint: Url,
+    pub skip_tls_verify: bool,
+    pub ca_cert_pem: String,
 }
 
 #[derive(Deserialize, Default)]
-pub(crate) struct PeerTlsFieldPresence {
+pub struct PeerTlsFieldPresence {
     #[serde(rename = "skipTlsVerify")]
-    pub(crate) skip_tls_verify: Option<IgnoredAny>,
+    pub skip_tls_verify: Option<IgnoredAny>,
     #[serde(rename = "caCertPem")]
-    pub(crate) ca_cert_pem: Option<IgnoredAny>,
+    pub ca_cert_pem: Option<IgnoredAny>,
 }
 
 impl PeerTlsFieldPresence {
-    pub(crate) fn has_skip_tls_verify(&self) -> bool {
+    pub fn has_skip_tls_verify(&self) -> bool {
         self.skip_tls_verify.is_some()
     }
 
-    pub(crate) fn has_ca_cert_pem(&self) -> bool {
+    pub fn has_ca_cert_pem(&self) -> bool {
         self.ca_cert_pem.is_some()
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct PeerDnsResolver {
-    pub(crate) allow_loopback: bool,
-    #[cfg(test)]
-    pub(crate) overrides: Option<Arc<HashMap<String, Vec<IpAddr>>>>,
+pub struct PeerDnsResolver {
+    pub allow_loopback: bool,
+    #[cfg(any(test, feature = "test-util"))]
+    pub overrides: Option<Arc<HashMap<String, Vec<IpAddr>>>>,
 }
 
 impl PeerDnsResolver {
-    pub(crate) fn new(allow_loopback: bool) -> Self {
+    pub fn new(allow_loopback: bool) -> Self {
         Self {
             allow_loopback,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             overrides: None,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_overrides(allow_loopback: bool, overrides: HashMap<String, Vec<IpAddr>>) -> Self {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_overrides(allow_loopback: bool, overrides: HashMap<String, Vec<IpAddr>>) -> Self {
         Self {
             allow_loopback,
             overrides: Some(Arc::new(overrides)),
@@ -100,12 +100,12 @@ impl reqwest::dns::Resolve for PeerDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
         let allow_loopback = self.allow_loopback;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         let overrides = self.overrides.clone();
         Box::pin(async move {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             let overridden = overrides.as_ref().and_then(|entries| entries.get(&host)).cloned();
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "test-util")))]
             let overridden: Option<Vec<IpAddr>> = None;
 
             let ips = if let Some(ips) = overridden {
@@ -134,15 +134,15 @@ impl reqwest::dns::Resolve for PeerDnsResolver {
 }
 
 impl PeerConnection {
-    pub(crate) fn new(endpoint: &str, skip_tls_verify: bool, ca_cert_pem: &str) -> S3Result<Self> {
+    pub fn new(endpoint: &str, skip_tls_verify: bool, ca_cert_pem: &str) -> S3Result<Self> {
         validate_peer_connection_inner(endpoint, skip_tls_verify, ca_cert_pem, loopback_replication_targets_allowed())
     }
 
-    pub(crate) fn endpoint(&self) -> &str {
+    pub fn endpoint(&self) -> &str {
         self.endpoint.as_str().trim_end_matches('/')
     }
 
-    pub(crate) fn uses_default_tls(&self) -> bool {
+    pub fn uses_default_tls(&self) -> bool {
         !self.skip_tls_verify && self.ca_cert_pem.is_empty()
     }
 }
@@ -165,7 +165,7 @@ impl TryFrom<&PeerSite> for PeerConnection {
 
 static SITE_REPLICATION_PEER_CLIENT: LazyLock<Mutex<Option<SiteReplicationPeerClientCache>>> = LazyLock::new(|| Mutex::new(None));
 
-pub(crate) fn site_replication_peer_client_cache_hit(
+pub fn site_replication_peer_client_cache_hit(
     cache: &Option<SiteReplicationPeerClientCache>,
     generation: u64,
 ) -> Option<S3Result<reqwest::Client>> {
@@ -182,17 +182,17 @@ pub(crate) fn site_replication_peer_client_cache_hit(
     })
 }
 
-pub(crate) struct SiteReplicationRuntime {
-    pub(crate) state: SiteReplicationState,
-    pub(crate) local_peer: PeerInfo,
-    pub(crate) service_account_secret_key: String,
+pub struct SiteReplicationRuntime {
+    pub state: SiteReplicationState,
+    pub local_peer: PeerInfo,
+    pub service_account_secret_key: String,
 }
 
-pub(crate) fn build_site_replication_peer_client(outbound_tls: &GlobalPublishedOutboundTlsState) -> S3Result<reqwest::Client> {
+pub fn build_site_replication_peer_client(outbound_tls: &GlobalPublishedOutboundTlsState) -> S3Result<reqwest::Client> {
     build_site_replication_peer_client_with_resolver(outbound_tls, PeerDnsResolver::new(loopback_replication_targets_allowed()))
 }
 
-pub(crate) fn build_site_replication_peer_client_with_resolver(
+pub fn build_site_replication_peer_client_with_resolver(
     outbound_tls: &GlobalPublishedOutboundTlsState,
     resolver: PeerDnsResolver,
 ) -> S3Result<reqwest::Client> {
@@ -231,7 +231,7 @@ pub(crate) fn build_site_replication_peer_client_with_resolver(
         .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("build site replication peer client failed: {e}")))
 }
 
-pub(crate) fn build_custom_site_replication_peer_client(
+pub fn build_custom_site_replication_peer_client(
     outbound_tls: &GlobalPublishedOutboundTlsState,
     connection: &PeerConnection,
 ) -> S3Result<reqwest::Client> {
@@ -242,7 +242,7 @@ pub(crate) fn build_custom_site_replication_peer_client(
     )
 }
 
-pub(crate) fn build_custom_site_replication_peer_client_with_resolver(
+pub fn build_custom_site_replication_peer_client_with_resolver(
     outbound_tls: &GlobalPublishedOutboundTlsState,
     connection: &PeerConnection,
     resolver: PeerDnsResolver,
@@ -287,16 +287,16 @@ pub(crate) fn build_custom_site_replication_peer_client_with_resolver(
         .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("build site replication peer client failed: {e}")))
 }
 
-pub(crate) fn site_replication_peer_client() -> BoxFuture<'static, S3Result<reqwest::Client>> {
+pub fn site_replication_peer_client(host: &'static dyn SiteReplicationHost) -> BoxFuture<'static, S3Result<reqwest::Client>> {
     Box::pin(async move {
-        let generation = current_outbound_tls_generation().0;
+        let generation = host.current_outbound_tls_generation().0;
         let cache = SITE_REPLICATION_PEER_CLIENT.lock().await;
         if let Some(hit) = site_replication_peer_client_cache_hit(&cache, generation) {
             return hit;
         }
         drop(cache);
 
-        let outbound_tls = current_outbound_tls_state().await;
+        let outbound_tls = host.current_outbound_tls_state().await;
         let built = build_site_replication_peer_client(&outbound_tls);
         let cache_entry = match &built {
             Ok(client) => SiteReplicationPeerClientCacheEntry::Ready(client.clone()),
@@ -315,19 +315,22 @@ pub(crate) fn site_replication_peer_client() -> BoxFuture<'static, S3Result<reqw
     })
 }
 
-pub(crate) fn site_replication_client_for(connection: &PeerConnection) -> BoxFuture<'_, S3Result<reqwest::Client>> {
+pub fn site_replication_client_for<'a>(
+    host: &'static dyn SiteReplicationHost,
+    connection: &'a PeerConnection,
+) -> BoxFuture<'a, S3Result<reqwest::Client>> {
     Box::pin(async move {
         // Revalidate at the client boundary so callers cannot bypass endpoint/TLS policy.
         let connection = PeerConnection::new(connection.endpoint(), connection.skip_tls_verify, &connection.ca_cert_pem)?;
         if connection.uses_default_tls() {
-            return site_replication_peer_client().await;
+            return site_replication_peer_client(host).await;
         }
-        let outbound_tls = current_outbound_tls_state().await;
+        let outbound_tls = host.current_outbound_tls_state().await;
         build_custom_site_replication_peer_client(&outbound_tls, &connection)
     })
 }
 
-pub(crate) fn runtime_peer_connection(peer: &PeerInfo) -> S3Result<PeerConnection> {
+pub fn runtime_peer_connection(peer: &PeerInfo) -> S3Result<PeerConnection> {
     PeerConnection::try_from(peer).map_err(|err| {
         S3Error::with_message(
             S3ErrorCode::InternalError,
@@ -337,16 +340,16 @@ pub(crate) fn runtime_peer_connection(peer: &PeerInfo) -> S3Result<PeerConnectio
 }
 
 #[derive(Clone)]
-pub(crate) struct PeerTransport {
-    pub(crate) connection: PeerConnection,
-    pub(crate) client: reqwest::Client,
+pub struct PeerTransport {
+    pub connection: PeerConnection,
+    pub client: reqwest::Client,
 }
 
 impl PeerTransport {
-    pub(crate) fn for_runtime_peer(peer: &PeerInfo) -> BoxFuture<'_, S3Result<Self>> {
+    pub fn for_runtime_peer<'a>(host: &'static dyn SiteReplicationHost, peer: &'a PeerInfo) -> BoxFuture<'a, S3Result<Self>> {
         Box::pin(async move {
             let connection = runtime_peer_connection(peer)?;
-            let client = site_replication_client_for(&connection).await.map_err(|err| {
+            let client = site_replication_client_for(host, &connection).await.map_err(|err| {
                 S3Error::with_message(
                     S3ErrorCode::InternalError,
                     format!("initialize persisted site replication peer `{}` transport failed: {err}", peer.endpoint),
@@ -357,37 +360,25 @@ impl PeerTransport {
     }
 }
 
-pub(crate) fn runtime_tls_enabled_with(endpoints: Option<&crate::storage_api::site_replication::EndpointServerPools>) -> bool {
+pub fn runtime_tls_enabled_with_local_https(local_endpoint_is_https: bool) -> bool {
     if !rustfs_utils::get_env_str(ENV_RUSTFS_TLS_PATH, DEFAULT_RUSTFS_TLS_PATH).is_empty() {
         return true;
     }
 
-    if let Some(tls_enabled) = endpoints.and_then(|endpoints| {
-        endpoints
-            .as_ref()
-            .iter()
-            .flat_map(|pool| pool.endpoints.as_ref().iter())
-            .find(|endpoint| endpoint.is_local)
-            .map(|endpoint| endpoint.url.scheme().eq_ignore_ascii_case("https"))
-    }) {
-        return tls_enabled;
-    }
-
-    false
+    local_endpoint_is_https
 }
 
-pub(crate) fn runtime_tls_enabled() -> bool {
-    let endpoints = current_endpoints_handle();
-    runtime_tls_enabled_with(endpoints.as_ref())
+pub fn runtime_tls_enabled(host: &dyn SiteReplicationHost) -> bool {
+    runtime_tls_enabled_with_local_https(host.local_endpoint_is_https())
 }
 
-pub(crate) fn loopback_replication_targets_allowed() -> bool {
+pub fn loopback_replication_targets_allowed() -> bool {
     std::env::var(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV)
         .map(|value| value.eq_ignore_ascii_case("true") || value == "1")
         .unwrap_or(false)
 }
 
-pub(crate) fn validate_peer_egress(url: &Url, allow_loopback: bool) -> Result<(), OutboundUrlError> {
+pub fn validate_peer_egress(url: &Url, allow_loopback: bool) -> Result<(), OutboundUrlError> {
     match validate_outbound_url(url) {
         Ok(()) => Ok(()),
         Err(OutboundUrlError::ForbiddenHost {
@@ -402,7 +393,7 @@ pub(crate) fn validate_peer_egress(url: &Url, allow_loopback: bool) -> Result<()
     }
 }
 
-pub(crate) fn peer_url_has_canonical_loopback_host(url: &Url) -> bool {
+pub fn peer_url_has_canonical_loopback_host(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
@@ -411,7 +402,7 @@ pub(crate) fn peer_url_has_canonical_loopback_host(url: &Url) -> bool {
     }
 }
 
-pub(crate) fn resolved_peer_ip_allowed(host: &str, ip: IpAddr, allow_loopback: bool) -> bool {
+pub fn resolved_peer_ip_allowed(host: &str, ip: IpAddr, allow_loopback: bool) -> bool {
     let Ok(ip_url) = (match ip {
         IpAddr::V4(ip) => Url::parse(&format!("http://{ip}")),
         IpAddr::V6(ip) => Url::parse(&format!("http://[{ip}]")),
@@ -436,7 +427,7 @@ pub(crate) fn resolved_peer_ip_allowed(host: &str, ip: IpAddr, allow_loopback: b
     }
 }
 
-pub(crate) fn parse_peer_ca_certificates(ca_cert_pem: &str) -> S3Result<Vec<reqwest::Certificate>> {
+pub fn parse_peer_ca_certificates(ca_cert_pem: &str) -> S3Result<Vec<reqwest::Certificate>> {
     if ca_cert_pem.len() > MAX_PEER_CA_CERT_PEM_SIZE {
         return Err(s3_error!(InvalidRequest, "site replication CA certificate exceeds 256 KiB"));
     }
@@ -474,7 +465,7 @@ pub(crate) fn parse_peer_ca_certificates(ca_cert_pem: &str) -> S3Result<Vec<reqw
         .collect()
 }
 
-pub(crate) fn validate_peer_connection_inner(
+pub fn validate_peer_connection_inner(
     endpoint: &str,
     skip_tls_verify: bool,
     ca_cert_pem: &str,
@@ -530,7 +521,7 @@ pub(crate) fn validate_peer_connection_inner(
     })
 }
 
-pub(crate) fn site_replication_peer_wire_path(path: &str) -> String {
+pub fn site_replication_peer_wire_path(path: &str) -> String {
     let (path_only, query) = path
         .split_once('?')
         .map(|(path, query)| (path, Some(query)))
@@ -547,13 +538,13 @@ pub(crate) fn site_replication_peer_wire_path(path: &str) -> String {
     }
 }
 
-pub(crate) fn site_replication_peer_payload_encrypted(wire_path: &str) -> bool {
+pub fn site_replication_peer_payload_encrypted(wire_path: &str) -> bool {
     // MinIO's SRPeerJoin handler force-decrypts the request body, so the
     // peer/join payload must always travel encrypted.
     wire_path.split_once('?').map(|(path, _)| path).unwrap_or(wire_path) == MINIO_SITE_REPLICATION_PEER_JOIN_PATH
 }
 
-pub(crate) fn site_replication_peer_payload(path: &str, secret_key: &str, payload: Vec<u8>) -> S3Result<(Vec<u8>, &'static str)> {
+pub fn site_replication_peer_payload(path: &str, secret_key: &str, payload: Vec<u8>) -> S3Result<(Vec<u8>, &'static str)> {
     if site_replication_peer_payload_encrypted(path) {
         // The encrypted branch fires only for the `/minio/admin/...` peer-join
         // wire path, where `crate::admin::utils::encode_compatible_admin_payload`
@@ -567,7 +558,7 @@ pub(crate) fn site_replication_peer_payload(path: &str, secret_key: &str, payloa
     }
 }
 
-pub(crate) fn site_replication_peer_url(connection: &PeerConnection, wire_path: &str) -> S3Result<Url> {
+pub fn site_replication_peer_url(connection: &PeerConnection, wire_path: &str) -> S3Result<Url> {
     let path = wire_path.split_once('?').map_or(wire_path, |(path, _)| path);
     if !path.starts_with('/') || path.starts_with("//") {
         return Err(s3_error!(InvalidRequest, "invalid site replication peer path"));
@@ -584,7 +575,8 @@ pub(crate) fn site_replication_peer_url(connection: &PeerConnection, wire_path: 
 /// classification, and the response read live here once. The option axes are
 /// the method, an optional pre-resolved client, the service-account secret
 /// candidates, and the retry-event bookkeeping.
-pub(crate) struct PeerAdminRequest<'a> {
+pub struct PeerAdminRequest<'a> {
+    host: &'static dyn SiteReplicationHost,
     connection: &'a PeerConnection,
     path: &'a str,
     access_key: &'a str,
@@ -594,8 +586,14 @@ pub(crate) struct PeerAdminRequest<'a> {
 }
 
 impl<'a> PeerAdminRequest<'a> {
-    pub(crate) fn put(connection: &'a PeerConnection, path: &'a str, access_key: &'a str) -> Self {
+    pub fn put(
+        host: &'static dyn SiteReplicationHost,
+        connection: &'a PeerConnection,
+        path: &'a str,
+        access_key: &'a str,
+    ) -> Self {
         Self {
+            host,
             connection,
             path,
             access_key,
@@ -605,37 +603,47 @@ impl<'a> PeerAdminRequest<'a> {
         }
     }
 
-    pub(crate) fn get(connection: &'a PeerConnection, path: &'a str, access_key: &'a str) -> Self {
+    pub fn get(
+        host: &'static dyn SiteReplicationHost,
+        connection: &'a PeerConnection,
+        path: &'a str,
+        access_key: &'a str,
+    ) -> Self {
         Self {
             method: Method::GET,
-            ..Self::put(connection, path, access_key)
+            ..Self::put(host, connection, path, access_key)
         }
     }
 
-    pub(crate) fn with_session_token(mut self, session_token: &'a str) -> Self {
+    pub fn with_session_token(mut self, session_token: &'a str) -> Self {
         self.session_token = session_token;
         self
     }
 
-    pub(crate) fn post(connection: &'a PeerConnection, path: &'a str, access_key: &'a str) -> Self {
+    pub fn post(
+        host: &'static dyn SiteReplicationHost,
+        connection: &'a PeerConnection,
+        path: &'a str,
+        access_key: &'a str,
+    ) -> Self {
         Self {
             method: Method::POST,
-            ..Self::put(connection, path, access_key)
+            ..Self::put(host, connection, path, access_key)
         }
     }
 
-    pub(crate) fn with_client(mut self, client: &'a reqwest::Client) -> Self {
+    pub fn with_client(mut self, client: &'a reqwest::Client) -> Self {
         self.client = Some(client);
         self
     }
 
-    #[cfg(test)]
-    pub(crate) fn method(&self) -> &Method {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn method(&self) -> &Method {
         &self.method
     }
 
-    #[cfg(test)]
-    pub(crate) fn path(&self) -> &str {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn path(&self) -> &str {
         self.path
     }
 
@@ -643,7 +651,7 @@ impl<'a> PeerAdminRequest<'a> {
         Box::pin(async move {
             match self.client {
                 Some(client) => Ok(client.clone()),
-                None => site_replication_client_for(self.connection).await,
+                None => site_replication_client_for(self.host, self.connection).await,
             }
         })
     }
@@ -652,7 +660,7 @@ impl<'a> PeerAdminRequest<'a> {
     /// the JSON payload of a `PUT` (serialized and wire-encoded here, which
     /// is where the peer-join encryption applies); `None` sends a bodiless
     /// request (the `GET` flavor).
-    pub(crate) fn send_raw<'b, T: Serialize>(
+    pub fn send_raw<'b, T: Serialize>(
         &'b self,
         secret_key: &'b str,
         body: Option<&T>,
@@ -699,10 +707,7 @@ impl<'a> PeerAdminRequest<'a> {
                 self.access_key,
                 secret_key,
                 self.session_token,
-                current_region()
-                    .map(|region| region.to_string())
-                    .as_deref()
-                    .unwrap_or("us-east-1"),
+                self.host.current_region().as_deref().unwrap_or("us-east-1"),
             );
 
             let mut req = client.request(self.method.clone(), url.clone());
@@ -730,7 +735,7 @@ impl<'a> PeerAdminRequest<'a> {
 
     /// `PUT` with a success check; a non-success status becomes an error
     /// naming the peer endpoint and the caller's path.
-    pub(crate) fn send<'b, T: Serialize>(&'b self, secret_key: &'b str, body: &T) -> BoxFuture<'b, S3Result<Vec<u8>>> {
+    pub fn send<'b, T: Serialize>(&'b self, secret_key: &'b str, body: &T) -> BoxFuture<'b, S3Result<Vec<u8>>> {
         self.send_serialized(secret_key, serialize_peer_body(body))
     }
 
@@ -759,7 +764,7 @@ impl<'a> PeerAdminRequest<'a> {
 
     /// Bodiless `GET` with a success check; a non-success status becomes an
     /// error naming the resolved wire URL.
-    pub(crate) fn send_get<'b>(&'b self, secret_key: &'b str) -> BoxFuture<'b, S3Result<Vec<u8>>> {
+    pub fn send_get<'b>(&'b self, secret_key: &'b str) -> BoxFuture<'b, S3Result<Vec<u8>>> {
         Box::pin(async move {
             let (status, body) = self.send_raw_serialized(secret_key, Ok(None)).await?;
             if !status.is_success() {
@@ -777,7 +782,7 @@ impl<'a> PeerAdminRequest<'a> {
 
     /// Try each distinct non-empty service-account secret until one is
     /// accepted; stop early on an error that cannot be a secret mismatch.
-    pub(crate) fn send_with_secret_candidates<'b, T: Serialize>(
+    pub fn send_with_secret_candidates<'b, T: Serialize>(
         &'b self,
         secret_candidates: &'b [String],
         body: &T,
@@ -793,6 +798,7 @@ impl<'a> PeerAdminRequest<'a> {
         Box::pin(async move {
             let client = self.resolved_client().await?;
             let request = PeerAdminRequest {
+                host: self.host,
                 connection: self.connection,
                 path: self.path,
                 access_key: self.access_key,
@@ -835,7 +841,7 @@ impl<'a> PeerAdminRequest<'a> {
 
     /// [`Self::send`] plus the retry-queue bookkeeping: a success settles the
     /// peer/path's queued event, a failure enqueues one.
-    pub(crate) fn send_with_retry_event<'b, T: Serialize>(
+    pub fn send_with_retry_event<'b, T: Serialize>(
         &'b self,
         peer: &'b PeerInfo,
         secret_key: &'b str,
@@ -853,11 +859,11 @@ impl<'a> PeerAdminRequest<'a> {
         Box::pin(async move {
             match self.send_serialized(secret_key, serialized_body).await {
                 Ok(body) => {
-                    dequeue_site_replication_retry_event(peer, self.path).await;
+                    dequeue_site_replication_retry_event(self.host, peer, self.path).await;
                     Ok(body)
                 }
                 Err(err) => {
-                    enqueue_site_replication_retry_event(peer, self.path, &err).await;
+                    enqueue_site_replication_retry_event(self.host, peer, self.path, &err).await;
                     Err(err)
                 }
             }
@@ -865,7 +871,7 @@ impl<'a> PeerAdminRequest<'a> {
     }
 }
 
-pub(crate) fn classify_peer_transport_error(is_connect: bool, is_timeout: bool, detail: &str) -> &'static str {
+pub fn classify_peer_transport_error(is_connect: bool, is_timeout: bool, detail: &str) -> &'static str {
     let detail = detail.to_ascii_lowercase();
     if is_connect && detail.contains("dns") {
         "dns resolution"
@@ -880,7 +886,7 @@ pub(crate) fn classify_peer_transport_error(is_connect: bool, is_timeout: bool, 
     }
 }
 
-pub(crate) fn peer_error_may_be_secret_mismatch(detail: &str) -> bool {
+pub fn peer_error_may_be_secret_mismatch(detail: &str) -> bool {
     let detail = detail.to_ascii_lowercase();
     detail.contains("signaturedoesnotmatch")
         || detail.contains("accessdenied")
@@ -889,31 +895,34 @@ pub(crate) fn peer_error_may_be_secret_mismatch(detail: &str) -> bool {
         || detail.contains("403")
 }
 
-pub(crate) fn runtime_site_replication_targets() -> BoxFuture<'static, S3Result<Option<SiteReplicationRuntime>>> {
+pub fn runtime_site_replication_targets(
+    host: &'static dyn SiteReplicationHost,
+) -> BoxFuture<'static, S3Result<Option<SiteReplicationRuntime>>> {
     Box::pin(async move {
-        let state = load_site_replication_state().await?;
+        let state = load_site_replication_state(host).await?;
         if !state.enabled() || state.service_account_access_key.is_empty() {
             return Ok(None);
         }
 
-        let service_account_secret_key = match site_replicator_service_account_secret(&state.service_account_access_key).await {
-            Ok(secret) => secret,
-            Err(err) => {
-                let Some(secret) = legacy_site_replicator_state_secret(&state) else {
-                    return Err(err);
-                };
-                warn!(
-                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                    result = "legacy_state_service_account_secret_fallback",
-                    error = ?err,
-                    "admin site replication state"
-                );
-                secret
-            }
-        };
-        let local_peer = current_local_runtime_peer(&state);
+        let service_account_secret_key =
+            match site_replicator_service_account_secret(host, &state.service_account_access_key).await {
+                Ok(secret) => secret,
+                Err(err) => {
+                    let Some(secret) = legacy_site_replicator_state_secret(&state) else {
+                        return Err(err);
+                    };
+                    warn!(
+                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                        result = "legacy_state_service_account_secret_fallback",
+                        error = ?err,
+                        "admin site replication state"
+                    );
+                    secret
+                }
+            };
+        let local_peer = current_local_runtime_peer(host, &state);
         Ok(Some(SiteReplicationRuntime {
             state,
             local_peer,
@@ -926,19 +935,24 @@ fn serialize_peer_body<T: Serialize>(body: &T) -> Result<Vec<u8>, String> {
     serde_json::to_vec(body).map_err(|e| format!("serialize peer request failed: {e}"))
 }
 
-pub(crate) fn broadcast_site_replication_json<'a, T: Serialize>(path: &'a str, body: &T) -> BoxFuture<'a, S3Result<()>> {
-    broadcast_site_replication_serialized(path, serialize_peer_body(body))
+pub fn broadcast_site_replication_json<'a, T: Serialize>(
+    host: &'static dyn SiteReplicationHost,
+    path: &'a str,
+    body: &T,
+) -> BoxFuture<'a, S3Result<()>> {
+    broadcast_site_replication_serialized(host, path, serialize_peer_body(body))
 }
 
 fn broadcast_site_replication_serialized<'a>(
+    host: &'static dyn SiteReplicationHost,
     path: &'a str,
     serialized_body: Result<Vec<u8>, String>,
 ) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
-        let Some(runtime) = runtime_site_replication_targets().await? else {
+        let Some(runtime) = runtime_site_replication_targets(host).await? else {
             return Ok(());
         };
-        broadcast_site_replication_serialized_with_runtime(&runtime, path, serialized_body).await
+        broadcast_site_replication_serialized_with_runtime(host, &runtime, path, serialized_body).await
     })
 }
 
@@ -950,15 +964,17 @@ fn broadcast_site_replication_serialized<'a>(
 /// success settles the peer/path's queued retry event, a failure enqueues one
 /// under the request `path` (so the drain classifies it as today), and the
 /// first error is returned once all peers were attempted.
-pub(crate) fn broadcast_site_replication_json_with_runtime<'a, T: Serialize>(
+pub fn broadcast_site_replication_json_with_runtime<'a, T: Serialize>(
+    host: &'static dyn SiteReplicationHost,
     runtime: &'a SiteReplicationRuntime,
     path: &'a str,
     body: &T,
 ) -> BoxFuture<'a, S3Result<()>> {
-    broadcast_site_replication_serialized_with_runtime(runtime, path, serialize_peer_body(body))
+    broadcast_site_replication_serialized_with_runtime(host, runtime, path, serialize_peer_body(body))
 }
 
 fn broadcast_site_replication_serialized_with_runtime<'a>(
+    host: &'static dyn SiteReplicationHost,
     runtime: &'a SiteReplicationRuntime,
     path: &'a str,
     serialized_body: Result<Vec<u8>, String>,
@@ -973,14 +989,14 @@ fn broadcast_site_replication_serialized_with_runtime<'a>(
                 continue;
             }
 
-            let sent = match PeerTransport::for_runtime_peer(peer).await {
-                Ok(transport) => PeerAdminRequest::put(&transport.connection, path, &state.service_account_access_key)
+            let sent = match PeerTransport::for_runtime_peer(host, peer).await {
+                Ok(transport) => PeerAdminRequest::put(host, &transport.connection, path, &state.service_account_access_key)
                     .with_client(&transport.client)
                     .send_with_retry_event_serialized(peer, &runtime.service_account_secret_key, serialized_body.clone())
                     .await
                     .map(|_| ()),
                 Err(err) => {
-                    enqueue_site_replication_retry_event(peer, path, &err).await;
+                    enqueue_site_replication_retry_event(host, peer, path, &err).await;
                     Err(err)
                 }
             };
@@ -993,7 +1009,7 @@ fn broadcast_site_replication_serialized_with_runtime<'a>(
     })
 }
 
-pub(crate) fn parse_endpoint_refresh_status(peer: &PeerInfo, body: &[u8]) -> S3Result<()> {
+pub fn parse_endpoint_refresh_status(peer: &PeerInfo, body: &[u8]) -> S3Result<()> {
     let status: ReplicateEditStatus = serde_json::from_slice(body).map_err(|_| {
         S3Error::with_message(
             S3ErrorCode::InternalError,
@@ -1010,7 +1026,7 @@ pub(crate) fn parse_endpoint_refresh_status(peer: &PeerInfo, body: &[u8]) -> S3R
     }
 }
 
-pub(crate) fn peer_capability_response_supported(peer: &PeerInfo, status: StatusCode, body: &[u8]) -> S3Result<bool> {
+pub fn peer_capability_response_supported(peer: &PeerInfo, status: StatusCode, body: &[u8]) -> S3Result<bool> {
     if status.is_success() {
         return Ok(parse_endpoint_refresh_status(peer, body).is_ok());
     }
@@ -1024,7 +1040,7 @@ pub(crate) fn peer_capability_response_supported(peer: &PeerInfo, status: Status
     ))
 }
 
-pub(crate) fn summarize_peer_error_detail(detail: &str) -> String {
+pub fn summarize_peer_error_detail(detail: &str) -> String {
     let detail = detail.trim();
     let detail_chars = detail.chars().count();
     if detail_chars <= SITE_REPLICATION_PEER_ERROR_DETAIL_LIMIT {
@@ -1045,6 +1061,7 @@ pub(crate) fn summarize_peer_error_detail(detail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::TEST_HOST;
     use serial_test::serial;
 
     #[test]
@@ -1076,7 +1093,7 @@ mod tests {
             ca_cert_pem: String::new(),
         };
         let client = reqwest::Client::builder().no_proxy().build().expect("build loopback client");
-        let request = PeerAdminRequest::get(&connection, "/capabilities?local=true", "test-access-key")
+        let request = PeerAdminRequest::get(&TEST_HOST, &connection, "/capabilities?local=true", "test-access-key")
             .with_session_token("test-session-token")
             .with_client(&client);
         let peer = async {
@@ -1111,7 +1128,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_site_replication_peer_client_rebuilds_when_generation_changes() {
-        let previous_generation = current_outbound_tls_generation().0;
+        let previous_generation = TEST_HOST.current_outbound_tls_generation().0;
         let previous_cache = {
             let mut cache = SITE_REPLICATION_PEER_CLIENT.lock().await;
             let snapshot = cache.clone();
@@ -1119,8 +1136,8 @@ mod tests {
             snapshot
         };
 
-        set_test_outbound_tls_generation(101);
-        site_replication_peer_client()
+        crate::tests::set_test_outbound_tls_generation(101);
+        site_replication_peer_client(&TEST_HOST)
             .await
             .expect("initial client build should succeed");
         let cache = SITE_REPLICATION_PEER_CLIENT.lock().await;
@@ -1129,8 +1146,8 @@ mod tests {
         assert!(matches!(cached.entry, SiteReplicationPeerClientCacheEntry::Ready(_)));
         drop(cache);
 
-        set_test_outbound_tls_generation(102);
-        site_replication_peer_client()
+        crate::tests::set_test_outbound_tls_generation(102);
+        site_replication_peer_client(&TEST_HOST)
             .await
             .expect("new generation should rebuild client");
         let cache = SITE_REPLICATION_PEER_CLIENT.lock().await;
@@ -1139,7 +1156,7 @@ mod tests {
         assert!(matches!(cached.entry, SiteReplicationPeerClientCacheEntry::Ready(_)));
 
         drop(cache);
-        set_test_outbound_tls_generation(previous_generation);
+        crate::tests::set_test_outbound_tls_generation(previous_generation);
         let mut cache = SITE_REPLICATION_PEER_CLIENT.lock().await;
         *cache = previous_cache;
     }

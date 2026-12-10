@@ -38,23 +38,17 @@
 //! per-bucket metadata. A path may skip levels, but must not acquire an
 //! earlier level while holding a later one.
 
-use super::{S3Error, S3ErrorCode, S3Result, SiteReplicationState, load_site_replication_state_no_lock};
-use crate::storage_api::site_replication::{ECStore, with_config_object_read_lock, with_config_object_write_lock};
+use crate::host::{BoxedAny, ConfigLockError, ConfigObjectWriteTx, ConfigReadLockOp, ConfigWriteLockOp, SiteReplicationHost};
+use crate::state::{SiteReplicationState, load_site_replication_state_no_lock};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use std::any::Any;
-use std::sync::Arc;
-
-use crate::runtime_sources::current_object_store_handle;
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 
 /// Config object holding the whole site-replication state, including the
 /// retry-event queue. Shared by the typed handler-side accessors and the
 /// byte-level tolerant reload on the service side.
-pub(crate) const SITE_REPLICATION_STATE_PATH: &str = "config/site-replication/state.json";
+pub const SITE_REPLICATION_STATE_PATH: &str = "config/site-replication/state.json";
 
-type BoxedAny = Box<dyn Any + Send>;
-type ErasedWriteOp =
-    Box<dyn FnOnce(crate::storage_api::site_replication::WriteCommitGuard) -> BoxFuture<'static, S3Result<BoxedAny>> + Send>;
 type ErasedReadOp = Box<dyn FnOnce(SiteReplicationState) -> BoxFuture<'static, S3Result<BoxedAny>> + Send>;
 
 fn downcast_erased_result<T: Send + 'static>(boxed: BoxedAny) -> S3Result<T> {
@@ -64,43 +58,67 @@ fn downcast_erased_result<T: Send + 'static>(boxed: BoxedAny) -> S3Result<T> {
         .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "site replication state lock type mismatch"))
 }
 
-fn with_site_replication_state_lock_on_erased(
-    store: Arc<ECStore>,
-    operation: ErasedWriteOp,
+fn map_state_lock_error(err: ConfigLockError) -> S3Error {
+    match err {
+        ConfigLockError::NotInit => S3Error::with_message(S3ErrorCode::InternalError, "Not init"),
+        ConfigLockError::Storage { detail, .. } => {
+            S3Error::with_message(S3ErrorCode::InternalError, format!("lock site replication state failed: {detail}"))
+        }
+    }
+}
+
+fn with_site_replication_state_lock_erased(
+    host: &'static dyn SiteReplicationHost,
+    operation: ConfigWriteLockOp,
 ) -> BoxFuture<'static, S3Result<BoxedAny>> {
     async move {
-        with_config_object_write_lock(store, SITE_REPLICATION_STATE_PATH.to_string(), operation)
+        host.with_config_write_lock(SITE_REPLICATION_STATE_PATH.to_string(), operation)
             .await
-            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("lock site replication state failed: {e}")))?
+            .map_err(map_state_lock_error)?
     }
     .boxed()
 }
 
-fn with_site_replication_state_read_lock_erased(operation: ErasedReadOp) -> BoxFuture<'static, S3Result<BoxedAny>> {
+fn with_site_replication_state_read_lock_erased(
+    host: &'static dyn SiteReplicationHost,
+    operation: ErasedReadOp,
+) -> BoxFuture<'static, S3Result<BoxedAny>> {
     async move {
-        let store = current_object_store_handle().ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init"))?;
-        let read_store = store.clone();
-        with_config_object_read_lock(store, SITE_REPLICATION_STATE_PATH.to_string(), move || async move {
-            let state = load_site_replication_state_no_lock(read_store).await?;
-            operation(state).await
-        })
-        .await
-        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("lock site replication state failed: {e}")))?
+        let read_op: ConfigReadLockOp = Box::new(move |tx| {
+            async move {
+                let state = load_site_replication_state_no_lock(tx.as_ref()).await?;
+                operation(state).await
+            }
+            .boxed()
+        });
+        host.with_config_read_lock(SITE_REPLICATION_STATE_PATH.to_string(), read_op)
+            .await
+            .map_err(map_state_lock_error)?
     }
     .boxed()
 }
 
 /// Run `operation` under the site-replication state transaction boundary:
 /// the distributed state-object write lock.
-pub(crate) fn with_site_replication_state_lock<T, F, Fut>(operation: F) -> BoxFuture<'static, S3Result<T>>
+pub fn with_site_replication_state_lock<T, F, Fut>(
+    host: &'static dyn SiteReplicationHost,
+    operation: F,
+) -> BoxFuture<'static, S3Result<T>>
 where
     T: Send + 'static,
-    F: FnOnce(crate::storage_api::site_replication::WriteCommitGuard) -> Fut + Send + 'static,
+    F: FnOnce(Box<dyn ConfigObjectWriteTx>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = S3Result<T>> + Send + 'static,
 {
     Box::pin(async move {
-        let store = current_object_store_handle().ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init"))?;
-        with_site_replication_state_lock_on(store, operation).await
+        let erased: ConfigWriteLockOp = Box::new(move |tx| {
+            async move {
+                let value = operation(tx).await?;
+                Ok(Box::new(value) as BoxedAny)
+            }
+            .boxed()
+        });
+        let boxed = with_site_replication_state_lock_erased(host, erased).await?;
+        downcast_erased_result(boxed)
     })
 }
 
@@ -109,7 +127,10 @@ where
 /// its receiver cannot write site replication state; peer-edit delivery must
 /// run after this lock is released. Topology writers use the matching write
 /// lock through [`with_site_replication_state_lock`].
-pub(crate) fn with_site_replication_state_read_lock<T, F, Fut>(operation: F) -> BoxFuture<'static, S3Result<T>>
+pub fn with_site_replication_state_read_lock<T, F, Fut>(
+    host: &'static dyn SiteReplicationHost,
+    operation: F,
+) -> BoxFuture<'static, S3Result<T>>
 where
     T: Send + 'static,
     F: FnOnce(SiteReplicationState) -> Fut + Send + 'static,
@@ -123,32 +144,7 @@ where
             }
             .boxed()
         });
-        let boxed = with_site_replication_state_read_lock_erased(erased).await?;
-        downcast_erased_result(boxed)
-    })
-}
-
-/// Context-store variant for callers that resolve their store from an
-/// explicit [`AppContext`] (the service-side reload driven over node RPC).
-///
-/// This is the whole boundary: a state-object write lock serializes writers
-/// in *different* processes, which is what two nodes of one site are and
-/// what a process mutex could never cover.
-pub(crate) fn with_site_replication_state_lock_on<T, F, Fut>(store: Arc<ECStore>, operation: F) -> BoxFuture<'static, S3Result<T>>
-where
-    T: Send + 'static,
-    F: FnOnce(crate::storage_api::site_replication::WriteCommitGuard) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = S3Result<T>> + Send + 'static,
-{
-    Box::pin(async move {
-        let erased: ErasedWriteOp = Box::new(move |guard| {
-            async move {
-                let value = operation(guard).await?;
-                Ok(Box::new(value) as BoxedAny)
-            }
-            .boxed()
-        });
-        let boxed = with_site_replication_state_lock_on_erased(store, erased).await?;
+        let boxed = with_site_replication_state_read_lock_erased(host, erased).await?;
         downcast_erased_result(boxed)
     })
 }

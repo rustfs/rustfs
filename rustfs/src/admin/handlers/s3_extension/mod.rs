@@ -65,19 +65,21 @@ pub(crate) fn route_key(method: &Method, uri: &Uri) -> Option<String> {
 }
 
 fn classify<'u>(method: &Method, uri: &'u Uri) -> Option<(&'static str, &'u str)> {
-    if let Some(bucket) = bucket_level(uri.path())
+    let path = uri.path();
+    if let Some(bucket) = bucket_level(path)
         && let Some(route) = ReplicationExtRoute::classify(method, uri)
     {
         return Some((route.sub_resource(), bucket));
     }
-    if method != Method::GET || query_value_exact(uri, LISTEN_SUB_RESOURCE).is_none() {
+    if method != Method::GET {
         return None;
     }
-    let path = uri.path();
-    if path == "/" {
-        return Some((LISTEN_SUB_RESOURCE, ""));
-    }
-    bucket_level(path.strip_suffix('/').unwrap_or(path)).map(|bucket| (LISTEN_SUB_RESOURCE, bucket))
+    let listen_bucket = if path == "/" {
+        Some("")
+    } else {
+        bucket_level(path.strip_suffix('/').unwrap_or(path))
+    }?;
+    query_value_exact(uri, LISTEN_SUB_RESOURCE).map(|_| (LISTEN_SUB_RESOURCE, listen_bucket))
 }
 
 fn bucket_level(path: &str) -> Option<&str> {

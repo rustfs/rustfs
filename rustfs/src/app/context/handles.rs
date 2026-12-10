@@ -373,28 +373,30 @@ impl LocalNodeNameInterface for LocalNodeNameHandle {
 /// published stay isolated even though the global remembers only the first.
 #[derive(Default)]
 pub struct ActionCredentialHandle {
-    credentials: StdRwLock<Option<Credentials>>,
+    shared: arc_swap::ArcSwapOption<Credentials>,
 }
 
 impl ActionCredentialInterface for ActionCredentialHandle {
     fn get(&self) -> Option<Credentials> {
-        if let Ok(guard) = self.credentials.read()
-            && let Some(credentials) = guard.as_ref()
-        {
-            return Some(credentials.clone());
+        if let Some(snapshot) = self.shared.load().as_ref() {
+            return Some(snapshot.as_ref().clone());
         }
         runtime_sources::action_credentials()
     }
 
+    fn get_shared(&self) -> Option<Arc<Credentials>> {
+        if let Some(snapshot) = self.shared.load_full() {
+            return Some(snapshot);
+        }
+        runtime_sources::action_credentials_shared()
+    }
+
     fn publish(&self, credentials: Credentials) -> bool {
-        let Ok(mut guard) = self.credentials.write() else {
-            return false;
-        };
-        let already_held = guard.is_some();
-        *guard = Some(credentials.clone());
-        let global_published =
-            rustfs_credentials::init_global_action_credentials(Some(credentials.access_key), Some(credentials.secret_key))
-                .is_ok();
+        let access_key = credentials.access_key.clone();
+        let secret_key = credentials.secret_key.clone();
+        // Allocate a fresh Arc on every publish so `Arc::ptr_eq` observers detect rotation.
+        let already_held = self.shared.swap(Some(Arc::new(credentials))).is_some();
+        let global_published = rustfs_credentials::init_global_action_credentials(Some(access_key), Some(secret_key)).is_ok();
         !already_held || global_published
     }
 }
@@ -646,10 +648,10 @@ pub fn default_buffer_config_interface() -> Arc<dyn BufferConfigInterface> {
 #[cfg(test)]
 mod tests {
     use super::{
-        KmsRuntimeHandle, KmsServiceManager, ServerConfigHandle, default_federated_identity_interface,
+        ActionCredentialHandle, KmsRuntimeHandle, KmsServiceManager, ServerConfigHandle, default_federated_identity_interface,
         federated_identity_runtime_interface, publish_default_federated_identity_runtime, runtime_sources,
     };
-    use crate::app::context::interfaces::{KmsRuntimeInterface, ServerConfigInterface};
+    use crate::app::context::interfaces::{ActionCredentialInterface, KmsRuntimeInterface, ServerConfigInterface};
     use rustfs_config::server_config::Config;
     use rustfs_iam::{
         federation::{CoreFederatedAuthorizationMapper, FederatedIdentityService},
@@ -665,6 +667,37 @@ mod tests {
         let mapper = CoreFederatedAuthorizationMapper::new(adapter.authorization_rules());
         let service = Arc::new(adapter.into_service(mapper));
         (service, oidc_config_query)
+    }
+
+    #[test]
+    fn action_credential_handle_reuses_global_fallback_arc_and_rotates_on_publish() {
+        let _ = rustfs_credentials::init_global_action_credentials(Some("global-ak".into()), Some("global-sk".into()));
+        let handle = ActionCredentialHandle::default();
+        let first_global = handle.get_shared().expect("global fallback credentials");
+        let second_global = handle.get_shared().expect("cached global fallback credentials");
+        assert!(
+            Arc::ptr_eq(&first_global, &second_global),
+            "ordinary server contexts without explicit publish must reuse one shared global Arc"
+        );
+
+        handle.publish(rustfs_credentials::Credentials {
+            access_key: "ctx-ak-1".into(),
+            secret_key: "ctx-sk-1".into(),
+            ..Default::default()
+        });
+        let published_a = handle.get_shared().expect("published credentials");
+        let published_b = handle.get_shared().expect("published credentials repeated");
+        assert!(Arc::ptr_eq(&published_a, &published_b));
+        assert!(!Arc::ptr_eq(&first_global, &published_a));
+
+        handle.publish(rustfs_credentials::Credentials {
+            access_key: "ctx-ak-2".into(),
+            secret_key: "ctx-sk-2".into(),
+            ..Default::default()
+        });
+        let rotated = handle.get_shared().expect("rotated credentials");
+        assert!(!Arc::ptr_eq(&published_a, &rotated), "publish must allocate a fresh Arc");
+        assert_eq!(rotated.access_key, "ctx-ak-2");
     }
 
     #[test]
