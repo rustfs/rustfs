@@ -991,3 +991,51 @@ if ! grep -A2 'externalIPs:' <<<"$external_ips_output" | grep -q '203.0.113.1'; 
   echo "service.externalIPs must contain 203.0.113.1" >&2
   exit 1
 fi
+
+# extraContainers + service.extraPorts + ingress servicePort put a sidecar (e.g. an
+# oauth2-proxy gatekeeper) in front of the console.
+sidecar_args=(
+  --set 'extraContainers[0].name=gatekeeper'
+  --set 'extraContainers[0].image=quay.io/oauth2-proxy/oauth2-proxy:v7.15.6'
+  --set 'extraContainers[0].ports[0].name=oauth2-proxy'
+  --set 'extraContainers[0].ports[0].containerPort=4180'
+  --set 'service.extraPorts[0].name=gatekeeper'
+  --set 'service.extraPorts[0].port=4180'
+  --set 'service.extraPorts[0].targetPort=oauth2-proxy'
+  --set 'ingress.hosts[0].host=console.example.test'
+  --set 'ingress.hosts[0].paths[0].path=/'
+  --set 'ingress.hosts[0].paths[0].pathType=Prefix'
+  --set 'ingress.hosts[0].paths[0].servicePort=gatekeeper'
+)
+
+assert_sidecar_container() {
+  local output="$1" label="$2" names
+  names=$(yq eval '[.spec.template.spec.containers[].name] | join(" ")' - <<<"$output")
+  if [[ "$names" != "rustfs gatekeeper" ]]; then
+    echo "extraContainers must follow the rustfs container in $label, got '$names'" >&2
+    exit 1
+  fi
+}
+
+assert_sidecar_container "$(render_standalone_deployment "${sidecar_args[@]}")" "standalone Deployment"
+assert_sidecar_container "$(render_distributed_statefulset "${sidecar_args[@]}")" "distributed StatefulSet"
+
+sidecar_output=$(render_chart "${sidecar_args[@]}")
+sidecar_service_ports=$(yq eval 'select(.kind == "Service" and .metadata.name == "rustfs-svc") | [.spec.ports[] | .name + ":" + (.targetPort | tostring)] | join(" ")' - <<<"$sidecar_output" | sed '/^$/d')
+if [[ "$sidecar_service_ports" != "endpoint:9000 console:9001 gatekeeper:oauth2-proxy" ]]; then
+  echo "service.extraPorts must be appended to rustfs-svc, got '$sidecar_service_ports'" >&2
+  exit 1
+fi
+sidecar_ingress_port=$(yq eval 'select(.kind == "Ingress") | .spec.rules[0].http.paths[0].backend.service.port.name' - <<<"$sidecar_output" | sed '/^$/d')
+if [[ "$sidecar_ingress_port" != "gatekeeper" ]]; then
+  echo "ingress servicePort must select the extra Service port, got '$sidecar_ingress_port'" >&2
+  exit 1
+fi
+
+default_output=$(render_chart)
+default_containers=$(yq eval 'select(.kind == "Deployment") | [.spec.template.spec.containers[].name] | join(" ")' - <<<"$default_output" | sed '/^$/d')
+default_service_ports=$(yq eval 'select(.kind == "Service" and .metadata.name == "rustfs-svc") | [.spec.ports[].name] | join(" ")' - <<<"$default_output" | sed '/^$/d')
+if [[ "$default_containers" != "rustfs" || "$default_service_ports" != "endpoint console" ]]; then
+  echo "Without extraContainers/extraPorts the pod must keep only rustfs and rustfs-svc only endpoint/console" >&2
+  exit 1
+fi
