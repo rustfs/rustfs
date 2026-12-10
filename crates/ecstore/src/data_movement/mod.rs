@@ -1691,6 +1691,10 @@ fn ensure_source_cleanup_versions_match(
     }
 }
 
+fn source_cleanup_preflight_error(op_label: &str, bucket: &str, object: &str, err: Error) -> Error {
+    data_movement_stage_error(op_label, "source cleanup preflight", bucket, object, err)
+}
+
 pub(crate) async fn ensure_source_cleanup_versions_unchanged(
     set: Arc<SetDisks>,
     bucket: &str,
@@ -1702,7 +1706,7 @@ pub(crate) async fn ensure_source_cleanup_versions_unchanged(
     let Some(current) = set
         .load_file_info_versions_exact(bucket, object)
         .await
-        .map_err(|err| Error::other(format!("{op_label}: source cleanup preflight failed for {bucket}/{object}: {err}")))?
+        .map_err(|err| source_cleanup_preflight_error(op_label, bucket, object, err))?
     else {
         return Ok(());
     };
@@ -3295,6 +3299,28 @@ mod tests {
             let wrapped =
                 data_movement_stage_error("decommission_object", "put_object", "bucket-a", "object-a", original.clone());
             let recovered = data_movement_stage_source(&wrapped).expect("the wrapped error must be recoverable");
+            assert_eq!(recovered.to_string(), original.to_string());
+        }
+    }
+
+    #[test]
+    fn source_cleanup_preflight_error_preserves_display_and_typed_source() {
+        for original in [
+            Error::Timeout,
+            Error::ErasureReadQuorum,
+            Error::InsufficientReadQuorum("bkt-logs".to_owned(), "prod/image/000109.jpg".to_owned()),
+            Error::FileAccessDenied,
+        ] {
+            let wrapped = source_cleanup_preflight_error("rebalance", "bkt-logs", "prod/image/000109.jpg", original.clone());
+            assert_eq!(
+                wrapped.to_string(),
+                Error::other(format!(
+                    "rebalance: source cleanup preflight failed for bkt-logs/prod/image/000109.jpg: {original}"
+                ))
+                .to_string()
+            );
+            assert!(data_movement_error_is_stage(&wrapped, "source cleanup preflight"));
+            let recovered = data_movement_stage_source(&wrapped).expect("preflight error must preserve its typed source");
             assert_eq!(recovered.to_string(), original.to_string());
         }
     }
