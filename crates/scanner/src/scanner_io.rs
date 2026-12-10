@@ -480,7 +480,7 @@ fn validate_scanner_cache_snapshot_plan_digest(
         if !states.insert(source) {
             return Err(ScannerBaselineRejection::SourceDuplicate);
         }
-        if !state.complete {
+        if !state.complete || state.observation_only {
             return Err(ScannerBaselineRejection::SetIncomplete);
         }
         if state.tombstone {

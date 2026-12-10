@@ -955,6 +955,7 @@ mod tests {
             scan_plan_digest: Some([1; 32]),
             complete: true,
             tombstone: false,
+            observation_only: false,
             segment_invalidation_proof: None,
         }];
         narrow_persisted_snapshot(&mut info, ["bucket-a".to_string()]);
