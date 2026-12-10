@@ -1003,8 +1003,8 @@ impl ReplicateObjectInfo {
 
     /// Returns replication status of a target
     pub fn target_replication_status(&self, arn: &str) -> ReplicationStatusType {
-        let binding = self.replication_status_internal.clone().unwrap_or_default();
-        let captures = REPL_STATUS_REGEX.captures_iter(&binding);
+        let binding = self.replication_status_internal.as_deref().unwrap_or_default();
+        let captures = REPL_STATUS_REGEX.captures_iter(binding);
         for cap in captures {
             if cap.len() == 3 && &cap[1] == arn {
                 return ReplicationStatusType::from(&cap[2]);

@@ -1802,6 +1802,10 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
     /// Queues a replica task
     pub fn queue_replica_task(&self, ri: ReplicateObjectInfo) -> BoxFuture<'_, ReplicationQueueAdmission> {
         Box::pin(async move {
+            let target_arns = ri.admitted_target_arns();
+            if target_arns.is_empty() {
+                return ReplicationQueueAdmission::Skipped;
+            }
             // A source generation already queued or being uploaded is not driven a
             // second time: the scanner heal pass sees it as PENDING until the
             // first upload lands and would otherwise re-queue it every cycle
@@ -1820,7 +1824,6 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                 );
                 return ReplicationQueueAdmission::Skipped;
             }
-            let target_arns = ri.dsc.replicate_target_arns();
             // If object is large, queue it to a static set of large workers
             if should_queue_large_object(ri.size) {
                 use std::collections::hash_map::DefaultHasher;
@@ -2967,7 +2970,7 @@ impl ReplicationBacklogGuard {
             size: object.size,
             is_delete_marker: object.delete_marker,
             op_type: object.op_type,
-            target_arns: object.dsc.replicate_target_arns(),
+            target_arns: object.admitted_target_arns(),
         }
     }
 
@@ -3056,7 +3059,7 @@ fn spawn_fast_object_retry(
             fast_retry.clear_attempts(&retry_key);
             return;
         }
-        let target_arns = obj_info.dsc.replicate_target_arns();
+        let target_arns = obj_info.admitted_target_arns();
         stats.inc_q(&obj_info.bucket, obj_info.size, obj_info.delete_marker, obj_info.op_type);
         stats.inc_target_q(&obj_info.bucket, &target_arns, obj_info.size);
         if let Err(err) = fast_retry.retry_tx.try_send(ReplicationOperation::Object(Box::new(obj_info))) {
@@ -4806,6 +4809,7 @@ mod tests {
                 bucket: "admission-bucket".to_string(),
                 name: "object".to_string(),
                 size: 4096,
+                dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
                 op_type: ReplicationType::Object,
                 ..Default::default()
             })
@@ -4813,6 +4817,25 @@ mod tests {
 
         assert_eq!(admission, ReplicationQueueAdmission::Queued);
         assert_eq!(current_queue(&pool, "admission-bucket").await, (1, 4096));
+    }
+
+    #[tokio::test]
+    async fn queue_replica_task_skips_empty_admission_before_worker_or_mrf() {
+        let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node-a", empty_resync_shared_state()))).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        pool.workers.write().await.push(tx);
+        let object = ReplicateObjectInfo {
+            bucket: "empty-admission".to_owned(),
+            name: "object".to_owned(),
+            size: 4096,
+            op_type: ReplicationType::Object,
+            ..Default::default()
+        };
+
+        assert_eq!(pool.queue_replica_task(object.clone()).await, ReplicationQueueAdmission::Skipped);
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert_eq!(pool.in_flight.len(), 0);
+        assert_eq!(current_queue(&pool, &object.bucket).await, (0, 0));
     }
 
     #[tokio::test]
@@ -4825,6 +4848,7 @@ mod tests {
             name: "object".to_string(),
             version_id: Some(uuid::Uuid::new_v4()),
             size: 4096,
+            dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
             op_type: ReplicationType::Object,
             ..Default::default()
         };
@@ -4860,6 +4884,7 @@ mod tests {
             name: "object".to_string(),
             version_id: Some(uuid::Uuid::new_v4()),
             size: 4096,
+            dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
             replication_generation: ReplicationGenerationSnapshot {
                 mutation_id: Some(uuid::Uuid::new_v4().to_string()),
                 ..Default::default()
@@ -4900,6 +4925,7 @@ mod tests {
             name: "object".to_string(),
             version_id: Some(uuid::Uuid::new_v4()),
             size: 4096,
+            dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
             op_type: ReplicationType::Object,
             ..Default::default()
         };
@@ -5039,6 +5065,7 @@ mod tests {
                 bucket: "large-admission-bucket".to_string(),
                 name: "large-object".to_string(),
                 size,
+                dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
                 op_type: ReplicationType::Object,
                 ..Default::default()
             })
@@ -5107,6 +5134,7 @@ mod tests {
                 bucket: "regular-drain-bucket".to_string(),
                 name: "object".to_string(),
                 size: 4096,
+                dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
                 op_type: ReplicationType::Object,
                 ..Default::default()
             })
@@ -5127,6 +5155,7 @@ mod tests {
                 bucket: "large-drain-bucket".to_string(),
                 name: "large-object".to_string(),
                 size,
+                dsc: test_replicate_decision(&["arn:rustfs:replication:target-a"]),
                 op_type: ReplicationType::Object,
                 ..Default::default()
             })
