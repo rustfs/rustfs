@@ -651,7 +651,7 @@ Heal knobs are environment-only and read by `HealConfig::default` (`crates/heal/
 | `RUSTFS_HEAL_MRF_JOURNAL_MAX_BYTES` | `8388608` (8 MiB) | Maximum authoritative checkpoint payload. The companion lifecycle checkpoint is bounded at four times this limit. Admission reserves space for both files. |
 | `RUSTFS_HEAL_MRF_REPLAY_BATCH` | `256` (`DEFAULT_HEAL_MRF_REPLAY_BATCH`) | Intents per replay push round. |
 
-The queue size is an entry-count ceiling. Either byte budget may be reached first, and parked responsibilities still occupy durable checkpoint space until a supported proof retires them. The `rustfs_heal_mrf_durable_capacity_rejected_total` counter distinguishes the submission channel, entry count, resident bytes, and checkpoint bytes.
+The queue size is an entry-count ceiling. Resident, authoritative checkpoint, and lifecycle companion budgets are checked independently. Parked responsibilities still occupy durable checkpoint space until a supported proof retires them. The `rustfs_heal_mrf_durable_capacity_rejected_total` counter tags rejections as `submission_channel`, `entry_count`, `resident_bytes`, `checkpoint_bytes`, or `lifecycle_bytes`.
 | `RUSTFS_HEAL_DANGLING_DELETE_GRACE_SECS` | `3600` (`DEFAULT_HEAL_DANGLING_DELETE_GRACE_SECS`, `crates/ecstore/src/set_disk/core/io_primitives.rs`) | A recently modified object is never deleted as dangling inside this window; `0` disables the grace window. |
 
 The heal scheduler preserves priority ordering for urgent, high, and ordinary

@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::{
-    HealManager, MrfConsumerConfig, MrfDurableRepairAnchor, MrfIntent, MrfKind, MrfLegacyRiskAcceptanceRequest, MrfQueueKey,
-    queue_key, submit_mrf_heal_request,
+    HealManager, MrfCheckpointBytes, MrfConsumerConfig, MrfDurableRepairAnchor, MrfIntent, MrfKind,
+    MrfLegacyRiskAcceptanceRequest, MrfQueueKey, journal_record_len, queue_key, submit_mrf_heal_request,
 };
 use crate::sys::{HealClock as _, HealInstant, HealRuntime};
 use rustfs_common::mrf_channel::{
@@ -335,7 +335,7 @@ pub(super) struct PendingLifecycleTransition {
 #[derive(Clone, Copy, Default)]
 struct ResponsibilityCost {
     resident: usize,
-    checkpoint: usize,
+    checkpoint: MrfCheckpointBytes,
 }
 
 impl ResponsibilityCost {
@@ -363,17 +363,28 @@ impl ResponsibilityCost {
         }
         Self {
             resident: PartialWrites::cost_with_state_and_audit(intent, state, audit),
-            // estimated_bytes upper-bounds the binary encoding: its fixed
-            // portion is at most 49 bytes plus the bounded purge payload.
-            // Each reservation protects both the journal and its 4x companion.
-            checkpoint: intent.estimated_bytes().max(lifecycle.div_ceil(4)),
+            checkpoint: MrfCheckpointBytes {
+                journal: journal_record_len(intent),
+                lifecycle,
+            },
         }
     }
 
     fn replace(self, old: Self, new: Self) -> Self {
         Self {
             resident: self.resident.saturating_sub(old.resident).saturating_add(new.resident),
-            checkpoint: self.checkpoint.saturating_sub(old.checkpoint).saturating_add(new.checkpoint),
+            checkpoint: MrfCheckpointBytes {
+                journal: self
+                    .checkpoint
+                    .journal
+                    .saturating_sub(old.checkpoint.journal)
+                    .saturating_add(new.checkpoint.journal),
+                lifecycle: self
+                    .checkpoint
+                    .lifecycle
+                    .saturating_sub(old.checkpoint.lifecycle)
+                    .saturating_add(new.checkpoint.lifecycle),
+            },
         }
     }
 }
@@ -445,7 +456,7 @@ impl PartialWrites {
         capacity: usize,
         byte_budget: usize,
     ) -> Result<(), MrfDurableAdmissionError> {
-        self.admit_with_limits(intent, source_bucket_incarnation_id, capacity, byte_budget, usize::MAX)
+        self.admit_with_limits(intent, source_bucket_incarnation_id, capacity, byte_budget, MrfCheckpointBytes::UNLIMITED)
     }
 
     pub(super) fn admit_with_limits(
@@ -454,7 +465,7 @@ impl PartialWrites {
         source_bucket_incarnation_id: Option<Uuid>,
         capacity: usize,
         byte_budget: usize,
-        checkpoint_budget: usize,
+        checkpoint_budget: MrfCheckpointBytes,
     ) -> Result<(), MrfDurableAdmissionError> {
         if source_bucket_incarnation_id.is_some_and(|incarnation| incarnation.is_nil()) {
             return Err(MrfDurableAdmissionError::InvalidIdentity);
@@ -477,8 +488,10 @@ impl PartialWrites {
             Some("entry_count")
         } else if next_cost.resident > byte_budget {
             Some("resident_bytes")
-        } else if next_cost.checkpoint > checkpoint_budget {
+        } else if next_cost.checkpoint.journal > checkpoint_budget.journal {
             Some("checkpoint_bytes")
+        } else if next_cost.checkpoint.lifecycle > checkpoint_budget.lifecycle {
+            Some("lifecycle_bytes")
         } else {
             None
         };
@@ -531,7 +544,7 @@ impl PartialWrites {
         self.cost.resident
     }
 
-    pub(super) fn checkpoint_bytes(&self) -> usize {
+    pub(super) fn checkpoint_bytes(&self) -> MrfCheckpointBytes {
         self.cost.checkpoint
     }
 
@@ -1530,9 +1543,11 @@ impl PartialWrites {
 
     pub(super) fn retain_unproven(&mut self, remaining: &HashSet<MrfDurableRepairAnchor>) -> bool {
         let before = self.entries.len();
+        let cost = &mut self.cost;
         self.entries.retain(|_, entry| {
             let keep = entry.anchor.as_ref().is_none_or(|anchor| remaining.contains(anchor));
             if !keep {
+                *cost = cost.replace(Self::entry_cost(entry), ResponsibilityCost::default());
                 release_mrf_intent(&entry.intent);
             }
             keep
@@ -1540,9 +1555,6 @@ impl PartialWrites {
         if before == self.entries.len() {
             return false;
         }
-        self.cost = self.entries.values().fold(ResponsibilityCost::default(), |total, entry| {
-            total.replace(ResponsibilityCost::default(), Self::entry_cost(entry))
-        });
         self.retry_order.retain(|key| self.entries.contains_key(key));
         self.retry_index.retain(|key| self.entries.contains_key(key));
         self.identity_probe_order.retain(|key| self.entries.contains_key(key));
@@ -1633,6 +1645,40 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn durable_admission_checks_each_file_limit_for_mixed_records() {
+        let source = Uuid::from_u128(1);
+        let short = intent("a");
+        let long = intent(&"x".repeat(1024));
+        let active = ResponsibilityState::Active {};
+        let short_cost = ResponsibilityCost::new(&short, &active, None);
+        let long_cost = ResponsibilityCost::new(&long, &active, None);
+        let journal = short_cost.checkpoint.journal + long_cost.checkpoint.journal;
+        let lifecycle = short_cost.checkpoint.lifecycle + long_cost.checkpoint.lifecycle;
+        assert!(
+            short_cost.checkpoint.lifecycle.div_ceil(4) + long_cost.checkpoint.journal > journal,
+            "the previous shared charge would exhaust the journal budget"
+        );
+
+        for (journal, lifecycle) in [(journal - 1, lifecycle), (journal, lifecycle - 1), (journal, lifecycle)] {
+            let mut writes = PartialWrites::default();
+            let budget = MrfCheckpointBytes { journal, lifecycle };
+            writes
+                .admit_with_limits(short.clone(), Some(source), 10, 8192, budget)
+                .expect("the first intent fits both files");
+            let second = writes.admit_with_limits(long.clone(), Some(source), 10, 8192, budget);
+            if budget.journal < short_cost.checkpoint.journal + long_cost.checkpoint.journal
+                || budget.lifecycle < short_cost.checkpoint.lifecycle + long_cost.checkpoint.lifecycle
+            {
+                assert_eq!(second, Err(MrfDurableAdmissionError::Full));
+                assert_eq!(writes.depth(), 1);
+            } else {
+                second.expect("the mixed queue fits at the exact independent limits");
+                assert_eq!(writes.checkpoint_bytes(), budget);
+            }
+        }
+    }
+
+    #[test]
     fn durable_admission_reserves_both_checkpoint_encodings() {
         let owner = Uuid::from_u128(1);
         let source = Uuid::from_u128(2);
@@ -1672,7 +1718,7 @@ mod tests {
             let reserved = ResponsibilityCost::new(&item, &state, audit.as_ref()).checkpoint;
             let mut binary = Vec::new();
             assert!(crate::heal::mrf_queue::encode_intent(&item, &mut binary));
-            assert!(binary.len() <= reserved);
+            assert_eq!(binary.len(), reserved.journal);
             let record = ResponsibilityCheckpoint {
                 intent_digest: [255; 32],
                 responsibility_id: owner,
@@ -1680,7 +1726,7 @@ mod tests {
                 last_operator_acceptance: audit,
                 state,
             };
-            let available = reserved * 4 + crate::heal::mrf_queue::MRF_LIFECYCLE_ENVELOPE;
+            let available = reserved.lifecycle + crate::heal::mrf_queue::MRF_LIFECYCLE_ENVELOPE;
             assert!(
                 crate::heal::mrf_queue::encode_mrf_lifecycle_checkpoint(
                     crate::heal::mrf_queue::MRF_LIFECYCLE_FORMAT_VERSION,

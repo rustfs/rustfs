@@ -288,6 +288,7 @@ pub(crate) const MRF_SCOPED_JOURNAL_PATH: &str = "buckets/.heal/mrf/journal-scop
 // RUSTFS_COMPAT_TODO(backlog-2682): pre-lifecycle MRF readers ignore source-incarnation records and may replay a compatibility intent against a recreated bucket. Keep rollback unsupported while durable responsibilities remain. Remove after supported rollback readers enforce the source fence and old-format responsibilities have been retired.
 const MRF_LIFECYCLE_PATHS: [&str; 2] = [".heal-mrf-lifecycle.0.bin", ".heal-mrf-lifecycle.1.bin"];
 const MRF_LIFECYCLE_MAGIC: &[u8; 8] = b"RFMFLC01";
+const MRF_LIFECYCLE_HEADER_LEN: usize = MRF_LIFECYCLE_MAGIC.len() + 1 + 8 + 32;
 const MRF_LIFECYCLE_FORMAT_VERSION: u8 = 1;
 const MRF_LIFECYCLE_FORMAT_VERSION_V2: u8 = 2;
 
@@ -376,6 +377,7 @@ pub(crate) struct MrfQueue {
     pending: VecDeque<MrfIntent>,
     pending_keys: HashSet<MrfQueueKey>,
     bytes: usize,
+    journal_bytes: usize,
     capacity: usize,
     byte_budget: usize,
 }
@@ -390,11 +392,29 @@ struct MrfQueueKey {
     delete_marker_purge: Option<MrfDeleteMarkerPurgeIdentity>,
 }
 
-fn queue_key(intent: &MrfIntent) -> MrfQueueKey {
+fn journal_record_identity(intent: &MrfIntent) -> (Option<[u8; 16]>, Option<rustfs_common::mrf_channel::MrfScope>) {
     let version_id = intent.version_id.filter(|bytes| *bytes != [0; 16]);
     let scope = (!matches!(intent.kind, rustfs_common::mrf_channel::MrfKind::MetadataCorruption))
         .then_some(intent.scope)
         .flatten();
+    (version_id, scope)
+}
+
+fn journal_record_len(intent: &MrfIntent) -> usize {
+    let (version_id, scope) = journal_record_identity(intent);
+    MRF_RECORD_FIXED_HEAD
+        + 3 * std::mem::size_of::<u32>() // Bucket length, object length, and CRC.
+        + usize::from(version_id.is_some()) * 16
+        + usize::from(scope.is_some()) * 2 * std::mem::size_of::<u32>()
+        + intent.bucket.len()
+        + intent.object.len()
+        + intent.delete_marker_purge.as_ref().map_or(0, |purge| {
+            2 * 16 + 32 + std::mem::size_of::<u32>() + purge.marker.len()
+        })
+}
+
+fn queue_key(intent: &MrfIntent) -> MrfQueueKey {
+    let (version_id, scope) = journal_record_identity(intent);
     MrfQueueKey {
         kind: intent.kind,
         bucket: intent.bucket.clone(),
@@ -418,6 +438,7 @@ impl MrfQueue {
             pending: VecDeque::new(),
             pending_keys: HashSet::new(),
             bytes: 0,
+            journal_bytes: 0,
             capacity,
             byte_budget,
         }
@@ -439,6 +460,7 @@ impl MrfQueue {
             return MrfQueuePushResult::Rejected;
         }
         self.bytes += cost;
+        self.journal_bytes += journal_record_len(&intent);
         self.pending_keys.insert(key);
         self.pending.push_back(intent);
         MrfQueuePushResult::Enqueued
@@ -460,12 +482,14 @@ impl MrfQueue {
         let intent = self.pending.pop_front()?;
         self.pending_keys.remove(&queue_key(&intent));
         self.bytes = self.bytes.saturating_sub(intent.estimated_bytes());
+        self.journal_bytes -= journal_record_len(&intent);
         Some(intent)
     }
 
     pub(crate) fn push_back(&mut self, intent: MrfIntent) {
         self.pending_keys.insert(queue_key(&intent));
         self.bytes += intent.estimated_bytes();
+        self.journal_bytes += journal_record_len(&intent);
         self.pending.push_back(intent);
     }
 
@@ -507,10 +531,7 @@ fn encode_intent_to_writer(intent: &MrfIntent, out: &mut impl Write) -> io::Resu
     let Ok(object_len) = u32::try_from(intent.object.len()) else {
         return Ok(false);
     };
-    let scope = (!matches!(intent.kind, rustfs_common::mrf_channel::MrfKind::MetadataCorruption))
-        .then_some(intent.scope)
-        .flatten();
-    let version_id = intent.version_id.filter(|bytes| *bytes != [0; 16]);
+    let (version_id, scope) = journal_record_identity(intent);
     let purge = match intent.kind {
         MrfKind::DeleteMarkerPurge => match intent.delete_marker_purge.as_ref().filter(|payload| payload.is_valid()) {
             Some(payload) if version_id.is_some() && scope.is_some() => Some(payload),
@@ -780,6 +801,25 @@ enum MrfReplayError {
     Lifecycle(#[source] serde_json::Error),
 }
 
+fn lifecycle_checkpoint_is_valid(payload: &MrfLifecyclePayload) -> bool {
+    if !matches!(payload.format_version, MRF_LIFECYCLE_FORMAT_VERSION | MRF_LIFECYCLE_FORMAT_VERSION_V2)
+        || payload.checkpoint_owner.is_nil()
+        || payload.checkpoint_sequence == 0
+        || payload.checkpoint_sequence == u64::MAX
+    {
+        return false;
+    }
+    let mut responsibility_ids = HashSet::with_capacity(payload.records.len());
+    let mut intent_ids = HashSet::with_capacity(payload.records.len());
+    payload.records.iter().all(|record| {
+        record.is_valid()
+            && !(payload.format_version == MRF_LIFECYCLE_FORMAT_VERSION
+                && matches!(record.state, partial_write::ResponsibilityState::SourceAndCurrentGenerationUnknown { .. }))
+            && responsibility_ids.insert(record.responsibility_id)
+            && intent_ids.insert((record.intent_digest, record.source_bucket_incarnation_id))
+    })
+}
+
 fn encode_mrf_lifecycle_checkpoint(
     format_version: u8,
     owner: Uuid,
@@ -787,53 +827,32 @@ fn encode_mrf_lifecycle_checkpoint(
     records: Vec<ResponsibilityCheckpoint>,
     byte_limit: usize,
 ) -> Option<Vec<u8>> {
-    if !matches!(format_version, MRF_LIFECYCLE_FORMAT_VERSION | MRF_LIFECYCLE_FORMAT_VERSION_V2)
-        || owner.is_nil()
-        || sequence == 0
-        || sequence == u64::MAX
-        || records.iter().any(|record| !record.is_valid())
-        || (format_version == MRF_LIFECYCLE_FORMAT_VERSION
-            && records.iter().any(|record| {
-                matches!(record.state, partial_write::ResponsibilityState::SourceAndCurrentGenerationUnknown { .. })
-            }))
-        || records
-            .iter()
-            .map(|record| record.responsibility_id)
-            .collect::<HashSet<_>>()
-            .len()
-            != records.len()
-        || records
-            .iter()
-            .map(|record| (record.intent_digest, record.source_bucket_incarnation_id))
-            .collect::<HashSet<_>>()
-            .len()
-            != records.len()
-    {
-        return None;
-    }
     let payload = MrfLifecyclePayload {
         format_version,
         checkpoint_owner: owner,
         checkpoint_sequence: sequence,
         records,
     };
-    let payload = serde_json::to_vec(&payload).ok()?;
-    if payload.len().saturating_add(8 + 1 + 8 + 32) > byte_limit {
+    if byte_limit < MRF_LIFECYCLE_HEADER_LEN || !lifecycle_checkpoint_is_valid(&payload) {
         return None;
     }
-    let digest: [u8; 32] = sha2::Sha256::digest(&payload).into();
-    let mut encoded = Vec::with_capacity(8 + 1 + 8 + 32 + payload.len());
-    encoded.extend_from_slice(MRF_LIFECYCLE_MAGIC);
-    encoded.push(format_version);
-    encoded.extend_from_slice(&u64::try_from(payload.len()).ok()?.to_le_bytes());
-    encoded.extend_from_slice(&digest);
-    encoded.extend_from_slice(&payload);
+    let mut encoded = vec![0; MRF_LIFECYCLE_HEADER_LEN];
+    serde_json::to_writer(&mut encoded, &payload).ok()?;
+    if encoded.len() > byte_limit {
+        return None;
+    }
+    let json = &encoded[MRF_LIFECYCLE_HEADER_LEN..];
+    let payload_len = u64::try_from(json.len()).ok()?;
+    let digest: [u8; 32] = sha2::Sha256::digest(json).into();
+    encoded[..8].copy_from_slice(MRF_LIFECYCLE_MAGIC);
+    encoded[8] = format_version;
+    encoded[9..17].copy_from_slice(&payload_len.to_le_bytes());
+    encoded[17..MRF_LIFECYCLE_HEADER_LEN].copy_from_slice(&digest);
     Some(encoded)
 }
 
 fn decode_mrf_lifecycle_checkpoint(data: &[u8], byte_limit: usize) -> Result<MrfLifecyclePayload, MrfReplayError> {
-    const HEADER_LEN: usize = 8 + 1 + 8 + 32;
-    if data.len() < HEADER_LEN || data.len() > byte_limit || &data[..8] != MRF_LIFECYCLE_MAGIC {
+    if data.len() < MRF_LIFECYCLE_HEADER_LEN || data.len() > byte_limit || &data[..8] != MRF_LIFECYCLE_MAGIC {
         return Err(MrfReplayError::InvalidLifecycle);
     }
     if !matches!(data[8], MRF_LIFECYCLE_FORMAT_VERSION | MRF_LIFECYCLE_FORMAT_VERSION_V2) {
@@ -841,39 +860,16 @@ fn decode_mrf_lifecycle_checkpoint(data: &[u8], byte_limit: usize) -> Result<Mrf
     }
     let payload_len = usize::try_from(u64::from_le_bytes(data[9..17].try_into().map_err(|_| MrfReplayError::InvalidLifecycle)?))
         .map_err(|_| MrfReplayError::InvalidLifecycle)?;
-    if payload_len != data.len().saturating_sub(HEADER_LEN) {
+    if payload_len != data.len().saturating_sub(MRF_LIFECYCLE_HEADER_LEN) {
         return Err(MrfReplayError::InvalidLifecycle);
     }
-    let payload = &data[HEADER_LEN..];
+    let payload = &data[MRF_LIFECYCLE_HEADER_LEN..];
     let digest: [u8; 32] = sha2::Sha256::digest(payload).into();
-    if digest != data[17..49] {
+    if digest != data[17..MRF_LIFECYCLE_HEADER_LEN] {
         return Err(MrfReplayError::InvalidLifecycle);
     }
     let decoded: MrfLifecyclePayload = serde_json::from_slice(payload).map_err(MrfReplayError::Lifecycle)?;
-    if decoded.format_version != data[8]
-        || decoded.checkpoint_owner.is_nil()
-        || decoded.checkpoint_sequence == 0
-        || decoded.checkpoint_sequence == u64::MAX
-        || decoded.records.iter().any(|record| !record.is_valid())
-        || (decoded.format_version == MRF_LIFECYCLE_FORMAT_VERSION
-            && decoded.records.iter().any(|record| {
-                matches!(record.state, partial_write::ResponsibilityState::SourceAndCurrentGenerationUnknown { .. })
-            }))
-        || decoded
-            .records
-            .iter()
-            .map(|record| record.responsibility_id)
-            .collect::<HashSet<_>>()
-            .len()
-            != decoded.records.len()
-        || decoded
-            .records
-            .iter()
-            .map(|record| (record.intent_digest, record.source_bucket_incarnation_id))
-            .collect::<HashSet<_>>()
-            .len()
-            != decoded.records.len()
-    {
+    if decoded.format_version != data[8] || !lifecycle_checkpoint_is_valid(&decoded) {
         return Err(MrfReplayError::InvalidLifecycle);
     }
     Ok(decoded)
@@ -1444,6 +1440,19 @@ fn append_checkpoint_intent<'a>(
     Some(encoded)
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct MrfCheckpointBytes {
+    journal: usize,
+    lifecycle: usize,
+}
+
+impl MrfCheckpointBytes {
+    const UNLIMITED: Self = Self {
+        journal: usize::MAX,
+        lifecycle: usize::MAX,
+    };
+}
+
 struct MrfRuntime {
     queue: MrfQueue,
     partial_writes: PartialWrites,
@@ -1500,11 +1509,8 @@ impl MrfRuntime {
         if !self.queue.pending_keys.contains(&queue_key(&intent))
             && (self.queue.depth() + self.partial_writes.depth() >= self.queue.capacity
                 || self.queue.bytes() + self.partial_writes.bytes() + intent.estimated_bytes() > self.queue.byte_budget
-                || self.queue.bytes() + self.partial_writes.checkpoint_bytes() + intent.estimated_bytes()
-                    > self
-                        .config
-                        .journal_max_bytes
-                        .saturating_sub(MRF_LIFECYCLE_ENVELOPE.div_ceil(4)))
+                || self.queue.journal_bytes + self.partial_writes.checkpoint_bytes().journal + journal_record_len(&intent)
+                    > self.config.journal_max_bytes)
         {
             rustfs_common::mrf_channel::release_mrf_intent(&intent);
             counter!("rustfs_heal_mrf_dropped_total", "reason" => "queue_overflow").increment(1);
@@ -1540,7 +1546,7 @@ impl MrfRuntime {
             let restored_intent = intent.clone();
             let source_bucket_incarnation_id = record.as_ref().and_then(|record| record.source_bucket_incarnation_id);
             if self
-                .admit_partial_write_with_checkpoint_budget(intent, source_bucket_incarnation_id, usize::MAX)
+                .admit_partial_write_with_checkpoint_budget(intent, source_bucket_incarnation_id, MrfCheckpointBytes::UNLIMITED)
                 .is_err()
             {
                 self.retain_replay_journal = true;
@@ -1565,11 +1571,14 @@ impl MrfRuntime {
         intent: MrfIntent,
         source_bucket_incarnation_id: Option<Uuid>,
     ) -> Result<(), MrfDurableAdmissionError> {
-        let available_checkpoint_bytes = self
-            .config
-            .journal_max_bytes
-            .saturating_sub(self.queue.bytes())
-            .saturating_sub(MRF_LIFECYCLE_ENVELOPE.div_ceil(4));
+        let available_checkpoint_bytes = MrfCheckpointBytes {
+            journal: self.config.journal_max_bytes.saturating_sub(self.queue.journal_bytes),
+            lifecycle: self
+                .config
+                .journal_max_bytes
+                .saturating_mul(4)
+                .saturating_sub(MRF_LIFECYCLE_ENVELOPE),
+        };
         self.admit_partial_write_with_checkpoint_budget(intent, source_bucket_incarnation_id, available_checkpoint_bytes)
     }
 
@@ -1577,7 +1586,7 @@ impl MrfRuntime {
         &mut self,
         intent: MrfIntent,
         source_bucket_incarnation_id: Option<Uuid>,
-        available_checkpoint_bytes: usize,
+        available_checkpoint_bytes: MrfCheckpointBytes,
     ) -> Result<(), MrfDurableAdmissionError> {
         if ecstore_is_meta_bucketname(intent.bucket.as_ref()) {
             rustfs_common::mrf_channel::release_mrf_intent(&intent);
@@ -1860,7 +1869,11 @@ impl MrfRuntime {
     }
 
     fn snapshot(&self) -> MrfCheckpointRecords {
-        let mut authoritative = Vec::new();
+        let journal_bytes = self
+            .queue
+            .journal_bytes
+            .saturating_add(self.partial_writes.checkpoint_bytes().journal);
+        let mut authoritative = Vec::with_capacity(journal_bytes.min(self.config.journal_max_bytes));
         let mut legacy_prefix_len = 0;
         let mut legacy = None;
         for intent in self.queue.intents() {
@@ -3788,6 +3801,7 @@ mod tests {
     fn encoded_payload(intent: &MrfIntent) -> Vec<u8> {
         let mut payload = Vec::new();
         assert!(encode_intent(intent, &mut payload), "fixture intent must encode");
+        assert_eq!(payload.len(), journal_record_len(intent));
         payload
     }
 
@@ -3902,6 +3916,22 @@ mod tests {
         let records = vec![record, accepted];
         let encoded = encode_mrf_lifecycle_checkpoint(MRF_LIFECYCLE_FORMAT_VERSION, owner, 42, records.clone(), 8192)
             .expect("lifecycle checkpoint should fit the configured bound");
+        let previous_payload = serde_json::to_vec(&MrfLifecyclePayload {
+            format_version: MRF_LIFECYCLE_FORMAT_VERSION,
+            checkpoint_owner: owner,
+            checkpoint_sequence: 42,
+            records: records.clone(),
+        })
+        .expect("serialize the lifecycle payload using the existing JSON layout");
+        assert_eq!(&encoded[MRF_LIFECYCLE_HEADER_LEN..], previous_payload);
+        assert_eq!(
+            encode_mrf_lifecycle_checkpoint(MRF_LIFECYCLE_FORMAT_VERSION, owner, 42, records.clone(), encoded.len()),
+            Some(encoded.clone())
+        );
+        assert!(
+            encode_mrf_lifecycle_checkpoint(MRF_LIFECYCLE_FORMAT_VERSION, owner, 42, records.clone(), encoded.len() - 1)
+                .is_none()
+        );
         let decoded = decode_mrf_lifecycle_checkpoint(&encoded, 8192).expect("valid lifecycle checkpoint");
         assert_eq!(decoded.checkpoint_owner, owner);
         assert_eq!(decoded.checkpoint_sequence, 42);
