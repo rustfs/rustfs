@@ -52,12 +52,14 @@
 
 use super::delete_recovery::{PREPARED, TARGET, digest, receipt_matches_logged_intent};
 use super::*;
+use hashbrown::{Equivalent, hash_map::EntryRef};
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::sync::atomic::AtomicBool;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
+    hash::RandomState,
     io::{self, Read},
     sync::{Weak, mpsc},
     time::{Duration, Instant},
@@ -650,7 +652,6 @@ enum TxStatus {
 
 struct TxState {
     bucket_dir: PathBuf,
-    object_dir: Arc<Path>,
     data_dir: Option<Uuid>,
     segment: u64,
     /// End of the INTENT or COMMIT that backs the current namespace state.
@@ -661,10 +662,27 @@ struct TxState {
     lock: os::MetadataMutationLockHandle,
 }
 
+/// The registry and metadata handover tag share the stored path. Lookups
+/// borrow it using the same hash and equality as the owned key.
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct LiveTxKey<P>(Uuid, P);
+
+impl LiveTxKey<Arc<Path>> {
+    fn borrowed(&self) -> LiveTxKey<&Path> {
+        LiveTxKey(self.0, self.1.as_ref())
+    }
+}
+
+impl Equivalent<LiveTxKey<Arc<Path>>> for LiveTxKey<&Path> {
+    fn equivalent(&self, other: &LiveTxKey<Arc<Path>>) -> bool {
+        *self == other.borrowed()
+    }
+}
+
 #[derive(Default)]
 struct Registry {
     /// Keyed by transaction and object directory relative to the pinned root.
-    txs: HashMap<TxKey, TxState>,
+    txs: hashbrown::HashMap<LiveTxKey<Arc<Path>>, TxState, RandomState>,
     /// Segment -> transactions whose INTENT it holds and that still depend on the log.
     open_segments: BTreeMap<u64, usize>,
     /// Bytes set aside in the active segment for admitted transactions.
@@ -681,7 +699,7 @@ impl Registry {
         }
     }
 
-    fn close(&mut self, key: &TxKey) -> Option<TxState> {
+    fn close(&mut self, key: &LiveTxKey<&Path>) -> Option<TxState> {
         let state = self.txs.remove(key)?;
         self.reserved_bytes -= state.reserved_bytes;
         if state.status != TxStatus::Finished {
@@ -822,7 +840,7 @@ fn lock_log_directory(_root: &File, _enable: bool) -> io::Result<Option<File>> {
 
 impl Drop for DeleteLog {
     fn drop(&mut self) {
-        for ((transaction, _), tx) in self.registry.get_mut().txs.drain() {
+        for (LiveTxKey(transaction, _), tx) in self.registry.get_mut().txs.drain() {
             os::unregister_logged_delete(&tx.lock, transaction);
         }
     }
@@ -973,9 +991,8 @@ impl DeleteLog {
         let mut registry = self.registry.lock();
         let live = registry.open_segments.values().sum::<usize>();
         let required = record.0.len() as u64 + registry.reserved_bytes + reservation;
-        let std::collections::hash_map::Entry::Vacant(entry) =
-            registry.txs.entry((intent.transaction, intent.object_dir.to_path_buf()))
-        else {
+        let lookup = LiveTxKey(intent.transaction, intent.object_dir);
+        let EntryRef::Vacant(entry) = registry.txs.entry_ref(&lookup) else {
             return Err(io::Error::new(ErrorKind::AlreadyExists, "delete log transaction already exists"));
         };
         let mut append = self.append.lock();
@@ -1001,18 +1018,20 @@ impl DeleteLog {
         let lsn = self.append_record(&mut append, record)?;
         let segment = append.active.seq;
         drop(append);
-        let relative: Arc<Path> = Arc::from(intent.object_dir);
-        entry.insert(TxState {
-            bucket_dir: intent.bucket_dir.to_path_buf(),
-            object_dir: Arc::clone(&relative),
-            data_dir: intent.data_dir,
-            segment,
-            record_lsn: lsn,
-            status: TxStatus::Prepared,
-            reserved_bytes: reservation,
-            handover_lsn: None,
-            lock: lock.clone(),
-        });
+        let key = LiveTxKey(intent.transaction, Arc::from(intent.object_dir));
+        entry.insert_with_key(
+            key.clone(),
+            TxState {
+                bucket_dir: intent.bucket_dir.to_path_buf(),
+                data_dir: intent.data_dir,
+                segment,
+                record_lsn: lsn,
+                status: TxStatus::Prepared,
+                reserved_bytes: reservation,
+                handover_lsn: None,
+                lock: lock.clone(),
+            },
+        );
         registry.reserved_bytes += reservation;
         *registry.open_segments.entry(segment).or_default() += 1;
         drop(registry);
@@ -1025,8 +1044,7 @@ impl DeleteLog {
             lock,
             Arc::new(PendingHandover {
                 log: Arc::downgrade(self),
-                transaction: intent.transaction,
-                relative,
+                key,
                 queue_root: Arc::clone(&self.queue_root),
             }),
         );
@@ -1038,7 +1056,7 @@ impl DeleteLog {
         self.registry
             .lock()
             .txs
-            .get(&(transaction, object_dir.to_path_buf()))
+            .get(&LiveTxKey(transaction, object_dir))
             .filter(|tx| tx.handover_lsn.is_none())
             .and_then(|tx| match tx.status {
                 TxStatus::Prepared => Some(false),
@@ -1049,7 +1067,7 @@ impl DeleteLog {
 
     fn validate_observation(&self, transaction: Uuid, object_dir: &Path, observed_commit: bool) -> io::Result<()> {
         let registry = self.registry.lock();
-        let Some(tx) = registry.txs.get(&(transaction, object_dir.to_path_buf())) else {
+        let Some(tx) = registry.txs.get(&LiveTxKey(transaction, object_dir)) else {
             // Handover or checkpoint has already persisted the legacy state.
             return Ok(());
         };
@@ -1067,7 +1085,7 @@ impl DeleteLog {
     /// Appends the receipt. `None`: the transaction no longer depends on the log.
     pub(super) fn log_commit(&self, transaction: Uuid, object_dir: &Path) -> io::Result<Option<u64>> {
         let mut registry = self.registry.lock();
-        let Some(tx) = registry.txs.get_mut(&(transaction, object_dir.to_path_buf())) else {
+        let Some((key, tx)) = registry.txs.get_key_value_mut(&LiveTxKey(transaction, object_dir)) else {
             return Ok(None);
         };
         if tx.status != TxStatus::Prepared || tx.handover_lsn.is_some() {
@@ -1077,7 +1095,7 @@ impl DeleteLog {
         if let Some(failure) = &append.failed {
             return Err(failure.error());
         }
-        let record = encode_marker(KIND_COMMIT, transaction, &tx.object_dir);
+        let record = encode_marker(KIND_COMMIT, transaction, &key.1);
         let marker_len = record.0.len() as u64;
         let lsn = self.append_record(&mut append, record)?;
         tx.record_lsn = lsn;
@@ -1091,7 +1109,7 @@ impl DeleteLog {
     /// durable (`syncfs`) before the INTENT's segment may go.
     pub(super) fn finish(&self, transaction: Uuid, object_dir: &Path) {
         let mut registry = self.registry.lock();
-        let Some(tx) = registry.txs.get_mut(&(transaction, object_dir.to_path_buf())) else {
+        let Some(tx) = registry.txs.get_mut(&LiveTxKey(transaction, object_dir)) else {
             return;
         };
         if tx.status == TxStatus::Finished {
@@ -1107,7 +1125,7 @@ impl DeleteLog {
     /// Makes the transaction's current state durable the legacy way and logs
     /// HANDOVER. Afterwards replay ignores it.
     pub(super) fn handover(&self, transaction: Uuid, object_dir: &Path) -> io::Result<()> {
-        let key = (transaction, object_dir.to_path_buf());
+        let key = LiveTxKey(transaction, object_dir);
         let namespace = {
             let registry = self.registry.lock();
             let Some(tx) = registry.txs.get(&key) else {
@@ -1128,10 +1146,10 @@ impl DeleteLog {
     /// Retires a durable INTENT after the caller proves that no transaction
     /// directory or object metadata change was published.
     pub(super) fn cancel_unpublished(&self, transaction: Uuid, object_dir: &Path) -> io::Result<()> {
-        self.publish_handover(&(transaction, object_dir.to_path_buf()))
+        self.publish_handover(&LiveTxKey(transaction, object_dir))
     }
 
-    fn publish_handover(&self, key: &TxKey) -> io::Result<()> {
+    fn publish_handover(&self, key: &LiveTxKey<&Path>) -> io::Result<()> {
         let lsn = {
             let mut registry = self.registry.lock();
             let mut append = self.append.lock();
@@ -1148,8 +1166,13 @@ impl DeleteLog {
 
     // Take the registry before the append lock. The volume and key handovers
     // can overlap, so both must wait for the same terminal record.
-    fn append_handover(&self, registry: &mut Registry, append: &mut AppendState, key: &TxKey) -> io::Result<Option<u64>> {
-        let Some(tx) = registry.txs.get_mut(key) else {
+    fn append_handover(
+        &self,
+        registry: &mut Registry,
+        append: &mut AppendState,
+        key: &LiveTxKey<&Path>,
+    ) -> io::Result<Option<u64>> {
+        let Some((key, tx)) = registry.txs.get_key_value_mut(key) else {
             return Ok(None);
         };
         if let Some(lsn) = tx.handover_lsn {
@@ -1158,7 +1181,7 @@ impl DeleteLog {
         if let Some(failure) = &append.failed {
             return Err(failure.error());
         }
-        let lsn = self.append_record(append, encode_marker(KIND_HANDOVER, key.0, &tx.object_dir))?;
+        let lsn = self.append_record(append, encode_marker(KIND_HANDOVER, key.0, &key.1))?;
         tx.handover_lsn = Some(lsn);
         registry.reserved_bytes -= std::mem::take(&mut tx.reserved_bytes);
         Ok(Some(lsn))
@@ -1187,14 +1210,14 @@ impl DeleteLog {
             let mut registry = self.registry.lock();
             let mut append = self.append.lock();
             for key in &keys {
-                last_lsn = last_lsn.max(self.append_handover(&mut registry, &mut append, key)?);
+                last_lsn = last_lsn.max(self.append_handover(&mut registry, &mut append, &key.borrowed())?);
             }
         }
         if let Some(lsn) = last_lsn {
             self.wait(lsn)?;
             let mut registry = self.registry.lock();
             for key in keys {
-                if let Some(tx) = registry.close(&key) {
+                if let Some(tx) = registry.close(&key.borrowed()) {
                     os::unregister_logged_delete(&tx.lock, key.0);
                 }
             }
@@ -1205,7 +1228,7 @@ impl DeleteLog {
     fn release_finished_transactions(&self, retired: &[u64]) {
         let mut registry = self.registry.lock();
         let mut released = 0;
-        registry.txs.retain(|(transaction, _), tx| {
+        registry.txs.retain(|LiveTxKey(transaction, _), tx| {
             if tx.status == TxStatus::Finished && retired.contains(&tx.segment) {
                 os::unregister_logged_delete(&tx.lock, *transaction);
                 released += tx.reserved_bytes;
@@ -1462,14 +1485,13 @@ impl DeleteLog {
 
 struct PendingHandover {
     log: Weak<DeleteLog>,
-    transaction: Uuid,
-    relative: Arc<Path>,
+    key: LiveTxKey<Arc<Path>>,
     queue_root: Arc<PathBuf>,
 }
 
 impl os::LoggedDeleteHandover for PendingHandover {
     fn transaction(&self) -> Uuid {
-        self.transaction
+        self.key.0
     }
 
     fn path(&self) -> &Path {
@@ -1481,12 +1503,12 @@ impl os::LoggedDeleteHandover for PendingHandover {
             .log
             .upgrade()
             .ok_or_else(|| io::Error::new(ErrorKind::NotConnected, "delete log is closed before replay"))?;
-        log.validate_observation(self.transaction, &self.relative, observed_commit)
+        log.validate_observation(self.key.0, &self.key.1, observed_commit)
     }
 
     fn handover(&self) -> io::Result<()> {
         match self.log.upgrade() {
-            Some(log) => log.handover(self.transaction, &self.relative),
+            Some(log) => log.handover(self.key.0, &self.key.1),
             // The disk was closed: the next open replays the transaction.
             None => Ok(()),
         }
@@ -2304,6 +2326,54 @@ mod tests {
     }
 
     #[test]
+    fn delete_log_uses_admitted_path_bytes_for_batch_markers() {
+        let temp = tempfile::tempdir().expect("root");
+        let log = DeleteLog::open_with(temp.path(), true, HEADER_LEN + 4096, Duration::ZERO, None)
+            .expect("open")
+            .expect("enabled");
+        let transaction = Uuid::new_v4();
+        let first = Path::new("bucket/a");
+        let second = Path::new("bucket/b");
+        for object in [first, second] {
+            let lock = os::lookup_metadata_mutation_lock(&temp.path().join(object));
+            let lsn = log
+                .log_intent(&intent_for(transaction, object, b"prepared", b"original"), &lock)
+                .expect("append")
+                .expect("admitted");
+            log.wait(lsn).expect("durable intent");
+        }
+
+        let first_alias = Path::new("bucket//a");
+        let second_alias = Path::new("bucket//b");
+        assert_eq!(log.state(transaction, first_alias), Some(false));
+        let lsn = log
+            .log_commit(transaction, first_alias)
+            .expect("commit")
+            .expect("admitted first key");
+        log.wait(lsn).expect("durable commit");
+        log.cancel_unpublished(transaction, second_alias)
+            .expect("hand over only the second key");
+        assert_eq!(log.state(transaction, first), Some(true));
+        assert_eq!(log.state(transaction, second), None);
+
+        let seq = log.append.lock().active.seq;
+        let bytes = std::fs::read(log.dir_path.join(segment_name(seq))).expect("read log");
+        let segment = read_segment(&bytes, seq).expect("decode durable prefix");
+        let [
+            Record::Intent(_),
+            Record::Intent(_),
+            Record::Commit(committed),
+            Record::Handover(handed_over),
+        ] = segment.records.as_slice()
+        else {
+            panic!("expected two intents and their separate terminal records");
+        };
+        assert_eq!((committed.0, handed_over.0), (transaction, transaction));
+        assert_eq!(committed.1.as_os_str(), first.as_os_str());
+        assert_eq!(handed_over.1.as_os_str(), second.as_os_str());
+    }
+
+    #[test]
     fn delete_log_reuses_a_pending_handover_record() {
         let temp = tempfile::tempdir().expect("root");
         let log = DeleteLog::open_with(temp.path(), true, HEADER_LEN + 4096, Duration::ZERO, None)
@@ -2318,7 +2388,7 @@ mod tests {
             .expect("admitted");
         log.wait(lsn).expect("durable intent");
 
-        let key = (transaction, object.to_path_buf());
+        let key = LiveTxKey(transaction, object);
         {
             let mut registry = log.registry.lock();
             let mut append = log.append.lock();
