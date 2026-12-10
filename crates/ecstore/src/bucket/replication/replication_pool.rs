@@ -1937,8 +1937,11 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
     /// the pass while the server runs.
     async fn start_mrf_processor(&self) {
         let storage = self.storage.clone();
+        let mrf_replay_notify = Arc::clone(&self.mrf_replay_notify);
         let handle = tokio::spawn(async move {
-            replay_mrf_journal(&storage, None).await;
+            if replay_mrf_journal(&storage, None).await == MrfReplayOutcome::RetainedPending {
+                mrf_replay_notify.notify_one();
+            }
         });
         self.task_handles.lock().await.push(handle);
     }
@@ -2039,6 +2042,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
         };
         let storage = self.storage.clone();
         let stats = self.stats.clone();
+        let mrf_replay_notify = Arc::clone(&self.mrf_replay_notify);
 
         let handle = tokio::spawn(async move {
             let mut pending = Vec::new();
@@ -2091,12 +2095,16 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
 
                 match flush_mrf_to_disk(&pending, &storage, &mut pending_payload).await {
                     Some(result) => {
+                        let flushed_count = pending.len();
                         set_durable_mrf_backlog_snapshot(result.backlog);
                         observe_mrf_pending_flushed(&pending, result.duration_millis);
                         dec_mrf_entries(stats.as_ref(), &pending);
                         pending.clear();
                         pending_payload = None;
                         capped = false;
+                        if flushed_count > 0 {
+                            mrf_replay_notify.notify_one();
+                        }
                     }
                     None => {
                         interval.tick().await;
@@ -7362,6 +7370,9 @@ mod tests {
         assert_eq!(retained.object, entry.object);
         assert_eq!(retained.version_id, entry.version_id);
         assert_eq!(retained.target_arns, entry.target_arns);
+        tokio::time::timeout(Duration::from_secs(1), pool.mrf_replay_notify.notified())
+            .await
+            .expect("a retained startup replay must wake the runtime retry loop before its periodic interval");
     }
 
     #[tokio::test]
@@ -7450,6 +7461,287 @@ mod tests {
             "a periodic pass should replay once the interval has elapsed"
         );
         assert!(journal_is_empty(), "the due pass should acknowledge the replayed entry");
+    }
+
+    #[tokio::test]
+    async fn mrf_replay_loop_wakes_promptly_on_flush_notify() {
+        let shared = empty_resync_shared_state();
+        let storage = Arc::new(LoadResyncNodeStore::new("mrf-wake-replay", shared.clone()));
+        let wake_notify = Arc::new(Notify::new());
+        let stale_intent = |object: &str| MrfReplicateEntry {
+            bucket: "mrf-wake-bucket".to_string(),
+            object: object.to_string(),
+            op: MrfOpKind::Delete,
+            force_delete_id: Some(Uuid::new_v4()),
+            force_delete_local_commit: false,
+            target_arns: vec!["arn:rustfs:replication:target-a".to_string()],
+            ..Default::default()
+        };
+        let journal_drained = || async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !shared.data.lock().expect("test data lock should not be poisoned").is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        };
+
+        // Long periodic interval (300s), short wake debounce (30ms).
+        let handle = spawn_mrf_replay_loop_with_notify(
+            storage,
+            MRF_REPLAY_INTERVAL,
+            Some(Arc::clone(&wake_notify)),
+            Duration::from_millis(30),
+        );
+        for object in ["wake-first", "wake-second-within-debounce"] {
+            *shared.data.lock().expect("test data lock should not be poisoned") =
+                encode_mrf_file(&[stale_intent(object)]).expect("MRF entry should encode");
+            wake_notify.notify_one();
+            assert!(
+                journal_drained().await,
+                "flush notification must wake MRF replay promptly without waiting 300s ({object})"
+            );
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mrf_replay_loop_retries_retained_pending_with_backoff_and_resets_on_drain() {
+        let shared = empty_resync_shared_state();
+        let storage = Arc::new(LoadResyncNodeStore::new("mrf-retained-backoff", shared.clone()));
+        let wake_notify = Arc::new(Notify::new());
+        // An Object entry hits `LoadResyncNodeStore::get_object_info` -> `NotImplemented`
+        // (retryable), so every pass retains it and returns `MrfReplayOutcome::RetainedPending`.
+        let retained_entry = MrfReplicateEntry {
+            bucket: "mrf-retained-bucket".to_string(),
+            object: "retained-obj".to_string(),
+            op: MrfOpKind::Object,
+            ..Default::default()
+        };
+        *shared.data.lock().expect("test data lock should not be poisoned") =
+            encode_mrf_file(&[retained_entry]).expect("MRF entry should encode");
+
+        let handle = spawn_mrf_replay_loop_with_notify(
+            storage,
+            MRF_REPLAY_INTERVAL,
+            Some(Arc::clone(&wake_notify)),
+            Duration::from_millis(30),
+        );
+        // Single wake: passes 2 and 3 must run automatically via retained backoff
+        // (30ms -> 60ms) without waiting 300s or requiring additional notifications.
+        wake_notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while shared.write_count.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("retained MRF entries must keep retrying with bounded backoff instead of falling back to 300s");
+        assert!(shared.delete_storage_calls.load(Ordering::SeqCst) >= 3);
+
+        // Replace with an entry that drains cleanly (`Drained`) so the next backoff
+        // tick clears the armed deadline and returns the loop to the 300s idle interval.
+        let draining_entry = MrfReplicateEntry {
+            bucket: "mrf-retained-bucket".to_string(),
+            object: "draining-intent".to_string(),
+            op: MrfOpKind::Delete,
+            force_delete_id: Some(Uuid::new_v4()),
+            force_delete_local_commit: false,
+            target_arns: vec!["arn:rustfs:replication:target-a".to_string()],
+            ..Default::default()
+        };
+        *shared.data.lock().expect("test data lock should not be poisoned") =
+            encode_mrf_file(&[draining_entry]).expect("MRF entry should encode");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !shared.data.lock().expect("test data lock should not be poisoned").is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("next backoff retry should drain the journal");
+
+        // After `Drained`, no further reads should occur during an idle window > debounce.
+        let reads_after_drain = shared.read_count.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            shared.read_count.load(Ordering::SeqCst),
+            reads_after_drain,
+            "Drained outcome must clear backoff and return to the idle MRF_REPLAY_INTERVAL"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mrf_replay_loop_keeps_deferred_wake_armed_across_skipped_or_locked() {
+        let shared = empty_resync_shared_state();
+        let storage = Arc::new(LoadResyncNodeStore::new("mrf-deferred-stay-armed", shared.clone()));
+        let wake_notify = Arc::new(Notify::new());
+        let draining_entry = MrfReplicateEntry {
+            bucket: "mrf-deferred-bucket".to_string(),
+            object: "stay-armed".to_string(),
+            op: MrfOpKind::Delete,
+            force_delete_id: Some(Uuid::new_v4()),
+            force_delete_local_commit: false,
+            target_arns: vec!["arn:rustfs:replication:target-a".to_string()],
+            ..Default::default()
+        };
+        *shared.data.lock().expect("test data lock should not be poisoned") =
+            encode_mrf_file(&[draining_entry]).expect("MRF entry should encode");
+
+        // Stamp 50ms ahead with 100ms debounce:
+        // - t=0ms (DirectWake): |0 - 50| = 50 < 100 -> SkippedOrLocked, arms DeferredWake #1 (+100ms).
+        // - t=100ms (DeferredWake #1): |100 - 50| = 50 < 100 -> SkippedOrLocked again!
+        //   Must stay armed for DeferredWake #2 (+100ms) instead of falling back to 300s.
+        // - t=200ms (DeferredWake #2): |200 - 50| = 150 >= 100 -> Drained.
+        *shared
+            .replay_stamp
+            .lock()
+            .expect("test replay stamp lock should not be poisoned") = Some((unix_millis_now() + 50).to_string().into_bytes());
+
+        let handle = spawn_mrf_replay_loop_with_notify(
+            storage,
+            MRF_REPLAY_INTERVAL,
+            Some(Arc::clone(&wake_notify)),
+            Duration::from_millis(100),
+        );
+        wake_notify.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !shared.data.lock().expect("test data lock should not be poisoned").is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("DeferredWake returning SkippedOrLocked must stay armed instead of dropping to 300s");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mrf_replay_loop_wakes_promptly_on_notify_during_long_retained_backoff() {
+        let shared = empty_resync_shared_state();
+        let storage = Arc::new(LoadResyncNodeStore::new("mrf-wake-during-backoff", shared.clone()));
+        let wake_notify = Arc::new(Notify::new());
+        let retained_entry = MrfReplicateEntry {
+            bucket: "mrf-backoff-wake".to_string(),
+            object: "retained-obj".to_string(),
+            op: MrfOpKind::Object,
+            ..Default::default()
+        };
+        *shared.data.lock().expect("test data lock should not be poisoned") =
+            encode_mrf_file(&[retained_entry]).expect("MRF entry should encode");
+
+        // Backoff progression with 40ms debounce: 40 -> 80 -> 160 -> 320 -> 640 -> 1280ms.
+        let handle = spawn_mrf_replay_loop_with_notify(
+            storage,
+            MRF_REPLAY_INTERVAL,
+            Some(Arc::clone(&wake_notify)),
+            Duration::from_millis(40),
+        );
+        wake_notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while shared.write_count.load(Ordering::SeqCst) < 6 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("loop should reach the 1280ms backoff tier");
+
+        // Wait past the 40ms debounce window while ~1220ms of retained backoff remains,
+        // swap to a drainable entry, and fire a target-recovery notify.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let draining_entry = MrfReplicateEntry {
+            bucket: "mrf-backoff-wake".to_string(),
+            object: "recovered-intent".to_string(),
+            op: MrfOpKind::Delete,
+            force_delete_id: Some(Uuid::new_v4()),
+            force_delete_local_commit: false,
+            target_arns: vec!["arn:rustfs:replication:target-a".to_string()],
+            ..Default::default()
+        };
+        *shared.data.lock().expect("test data lock should not be poisoned") =
+            encode_mrf_file(&[draining_entry]).expect("MRF entry should encode");
+        wake_notify.notify_one();
+
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while !shared.data.lock().expect("test data lock should not be poisoned").is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("target recovery notify must wake replay immediately instead of waiting out the long retained backoff");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn replication_pool_trait_notify_mrf_replay_wakes_replayer() {
+        let shared = empty_resync_shared_state();
+        let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("mrf-trait-notify", shared))).await;
+        let notified = pool.mrf_replay_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let trait_pool: &DynReplicationPool = pool.as_ref();
+        trait_pool.notify_mrf_replay();
+
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("ReplicationPoolTrait::notify_mrf_replay must wake mrf_replay_notify");
+    }
+
+    #[tokio::test]
+    async fn mrf_persister_notifies_only_after_successful_flush() {
+        temp_env::async_with_vars([("RUSTFS_REPL_MRF_FLUSH_INTERVAL_MS", Some("10"))], async {
+            let shared = empty_resync_shared_state();
+            shared.fail_next_write.store(true, Ordering::SeqCst);
+            shared.block_next_write.store(true, Ordering::SeqCst);
+            let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("mrf-flush-notify", shared.clone()))).await;
+            pool.start_mrf_persister().await;
+            pool.mrf_save_tx
+                .send(MrfReplicateEntry {
+                    bucket: "mrf-flush-notify".to_string(),
+                    object: "retry-after-commit".to_string(),
+                    op: MrfOpKind::Object,
+                    ..Default::default()
+                })
+                .await
+                .expect("failure should enter the persister");
+
+            // The first write failed; the retry stops before committing any bytes.
+            tokio::time::timeout(Duration::from_secs(2), shared.write_started.notified())
+                .await
+                .expect("retry should block at the persistence boundary");
+            let notified = pool.mrf_replay_notify.notified();
+            tokio::pin!(notified);
+            assert!(
+                futures::poll!(notified.as_mut()).is_pending(),
+                "a failed or still-uncommitted flush must not wake replay"
+            );
+            assert!(shared.data.lock().expect("test data lock should not be poisoned").is_empty());
+
+            shared.allow_write.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), notified)
+                .await
+                .expect("committed entries must wake replay without waiting for its periodic interval");
+            let data = shared.data.lock().expect("test data lock should not be poisoned").clone();
+            let entries = decode_mrf_file(&data).expect("the notified journal must contain committed work");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].object, "retry-after-commit");
+            let handle = pool
+                .task_handles
+                .lock()
+                .await
+                .pop()
+                .expect("persister task should be tracked");
+            handle.abort();
+            assert!(
+                handle
+                    .await
+                    .expect_err("persister should stop on cancellation")
+                    .is_cancelled()
+            );
+        })
+        .await;
     }
 
     #[test]
