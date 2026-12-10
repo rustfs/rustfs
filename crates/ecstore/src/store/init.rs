@@ -982,8 +982,18 @@ impl ECStore {
                     {
                         Ok(fm) => break Ok(fm),
                         Err(e) if !should_retry_format_load(&e) => break Err(e),
-                        // Wrap the final error if we are giving up
-                        Err(e) if format_load_retry_exhausted(&e, times) => {
+                        // Wrap the final error if we are giving up. Large clusters
+                        // (>=256 drives) keep a wider transient retry budget so
+                        // simultaneous full-cluster warm restarts converge while
+                        // peers finish shutting down and reopening RPC listeners.
+                        Err(e)
+                            if if disks.len() >= 256 {
+                                times >= 60
+                                    && !matches!(&e, Error::ErasureReadQuorum | Error::FirstDiskWait | Error::NotFirstDisk)
+                            } else {
+                                format_load_retry_exhausted(&e, times)
+                            } =>
+                        {
                             break Err(Error::other(format!("store init failed to load formats after {times} retries: {e}")));
                         }
                         // Retrying so capture error summary for periodic visibility

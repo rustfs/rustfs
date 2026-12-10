@@ -76,16 +76,47 @@ pub(crate) async fn init_embedded_bucket_metadata_runtime(store: Arc<ECStore>, c
 }
 
 pub(crate) async fn init_bucket_metadata_runtime(store: Arc<ECStore>, ctx: CancellationToken) -> IoResult<Vec<String>> {
-    let buckets_list = retry_metadata_startup(&ctx, "list_buckets", || async {
-        store.list_buckets_for_metadata_startup().await.map_err(IoError::other)
-    })
+    let total_drives: usize = store
+        .instance_endpoints()
+        .unwrap_or_else(|| store.endpoints())
+        .as_ref()
+        .iter()
+        .map(|pool| pool.endpoints.as_ref().len())
+        .sum();
+    let (max_retries, retry_interval) = if total_drives >= 256 {
+        (120, Duration::from_secs(2))
+    } else {
+        (METADATA_STARTUP_MAX_RETRIES, METADATA_STARTUP_RETRY_INTERVAL)
+    };
+
+    let buckets_list = retry_metadata_startup_with(
+        &ctx,
+        "list_buckets",
+        &mut || async { store.list_buckets_for_metadata_startup().await.map_err(IoError::other) },
+        max_retries,
+        retry_interval,
+    )
     .await?;
 
     let buckets: Vec<String> = buckets_list.into_iter().map(|v| v.name).collect();
 
-    retry_metadata_startup(&ctx, "bucket_migration", || try_migrate_bucket_metadata(store.clone(), &buckets)).await?;
+    retry_metadata_startup_with(
+        &ctx,
+        "bucket_migration",
+        &mut || try_migrate_bucket_metadata(store.clone(), &buckets),
+        max_retries,
+        retry_interval,
+    )
+    .await?;
 
-    retry_metadata_startup(&ctx, "iam_migration", || try_migrate_iam_config(store.clone())).await?;
+    retry_metadata_startup_with(
+        &ctx,
+        "iam_migration",
+        &mut || try_migrate_iam_config(store.clone()),
+        max_retries,
+        retry_interval,
+    )
+    .await?;
     init_on_demand_migration_runtime();
     init_bucket_engine_runtime();
     init_bucket_metadata_sys(store, buckets.clone()).await;

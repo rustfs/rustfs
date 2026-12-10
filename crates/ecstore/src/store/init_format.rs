@@ -313,9 +313,25 @@ async fn connect_load_init_formats_inner(
         }
         // Spread the initial full-quorum format load across followers on wide
         // clusters so hundreds of nodes do not pull 661 MiB of `format.json`
-        // in lockstep on the exact same millisecond after `first_disk` finishes.
-        let stagger_ms = (Uuid::new_v4().as_u128() as u64) % 8_000;
+        // in lockstep on the exact same millisecond after `first_disk` finishes
+        // or during a simultaneous 256-node warm restart.
+        let stagger_window_ms = if any_local_unformatted { 8_000 } else { 15_000 };
+        let stagger_ms = (Uuid::new_v4().as_u128() as u64) % stagger_window_ms;
         tokio::time::sleep(std::time::Duration::from_millis(stagger_ms)).await;
+    } else if first_disk && disks.len() >= LARGE_CLUSTER_FOLLOWER_PROBE_MIN_DISKS {
+        // On a simultaneous large-cluster warm restart (first local disk already
+        // formatted), apply a short stagger so `first_disk` does not collide with
+        // peers still completing shutdown. Fresh cold boot remains immediate.
+        if let Some(first_slot) = disks.first().and_then(Option::as_ref) {
+            let mut route = false;
+            if load_format_erasure_observing_bootstrap_route(first_slot, false, &mut route)
+                .await
+                .is_ok()
+            {
+                let stagger_ms = (Uuid::new_v4().as_u128() as u64) % 5_000;
+                tokio::time::sleep(std::time::Duration::from_millis(stagger_ms)).await;
+            }
+        }
     }
 
     let (formats, errs, unformatted_bootstrap_routes) = load_format_erasure_all_observing_bootstrap_routes(disks, false).await;
