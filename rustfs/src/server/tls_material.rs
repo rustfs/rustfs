@@ -1586,8 +1586,16 @@ mod tests {
                     release_at_deadline,
                     "only a captured TLS join may certify retirement"
                 );
-                assert_eq!(outcome.failed(), !release_at_deadline, "a completed late join permits exit");
-                assert!(!outcome.allows_marker_clear(), "late TLS retirement requires a startup audit");
+                let (shutdown, clears_marker) = crate::startup_shutdown::test_http12_front_disposition(outcome).await;
+                assert_eq!(
+                    shutdown.is_ok(),
+                    release_at_deadline,
+                    "the startup shutdown report permits exit only when it receives the completed join: {shutdown:?}"
+                );
+                assert!(
+                    !clears_marker,
+                    "the startup shutdown report must retain the marker after late TLS retirement"
+                );
             },
         )
         .await;

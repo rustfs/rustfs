@@ -641,6 +641,18 @@ impl FrontShutdownReport {
     }
 }
 
+#[cfg(test)]
+pub(crate) async fn test_http12_front_disposition(
+    outcome: crate::server::Http12ShutdownOutcome,
+) -> (Result<(), Box<FrontShutdownFailure>>, bool) {
+    let (shutdown, _receiver) = tokio::sync::broadcast::channel(1);
+    let mut s3 = Some(ShutdownHandle::new_http12(shutdown, tokio::spawn(async move { outcome })));
+    let mut report = FrontShutdownReport::default();
+    join_startup_fronts(&mut s3, &mut None, &mut Vec::new(), &mut report).await;
+    let clears_marker = report.allows_marker_clear();
+    (report.into_result(), clears_marker)
+}
+
 #[derive(Debug)]
 pub(crate) struct FrontShutdownFailure {
     #[cfg(feature = "internode-transport")]

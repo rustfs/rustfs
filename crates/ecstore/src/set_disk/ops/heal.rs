@@ -2052,11 +2052,22 @@ impl SetDisks {
                                 && parts_metadata.len() == result.disk_count
                                 && online_disks.len() == result.disk_count
                             {
-                                #[cfg(test)]
-                                pause_read_repair(bucket, object, ReadRepairPausePhase::DeleteMarkerProof).await;
-                                // Reconnect publishes replacements under the registry's write lock.
-                                // Certify this observation against the live slots under the read lock.
-                                let registered = self.disks.read().await;
+                                let observed_marker_is_healthy = parts_metadata.iter().zip(&disks).zip(&online_disks).all(
+                                    |((metadata, observed), online)| {
+                                        matches!((observed, online), (Some(observed), Some(online)) if Arc::ptr_eq(observed, online))
+                                            && metadata.is_canonical_delete_marker()
+                                            && metadata.delete_marker_incarnation() == Some(incarnation)
+                                    },
+                                );
+                                let registered = if observed_marker_is_healthy {
+                                    #[cfg(test)]
+                                    pause_read_repair(bucket, object, ReadRepairPausePhase::DeleteMarkerProof).await;
+                                    // Reconnect publishes replacements under the registry's write lock.
+                                    // Keep the live-slot check and proof publication under the read lock.
+                                    Some(self.disks.read().await)
+                                } else {
+                                    None
+                                };
                                 if retirement.lifecycle_guard.is_lock_lost()
                                     || _read_repair_read_lock_guard
                                         .as_ref()
@@ -2065,17 +2076,10 @@ impl SetDisks {
                                 {
                                     return Err(DiskError::DiskOngoingReq);
                                 }
-                                if registered.len() == result.disk_count
-                                    && parts_metadata.iter().enumerate().all(|(slot, metadata)| {
-                                        let (Some(observed), Some(online), Some(current)) =
-                                            (&disks[slot], &online_disks[slot], &registered[slot])
-                                        else {
-                                            return false;
-                                        };
-                                        Arc::ptr_eq(observed, online)
-                                            && Arc::ptr_eq(observed, current)
-                                            && metadata.is_canonical_delete_marker()
-                                            && metadata.delete_marker_incarnation() == Some(incarnation)
+                                if let Some(registered) = registered
+                                    && registered.len() == result.disk_count
+                                    && disks.iter().zip(registered.iter()).all(|(observed, current)| {
+                                        matches!((observed, current), (Some(observed), Some(current)) if Arc::ptr_eq(observed, current))
                                     })
                                 {
                                     result.verified_delete_marker_incarnation = Some(*incarnation.as_bytes());
