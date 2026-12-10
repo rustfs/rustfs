@@ -1959,7 +1959,7 @@ impl ECStore {
         }
 
         let all_sets: Vec<&Arc<SetDisks>> = self.pools.iter().flat_map(|sets| sets.disk_set.iter()).collect();
-        const LIST_MERGED_MAX_CONCURRENT_SETS: usize = 16;
+        const LIST_MERGED_MAX_CONCURRENT_SETS: usize = 32;
         if all_sets.len() > 32 {
             // Large-cluster bounded-wave k-way merge (BUG-NEW-17):
             // Avoid opening 256 sets x 16 drives = 4,096 concurrent HTTP/1.1 walk_dir streams
@@ -2257,7 +2257,7 @@ impl ECStore {
         let all_sets: Vec<Arc<SetDisks>> = self.pools.iter().flat_map(|eset| eset.disk_set.iter().cloned()).collect();
         let walk_started = std::time::Instant::now();
 
-        const WALK_MERGED_MAX_CONCURRENT_SETS: usize = 16;
+        const WALK_MERGED_MAX_CONCURRENT_SETS: usize = 32;
         if all_sets.len() > 32 && bucket == RUSTFS_META_BUCKET && matches!(output, ListingMergeOutput::Entries(_)) {
             // Large-cluster bounded-wave k-way merge for metadata walks (BUG-NEW-32):
             // Avoid 256 serial `disk_info` rounds followed by 256 simultaneous
