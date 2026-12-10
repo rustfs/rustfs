@@ -1336,6 +1336,24 @@ fn decommission_capacity_blocked_error(message: impl Display) -> Error {
     }
 }
 
+/// Returns true when a durable decommission target mutation failed
+/// deterministically before entering `rename_data`, proving this attempt
+/// committed no bytes on the target pool so any pending intent freshly added
+/// by this call can be released instead of blocking all other objects on that
+/// target pool until routine restart.
+fn is_decommission_capacity_definite_no_commit_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::PreconditionFailed
+            | Error::DataMovementOverwriteErr(_, _, _)
+            | Error::BucketNotFound(_)
+            | Error::ObjectNotFound(_, _)
+            | Error::VersionNotFound(_, _, _)
+            | Error::FileNotFound
+            | Error::FileVersionNotFound
+    )
+}
+
 fn is_decommission_capacity_blocked_error(err: &Error) -> bool {
     if matches!(
         err,
@@ -14849,10 +14867,22 @@ impl ECStore {
             .await
     }
 
+    pub(crate) async fn reconcile_decommission_capacity_after_overwrite_resume(
+        &self,
+        owner: DecommissionCapacityOwner,
+        target_pool_index: usize,
+        expected_data_bytes: usize,
+        preexisting_or_superseded: bool,
+    ) -> Result<()> {
+        self.reconcile_equivalent_decommission_target(owner, target_pool_index, expected_data_bytes, preexisting_or_superseded)
+            .await
+    }
+
     pub(crate) async fn reconcile_decommission_capacity_for_preexisting_target(
         &self,
         owner: DecommissionCapacityOwner,
         target_pool_index: usize,
+        source: &ObjectInfo,
         target: &ObjectInfo,
     ) -> Result<()> {
         let expected_data_bytes = usize::try_from(target.size)
@@ -14861,7 +14891,7 @@ impl ECStore {
             owner,
             target_pool_index,
             expected_data_bytes,
-            data_movement::is_owned_data_movement_target(target),
+            data_movement::is_owned_data_movement_target(target) || data_movement::is_owned_data_movement_target(source),
         )
         .await
     }
@@ -15852,6 +15882,19 @@ impl ECStore {
                 mutation_id,
                 now,
             )?
+        } else if let Err(err) = &result
+            && pending_added > 0
+            && is_decommission_capacity_definite_no_commit_error(err)
+        {
+            resolve_decommission_target_pending(&mut snapshot, source_pool_index, target_pool_index, pending_added, mutation_id)?;
+            record_decommission_target_observation(
+                &mut snapshot,
+                source_pool_index,
+                target_pool_index,
+                observed_physical_bytes,
+                now,
+            )?;
+            true
         } else {
             record_decommission_target_observation(
                 &mut snapshot,
@@ -28875,6 +28918,295 @@ mod tests {
             "unexpected reconciliation error: {err}"
         );
         assert_eq!(leftover_intent_test_target(&store, 1).await, before);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn decommission_definite_pre_commit_rejection_releases_fresh_pending_intent() {
+        let (_temp_dirs, store, _other_store) = crate::services::rebalance::test_two_pool_stores(None).await;
+        start_leftover_intent_test_decommission(&store, Vec::new(), DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION).await;
+
+        for (label, err_factory) in [
+            ("PreconditionFailed", (|| Error::PreconditionFailed) as fn() -> Error),
+            ("DataMovementOverwriteErr", || {
+                Error::DataMovementOverwriteErr("bkt".to_string(), "obj".to_string(), String::new())
+            }),
+            ("BucketNotFound", || Error::BucketNotFound("bkt".to_string())),
+            ("ObjectNotFound", || Error::ObjectNotFound("bkt".to_string(), "obj".to_string())),
+        ] {
+            let rejected = uuid::Uuid::new_v4();
+            let rejected_owner = leftover_intent_test_owner(&store, rejected).await;
+            let err = store
+                .run_decommission_capacity_admitted_mutation_with_capacity_lease(1, Some(rejected_owner), Some(10), |_| async {
+                    Err::<(), Error>(err_factory())
+                })
+                .await
+                .expect_err("definite pre-commit rejection must propagate");
+            assert!(!is_decommission_capacity_blocked_error(&err), "{label}: unexpected error {err}");
+
+            let target = leftover_intent_test_target(&store, 1).await;
+            assert_eq!(
+                target.pending_physical_bytes, 0,
+                "{label}: fresh pending intent must be released after definite pre-commit rejection"
+            );
+            assert_eq!(
+                target.pending_mutation_id, None,
+                "{label}: pending mutation id must be cleared so subsequent mutations are not blocked"
+            );
+
+            // A different mutation targeting the same pool must proceed immediately
+            // without hitting `unresolved target capacity intent`.
+            let next = uuid::Uuid::new_v4();
+            let next_owner = leftover_intent_test_owner(&store, next).await;
+            store
+                .run_decommission_capacity_admitted_mutation_with_capacity_lease(1, Some(next_owner), Some(10), |_| async {
+                    Ok(())
+                })
+                .await
+                .unwrap_or_else(|e| panic!("{label}: subsequent mutation should not be blocked: {e}"));
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn decommission_ambiguous_error_and_prior_pending_intent_stay_retained() {
+        let (_temp_dirs, store, _other_store) = crate::services::rebalance::test_two_pool_stores(None).await;
+        start_leftover_intent_test_decommission(&store, Vec::new(), DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION).await;
+
+        // 1. An ambiguous error (e.g. ErasureWriteQuorum) must retain its pending intent.
+        let ambiguous = uuid::Uuid::new_v4();
+        let ambiguous_owner = leftover_intent_test_owner(&store, ambiguous).await;
+        let err = store
+            .run_decommission_capacity_admitted_mutation_with_capacity_lease(1, Some(ambiguous_owner), Some(16), |_| async {
+                Err::<(), Error>(Error::ErasureWriteQuorum)
+            })
+            .await
+            .expect_err("ambiguous error must propagate");
+        assert!(matches!(err, Error::ErasureWriteQuorum));
+        let target = leftover_intent_test_target(&store, 1).await;
+        assert_eq!(target.pending_mutation_id, Some(ambiguous));
+        assert_eq!(target.pending_physical_bytes, 16);
+
+        // 2. A retry of the SAME mutation whose prior intent already existed
+        // (`pending_added == 0`) must keep that prior intent even on PreconditionFailed
+        // so equivalent-target reconciliation can settle it into consumption.
+        let retry_err = store
+            .run_decommission_capacity_admitted_mutation_with_capacity_lease(1, Some(ambiguous_owner), Some(16), |_| async {
+                Err::<(), Error>(Error::PreconditionFailed)
+            })
+            .await
+            .expect_err("retry precondition error must propagate");
+        assert!(matches!(retry_err, Error::PreconditionFailed));
+        let target_after_retry = leftover_intent_test_target(&store, 1).await;
+        assert_eq!(
+            target_after_retry.pending_mutation_id,
+            Some(ambiguous),
+            "prior pending intent must not be cleared when pending_added == 0"
+        );
+        assert_eq!(target_after_retry.pending_physical_bytes, 16);
+
+        store
+            .reconcile_decommission_capacity_after_equivalent_target(ambiguous_owner, 1, 16)
+            .await
+            .expect("equivalent-target reconciliation must settle the retained prior intent");
+        let settled = leftover_intent_test_target(&store, 1).await;
+        assert_eq!(settled.pending_mutation_id, None);
+        assert_eq!(settled.pending_physical_bytes, 0);
+        assert_eq!(settled.consumed_physical_bytes, 16);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn decommission_reconciles_rebalanced_source_back_to_preexisting_origin_with_zero_consumed_capacity() {
+        use crate::object_api::PutObjReader;
+        use crate::storage_api_contracts::bucket::{BucketOperations as _, MakeBucketOptions};
+        use crate::storage_api_contracts::object::ObjectIO as _;
+
+        let (_temp_dirs, store, _other_store) =
+            crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+        let bucket = "bkt-general";
+        let dup_key = "iam-verify/post-upgrade-ep0.txt";
+        let other_key = "iam-verify/other-object.txt";
+
+        Box::pin(store.make_bucket(bucket, &MakeBucketOptions::default()))
+            .await
+            .expect("create bucket");
+        let incarnation = store.bucket_incarnation_id(bucket).await.expect("bucket incarnation");
+
+        // 1. Original client PUT lands on Pool 0 (no logical-body-revision-v1, no data-moved).
+        let origin = Box::pin(store.pools[0].put_object(
+            bucket,
+            dup_key,
+            &mut PutObjReader::from_vec(b"prod-rw-ok".to_vec()),
+            &ObjectOptions {
+                expected_bucket_incarnation_id: Some(incarnation),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("put original object on pool 0");
+        assert!(!data_movement::is_owned_data_movement_target(&origin));
+
+        // 2. Simulate rebalance copying Pool 0 -> Pool 1 while source cleanup on Pool 0
+        // was interrupted/deferred, leaving BOTH Pool 0 (origin) and Pool 1 (data-moved
+        // with logical-body-revision-v1 = origin.data_dir) present.
+        {
+            let mut rebalance_meta = store.rebalance_meta.write().await;
+            let mut meta = RebalanceMeta::new();
+            let mut p0_stat = crate::services::rebalance::RebalanceStats {
+                participating: true,
+                ..Default::default()
+            };
+            p0_stat.info.status = crate::services::rebalance::RebalStatus::Started;
+            let p1_stat = crate::services::rebalance::RebalanceStats::default();
+            meta.pool_stats = vec![p0_stat, p1_stat];
+            *rebalance_meta = Some(meta);
+        }
+        let rebalance_reader = store.pools[0]
+            .get_object_reader(
+                bucket,
+                dup_key,
+                None,
+                HeaderMap::new(),
+                &ObjectOptions {
+                    version_id: Some(data_movement::data_movement_exact_version_id(origin.version_id)),
+                    no_lock: true,
+                    data_movement: true,
+                    raw_data_movement_read: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("read origin from pool 0");
+        let rebalanced = data_movement::migrate_object(
+            Arc::clone(&store),
+            0,
+            bucket.to_string(),
+            rebalance_reader,
+            Some(incarnation),
+            "rebalance_object",
+        )
+        .await
+        .expect("rebalance copy to pool 1");
+        assert_eq!(rebalanced, data_movement::DataMovementCopy::Committed);
+        *store.rebalance_meta.write().await = None;
+
+        // Also seed a second object exclusively on Pool 1 to verify no pending intent blocks it.
+        Box::pin(store.pools[1].put_object(
+            bucket,
+            other_key,
+            &mut PutObjReader::from_vec(b"second-obj".to_vec()),
+            &ObjectOptions {
+                expected_bucket_incarnation_id: Some(incarnation),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("put second object on pool 1");
+
+        // 3. Activate Pool 1 decommission targeting Pool 0 with 0 consumed bytes so far.
+        let layout = DecommissionErasureLayout { data: 1, parity: 0 };
+        set_decommission_capacity_info_overrides_for_test(
+            store.id,
+            vec![vec![
+                DecommissionPoolCapacityInfo::for_test(0, layout, 1 << 30, 1 << 30, 0),
+                DecommissionPoolCapacityInfo::for_test(1, layout, 0, 64 << 20, 64 << 20),
+            ]],
+        );
+        store
+            .save_current_pool_meta_for_decommission_start(&[1], Vec::new())
+            .await
+            .expect("activate pool 1 decommission");
+        let owner = {
+            let pool_meta = store.pool_meta.read().await;
+            let res = pool_meta.pools[1]
+                .decommission
+                .as_ref()
+                .and_then(|info| info.capacity_reservation.as_ref())
+                .expect("pool 1 capacity reservation");
+            DecommissionCapacityOwner {
+                source_pool_index: 1,
+                operation_id: res.operation_id,
+                generation: res.generation,
+                owner_nonce: res.owner_nonce,
+                mutation_id: None,
+            }
+        };
+
+        // 4. Decommission Pool 1 -> Pool 0 for the duplicated object must reconcile cleanly
+        // against Pool 0's preexisting original copy with zero PreconditionFailed and zero
+        // leftover pending capacity intent.
+        let dup_reader = store.pools[1]
+            .get_object_reader(
+                bucket,
+                dup_key,
+                None,
+                HeaderMap::new(),
+                &ObjectOptions {
+                    version_id: Some(data_movement::data_movement_exact_version_id(origin.version_id)),
+                    no_lock: true,
+                    data_movement: true,
+                    raw_data_movement_read: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("read rebalanced copy from pool 1");
+        let copy = data_movement::migrate_decommission_object(
+            Arc::clone(&store),
+            1,
+            bucket.to_string(),
+            dup_reader,
+            Some(incarnation),
+            "decommission_object",
+            Some(owner),
+        )
+        .await
+        .expect("decommission must reconcile rebalanced copy against preexisting pool 0 origin");
+        assert_eq!(copy, data_movement::DataMovementCopy::Committed);
+
+        let target_after_dup = {
+            let pool_meta = store.pool_meta.read().await;
+            pool_meta.pools[1]
+                .decommission
+                .as_ref()
+                .and_then(|info| info.capacity_reservation.as_ref())
+                .and_then(|res| res.targets.iter().find(|t| t.pool_index == 0))
+                .cloned()
+                .expect("pool 0 target allocation")
+        };
+        assert_eq!(target_after_dup.pending_physical_bytes, 0);
+        assert_eq!(target_after_dup.pending_mutation_id, None);
+
+        // 5. The second object on Pool 1 must migrate cleanly to Pool 0 immediately after.
+        let other_reader = store.pools[1]
+            .get_object_reader(
+                bucket,
+                other_key,
+                None,
+                HeaderMap::new(),
+                &ObjectOptions {
+                    version_id: Some(data_movement::data_movement_exact_version_id(None)),
+                    no_lock: true,
+                    data_movement: true,
+                    raw_data_movement_read: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("read second object from pool 1");
+        let other_copy = data_movement::migrate_decommission_object(
+            Arc::clone(&store),
+            1,
+            bucket.to_string(),
+            other_reader,
+            Some(incarnation),
+            "decommission_object",
+            Some(owner),
+        )
+        .await
+        .expect("second object must migrate cleanly without unresolved capacity intent");
+        assert_eq!(other_copy, data_movement::DataMovementCopy::Committed);
     }
 
     fn pool_meta_replica_test_meta(cmd_line: &str) -> PoolMeta {
