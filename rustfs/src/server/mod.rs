@@ -143,7 +143,6 @@ pub(crate) fn strip_valid_port_suffix(host: &str) -> &str {
 #[derive(Debug, Clone)]
 pub(crate) struct Http12ShutdownOutcome {
     deadline_missed: bool,
-    forced: bool,
     children_joined: bool,
     first_child_error: Option<std::sync::Arc<tokio::task::JoinError>>,
     child_failures: u64,
@@ -171,9 +170,8 @@ impl Http12ShutdownOutcome {
     }
 
     pub(crate) fn allows_marker_clear(&self) -> bool {
-        // Even after the cancelled futures have joined, conservatively audit any
-        // work interrupted by forced transport shutdown on the next startup.
-        !self.forced && self.verified_scope_complete()
+        // Late joins can complete teardown, but the next startup must still audit it.
+        !self.deadline_missed && self.verified_scope_complete()
     }
 
     fn tls_reload_error(&self) -> Option<&std::sync::Arc<tokio::task::JoinError>> {

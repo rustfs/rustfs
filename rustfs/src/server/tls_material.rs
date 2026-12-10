@@ -1586,6 +1586,8 @@ mod tests {
                     release_at_deadline,
                     "only a captured TLS join may certify retirement"
                 );
+                assert_eq!(outcome.failed(), !release_at_deadline, "a completed late join permits exit");
+                assert!(!outcome.allows_marker_clear(), "late TLS retirement requires a startup audit");
             },
         )
         .await;

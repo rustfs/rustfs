@@ -1166,7 +1166,6 @@ async fn retire_http12_children(
     );
     Http12ShutdownOutcome {
         deadline_missed,
-        forced,
         children_joined,
         first_child_error,
         child_failures,
