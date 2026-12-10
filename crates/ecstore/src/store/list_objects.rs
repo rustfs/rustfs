@@ -2073,7 +2073,7 @@ impl ECStore {
             let mut final_inputs = Vec::with_capacity(wave_buffers.len());
             let mut final_completions = Vec::with_capacity(wave_buffers.len());
             let mut feeders = Vec::with_capacity(wave_buffers.len());
-            for (entries, outcome) in wave_buffers.into_iter().zip(wave_outcomes.into_iter()) {
+            for (entries, outcome) in wave_buffers.into_iter().zip(wave_outcomes) {
                 let (tx, rcv) = list_merged_entry_channel();
                 let (comp_tx, comp_rx) = oneshot::channel();
                 final_inputs.push(rcv);
@@ -2435,7 +2435,8 @@ impl ECStore {
 
         // Gather online disks with bounded concurrency across sets instead of
         // probing all sets serially one by one.
-        let mut disk_infos_by_set: Vec<(usize, Arc<SetDisks>, Vec<DiskStore>, Vec<DiskInfo>)> =
+        type SetOnlineDisksEntry = (usize, Arc<SetDisks>, Vec<DiskStore>, Vec<DiskInfo>);
+        let mut disk_infos_by_set: Vec<SetOnlineDisksEntry> =
             if all_sets.len() > 16 && matches!(output, ListingMergeOutput::Entries(_)) {
                 use futures::StreamExt as _;
                 futures::stream::iter(all_sets.into_iter().enumerate().map(|(idx, set)| async move {
