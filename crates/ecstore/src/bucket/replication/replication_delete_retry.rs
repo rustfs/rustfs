@@ -15,33 +15,36 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt};
 use super::replication_config_store::ReplicationConfigStore;
-use super::replication_error_boundary::{Error, Result};
+use super::replication_error_boundary::{Error, Result, is_err_strict_volume_not_found};
 use super::replication_filemeta_boundary::{
-    MrfOpKind, MrfReplicateEntry, REPLICATE_HEAL_DELETE, REPLICATE_INCOMING_DELETE, ReplicateDecision, ReplicationStatusType,
-    ReplicationType, ReplicationWorkerOperation, VersionPurgeStatusType, replicate_decision_for_admitted_targets,
+    REPLICATE_HEAL_DELETE, REPLICATE_INCOMING_DELETE, ReplicateDecision, ReplicationStatusType, ReplicationType,
+    ReplicationWorkerOperation, VersionPurgeStatusType, replicate_decision_for_admitted_targets,
 };
 use super::replication_lock_boundary::ReplicationLockTiming;
 use super::replication_logging::{LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REPLICATION};
+use super::replication_metadata_boundary::{
+    BucketMetadata, ReplicationMetadataStore, capture_commit_metadata_snapshot_for_options_in,
+    get_cached_bucket_incarnation_id_in, load_bucket_metadata_parse_with_presence,
+};
 use super::replication_object_decision_boundary::{delete_replication_creates_marker, is_version_delete_replication};
 use super::replication_queue_boundary::DeletedObjectReplicationInfo;
+use super::replication_resync_boundary::{DeleteRetryRecord, DeleteRetryTarget, map_replication_error};
 use super::replication_resyncer::{DeleteReplicationAttempt, replicate_delete_retry_attempt};
 use super::replication_storage_boundary::{
-    HTTPPreconditions, ListOperations, ObjectInfo, ObjectOptions, ReplicationDeletedObject, ReplicationStorage,
-    StorageNamespaceLocking, WriteCompletion,
+    BucketIncarnationFenceGuard, ListOperations, ObjectInfo, ObjectOptions, ReplicationDeletedObject, ReplicationObjectStore,
+    ReplicationStorage, StorageNamespaceLocking,
 };
-use super::replication_target_boundary::{ReplicationTargetStore, TargetClient, VersionIdentityCapability};
-use crate::bucket::metadata::{BucketMetadata, load_bucket_metadata_parse_with_presence};
-use crate::bucket::metadata_sys::capture_commit_metadata_snapshot_for_options_in;
-use crate::bucket::{remote_s3_client::RemoteS3EndpointSpec, target::BucketTarget};
-use crate::error::is_err_strict_volume_not_found;
-use crate::store::{BucketIncarnationFenceGuard, ECStore};
+#[cfg(test)]
+use super::replication_target_boundary::BucketTarget;
+use super::replication_target_boundary::{
+    ReplicationTargetStore, VersionIdentityCapability, configured_delete_retry_target, delete_retry_target_matches,
+};
 use rustfs_lifecycle::VersionPurgeStatusType as LifecycleVersionPurgeStatus;
 use rustfs_lock::{NamespaceLockGuard, distributed_lock::LockLostSignal};
 use rustfs_utils::{crypto::hex, path};
@@ -55,148 +58,39 @@ const EVENT_REPLICATION_DELETE_RETRY_PENDING: &str = "replication_delete_retry_p
 const REPLAY_PAGE_SIZE: i32 = 100;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DeleteRetryTarget {
-    fingerprint: [u8; 32],
-    adopts_source_version: bool,
+fn retry_record_path(record: &DeleteRetryRecord) -> Result<String> {
+    let id = record.validated_version().map_err(map_replication_error)?;
+    let mtime = record.entry.delete_marker_mtime.ok_or(Error::CorruptedFormat)?;
+    let create_marker = record.entry.delete_marker && record.entry.version_id.is_none();
+    Ok(record_path(
+        record.incarnation,
+        &record.entry.bucket,
+        &record.entry.object,
+        id,
+        mtime,
+        create_marker,
+    ))
 }
 
-impl DeleteRetryTarget {
-    fn observe(target: &TargetClient) -> Self {
-        Self {
-            fingerprint: Self::fingerprint(&target.endpoint, &target.bucket, &target.site_peer_deployment_id, target.secure),
-            adopts_source_version: target.version_identity_capability() == VersionIdentityCapability::Adopts
-                || target.is_site_replication_peer(),
-        }
-    }
-
-    fn from_config(target: &BucketTarget) -> Self {
-        Self {
-            fingerprint: Self::fingerprint(
-                &RemoteS3EndpointSpec::from(target).endpoint_url(),
-                &target.target_bucket,
-                target.deployment_id.trim(),
-                target.secure,
-            ),
-            adopts_source_version: !target.deployment_id.trim().is_empty(),
-        }
-    }
-
-    fn matches_config(&self, target: &Self) -> bool {
-        self.fingerprint == target.fingerprint
-    }
-
-    pub(crate) fn matches(&self, target: &TargetClient) -> bool {
-        self.fingerprint == Self::fingerprint(&target.endpoint, &target.bucket, &target.site_peer_deployment_id, target.secure)
-    }
-
-    pub(crate) fn adopts_source_version(&self) -> bool {
-        self.adopts_source_version
-    }
-
-    fn fingerprint(endpoint: &str, bucket: &str, deployment: &str, secure: bool) -> [u8; 32] {
-        let mut digest = Sha256::new();
-        digest.update([u8::from(secure)]);
-        for part in [endpoint, bucket, deployment] {
-            digest.update(part.as_bytes());
-            // Endpoints, S3 names, and deployment IDs cannot contain NUL.
-            digest.update([0]);
-        }
-        digest.finalize().into()
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct DeleteRetryRecord {
-    incarnation: Uuid,
-    entry: MrfReplicateEntry,
-    targets: BTreeMap<String, DeleteRetryTarget>,
-}
-
-impl DeleteRetryRecord {
-    fn new(delete: &DeletedObjectReplicationInfo, targets: BTreeMap<String, DeleteRetryTarget>) -> Option<Self> {
-        let incarnation = delete.notification_bucket_incarnation.filter(|id| !id.is_nil())?;
-        let mut entry = delete.to_mrf_entry();
-        // The advisory MRF fields on their own cannot distinguish a marker
-        // creation from the existing delayed marker-purge journal. Records
-        // here correspond only to admitted source operations with a version
-        // and original timestamp that can be corroborated in live metadata.
-        if entry.force_delete || entry.delete_marker_mtime.is_none() || targets.is_empty() {
-            return None;
-        }
-        entry.target_arns = targets.keys().cloned().collect();
-        let record = Self {
-            incarnation,
-            entry,
-            targets,
-        };
-        record.validated_version().ok()?;
-        Some(record)
-    }
-
-    fn path(&self) -> Result<String> {
-        let id = self.validated_version()?;
-        let mtime = self.entry.delete_marker_mtime.ok_or(Error::CorruptedFormat)?;
-        let create_marker = self.entry.delete_marker && self.entry.version_id.is_none();
-        Ok(record_path(
-            self.incarnation,
-            &self.entry.bucket,
-            &self.entry.object,
-            id,
-            mtime,
-            create_marker,
-        ))
-    }
-
-    fn validated_version(&self) -> Result<Uuid> {
-        let version = self.entry.version_id.or(self.entry.delete_marker_version_id);
-        let invalid_version = self.entry.version_id.is_some()
-            && self.entry.delete_marker_version_id.is_some()
-            && self.entry.version_id != self.entry.delete_marker_version_id;
-        if self.incarnation.is_nil()
-            || self.entry.op != MrfOpKind::Delete
-            || self.entry.force_delete
-            || self.entry.force_delete_id.is_some()
-            || self.targets.is_empty()
-            || !self.entry.target_arns.iter().eq(self.targets.keys())
-            || invalid_version
-        {
-            return Err(Error::CorruptedFormat);
-        }
-        // A null version can be replaced under the same remote id. Scoped
-        // replay requires a unique, immutable version address.
-        version.filter(|version| !version.is_nil()).ok_or(Error::CorruptedFormat)
-    }
-
-    fn source_time(&self) -> Result<OffsetDateTime> {
-        self.entry
-            .delete_marker_mtime
-            .and_then(|nanos| OffsetDateTime::from_unix_timestamp_nanos(nanos.into()).ok())
-            .ok_or(Error::CorruptedFormat)
-    }
-
-    fn reconstruct(&self, source: &ObjectInfo) -> DeletedObjectReplicationInfo {
-        // The authoritative source supplies completed target states and
-        // current marker/version mappings, which may have advanced after
-        // the first failure. Do not write an older saved copy back.
-        DeletedObjectReplicationInfo {
-            notification_bucket_incarnation: Some(self.incarnation),
-            delete_object: ReplicationDeletedObject {
-                object_name: self.entry.object.clone(),
-                version_id: self.entry.version_id,
-                delete_marker_version_id: self.entry.delete_marker_version_id,
-                delete_marker: self.entry.delete_marker,
-                delete_marker_mtime: source.mod_time,
-                replication_state: Some(source.replication_state()),
-                ..Default::default()
-            },
-            bucket: self.entry.bucket.clone(),
-            op_type: ReplicationType::Heal,
-            event_type: REPLICATE_HEAL_DELETE.to_string(),
+fn reconstruct(record: &DeleteRetryRecord, source: &ObjectInfo) -> DeletedObjectReplicationInfo {
+    // The authoritative source supplies completed target states and
+    // current marker/version mappings, which may have advanced after
+    // the first failure. Do not write an older saved copy back.
+    DeletedObjectReplicationInfo {
+        notification_bucket_incarnation: Some(record.incarnation),
+        delete_object: ReplicationDeletedObject {
+            object_name: record.entry.object.clone(),
+            version_id: record.entry.version_id,
+            delete_marker_version_id: record.entry.delete_marker_version_id,
+            delete_marker: record.entry.delete_marker,
+            delete_marker_mtime: source.mod_time,
+            replication_state: Some(source.replication_state()),
             ..Default::default()
-        }
+        },
+        bucket: record.entry.bucket.clone(),
+        op_type: ReplicationType::Heal,
+        event_type: REPLICATE_HEAL_DELETE.to_string(),
+        ..Default::default()
     }
 }
 
@@ -213,24 +107,9 @@ fn record_path(incarnation: Uuid, bucket: &str, object: &str, version: Uuid, nan
 }
 
 async fn persist<S: ReplicationStorage>(storage: &Arc<S>, record: &DeleteRetryRecord) -> Result<()> {
-    let file = record.path()?;
-    let bytes = rmp_serde::to_vec_named(record).map_err(Error::other)?;
-    match crate::config::com::save_config_with_opts_quiet(
-        storage.clone(),
-        &file,
-        bytes,
-        &ObjectOptions {
-            http_preconditions: Some(HTTPPreconditions {
-                if_none_match: Some("*".to_string()),
-                ..Default::default()
-            }),
-            max_parity: true,
-            write_completion: WriteCompletion::TailDrained,
-            ..Default::default()
-        },
-    )
-    .await
-    {
+    let file = retry_record_path(record)?;
+    let bytes = record.encode().map_err(map_replication_error)?;
+    match ReplicationConfigStore::create_if_absent_tail_drained(storage.clone(), &file, bytes).await {
         // The record is immutable. A retry of the same admission must not
         // rebind the original ARN to a destination an operator configured later.
         Err(Error::PreconditionFailed) => read_record(storage, &file).await.map(|_| ()),
@@ -240,8 +119,8 @@ async fn persist<S: ReplicationStorage>(storage: &Arc<S>, record: &DeleteRetryRe
 
 async fn read_record<S: ReplicationStorage>(storage: &Arc<S>, file: &str) -> Result<DeleteRetryRecord> {
     let data = ReplicationConfigStore::read_limited(storage.clone(), file, MAX_RECORD_BYTES).await?;
-    let record: DeleteRetryRecord = rmp_serde::from_slice(&data).map_err(|_| Error::CorruptedFormat)?;
-    if record.path()? != file {
+    let record = DeleteRetryRecord::decode(&data).map_err(map_replication_error)?;
+    if retry_record_path(&record)? != file {
         return Err(Error::CorruptedFormat);
     }
     Ok(record)
@@ -273,7 +152,7 @@ pub(crate) async fn owns<S: ReplicationStorage>(storage: &Arc<S>, delete: &Delet
     };
     let incarnation = match delete.notification_bucket_incarnation {
         Some(id) => id,
-        None => crate::bucket::metadata_sys::get_cached_bucket_incarnation_id_in(&store.ctx, &delete.bucket).await?,
+        None => get_cached_bucket_incarnation_id_in(&store.ctx, &delete.bucket).await?,
     };
     if incarnation.is_nil() {
         return Ok(false);
@@ -341,8 +220,8 @@ impl DeleteRetryFence {
 }
 
 fn current_source<'a>(record: &DeleteRetryRecord, history: &'a [ObjectInfo]) -> Result<Option<&'a ObjectInfo>> {
-    let version = record.validated_version()?;
-    let mtime = record.source_time()?;
+    let version = record.validated_version().map_err(map_replication_error)?;
+    let mtime = record.source_time().map_err(map_replication_error)?;
     let Some(info) = history.iter().find(|info| info.version_id == Some(version)) else {
         return Ok(None);
     };
@@ -395,7 +274,7 @@ fn stored_target(metadata: &BucketMetadata, arn: &str) -> Option<DeleteRetryTarg
         .targets
         .iter()
         .find(|target| target.arn == arn)
-        .map(DeleteRetryTarget::from_config)
+        .map(configured_delete_retry_target)
 }
 
 fn validate_metadata(metadata: &BucketMetadata, present: bool, incarnation: Uuid) -> Result<()> {
@@ -466,18 +345,22 @@ pub(crate) async fn admit<S: ReplicationStorage>(storage: &Arc<S>, delete: &Dele
             }
         }
         if let Some(client) = ReplicationTargetStore::remote_target_client(&delete.bucket, &arn).await
-            && target.matches(&client)
+            && delete_retry_target_matches(&target, &client)
         {
             // Targets that allocate their own marker ID retain the ordinary
             // creation and purge path and its recorded destination mapping.
             if marker_purge.is_some() && client.version_identity_capability().version_addressing_unreliable() {
                 return Ok(false);
             }
-            target.adopts_source_version |= DeleteRetryTarget::observe(&client).adopts_source_version;
+            target.adopts_source_version |=
+                client.version_identity_capability() == VersionIdentityCapability::Adopts || client.is_site_replication_peer();
         }
         targets.insert(arn, target);
     }
-    let Some(record) = DeleteRetryRecord::new(delete, targets) else {
+    // The advisory MRF fields on their own cannot distinguish a marker
+    // creation from the existing delayed marker-purge journal. These records
+    // are admitted source operations corroborated by live metadata.
+    let Some(record) = DeleteRetryRecord::from_admission(incarnation, delete.to_mrf_entry(), targets) else {
         return Ok(false);
     };
     persist(storage, &record).await?;
@@ -487,11 +370,11 @@ pub(crate) async fn admit<S: ReplicationStorage>(storage: &Arc<S>, delete: &Dele
 /// `true` means this retry is terminal for the recorded identity. If the
 /// source disappeared or now belongs to a newer bucket generation, there is
 /// no ordinary delete to replay. Special marker purges keep their own journal.
-async fn replay_one(record: &DeleteRetryRecord, store: Arc<ECStore>) -> Result<bool> {
+async fn replay_one(record: &DeleteRetryRecord, store: Arc<ReplicationObjectStore>) -> Result<bool> {
     if store.ctx.lock_manager().is_disabled() {
         return Err(Error::PreconditionFailed);
     }
-    let version = record.validated_version()?;
+    let version = record.validated_version().map_err(map_replication_error)?;
     // The normal worker already takes the replication lock before source
     // writeback. Keep that direction, then acquire lifecycle, metadata and
     // exact object namespace in the same order as S3 storage mutations.
@@ -536,7 +419,7 @@ async fn replay_one(record: &DeleteRetryRecord, store: Arc<ECStore>) -> Result<b
     let Some(source) = current_source(record, &history)? else {
         return Ok(true);
     };
-    let delete = record.reconstruct(source);
+    let delete = reconstruct(record, source);
     let configured = configured_target_arns(&metadata);
     let mut targets = BTreeMap::new();
     let mut conflicted = false;
@@ -550,7 +433,7 @@ async fn replay_one(record: &DeleteRetryRecord, store: Arc<ECStore>) -> Result<b
             }
             continue;
         }
-        if stored_target(&metadata, arn).is_none_or(|current| !target.matches_config(&current)) {
+        if stored_target(&metadata, arn).is_none_or(|current| target.fingerprint != current.fingerprint) {
             conflicted = true;
             continue;
         }
@@ -596,7 +479,7 @@ pub(crate) async fn replay(recovery: &NamespaceLockGuard) -> Result<bool> {
         let page = store
             .clone()
             .list_objects_v2(
-                crate::disk::RUSTFS_META_BUCKET,
+                ReplicationMetadataStore::rustfs_meta_bucket(),
                 RETRY_PREFIX,
                 marker,
                 None,
@@ -633,7 +516,7 @@ pub(crate) async fn replay(recovery: &NamespaceLockGuard) -> Result<bool> {
     }
 }
 
-async fn replay_record(store: &Arc<ECStore>, file: &str, recovery: &NamespaceLockGuard) -> Result<bool> {
+async fn replay_record(store: &Arc<ReplicationObjectStore>, file: &str, recovery: &NamespaceLockGuard) -> Result<bool> {
     let record = match read_record(store, file).await {
         Ok(record) => record,
         Err(Error::ConfigNotFound) => return Ok(true),
@@ -642,7 +525,7 @@ async fn replay_record(store: &Arc<ECStore>, file: &str, recovery: &NamespaceLoc
     if replay_one(&record, store.clone()).await? && !recovery.is_lock_lost() {
         // The immutable path includes the source incarnation, version, action
         // and timestamp. Admission cannot replace it with a different delete.
-        match crate::config::com::delete_config(store.clone(), file).await {
+        match ReplicationConfigStore::delete(store.clone(), file).await {
             Ok(()) | Err(Error::ConfigNotFound) => return Ok(true),
             Err(error) => return Err(error),
         }
@@ -668,11 +551,12 @@ mod tests {
             bucket: "source".to_owned(),
             ..Default::default()
         };
-        DeleteRetryRecord::new(
-            &delete,
+        DeleteRetryRecord::from_admission(
+            incarnation,
+            delete.to_mrf_entry(),
             BTreeMap::from([(
                 "arn:replication:target".to_owned(),
-                DeleteRetryTarget::from_config(&BucketTarget {
+                configured_delete_retry_target(&BucketTarget {
                     endpoint: "https://target.example".to_owned(),
                     target_bucket: "target".to_owned(),
                     secure: true,
@@ -687,19 +571,18 @@ mod tests {
     fn delete_retry_path_preserves_bucket_incarnation_and_operation() {
         let incarnation = Uuid::from_u128(1);
         let version = Uuid::from_u128(2);
-        let marker = record(incarnation, version, true).path().expect("marker retry path");
-        assert_ne!(marker, record(incarnation, version, false).path().expect("version purge path"));
+        let marker = retry_record_path(&record(incarnation, version, true)).expect("marker retry path");
         assert_ne!(
             marker,
-            record(Uuid::from_u128(3), version, true)
-                .path()
-                .expect("recreated bucket path")
+            retry_record_path(&record(incarnation, version, false)).expect("version purge path")
         );
         assert_ne!(
             marker,
-            record(incarnation, Uuid::from_u128(3), true)
-                .path()
-                .expect("other marker path")
+            retry_record_path(&record(Uuid::from_u128(3), version, true)).expect("recreated bucket path")
+        );
+        assert_ne!(
+            marker,
+            retry_record_path(&record(incarnation, Uuid::from_u128(3), true)).expect("other marker path")
         );
     }
 
@@ -717,12 +600,12 @@ mod tests {
         source.mod_time = Some(OffsetDateTime::UNIX_EPOCH);
         assert!(current_source(&purge, &[source]).expect("exact tombstone").is_some());
         let original = &purge.targets["arn:replication:target"];
-        let redirected = DeleteRetryTarget::from_config(&BucketTarget {
+        let redirected = configured_delete_retry_target(&BucketTarget {
             endpoint: "https://other.example".to_owned(),
             target_bucket: "target".to_owned(),
             secure: true,
             ..Default::default()
         });
-        assert!(!original.matches_config(&redirected));
+        assert_ne!(original.fingerprint, redirected.fingerprint);
     }
 }
