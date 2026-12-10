@@ -621,7 +621,7 @@ jobs:
             registration_enforces_build_profile_credential_lifetime \
             rotation_waits_for_threshold_and_stops_on_revocation
 
-      # The guard in rustfs/src/connect/registration.rs is cfg(not(debug_assertions)),
+      # The guard in crates/connect/src/registration.rs is cfg(not(debug_assertions)),
       # and it must be tripped by a profile that turns debug assertions off for
       # the whole graph. Handing `-C debug-assertions=off` to the rustfs lib alone
       # through `cargo rustc` leaves its dependencies on the dev-profile cfg, so

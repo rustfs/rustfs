@@ -42,18 +42,23 @@
 //!    [`DirMutationTicket`] for the paths it touches: namespace mutation
 //!    leases take one for their paths, and each primitive that creates,
 //!    removes or renames an entry takes one for both ends through
-//!    [`with_namespace_change`], with or without a lease or owner. A ticket
-//!    bumps a generation for each path and all its ancestors below the disk
-//!    root, before and after the mutation, and keeps an in-flight count while
-//!    it runs, so a rename or removal invalidates the directory it leaves as
-//!    well as the one it enters. An entry is installed only if no ticket
+//!    [`with_namespace_change`], with or without a lease or owner, and a
+//!    file writer holds one for its file from the open until its last write
+//!    returns. A ticket bumps a generation for each path and all its
+//!    ancestors below the disk root, before and after the mutation, and keeps
+//!    an in-flight count while it runs, so a rename or removal invalidates
+//!    the directory it leaves as well as the one it enters. An entry is
+//!    installed only if no ticket
 //!    started or was in flight on its directory while it was read, and served
 //!    only while the generation is unchanged and nothing is in flight. The
 //!    stamp alone is not enough: a change in the same timestamp tick as the
 //!    last one, or after the wall clock stepped back (NTP, VM resume), can
 //!    leave the device, inode, mtime and ctime identical.
 //!
-//! Entries also expire after a TTL and each cache is bounded in bytes.
+//! Entries also expire after a TTL and each cache is bounded in bytes. Both
+//! caches run only on Linux, and only on filesystems known to be local (see
+//! `LOCAL_FILESYSTEMS`): elsewhere every listing reads the directory and
+//! `xl.meta`.
 
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
@@ -112,7 +117,7 @@ pub(crate) fn enabled() -> bool {
     if BYPASS.with(std::cell::Cell::get) {
         return false;
     }
-    config().enabled
+    cfg!(target_os = "linux") && config().enabled
 }
 
 /// Whether listings may serve object metadata from memory. Read it where the
@@ -122,7 +127,7 @@ pub(crate) fn objects_enabled() -> bool {
     if BYPASS.with(std::cell::Cell::get) {
         return false;
     }
-    config().objects_enabled
+    cfg!(target_os = "linux") && config().objects_enabled
 }
 
 #[cfg(test)]
@@ -259,6 +264,17 @@ pub(crate) fn observe(slot: usize) -> (u64, u64) {
     (generation, in_flight)
 }
 
+/// Generation slots of `path` and of each of its ancestors below the disk
+/// root, with their current generations; `None` outside a registered root.
+/// The disk root itself is left out: every mutation on the disk bumps it.
+#[cfg(target_os = "linux")]
+pub(crate) fn path_generations(path: &Path) -> Option<Vec<(usize, u64)>> {
+    let mut slots = Vec::new();
+    ancestor_slots(path, &mut slots);
+    let (_root, below_root) = slots.split_first()?;
+    Some(below_root.iter().map(|&slot| (slot, observe(slot).0)).collect())
+}
+
 /// Marks a namespace mutation of some paths, from creation until drop. Hold
 /// it for as long as the mutating system calls can still run, including after
 /// the async caller is cancelled.
@@ -304,6 +320,99 @@ pub(crate) fn with_namespace_change<'a, T>(paths: impl IntoIterator<Item = &'a P
 }
 
 // ---------------------------------------------------------------------------
+// Filesystems
+// ---------------------------------------------------------------------------
+
+/// Filesystems whose stamps the caches trust, by `statfs` magic number
+/// (include/uapi/linux/magic.h; ZFS from OpenZFS). On each of them the
+/// kernel that serves RustFS is the only one that changes the files and
+/// sets their times, from the clock the racy margin is measured against.
+/// Anything else is left out, known or not: network and cluster filesystems
+/// (NFS, SMB, Ceph, Lustre, GPFS, BeeGFS, ...), whose times come from other
+/// clocks and whose same-tick changes show only in a change attribute that
+/// `statx` does not report; FUSE, whose attributes are whatever the daemon
+/// returns, cached for a timeout; and overlayfs, whose `statfs` does not
+/// tell which filesystems lie under it (an upper layer can be FUSE, e.g.
+/// virtiofs, and a lower one NFS).
+#[cfg(target_os = "linux")]
+const LOCAL_FILESYSTEMS: [u64; 7] = [
+    0xEF53,      // ext2, ext3, ext4
+    0x5846_5342, // XFS
+    0x9123_683E, // Btrfs
+    0x2FC1_2FC1, // ZFS
+    0x0102_1994, // tmpfs
+    0xF2F5_2010, // F2FS
+    0xCA45_1A4E, // bcachefs
+];
+
+/// Whether stamps taken through `dir`, an open directory at `path`, can be
+/// trusted (see `LOCAL_FILESYSTEMS`).
+#[cfg(target_os = "linux")]
+pub(crate) fn stamps_trusted_on(dir: &std::fs::File, path: &Path) -> bool {
+    local_filesystem(path, || rustix::fs::fstatfs(dir))
+}
+
+/// Whether stamps of the directory at `path` can be trusted.
+#[cfg(target_os = "linux")]
+fn stamps_trusted_at(path: &Path) -> bool {
+    local_filesystem(path, || rustix::fs::statfs(path))
+}
+
+#[cfg(target_os = "linux")]
+fn local_filesystem(_path: &Path, statfs: impl FnOnce() -> rustix::io::Result<rustix::fs::StatFs>) -> bool {
+    #[cfg(test)]
+    if let Some(f_type) = reported_filesystem_type(_path) {
+        return LOCAL_FILESYSTEMS.contains(&f_type);
+    }
+    // `f_type` is signed on some targets; magic numbers are 32 bits.
+    statfs().is_ok_and(|stat| LOCAL_FILESYSTEMS.contains(&((stat.f_type as u64) & 0xFFFF_FFFF)))
+}
+
+/// `statfs` magic numbers that tests report instead of the real one, by
+/// disk root identity.
+#[cfg(all(test, target_os = "linux"))]
+static REPORTED_FILESYSTEM_TYPES: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+
+#[cfg(all(test, target_os = "linux"))]
+fn reported_filesystem_type(path: &Path) -> Option<u64> {
+    let (root, _) = split_root(path)?;
+    REPORTED_FILESYSTEM_TYPES
+        .lock()
+        .iter()
+        .find(|(reported, _)| *reported == root)
+        .map(|(_, f_type)| *f_type)
+}
+
+/// Makes `statfs` report `f_type` for every path below the registered disk
+/// root `root` until dropped.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct ReportedFilesystemType(u32);
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn report_filesystem_type(root: &Path, f_type: u64) -> ReportedFilesystemType {
+    let (id, _) = split_root(root).expect("a registered disk root");
+    let mut reported = REPORTED_FILESYSTEM_TYPES.lock();
+    reported.retain(|(root, _)| *root != id);
+    reported.push((id, f_type));
+    ReportedFilesystemType(id)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for ReportedFilesystemType {
+    fn drop(&mut self) {
+        REPORTED_FILESYSTEM_TYPES.lock().retain(|(root, _)| *root != self.0);
+    }
+}
+
+/// The disk below `root` reports ext4, whatever the test machine's
+/// temporary directory sits on (overlayfs in many CI containers), for tests
+/// of how the caches invalidate rather than of where they run.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn assume_local_filesystem(root: &Path) -> ReportedFilesystemType {
+    report_filesystem_type(root, 0xEF53)
+}
+
+// ---------------------------------------------------------------------------
 // Kernel stamp
 // ---------------------------------------------------------------------------
 
@@ -338,6 +447,21 @@ impl Stamp {
     #[cfg(not(unix))]
     pub(crate) fn of(_path: &Path) -> std::io::Result<Self> {
         Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "stamps need unix metadata"))
+    }
+
+    /// Stamp of a directory to list, or `Unsupported` on a filesystem whose
+    /// stamps the caches do not trust (see `LOCAL_FILESYSTEMS`).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn of_directory(path: &Path) -> std::io::Result<Self> {
+        if !stamps_trusted_at(path) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no stamps on this filesystem"));
+        }
+        Self::of(path)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn of_directory(_path: &Path) -> std::io::Result<Self> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "listing caches run on Linux only"))
     }
 
     /// Stamp of `path` below the directory `dir`, without following a final
@@ -642,6 +766,43 @@ pub(crate) struct ObjectStamps {
     pub(crate) meta: Stamp,
 }
 
+/// Frozen stamps of object directories, by path.
+#[cfg(test)]
+static FROZEN_OBJECTS: Mutex<Vec<(PathBuf, ObjectStamps)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn frozen_object_stamps(dir: &Path) -> Option<ObjectStamps> {
+    FROZEN_OBJECTS
+        .lock()
+        .iter()
+        .find(|(frozen, _)| frozen == dir)
+        .map(|(_, stamps)| *stamps)
+}
+
+/// Until dropped, listings see the object directory `dir`, while it exists,
+/// with `stamps` back-dated an hour: it looks quiet, and no change to it
+/// shows in its stamps, as after a wall-clock step back. Only the RustFS
+/// generation can then invalidate its cached read.
+#[cfg(test)]
+pub(crate) struct FrozenObject(PathBuf);
+
+#[cfg(test)]
+pub(crate) fn freeze_object_stamps(dir: &Path, mut stamps: ObjectStamps) -> FrozenObject {
+    for stamp in [&mut stamps.dir, &mut stamps.meta] {
+        stamp.mtime = (stamp.mtime.0 - 3600, stamp.mtime.1);
+        stamp.ctime = stamp.mtime;
+    }
+    FROZEN_OBJECTS.lock().push((dir.to_path_buf(), stamps));
+    FrozenObject(dir.to_path_buf())
+}
+
+#[cfg(test)]
+impl Drop for FrozenObject {
+    fn drop(&mut self) {
+        FROZEN_OBJECTS.lock().retain(|(frozen, _)| *frozen != self.0);
+    }
+}
+
 pub(crate) struct CachedObject {
     read: ObjectRead,
     stamps: ObjectStamps,
@@ -899,5 +1060,31 @@ mod tests {
             lookup_object(&dir, slot, &stamps()).is_none(),
             "a finished mutation must invalidate the object"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_known_local_filesystems_are_trusted() {
+        let root = tempfile::tempdir().expect("tempdir");
+        register_disk_root(&[root.path()]);
+        for (f_type, name, trusted) in [
+            (0xEF53, "ext4", true),
+            (0x5846_5342, "XFS", true),
+            (0x9123_683E, "Btrfs", true),
+            (0x2FC1_2FC1, "ZFS", true),
+            (0x0102_1994, "tmpfs", true),
+            (0x6969, "NFS", false),
+            (0xFE53_4D42, "SMB2", false),
+            (0x00C3_6400, "Ceph", false),
+            (0x0BD0_0BD0, "Lustre", false),
+            (0x4750_4653, "GPFS", false),
+            (0x1983_0326, "BeeGFS", false),
+            (0x6573_5546, "FUSE", false),
+            (0x794C_7630, "overlayfs", false),
+            (0x1234_5678, "an unknown filesystem", false),
+        ] {
+            let _reported = report_filesystem_type(root.path(), f_type);
+            assert_eq!(Stamp::of_directory(root.path()).is_ok(), trusted, "{name}");
+        }
     }
 }

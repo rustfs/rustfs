@@ -12,23 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod connect {
-    pub use rustfs::connect::DeviceIdentity;
-}
-
-#[allow(dead_code)]
-#[path = "../src/connect/diagnostics/profile_cpu.rs"]
-mod profile_cpu;
-#[path = "../src/connect/diagnostics/profile_threads.rs"]
-mod profile_threads;
-
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use profile_cpu::{
-    LocalProfileConsent, ProfileCaptureRequest, ProfileError, ProfileOutcome, ProfileProvenance, ProfileReasonCode,
-    THREAD_PROFILE_CAPABILITY, ThreadProfileScope,
+use rustfs::connect::DeviceIdentity;
+#[cfg(target_os = "linux")]
+use rustfs_connect::diagnostics::test_util::MAX_PROFILE_ARCHIVE_BYTES;
+use rustfs_connect::diagnostics::test_util::{
+    RuntimeProfileData, RuntimeProfileSample, RuntimeWorkerSample, capture_runtime_profile,
 };
-use profile_threads::{capture_thread_profile, export_thread_profile};
+use rustfs_connect::diagnostics::{
+    LocalProfileConsent, ProfileCaptureRequest, ProfileError, ProfileOutcome, ProfileProvenance, ProfileReasonCode,
+    ProfileResult, THREAD_PROFILE_CAPABILITY, ThreadProfileScope, capture_thread_profile, export_thread_profile,
+};
 #[cfg(target_os = "linux")]
 use std::io::{Cursor, Read as _};
 use tokio_util::sync::CancellationToken;
@@ -66,7 +61,7 @@ fn request() -> ProfileCaptureRequest {
 
 #[tokio::test]
 async fn tokio_thread_scope_remains_explicitly_unsupported() {
-    let key = connect::DeviceIdentity::generate();
+    let key = DeviceIdentity::generate();
     let result = capture_thread_profile(&request(), ThreadProfileScope::TokioRuntime, &CancellationToken::new())
         .expect("unsupported result");
     assert_eq!(result.outcome(), ProfileOutcome::Unsupported);
@@ -89,7 +84,7 @@ async fn tokio_thread_scope_remains_explicitly_unsupported() {
 #[tokio::test]
 async fn native_thread_scope_exports_bounded_redacted_state_counts() {
     let _capture = CAPTURE_LOCK.lock().await;
-    let key = connect::DeviceIdentity::generate();
+    let key = DeviceIdentity::generate();
     let result = capture_thread_profile(&request(), ThreadProfileScope::NativeThreads, &CancellationToken::new())
         .expect("native thread result");
     assert_eq!(result.outcome(), ProfileOutcome::Succeeded);
@@ -109,7 +104,7 @@ async fn native_thread_scope_exports_bounded_redacted_state_counts() {
         .await
         .expect("native thread export");
     assert_eq!(export.outcome, ProfileOutcome::Succeeded);
-    assert!(export.archive_bytes.len() <= profile_cpu::MAX_ARCHIVE_BYTES);
+    assert!(export.archive_bytes.len() <= MAX_PROFILE_ARCHIVE_BYTES);
     let mut archive = ZipArchive::new(Cursor::new(export.archive_bytes)).expect("profile archive");
     let mut result = String::new();
     archive
@@ -177,11 +172,10 @@ fn service_runtime_profile_observes_the_supplied_two_worker_runtime() {
     let mut request = request();
     request.duration = Duration::from_millis(30);
     assert!(matches!(
-        profile_threads::capture_runtime_profile(&request, &metrics, Duration::from_millis(1), &CancellationToken::new()),
+        capture_runtime_profile(&request, &metrics, Duration::from_millis(1), &CancellationToken::new()),
         Err(ProfileError::LimitExceeded)
     ));
-    let result =
-        profile_threads::capture_runtime_profile(&request, &metrics, Duration::from_secs(30), &CancellationToken::new()).unwrap();
+    let result = capture_runtime_profile(&request, &metrics, Duration::from_secs(30), &CancellationToken::new()).unwrap();
     let json = serde_json::to_value(result).unwrap();
     assert_eq!(json["data"]["workerCount"], 2);
     assert_eq!(json["data"]["scope"], "TOKIO_RUNTIME");
@@ -202,12 +196,12 @@ fn service_runtime_profile_observes_the_supplied_two_worker_runtime() {
     let cancel = CancellationToken::new();
     cancel.cancel();
     assert!(matches!(
-        profile_threads::capture_runtime_profile(&request, &metrics, Duration::from_secs(30), &cancel),
+        capture_runtime_profile(&request, &metrics, Duration::from_secs(30), &cancel),
         Err(ProfileError::Cancelled)
     ));
     request.consent.confirmed = false;
     assert!(matches!(
-        profile_threads::capture_runtime_profile(&request, &metrics, Duration::from_secs(30), &CancellationToken::new()),
+        capture_runtime_profile(&request, &metrics, Duration::from_secs(30), &CancellationToken::new()),
         Err(ProfileError::ConsentRequired)
     ));
     request.consent.confirmed = true;
@@ -219,7 +213,7 @@ fn service_runtime_profile_observes_the_supplied_two_worker_runtime() {
         canceller.cancel();
     });
     assert!(matches!(
-        profile_threads::capture_runtime_profile(&request, &metrics, Duration::from_secs(30), &cancel),
+        capture_runtime_profile(&request, &metrics, Duration::from_secs(30), &cancel),
         Err(ProfileError::Cancelled)
     ));
     thread.join().unwrap();
@@ -228,7 +222,6 @@ fn service_runtime_profile_observes_the_supplied_two_worker_runtime() {
 
 #[test]
 fn runtime_result_rejects_submillisecond_deadline_overrun() {
-    use profile_cpu::{RuntimeProfileData, RuntimeProfileSample, RuntimeWorkerSample};
     let sample = || RuntimeProfileSample {
         elapsed_micros: 0,
         alive_task_count: 0,
@@ -245,7 +238,7 @@ fn runtime_result_rejects_submillisecond_deadline_overrun() {
         samples: [sample(), sample()],
     };
     assert!(matches!(
-        profile_cpu::ProfileResult::runtime_succeeded(&request(), Duration::from_secs(30) + Duration::from_nanos(1), data),
+        ProfileResult::runtime_succeeded(&request(), Duration::from_secs(30) + Duration::from_nanos(1), data),
         Err(ProfileError::TimedOut)
     ));
 }

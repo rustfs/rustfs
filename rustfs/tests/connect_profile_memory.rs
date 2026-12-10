@@ -12,15 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod connect {
-    pub use rustfs::connect::DeviceIdentity;
-}
-
-#[allow(dead_code)]
-#[path = "../src/connect/diagnostics/profile_cpu.rs"]
-mod profile_cpu;
-#[path = "../src/connect/diagnostics/profile_memory.rs"]
-mod profile_memory;
+use rustfs::connect;
 
 use std::fs;
 use std::io::{Cursor, Read as _};
@@ -35,16 +27,16 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature, VerifyingKey};
 use p256::pkcs8::DecodePublicKey as _;
-use profile_cpu::{
-    LocalProfileConsent, MEMORY_PROFILE_CAPABILITY, ProfileCaptureRequest, ProfileError, ProfileProvenance,
-    save_signed_profile_export,
-};
-use profile_memory::{
-    AllocationProfileSource, MEMORY_PROFILE_SERVICE_CAPABILITY, export_memory_profile, export_memory_profile_from,
-    parse_allocator_stats,
-};
 use rustfs::connect::{
     DiagnosticJobEnvelope, DiagnosticJobError, DiagnosticJobTarget, TrustedDiagnosticJobSigner, execute_diagnostic_job,
+};
+use rustfs_connect::diagnostics::test_util::{
+    AllocationProfileSource, AllocationSnapshot, MAX_PROFILE_ARCHIVE_BYTES, MEMORY_PROFILE_SERVICE_CAPABILITY,
+    export_memory_profile_from, parse_allocator_stats,
+};
+use rustfs_connect::diagnostics::{
+    LocalProfileConsent, MEMORY_PROFILE_CAPABILITY, ProfileCaptureRequest, ProfileError, ProfileProvenance,
+    export_memory_profile, save_signed_profile_export,
 };
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
@@ -100,7 +92,7 @@ impl SequenceSource {
 }
 
 impl AllocationProfileSource for SequenceSource {
-    fn snapshot(&self) -> Result<profile_memory::AllocationSnapshot, ProfileError> {
+    fn snapshot(&self) -> Result<AllocationSnapshot, ProfileError> {
         let value = self.values.lock().expect("sequence lock").pop().expect("two samples");
         parse_allocator_stats(value)
     }
@@ -358,7 +350,7 @@ async fn real_mimalloc_profile_produces_a_signed_three_file_export() {
     let export = export_memory_profile(&request(), &key, &CancellationToken::new())
         .await
         .expect("real allocation aggregate export");
-    assert!(export.archive_bytes.len() <= profile_cpu::MAX_ARCHIVE_BYTES);
+    assert!(export.archive_bytes.len() <= MAX_PROFILE_ARCHIVE_BYTES);
     assert_eq!(export.archive_sha256, hex(&Sha256::digest(&export.archive_bytes)));
 
     let mut archive = ZipArchive::new(Cursor::new(export.archive_bytes)).expect("profile archive");

@@ -22,25 +22,45 @@ class Boundary:
     source: str
     # Debug-only features allowed to enable it; none of them may be reachable from a release build.
     enablers: tuple[str, ...]
+    package: str = "rustfs"
+    target: str = "rustfs"
 
 
 BOUNDARIES = (
-    Boundary("connect-e2e-short-credentials", "connect-e2e-short-credentials is restricted to debug builds",
-             "rustfs/src/connect/registration.rs", ()),
+    Boundary(
+        "connect-e2e-short-credentials",
+        "connect-e2e-short-credentials is restricted to debug builds",
+        "crates/connect/src/registration.rs",
+        (),
+        package="rustfs-connect",
+        target="rustfs_connect",
+    ),
 )
 
 
-def package_features(root: Path) -> dict[str, list[str]]:
+def workspace_package_features(root: Path) -> dict[str, dict[str, list[str]]]:
     command = ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]
     metadata = json.loads(subprocess.run(command, cwd=root, check=True, capture_output=True, text=True).stdout)
-    return next(package["features"] for package in metadata["packages"] if package["name"] == "rustfs")
+    return {package["name"]: package["features"] for package in metadata["packages"]}
 
 
-def enables(features: dict[str, list[str]], start: str, feature: str) -> bool:
+def package_features(root: Path) -> dict[str, list[str]]:
+    return workspace_package_features(root)["rustfs"]
+
+
+def feature_matches(member: str, feature: str, package: str = "rustfs") -> bool:
+    if member == feature:
+        return True
+    if package != "rustfs":
+        return member in (f"{package}/{feature}", f"{package}?/{feature}")
+    return False
+
+
+def enables(features: dict[str, list[str]], start: str, feature: str, package: str = "rustfs") -> bool:
     seen, pending = set(), [start]
     while pending:
         for member in features.get(pending.pop(), []):
-            if member == feature:
+            if feature_matches(member, feature, package):
                 return True
             if member in features and member not in seen:
                 seen.add(member)
@@ -53,10 +73,14 @@ def closure_errors(features: dict[str, list[str]], boundary: Boundary) -> list[s
         return [f"the {boundary.feature} feature this guard protects is gone"]
     errors = []
     for name in sorted(features):
-        if name != boundary.feature and enables(features, name, boundary.feature) and name not in boundary.enablers:
+        if (
+            name != boundary.feature
+            and enables(features, name, boundary.feature, boundary.package)
+            and name not in boundary.enablers
+        ):
             errors.append(f"feature {name} enables {boundary.feature}")
     for name in boundary.enablers:
-        if name not in features or not enables(features, name, boundary.feature):
+        if name not in features or not enables(features, name, boundary.feature, boundary.package):
             errors.append(f"allowed enabler {name} no longer enables {boundary.feature}; update the guard")
     return errors
 
@@ -86,8 +110,8 @@ def validate_rejection(status: int, output: str, root: Path, boundary: Boundary)
     if message.get("message") != boundary.message or message.get("code") is not None:
         errors.append("release failed for an unrelated compiler error")
     target = diagnostic.get("target", {})
-    if target.get("name") != "rustfs" or "lib" not in target.get("kind", []):
-        errors.append("release rejection did not come from the RustFS library")
+    if target.get("name") != boundary.target or "lib" not in target.get("kind", []):
+        errors.append(f"release rejection did not come from the {boundary.package} library")
     primary = [span for span in message.get("spans", []) if span.get("is_primary") is True]
     valid = False
     for span in primary:
@@ -115,8 +139,22 @@ def report(errors: list[str]) -> int:
 
 
 def check_features(root: Path, boundaries=BOUNDARIES) -> int:
-    features = package_features(root)
-    errors = [error for boundary in boundaries for error in closure_errors(features, boundary)]
+    packages = workspace_package_features(root)
+    rustfs_features = packages["rustfs"]
+    errors = []
+    for boundary in boundaries:
+        errors.extend(closure_errors(rustfs_features, boundary))
+        if boundary.package != "rustfs":
+            if boundary.package not in packages:
+                errors.append(f"guard package {boundary.package} is missing from workspace metadata")
+            else:
+                if boundary.feature in rustfs_features and not enables(
+                    rustfs_features, boundary.feature, f"{boundary.package}/{boundary.feature}"
+                ):
+                    errors.append(f"rustfs feature {boundary.feature} no longer forwards to {boundary.package}/{boundary.feature}")
+                errors.extend(
+                    f"{boundary.package}: {err}" for err in closure_errors(packages[boundary.package], boundary)
+                )
     if not errors:
         print("Release feature boundary passed: no release-reachable feature enables a debug-only one")
     return report(errors)
