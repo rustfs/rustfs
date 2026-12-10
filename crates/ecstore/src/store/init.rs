@@ -7824,15 +7824,18 @@ mod tests {
             etag: part.etag.clone(),
             ..Default::default()
         };
-        let completed = Box::pin(store.clone().complete_multipart_upload(
-            bucket,
-            "replaying",
-            replay_id,
-            vec![complete_part(replay_part)],
-            &opts,
-        ))
-        .await
-        .expect("commit the replay fixture before Rebalance");
+        // Poll each heavy completion separately from this fixture's state on the same runtime.
+        let complete_upload = |key: &'static str, upload_id: &str, part: &PartInfo| {
+            let store = store.clone();
+            let upload_id = upload_id.to_owned();
+            let parts = vec![complete_part(part)];
+            let opts = opts.clone();
+            tokio::spawn(async move { store.complete_multipart_upload(bucket, key, &upload_id, parts, &opts).await })
+        };
+        let completed = complete_upload("replaying", replay_id, replay_part)
+            .await
+            .expect("join the replay fixture completion")
+            .expect("commit the replay fixture before Rebalance");
         let replay_version = completed.version_id.expect("completion published a version");
 
         *store.rebalance_meta.write().await = Some(active_rebalance_meta_for_pool(store.pools.len(), 0));
@@ -7866,17 +7869,10 @@ mod tests {
                 .await,
             Err(StorageError::SlowDown)
         ));
-        assert!(matches!(
-            Box::pin(store.clone().complete_multipart_upload(
-                bucket,
-                "completing",
-                complete_id,
-                vec![complete_part(original_part)],
-                &opts
-            ))
-            .await,
-            Err(StorageError::SlowDown)
-        ));
+        let fenced_completion = complete_upload("completing", complete_id, original_part)
+            .await
+            .expect("join the fenced completion");
+        assert!(matches!(fenced_completion, Err(StorageError::SlowDown)));
         assert!(matches!(
             store.abort_multipart_upload(bucket, "aborting", abort_id, &opts).await,
             Err(StorageError::SlowDown)
@@ -7900,15 +7896,10 @@ mod tests {
         assert_eq!(abort_parts.parts.len(), 1);
         assert_eq!(abort_parts.parts[0].etag, staged["aborting"].1.etag);
 
-        let replayed = Box::pin(store.clone().complete_multipart_upload(
-            bucket,
-            "replaying",
-            replay_id,
-            vec![complete_part(replay_part)],
-            &opts,
-        ))
-        .await
-        .expect("replay a completion that already committed on the Rebalance source");
+        let replayed = complete_upload("replaying", replay_id, replay_part)
+            .await
+            .expect("join the replayed completion")
+            .expect("replay a completion that already committed on the Rebalance source");
         assert!(replayed.multipart_completion_replayed);
         assert_eq!(replayed.version_id, Some(replay_version));
         let replay_versions = store
@@ -7932,15 +7923,10 @@ mod tests {
             .expect("Abort remains available for uploads in the writable pool");
 
         *store.rebalance_meta.write().await = None;
-        Box::pin(store.clone().complete_multipart_upload(
-            bucket,
-            "completing",
-            complete_id,
-            vec![complete_part(original_part)],
-            &opts,
-        ))
-        .await
-        .expect("complete the same upload after Rebalance ends");
+        complete_upload("completing", complete_id, original_part)
+            .await
+            .expect("join the resumed completion")
+            .expect("complete the same upload after Rebalance ends");
         let mut reader = store
             .get_object_reader(bucket, "completing", None, HeaderMap::new(), &opts)
             .await
