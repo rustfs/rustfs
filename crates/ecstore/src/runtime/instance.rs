@@ -82,11 +82,14 @@ pub(crate) const SCANNER_PUBLICATION_LEASE_TTL: std::time::Duration = std::time:
 const POOL_SPACE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 const POOL_SPACE_CACHE_MAX_ENTRIES: usize = 1024;
 
+type PoolSpaceCacheKey = (u64, usize, usize);
+type PoolSpaceCacheEntry = (std::time::Instant, Vec<Option<crate::disk::DiskInfo>>);
+
 /// Bounded short-TTL cache of healthy set-level `DiskInfo` vectors for multi-pool
 /// write placement, automatically scoped by topology hot-reload generation.
 #[derive(Debug, Default)]
 pub(crate) struct PoolSpaceDiskInfoCache {
-    entries: parking_lot::RwLock<HashMap<(u64, usize, usize), (std::time::Instant, Vec<Option<crate::disk::DiskInfo>>)>>,
+    entries: parking_lot::RwLock<HashMap<PoolSpaceCacheKey, PoolSpaceCacheEntry>>,
 }
 
 impl PoolSpaceDiskInfoCache {

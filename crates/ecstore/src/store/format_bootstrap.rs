@@ -298,6 +298,9 @@ pub(super) async fn resume_format_bootstrap(
     // Every intent and existing format has been checked before the first
     // mutation. A retry always publishes the same deployment and slot IDs.
     {
+        // Collect owned pairs so the stream future does not borrow slice references across `.await`
+        // (avoids higher-ranked `Send` lifetime errors inside `Box::pin` callers).
+        #[allow(clippy::needless_collect)]
         let pending_writes: Vec<(DiskStore, FormatV3)> = disks
             .iter()
             .zip(&projected)

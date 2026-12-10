@@ -170,6 +170,7 @@ pub(crate) async fn init_disks_with_staged_locals(
     let mut res = vec![None; count];
     let mut errors = vec![None; count];
 
+    #[allow(clippy::needless_collect)]
     let staged_tasks: Vec<(usize, crate::layout::endpoint::Endpoint, Option<Option<DiskStore>>)> = eps
         .as_ref()
         .iter()
@@ -937,6 +938,7 @@ async fn try_migrate_format(
 
     let mut write_error = None;
     {
+        #[allow(clippy::needless_collect)]
         let pending_writes: Vec<(DiskStore, FormatV3)> = disks
             .iter()
             .zip(&formats_to_write)
