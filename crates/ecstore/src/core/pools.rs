@@ -3818,10 +3818,24 @@ fn resolve_decommission_optional_bucket_config_result<T>(bucket: &str, stage: &s
     }
 }
 
+fn decommission_source_cleanup_error_source(mut err: &Error) -> &Error {
+    while let Some(source) = data_movement::data_movement_stage_source(err) {
+        err = source;
+    }
+    err
+}
+
 fn resolve_decommission_entry_cleanup_delete_result<T>(result: Result<T>, bucket: &str, object_name: &str) -> Result<()> {
     match result {
         Ok(_) => Ok(()),
-        Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => Ok(()),
+        Err(err)
+            if {
+                let source = decommission_source_cleanup_error_source(&err);
+                is_err_object_not_found(source) || is_err_version_not_found(source)
+            } =>
+        {
+            Ok(())
+        }
         Err(err) => Err(data_movement::data_movement_context_error(
             format!("decommission cleanup_delete_object failed for {bucket}/{object_name}: {err}"),
             DecommissionSourceCleanupFailure(err),
@@ -3845,7 +3859,7 @@ struct DecommissionSourceCleanupFailure(Error);
 fn is_decommission_source_cleanup_retryable_error(err: &Error) -> bool {
     data_movement::data_movement_stage_source_as::<DecommissionSourceCleanupFailure>(err).is_some_and(|failure| {
         matches!(
-            failure.0,
+            decommission_source_cleanup_error_source(&failure.0),
             Error::ErasureReadQuorum
                 | Error::ErasureWriteQuorum
                 | Error::InsufficientReadQuorum(_, _)
@@ -38516,6 +38530,57 @@ mod pools_tests {
         assert!(
             !reason.contains("free drive threshold"),
             "a cleanup pause is not a capacity problem: {reason}"
+        );
+    }
+
+    #[test]
+    fn decommission_source_cleanup_preflight_stage_wrapped_quorum_and_not_found() {
+        for quorum in [
+            Error::ErasureReadQuorum,
+            Error::InsufficientReadQuorum("bucket-a".to_string(), "obj.txt".to_string()),
+        ] {
+            let staged = data_movement::data_movement_stage_error_for_test(
+                "decommission",
+                "source cleanup preflight",
+                "bucket-a",
+                "obj.txt",
+                quorum,
+            );
+            let err = resolve_decommission_entry_cleanup_delete_result::<()>(Err(staged), "bucket-a", "obj.txt")
+                .expect_err("stage-wrapped preflight quorum failure should surface");
+            assert!(
+                matches!(
+                    super::resolve_decommission_entry_failure(err),
+                    Ok(super::DecommissionEntryOutcome::Deferred(_))
+                ),
+                "stage-wrapped preflight quorum failure must defer the entry"
+            );
+        }
+
+        let staged_not_found = data_movement::data_movement_stage_error_for_test(
+            "decommission",
+            "source cleanup preflight",
+            "bucket-a",
+            "obj.txt",
+            Error::ObjectNotFound("bucket-a".to_string(), "obj.txt".to_string()),
+        );
+        assert!(
+            resolve_decommission_entry_cleanup_delete_result::<()>(Err(staged_not_found), "bucket-a", "obj.txt").is_ok(),
+            "stage-wrapped preflight not-found should be ignored"
+        );
+
+        let staged_terminal = data_movement::data_movement_stage_error_for_test(
+            "decommission",
+            "source cleanup preflight",
+            "bucket-a",
+            "obj.txt",
+            Error::SlowDown,
+        );
+        let err = resolve_decommission_entry_cleanup_delete_result::<()>(Err(staged_terminal), "bucket-a", "obj.txt")
+            .expect_err("non-quorum preflight failure should surface");
+        assert!(
+            super::resolve_decommission_entry_failure(err).is_err(),
+            "non-quorum stage-wrapped preflight failure stays terminal"
         );
     }
 

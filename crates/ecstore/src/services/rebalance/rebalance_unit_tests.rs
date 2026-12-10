@@ -1888,6 +1888,48 @@ fn test_resolve_rebalance_entry_cleanup_delete_result_defers_stage_wrapped_lock_
 }
 
 #[test]
+fn test_resolve_rebalance_entry_cleanup_delete_result_defers_stage_wrapped_preflight_timeout() {
+    for transient in [
+        Error::Timeout,
+        Error::ErasureReadQuorum,
+        Error::InsufficientReadQuorum("bkt-logs".to_string(), "prod/image/000109.jpg".to_string()),
+        Error::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+    ] {
+        let err = data_movement::data_movement_stage_error_for_test(
+            "rebalance",
+            "source cleanup preflight",
+            "bkt-logs",
+            "prod/image/000109.jpg",
+            transient,
+        );
+        match resolve_rebalance_entry_cleanup_delete_result(Err(err.into()), "bkt-logs", "prod/image/000109.jpg") {
+            RebalanceEntryCleanupResult::Deferred { last_error } => {
+                assert!(
+                    last_error.starts_with(REBALANCE_SOURCE_CLEANUP_DEFERRED_ERROR_PREFIX),
+                    "preflight transient failure must use source-cleanup defer prefix: {last_error}"
+                );
+            }
+            RebalanceEntryCleanupResult::Completed { warning } => {
+                panic!("stage-wrapped preflight transient error must defer instead of warning: {warning:?}");
+            }
+        }
+    }
+
+    let permanent = data_movement::data_movement_stage_error_for_test(
+        "rebalance",
+        "source cleanup preflight",
+        "bkt-logs",
+        "prod/image/000109.jpg",
+        Error::FileAccessDenied,
+    );
+    assert!(matches!(
+        resolve_rebalance_entry_cleanup_delete_result(Err(permanent.into()), "bkt-logs", "prod/image/000109.jpg"),
+        RebalanceEntryCleanupResult::Completed { warning: Some(ref message) }
+            if message.contains("source cleanup preflight failed for bkt-logs/prod/image/000109.jpg")
+    ));
+}
+
+#[test]
 fn test_resolve_rebalance_entry_cleanup_delete_result_ignores_stage_wrapped_not_found() {
     let err = data_movement::data_movement_stage_error_for_test(
         "rebalance",
