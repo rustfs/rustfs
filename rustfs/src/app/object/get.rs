@@ -4222,9 +4222,13 @@ impl DefaultObjectUsecase {
         part_number: Option<usize>,
         rs: Option<&HTTPRangeSpec>,
     ) -> S3Result<ResponseChecksums> {
+        // `Range` and `partNumber` are already rejected as mutually exclusive in
+        // `validate_get_object_request`. For `GET ?partNumber=N`, `finish_get_object_read`
+        // synthesizes an `HTTPRangeSpec` solely to format `Content-Range`, so part reads
+        // must still return per-part checksums when `x-amz-checksum-mode: ENABLED`.
         if let Some(checksum_mode) = headers.get(AMZ_CHECKSUM_MODE)
             && checksum_mode.to_str().unwrap_or_default() == "ENABLED"
-            && rs.is_none()
+            && (rs.is_none() || part_number.is_some())
         {
             let (decrypted_checksums, is_multipart) = info.decrypt_checksums(part_number.unwrap_or(0), headers).map_err(|e| {
                 error!(error = %e, "GetObject checksum decryption failed");

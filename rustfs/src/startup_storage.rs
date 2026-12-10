@@ -318,6 +318,21 @@ fn init_startup_storage_global_config(store: Arc<ECStore>) -> BoxFuture<'static,
         init_ecstore_config();
         try_migrate_server_config(store.clone()).await;
 
+        let total_drives: usize = store
+            .instance_endpoints()
+            .unwrap_or_else(|| store.endpoints())
+            .as_ref()
+            .iter()
+            .map(|pool| pool.endpoints.as_ref().len())
+            .sum();
+        let large_cluster = total_drives >= 256;
+        let max_retries = if large_cluster { 120 } else { GLOBAL_CONFIG_INIT_MAX_RETRIES };
+        let retry_sleep = if large_cluster {
+            tokio::time::Duration::from_secs(2)
+        } else {
+            tokio::time::Duration::from_secs(1)
+        };
+
         let mut retry_count = 0;
         while let Err(e) = init_global_config_sys(store.clone()).await {
             if global_config_init_error_is_deterministic(&e) {
@@ -347,10 +362,15 @@ fn init_startup_storage_global_config(store: Arc<ECStore>) -> BoxFuture<'static,
                 "Global config initialization retry failed"
             );
             retry_count = next_retry_count;
-            if global_config_retry_exhausted(retry_count) {
+            let exhausted = if large_cluster {
+                retry_count > max_retries
+            } else {
+                global_config_retry_exhausted(retry_count)
+            };
+            if exhausted {
                 return Err(Error::other(format!("ecconfig::init_global_config_sys failed: {e}")));
             }
-            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+            tokio::time::sleep(retry_sleep).await;
         }
 
         Ok(())
