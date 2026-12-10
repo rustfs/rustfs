@@ -2878,6 +2878,57 @@ mod test {
             "an Allow on one key must not spread to another key's ARN"
         );
 
+        // Policies authored with standard six-part AWS KMS ARNs enforce the same key scope.
+        let standard_allow = Policy::parse_config(
+            format!(
+                r#"{{
+  "Version": "2012-10-17",
+  "Statement": [
+    {{ "Effect": "Allow", "Action": ["kms:Decrypt"], "Resource": ["{AWS_KEY_ARN}"] }}
+  ]
+}}"#
+            )
+            .as_bytes(),
+        )?;
+        let standard_deny = Policy::parse_config(
+            format!(
+                r#"{{
+  "Version": "2012-10-17",
+  "Statement": [
+    {{ "Effect": "Allow", "Action": ["kms:*"], "Resource": ["arn:aws:kms:eu-north-1:111122223333:key/*"] }},
+    {{ "Effect": "Deny", "Action": ["kms:Decrypt"], "Resource": ["{AWS_KEY_ARN}"] }}
+  ]
+}}"#
+            )
+            .as_bytes(),
+        )?;
+        for spelling in [AWS_KEY_ID, AWS_KEY_ARN] {
+            assert!(
+                standard_allow
+                    .is_allowed(&kms_args(decrypt, spelling, &conditions, &claims))
+                    .await,
+                "standard KMS ARN Allow must cover {spelling}"
+            );
+            assert!(
+                !standard_deny
+                    .is_allowed(&kms_args(decrypt, spelling, &conditions, &claims))
+                    .await,
+                "standard KMS ARN Deny must cover {spelling}"
+            );
+        }
+        assert!(
+            !standard_allow
+                .is_allowed(&kms_args(decrypt, OTHER_AWS_KEY_ARN, &conditions, &claims))
+                .await,
+            "standard KMS ARN Allow must not leak to another key"
+        );
+        assert!(
+            standard_deny
+                .is_allowed(&kms_args(decrypt, OTHER_AWS_KEY_ARN, &conditions, &claims))
+                .await,
+            "standard KMS ARN Deny must not block another key covered by key/*"
+        );
+
         // Shapes the AWS KMS API would not accept as a key are not reinterpreted.
         for not_a_key_arn in [
             format!("arn:aws:s3:::key/{AWS_KEY_ID}"),
