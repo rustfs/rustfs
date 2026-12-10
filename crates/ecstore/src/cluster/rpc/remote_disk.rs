@@ -13,9 +13,10 @@
 // limitations under the License.
 
 use crate::cluster::rpc::client::{
-    AuthenticatedChannel, MsgpackSendPolicy, TonicInterceptor, embedded_tonic_status, gen_tonic_signature_interceptor,
-    is_network_like_disk_error, node_service_delete_recovery_client, node_service_time_out_client,
-    node_service_time_out_client_for_class, node_service_time_out_client_for_class_with_msgpack_policy,
+    AuthenticatedChannel, MsgpackPayload, MsgpackSendPolicy, TonicInterceptor, embedded_tonic_status,
+    gen_tonic_signature_interceptor, is_network_like_disk_error, node_service_delete_recovery_client,
+    node_service_time_out_client, node_service_time_out_client_for_class,
+    node_service_time_out_client_for_class_with_msgpack_policy,
 };
 use crate::cluster::rpc::http_auth::{current_rpc_background_request, with_rpc_background_request};
 use crate::cluster::rpc::internode_data_transport::{
@@ -4269,7 +4270,7 @@ impl RemoteDisk {
         .await
     }
 
-    async fn get_client_with_msgpack_policy(&self) -> Result<(NodeRpcClient, MsgpackSendPolicy)> {
+    async fn get_client_with_msgpack_policy(&self, payload: MsgpackPayload) -> Result<(NodeRpcClient, MsgpackSendPolicy)> {
         if let Some(err) = self.offline_bypass_error() {
             return Err(err);
         }
@@ -4277,6 +4278,7 @@ impl RemoteDisk {
             &self.addr,
             TonicInterceptor::Signature(gen_tonic_signature_interceptor()),
             ChannelClass::Control,
+            payload,
         )
         .await
         .map_err(|err| Error::RemoteClientUnavailable(err.to_string()))
@@ -4367,6 +4369,7 @@ impl RemoteDisk {
             &self.addr,
             TonicInterceptor::Signature(gen_tonic_signature_interceptor()),
             ChannelClass::Bulk,
+            MsgpackPayload::Metadata,
         )
         .await
         .map_err(|err| Error::RemoteClientUnavailable(err.to_string()))
@@ -5011,7 +5014,12 @@ impl RemoteDisk {
                 let collect_prepare_timing = prepare_started.is_some();
                 let prepared = before_rename_dispatch(dispatch_deadline, async {
                     let get_client_started = collect_prepare_timing.then(Instant::now);
-                    let client = self.get_client_with_msgpack_policy().await;
+                    let payload = if fi.data.as_ref().is_some_and(|data| !data.is_empty()) {
+                        MsgpackPayload::InlineObjectData
+                    } else {
+                        MsgpackPayload::Metadata
+                    };
+                    let client = self.get_client_with_msgpack_policy(payload).await;
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_GET_CLIENT,
                         get_client_started,
@@ -6162,7 +6170,7 @@ impl DiskAPI for RemoteDisk {
             "write_metadata",
             move || async move {
                 let disk = self.disk_ref().await;
-                let (mut client, mut policy) = self.get_client_with_msgpack_policy().await?;
+                let (mut client, mut policy) = self.get_client_with_msgpack_policy(MsgpackPayload::Metadata).await?;
                 let mut retried_dual_write = false;
                 let response = loop {
                     let file_info = compat_json(&fi, &policy)?;
@@ -6256,7 +6264,7 @@ impl DiskAPI for RemoteDisk {
             "update_metadata",
             move || async move {
                 let disk = self.disk_ref().await;
-                let (mut client, mut policy) = self.get_client_with_msgpack_policy().await?;
+                let (mut client, mut policy) = self.get_client_with_msgpack_policy(MsgpackPayload::Metadata).await?;
                 let mut retried_dual_write = false;
                 let response = loop {
                     let file_info = compat_json(&fi, &policy)?;
@@ -6330,7 +6338,7 @@ impl DiskAPI for RemoteDisk {
             || async {
                 let mut uuid_buffer = Uuid::encode_buffer();
                 let disk = self.disk_ref_with_buffer(&mut uuid_buffer).await;
-                let (mut client, mut policy) = self.get_client_with_msgpack_policy().await?;
+                let (mut client, mut policy) = self.get_client_with_msgpack_policy(MsgpackPayload::Metadata).await?;
                 let mut retried_dual_write = false;
                 let response = loop {
                     let opts_str = if policy.omit_eligible_json() {
@@ -9023,11 +9031,7 @@ mod tests {
             let (body, _) = tail
                 .split_once("\n    }")
                 .unwrap_or_else(|| panic!("missing end of {function}"));
-            assert_eq!(
-                body.matches("with_msgpack_policy().await").count(),
-                1,
-                "{function} must capture one RPC policy"
-            );
+            assert_eq!(body.matches("_with_msgpack_policy(").count(), 1, "{function} must capture one RPC policy");
             assert!(
                 body.contains("policy.guard_request(&mut request)"),
                 "{function} must bind the generation guard"
