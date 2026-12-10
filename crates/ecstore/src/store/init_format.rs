@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #[cfg(test)]
+use super::format_bootstrap::write_format_bootstrap_intents;
+#[cfg(test)]
 use super::format_bootstrap::{FORMAT_BOOTSTRAP_FILE, retire_format_bootstrap_authority};
 use super::format_bootstrap::{resume_format_bootstrap, write_format_bootstrap_intents_from_reference};
 use crate::cluster::rpc::client::is_network_like_disk_error;
@@ -3319,6 +3321,29 @@ mod tests {
             !should_init_erasure_disks(&[Some(DiskError::UnformattedDisk), Some(DiskError::Timeout)]),
             "an unreachable peer is not fresh-topology proof"
         );
+    }
+
+    #[test]
+    fn format_json_template_renders_and_validates_slot_uuids_in_o1() {
+        let mut reference = FormatV3::new(4, 16);
+        let slot_a = reference.erasure.sets[0][0];
+        let slot_b = reference.erasure.sets[3][15];
+        reference.erasure.this = slot_a;
+
+        let template = FormatJsonTemplate::from_reference(&reference).expect("template must split around erasure.this");
+        let rendered_b = template.render_for_slot(slot_b);
+        assert_eq!(template.try_parse_matching_slot(&rendered_b), Some(slot_b));
+
+        let parsed_b = FormatV3::try_from(rendered_b.as_ref()).expect("rendered format must parse as FormatV3");
+        assert_eq!(parsed_b.id, reference.id);
+        assert_eq!(parsed_b.erasure.this, slot_b);
+        assert_eq!(parsed_b.erasure.sets, reference.erasure.sets);
+
+        // A payload from a different deployment must fail template matching.
+        let mut other = FormatV3::new(4, 16);
+        other.erasure.this = slot_b;
+        let other_json = other.to_json().expect("serialize other format");
+        assert_eq!(template.try_parse_matching_slot(other_json.as_bytes()), None);
     }
 }
 

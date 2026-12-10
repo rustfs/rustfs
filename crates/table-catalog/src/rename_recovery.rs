@@ -286,3 +286,29 @@ fn run_with_schedule<B: TableCatalogObjectBackend>(
         }
     })
 }
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    #[test]
+    fn rename_recovery_schedule_scales_for_large_clusters() {
+        let small = rename_recovery_schedule_for_topology(64, false);
+        assert_eq!(small.initial_delay, Duration::ZERO);
+        assert_eq!(small.idle_interval, SCAN_INTERVAL);
+
+        let leader = rename_recovery_schedule_for_topology(4096, true);
+        assert_eq!(leader.initial_delay, LARGE_CLUSTER_LEADER_INITIAL_DELAY);
+        assert_eq!(leader.idle_interval, LARGE_CLUSTER_LEADER_SCAN_INTERVAL);
+
+        let follower = rename_recovery_schedule_for_topology(4096, false);
+        assert!(follower.initial_delay >= Duration::from_secs(LARGE_CLUSTER_FOLLOWER_INITIAL_DELAY_MIN_SECS));
+        assert!(
+            follower.initial_delay
+                <= Duration::from_secs(
+                    LARGE_CLUSTER_FOLLOWER_INITIAL_DELAY_MIN_SECS + LARGE_CLUSTER_FOLLOWER_INITIAL_JITTER_SECS
+                )
+        );
+        assert_eq!(follower.idle_interval, Duration::from_secs(LARGE_CLUSTER_FOLLOWER_SCAN_INTERVAL_SECS));
+    }
+}

@@ -573,18 +573,31 @@ impl ECStore {
         })
     }
 
+    #[inline]
+    fn bucket_sets_concurrency_limit(set_count: usize) -> Option<usize> {
+        if set_count > 64 {
+            // On ultra-wide topologies (e.g. 256 sets x 16 drives = 4,096 drives),
+            // cap concurrent set fanout to 16 sets (~256 RPCs, <=1 RPC/peer) to avoid
+            // HTTP/2 stream saturation during concurrent CreateBucket/DeleteBucket bursts.
+            Some(16)
+        } else if set_count > 32 {
+            Some(32)
+        } else {
+            None
+        }
+    }
+
     async fn ensure_bucket_volume_absent_on_all_sets(&self, bucket: &str) -> Result<()> {
-        const MAX_CONCURRENT_BUCKET_SETS: usize = 32;
         let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
         if sets.is_empty() {
             return Err(StorageError::ErasureReadQuorum);
         }
-        let results = if sets.len() > MAX_CONCURRENT_BUCKET_SETS {
+        let results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
             stream::iter(
                 sets.into_iter()
                     .map(|set| async move { set.ensure_bucket_volume_absent_on_every_disk(bucket).await }),
             )
-            .buffer_unordered(MAX_CONCURRENT_BUCKET_SETS)
+            .buffer_unordered(limit)
             .collect::<Vec<_>>()
             .await
         } else {
@@ -1556,14 +1569,13 @@ impl ECStore {
     }
 
     async fn make_bucket_on_sets(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
-        const MAX_CONCURRENT_BUCKET_SETS: usize = 32;
         let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
         if sets.is_empty() {
             return Err(StorageError::ErasureWriteQuorum);
         }
-        let results = if sets.len() > MAX_CONCURRENT_BUCKET_SETS {
+        let results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
             stream::iter(sets.into_iter().map(|set| async move { set.make_bucket(bucket, opts).await }))
-                .buffer_unordered(MAX_CONCURRENT_BUCKET_SETS)
+                .buffer_unordered(limit)
                 .collect::<Vec<_>>()
                 .await
         } else {
@@ -1592,18 +1604,17 @@ impl ECStore {
     }
 
     async fn delete_bucket_on_sets(&self, bucket: &str, opts: &DeleteBucketOptions) -> Result<()> {
-        const MAX_CONCURRENT_BUCKET_SETS: usize = 32;
         let _invalidate = self.ctx.bucket_validation_caches.invalidate_on_exit(bucket);
         let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
         if sets.is_empty() {
             return Err(StorageError::ErasureWriteQuorum);
         }
-        let results = if sets.len() > MAX_CONCURRENT_BUCKET_SETS {
+        let results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
             stream::iter(
                 sets.into_iter()
                     .map(|set| async move { set.delete_bucket(bucket, opts).await }),
             )
-            .buffer_unordered(MAX_CONCURRENT_BUCKET_SETS)
+            .buffer_unordered(limit)
             .collect::<Vec<_>>()
             .await
         } else {
@@ -2270,14 +2281,13 @@ impl ECStore {
     /// existence; an incomplete expansion set is precisely what repair fixes.
     /// Callers must hold the bucket namespace lock through the subsequent heal.
     pub(crate) async fn bucket_exists_for_heal(&self, bucket: &str) -> Result<bool> {
-        const MAX_CONCURRENT_BUCKET_SETS: usize = 32;
         let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
-        let results = if sets.len() > MAX_CONCURRENT_BUCKET_SETS {
+        let results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
             stream::iter(
                 sets.into_iter()
                     .map(|set| async move { set.get_bucket_info(bucket, &BucketOptions::default()).await }),
             )
-            .buffer_unordered(MAX_CONCURRENT_BUCKET_SETS)
+            .buffer_unordered(limit)
             .collect::<Vec<_>>()
             .await
         } else {
