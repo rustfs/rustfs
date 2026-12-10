@@ -3309,6 +3309,51 @@ mod tests {
         );
     }
 
+    proptest::proptest! {
+        #[test]
+        fn format_json_template_fast_parse_matches_full_decode(
+            slot_bytes in proptest::array::uniform16(proptest::num::u8::ANY),
+            mutations in proptest::collection::vec((0usize..4096, proptest::num::u8::ANY), 0..12),
+        ) {
+            let reference = FormatV3::new(2, 4);
+            let template = FormatJsonTemplate::from_reference(&reference).expect("valid template");
+            let slot = Uuid::from_bytes(slot_bytes);
+            let mut raw = template.render_for_slot(slot).to_vec();
+            proptest::prop_assert_eq!(template.try_parse_matching_slot(&raw), Some(slot));
+            for (index, value) in mutations {
+                let index = index % raw.len();
+                raw[index] = value;
+            }
+            if let Some(parsed_slot) = template.try_parse_matching_slot(&raw) {
+                let parsed = FormatV3::try_from(raw.as_slice()).expect("fast-path accepted bytes must decode");
+                proptest::prop_assert_eq!(parsed.erasure.this, parsed_slot);
+                proptest::prop_assert_eq!(parsed.shared_identity(), reference.shared_identity());
+            }
+        }
+
+        #[test]
+        fn format_json_template_rejects_truncated_or_extended_payloads(cut in 0usize..4096) {
+            let reference = FormatV3::new(2, 4);
+            let template = FormatJsonTemplate::from_reference(&reference).expect("valid template");
+            let mut raw = template.render_for_slot(reference.erasure.sets[0][0]).to_vec();
+            let truncated = cut % raw.len();
+            proptest::prop_assert_eq!(template.try_parse_matching_slot(&raw[..truncated]), None);
+            raw.push(b' ');
+            proptest::prop_assert_eq!(template.try_parse_matching_slot(&raw), None);
+        }
+    }
+
+    #[test]
+    fn format_json_template_rejects_invalid_uuid_and_utf8() {
+        let reference = FormatV3::new(2, 4);
+        let template = FormatJsonTemplate::from_reference(&reference).expect("valid template");
+        let mut raw = template.render_for_slot(reference.erasure.sets[0][0]).to_vec();
+        for invalid in [b'g', 0xff, b'"', b'|'] {
+            raw[template.prefix.len()] = invalid;
+            assert_eq!(template.try_parse_matching_slot(&raw), None);
+        }
+    }
+
     #[test]
     fn format_json_template_renders_and_validates_slot_uuids_in_o1() {
         let mut reference = FormatV3::new(4, 16);
