@@ -1029,7 +1029,7 @@ fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
 }
 
 /// Rebuild admitted object work with its original retry count.
-async fn admitted_mrf_replicate_object(
+pub(super) async fn admitted_mrf_replicate_object(
     oi: ObjectInfo,
     entry: &MrfReplicateEntry,
     op_type: ReplicationType,
