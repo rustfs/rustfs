@@ -604,9 +604,7 @@ impl DeleteRetryRecord {
         mut entry: MrfReplicateEntry,
         targets: BTreeMap<String, DeleteRetryTarget>,
     ) -> Option<Self> {
-        if entry.delete_marker_mtime.is_none() {
-            return None;
-        }
+        entry.delete_marker_mtime?;
         entry.target_arns = targets.keys().cloned().collect();
         let record = Self {
             incarnation,
