@@ -574,11 +574,22 @@ impl ECStore {
     }
 
     async fn ensure_bucket_volume_absent_on_all_sets(&self, bucket: &str) -> Result<()> {
+        const MAX_CONCURRENT_BUCKET_SETS: usize = 32;
         let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
         if sets.is_empty() {
             return Err(StorageError::ErasureReadQuorum);
         }
-        let results = join_all(sets.iter().map(|set| set.ensure_bucket_volume_absent_on_every_disk(bucket))).await;
+        let results = if sets.len() > MAX_CONCURRENT_BUCKET_SETS {
+            stream::iter(
+                sets.into_iter()
+                    .map(|set| async move { set.ensure_bucket_volume_absent_on_every_disk(bucket).await }),
+            )
+            .buffer_unordered(MAX_CONCURRENT_BUCKET_SETS)
+            .collect::<Vec<_>>()
+            .await
+        } else {
+            join_all(sets.iter().map(|set| set.ensure_bucket_volume_absent_on_every_disk(bucket))).await
+        };
         for result in results {
             result?;
         }
@@ -1545,14 +1556,19 @@ impl ECStore {
     }
 
     async fn make_bucket_on_sets(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
-        let results = futures::future::join_all(
-            self.bucket_sets()
-                .map(|(_, _, set)| async move { set.make_bucket(bucket, opts).await }),
-        )
-        .await;
-        if results.is_empty() {
+        const MAX_CONCURRENT_BUCKET_SETS: usize = 32;
+        let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
+        if sets.is_empty() {
             return Err(StorageError::ErasureWriteQuorum);
         }
+        let results = if sets.len() > MAX_CONCURRENT_BUCKET_SETS {
+            stream::iter(sets.into_iter().map(|set| async move { set.make_bucket(bucket, opts).await }))
+                .buffer_unordered(MAX_CONCURRENT_BUCKET_SETS)
+                .collect::<Vec<_>>()
+                .await
+        } else {
+            futures::future::join_all(sets.into_iter().map(|set| async move { set.make_bucket(bucket, opts).await })).await
+        };
 
         let mut bucket_exists_error = None;
         let mut first_hard_error = None;
@@ -1576,15 +1592,27 @@ impl ECStore {
     }
 
     async fn delete_bucket_on_sets(&self, bucket: &str, opts: &DeleteBucketOptions) -> Result<()> {
+        const MAX_CONCURRENT_BUCKET_SETS: usize = 32;
         let _invalidate = self.ctx.bucket_validation_caches.invalidate_on_exit(bucket);
-        let results = futures::future::join_all(
-            self.bucket_sets()
-                .map(|(_, _, set)| async move { set.delete_bucket(bucket, opts).await }),
-        )
-        .await;
-        if results.is_empty() {
+        let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
+        if sets.is_empty() {
             return Err(StorageError::ErasureWriteQuorum);
         }
+        let results = if sets.len() > MAX_CONCURRENT_BUCKET_SETS {
+            stream::iter(
+                sets.into_iter()
+                    .map(|set| async move { set.delete_bucket(bucket, opts).await }),
+            )
+            .buffer_unordered(MAX_CONCURRENT_BUCKET_SETS)
+            .collect::<Vec<_>>()
+            .await
+        } else {
+            futures::future::join_all(
+                sets.into_iter()
+                    .map(|set| async move { set.delete_bucket(bucket, opts).await }),
+            )
+            .await
+        };
 
         let mut deleted = false;
         let mut first_error = None;
@@ -2242,11 +2270,23 @@ impl ECStore {
     /// existence; an incomplete expansion set is precisely what repair fixes.
     /// Callers must hold the bucket namespace lock through the subsequent heal.
     pub(crate) async fn bucket_exists_for_heal(&self, bucket: &str) -> Result<bool> {
-        let results = futures::future::join_all(
-            self.bucket_sets()
-                .map(|(_, _, set)| async move { set.get_bucket_info(bucket, &BucketOptions::default()).await }),
-        )
-        .await;
+        const MAX_CONCURRENT_BUCKET_SETS: usize = 32;
+        let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
+        let results = if sets.len() > MAX_CONCURRENT_BUCKET_SETS {
+            stream::iter(
+                sets.into_iter()
+                    .map(|set| async move { set.get_bucket_info(bucket, &BucketOptions::default()).await }),
+            )
+            .buffer_unordered(MAX_CONCURRENT_BUCKET_SETS)
+            .collect::<Vec<_>>()
+            .await
+        } else {
+            futures::future::join_all(
+                sets.into_iter()
+                    .map(|set| async move { set.get_bucket_info(bucket, &BucketOptions::default()).await }),
+            )
+            .await
+        };
         let mut first_error = None;
         for result in results {
             match result {
