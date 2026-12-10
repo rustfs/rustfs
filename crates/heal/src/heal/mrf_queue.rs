@@ -2521,20 +2521,51 @@ struct ReplaySource {
     intents: Vec<MrfIntent>,
     truncated_bytes: usize,
     cleanup: ReplayCleanup,
-    lifecycle: HashMap<[u8; 32], VecDeque<ResponsibilityCheckpoint>>,
+    lifecycle: VecDeque<ResponsibilityCheckpoint>,
     lifecycle_format_version: u8,
 }
 
-fn take_lifecycle_record(
-    lifecycle: &mut HashMap<[u8; 32], VecDeque<ResponsibilityCheckpoint>>,
-    intent_digest: [u8; 32],
-) -> Option<ResponsibilityCheckpoint> {
-    let records = lifecycle.get_mut(&intent_digest)?;
-    let record = records.pop_front();
-    if records.is_empty() {
-        lifecycle.remove(&intent_digest);
+// Bind every durable intent to its companion before rearming any responsibility.
+// Current writers emit journal and companion records in the same relative order.
+fn bind_replay_lifecycle(
+    intents: &[MrfIntent],
+    records: Vec<ResponsibilityCheckpoint>,
+) -> Result<VecDeque<ResponsibilityCheckpoint>, MrfReplayError> {
+    let mut digests = intents.iter().filter(|intent| intent.kind.is_durable()).map(intent_digest);
+    let mut ordered = VecDeque::from(records);
+
+    for index in 0..ordered.len() {
+        let digest = digests.next().flatten().ok_or(MrfReplayError::InvalidLifecycle)?;
+        if ordered[index].intent_digest == digest {
+            continue;
+        }
+
+        // Older checkpoints can be out of order. Keep FIFO order among
+        // records sharing a digest, since they may name different generations.
+        let mut unmatched = HashMap::<_, VecDeque<_>>::new();
+        for record in ordered.drain(index..) {
+            unmatched.entry(record.intent_digest).or_default().push_back(record);
+        }
+        for digest in std::iter::once(Some(digest)).chain(digests) {
+            let digest = digest.ok_or(MrfReplayError::InvalidLifecycle)?;
+            let std::collections::hash_map::Entry::Occupied(mut entry) = unmatched.entry(digest) else {
+                return Err(MrfReplayError::InvalidLifecycle);
+            };
+            ordered.push_back(entry.get_mut().pop_front().ok_or(MrfReplayError::InvalidLifecycle)?);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+        return if unmatched.is_empty() {
+            Ok(ordered)
+        } else {
+            Err(MrfReplayError::InvalidLifecycle)
+        };
     }
-    record
+    if digests.next().is_some() {
+        return Err(MrfReplayError::InvalidLifecycle);
+    }
+    Ok(ordered)
 }
 
 async fn read_replay_source(max_bytes: usize, lifecycle_max_bytes: usize) -> Result<Option<ReplaySource>, MrfReplayError> {
@@ -2543,32 +2574,10 @@ async fn read_replay_source(max_bytes: usize, lifecycle_max_bytes: usize) -> Res
         let sequence = committed.sequence();
         let (intents, truncated_bytes) = decode_journal(committed.payload());
         let checkpoint = read_mrf_lifecycle_checkpoint(owner, sequence, max_bytes, lifecycle_max_bytes).await?;
-        if let Some(checkpoint) = checkpoint.as_ref() {
-            // Validate the complete owner before rearming or submitting any
-            // intent. Different source generations may share an intent digest.
-            let mut counts = HashMap::new();
-            for intent in intents.iter().filter(|intent| intent.kind.is_durable()) {
-                let digest = intent_digest(intent).ok_or(MrfReplayError::InvalidLifecycle)?;
-                *counts.entry(digest).or_insert(0usize) += 1;
-            }
-            for record in &checkpoint.records {
-                match counts.get_mut(&record.intent_digest) {
-                    Some(count) if *count > 0 => *count -= 1,
-                    _ => return Err(MrfReplayError::InvalidLifecycle),
-                }
-            }
-            if counts.values().any(|count| *count != 0) {
-                return Err(MrfReplayError::InvalidLifecycle);
-            }
-        }
-        let (lifecycle_format_version, records) = match checkpoint {
-            Some(checkpoint) => (checkpoint.format_version, checkpoint.records),
-            None => (MRF_LIFECYCLE_FORMAT_VERSION, Vec::new()),
+        let (lifecycle_format_version, lifecycle) = match checkpoint {
+            Some(checkpoint) => (checkpoint.format_version, bind_replay_lifecycle(&intents, checkpoint.records)?),
+            None => (MRF_LIFECYCLE_FORMAT_VERSION, VecDeque::new()),
         };
-        let mut lifecycle: HashMap<[u8; 32], VecDeque<ResponsibilityCheckpoint>> = HashMap::with_capacity(records.len());
-        for record in records {
-            lifecycle.entry(record.intent_digest).or_default().push_back(record);
-        }
         return Ok(Some(ReplaySource {
             intents,
             truncated_bytes,
@@ -2592,7 +2601,7 @@ async fn read_replay_source(max_bytes: usize, lifecycle_max_bytes: usize) -> Res
         intents,
         truncated_bytes,
         cleanup: ReplayCleanup::Legacy,
-        lifecycle: HashMap::new(),
+        lifecycle: VecDeque::new(),
         lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
     }))
 }
@@ -2692,19 +2701,18 @@ async fn replay_into(
     let mut partial_writes = Vec::new();
     let mut retired_system_metadata = 0usize;
     for mut intent in intents {
+        let durable = intent.kind.is_durable();
+        let restored = if durable { lifecycle.pop_front() } else { None };
         if ecstore_is_meta_bucketname(intent.bucket.as_ref()) {
             // System metadata buckets (`.rustfs.sys` / `.minio.sys`) have no
             // user-bucket incarnation and cannot be discharged by user-bucket
             // MRF proofs. Retire pre-existing replay entries cleanly so they do
             // not persist forever as `legacy_generation_unknown`.
-            if intent.kind.is_durable() {
-                let _ = intent_digest(&intent).and_then(|digest| take_lifecycle_record(&mut lifecycle, digest));
-            }
             rustfs_common::mrf_channel::release_mrf_intent(&intent);
             retired_system_metadata = retired_system_metadata.saturating_add(1);
             continue;
         }
-        if intent.kind.is_durable() {
+        if durable {
             if !matches!(
                 rustfs_common::mrf_channel::try_rearm_mrf_replay_intent(&mut intent),
                 MrfIngressResult::Enqueued
@@ -2716,7 +2724,6 @@ async fn replay_into(
             if let Ok(Some(anchor)) = manager.durable_mrf_repair_anchor(&intent).await {
                 durable_replay_anchors.push(anchor);
             }
-            let restored = intent_digest(&intent).and_then(|digest| take_lifecycle_record(&mut lifecycle, digest));
             partial_writes.push((intent, restored));
             continue;
         }
@@ -2732,9 +2739,6 @@ async fn replay_into(
         );
         counter!("rustfs_heal_mrf_retired_system_metadata_total")
             .increment(u64::try_from(retired_system_metadata).unwrap_or(u64::MAX));
-    }
-    if lifecycle.values().any(|records| !records.is_empty()) {
-        rearm_incomplete = true;
     }
 
     // Drain the replayed intents immediately; whatever the manager refuses
@@ -2757,8 +2761,8 @@ async fn replay_into(
                 if let Ok(Some(anchor)) = manager.durable_mrf_repair_anchor(&intent).await {
                     durable_replay_anchors.push(anchor);
                 }
-                let restored = intent_digest(&intent).and_then(|digest| take_lifecycle_record(&mut lifecycle, digest));
-                partial_writes.push((intent, restored));
+                // Work already armed in the queue has no record in this replay's companion.
+                partial_writes.push((intent, None));
                 continue;
             }
             match submit_mrf_heal_request(manager, &intent, None).await {
@@ -3878,6 +3882,45 @@ mod tests {
         assert!(!encode_intent(&invalid, &mut bytes));
         assert_eq!(bytes, b"prefix");
         assert_eq!(intent_digest(&invalid), None);
+    }
+
+    #[test]
+    fn replay_binds_ordered_and_legacy_shuffled_lifecycle_generations() {
+        let mut a = intent("bucket", "one", 0);
+        a.kind = MrfKind::PartialWrite;
+        let mut b = intent("bucket", "two", 0);
+        b.kind = MrfKind::PartialWrite;
+        let make_record = |intent: &MrfIntent, id| ResponsibilityCheckpoint {
+            intent_digest: intent_digest(intent).expect("valid durable intent"),
+            responsibility_id: Uuid::from_u128(id),
+            source_bucket_incarnation_id: Some(Uuid::from_u128(id + 10)),
+            last_operator_acceptance: None,
+            state: partial_write::ResponsibilityState::Active {},
+        };
+        let first = make_record(&a, 1);
+        let second = make_record(&b, 2);
+        let third = make_record(&a, 3);
+        let mut hint = intent("bucket", "hint", 0);
+        hint.kind = MrfKind::MetadataCorruption;
+        let intents = [a.clone(), hint, b, a];
+        let expected = VecDeque::from(vec![first.clone(), second.clone(), third.clone()]);
+
+        let current = expected.clone().into();
+        assert_eq!(bind_replay_lifecycle(&intents, current).expect("ordered checkpoint"), expected);
+        assert_eq!(
+            bind_replay_lifecycle(&intents, vec![first.clone(), third.clone(), second.clone()])
+                .expect("older shuffled companion"),
+            expected,
+            "same-digest generations must retain their relative order after an already-matched prefix",
+        );
+        assert!(matches!(
+            bind_replay_lifecycle(&intents, vec![second.clone(), first.clone()]),
+            Err(MrfReplayError::InvalidLifecycle)
+        ));
+        assert!(matches!(
+            bind_replay_lifecycle(&intents, vec![first.clone(), second, third, first]),
+            Err(MrfReplayError::InvalidLifecycle)
+        ));
     }
 
     #[test]
