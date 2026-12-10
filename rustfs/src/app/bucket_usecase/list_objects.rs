@@ -252,10 +252,22 @@ impl DefaultBucketUsecase {
                     }
                 }
                 (None, None) => {
-                    let (continuation_token, start_after) = if request.allow_v1_scan_marker
+                    // A V1 marker may be a server-issued scan cursor or a literal key that
+                    // happens to end in the scan tag. Only a cursor validated against this
+                    // bucket, prefix and delimiter resumes the scan; everything else is a
+                    // literal marker (S3 clients continue from the last Key).
+                    let v1_marker_resumes_scan = request.allow_v1_scan_marker
                         && params.decoded_continuation_token.is_none()
-                        && params.start_after_for_query.as_deref().is_some_and(is_v1_passthrough_cursor)
-                    {
+                        && params.start_after_for_query.as_deref().is_some_and(|marker| {
+                            is_v1_passthrough_cursor(marker)
+                                && crate::storage::ECStore::marker_resumes_scan(
+                                    bucket,
+                                    &params.prefix,
+                                    params.delimiter.as_deref(),
+                                    marker,
+                                )
+                        });
+                    let (continuation_token, start_after) = if v1_marker_resumes_scan {
                         (params.start_after_for_query.clone(), None)
                     } else {
                         (params.decoded_continuation_token.clone(), params.start_after_for_query.clone())
@@ -1084,23 +1096,35 @@ mod tests {
             }
             assert_eq!(dash_prefixes, vec!["q-A-", "q-C-", "q-G-"]);
 
-            // 3. A tampered/mismatched V1 scan cursor must fail closed with InvalidArgument.
+            // 3. A tampered V1 scan-shaped marker is a literal key: live AWS S3 treats every
+            // V1 marker as a key, so the listing resumes after it instead of failing closed.
             let bad_scan = "p/A/[rustfs_cache:v2,scan:1,payload:not-valid-base64!!!]";
-            let err = usecase
-                .execute_list_objects(
-                    envelope(),
-                    gateway_dto::ListObjectsInput {
-                        bucket: bucket.clone(),
-                        prefix: Some("p/".to_owned()),
-                        delimiter: Some("/".to_owned()),
-                        marker: Some(bad_scan.to_owned()),
-                        max_keys: Some(5),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect_err("forged V1 scan cursor must be rejected");
-            assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+            let mut tampered_marker: Option<String> = Some(bad_scan.to_owned());
+            let mut tampered_prefixes = Vec::new();
+            for _ in 0..20 {
+                let out = usecase
+                    .execute_list_objects(
+                        envelope(),
+                        gateway_dto::ListObjectsInput {
+                            bucket: bucket.clone(),
+                            prefix: Some("p/".to_owned()),
+                            delimiter: Some("/".to_owned()),
+                            marker: tampered_marker.clone(),
+                            max_keys: Some(5),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("a tampered V1 marker is a literal key");
+                tampered_prefixes.extend(out.common_prefixes.into_iter().map(|cp| cp.prefix));
+                if !out.is_truncated {
+                    break;
+                }
+                tampered_marker = out.next_marker;
+            }
+            // The marker sorts inside p/A/, so AWS omits that folded prefix and returns only
+            // the prefixes that follow the marker (live AWS probe, us-east-1, 2026-12-10).
+            assert_eq!(tampered_prefixes, vec!["p/C/", "p/G/"]);
 
             // 4. V2 StartAfter remains strictly literal even when shaped like a scan cursor.
             let v2_literal_start_after = usecase
