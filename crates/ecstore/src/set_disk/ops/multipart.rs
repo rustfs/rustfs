@@ -13937,14 +13937,27 @@ mod tests {
 
     #[tokio::test]
     async fn list_multipart_uploads_hides_uploads_from_another_incarnation() {
-        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        use crate::storage_api_contracts::bucket::{BucketOperations as _, MakeBucketOptions};
+
+        let (_temp_dirs, store) = crate::bucket::metadata_sys::test_support::isolated_store_over_temp_disks().await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
         let bucket = "multipart-incarnation-list-bucket";
         let object = "object";
-        for disk in &disk_stores {
-            disk.make_volume(bucket).await.expect("bucket volume should be created");
-        }
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket metadata should be created in the isolated instance");
+        let set_disks = store.pools[0].disk_set[0].clone();
+        let disk_stores = set_disks
+            .disk_inventory()
+            .await
+            .into_iter()
+            .map(|disk| disk.expect("the fixture has four real disks"))
+            .collect::<Vec<_>>();
 
-        let incarnation = Uuid::new_v4();
+        let incarnation = crate::bucket::metadata_sys::get_bucket_incarnation_id_in(&store.ctx, bucket)
+            .await
+            .expect("current bucket incarnation should be initialized");
         let (fence, _loss_handle) = NamespaceLockFence::loss_handle_for_test();
         let current = set_disks
             .new_multipart_upload(
@@ -13958,10 +13971,25 @@ mod tests {
             )
             .await
             .expect("current multipart upload should be created");
-        set_disks
+        let legacy = set_disks
             .new_multipart_upload(bucket, object, &ObjectOptions::default())
             .await
             .expect("legacy multipart upload should be created");
+        let bucket_created = crate::bucket::metadata_sys::created_at_in(&store.ctx, bucket)
+            .await
+            .expect("legacy lifetime checks should use this instance's bucket creation time");
+        let legacy_path = SetDisks::get_upload_id_dir(bucket, object, &legacy.upload_id);
+        for disk in &disk_stores {
+            let mut metadata = disk
+                .read_version("", RUSTFS_META_MULTIPART_BUCKET, &legacy_path, "", &ReadOptions::default())
+                .await
+                .expect("read legacy upload metadata");
+            // Model a legacy upload left by the previous bucket lifetime, not a valid current upload.
+            metadata.mod_time = Some(bucket_created - time::Duration::seconds(1));
+            disk.write_metadata(bucket, RUSTFS_META_MULTIPART_BUCKET, &legacy_path, metadata)
+                .await
+                .expect("persist the previous lifetime's upload on every disk");
+        }
 
         let unscoped = set_disks
             .list_multipart_uploads_for_incarnation(bucket, object, None, None, None, 1000, None)
@@ -13980,6 +14008,31 @@ mod tests {
         assert_eq!(
             runtime_sources::upload_uuid_suffix(&scoped.uploads[0].upload_id),
             runtime_sources::upload_uuid_suffix(&current.upload_id)
+        );
+
+        let current_legacy = set_disks
+            .new_multipart_upload(bucket, object, &ObjectOptions::default())
+            .await
+            .expect("current-lifetime legacy upload should be created");
+        let (metadata, _) = set_disks
+            .check_upload_id_exists(bucket, object, &current_legacy.upload_id, false)
+            .await
+            .expect("read the current-lifetime legacy fixture");
+        assert!(metadata.mod_time.is_some_and(|initiated| initiated >= bucket_created));
+        let compatible = set_disks
+            .list_multipart_uploads_for_incarnation(bucket, object, None, None, None, 1000, Some(incarnation))
+            .await
+            .expect("listing should keep current-lifetime legacy uploads");
+        assert_eq!(
+            compatible
+                .uploads
+                .iter()
+                .map(|upload| runtime_sources::upload_uuid_suffix(&upload.upload_id))
+                .collect::<HashSet<_>>(),
+            HashSet::from([
+                runtime_sources::upload_uuid_suffix(&current.upload_id),
+                runtime_sources::upload_uuid_suffix(&current_legacy.upload_id),
+            ])
         );
     }
 

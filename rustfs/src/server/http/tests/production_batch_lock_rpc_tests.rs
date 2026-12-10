@@ -990,7 +990,7 @@ async fn queued_rpc_deadline_never_reaches_backend(cluster: &mut Cluster) {
     // Preserve the production RemoteClient and authenticated request path while
     // making the real tonic Channel queue observable with one occupied permit.
     let peer = 2;
-    let address = endpoint(&cluster.peers[peer].rpc, false).url.to_string();
+    let address = endpoint(&cluster.peers[peer].rpc, false).grid_host();
     let original_channel = rustfs_common::cached_connection(&address)
         .await
         .expect("warmup cached the production control channel");

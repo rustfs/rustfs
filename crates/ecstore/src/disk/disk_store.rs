@@ -3517,17 +3517,21 @@ impl DiskAPI for LocalDiskWrapper {
             let started = time::Instant::now();
             self.metrics.record_operation_call("disk_info");
             let probe = async {
-                #[cfg(test)]
-                if let Ok(delay) = DISK_INFO_PROBE_DELAY_FOR_TEST.try_with(|delay| *delay) {
-                    tokio::time::sleep(delay).await;
-                }
-                let result = self.disk.disk_info(opts).await?;
-                if let Some(current_disk_id) = *self.disk_id.read().await
-                    && Some(current_disk_id) != result.id
-                {
-                    return Err(DiskError::DiskNotFound);
-                }
-                Ok(result)
+                self.with_native_resources(async {
+                    self.check_disk_stale().await?;
+                    #[cfg(test)]
+                    if let Ok(delay) = DISK_INFO_PROBE_DELAY_FOR_TEST.try_with(|delay| *delay) {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let result = self.disk.disk_info(opts).await?;
+                    if let Some(current_disk_id) = *self.disk_id.read().await
+                        && Some(current_disk_id) != result.id
+                    {
+                        return Err(DiskError::DiskNotFound);
+                    }
+                    Ok(result)
+                })
+                .await?
             };
             let timeout = get_drive_disk_info_timeout();
             let result = if timeout.is_zero() {
@@ -5168,8 +5172,16 @@ mod tests {
         };
         use std::num::NonZeroU16;
 
+        #[derive(Clone, Copy, Debug)]
+        enum Probe {
+            DiskId,
+            Online,
+            CachedDiskInfo,
+            ColdDiskInfo,
+        }
+
         for read in [false, true] {
-            for online in [false, true] {
+            for probe in [Probe::DiskId, Probe::Online, Probe::CachedDiskInfo, Probe::ColdDiskInfo] {
                 let dir = tempfile::tempdir().expect("format probe fixture");
                 let mut endpoint = Endpoint::try_from(dir.path().to_str().expect("fixture path")).expect("local endpoint");
                 endpoint.set_pool_index(0);
@@ -5179,10 +5191,19 @@ mod tests {
                 tokio::fs::create_dir_all(&meta).await.expect("metadata directory");
                 let mut format = FormatV3::new(1, 1);
                 format.erasure.this = format.erasure.sets[0][0];
+                // Capacity caches capture the ID at open; a cold cache must start before format publication.
+                let cold_disk = if matches!(probe, Probe::ColdDiskInfo) {
+                    Some(Arc::new(LocalDisk::new(&endpoint, false).await.expect("cold disk")))
+                } else {
+                    None
+                };
                 tokio::fs::write(meta.join(FORMAT_CONFIG_FILE), format.to_json().expect("format bytes"))
                     .await
                     .expect("write format");
-                let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("formatted disk"));
+                let disk = match cold_disk {
+                    Some(disk) => disk,
+                    None => Arc::new(LocalDisk::new(&endpoint, false).await.expect("formatted disk")),
+                };
                 {
                     let mut cache = disk.format_info.write().await;
                     cache.last_check = None;
@@ -5197,6 +5218,11 @@ mod tests {
                     let _ = release_rx.blocking_recv();
                 });
                 let wrapper = Arc::new(LocalDiskWrapper::new(disk, false));
+                if matches!(probe, Probe::CachedDiskInfo) {
+                    wrapper.set_disk_id_state(Some(format.erasure.this)).await;
+                } else if matches!(probe, Probe::ColdDiskInfo) {
+                    assert!(wrapper.disk_id.read().await.is_none(), "cold capacity probe has no wrapper identity");
+                }
                 let a = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
                 let b = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
                 let shared = AdaptivePermitSetOwner::new(NonZeroU16::MIN, vec![a.clone(), b.clone()]).expect("catalog");
@@ -5220,10 +5246,17 @@ mod tests {
                     let node = node.clone();
                     async move {
                         let operation = async {
-                            if online {
-                                assert!(wrapper.is_online().await);
-                            } else {
-                                wrapper.get_disk_id().await.expect("disk identity");
+                            match probe {
+                                Probe::DiskId => {
+                                    wrapper.get_disk_id().await.expect("disk identity");
+                                }
+                                Probe::Online => assert!(wrapper.is_online().await),
+                                Probe::CachedDiskInfo | Probe::ColdDiskInfo => {
+                                    wrapper
+                                        .disk_info(&DiskInfoOptions::default())
+                                        .await
+                                        .expect("cached disk info");
+                                }
                             }
                         };
                         if remote {
@@ -5255,7 +5288,7 @@ mod tests {
                 })
                 .await
                 .expect("native probe releases its device");
-                assert_eq!(held, [0, 1, 0], "read={read}, online={online}");
+                assert_eq!(held, [0, 1, 0], "read={read}, probe={probe:?}");
                 assert!(healthy_available);
                 assert_eq!([node.completed(), a.completed(), b.completed()], [Some(0), Some(0), Some(0)]);
                 assert_eq!(wrapper.get_disk_id().await.expect("format remains readable"), Some(format.erasure.this));
