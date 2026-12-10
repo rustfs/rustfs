@@ -92,10 +92,7 @@ tokio::task_local! {
 }
 
 #[cfg(test)]
-async fn walk_test_stream(
-    cancel: &CancellationToken,
-    sender: &Sender<MetaCacheEntry>,
-) -> Option<crate::disk::error::Result<()>> {
+async fn walk_test_stream(cancel: &CancellationToken, sender: &Sender<MetaCacheEntry>) -> Option<crate::disk::error::Result<()>> {
     let mut input = WALK_TEST_INPUTS
         .try_with(|inputs| inputs.borrow_mut().pop_front())
         .ok()

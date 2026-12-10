@@ -1298,9 +1298,10 @@ impl ECStore {
                                 .pool_metadata_failure()
                                 .is_some_and(|failure| failure.kind == crate::error::PoolMetadataFailure::ReadUnavailable) =>
                     {
-                        return Err(Error::other(format!(
-                            "pool metadata bootstrap pending: waiting for elected writer to initialize pool.bin ({err})"
-                        )));
+                        return Err(Error::other_with_context(
+                            "pool metadata bootstrap pending: waiting for elected writer to initialize pool.bin",
+                            err,
+                        ));
                     }
                     Err(err) => return Err(err),
                 }
