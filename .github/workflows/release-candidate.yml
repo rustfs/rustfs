@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Final product version (no preview suffix)
+        description: Exact public product version (not the internal candidate ID)
         type: string
         required: true
       source_sha:

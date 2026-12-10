@@ -88,6 +88,9 @@ run_success beta-x86_64-gnu \
 run_success rc-x86_64-musl \
   $'deb_version=1.2.3~rc.4\nrpm_version=1.2.3~rc.4\nrpm_release=1\ndeb_file=rustfs-linux-x86_64-musl-v1.2.3-rc.4.deb\nrpm_file=rustfs-linux-x86_64-musl-v1.2.3-rc.4.rpm' \
   prerelease 1.2.3-rc.4 '' x86_64 musl
+run_success public-preview-x86_64-gnu \
+  $'deb_version=1.1.0~preview.1\nrpm_version=1.1.0~preview.1\nrpm_release=1\ndeb_file=rustfs-linux-x86_64-gnu-v1.1.0-preview.1.deb\nrpm_file=rustfs-linux-x86_64-gnu-v1.1.0-preview.1.rpm' \
+  prerelease 1.1.0-preview.1 '' x86_64 gnu
 run_success preview-x86_64-gnu \
   $'deb_version=1.0.0~rc.5~preview.2\nrpm_version=1.0.0~rc.5~preview.2\nrpm_release=1\ndeb_file=rustfs-linux-x86_64-gnu-v1.0.0-rc.5-preview.2.deb\nrpm_file=rustfs-linux-x86_64-gnu-v1.0.0-rc.5-preview.2.rpm' \
   preview 1.0.0-rc.5-preview.2 '' x86_64 gnu
@@ -122,6 +125,7 @@ run_failure empty-version release '' '' x86_64 gnu
 run_failure release-with-sequence release 1.2.3 1 x86_64 gnu
 run_failure release-prerelease-mismatch release 1.2.3-rc.1 '' x86_64 gnu
 run_failure prerelease-release-mismatch prerelease 1.2.3 '' x86_64 gnu
+run_failure public-preview-leading-zero prerelease 1.1.0-preview.01 '' x86_64 gnu
 run_failure preview-malformed preview 1.2.3-rc.1-preview '' x86_64 gnu
 run_failure preview-leading-zero preview 1.2.3-preview.01 '' x86_64 gnu
 run_failure preview-extra-suffix preview 1.2.3-preview.1-extra '' x86_64 gnu

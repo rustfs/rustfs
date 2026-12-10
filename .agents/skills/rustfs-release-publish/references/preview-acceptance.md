@@ -24,7 +24,7 @@ PREVIEW_SERVER_PID=$!
 
 Checks (all must pass):
 
-- `"$RUSTFS_BINARY" --version` reports the exact final `<target>` and full `CANDIDATE_SHA`. A preview suffix, another version or another source is a failure.
+- `"$RUSTFS_BINARY" --version` reports the exact public `<target>` and full `CANDIDATE_SHA`. An added internal candidate suffix, another version or another source is a failure; an explicitly requested public preview version remains part of `<target>`.
 - Wait with a bounded readiness deadline while checking the recorded server process remains alive; `curl --noproxy '*' -fsS "$S3_ENDPOINT/health/ready"` must return ready from this process's listener.
 - Startup log shows the embedded console being served (this was the regression that `fix(release): require embedded console assets` guards).
 - Open `CONSOLE_ENDPOINT` in the browser and log in with the task credentials. The dashboard must render without JS console errors; create a bucket, upload a file, download it back (byte-identical), and delete the object and bucket. Keep the server running for Phase 5.
