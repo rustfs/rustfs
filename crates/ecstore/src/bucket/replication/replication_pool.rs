@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::replication_config_store::ReplicationConfigStore;
+use super::replication_delete_retry;
 use super::replication_error_boundary::{Error as EcstoreError, is_err_object_not_found, is_err_version_not_found};
 use super::replication_filemeta_boundary::{
     MrfOpKind, MrfReplicateEntry, REPLICATE_HEAL_DELETE, ReplicateDecision, ReplicateObjectInfo, ReplicatedTargetInfo,
@@ -72,6 +73,9 @@ use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, instrument, warn};
 
+const EVENT_REPLICATION_DELETE_RETRY_JOURNAL: &str = "replication_delete_retry_journal";
+const MRF_WAKE_REPLAY_DEBOUNCE: Duration = Duration::from_secs(5);
+const MRF_RETAINED_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(30);
 const EVENT_REPLICATION_WORKER_RESIZE_SKIPPED: &str = "replication_worker_resize_skipped";
 const EVENT_REPLICATION_WORKER_RESIZED: &str = "replication_worker_resized";
 const EVENT_REPLICATION_BACKPRESSURE: &str = "replication_backpressure";
@@ -1059,6 +1063,20 @@ async fn write_mrf_replay_stamp<S: ReplicationStorage>(storage: &Arc<S>, started
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MrfReplayOutcome {
+    SkippedOrLocked,
+    Drained,
+    RetainedPending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MrfReplayTrigger {
+    Periodic,
+    DirectWake,
+    DeferredWake,
+}
+
 /// One MRF journal replay pass. The recovery leader reads the journal,
 /// re-drives every entry, and acknowledges the replayed prefix; entries that
 /// could not be admitted, and entries appended meanwhile, stay for the next pass.
@@ -1068,27 +1086,51 @@ async fn write_mrf_replay_stamp<S: ReplicationStorage>(storage: &Arc<S>, started
 /// started within that interval, read from the shared replay stamp, so a
 /// cluster replays once per interval rather than once per node. The startup
 /// pass passes `None` and always runs. A pass that finds entries records its
-/// start time. Returns whether the journal was read.
+/// start time. Returns whether the pass was skipped/locked, drained the
+/// journal, or retained pending entries for retry.
 /// Lock order: recovery leader lock -> replay stamp object lock.
-async fn replay_mrf_journal<S: ReplicationStorage>(storage: &Arc<S>, min_interval: Option<Duration>) -> bool {
+async fn replay_mrf_journal<S: ReplicationStorage>(storage: &Arc<S>, min_interval: Option<Duration>) -> MrfReplayOutcome {
     let Some(recovery_guard) = acquire_mrf_recovery_guard(storage).await else {
-        return false;
+        return MrfReplayOutcome::SkippedOrLocked;
     };
     let started_ms = unix_millis_now();
     if let Some(interval) = min_interval
         && !mrf_replay_due(read_mrf_replay_stamp(storage).await, started_ms, interval)
     {
-        return false;
+        return MrfReplayOutcome::SkippedOrLocked;
     }
 
-    let Some(entries) = load_mrf_recovery_entries(storage).await else {
-        return true;
+    let entries = load_mrf_recovery_entries(storage).await;
+    if let Some(entries) = entries.as_ref() {
+        set_durable_mrf_backlog_snapshot(durable_mrf_backlog_summary_from_entries(entries));
+    }
+    let entries = entries.unwrap_or_default();
+    // A guarded delete row can exist even when the legacy journal is absent.
+    // The leader lock gates both readers.
+    let guarded_pending = match replication_delete_retry::replay(&recovery_guard).await {
+        Ok(pending) => pending,
+        Err(error) => {
+            warn!(
+                event = EVENT_REPLICATION_DELETE_RETRY_JOURNAL,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                operation = "replay",
+                error = %error,
+                "Replication delete retry journal could not be replayed"
+            );
+            true
+        }
     };
-    if !entries.is_empty() {
+    if guarded_pending || !entries.is_empty() {
         write_mrf_replay_stamp(storage, started_ms).await;
     }
-    set_durable_mrf_backlog_snapshot(durable_mrf_backlog_summary_from_entries(&entries));
-
+    if entries.is_empty() {
+        return if guarded_pending {
+            MrfReplayOutcome::RetainedPending
+        } else {
+            MrfReplayOutcome::Drained
+        };
+    }
     let total = entries.len();
     let mut queued_count = 0usize;
     let mut retry_entries = Vec::new();
@@ -1119,17 +1161,111 @@ async fn replay_mrf_journal<S: ReplicationStorage>(storage: &Arc<S>, min_interva
             "Replayed MRF entries admitted for retry"
         );
     }
-    true
+    if retained.is_empty() && !guarded_pending {
+        MrfReplayOutcome::Drained
+    } else {
+        MrfReplayOutcome::RetainedPending
+    }
 }
 
 /// Re-runs [`replay_mrf_journal`] every `period`. The recovery leader lock keeps
 /// one pass at a time across the cluster, including the startup pass, and the
 /// shared replay stamp spaces passes from different nodes by `period`.
+#[cfg(test)]
 fn spawn_mrf_replay_loop<S: ReplicationStorage>(storage: Arc<S>, period: Duration) -> JoinHandle<()> {
+    spawn_mrf_replay_loop_with_notify(storage, period, None, MRF_WAKE_REPLAY_DEBOUNCE)
+}
+
+/// Re-runs [`replay_mrf_journal`] periodically on `period` and also wakes early
+/// when `wake_notify` signals newly flushed MRF entries or target recovery,
+/// debounced by `wake_min_interval` so an offline target cannot cause a tight
+/// replay loop. When entries remain retained after a pass, retries use bounded
+/// exponential backoff (`debounce` -> 2x -> ... -> `MRF_RETAINED_RETRY_MAX_INTERVAL`)
+/// instead of falling back to `period`.
+fn spawn_mrf_replay_loop_with_notify<S: ReplicationStorage>(
+    storage: Arc<S>,
+    period: Duration,
+    wake_notify: Option<Arc<tokio::sync::Notify>>,
+    wake_min_interval: Duration,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let debounce = wake_min_interval.min(period);
+        let max_retained_backoff = MRF_RETAINED_RETRY_MAX_INTERVAL.clamp(debounce, period);
+        let mut pending_wake_deadline: Option<tokio::time::Instant> = None;
+        let mut retained_retry_backoff: Option<Duration> = None;
         loop {
-            tokio::time::sleep(period).await;
-            replay_mrf_journal(&storage, Some(period)).await;
+            let (trigger, min_interval) = match (&wake_notify, pending_wake_deadline) {
+                (Some(notify), Some(deadline)) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(period) => {
+                            pending_wake_deadline = None;
+                            (MrfReplayTrigger::Periodic, period)
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
+                            pending_wake_deadline = None;
+                            (MrfReplayTrigger::DeferredWake, debounce)
+                        }
+                        _ = notify.notified() => {
+                            // If a retained-entry backoff is farther out than
+                            // `debounce` (e.g. 10s-30s while a target was
+                            // offline), wake promptly on target recovery or new
+                            // flushes; otherwise absorb coalesced notifications
+                            // already scheduled within `debounce`.
+                            if deadline > tokio::time::Instant::now() + debounce {
+                                pending_wake_deadline = None;
+                                (MrfReplayTrigger::DirectWake, debounce)
+                            } else {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                (Some(notify), None) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(period) => (MrfReplayTrigger::Periodic, period),
+                        _ = notify.notified() => (MrfReplayTrigger::DirectWake, debounce),
+                    }
+                }
+                (None, Some(deadline)) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(period) => {
+                            pending_wake_deadline = None;
+                            (MrfReplayTrigger::Periodic, period)
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
+                            pending_wake_deadline = None;
+                            (MrfReplayTrigger::DeferredWake, debounce)
+                        }
+                    }
+                }
+                (None, None) => {
+                    tokio::time::sleep(period).await;
+                    (MrfReplayTrigger::Periodic, period)
+                }
+            };
+            match replay_mrf_journal(&storage, Some(min_interval)).await {
+                MrfReplayOutcome::Drained => {
+                    pending_wake_deadline = None;
+                    retained_retry_backoff = None;
+                }
+                MrfReplayOutcome::RetainedPending => {
+                    let next_delay = match retained_retry_backoff {
+                        Some(current) => current.saturating_mul(2).min(max_retained_backoff),
+                        None => debounce,
+                    };
+                    retained_retry_backoff = Some(next_delay);
+                    pending_wake_deadline = Some(tokio::time::Instant::now() + next_delay);
+                }
+                MrfReplayOutcome::SkippedOrLocked => {
+                    if matches!(trigger, MrfReplayTrigger::DirectWake | MrfReplayTrigger::DeferredWake) {
+                        // A recent replay pass or leader lock suppressed the
+                        // wake; keep one deferred pass armed after `debounce`
+                        // so a single lock collision never drops back to the
+                        // full `period`.
+                        pending_wake_deadline = Some(tokio::time::Instant::now() + debounce);
+                    }
+                }
+            }
         }
     })
 }
@@ -1182,6 +1318,7 @@ pub struct ReplicationPool<S: ReplicationStorage> {
     mrf_replica_rx: Arc<Mutex<Receiver<ReplicationOperation>>>,
     mrf_save_tx: Sender<MrfReplicateEntry>,
     mrf_save_rx: Mutex<Option<Receiver<MrfReplicateEntry>>>,
+    mrf_replay_notify: Arc<tokio::sync::Notify>,
 
     // MRF worker lifecycle
     mrf_worker_cancellations: Mutex<Vec<CancellationToken>>,
@@ -1239,6 +1376,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
             mrf_replica_rx: Arc::new(Mutex::new(mrf_replica_rx)),
             mrf_save_tx,
             mrf_save_rx: Mutex::new(Some(mrf_save_rx)),
+            mrf_replay_notify: Arc::new(tokio::sync::Notify::new()),
             mrf_worker_cancellations: Mutex::new(Vec::with_capacity(worker_counts.mrf_workers)),
             mrf_stop_tx,
             mrf_worker_size: AtomicI32::new(0),
@@ -1646,6 +1784,40 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
 
     /// Queues a replica delete task
     pub async fn queue_replica_delete_task(&self, doi: DeletedObjectReplicationInfo) -> ReplicationQueueAdmission {
+        let guarded = if replication_delete_retry::is_live_client_delete(&doi) {
+            replication_delete_retry::admit(&self.storage, &doi).await
+        } else if doi.op_type == ReplicationType::Heal {
+            replication_delete_retry::owns(&self.storage, &doi).await
+        } else {
+            Ok(false)
+        };
+        match guarded {
+            Ok(true) => {
+                self.mrf_replay_notify.notify_one();
+                return if doi.op_type == ReplicationType::Heal {
+                    ReplicationQueueAdmission::Skipped
+                } else {
+                    ReplicationQueueAdmission::Queued
+                };
+            }
+            Ok(false) => {}
+            Err(error) => {
+                warn!(
+                    event = EVENT_REPLICATION_DELETE_RETRY_JOURNAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    operation = "admit",
+                    bucket = %doi.bucket,
+                    object = %doi.delete_object.object_name,
+                    error = %error,
+                    "Replication delete retry journal state could not be verified"
+                );
+                // A healer cannot prove exclusive ownership of this delete.
+                if doi.op_type == ReplicationType::Heal {
+                    return ReplicationQueueAdmission::Skipped;
+                }
+            }
+        }
         if !self.in_flight.try_begin_delete(&doi) {
             debug!(
                 event = EVENT_REPLICATION_IN_FLIGHT_SKIPPED,
@@ -1768,7 +1940,12 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
             0 => period,
             milliseconds => Duration::from_millis(milliseconds.max(10)),
         };
-        let handle = spawn_mrf_replay_loop(self.storage.clone(), period);
+        let handle = spawn_mrf_replay_loop_with_notify(
+            self.storage.clone(),
+            period,
+            Some(self.mrf_replay_notify.clone()),
+            MRF_WAKE_REPLAY_DEBOUNCE,
+        );
         self.task_handles.lock().await.push(handle);
     }
 
@@ -2619,6 +2796,12 @@ async fn process_replication_operation<S: ReplicationStorage>(
         ReplicationOperation::Delete(del_info) => {
             let _backlog = ReplicationBacklogGuard::for_delete(stats, del_info.as_ref());
             let _in_flight = ReplicationInFlightGuard::for_delete(in_flight, del_info.as_ref());
+            if let Ok(true) = replication_delete_retry::owns(&storage, &del_info).await {
+                if let Some(pool) = runtime_sources::replication_pool() {
+                    pool.notify_mrf_replay();
+                }
+                return;
+            }
             // The delete request already succeeded, so a source lock that is
             // still held (a bulk delete keeps its key locks until the whole
             // batch commits) must not cost the replication: journal it for
@@ -3114,6 +3297,7 @@ pub trait ReplicationPoolTrait: std::fmt::Debug {
     /// retry, and live re-dispatch would loop unboundedly against a down
     /// target.
     async fn persist_mrf_entry(&self, entry: MrfReplicateEntry) -> ReplicationQueueAdmission;
+    fn notify_mrf_replay(&self) {}
     async fn resize(&self, priority: ReplicationPriority, max_workers: usize, max_l_workers: usize);
     async fn get_bucket_resync_status(&self, bucket: &str) -> Result<BucketReplicationResyncStatus, EcstoreError>;
     async fn read_durable_bucket_resync_status(&self, bucket: &str) -> Result<BucketReplicationResyncStatus, EcstoreError>;
@@ -3162,6 +3346,10 @@ impl<S: ReplicationStorage> ReplicationPoolTrait for ReplicationPool<S> {
 
     async fn persist_mrf_entry(&self, entry: MrfReplicateEntry) -> ReplicationQueueAdmission {
         self.queue_mrf_save_admission(entry, "delete_marker_purge").await
+    }
+
+    fn notify_mrf_replay(&self) {
+        self.mrf_replay_notify.notify_one();
     }
 
     async fn resize(&self, priority: ReplicationPriority, max_workers: usize, max_l_workers: usize) {
@@ -4065,6 +4253,7 @@ mod tests {
             mrf_replica_rx: Arc::new(Mutex::new(mrf_replica_rx)),
             mrf_save_tx,
             mrf_save_rx: Mutex::new(Some(mrf_save_rx)),
+            mrf_replay_notify: Arc::new(tokio::sync::Notify::new()),
             mrf_worker_cancellations: Mutex::new(Vec::new()),
             mrf_stop_tx,
             mrf_worker_size: AtomicI32::new(0),
@@ -7178,19 +7367,22 @@ mod tests {
         let journal_is_empty = || shared.data.lock().expect("test data lock should not be poisoned").is_empty();
 
         persist_backlog("first");
-        assert!(replay_mrf_journal(&node_a, Some(interval)).await, "node A's periodic pass should replay");
+        assert!(
+            replay_mrf_journal(&node_a, Some(interval)).await != MrfReplayOutcome::SkippedOrLocked,
+            "node A's periodic pass should replay"
+        );
         assert!(journal_is_empty(), "node A's pass should acknowledge the replayed entry");
 
         // Node B's timer fires within the same interval with a backlog present.
         persist_backlog("second");
         assert!(
-            !replay_mrf_journal(&node_b, Some(interval)).await,
+            replay_mrf_journal(&node_b, Some(interval)).await == MrfReplayOutcome::SkippedOrLocked,
             "a node must not replay within one interval of another node's pass"
         );
         assert!(!journal_is_empty(), "the backlog should wait for the next interval");
 
         assert!(
-            replay_mrf_journal(&node_b, None).await,
+            replay_mrf_journal(&node_b, None).await != MrfReplayOutcome::SkippedOrLocked,
             "the startup pass should replay regardless of the shared stamp"
         );
         assert!(journal_is_empty(), "the startup pass should acknowledge the replayed entry");
@@ -7198,7 +7390,7 @@ mod tests {
         persist_backlog("third");
         tokio::time::sleep(interval).await;
         assert!(
-            replay_mrf_journal(&node_a, Some(interval)).await,
+            replay_mrf_journal(&node_a, Some(interval)).await != MrfReplayOutcome::SkippedOrLocked,
             "a periodic pass should replay once the interval has elapsed"
         );
         assert!(journal_is_empty(), "the due pass should acknowledge the replayed entry");
