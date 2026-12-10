@@ -97,6 +97,7 @@ use rustfs_utils::http::{
     strip_internal_prefix_preserving_case,
 };
 use rustfs_utils::{DEFAULT_SIP_HASH_KEY, get_env_usize, sip_hash};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::pin::Pin;
@@ -2577,7 +2578,7 @@ pub fn get_heal_replicate_object_info<'a>(
     rcfg: &'a ReplicationConfig,
 ) -> BoxFuture<'a, Result<ReplicateObjectInfo>> {
     Box::pin(async move {
-        let mut oi = oi.clone();
+        let mut oi = Cow::Borrowed(oi);
         let delete_path = heal_uses_delete_replication_path(oi.delete_marker, &oi.version_purge_status);
         let stored_delete_decision = if delete_path && !oi.replication_decision.is_empty() {
             Some(parse_replicate_decision(&oi.bucket, &oi.replication_decision)?)
@@ -2590,11 +2591,11 @@ pub fn get_heal_replicate_object_info<'a>(
             && let Some(role) = effective_role_target_arn(rc)
         {
             if oi.version_purge_status_internal.is_none() && !oi.version_purge_status.is_empty() {
-                oi.version_purge_status_internal = Some(format!("{role}={};", oi.version_purge_status.as_str()));
+                oi.to_mut().version_purge_status_internal = Some(format!("{role}={};", oi.version_purge_status.as_str()));
             }
 
             if oi.replication_status_internal.is_none() && !oi.replication_status.is_empty() {
-                oi.replication_status_internal = Some(format!("{role}={};", oi.replication_status.as_str()));
+                oi.to_mut().replication_status_internal = Some(format!("{role}={};", oi.replication_status.as_str()));
             }
         }
 
@@ -2657,7 +2658,7 @@ pub fn get_heal_replicate_object_info<'a>(
         let existing_obj_resync = if delete_path && !has_stored_delete_decision && !delete_state.0 && !delete_state.1 {
             Default::default()
         } else {
-            rcfg.resync(oi.clone(), dsc.clone(), &replication_state.targets).await
+            rcfg.resync(oi.as_ref(), &dsc, &replication_state.targets).await
         };
         let target_statuses = replication_state.targets.clone();
         let target_purge_statuses = replication_state.purge_targets.clone();
@@ -2674,11 +2675,11 @@ pub fn get_heal_replicate_object_info<'a>(
             version_id: oi.version_id,
             etag: oi.etag.clone(),
             mod_time: oi.mod_time,
-            replication_status: oi.replication_status,
+            replication_status: oi.replication_status.clone(),
             replication_status_internal: oi.replication_status_internal.clone(),
             delete_marker: oi.delete_marker,
             version_purge_status_internal: oi.version_purge_status_internal.clone(),
-            version_purge_status: oi.version_purge_status,
+            version_purge_status: oi.version_purge_status.clone(),
             replication_state: Some(replication_state),
             op_type: ReplicationType::Heal,
             event_type: "".to_string(),
