@@ -7858,6 +7858,34 @@ fn republishes_data_movement_delete_marker(opts: &ObjectOptions, goi: &ObjectInf
         && opts.version_id.as_deref().and_then(|id| Uuid::parse_str(id).ok()) == Some(goi.version_id.unwrap_or_else(Uuid::nil))
 }
 
+/// Whether an authorized replication DELETE re-delivers the creation of a
+/// delete marker this set already holds.
+///
+/// The source's S3 client re-sends a marker-creation DELETE when its response
+/// is lost after the target committed it. Resolved like a replica marker
+/// purge, the retry removes the marker it just created: the same request
+/// alternately creates and removes it, and the key stays readable here after
+/// it was deleted on the source.
+///
+/// Limited to `replica_delete_marker_create`, the one request shape that is
+/// only ever a creation. A null marker and a marker that is being purged
+/// locally keep their existing handling.
+fn redelivers_replica_delete_marker_create(opts: &ObjectOptions, goi: &ObjectInfo, version_found: bool) -> bool {
+    opts.replica_delete_marker_create
+        && opts.delete_marker
+        && !opts.data_movement
+        && version_found
+        && goi.delete_marker
+        && opts.delete_marker_replication_status() == ReplicationStatusType::Replica
+        && opts.version_purge_status().is_empty()
+        && goi.version_purge_status.is_empty()
+        && opts
+            .version_id
+            .as_deref()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .is_some_and(|id| !id.is_nil() && goi.version_id == Some(id))
+}
+
 /// Whether a plain client delete addressed to an explicit version removed an
 /// existing delete marker, so the response must carry delete-marker semantics
 /// (`x-amz-delete-marker: true` / `DeleteMarker` in `DeleteObjects` entries).
@@ -7883,6 +7911,12 @@ fn explicit_delete_removed_marker(opts: &ObjectOptions, goi: &ObjectInfo, versio
 
 fn resolve_delete_version_state(opts: &ObjectOptions, goi: &ObjectInfo, version_found: bool) -> (bool, bool) {
     if republishes_data_movement_delete_marker(opts, goi, version_found) {
+        return (true, true);
+    }
+    // Republish in place: the marker and its other replication metadata stay,
+    // and a drive that missed a first delivery that reached quorum receives
+    // the marker.
+    if redelivers_replica_delete_marker_create(opts, goi, version_found) {
         return (true, true);
     }
     let mut mark_delete = goi.version_id.is_some() || ((opts.versioned || opts.version_suspended) && opts.version_id.is_none());

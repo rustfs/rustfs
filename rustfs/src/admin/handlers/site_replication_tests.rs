@@ -2093,16 +2093,186 @@ async fn test_site_replicator_policy_allows_object_lock_replication() {
         );
     }
 
-    // Governance bypass stays denied: replication must not be able to erase a retained
-    // version on the peer.
+    // The receiving site lets a replicated version purge, or a replicated change that weakens
+    // GOVERNANCE retention, through only when the caller itself holds the bypass action;
+    // replication forwards no bypass header. Without it a version deleted on the source with an
+    // authorized bypass is refused by the peer and the sites stay diverged until the lock lapses
+    // (rustfs/rustfs#6850).
     let bypass_args = rustfs_policy::policy::Args {
         action: Action::S3Action(S3Action::BypassGovernanceRetentionAction),
         ..base_args
     };
     assert!(
-        !policy.is_allowed(&bypass_args).await,
-        "site replicator must not be granted governance bypass"
+        policy.is_allowed(&bypass_args).await,
+        "site replicator must hold governance bypass on objects to replicate a bypass-authorized version purge"
     );
+    // The grant is on objects only, as the action is evaluated: a bucket-level resource gets nothing.
+    let bypass_on_bucket = rustfs_policy::policy::Args {
+        object: "",
+        ..bypass_args
+    };
+    assert!(
+        !policy.is_allowed(&bypass_on_bucket).await,
+        "governance bypass is granted on object resources only"
+    );
+}
+
+/// The shipped replicator policy with the governance-bypass action taken out: what a site that
+/// created the account before the grant existed still has in IAM.
+fn site_replicator_policy_without_governance_bypass() -> Policy {
+    let mut value = serde_json::to_value(site_replicator_service_account_policy().expect("policy should parse"))
+        .expect("policy should serialize");
+    let mut removed = 0;
+    for statement in value["Statement"].as_array_mut().expect("statements") {
+        let actions = statement["Action"].as_array_mut().expect("actions");
+        let before = actions.len();
+        actions.retain(|action| action != "s3:BypassGovernanceRetention");
+        removed += before - actions.len();
+    }
+    assert_eq!(removed, 1, "exactly the governance-bypass action is removed");
+    serde_json::from_value(value).expect("policy without governance bypass should parse")
+}
+
+// An account whose stored policy predates the governance-bypass grant is refreshed by the reconciler.
+#[tokio::test]
+async fn test_site_replicator_policy_without_governance_bypass_is_not_current() {
+    let shipped = site_replicator_service_account_policy().expect("policy should parse");
+    assert!(site_replicator_policy_is_current(Some(&shipped)).await);
+
+    let without_bypass = site_replicator_policy_without_governance_bypass();
+
+    // Everything else the stored policy granted before is still there, so only the missing
+    // governance bypass can make it stale.
+    let groups: Option<Vec<String>> = None;
+    let claims = HashMap::new();
+    let conditions = HashMap::new();
+    let force_delete = rustfs_policy::policy::Args {
+        account: SITE_REPLICATOR_SERVICE_ACCOUNT,
+        groups: &groups,
+        action: Action::S3Action(S3Action::ForceDeleteObjectAction),
+        conditions: &conditions,
+        is_owner: false,
+        claims: &claims,
+        deny_only: false,
+        bucket: "photos",
+        object: "image.jpg",
+    };
+    let generate_data_key = rustfs_policy::policy::Args {
+        action: Action::KmsAction(rustfs_policy::policy::action::KmsAction::GenerateDataKeyAction),
+        bucket: "",
+        object: "any-key",
+        ..force_delete
+    };
+    assert!(without_bypass.is_allowed(&force_delete).await);
+    assert!(without_bypass.is_allowed(&generate_data_key).await);
+
+    assert!(!site_replicator_policy_is_current(Some(&without_bypass)).await);
+}
+
+/// The IAM decision the receiving site makes when it probes `s3:BypassGovernanceRetention` for a
+/// replicated version purge signed by the replicator account, taken from the stored credentials.
+async fn stored_site_replicator_may_bypass_governance() -> bool {
+    let iam = current_iam_handle().expect("test IAM");
+    let stored = iam
+        .check_key(SITE_REPLICATOR_SERVICE_ACCOUNT)
+        .await
+        .expect("replicator credentials should load")
+        .0
+        .expect("replicator credentials should exist")
+        .credentials;
+    let (credentials, is_owner) = crate::auth::check_key_valid(&stored.session_token, &stored.access_key)
+        .await
+        .expect("replicator credentials should validate");
+    assert!(!is_owner, "the replicator account is decided by its embedded policy, not as the owner");
+    let claims = credentials.claims.clone().unwrap_or_default();
+    let conditions = HashMap::new();
+    iam.is_allowed(&rustfs_policy::policy::Args {
+        account: &credentials.access_key,
+        groups: &credentials.groups,
+        action: Action::S3Action(S3Action::BypassGovernanceRetentionAction),
+        conditions: &conditions,
+        is_owner,
+        claims: &claims,
+        deny_only: false,
+        bucket: "photos",
+        object: "image.jpg",
+    })
+    .await
+}
+
+// A site upgraded from a build without the governance-bypass grant keeps the old policy in IAM, so
+// its peers' bypass-authorized version purges are still refused. The reconcile pass has to rewrite
+// the stored policy without an operator re-running `replicate add`.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_reconcile_grants_governance_bypass_to_a_stale_site_replicator_account() {
+    publish_ready_iam_context().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let root = rustfs_credentials::get_global_action_cred()
+        .expect("root credentials should be published")
+        .access_key;
+
+    let _ = iam.delete_service_account(SITE_REPLICATOR_SERVICE_ACCOUNT, false).await;
+    iam.new_service_account(
+        &root,
+        None,
+        rustfs_iam::sys::NewServiceAccountOpts {
+            session_policy: Some(site_replicator_policy_without_governance_bypass()),
+            access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            secret_key: "stale-replicator-secret-123".to_string(),
+            allow_site_replicator_account: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create the replicator account with its pre-grant policy");
+    save_site_replication_state(&SiteReplicationState {
+        service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+        service_account_parent: root.clone(),
+        peers: BTreeMap::from([
+            (
+                "site-a".to_string(),
+                PeerInfo {
+                    deployment_id: "site-a".to_string(),
+                    ..peer("site-a", "https://a.example:9000")
+                },
+            ),
+            (
+                "site-b".to_string(),
+                PeerInfo {
+                    deployment_id: "site-b".to_string(),
+                    ..peer("site-b", "https://b.example:9000")
+                },
+            ),
+        ]),
+        ..Default::default()
+    })
+    .await
+    .expect("seed enabled site replication state");
+    assert!(
+        !stored_site_replicator_may_bypass_governance().await,
+        "the pre-grant stored policy must refuse the governance-bypass probe"
+    );
+
+    reconcile_site_replicator_service_account()
+        .await
+        .expect("reconcile the replicator account");
+
+    let (credentials, stored_policy) = iam
+        .get_service_account(SITE_REPLICATOR_SERVICE_ACCOUNT)
+        .await
+        .expect("replicator account");
+    assert_eq!(credentials.parent_user, root, "an in-place policy refresh keeps the parent binding");
+    assert!(site_replicator_policy_is_current(stored_policy.as_ref()).await);
+    assert!(
+        stored_site_replicator_may_bypass_governance().await,
+        "the refreshed account must pass the governance-bypass probe"
+    );
+
+    iam.delete_service_account(SITE_REPLICATOR_SERVICE_ACCOUNT, false)
+        .await
+        .expect("remove the replicator account");
+    clear_seeded_state().await;
 }
 
 #[test]

@@ -190,6 +190,7 @@ fn site_replicator_service_account_policy() -> S3Result<Policy> {
         "s3:DeleteObjectVersionTagging",
         "s3:GetObjectRetention",
         "s3:PutObjectRetention",
+        "s3:BypassGovernanceRetention",
         "s3:GetObjectLegalHold",
         "s3:PutObjectLegalHold"
       ],
@@ -214,6 +215,12 @@ fn site_replicator_service_account_policy() -> S3Result<Policy> {
 ///   replica `PUT` of an SSE-KMS object against the key it resolves to. `kms:Decrypt` is deliberately absent:
 ///   replication never reads through this account, and granting it would let a read proxied to a peer return
 ///   an SSE-KMS object to a caller who holds no `kms:Decrypt` of their own.
+/// - `s3:BypassGovernanceRetention`: the receiving site lets a replicated version purge, or a replicated
+///   retention change that shortens or clears GOVERNANCE retention, through its WORM gate only when the
+///   caller holds this action. Replication forwards no bypass header, so the peer relies on the site
+///   that took the client request to have decided the delete; without the grant it refuses a purge the
+///   source authorized and the sites stay diverged until the lock on the replica lapses. COMPLIANCE
+///   retention and legal hold are not covered by this action.
 fn site_replicator_policy_is_current(policy: Option<&Policy>) -> BoxFuture<'_, bool> {
     Box::pin(async move {
         let Some(policy) = policy else {
@@ -240,7 +247,14 @@ fn site_replicator_policy_is_current(policy: Option<&Policy>) -> BoxFuture<'_, b
             object: "any-key",
             ..force_delete
         };
-        policy.is_allowed(&force_delete).await && policy.is_allowed(&generate_data_key).await
+        let bypass_governance = rustfs_policy::policy::Args {
+            action: Action::S3Action(rustfs_policy::policy::action::S3Action::BypassGovernanceRetentionAction),
+            object: "prefix/object",
+            ..force_delete
+        };
+        policy.is_allowed(&force_delete).await
+            && policy.is_allowed(&generate_data_key).await
+            && policy.is_allowed(&bypass_governance).await
     })
 }
 

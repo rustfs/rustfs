@@ -201,11 +201,13 @@ pub fn del_opts_with_versioning(
 ) -> Result<ObjectOptions> {
     let (versioned, version_suspended) = versioning_cfg.delete_state(object);
 
-    let vid = if vid.is_none() && replication_request_authorized {
+    let source_header_version = if vid.is_none() && replication_request_authorized {
         get_header(headers, SUFFIX_SOURCE_VERSION_ID).map(|s| s.into_owned())
     } else {
-        vid
+        None
     };
+    let version_from_source_header = source_header_version.is_some();
+    let vid = source_header_version.or(vid);
     let synthetic_version_id = is_dir_object(object) && vid.is_none();
 
     // Handle AWS S3 special case: "null" string represents null version ID
@@ -243,6 +245,10 @@ pub fn del_opts_with_versioning(
         && get_header(headers, SUFFIX_SOURCE_DELETEMARKER)
             .map(|v| v.as_ref() == "true")
             .unwrap_or_default();
+    // A marker named only by the source-version header is a creation: a
+    // version purge addresses the version in the `versionId` query. With the
+    // query present the delete-marker header does not tell the two apart.
+    opts.replica_delete_marker_create = opts.delete_marker && version_from_source_header;
 
     fill_conditional_writes_opts_from_header(headers, &mut opts)?;
 
@@ -1369,6 +1375,55 @@ mod tests {
         assert!(trusted.mod_time.is_some());
         assert!(trusted.delete_marker);
         assert_eq!(trusted.delete_marker_replication_status(), ReplicationStatusType::Replica);
+    }
+
+    #[test]
+    fn test_del_opts_marks_only_the_header_addressed_marker_creation() {
+        let marker = Uuid::new_v4().to_string();
+        let mut creation = HeaderMap::new();
+        insert_header(&mut creation, SUFFIX_SOURCE_VERSION_ID, marker.clone());
+        insert_header(&mut creation, SUFFIX_SOURCE_REPLICATION_REQUEST, "true");
+        insert_header(&mut creation, SUFFIX_SOURCE_DELETEMARKER, "true");
+        creation.insert(
+            AMZ_BUCKET_REPLICATION_STATUS,
+            HeaderValue::from_static(ReplicationStatusType::Replica.as_str()),
+        );
+        let derive = |query_version: Option<String>, headers: &HeaderMap, authorized: bool| {
+            del_opts_with_versioning(
+                "test-bucket",
+                "test-object",
+                query_version,
+                headers,
+                HashMap::new(),
+                &VersioningConfiguration::default(),
+                authorized,
+            )
+            .expect("delete options should be derived")
+        };
+
+        // No `versionId` query: the marker is named by the source-version
+        // header, which only a marker creation does.
+        let header_addressed = derive(None, &creation, true);
+        assert_eq!(header_addressed.version_id.as_deref(), Some(marker.as_str()));
+        assert!(header_addressed.delete_marker);
+        assert!(header_addressed.replica_delete_marker_create);
+
+        // The same headers with the version in the query are also sent for a
+        // marker purge by a peer that always addresses the version there.
+        let query_addressed = derive(Some(marker.clone()), &creation, true);
+        assert!(query_addressed.delete_marker);
+        assert!(!query_addressed.replica_delete_marker_create);
+
+        // A version purge carries no delete-marker header.
+        let mut purge = creation.clone();
+        purge.remove("x-rustfs-source-deletemarker");
+        purge.remove("x-minio-source-deletemarker");
+        let purge = derive(Some(marker), &purge, true);
+        assert!(!purge.delete_marker);
+        assert!(!purge.replica_delete_marker_create);
+
+        // The headers grant nothing without replication authorization.
+        assert!(!derive(None, &creation, false).replica_delete_marker_create);
     }
 
     #[test]
