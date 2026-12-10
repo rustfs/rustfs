@@ -27,6 +27,8 @@ pub(crate) fn pre_metadata_keys_fixture_metadata() -> std::collections::HashMap<
         .metadata
 }
 
+#[cfg(test)]
+pub(crate) use rustfs_replication::ResyncTargetDecision;
 pub use rustfs_replication::{MrfOpKind, MrfReplicateEntry};
 pub(crate) use rustfs_replication::{
     REPLICATE_EXISTING, REPLICATE_HEAL_DELETE, ReplicateTargetDecision, ReplicatedInfos, ReplicatedTargetInfo, ReplicationAction,

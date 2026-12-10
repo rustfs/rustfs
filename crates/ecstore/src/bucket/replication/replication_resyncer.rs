@@ -17,15 +17,15 @@ use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt
 use super::replication_config_store::ReplicationConfigStore;
 use super::replication_error_boundary::{Error, Result, is_err_object_not_found, is_err_version_not_found};
 use super::replication_event_sink::{EventArgs, send_event, send_local_event};
-#[cfg(test)]
-use super::replication_filemeta_boundary::ReplicationGenerationSnapshot;
 use super::replication_filemeta_boundary::metadata_keys;
 use super::replication_filemeta_boundary::{
     REPLICATE_EXISTING, ReplicateDecision, ReplicateObjectInfo, ReplicatedInfos, ReplicatedTargetInfo, ReplicationAction,
-    ReplicationState, ReplicationStatusType, ReplicationType, VersionPurgeStatusType, get_replication_state,
+    ReplicationState, ReplicationStatusType, ReplicationType, ResyncDecision, VersionPurgeStatusType, get_replication_state,
     parse_replicate_decision, replicate_decision_for_admitted_targets, replication_statuses_map, target_reset_header,
     version_purge_statuses_map,
 };
+#[cfg(test)]
+use super::replication_filemeta_boundary::{ReplicationGenerationSnapshot, ResyncTargetDecision};
 use super::replication_lock_boundary::{ReplicationLockTiming, acquire_object_write_lock};
 use super::replication_logging::{EVENT_RESYNC_CONFIG_LOOKUP_SKIPPED, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REPLICATION_RESYNC};
 use super::replication_metadata_boundary::ReplicationMetadataStore;
@@ -34,11 +34,11 @@ use super::replication_msgp_boundary::ReplicationMsgpCodec;
 use super::replication_object_config::{ReplicationConfig, get_replication_config, must_replicate};
 use super::replication_object_decision_boundary::{
     MustReplicateOptions, ReplicationMultipartPartInput, delete_marker_purge_mrf_entry, delete_marker_purge_version_id,
-    delete_replication_creates_marker, delete_replication_target_version_id, heal_uses_delete_replication_path,
-    is_object_lock_denied_delete, is_retryable_delete_replication_head_error, is_version_delete_replication,
-    replicate_delete_outcome, replication_multipart_complete_actual_size, replication_multipart_part_plan,
-    replication_single_put_size_error, resync_existing_delete_replication_info, should_retry_delete_marker_purge,
-    single_part_replica_etag_mismatch,
+    delete_replication_creates_marker, delete_replication_target_version_id, expired_retention_rejection,
+    heal_uses_delete_replication_path, is_object_lock_denied_delete, is_retryable_delete_replication_head_error,
+    is_version_delete_replication, replicate_delete_outcome, replication_multipart_complete_actual_size,
+    replication_multipart_part_plan, replication_single_put_size_error, resync_existing_delete_replication_info,
+    should_retry_delete_marker_purge, single_part_replica_etag_mismatch,
 };
 use super::replication_queue_boundary::{DeletedObjectReplicationInfo, ReplicationQueueAdmission};
 use super::replication_resync_boundary::ResyncStatusType;
@@ -918,7 +918,7 @@ fn user_defined_value<'a>(user_defined: &'a HashMap<String, String>, name: &str)
 struct ExpiredRetentionRejection(String);
 
 fn upload_target_error(error: S3ClientError, retain_until: OffsetDateTime) -> std::io::Error {
-    if rustfs_replication::expired_retention_rejection(
+    if expired_retention_rejection(
         retain_until,
         OffsetDateTime::now_utc(),
         error.status_code.map(|status| status.as_u16()),
@@ -949,7 +949,7 @@ pub(super) fn filter_expired_retention_retries(
     source: &ObjectInfo,
     statuses: &HashMap<String, ReplicationStatusType>,
     decision: &mut ReplicateDecision,
-    mut resync: Option<&mut rustfs_replication::ResyncDecision>,
+    mut resync: Option<&mut ResyncDecision>,
 ) {
     if source.delete_marker || !source.version_purge_status.is_empty() || source_retention_deadline(source).is_none() {
         return;
@@ -1071,7 +1071,7 @@ fn sync_drifted_replica_metadata<'a>(
                             .await
                             .map_err(|e| {
                                 if let SdkError::ServiceError(service) = e.as_ref()
-                                    && rustfs_replication::expired_retention_rejection(
+                                    && expired_retention_rejection(
                                         retain_until,
                                         OffsetDateTime::now_utc(),
                                         Some(service.raw().status().as_u16()),
@@ -6677,10 +6677,10 @@ mod tests {
         ]);
         let admitted = ["arn:rejected", "arn:transient", "arn:done"].map(str::to_owned);
         let mut decision = replicate_decision_for_admitted_targets(&admitted);
-        let mut resync = rustfs_replication::ResyncDecision::default();
+        let mut resync = ResyncDecision::default();
         resync.targets.insert(
             "arn:rejected".to_string(),
-            rustfs_replication::ResyncTargetDecision {
+            ResyncTargetDecision {
                 replicate: true,
                 ..Default::default()
             },
