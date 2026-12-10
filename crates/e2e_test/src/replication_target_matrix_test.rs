@@ -38,7 +38,7 @@ use crate::on_demand_migration::common::{OdmEnvOptions, OdmTestEnv, fake_source_
 use crate::replication_extension_test::{
     LOOPBACK_REPLICATION_TARGET_ENV, ReplicationTargetOptions, delete_bucket_replication, enable_bucket_versioning,
     get_replication_reset_status, put_bucket_replication, put_bucket_replication_with_delete_statuses,
-    set_replication_target_with_options, start_bucket_replication_reset,
+    send_set_replication_target_update_request, set_replication_target_with_options, start_bucket_replication_reset,
 };
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::ProvideErrorMetadata;
@@ -430,6 +430,31 @@ async fn expired_retention_replication_stops_automatic_redrive_after_restart() -
         assert_eq!(wait_for_terminal_replication_status(&client, bucket, key).await?, "FAILED");
     }
     assert_eq!(count(expired_multipart, FakeTargetOperation::UploadPart), 0);
+
+    let replacement = FakeS3Target::start().await?;
+    let replacement_bucket = "accepts-expired-retention";
+    replacement.create_bucket_with_object_lock(replacement_bucket);
+    let response = send_set_replication_target_update_request(
+        &source,
+        bucket,
+        &["credentials"],
+        serde_json::json!({
+            "arn": arn,
+            "endpoint": replacement.address(),
+            "credentials": { "accessKey": FAKE_ACCESS_KEY, "secretKey": FAKE_SECRET_KEY },
+            "targetbucket": replacement_bucket,
+            "secure": false,
+            "type": "replication"
+        }),
+    )
+    .await?;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(response.json::<String>().await?, arn);
+    for (key, op) in writes {
+        wait_for_replication_status_and_single_version(&client, bucket, &replacement, replacement_bucket, key).await?;
+        assert_eq!(replacement.count_requests(op, key), 1, "{key}");
+        assert_eq!(count(key, op), 2, "{key}");
+    }
     Ok(())
 }
 

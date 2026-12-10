@@ -1014,7 +1014,7 @@ fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
                 _ => queue_replication_heal(&entry.bucket, oi, retry_count).await,
             })
         } else {
-            let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type());
+            let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type()).await;
             if replicate_object_with_outcome(&roi, storage.clone(), ReplicationAttemptOrigin::MrfReplay)
                 .await
                 .1
@@ -1028,13 +1028,16 @@ fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
     })
 }
 
-/// Pure DTO construction: replicate-object info for an entry with persisted
-/// admitted targets, carrying over the entry's retry count.
-fn admitted_mrf_replicate_object(oi: ObjectInfo, entry: &MrfReplicateEntry, op_type: ReplicationType) -> ReplicateObjectInfo {
+/// Rebuild admitted object work with its original retry count.
+async fn admitted_mrf_replicate_object(
+    oi: ObjectInfo,
+    entry: &MrfReplicateEntry,
+    op_type: ReplicationType,
+) -> ReplicateObjectInfo {
     let dsc = replicate_decision_for_admitted_targets(&entry.target_arns);
     // The journal does not bind this task to a bucket instance. Keep external
     // notifications unbound instead of attaching an old task to a reused name.
-    let mut roi = replicate_object_info_from_object_info(oi, dsc, op_type, None);
+    let mut roi = replicate_object_info_from_object_info(oi, dsc, op_type, None).await;
     roi.retry_count = entry.retry_count.max(0) as u32;
     roi
 }
@@ -3908,7 +3911,8 @@ pub(crate) fn schedule_replication<S: ReplicationStorage>(
 
         if synchronous.replicate_any() {
             let ri =
-                replicate_object_info_from_object_info(async_oi.clone(), synchronous, op_type, notification_bucket_incarnation);
+                replicate_object_info_from_object_info(async_oi.clone(), synchronous, op_type, notification_bucket_incarnation)
+                    .await;
             let state = replicate_object(ri, o.clone()).await;
             async_oi.replication_status_internal = state.replication_status_internal;
             async_oi.version_purge_status_internal = state.version_purge_status_internal;
@@ -3917,20 +3921,21 @@ pub(crate) fn schedule_replication<S: ReplicationStorage>(
         if asynchronous.replicate_any()
             && let Some(pool) = runtime_sources::replication_pool()
         {
-            let ri = replicate_object_info_from_object_info(async_oi, asynchronous, op_type, notification_bucket_incarnation);
+            let ri =
+                replicate_object_info_from_object_info(async_oi, asynchronous, op_type, notification_bucket_incarnation).await;
             let _ = pool.queue_replica_task(ri).await;
         }
     })
 }
 
-fn replicate_object_info_from_object_info(
+async fn replicate_object_info_from_object_info(
     oi: ObjectInfo,
     mut dsc: ReplicateDecision,
     op_type: ReplicationType,
     notification_bucket_incarnation: Option<uuid::Uuid>,
 ) -> ReplicateObjectInfo {
     let tgt_statuses = replication_statuses_map(oi.replication_status_internal.as_deref().unwrap_or_default());
-    super::replication_resyncer::filter_expired_retention_retries(&oi, &tgt_statuses, &mut dsc, None);
+    super::replication_resyncer::filter_expired_retention_retries(&oi, &tgt_statuses, &mut dsc, None).await;
     let purge_statuses = version_purge_statuses_map(&oi.version_purge_status_internal.clone().unwrap_or_default());
     let replication_generation = oi.replication_generation_snapshot();
     let tm = replication_generation
@@ -4091,7 +4096,7 @@ pub fn queue_replication_metadata(bucket: &str, oi: ObjectInfo, retry_count: u32
             return ReplicationQueueAdmission::Skipped;
         }
 
-        let mut roi = replicate_object_info_from_object_info(oi, dsc, ReplicationType::Metadata, None);
+        let mut roi = replicate_object_info_from_object_info(oi, dsc, ReplicationType::Metadata, None).await;
         roi.retry_count = retry_count;
         if !roi.dsc.replicate_any() {
             return ReplicationQueueAdmission::Skipped;
@@ -4169,7 +4174,8 @@ pub(crate) fn queue_replication_heal_internal(
             &roi.target_statuses,
             &mut roi.dsc,
             Some(&mut roi.existing_obj_resync),
-        );
+        )
+        .await;
 
         match replication_heal_queue_action(&mut roi) {
             ReplicationHealQueueAction::Skip => ReplicationHealQueueResult {
@@ -6364,8 +6370,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn replication_admission_keeps_original_incarnation_and_mrf_replay_does_not_guess() {
+    #[tokio::test]
+    async fn replication_admission_keeps_original_incarnation_and_mrf_replay_does_not_guess() {
         let incarnation = Uuid::new_v4();
         let target = "arn:rustfs:replication:target-a";
         for op_type in [ReplicationType::Object, ReplicationType::Metadata] {
@@ -6380,11 +6386,12 @@ mod tests {
                 test_replicate_decision(&[target]),
                 op_type,
                 Some(incarnation),
-            );
+            )
+            .await;
             assert_eq!(admitted.notification_bucket_incarnation, Some(incarnation));
             let encoded = encode_mrf_file(&[admitted.to_mrf_entry()]).expect("encode queued replication");
             let entries = decode_mrf_file(&encoded).expect("decode queued replication");
-            let replayed = admitted_mrf_replicate_object(object, &entries[0], op_type);
+            let replayed = admitted_mrf_replicate_object(object, &entries[0], op_type).await;
             assert_eq!(
                 replayed.notification_bucket_incarnation, None,
                 "MRF replay must not infer a bucket instance from a reused name"
@@ -6475,8 +6482,8 @@ mod tests {
         assert!(events.iter().all(|event| event.bucket_incarnation_id != Some(replacement)));
     }
 
-    #[test]
-    fn replicate_object_info_from_object_info_preserves_ssec_checksum() {
+    #[tokio::test]
+    async fn replicate_object_info_from_object_info_preserves_ssec_checksum() {
         let checksum = bytes::Bytes::from_static(b"ssec-checksum");
         let oi = ObjectInfo {
             bucket: "source".to_string(),
@@ -6489,14 +6496,14 @@ mod tests {
             ..Default::default()
         };
 
-        let ri = replicate_object_info_from_object_info(oi, ReplicateDecision::default(), ReplicationType::Object, None);
+        let ri = replicate_object_info_from_object_info(oi, ReplicateDecision::default(), ReplicationType::Object, None).await;
 
         assert!(ri.ssec);
         assert_eq!(ri.checksum, Some(checksum));
     }
 
-    #[test]
-    fn metadata_mrf_roundtrip_preserves_tags_and_admitted_targets() {
+    #[tokio::test]
+    async fn metadata_mrf_roundtrip_preserves_tags_and_admitted_targets() {
         let target = "arn:rustfs:replication:target-a";
         let object = ObjectInfo {
             bucket: "source".to_string(),
@@ -6510,14 +6517,15 @@ mod tests {
             test_replicate_decision(&[target]),
             ReplicationType::Metadata,
             None,
-        );
+        )
+        .await;
         let persisted = live.to_mrf_entry();
         let encoded = encode_mrf_file(std::slice::from_ref(&persisted)).expect("metadata MRF entry should encode");
         let decoded = decode_mrf_file(&encoded).expect("metadata MRF entry should decode");
 
         assert_eq!(decoded[0].op, MrfOpKind::Metadata);
         assert_eq!(decoded[0].target_arns, vec![target.to_string()]);
-        let replayed = admitted_mrf_replicate_object(object, &decoded[0], ReplicationType::Metadata);
+        let replayed = admitted_mrf_replicate_object(object, &decoded[0], ReplicationType::Metadata).await;
         assert_eq!(replayed.op_type, ReplicationType::Metadata);
         assert_eq!(replayed.user_tags, "owner=a3");
         assert_eq!(replayed.admitted_target_arns(), vec![target.to_string()]);

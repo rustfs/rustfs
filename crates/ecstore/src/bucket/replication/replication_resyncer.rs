@@ -18,14 +18,14 @@ use super::replication_config_store::ReplicationConfigStore;
 use super::replication_delete_retry::DeleteRetryFence;
 use super::replication_error_boundary::{Error, Result, is_err_object_not_found, is_err_version_not_found};
 use super::replication_event_sink::{EventArgs, send_event, send_local_event};
+#[cfg(test)]
+use super::replication_filemeta_boundary::ReplicationGenerationSnapshot;
 use super::replication_filemeta_boundary::metadata_keys;
 use super::replication_filemeta_boundary::{
     REPLICATE_EXISTING, ReplicateDecision, ReplicateObjectInfo, ReplicatedInfos, ReplicatedTargetInfo, ReplicationAction,
     ReplicationState, ReplicationStatusType, ReplicationType, ResyncDecision, VersionPurgeStatusType, get_replication_state,
     parse_replicate_decision, replicate_decision_for_admitted_targets, replication_statuses_map, version_purge_statuses_map,
 };
-#[cfg(test)]
-use super::replication_filemeta_boundary::{ReplicationGenerationSnapshot, ResyncTargetDecision};
 use super::replication_lock_boundary::{ReplicationLockTiming, acquire_object_write_lock};
 use super::replication_logging::{EVENT_RESYNC_CONFIG_LOOKUP_SKIPPED, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REPLICATION_RESYNC};
 use super::replication_metadata_boundary::ReplicationMetadataStore;
@@ -65,10 +65,10 @@ use super::replication_target_boundary::{
     ReplicationTargetStore, S3ClientError, SsecPassthroughCapability, SsecPassthroughGate, TargetClient,
     VersionIdentityCapability, delete_retry_target_matches, is_replication_target_offline_error,
     replication_action_for_target_head, replication_complete_multipart_options, replication_delete_marker_purge_remove_options,
-    replication_delete_remove_options, replication_force_delete_remove_options, replication_object_is_ssec_encrypted,
-    replication_put_object_header_size, replication_put_object_options_for_target, replication_source_etag_is_comparable,
-    replication_target_head_is_newer_null_version, resolve_read_api_version_id, ssec_passthrough_evidence_present,
-    ssec_passthrough_gate, version_identity_capability_from_put, version_identity_drifted,
+    replication_delete_remove_options, replication_destination_fingerprint, replication_force_delete_remove_options,
+    replication_object_is_ssec_encrypted, replication_put_object_header_size, replication_put_object_options_for_target,
+    replication_source_etag_is_comparable, replication_target_head_is_newer_null_version, resolve_read_api_version_id,
+    ssec_passthrough_evidence_present, ssec_passthrough_gate, version_identity_capability_from_put, version_identity_drifted,
 };
 use super::replication_versioning_boundary::ReplicationVersioningStore;
 use super::runtime_boundary as runtime_sources;
@@ -939,30 +939,49 @@ fn source_retention_deadline(source: &ObjectInfo) -> Option<&str> {
         .filter(|deadline| !deadline.is_empty())
 }
 
-/// Streams the two compatibility aliases without allocating keys or changing ARN identity.
-fn retention_rejection_aliases<'a>(source: &'a ObjectInfo, deadline: &'a str) -> impl Iterator<Item = (&'a str, bool)> {
+/// Borrow the ARN and decode the destination from each alias for this deadline.
+fn retention_rejection_aliases<'a>(
+    source: &'a ObjectInfo,
+    deadline: &'a str,
+) -> impl Iterator<Item = (&'a str, Option<[u8; 32]>)> {
     let prefix = SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX;
     source.user_defined.iter().filter_map(move |(key, value)| {
         let suffix = strip_internal_prefix_preserving_case(key)?;
         let (stored_prefix, arn) = suffix.split_at_checked(prefix.len())?;
-        (stored_prefix.eq_ignore_ascii_case(prefix) && !arn.is_empty()).then_some((arn, value == deadline))
+        if !stored_prefix.eq_ignore_ascii_case(prefix) || arn.is_empty() {
+            return None;
+        }
+        // Date-only records cannot identify the destination that rejected them.
+        let fingerprint = value.split_once('|').and_then(|(fingerprint, stored_deadline)| {
+            if stored_deadline != deadline || fingerprint.len() != 64 {
+                return None;
+            }
+            let mut bytes = [0; 32];
+            faster_hex::hex_decode(fingerprint.as_bytes(), &mut bytes).ok()?;
+            Some(bytes)
+        });
+        Some((arn, fingerprint))
     })
 }
 
-fn target_retention_retry_blocked(source: &ObjectInfo, arn: &str) -> bool {
-    let Some(deadline) = source_retention_deadline(source) else {
-        return false;
-    };
+fn recorded_retention_rejection(source: &ObjectInfo, arn: &str) -> Option<[u8; 32]> {
+    let deadline = source_retention_deadline(source)?;
     if source.target_replication_status(arn) != ReplicationStatusType::Failed {
-        return false;
+        return None;
     }
 
-    let mut matching_aliases =
-        retention_rejection_aliases(source, deadline).filter_map(|(target, matches)| (target == arn).then_some(matches));
-    matching_aliases.next() == Some(true) && matching_aliases.all(|matches| matches)
+    let mut aliases =
+        retention_rejection_aliases(source, deadline).filter_map(|(target, fingerprint)| (target == arn).then_some(fingerprint));
+    let fingerprint = aliases.next()??;
+    aliases.all(|alias| alias == Some(fingerprint)).then_some(fingerprint)
 }
 
-pub(super) fn filter_expired_retention_retries(
+fn target_retention_retry_blocked(source: &ObjectInfo, target: &TargetClient) -> bool {
+    recorded_retention_rejection(source, &target.arn)
+        .is_some_and(|fingerprint| fingerprint == replication_destination_fingerprint(target))
+}
+
+pub(super) async fn filter_expired_retention_retries(
     source: &ObjectInfo,
     statuses: &HashMap<String, ReplicationStatusType>,
     decision: &mut ReplicateDecision,
@@ -979,15 +998,26 @@ pub(super) fn filter_expired_retention_retries(
     }
 
     let mut aliases = HashMap::new();
-    for (arn, matches) in retention_rejection_aliases(source, deadline) {
+    for (arn, fingerprint) in retention_rejection_aliases(source, deadline) {
         if statuses.get(arn) == Some(&ReplicationStatusType::Failed) {
-            aliases.entry(arn).and_modify(|all| *all &= matches).or_insert(matches);
+            aliases
+                .entry(arn)
+                .and_modify(|recorded| {
+                    if *recorded != fingerprint {
+                        *recorded = None;
+                    }
+                })
+                .or_insert(fingerprint);
         }
     }
 
     let mut suppressed = false;
-    for (arn, matches) in aliases {
-        if !matches {
+    for (arn, fingerprint) in aliases {
+        let Some(fingerprint) = fingerprint else { continue };
+        if !ReplicationTargetStore::remote_target_client(&source.bucket, arn)
+            .await
+            .is_some_and(|client| replication_destination_fingerprint(&client) == fingerprint)
+        {
             continue;
         }
         suppressed |= decision.targets_map.remove(arn).is_some();
@@ -1006,9 +1036,17 @@ pub(super) fn filter_expired_retention_retries(
     }
 }
 
-fn record_expired_retention_rejection(rinfo: &mut ReplicatedTargetInfo, source: &ObjectInfo, err: &std::io::Error) {
+fn record_expired_retention_rejection(
+    rinfo: &mut ReplicatedTargetInfo,
+    source: &ObjectInfo,
+    target: &TargetClient,
+    err: &std::io::Error,
+) {
     if err.get_ref().is_some_and(|error| error.is::<ExpiredRetentionRejection>()) {
-        rinfo.expired_retention_rejection = source_retention_deadline(source).map(str::to_owned);
+        rinfo.expired_retention_rejection = source_retention_deadline(source).map(|deadline| {
+            let fingerprint = rustfs_utils::crypto::hex(replication_destination_fingerprint(target));
+            format!("{fingerprint}|{deadline}")
+        });
     }
 }
 
@@ -5433,7 +5471,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
             };
 
             let object_info = gr.object_info.clone();
-            if target_retention_retry_blocked(&object_info, &tgt_client.arn) {
+            if target_retention_retry_blocked(&object_info, &tgt_client) {
                 return ReplicatedTargetInfo::default();
             }
 
@@ -5683,7 +5721,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                 Err(err) => {
                     rinfo.replication_status = ReplicationStatusType::Failed;
                     rinfo.error = Some(err.to_string());
-                    record_expired_retention_rejection(&mut rinfo, &object_info, &err);
+                    record_expired_retention_rejection(&mut rinfo, &object_info, &tgt_client, &err);
                     warn!(
                         event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
                         component = LOG_COMPONENT_ECSTORE,
@@ -5778,7 +5816,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         };
 
         let object_info = gr.object_info.clone();
-        if !manual_resync && target_retention_retry_blocked(&object_info, &tgt_client.arn) {
+        if !manual_resync && target_retention_retry_blocked(&object_info, &tgt_client) {
             return ReplicatedTargetInfo::default();
         }
 
@@ -5882,7 +5920,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                 rinfo.target_version_id = assigned_target_version_id(assigned_version_id, self.version_id);
             }
             Err(err) => {
-                record_expired_retention_rejection(&mut rinfo, &object_info, &err);
+                record_expired_retention_rejection(&mut rinfo, &object_info, &tgt_client, &err);
                 fail_replicate_all_put_object(&mut rinfo, &tgt_client, &bucket, &object, &err, start_time).await;
                 return rinfo;
             }
@@ -6253,7 +6291,7 @@ fn resolve_replicate_all_action<'a>(
                                 {
                                     rinfo.replication_status = ReplicationStatusType::Failed;
                                     rinfo.error = Some(err.to_string());
-                                    record_expired_retention_rejection(rinfo, &object_info, &err);
+                                    record_expired_retention_rejection(rinfo, &object_info, tgt_client, &err);
                                     warn!(
                                         event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
                                         component = LOG_COMPONENT_ECSTORE,
@@ -6959,70 +6997,56 @@ mod tests {
     #[test]
     fn retention_retry_admission_requires_agreeing_aliases_for_the_exact_target() {
         let deadline = "2001-01-01T00:00:00Z";
+        let fingerprint = [42_u8; 32];
         let upper_arn = "arn:target:A";
         let lower_arn = "arn:target:a";
         let suffix = format!("{SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX}{upper_arn}");
         let mut metadata = HashMap::from([(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_owned(), deadline.to_owned())]);
-        insert_str(&mut metadata, &suffix, deadline.to_owned());
+        insert_str(&mut metadata, &suffix, format!("{}|{deadline}", rustfs_utils::crypto::hex(fingerprint)));
         let mut source = ObjectInfo {
             user_defined: Arc::new(metadata),
             replication_status_internal: Some(format!("{upper_arn}=FAILED;{lower_arn}=FAILED;")),
             ..Default::default()
         };
-        let statuses = replication_statuses_map(source.replication_status_internal.as_deref().expect("status fixture"));
-        let admitted = [upper_arn.to_owned(), lower_arn.to_owned()];
-        assert!(target_retention_retry_blocked(&source, upper_arn));
-        assert!(!target_retention_retry_blocked(&source, lower_arn));
-
-        let mut decision = replicate_decision_for_admitted_targets(&admitted);
-        filter_expired_retention_retries(&source, &statuses, &mut decision, None);
-        assert_eq!(decision.replicate_target_arns(), [lower_arn]);
+        assert_eq!(recorded_retention_rejection(&source, upper_arn), Some(fingerprint));
+        assert_eq!(recorded_retention_rejection(&source, lower_arn), None);
 
         // A differently cased compatibility prefix still participates in comparison.
-        Arc::make_mut(&mut source.user_defined).insert(format!("X-Minio-Internal-{suffix}"), "2000-01-01T00:00:00Z".to_owned());
-        assert!(!target_retention_retry_blocked(&source, upper_arn));
-        let mut decision = replicate_decision_for_admitted_targets(&admitted);
-        filter_expired_retention_retries(&source, &statuses, &mut decision, None);
-        assert_eq!(decision.replicate_target_arns(), [upper_arn, lower_arn]);
+        Arc::make_mut(&mut source.user_defined).insert(
+            format!("X-Minio-Internal-{suffix}"),
+            format!("{}|{deadline}", rustfs_utils::crypto::hex([11_u8; 32])),
+        );
+        assert_eq!(recorded_retention_rejection(&source, upper_arn), None);
     }
 
     #[test]
-    fn expired_retention_filters_only_failed_targets_for_the_recorded_deadline() {
-        let expired = "2001-01-01T00:00:00Z";
-        let mut metadata = HashMap::from([("x-amz-object-lock-retain-until-date".to_string(), expired.to_string())]);
-        let suffix = format!("{SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX}arn:rejected");
-        insert_str(&mut metadata, &suffix, expired.to_string());
+    fn expired_retention_requires_a_failed_target_with_current_deadline_and_bound_destination() {
+        let deadline = "2001-01-01T00:00:00Z";
+        let arn = "arn:target";
+        let suffix = format!("{SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX}{arn}");
+        let fingerprint = [42_u8; 32];
+        let mut metadata = HashMap::from([(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_owned(), deadline.to_owned())]);
+        insert_str(&mut metadata, &suffix, deadline.to_owned());
         let mut source = ObjectInfo {
             user_defined: Arc::new(metadata),
+            replication_status_internal: Some(format!("{arn}=FAILED;")),
             ..Default::default()
         };
-        let statuses = HashMap::from([
-            ("arn:rejected".to_string(), ReplicationStatusType::Failed),
-            ("arn:transient".to_string(), ReplicationStatusType::Failed),
-            ("arn:done".to_string(), ReplicationStatusType::Completed),
-        ]);
-        let admitted = ["arn:rejected", "arn:transient", "arn:done"].map(str::to_owned);
-        let mut decision = replicate_decision_for_admitted_targets(&admitted);
-        let mut resync = ResyncDecision::default();
-        resync.targets.insert(
-            "arn:rejected".to_string(),
-            ResyncTargetDecision {
-                replicate: true,
-                ..Default::default()
-            },
-        );
-        filter_expired_retention_retries(&source, &statuses, &mut decision, Some(&mut resync));
-        assert_eq!(decision.replicate_target_arns(), ["arn:transient"]);
-        assert!(!resync.must_resync());
-        let mut journal_replay = replicate_decision_for_admitted_targets(&admitted);
-        filter_expired_retention_retries(&source, &statuses, &mut journal_replay, None);
-        assert_eq!(journal_replay.replicate_target_arns(), ["arn:done", "arn:transient"]);
+        assert_eq!(recorded_retention_rejection(&source, arn), None);
 
+        insert_str(
+            Arc::make_mut(&mut source.user_defined),
+            &suffix,
+            format!("{}|{deadline}", rustfs_utils::crypto::hex(fingerprint)),
+        );
+        assert_eq!(recorded_retention_rejection(&source, arn), Some(fingerprint));
+        source.replication_status_internal = Some(format!("{arn}=COMPLETED;"));
+        assert_eq!(recorded_retention_rejection(&source, arn), None);
+
+        source.replication_status_internal = Some(format!("{arn}=FAILED;"));
         Arc::make_mut(&mut source.user_defined)
-            .insert("x-amz-object-lock-retain-until-date".to_string(), "2100-01-01T00:00:00Z".to_string());
-        let mut new_retention = replicate_decision_for_admitted_targets(&admitted);
-        filter_expired_retention_retries(&source, &statuses, &mut new_retention, None);
-        assert_eq!(new_retention.replicate_target_arns().len(), 3);
+            .insert(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_owned(), "2100-01-01T00:00:00Z".to_owned());
+        assert_eq!(recorded_retention_rejection(&source, arn), None);
     }
 
     #[test]

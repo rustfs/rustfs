@@ -474,6 +474,7 @@ type BucketArnMap<V> = HashMap<String, HashMap<String, V>>;
 #[derive(Debug, Default)]
 pub(crate) struct TargetCapabilities {
     versions: Arc<VersionCapabilities>,
+    pub(crate) destination_fingerprint: OnceLock<[u8; 32]>,
     ssec_passthrough: std::sync::RwLock<Option<SsecPassthroughRecord>>,
 }
 
