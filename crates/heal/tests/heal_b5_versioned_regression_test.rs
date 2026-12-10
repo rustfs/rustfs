@@ -848,6 +848,139 @@ mod serial_tests {
         assert_eq!(receipt.identity.version_id.as_deref(), Some(marker.as_str()));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn mrf_healthy_uuid_delete_marker_requires_exact_identity() {
+        let (disk_paths, ecstore, heal_storage) = heal_env().await;
+        let bucket = "mrf-uuid-marker";
+        let object = "marker.bin";
+        create_versioned_bucket(&ecstore, bucket).await;
+        let data = put_versioned(&ecstore, bucket, object, &versioned_test_data(41)).await;
+        let marker = put_delete_marker(&ecstore, bucket, object).await;
+
+        let incarnation = ecstore
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("bucket incarnation");
+        let mrf_opts = HealOpts {
+            scan_mode: HealScanMode::Deep,
+            pool: Some(0),
+            set: Some(0),
+            ..recreate_heal_opts()
+        };
+        let verified = heal_storage
+            .heal_mrf_object_at_incarnation(bucket, object, Some(&marker), incarnation, &mrf_opts)
+            .await
+            .expect("healthy marker MRF replay");
+        assert!(verified.error.is_none(), "{:?}", verified.error);
+        assert_eq!(verified.item.drives_healed(), Some(0));
+        assert!(!verified.item.integrity_verified);
+        let receipt = verified.receipt.expect("exact marker MRF proof");
+        assert_eq!(receipt.disposition, HealObjectDisposition::VerifiedHealthy);
+        assert_eq!(receipt.identity.version_id.as_deref(), Some(marker.as_str()));
+        assert_eq!(receipt.identity.bucket_incarnation_id, Some(incarnation));
+
+        let live = heal_storage
+            .heal_mrf_object_at_incarnation(
+                bucket,
+                object,
+                Some(&data),
+                incarnation,
+                &HealOpts {
+                    scan_mode: HealScanMode::Normal,
+                    ..mrf_opts
+                },
+            )
+            .await
+            .expect("metadata-only heal of the protected live version");
+        assert!(live.error.is_none(), "{:?}", live.error);
+        assert_eq!(live.item.drives_healed(), Some(0));
+        assert_eq!(
+            live.receipt.expect("metadata-only receipt").disposition,
+            HealObjectDisposition::MetadataHealthy
+        );
+
+        let omitted = heal_storage
+            .heal_mrf_object_at_incarnation(bucket, object, None, incarnation, &mrf_opts)
+            .await
+            .expect("null selector must not certify a UUID marker");
+        assert!(omitted.receipt.is_none());
+
+        let mut wrong_marker = physical_version(&disk_paths[0], bucket, object, &marker);
+        let wrong_incarnation = uuid::Uuid::new_v4();
+        wrong_marker.set_delete_marker_incarnation(wrong_incarnation);
+        let metadata_path = xl_meta_path(&object_dir(&disk_paths[0], bucket, object));
+        let mut metadata = FileMeta::load_or_convert(&std::fs::read(&metadata_path).expect("read marker metadata"))
+            .expect("decode marker metadata");
+        metadata.add_version(wrong_marker).expect("replace one marker replica");
+        let mut bytes = Vec::new();
+        metadata.append_to(&mut bytes).expect("serialize marker replicas");
+        std::fs::write(&metadata_path, bytes).expect("persist replica with mismatched incarnation");
+        assert_eq!(
+            physical_version(&disk_paths[0], bucket, object, &marker).delete_marker_incarnation(),
+            Some(wrong_incarnation)
+        );
+        let mismatched = heal_storage
+            .heal_mrf_object_at_incarnation(bucket, object, Some(&marker), incarnation, &mrf_opts)
+            .await
+            .expect("inspect marker with one mismatched replica");
+        assert!(mismatched.error.is_none(), "{:?}", mismatched.error);
+        assert_eq!(
+            mismatched.receipt.expect("shallow marker observation").disposition,
+            HealObjectDisposition::MetadataHealthy
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn mrf_healthy_null_delete_marker_proves_only_the_fenced_null_slot() {
+        let (_, ecstore, storage) = heal_env().await;
+        let bucket = "mrf-null-marker";
+        let object = "marker.bin";
+        create_versioned_bucket(&ecstore, bucket).await;
+        put_unversioned(&ecstore, bucket, object, &versioned_test_data(42)).await;
+        let info = ecstore
+            .delete_object(
+                bucket,
+                object,
+                ObjectOptions {
+                    version_suspended: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("suspended delete creates a null marker");
+        assert!(info.delete_marker);
+        assert_eq!(info.version_id.unwrap_or_default(), uuid::Uuid::nil());
+
+        let incarnation = ecstore
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("bucket incarnation");
+        let opts = HealOpts {
+            scan_mode: HealScanMode::Deep,
+            pool: Some(0),
+            set: Some(0),
+            ..recreate_heal_opts()
+        };
+        let result = storage
+            .heal_mrf_object_at_incarnation(bucket, object, None, incarnation, &opts)
+            .await
+            .expect("MRF heal of the healthy null marker");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(result.item.drives_healed(), Some(0));
+        let receipt = result.receipt.expect("exact null marker MRF proof");
+        assert_eq!(receipt.disposition, HealObjectDisposition::VerifiedHealthy);
+        assert_eq!(receipt.identity.version_id, None);
+        assert_eq!(receipt.identity.bucket_incarnation_id, Some(incarnation));
+
+        let dry_run = storage
+            .heal_mrf_object_at_incarnation(bucket, object, None, incarnation, &HealOpts { dry_run: true, ..opts })
+            .await
+            .expect("preview the same healthy marker");
+        assert!(dry_run.receipt.is_none());
+    }
+
     /// Enumerated unversioned objects select the exact null slot once each.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial]

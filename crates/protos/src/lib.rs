@@ -118,37 +118,37 @@ const INTERNODE_RPC_MSGPACK_ONLY_CACHE_TRUE: u8 = 2;
 static TLS_GENERATION_CACHE: LazyLock<RwLock<HashMap<String, u64>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 // Lock order: generation metadata, then the common connection cache. The dial
 // registry's standard mutex is released before waiting on any async lock.
-static DIAL_LOCK_REGISTRY: LazyLock<StdMutex<HashMap<String, Weak<Mutex<()>>>>> = LazyLock::new(|| StdMutex::new(HashMap::new()));
+static DIAL_LOCK_REGISTRY: LazyLock<StdMutex<HashMap<String, Weak<DialSlot>>>> = LazyLock::new(|| StdMutex::new(HashMap::new()));
 
-struct DialLock {
+struct DialSlot {
     key: String,
-    mutex: Arc<Mutex<()>>,
+    last_failure: Mutex<Option<std::io::ErrorKind>>,
+    completed_failures: AtomicUsize,
 }
 
-impl DialLock {
-    fn for_key(key: &str) -> Self {
+impl DialSlot {
+    fn for_key(key: &str) -> Arc<Self> {
         let mut registry = DIAL_LOCK_REGISTRY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        registry.retain(|_, lock| lock.strong_count() != 0);
-        let mutex = registry.get(key).and_then(Weak::upgrade).unwrap_or_else(|| {
-            let mutex = Arc::new(Mutex::new(()));
-            registry.insert(key.to_string(), Arc::downgrade(&mutex));
-            mutex
-        });
-        Self {
-            key: key.to_string(),
-            mutex,
+        if let Some(slot) = registry.get(key).and_then(Weak::upgrade) {
+            return slot;
         }
+
+        let slot = Arc::new(Self {
+            key: key.to_owned(),
+            last_failure: Mutex::new(None),
+            completed_failures: AtomicUsize::new(0),
+        });
+        registry.insert(key.to_owned(), Arc::downgrade(&slot));
+        slot
     }
 }
 
-impl Drop for DialLock {
+impl Drop for DialSlot {
     fn drop(&mut self) {
         let mut registry = DIAL_LOCK_REGISTRY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if Arc::strong_count(&self.mutex) == 1
-            && registry
-                .get(&self.key)
-                .is_some_and(|slot| Weak::ptr_eq(slot, &Arc::downgrade(&self.mutex)))
-        {
+        // A new caller can install a replacement after the last Arc is
+        // dropped and before this destructor obtains the registry lock.
+        if registry.get(&self.key).is_some_and(|slot| std::ptr::eq(slot.as_ptr(), self)) {
             registry.remove(&self.key);
         }
     }
@@ -4333,17 +4333,36 @@ async fn build_channel_until(
             let _ = complete_pending_rebuild_on_cache_hit(dial_addr, cache_key);
             return Ok(channel);
         }
-        let slot = DialLock::for_key(cache_key);
-        let _guard = slot.mutex.lock().await;
+        let slot = DialSlot::for_key(cache_key);
+        let observed_failures = slot.completed_failures.load(Ordering::Acquire);
+        let mut last_failure = slot.last_failure.lock().await;
         loop {
             // A successful concurrent miss has already populated this exact key.
             if let Some(channel) = cached_channel_for_tls_generation(dial_addr, cache_key).await {
                 let _ = complete_pending_rebuild_on_cache_hit(dial_addr, cache_key);
                 return Ok(channel);
             }
+            if slot.completed_failures.load(Ordering::Relaxed) != observed_failures
+                && let Some(kind) = *last_failure
+            {
+                return Err(std::io::Error::new(kind, "transport error: concurrent internode dial failed").into());
+            }
+
             let mut rebuild_metrics =
                 ChannelRebuildMetricsGuard::new(channel_cache_class(dial_addr, cache_key), pending_channel_rebuild(cache_key));
-            let (channel, generation) = dial_channel(dial_addr, cache_key, rpc_timeout).await?;
+            let dial = tokio::time::timeout_at(deadline, dial_channel(dial_addr, cache_key, rpc_timeout))
+                .await
+                .map_err(|error| Box::new(channel_acquisition_timeout(error)) as Box<dyn Error>)
+                .and_then(std::convert::identity);
+            let (channel, generation) = dial.inspect_err(|error| {
+                // Publish to callers already waiting on this slot. Later callers
+                // can dial immediately, and cancellation publishes no failure.
+                let kind = error
+                    .downcast_ref::<std::io::Error>()
+                    .map_or(std::io::ErrorKind::NotConnected, std::io::Error::kind);
+                *last_failure = Some(kind);
+                slot.completed_failures.fetch_add(1, Ordering::Release);
+            })?;
             if cache_dialed_channel(dial_addr, cache_key, &channel, generation).await {
                 rebuild_metrics.published(dial_addr, cache_key);
                 if let Some(channel) = cached_channel_for_tls_generation(dial_addr, cache_key).await {
@@ -5743,8 +5762,8 @@ mod tests {
     async fn tls02_concurrent_waiters_share_bounded_total_deadlines_and_release_registry() {
         let _test_guard = TLS02_TEST_LOCK.lock().await;
         let addr = "http://tls02-contended-dial.invalid:9000";
-        let owner = DialLock::for_key(addr);
-        let guard = owner.mutex.lock().await;
+        let owner = DialSlot::for_key(addr);
+        let guard = owner.last_failure.lock().await;
         let mut tasks = Vec::new();
         for _ in 0..8 {
             tasks.push(tokio::spawn(async move {
@@ -5778,13 +5797,47 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn concurrent_failed_dial_is_shared_only_with_registered_waiters() {
+        // The kernel cannot establish a connection to destination port zero.
+        let addr = "http://127.0.0.1:0";
+        let owner = DialSlot::for_key(addr);
+        let guard = owner.last_failure.lock().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut first = std::pin::pin!(build_channel_until(addr, addr, deadline, None));
+        let mut waiting = std::pin::pin!(build_channel_until(addr, addr, deadline, None));
+        std::future::poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_pending());
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        drop(guard);
+        assert!(first.await.is_err(), "the first dial must fail");
+        let shared = waiting
+            .await
+            .map(drop)
+            .expect_err("queued waiter must receive the completed dial failure");
+        assert_eq!(shared.to_string(), "transport error: concurrent internode dial failed");
+        assert_eq!(owner.completed_failures.load(Ordering::Acquire), 1, "one physical attempt for the cohort");
+
+        let result = build_channel(addr, addr).await;
+        assert!(result.is_err(), "the independent caller must run its own failed dial");
+        assert_eq!(
+            owner.completed_failures.load(Ordering::Acquire),
+            2,
+            "old failures cannot throttle a new caller"
+        );
+    }
+
     #[test]
     fn tls02_dial_registry_reclaims_unique_keys_and_preserves_live_lock_identity() {
         for index in 0..1000 {
             let key = format!("http://tls02-registry-{index}.invalid");
-            let first = DialLock::for_key(&key);
-            let second = DialLock::for_key(&key);
-            assert!(Arc::ptr_eq(&first.mutex, &second.mutex), "TLS02_INVARIANT one live lock per cache key");
+            let first = DialSlot::for_key(&key);
+            let second = DialSlot::for_key(&key);
+            assert!(Arc::ptr_eq(&first, &second), "TLS02_INVARIANT one live lock per cache key");
             drop(first);
             assert!(DIAL_LOCK_REGISTRY.lock().expect("dial registry").contains_key(&key));
             drop(second);
@@ -5793,6 +5846,26 @@ mod tests {
                 "TLS02_INVARIANT last owner removes its own weak entry"
             );
         }
+    }
+
+    #[test]
+    fn tls02_dial_registry_old_destructor_keeps_replacement() {
+        let key = "http://tls02-registry-replacement.invalid";
+        let old = DialSlot::for_key(key);
+        let replacement = Arc::new(DialSlot {
+            key: key.to_owned(),
+            last_failure: tokio::sync::Mutex::new(None),
+            completed_failures: AtomicUsize::new(0),
+        });
+        DIAL_LOCK_REGISTRY
+            .lock()
+            .expect("dial registry")
+            .insert(key.to_owned(), Arc::downgrade(&replacement));
+
+        drop(old);
+        assert!(Arc::ptr_eq(&DialSlot::for_key(key), &replacement));
+        drop(replacement);
+        assert!(!DIAL_LOCK_REGISTRY.lock().expect("dial registry").contains_key(key));
     }
 
     #[test]

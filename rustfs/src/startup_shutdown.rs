@@ -570,7 +570,7 @@ impl FrontObservation {
 
     fn allows_marker_clear(&self) -> bool {
         matches!(self, Self::NotConfigured)
-            || matches!(self, Self::Observed(Ok(ShutdownReceipt::Http12ChildrenRetired(outcome))) if outcome.verified_scope_complete())
+            || matches!(self, Self::Observed(Ok(ShutdownReceipt::Http12ChildrenRetired(outcome))) if outcome.allows_marker_clear())
     }
 }
 
@@ -614,7 +614,10 @@ impl FrontShutdownReport {
     }
 
     pub(crate) fn into_result(self) -> Result<(), Box<FrontShutdownFailure>> {
-        if self.allows_marker_clear() {
+        let incomplete_leaf_proof = !self.producers_retired();
+        let s3 = self.s3.error();
+        let console = self.console.error();
+        if !incomplete_leaf_proof && s3.is_none() && console.is_none() && self.optional.is_empty() {
             return Ok(());
         }
         let deadline_missed = [&self.s3, &self.console]
@@ -626,10 +629,9 @@ impl FrontShutdownReport {
                 .peer_error
                 .as_ref()
                 .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut);
-        let incomplete_leaf_proof = !self.producers_retired();
         Err(Box::new(FrontShutdownFailure {
-            s3: self.s3.error(),
-            console: self.console.error(),
+            s3,
+            console,
             optional: self.optional,
             #[cfg(feature = "internode-transport")]
             peer_error: self.peer_error,
@@ -637,6 +639,18 @@ impl FrontShutdownReport {
             incomplete_leaf_proof,
         }))
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn test_http12_front_disposition(
+    outcome: crate::server::Http12ShutdownOutcome,
+) -> (Result<(), Box<FrontShutdownFailure>>, bool) {
+    let (shutdown, _receiver) = tokio::sync::broadcast::channel(1);
+    let mut s3 = Some(ShutdownHandle::new_http12(shutdown, tokio::spawn(async move { outcome })));
+    let mut report = FrontShutdownReport::default();
+    join_startup_fronts(&mut s3, &mut None, &mut Vec::new(), &mut report).await;
+    let clears_marker = report.allows_marker_clear();
+    (report.into_result(), clears_marker)
 }
 
 #[derive(Debug)]
@@ -653,6 +667,13 @@ pub(crate) struct FrontShutdownFailure {
 impl FrontShutdownFailure {
     pub(crate) fn deadline_missed(&self) -> bool {
         self.deadline_missed
+    }
+
+    pub(crate) fn http12_retirement_timed_out(&self) -> bool {
+        [&self.s3, &self.console]
+            .into_iter()
+            .flatten()
+            .any(ShutdownWaitError::http12_retirement_timed_out)
     }
 }
 
@@ -2010,12 +2031,7 @@ mod tests {
     #[tokio::test]
     async fn http12_retired_late_failure_allows_cleanup_but_never_clears_marker() {
         let (tx, _rx) = broadcast::channel(1);
-        let task = tokio::spawn(crate::server::test_retire_http12_scope(
-            async {
-                panic!("expected original scoped HTTP child failure");
-            },
-            tokio::time::Instant::now(),
-        ));
+        let task = tokio::spawn(crate::server::test_retire_http12_scope_with_panicked_child());
         let mut s3 = Some(ShutdownHandle::new_http12(tx, task));
         let mut console = None;
         let mut optional = Vec::new();
@@ -2055,6 +2071,21 @@ mod tests {
                 .expect("original child JoinError")
                 .is::<tokio::task::JoinError>()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http12_confirmed_forced_retirement_allows_exit_and_preserves_recovery_marker() {
+        let (tx, _rx) = broadcast::channel(1);
+        let task = tokio::spawn(crate::server::test_retire_http12_scope(
+            std::future::pending(),
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        ));
+        let mut s3 = Some(ShutdownHandle::new_http12(tx, task));
+        let mut report = super::FrontShutdownReport::default();
+        super::join_startup_fronts(&mut s3, &mut None, &mut Vec::new(), &mut report).await;
+        assert!(report.producers_retired(), "every cancelled child actually joined");
+        assert!(!report.allows_marker_clear(), "interrupted request work requires the next startup audit");
+        assert!(report.into_result().is_ok(), "confirmed forced retirement is a successful operator stop");
     }
     #[cfg(feature = "webdav")]
     #[tokio::test]

@@ -89,6 +89,7 @@ use rustfs_protos::proto_gen::node_service::{
 use rustfs_trusted_proxies::ClientInfo;
 use rustfs_utils::net::parse_and_resolve_address;
 use socket2::{SockRef, TcpKeepalive};
+use std::collections::HashSet;
 use std::io::{Error, Result};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -924,11 +925,17 @@ struct HttpJoinState {
     handles: FuturesUnordered<tokio::task::JoinHandle<()>>,
     first_error: Option<Arc<tokio::task::JoinError>>,
     failures: u64,
+    aborted: Option<HashSet<tokio::task::Id>>,
 }
+
+const HTTP_FORCED_RETIREMENT_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl HttpJoinState {
     fn record(&mut self, result: std::result::Result<(), tokio::task::JoinError>) -> Option<tokio::task::JoinError> {
         if let Err(error) = result {
+            if error.is_cancelled() && self.aborted.as_ref().is_some_and(|aborted| aborted.contains(&error.id())) {
+                return None;
+            }
             self.failures = self.failures.saturating_add(1);
             if self.first_error.is_none() {
                 self.first_error = Some(Arc::new(error));
@@ -968,17 +975,37 @@ impl HttpTaskExecutor {
         self.0.control.lock().clone()
     }
 
-    fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) -> tokio::task::Id {
-        let tracked = self.0.tracker.track_future(future);
+    fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) -> Option<tokio::task::Id> {
         self.reap_ready();
         let joins = self.0.joins.lock();
+        if joins.aborted.is_some() {
+            return None;
+        }
+        let tracked = self.0.tracker.track_future(future);
         let handle = tokio::spawn(tracked);
         let id = handle.id();
         joins.handles.push(handle);
         drop(joins);
         // FuturesUnordered::push does not poll a newly registered JoinHandle.
         self.0.registered.notify_one();
-        id
+        Some(id)
+    }
+
+    fn abort_remaining(&self) {
+        let mut joins = self.0.joins.lock();
+        // Seal descendant registration under the same lock used to publish handles.
+        // Handles taken by join() have already dropped every tracked future.
+        joins.aborted = Some(
+            joins
+                .handles
+                .iter()
+                .filter(|handle| !handle.is_finished())
+                .map(|handle| {
+                    handle.abort();
+                    handle.id()
+                })
+                .collect(),
+        );
     }
 
     fn record_join(&self, result: std::result::Result<(), tokio::task::JoinError>) {
@@ -1044,7 +1071,7 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     fn execute(&self, future: F) {
-        self.spawn(future);
+        let _ = self.spawn(future);
     }
 }
 
@@ -1085,6 +1112,7 @@ async fn retire_http12_children(
     let observed = tokio::time::timeout_at(deadline, drain.as_mut()).await;
     let deadline_missed = observed.is_err() || tokio::time::Instant::now() >= deadline;
     if deadline_missed {
+        let budget = deadline.saturating_duration_since(started);
         warn!(
             event = EVENT_HTTP_CONNECTION_DRAIN,
             component = LOG_COMPONENT_SERVER,
@@ -1098,29 +1126,47 @@ async fn retire_http12_children(
                 "graceful"
             },
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-            budget_ms = deadline.saturating_duration_since(started).as_secs_f64() * 1000.0,
+            budget_ms = budget.as_secs_f64() * 1000.0,
             tracked_futures = tasks.0.tracker.len(),
             active_connections,
-            timeout_secs = 10,
+            timeout_secs = budget.as_secs() + u64::from(budget.subsec_nanos() != 0),
             "HTTP connection drain timed out"
         );
     }
-    let (first_child_error, child_failures) = match observed {
-        Ok(result) => result,
-        Err(_) => drain.as_mut().await,
+    let forced = observed.is_err();
+    let retirement = match observed {
+        Ok(result) => Some(result),
+        Err(_) => {
+            tasks.abort_remaining();
+            tokio::time::timeout(HTTP_FORCED_RETIREMENT_TIMEOUT, drain.as_mut())
+                .await
+                .ok()
+        }
+    };
+    let children_joined = retirement.is_some();
+    let (first_child_error, child_failures) = retirement.unwrap_or_else(|| {
+        let joins = tasks.0.joins.lock();
+        (joins.first_error.clone(), joins.failures)
+    });
+    let state = if children_joined {
+        "children_retired"
+    } else {
+        "children_unconfirmed"
     };
     debug!(
         event = EVENT_HTTP_CONNECTION_DRAIN,
         component = LOG_COMPONENT_SERVER,
         subsystem = LOG_SUBSYSTEM_TRANSPORT,
-        state = "children_retired",
+        state,
         deadline_missed,
+        forced,
         child_failures,
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "HTTP child tasks retired"
     );
     Http12ShutdownOutcome {
         deadline_missed,
+        children_joined,
         first_child_error,
         child_failures,
         unverified_h3,
@@ -1171,15 +1217,21 @@ pub(super) async fn retire_tls_reloader(
         );
     }
     outcome.unverified_tls_reloader = true;
-    outcome.tls_reloader = Some(match observed {
-        Ok(receipt) => receipt,
-        Err(_) => stop.as_mut().await,
-    });
+    outcome.tls_reloader = match observed {
+        Ok(receipt) => Some(receipt),
+        // The reload driver may own a blocking file read. Keep its original
+        // receipt unconfirmed if the shared read outlives this budget.
+        Err(_) => tokio::time::timeout(HTTP_FORCED_RETIREMENT_TIMEOUT, stop.as_mut()).await.ok(),
+    };
     debug!(
         event = EVENT_HTTP_CONNECTION_DRAIN,
         component = LOG_COMPONENT_SERVER,
         subsystem = LOG_SUBSYSTEM_TRANSPORT,
-        state = "tls_reloader_retired",
+        state = if outcome.tls_reloader.is_some() {
+            "tls_reloader_retired"
+        } else {
+            "tls_reloader_unconfirmed"
+        },
         deadline_missed,
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "TLS reloader retired"
@@ -1192,8 +1244,18 @@ pub(crate) async fn test_retire_http12_scope(
     deadline: tokio::time::Instant,
 ) -> Http12ShutdownOutcome {
     let tasks = HttpTaskExecutor::new();
-    tasks.spawn(future);
+    let _ = tasks.spawn(future);
     retire_http12_children(std::future::ready(()), tasks, deadline, false, false, 0).await
+}
+
+#[cfg(test)]
+pub(crate) async fn test_retire_http12_scope_with_panicked_child() -> Http12ShutdownOutcome {
+    let tasks = HttpTaskExecutor::new();
+    let _ = tasks.spawn(async { panic!("expected HTTP scoped child panic") });
+    tokio::time::timeout(Duration::from_secs(5), tasks.reap_one())
+        .await
+        .expect("record the real child panic before retiring");
+    retire_http12_children(std::future::ready(()), tasks, tokio::time::Instant::now(), false, false, 0).await
 }
 
 #[cfg(test)]
@@ -2610,6 +2672,13 @@ async fn start_http_server_inner(
         rustfs_config::ENV_HTTP_REQUEST_BODY_READ_TIMEOUT,
         rustfs_config::DEFAULT_HTTP_REQUEST_BODY_READ_TIMEOUT,
     ));
+    let http_graceful_shutdown_timeout = Duration::from_secs(
+        rustfs_utils::get_env_u64(
+            rustfs_config::ENV_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT,
+            rustfs_config::DEFAULT_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT,
+        )
+        .min(rustfs_config::MAX_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT),
+    );
     let keystone_config = rustfs_keystone::KeystoneConfig::from_env().map_err(Error::other)?;
     if keystone_config.enable {
         crate::startup_auth::init_keystone_auth_once(keystone_config)
@@ -2853,7 +2922,7 @@ async fn start_http_server_inner(
             });
             #[cfg(test)]
             if let Some(control) = tasks.test_control() {
-                *control.peer_refresh_task.lock() = Some(peer_refresh_task);
+                *control.peer_refresh_task.lock() = peer_refresh_task;
             }
             #[cfg(not(test))]
             let _ = peer_refresh_task;
@@ -3025,14 +3094,14 @@ async fn start_http_server_inner(
             ));
             #[cfg(test)]
             if let Some(control) = tasks.test_control() {
-                *control.connection_task.lock() = Some(connection_task);
+                *control.connection_task.lock() = connection_task;
                 *control.connection_abort.lock() = tasks
                     .0
                     .joins
                     .lock()
                     .handles
                     .iter()
-                    .find(|handle| handle.id() == connection_task)
+                    .find(|handle| Some(handle.id()) == connection_task)
                     .map(tokio::task::JoinHandle::abort_handle);
             }
             #[cfg(not(test))]
@@ -3057,7 +3126,7 @@ async fn start_http_server_inner(
         peer_refresh_stop.cancel();
         // Cancel long-lived background streaming internode RPCs (ns_scanner and
         // background walk_dir) so they unwind cooperatively inside the HTTP drain
-        // window instead of pinning HTTP/2 connections past the 10s deadline.
+        // window instead of pinning HTTP/2 connections past the grace deadline.
         internode_rpc_shutdown.cancel();
         drop(http_server);
         drop(internode_http_server);
@@ -3065,7 +3134,7 @@ async fn start_http_server_inner(
         let unverified_h3 = http3_server.is_some();
         #[cfg(not(feature = "http3"))]
         let unverified_h3 = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + http_graceful_shutdown_timeout;
         if let Some(task) = &tls_reload_task {
             task.request_stop();
         }
@@ -7630,11 +7699,11 @@ mod tests {
         assert!(client_timely && matches!(retired, Ok(crate::server::ShutdownReceipt::Http12ChildrenRetired(_))));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn http12_late_ready_observation_uses_original_deadline() {
         let tasks = HttpTaskExecutor::new();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        tasks.spawn(async move {
+        let _ = tasks.spawn(async move {
             let _ = release_rx.await;
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -7657,6 +7726,45 @@ mod tests {
         );
         assert_eq!(outcome.child_failures, 0);
         assert!(outcome.first_child_error.is_none());
+        assert!(!outcome.failed(), "a confirmed late join is not a runtime failure");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http12_grace_expiry_aborts_tracked_children_and_seals_registration() {
+        let tasks = HttpTaskExecutor::new();
+        let stopped = tokio_util::sync::CancellationToken::new();
+        let stop_guard = stopped.clone().drop_guard();
+        let _ = tasks.spawn(async move {
+            let _stop_guard = stop_guard;
+            std::future::pending::<()>().await;
+        });
+        let grace = Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + grace;
+        let outcome = tokio::time::timeout(
+            grace + HTTP_FORCED_RETIREMENT_TIMEOUT + Duration::from_secs(1),
+            retire_http12_children(stopped.cancelled(), tasks.clone(), deadline, false, false, 1),
+        )
+        .await
+        .expect("the listener must retire while its child is still waiting");
+        assert!(stopped.is_cancelled());
+        assert!(outcome.deadline_missed() && outcome.verified_scope_complete());
+        assert_eq!(outcome.child_failures, 0);
+        assert!(outcome.first_child_error.is_none());
+        assert!(tasks.spawn(std::future::ready(())).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http12_grace_expiry_bounds_unconfirmed_retirement() {
+        let tasks = HttpTaskExecutor::new();
+        let grace = Duration::from_secs(10);
+        let outcome = tokio::time::timeout(
+            grace + HTTP_FORCED_RETIREMENT_TIMEOUT + Duration::from_secs(1),
+            retire_http12_children(std::future::pending(), tasks, tokio::time::Instant::now() + grace, false, false, 1),
+        )
+        .await
+        .expect("an unconfirmed graceful owner must not wait forever");
+        assert!(outcome.deadline_missed() && outcome.retirement_timed_out());
+        assert!(!outcome.verified_scope_complete());
     }
 
     #[tokio::test]
@@ -7672,7 +7780,7 @@ mod tests {
                 }
             });
             if index == 0 {
-                first_id = Some(id);
+                first_id = id;
             }
             if tokio::time::timeout(Duration::from_secs(5), async {
                 while !tasks.0.joins.lock().handles.iter().all(tokio::task::JoinHandle::is_finished) {

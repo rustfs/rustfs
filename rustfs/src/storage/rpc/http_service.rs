@@ -1936,9 +1936,8 @@ where
 }
 
 /// Grace window granted to in-flight foreground `walk_dir` streams once HTTP server
-/// shutdown begins. Must stay strictly below `HTTP_DRAIN_DEADLINE` (10s) so stuck
-/// high-cardinality foreground listings abort cleanly instead of tripping
-/// `http12_deadline_missed`.
+/// shutdown begins. This leaves time for the connection to drain within the
+/// default listener budget. Shorter configured budgets may abort the connection first.
 const FOREGROUND_WALK_DIR_SHUTDOWN_GRACE: Duration = Duration::from_secs(7);
 
 async fn walk_dir_response_body_with_auth_and_shutdown<F, Fut>(

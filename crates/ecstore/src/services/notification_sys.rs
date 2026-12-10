@@ -4491,9 +4491,13 @@ fn handle_peer_failure(
         .filter(|_| last_success.is_some_and(|(_, when)| when.elapsed() < STORAGE_INFO_CACHE_MAX_AGE))
         .and_then(|cache| cache.last_storage_info.clone());
     let cached = historical.is_some();
-    let mut info = historical.unwrap_or_else(|| StorageInfo {
-        disks: synthesized_disks(host, endpoints, ItemState::Unknown),
-        ..Default::default()
+    let mut info = historical.unwrap_or_else(|| {
+        let mut disks = synthesized_disks(host, endpoints, ItemState::Unknown);
+        restore_provisioned_drive_totals(&mut disks, cache.as_ref().and_then(|cache| cache.last_storage_info.as_ref()));
+        StorageInfo {
+            disks,
+            ..Default::default()
+        }
     });
     if let Some(cache) = &mut cache {
         cache.storage_failures = cache.storage_failures.saturating_add(1);
@@ -4511,11 +4515,12 @@ fn handle_peer_failure(
         }
     }
     for disk in &mut info.disks {
+        let has_capacity = disk.has_capacity_observation();
         disk.state = rustfs_madmin::ITEM_UNKNOWN.to_string();
         disk.runtime_state = Some(rustfs_madmin::ITEM_UNKNOWN.to_string());
         disk.offline_duration_seconds = None;
-        disk.capacity_observation_source = Some(if cached { "snapshot" } else { "missing" }.to_string());
-        disk.capacity_observation_age_seconds = if cached {
+        disk.capacity_observation_source = Some(if has_capacity { "snapshot" } else { "missing" }.to_string());
+        disk.capacity_observation_age_seconds = if has_capacity {
             disk.capacity_observation_age_seconds
                 .zip(last_success)
                 .map(|(age, (_, when))| age.saturating_add(when.elapsed().as_secs()))
@@ -4532,6 +4537,32 @@ fn handle_peer_failure(
     )];
     info.observations[0].error_code = Some(format!("{:?}", error.code()));
     Some(info)
+}
+
+fn restore_provisioned_drive_totals(disks: &mut [rustfs_madmin::Disk], previous: Option<&StorageInfo>) {
+    let Some(previous) = previous else {
+        return;
+    };
+    let mut totals = None;
+    for disk in disks.iter_mut().filter(|disk| !disk.has_capacity_observation()) {
+        let totals = totals.get_or_insert_with(|| {
+            previous
+                .disks
+                .iter()
+                .filter_map(|disk| {
+                    let total = if disk.has_capacity_observation() {
+                        disk.total_space
+                    } else {
+                        disk.last_known_total_space?
+                    };
+                    Some(((disk.endpoint.as_str(), disk.pool_index, disk.set_index, disk.disk_index), total))
+                })
+                .collect::<HashMap<_, _>>()
+        });
+        disk.last_known_total_space = totals
+            .get(&(disk.endpoint.as_str(), disk.pool_index, disk.set_index, disk.disk_index))
+            .copied();
+    }
 }
 
 fn normalize_and_cache_peer_storage_info(cache: Option<&Mutex<PeerAdminCache>>, host: &str, info: &mut StorageInfo) {
@@ -4573,6 +4604,7 @@ fn normalize_and_cache_peer_storage_info(cache: Option<&Mutex<PeerAdminCache>>, 
             "Storage inventory probe recovered"
         );
     }
+    restore_provisioned_drive_totals(&mut info.disks, c.last_storage_info.as_ref());
     c.last_storage_info = Some(info.clone());
     c.last_storage_success = Some(last_success);
     c.storage_failures = 0;
@@ -7289,6 +7321,7 @@ mod tests {
             disks: vec![rustfs_madmin::Disk {
                 endpoint: "disk-0".to_string(),
                 state: "ok".to_string(),
+                total_space: 100,
                 ..Default::default()
             }],
             ..Default::default()
@@ -7316,6 +7349,70 @@ mod tests {
         assert_eq!(info.observations[0].status, StorageInfoProbeStatus::Failed);
         assert!(info.observations[0].last_success_unix_millis.is_some());
         assert_eq!(cache.lock().unwrap().storage_failures, 1);
+    }
+
+    #[test]
+    fn expired_peer_inventory_retains_only_matching_slot_provisioned_capacity() {
+        use crate::layout::endpoint::Endpoint;
+        use crate::layout::endpoints::PoolEndpoints;
+
+        let host = "peer-1:9000";
+        let mut endpoint = Endpoint::try_from("http://peer-1:9000/data").expect("endpoint");
+        endpoint.pool_idx = 0;
+        endpoint.set_idx = 0;
+        endpoint.disk_idx = 0;
+        let disk = rustfs_madmin::Disk {
+            endpoint: endpoint.to_string(),
+            total_space: 100,
+            available_space: 60,
+            capacity_observation_source: Some("live_probe".into()),
+            ..Default::default()
+        };
+        let cache = Mutex::new(PeerAdminCache::new());
+        normalize_and_cache_peer_storage_info(
+            Some(&cache),
+            host,
+            &mut StorageInfo {
+                disks: vec![disk.clone()],
+                ..Default::default()
+            },
+        );
+
+        // The peer can respond successfully before it can probe the disk again.
+        let mut partial = StorageInfo {
+            disks: vec![rustfs_madmin::Disk {
+                total_space: 0,
+                available_space: 0,
+                capacity_observation_source: Some("missing".into()),
+                ..disk
+            }],
+            ..Default::default()
+        };
+        normalize_and_cache_peer_storage_info(Some(&cache), host, &mut partial);
+        assert_eq!(partial.disks[0].last_known_total_space, Some(100));
+
+        cache.lock().expect("age cache").last_storage_success =
+            Some((SystemTime::now() - Duration::from_secs(61), Instant::now() - Duration::from_secs(61)));
+        let mut replacement = Endpoint::try_from("http://peer-1:9000/replacement").expect("replacement endpoint");
+        replacement.pool_idx = 0;
+        replacement.set_idx = 0;
+        replacement.disk_idx = 1;
+        let endpoints = EndpointServerPools::from(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: 2,
+            endpoints: vec![endpoint, replacement].into(),
+            cmd_line: String::new(),
+            platform: String::new(),
+        }]);
+        let expired = handle_peer_failure(Some(&cache), host, &endpoints, &Error::Timeout).expect("expired probe");
+        assert!(!expired.observations[0].cached);
+        assert_eq!(expired.disks.len(), 2);
+        assert_eq!(expired.disks[0].last_known_total_space, Some(100));
+        assert_eq!(expired.disks[0].total_space, 0);
+        assert_eq!(expired.disks[0].available_space, 0);
+        assert_eq!(expired.disks[0].capacity_observation_source.as_deref(), Some("missing"));
+        assert_eq!(expired.disks[1].last_known_total_space, None);
     }
 
     #[test]

@@ -16,6 +16,10 @@ Build with `cargo build -p rustfs --features http3` and set `RUSTFS_HTTP3_ENABLE
 
 The external request stack is shared with TCP, including readiness, Keystone authentication, trusted proxy validation, rate limiting, CORS, and response compatibility. `RUSTFS_API_MAX_CONNECTIONS` bounds each transport listener separately; a value of `0` disables this cap. HTTP/3 refuses excess connections before their handshake. `RUSTFS_HTTP_REQUEST_BODY_READ_TIMEOUT` also bounds idle HTTP/3 body reads; unread or timed-out streams are canceled without draining them in a background task. Shutdown allows up to ten seconds for active HTTP/3 requests to finish.
 
+## HTTP/1.1 and HTTP/2 shutdown
+
+`RUSTFS_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT` sets the grace period in seconds for active HTTP/1.1 and HTTP/2 requests on S3 and Console listeners. The default is 10, the maximum is 300, and 0 requests immediate retirement. At expiry, RustFS cancels remaining HTTP tasks and waits up to one additional second for their joins. If TLS hot reload is enabled, a pending reload may use a further one-second budget. Confirmed forced retirement reports a warning and retains the unclean-shutdown marker for the next startup. Unexpected task failures and unconfirmed retirement still fail shutdown.
+
 ## What RustFS requires from the proxy
 
 Simple trusted-proxy mode trusts loopback by default. For a reverse proxy on another host, put its address or CIDR in `RUSTFS_TRUSTED_PROXY_NETWORKS` so RustFS can use its forwarded client address and scheme.

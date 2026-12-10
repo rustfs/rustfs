@@ -647,8 +647,11 @@ Heal knobs are environment-only and read by `HealConfig::default` (`crates/heal/
 | `RUSTFS_HEAL_OVERLAP_POLICY` | `merge` (`DEFAULT_HEAL_OVERLAP_POLICY`) | `merge` reuses the token of an equivalent active, queued, or retrying admin heal; incompatible same-target starts and intersecting admin scopes return `already_running` / `overlapping_paths`. Durable-only owners reject until recovered or replaced with `forceStart`. `minio_error` also rejects equivalent starts and preserves overlap rejection against background tasks. |
 | `RUSTFS_HEAL_MRF_ENABLE` | `true` (`DEFAULT_HEAL_MRF_ENABLE`) | MRF intent pipeline: error paths deliver repair intents to the heal runtime and unconsumed intents replay from the durable journal after restart. |
 | `RUSTFS_HEAL_MRF_QUEUE_SIZE` | `100000` (`DEFAULT_HEAL_MRF_QUEUE_SIZE`) | MRF in-memory queue capacity. |
-| `RUSTFS_HEAL_MRF_JOURNAL_MAX_BYTES` | `8388608` (`DEFAULT_HEAL_MRF_JOURNAL_MAX_BYTES`, 8 MiB) | MRF journal size at which compaction runs. |
+| `RUSTFS_HEAL_MRF_QUEUE_MAX_BYTES` | `268435456` (256 MiB) | Resident budget shared by queued intents and durable responsibilities. |
+| `RUSTFS_HEAL_MRF_JOURNAL_MAX_BYTES` | `8388608` (8 MiB) | Maximum authoritative checkpoint payload. The companion lifecycle checkpoint is bounded at four times this limit. Admission reserves space for both files. |
 | `RUSTFS_HEAL_MRF_REPLAY_BATCH` | `256` (`DEFAULT_HEAL_MRF_REPLAY_BATCH`) | Intents per replay push round. |
+
+The queue size is an entry-count ceiling. Resident, authoritative checkpoint, and lifecycle companion budgets are checked independently. Parked responsibilities still occupy durable checkpoint space until a supported proof retires them. The `rustfs_heal_mrf_durable_capacity_rejected_total` counter tags rejections as `submission_channel`, `entry_count`, `resident_bytes`, `checkpoint_bytes`, or `lifecycle_bytes`.
 | `RUSTFS_HEAL_DANGLING_DELETE_GRACE_SECS` | `3600` (`DEFAULT_HEAL_DANGLING_DELETE_GRACE_SECS`, `crates/ecstore/src/set_disk/core/io_primitives.rs`) | A recently modified object is never deleted as dangling inside this window; `0` disables the grace window. |
 
 The heal scheduler preserves priority ordering for urgent, high, and ordinary

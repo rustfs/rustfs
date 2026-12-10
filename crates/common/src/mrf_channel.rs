@@ -565,7 +565,11 @@ fn enqueue_durable_intent(
             response,
         })
         .map_err(|err| match err {
-            mpsc::error::TrySendError::Full(_) => MrfDurableAdmissionError::Full,
+            mpsc::error::TrySendError::Full(_) => {
+                metrics::counter!("rustfs_heal_mrf_durable_capacity_rejected_total", "reason" => "submission_channel")
+                    .increment(1);
+                MrfDurableAdmissionError::Full
+            }
             mpsc::error::TrySendError::Closed(_) => MrfDurableAdmissionError::Unavailable,
         })?;
     Ok(MrfDurableAdmissionReceipt {

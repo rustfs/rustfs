@@ -23,6 +23,7 @@ use super::super::{
     Arc, DiskError, DiskInfo, DiskInfoOptions, DiskOption, DiskStore, Endpoint, Error, FormatV3, HealChannelPriority, LockResult,
     NamespaceLock, NamespaceLockWrapper, ObjectKey, Result, SetDisks, StorageError, debug, disk, load_format_erasure, warn,
 };
+use crate::cluster::rpc::remote_disk::RemoteDisk;
 use crate::disk::health_state::DriveMembershipSnapshot;
 use crate::disk::{DiskAPI, new_disk};
 use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
@@ -552,8 +553,9 @@ impl SetDisks {
             .as_ref()
             .and_then(|disk| disk.local_health_tracker_epoch_for_reconnect());
 
-        let (new_disk, fm) = match self.connect_endpoint(ep, previous_health).await {
-            Ok(res) => res,
+        let (local_disk, fm) = match self.probe_endpoint(ep, previous_health).await {
+            Ok(Some(result)) => result,
+            Ok(None) => return false,
             Err(e) => {
                 warn!("renew_disk: connect_endpoint err {:?}", &e);
                 if !matches!(e, DiskError::UnformattedDisk | DiskError::Io(_)) {
@@ -596,6 +598,16 @@ impl SetDisks {
             return false;
         }
 
+        let new_disk = match local_disk {
+            Some(disk) => disk,
+            None => match self.new_reconnect_disk(ep, None).await {
+                Ok(disk) => disk,
+                Err(err) => {
+                    warn!("renew_disk: new_reconnect_disk err {:?}", err);
+                    return false;
+                }
+            },
+        };
         let _ = new_disk.set_disk_id(Some(fm.erasure.this)).await;
 
         if !new_disk.is_local() {
@@ -739,13 +751,28 @@ impl SetDisks {
         Err(Error::other("DriveID: not found"))
     }
 
-    pub(in crate::set_disk) async fn connect_endpoint(
+    async fn probe_endpoint(
         &self,
-        ep: &Endpoint,
+        endpoint: &Endpoint,
         reconnect: Option<disk::disk_store::ReconnectDiskHealthState>,
-    ) -> disk::error::Result<(DiskStore, FormatV3)> {
-        let disk = crate::disk::new_disk_with_health_tracker(
-            ep,
+    ) -> disk::error::Result<Option<(Option<DiskStore>, FormatV3)>> {
+        if endpoint.is_local {
+            let disk = self.new_reconnect_disk(endpoint, reconnect).await?;
+            let format = load_format_erasure(&disk, false).await?;
+            return Ok(Some((Some(disk), format)));
+        }
+
+        let format = RemoteDisk::probe_reconnect_format(endpoint).await?;
+        Ok(format.map(|format| (None, format)))
+    }
+
+    async fn new_reconnect_disk(
+        &self,
+        endpoint: &Endpoint,
+        reconnect: Option<disk::disk_store::ReconnectDiskHealthState>,
+    ) -> disk::error::Result<DiskStore> {
+        crate::disk::new_disk_with_health_tracker(
+            endpoint,
             &DiskOption {
                 cleanup: false,
                 health_check: true,
@@ -754,11 +781,7 @@ impl SetDisks {
             #[cfg(feature = "internode-transport")]
             Some(&self.ctx),
         )
-        .await?;
-
-        let fm = load_format_erasure(&disk, false).await?;
-
-        Ok((disk, fm))
+        .await
     }
 
     #[allow(dead_code, reason = "online disk lookup with aggregate healing status (backlog#1823)")]

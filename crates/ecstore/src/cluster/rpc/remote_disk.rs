@@ -51,6 +51,7 @@ use crate::disk::{
     error::{DiskError, is_terminal_read_error, terminal_read_error_to_io},
     local::ScanGuard,
 };
+use crate::layout::format::FormatV3;
 use crate::set_disk::DEFAULT_READ_BUFFER_SIZE;
 use bytes::Bytes;
 use futures::lock::Mutex;
@@ -73,8 +74,8 @@ use rustfs_protos::proto_gen::node_service::{
     DeleteVersionsResponse, DeleteVolumeRequest, DiskInfoRequest, Error as NodeRpcError, GuardedDeleteVersionsRequest,
     ListDirRequest, ListVolumesRequest, MakeVolumeRequest, MakeVolumesRequest,
     PoolMetaNativeRecoveryRequest as PoolMetaNativeRecoveryRpcRequest, PreparePartTransactionRequest, ReadAllRequest,
-    ReadMetadataRequest, ReadMultipleRequest, ReadMultipleResponse, ReadPartsRequest, ReadVersionRequest, ReadXlRequest,
-    RecoverDeleteTransactionRequest, RecoverMultipartSourceRequest as RecoverMultipartSourceRpcRequest,
+    ReadAllResponse, ReadMetadataRequest, ReadMultipleRequest, ReadMultipleResponse, ReadPartsRequest, ReadVersionRequest,
+    ReadXlRequest, RecoverDeleteTransactionRequest, RecoverMultipartSourceRequest as RecoverMultipartSourceRpcRequest,
     RecoverMultipartSourceResponse as RecoverMultipartSourceRpcResponse, RenameDataBatchItem, RenameDataBatchRequest,
     RenameDataBatchResult, RenameDataRequest, RenameFileRequest, SettlePartTransactionRequest, SnapshotLeaseReleaseRequest,
     SnapshotLeaseRenewRequest, SnapshotLeaseRequest, SnapshotLeaseResponse, StatVolumeRequest, UpdateMetadataRequest,
@@ -2701,12 +2702,39 @@ impl RemoteDisk {
         )
     }
 
+    /// Read the format through the authenticated control channel without creating a drive handle.
+    pub(crate) async fn probe_reconnect_format(endpoint: &Endpoint) -> Result<Option<FormatV3>> {
+        let addr = endpoint.grid_host();
+        if Self::defer_background_recovery_probe(&addr) {
+            return Ok(None);
+        }
+        let reply = timeout(get_drive_active_check_timeout(), async {
+            let mut client = node_service_time_out_client(&addr, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
+                .await
+                .map_err(|err| DiskError::RemoteClientUnavailable(err.to_string()))
+                .inspect_err(|_| crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error())?;
+            read_all_reply(
+                &mut client,
+                endpoint.to_string(),
+                crate::disk::RUSTFS_META_BUCKET,
+                crate::disk::FORMAT_CONFIG_FILE,
+            )
+            .await
+        })
+        .await
+        .map_err(|_| DiskError::Timeout)??;
+        rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&addr);
+        if !reply.success {
+            return Err(match DiskError::from(reply.error.unwrap_or_default()) {
+                DiskError::FileNotFound | DiskError::DiskNotFound => DiskError::UnformattedDisk,
+                err => err,
+            });
+        }
+        Ok(Some(FormatV3::try_from(reply.data.as_ref())?))
+    }
+
     pub(crate) async fn new(ep: &Endpoint, opt: &DiskOption, data_transport: Arc<dyn InternodeDataTransport>) -> Result<Self> {
-        let addr = if let Some(port) = ep.url.port() {
-            format!("{}://{}:{}", ep.url.scheme(), ep.url.host_str().expect("operation should succeed"), port)
-        } else {
-            format!("{}://{}", ep.url.scheme(), ep.url.host_str().expect("operation should succeed"))
-        };
+        let addr = ep.grid_host();
 
         let env_health_check =
             rustfs_utils::get_env_bool(ENV_RUSTFS_DRIVE_ACTIVE_MONITORING, DEFAULT_RUSTFS_DRIVE_ACTIVE_MONITORING);
@@ -3235,6 +3263,15 @@ impl RemoteDisk {
         }
     }
 
+    // Format discovery and installed-drive recovery share the peer's offline
+    // probe window. An online peer still requires independent drive validation.
+    fn defer_background_recovery_probe(addr: &str) -> bool {
+        rustfs_io_metrics::internode_metrics::cluster_peer_should_bypass(
+            addr,
+            get_drive_returning_probe_interval().max(Duration::from_secs(1)),
+        )
+    }
+
     /// Monitor remote disk recovery and mark as healthy when recovered
     async fn monitor_remote_disk_recovery(
         addr: String,
@@ -3291,8 +3328,15 @@ impl RemoteDisk {
                 }
             }
 
+            if Self::defer_background_recovery_probe(&addr) {
+                continue;
+            }
             let completed_before = health.completed_ops();
-            let result = Self::perform_recovery_probe(&addr, &endpoint, &peer_health).await;
+            let result = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return,
+                result = Self::perform_recovery_probe(&addr, &endpoint, &peer_health) => result,
+            };
             last_probe_completed = Some(time::Instant::now());
             if result.is_ok() {
                 clear_host_slow_read(&addr);
@@ -4079,27 +4123,10 @@ impl RemoteDisk {
                 let mut client = self.get_client().await.inspect_err(|_| {
                     crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
                 })?;
-                let request = Request::new(ReadAllRequest {
-                    disk,
-                    volume: volume.to_string(),
-                    path: path.to_string(),
-                });
-
-                crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_request();
-                let response = match measure_client_rpc(INTERNODE_OPERATION_GRPC_READ_ALL, client.read_all(request)).await {
-                    Ok(response) => response.into_inner(),
-                    Err(err) => {
-                        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
-                        return Err(err.into());
-                    }
-                };
-
+                let response = read_all_reply(&mut client, disk, volume, path).await?;
                 if !response.success {
-                    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
                     return Err(self.rejected_peer_read(response.error));
                 }
-
-                crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_recv_bytes(response.data.len());
                 Ok(response.data)
             },
             get_drive_metadata_timeout(),
@@ -4321,6 +4348,25 @@ impl RemoteDisk {
             None => Cow::Owned(self.endpoint.to_string()),
         }
     }
+}
+
+async fn read_all_reply(client: &mut NodeRpcClient, disk: String, volume: &str, path: &str) -> Result<ReadAllResponse> {
+    let request = Request::new(ReadAllRequest {
+        disk,
+        volume: volume.to_string(),
+        path: path.to_string(),
+    });
+    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_request();
+    let reply = measure_client_rpc(INTERNODE_OPERATION_GRPC_READ_ALL, client.read_all(request))
+        .await
+        .inspect_err(|_| crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error())?
+        .into_inner();
+    if reply.success {
+        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_recv_bytes(reply.data.len());
+    } else {
+        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
+    }
+    Ok(reply)
 }
 
 /// Initial capacity hint (bytes) for msgpack encode buffers, sized to cover a typical single-
@@ -7481,27 +7527,10 @@ impl DiskAPI for RemoteDisk {
                 let mut client = self.get_bulk_client().await.inspect_err(|_| {
                     crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
                 })?;
-                let request = Request::new(ReadAllRequest {
-                    disk,
-                    volume: volume.to_string(),
-                    path: path.to_string(),
-                });
-
-                crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_request();
-                let response = match measure_client_rpc(INTERNODE_OPERATION_GRPC_READ_ALL, client.read_all(request)).await {
-                    Ok(response) => response.into_inner(),
-                    Err(err) => {
-                        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
-                        return Err(err.into());
-                    }
-                };
-
+                let response = read_all_reply(&mut client, disk, volume, path).await?;
                 if !response.success {
-                    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
                     return Err(self.rejected_peer_read(response.error));
                 }
-
-                crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_recv_bytes(response.data.len());
                 Ok(response.data)
             },
             get_max_timeout_duration(),
@@ -13056,8 +13085,19 @@ mod tests {
                 set.disks.write().await[0] = Some(Arc::clone(&disk));
 
                 peer.peer.fail_format_reads.store(true, Ordering::Release);
-                set.connect_disks().await;
+                let recorder = metrics_util::debugging::DebuggingRecorder::new();
+                let mut reconnect = std::pin::pin!(set.connect_disks());
+                std::future::poll_fn(|cx| metrics::with_local_recorder(&recorder, || reconnect.as_mut().poll(cx))).await;
                 peer.peer.fail_format_reads.store(false, Ordering::Release);
+                assert!(
+                    recorder
+                        .snapshotter()
+                        .snapshot()
+                        .into_vec()
+                        .iter()
+                        .all(|(key, ..)| { key.key().name() != "rustfs_drive_runtime_state" }),
+                    "a failed format probe cannot publish a throwaway drive's health state"
+                );
                 let cancelled_after_failure = remote.cancel_token.is_cancelled();
                 assert!(peer.peer.read_all_calls() > 0, "reconnect must attempt the failing format RPC");
                 assert!(
@@ -13084,6 +13124,38 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    #[serial(remote_disk_recovery_probe)]
+    async fn endpoint_reconnect_shares_offline_probe_window_and_reads_returning_slot() {
+        use rustfs_io_metrics::internode_metrics::{cluster_peer_should_bypass, record_peer_reachable, record_peer_unreachable};
+
+        runtime_sources::ensure_test_rpc_secret();
+        let mut reference = crate::layout::format::FormatV3::new(1, 1);
+        reference.erasure.this = reference.erasure.sets[0][0];
+        let peer = TestGrpcPeer::spawn(Bytes::from(reference.to_json().expect("format should serialize")), Bytes::new())
+            .await
+            .expect("authenticated regression peer is required");
+        let set = missing_read_set(&peer, reference).await;
+
+        record_peer_unreachable(&peer.addr, 1);
+        assert!(
+            !cluster_peer_should_bypass(&peer.addr, Duration::from_secs(1)),
+            "the first request owns the shared offline probe window"
+        );
+        set.connect_disks().await;
+        assert_eq!(peer.peer.read_all_calls(), 0, "the reconnect sweep must share that peer probe window");
+        assert!(set.disks.read().await[0].is_none(), "a skipped probe must leave the slot absent");
+
+        record_peer_reachable(&peer.addr);
+        set.connect_disks().await;
+        assert_eq!(peer.peer.read_all_calls(), 1, "returning peer must still validate its drive format");
+        let replacement = set.disks.read().await[0]
+            .clone()
+            .expect("validated remote drive must be installed");
+        replacement.close().await.expect("stop replacement monitoring");
+        peer.stop().await;
     }
 
     #[tokio::test]

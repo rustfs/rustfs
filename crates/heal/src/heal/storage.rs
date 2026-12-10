@@ -1518,14 +1518,23 @@ impl HealStorageAPI for ECStoreHealStorage {
                     .heal_mrf_object_at_incarnation(bucket, object, version_id.unwrap_or_default(), expected, opts)
                     .await
                     .map_err(|error| incarnation_storage_error(bucket, expected, error));
-                self.adapt_object_heal_result_with_receipt(
-                    "heal_mrf_object_at_incarnation",
-                    (bucket, object, version_id),
-                    Some(expected),
-                    opts,
-                    backend,
-                )
-                .await
+                let mut result = self
+                    .adapt_object_heal_result_with_receipt(
+                        "heal_mrf_object_at_incarnation",
+                        (bucket, object, version_id),
+                        Some(expected),
+                        opts,
+                        backend,
+                    )
+                    .await?;
+                // A proven delete marker is the complete stored value; there are no payload shards to verify.
+                if result.item.verified_delete_marker_incarnation == Some(*expected.as_bytes())
+                    && let Some(receipt) = result.receipt.as_mut()
+                    && receipt.disposition == HealObjectDisposition::MetadataHealthy
+                {
+                    receipt.disposition = HealObjectDisposition::VerifiedHealthy;
+                }
+                Ok(result)
             }),
         )
         .await
