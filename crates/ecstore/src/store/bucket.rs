@@ -574,7 +574,7 @@ impl ECStore {
     }
 
     #[inline]
-    fn bucket_sets_concurrency_limit(set_count: usize) -> Option<usize> {
+    pub(super) fn bucket_sets_concurrency_limit(set_count: usize) -> Option<usize> {
         if set_count > 64 {
             // On ultra-wide topologies (e.g. 256 sets x 16 drives = 4,096 drives),
             // cap concurrent set fanout to 16 sets (~256 RPCs, <=1 RPC/peer) to avoid
@@ -2330,14 +2330,13 @@ impl ECStore {
         // On small/medium clusters keep the full concurrent fanout latency shape;
         // on wide clusters (>32 sets, e.g. 256 sets = 4,096 drives) bound concurrent
         // set probes to avoid 4,096-RPC bursts per node at startup/lookup.
-        const PROBE_BUCKET_SETS_MAX_CONCURRENCY: usize = 32;
         let sets: Vec<(usize, usize, Arc<SetDisks>)> = self.bucket_sets().collect();
-        let mut scoped_results = if sets.len() > PROBE_BUCKET_SETS_MAX_CONCURRENCY {
+        let mut scoped_results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
             stream::iter(sets.into_iter().map(|(pool_index, set_index, set)| {
                 let result = probe(set);
                 async move { (pool_index, set_index, result.await) }
             }))
-            .buffer_unordered(PROBE_BUCKET_SETS_MAX_CONCURRENCY)
+            .buffer_unordered(limit)
             .collect::<Vec<_>>()
             .await
         } else {
