@@ -1504,6 +1504,12 @@ fn peer_bulk_body_admission(addr: &str, limit: usize) -> Option<Arc<Semaphore>> 
     Some(semaphore)
 }
 
+// The monitor owns both health views without retaining the RemoteDisk handle.
+struct HealthMonitorState {
+    disk: Arc<DiskHealthTracker>,
+    peer: Arc<PeerHealthState>,
+}
+
 struct RecoveryMonitorLease {
     active: Arc<AtomicBool>,
 }
@@ -3169,8 +3175,10 @@ impl RemoteDisk {
         if !self.health_check || self.health_monitor_started.swap(true, Ordering::AcqRel) {
             return;
         }
-        let health = Arc::clone(&self.health);
-        let peer_health = Arc::clone(&self.peer_health);
+        let health = HealthMonitorState {
+            disk: Arc::clone(&self.health),
+            peer: Arc::clone(&self.peer_health),
+        };
         let cancel_token = self.cancel_token.clone();
         let addr = self.addr.clone();
         let endpoint = self.endpoint.clone();
@@ -3188,7 +3196,6 @@ impl RemoteDisk {
                 endpoint,
                 handle_id,
                 health,
-                peer_health,
                 cancel_token,
                 recovery_monitor_active,
                 #[cfg(test)]
@@ -3203,12 +3210,15 @@ impl RemoteDisk {
         addr: String,
         endpoint: Endpoint,
         handle_id: Uuid,
-        health: Arc<DiskHealthTracker>,
-        peer_health: Arc<PeerHealthState>,
+        health: HealthMonitorState,
         cancel_token: CancellationToken,
         recovery_monitor_active: Arc<AtomicBool>,
         #[cfg(test)] recovery_test_state: RecoveryMonitorTestState,
     ) {
+        let HealthMonitorState {
+            disk: health,
+            peer: peer_health,
+        } = health;
         let mut interval = time::interval(get_drive_active_check_interval());
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut initial_probe = true;

@@ -2859,7 +2859,7 @@ mod multipart_instance_authority_tests {
         })];
 
         assert!(cache.get(1, 0, 3).is_none());
-        cache.insert(1, 0, 3, sample.clone());
+        cache.insert(1, 0, 3, sample);
 
         let hit = cache.get(1, 0, 3).expect("same generation must hit");
         assert_eq!(hit.len(), 1);
