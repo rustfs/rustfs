@@ -553,7 +553,8 @@ impl RemoteClient {
         );
     }
 
-    pub fn new(endpoint: String) -> Self {
+    pub fn new(mut endpoint: String) -> Self {
+        endpoint.truncate(rustfs_io_metrics::internode_metrics::normalize_peer_key(&endpoint).len());
         Self { addr: endpoint }
     }
 
@@ -2584,6 +2585,14 @@ impl LockClient for RemoteClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_lock_client_uses_peer_authority() {
+        for endpoint in ["https://[::1]:9000/mnt/drive-a", "https://[::1]:9000/mnt/drive-b"] {
+            let client = RemoteClient::new(endpoint.to_owned());
+            assert_eq!(client.addr, "https://[::1]:9000");
+        }
+    }
 
     #[test]
     fn cleanup_outcome_requires_authoritative_absence() {
@@ -4888,7 +4897,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn detached_timed_out_probe_releases_probe_slot_while_stalled_stream_drains() {
-        let addr = "http://127.0.0.1:49997/node0/drive1";
+        let addr = "http://127.0.0.1:49997";
         reset_lock_peer_health_for_test(addr);
         let client = RemoteClient::new(addr.to_string());
 
@@ -4958,10 +4967,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn peer_transport_and_ping_recovery_expedite_half_open_lock_probe() {
-        let addr = "http://127.0.0.1:49996/tmp/node0/drive1";
-        let peer_base = "http://127.0.0.1:49996";
+        let addr = "http://127.0.0.1:49996";
         reset_lock_peer_health_for_test(addr);
-        let client = RemoteClient::new(addr.to_string());
+        let client = RemoteClient::new(format!("{addr}/tmp/node0/drive1"));
 
         for _ in 0..LOCK_RPC_REQUEST_BACKOFF_THRESHOLD {
             let admission = client.admit_lock_request("lock").expect("admit before breaker opens");
@@ -4990,7 +4998,7 @@ mod tests {
         );
 
         // Disk recovery for the same peer authority transitions the breaker immediately to half-open.
-        expedite_lock_probe_for_peer(peer_base);
+        expedite_lock_probe_for_peer(addr);
         let recovery_probe = client
             .admit_lock_request("lock")
             .expect("disk recovery must immediately admit a single half-open lock probe");

@@ -332,6 +332,52 @@ pub(super) struct PendingLifecycleTransition {
     pub next_attempt: HealInstant,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ResponsibilityCost {
+    resident: usize,
+    checkpoint: usize,
+}
+
+impl ResponsibilityCost {
+    fn new(intent: &MrfIntent, state: &ResponsibilityState, audit: Option<&MrfOperatorAcceptance>) -> Self {
+        // Cover all automatic state transitions, a 32-byte digest encoded as
+        // decimal JSON, UUIDs, maximum-width numbers, and the record separator.
+        const LIFECYCLE_RECORD_RESERVE: usize = 600;
+        const AUDIT_FIELDS_RESERVE: usize = 256;
+        fn audit_bytes(actor: &str, reason: &str, reference: &str) -> usize {
+            // JSON may expand one ASCII control byte to a six-byte escape.
+            AUDIT_FIELDS_RESERVE + 6 * (actor.len() + reason.len() + reference.len())
+        }
+        let mut lifecycle = LIFECYCLE_RECORD_RESERVE;
+        if let ResponsibilityState::OperatorAcceptedUnverified {
+            actor,
+            reason,
+            reference,
+            ..
+        } = state
+        {
+            lifecycle += audit_bytes(actor, reason, reference);
+        }
+        if let Some(audit) = audit {
+            lifecycle += audit_bytes(&audit.actor, &audit.reason, &audit.reference);
+        }
+        Self {
+            resident: PartialWrites::cost_with_state_and_audit(intent, state, audit),
+            // estimated_bytes upper-bounds the binary encoding: its fixed
+            // portion is at most 49 bytes plus the bounded purge payload.
+            // Each reservation protects both the journal and its 4x companion.
+            checkpoint: intent.estimated_bytes().max(lifecycle.div_ceil(4)),
+        }
+    }
+
+    fn replace(self, old: Self, new: Self) -> Self {
+        Self {
+            resident: self.resident.saturating_sub(old.resident).saturating_add(new.resident),
+            checkpoint: self.checkpoint.saturating_sub(old.checkpoint).saturating_add(new.checkpoint),
+        }
+    }
+}
+
 /// Durable storage responsibilities have no guaranteed rediscovery producer.
 /// Admission, task failure and retry exhaustion cannot release their records.
 #[derive(Default)]
@@ -344,7 +390,7 @@ pub(super) struct PartialWrites {
     retirement_checks: HashMap<BucketGeneration, (HealInstant, bool)>,
     unresolved_generation_candidate: Option<PartialWriteKey>,
     pub(super) pending_lifecycle_transition: Option<PendingLifecycleTransition>,
-    bytes: usize,
+    cost: ResponsibilityCost,
     pub(super) runtime: HealRuntime,
 }
 
@@ -377,8 +423,8 @@ impl PartialWrites {
             + audit.map_or(0, |audit| audit.actor.len() + audit.reason.len() + audit.reference.len())
     }
 
-    fn entry_cost(entry: &Responsibility) -> usize {
-        Self::cost_with_state_and_audit(&entry.intent, &entry.state, entry.last_operator_acceptance.as_ref())
+    fn entry_cost(entry: &Responsibility) -> ResponsibilityCost {
+        ResponsibilityCost::new(&entry.intent, &entry.state, entry.last_operator_acceptance.as_ref())
     }
 
     #[cfg(test)]
@@ -391,12 +437,24 @@ impl PartialWrites {
         self.admit_with_source_incarnation(intent, None, capacity, byte_budget)
     }
 
+    #[cfg(test)]
     pub(super) fn admit_with_source_incarnation(
+        &mut self,
+        intent: MrfIntent,
+        source_bucket_incarnation_id: Option<Uuid>,
+        capacity: usize,
+        byte_budget: usize,
+    ) -> Result<(), MrfDurableAdmissionError> {
+        self.admit_with_limits(intent, source_bucket_incarnation_id, capacity, byte_budget, usize::MAX)
+    }
+
+    pub(super) fn admit_with_limits(
         &mut self,
         mut intent: MrfIntent,
         source_bucket_incarnation_id: Option<Uuid>,
         capacity: usize,
         byte_budget: usize,
+        checkpoint_budget: usize,
     ) -> Result<(), MrfDurableAdmissionError> {
         if source_bucket_incarnation_id.is_some_and(|incarnation| incarnation.is_nil()) {
             return Err(MrfDurableAdmissionError::InvalidIdentity);
@@ -408,13 +466,25 @@ impl PartialWrites {
         let previous = self.entries.get(&key);
         let previous_was_held = previous.is_some_and(|entry| entry.is_parked());
         let mut retry_queued = previous.is_some_and(|entry| entry.retry_queued);
-        let old_cost = previous.map_or(0, Self::entry_cost);
-        let next_bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::cost(&intent));
-        if (previous.is_none() && self.entries.len() >= capacity) || next_bytes > byte_budget {
-            return Err(MrfDurableAdmissionError::Full);
-        }
         if previous.is_some_and(|entry| entry.intent.lease == intent.lease) {
             return Ok(());
+        }
+        let old_cost = previous.map_or_else(ResponsibilityCost::default, Self::entry_cost);
+        let next_cost = self
+            .cost
+            .replace(old_cost, ResponsibilityCost::new(&intent, &ResponsibilityState::Active {}, None));
+        let exhausted = if previous.is_none() && self.entries.len() >= capacity {
+            Some("entry_count")
+        } else if next_cost.resident > byte_budget {
+            Some("resident_bytes")
+        } else if next_cost.checkpoint > checkpoint_budget {
+            Some("checkpoint_bytes")
+        } else {
+            None
+        };
+        if let Some(reason) = exhausted {
+            metrics::counter!("rustfs_heal_mrf_durable_capacity_rejected_total", "reason" => reason).increment(1);
+            return Err(MrfDurableAdmissionError::Full);
         }
         if previous.is_none() || (previous_was_held && !retry_queued) {
             if self.retry_index.insert(key.clone()) {
@@ -449,7 +519,7 @@ impl PartialWrites {
                 first_unresolved_at_ms: None,
             },
         );
-        self.bytes = next_bytes;
+        self.cost = next_cost;
         Ok(())
     }
 
@@ -458,7 +528,11 @@ impl PartialWrites {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.bytes
+        self.cost.resident
+    }
+
+    pub(super) fn checkpoint_bytes(&self) -> usize {
+        self.cost.checkpoint
     }
 
     pub(super) fn intents(&self) -> impl Iterator<Item = &MrfIntent> {
@@ -643,7 +717,7 @@ impl PartialWrites {
         }
         let old_cost = Self::entry_cost(entry);
         entry.state = state;
-        self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
+        self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
         true
     }
 
@@ -728,7 +802,7 @@ impl PartialWrites {
             entry.next_attempt = self.runtime.now_instant() + delay;
             entry.consecutive_unverified_attempts = *probe_attempts;
         }
-        self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
+        self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
         if entry.is_parked() {
             entry.retry_queued = false;
         }
@@ -814,11 +888,15 @@ impl PartialWrites {
             ResponsibilityState::OperatorAcceptedUnverified {
                 request_id: existing_request_id,
                 ..
-            } if *existing_request_id == request_id => return Err("request ID was reused with different audit fields"),
+            } if *existing_request_id == request_id => {
+                return Err("request ID was reused with different audit fields");
+            }
             ResponsibilityState::OperatorAcceptedUnverified { .. } => {
                 return Err("a different operator disposition already exists");
             }
-            ResponsibilityState::Active {} => return Err("responsibility is not held as unverified legacy"),
+            ResponsibilityState::Active {} => {
+                return Err("responsibility is not held as unverified legacy");
+            }
             ResponsibilityState::BlockedDeleteGenerationConflict { .. } => {
                 return Err("delete generation conflict requires recheck");
             }
@@ -861,14 +939,15 @@ impl PartialWrites {
             reference,
             request_id,
         };
-        let next_cost = Self::cost_with_state_and_audit(&entry.intent, &next_state, Some(&acceptance));
-        let next_bytes = self.bytes.saturating_sub(old_cost).saturating_add(next_cost);
-        if next_bytes > byte_budget {
+        let next_cost = self
+            .cost
+            .replace(old_cost, ResponsibilityCost::new(&entry.intent, &next_state, Some(&acceptance)));
+        if next_cost.resident > byte_budget {
             return Err("durable responsibility byte budget is exhausted");
         }
         entry.state = next_state;
         entry.last_operator_acceptance = Some(acceptance);
-        self.bytes = next_bytes;
+        self.cost = next_cost;
         Ok((previous, previous_acceptance))
     }
 
@@ -906,7 +985,7 @@ impl PartialWrites {
         let previous = entry.state.clone();
         let old_cost = Self::entry_cost(entry);
         entry.state = ResponsibilityState::Active {};
-        self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
+        self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
         entry.persisted = false;
         entry.next_attempt = self.runtime.now_instant();
         entry.attempt_in_flight = false;
@@ -1006,7 +1085,7 @@ impl PartialWrites {
         let old_cost = Self::entry_cost(entry);
         entry.state = state;
         entry.last_operator_acceptance = last_operator_acceptance;
-        self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
+        self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
         entry.persisted = true;
         if entry.is_parked() {
             entry.retry_queued = false;
@@ -1158,12 +1237,14 @@ impl PartialWrites {
             entry.state = ResponsibilityState::BucketIncarnationChanged {
                 source_bucket_incarnation_id: match source_bucket_incarnation_id {
                     Some(source) => source,
-                    None => return Err("source incarnation changed while refreshing responsibility"),
+                    None => {
+                        return Err("source incarnation changed while refreshing responsibility");
+                    }
                 },
                 observed_bucket_incarnation_id,
                 detected_at_ms: self.runtime.now_unix_millis(),
             };
-            self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
+            self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
             entry.retry_queued = false;
         } else if source_bucket_incarnation_id.is_none() {
             let old_cost = Self::entry_cost(entry);
@@ -1179,7 +1260,7 @@ impl PartialWrites {
                 observed_bucket_incarnation_id,
                 detected_at_ms,
             };
-            self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
+            self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
             entry.retry_queued = false;
         }
         Ok((previous, previous_acceptance))
@@ -1286,7 +1367,7 @@ impl PartialWrites {
                         observed_bucket_incarnation_id: anchor.bucket_incarnation_id,
                         detected_at_ms,
                     };
-                    self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
+                    self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
                     entry.retry_queued = false;
                     lifecycle_changed = true;
                     continue;
@@ -1374,7 +1455,7 @@ impl PartialWrites {
                         detected_at_ms,
                     };
                     entry.last_identity_probe_result = Some("known");
-                    self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(Self::entry_cost(entry));
+                    self.cost = self.cost.replace(old_cost, Self::entry_cost(entry));
                     return true;
                 }
                 Ok(Ok(None)) => {
@@ -1459,7 +1540,9 @@ impl PartialWrites {
         if before == self.entries.len() {
             return false;
         }
-        self.bytes = self.entries.values().map(Self::entry_cost).sum();
+        self.cost = self.entries.values().fold(ResponsibilityCost::default(), |total, entry| {
+            total.replace(ResponsibilityCost::default(), Self::entry_cost(entry))
+        });
         self.retry_order.retain(|key| self.entries.contains_key(key));
         self.retry_index.retain(|key| self.entries.contains_key(key));
         self.identity_probe_order.retain(|key| self.entries.contains_key(key));
@@ -1548,6 +1631,87 @@ mod tests {
     use rustfs_common::mrf_channel::{MrfKind, MrfScope, MrfVerifiedRepairDisposition, MrfVerifiedRepairEvent};
     use serial_test::serial;
     use std::sync::Arc;
+
+    #[test]
+    fn durable_admission_reserves_both_checkpoint_encodings() {
+        let owner = Uuid::from_u128(1);
+        let source = Uuid::from_u128(2);
+        let request_id = Uuid::from_u128(3);
+        let item = intent("checkpoint-cap");
+        let valid_audit = MrfOperatorAcceptance {
+            accepted_at_ms: u64::MAX,
+            actor: format!("a{}", "\u{001f}".repeat(MAX_OPERATOR_ACTOR_BYTES - 1)),
+            reason: format!("a{}", "\u{001f}".repeat(MAX_OPERATOR_REASON_BYTES - 1)),
+            reference: format!("a{}", "\u{001f}".repeat(MAX_OPERATOR_REFERENCE_BYTES - 1)),
+            request_id,
+            acknowledged_unknown_source_incarnation: true,
+            acknowledged_incarnation_mismatch: true,
+        };
+        let accepted = ResponsibilityState::OperatorAcceptedUnverified {
+            bucket_incarnation_id: source,
+            acknowledged_unknown_source_incarnation: true,
+            acknowledged_incarnation_mismatch: true,
+            accepted_at_ms: u64::MAX,
+            actor: valid_audit.actor.clone(),
+            reason: valid_audit.reason.clone(),
+            reference: valid_audit.reference.clone(),
+            request_id,
+        };
+        let worst_states = [
+            (
+                ResponsibilityState::BucketIncarnationChanged {
+                    source_bucket_incarnation_id: source,
+                    observed_bucket_incarnation_id: owner,
+                    detected_at_ms: u64::MAX,
+                },
+                None,
+            ),
+            (accepted, Some(valid_audit)),
+        ];
+        for (state, audit) in worst_states {
+            let reserved = ResponsibilityCost::new(&item, &state, audit.as_ref()).checkpoint;
+            let mut binary = Vec::new();
+            assert!(crate::heal::mrf_queue::encode_intent(&item, &mut binary));
+            assert!(binary.len() <= reserved);
+            let record = ResponsibilityCheckpoint {
+                intent_digest: [255; 32],
+                responsibility_id: owner,
+                source_bucket_incarnation_id: Some(source),
+                last_operator_acceptance: audit,
+                state,
+            };
+            let available = reserved * 4 + crate::heal::mrf_queue::MRF_LIFECYCLE_ENVELOPE;
+            assert!(
+                crate::heal::mrf_queue::encode_mrf_lifecycle_checkpoint(
+                    crate::heal::mrf_queue::MRF_LIFECYCLE_FORMAT_VERSION,
+                    owner,
+                    u64::MAX - 1,
+                    vec![record],
+                    available,
+                )
+                .is_some()
+            );
+        }
+
+        let mut writes = PartialWrites::default();
+        let per_record = ResponsibilityCost::new(&item, &ResponsibilityState::Active {}, None);
+        let tight_checkpoint = per_record.checkpoint;
+        writes
+            .admit_with_limits(item.clone(), Some(source), 2, 8192, tight_checkpoint)
+            .expect("admit when both the resident and encoded budgets have room");
+        let previous_lease = writes.intents().next().and_then(|intent| intent.lease);
+        assert_eq!(
+            writes.admit_with_limits(intent("checkpoint-overflow"), Some(source), 2, 8192, tight_checkpoint),
+            Err(MrfDurableAdmissionError::Full)
+        );
+        assert_eq!(writes.checkpoint_bytes(), tight_checkpoint);
+        assert_eq!(writes.intents().next().and_then(|intent| intent.lease), previous_lease);
+        writes
+            .admit_with_limits(item, Some(source), 2, 8192, tight_checkpoint)
+            .expect("replacement charges only one record");
+        assert_eq!(writes.depth(), 1);
+        assert_eq!(writes.checkpoint_bytes(), tight_checkpoint);
+    }
     use std::time::Duration;
     use uuid::Uuid;
 
@@ -2778,8 +2942,8 @@ mod tests {
         .await
         .expect("publish journal and both lifecycle records together");
 
-        let mut queue = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
-        let replay = super::super::replay_into(&manager, &mut queue, &mut None).await;
+        let mut queue = MrfQueue::new(config.queue_capacity, config.queue_max_bytes);
+        let replay = super::super::replay_into(&manager, &mut queue, &mut None, config.journal_max_bytes).await;
         assert_eq!(replay.replayed, 2);
         assert_eq!(queue.depth(), 0, "durable generations bypass ordinary MRF coalescing");
         assert_eq!(replay.partial_writes.len(), 2, "replay must preserve both responsibilities");
@@ -2945,8 +3109,8 @@ mod tests {
         .await
         .expect("publish the actual journal and lifecycle companion atomically");
 
-        let mut queue = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
-        let replay = super::super::replay_into(&manager, &mut queue, &mut None).await;
+        let mut queue = MrfQueue::new(config.queue_capacity, config.queue_max_bytes);
+        let replay = super::super::replay_into(&manager, &mut queue, &mut None, config.journal_max_bytes).await;
         assert_eq!(replay.partial_writes.len(), 2);
         let mut runtime = MrfRuntime {
             partial_writes: PartialWrites::default(),
@@ -3004,8 +3168,8 @@ mod tests {
         );
         assert!(runtime.flush().await, "the retained unknown must reach a new durable checkpoint");
 
-        let mut queue = MrfQueue::new(runtime.config.queue_capacity, runtime.config.journal_max_bytes);
-        let replay = super::super::replay_into(&manager, &mut queue, &mut None).await;
+        let mut queue = MrfQueue::new(runtime.config.queue_capacity, runtime.config.queue_max_bytes);
+        let replay = super::super::replay_into(&manager, &mut queue, &mut None, runtime.config.journal_max_bytes).await;
         assert_eq!(replay.partial_writes.len(), 1, "a second restart must retain only the unresolved unknown");
         let (_, record) = &replay.partial_writes[0];
         assert_eq!(

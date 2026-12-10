@@ -66,14 +66,6 @@ pub(crate) mod capacity {
     pub(crate) type PoolStatus = crate::storage::storage_api::ecstore_capacity::PoolStatus;
     pub(crate) type RebalStatus = crate::storage::storage_api::ecstore_rebalance::RebalStatus;
     pub(crate) type RebalanceMeta = crate::storage::storage_api::ecstore_rebalance::RebalanceMeta;
-
-    pub(crate) fn get_total_usable_capacity(disks: &[rustfs_madmin::Disk], info: &rustfs_madmin::StorageInfo) -> usize {
-        crate::storage::storage_api::ecstore_capacity::get_total_usable_capacity(disks, info)
-    }
-
-    pub(crate) fn get_total_usable_capacity_free(disks: &[rustfs_madmin::Disk], info: &rustfs_madmin::StorageInfo) -> usize {
-        crate::storage::storage_api::ecstore_capacity::get_total_usable_capacity_free(disks, info)
-    }
 }
 
 pub(crate) mod data_usage {

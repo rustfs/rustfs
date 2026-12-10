@@ -517,6 +517,18 @@ pub struct BucketUsageInfo {
     pub replication_info: HashMap<String, BucketTargetUsageInfo>,
 }
 
+/// Coverage and freshness of capacity reported by the live admin endpoint.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityObservationStatus {
+    Live,
+    Cached,
+    Partial,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 /// DataUsageInfo represents data usage stats of the underlying storage
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DataUsageInfo {
@@ -526,6 +538,12 @@ pub struct DataUsageInfo {
     pub total_used_capacity: u64,
     /// Total free capacity
     pub total_free_capacity: u64,
+    /// Coverage and freshness of the provisioned usable total.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_capacity_status: Option<CapacityObservationStatus>,
+    /// Coverage and freshness of the measurements behind used and free capacity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_free_capacity_status: Option<CapacityObservationStatus>,
 
     /// LastUpdate is the timestamp of when the data usage info was last updated
     pub last_update: Option<SystemTime>,

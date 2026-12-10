@@ -540,42 +540,44 @@ fn select_adoption_authority<'a>(
     fallback
 }
 
-fn has_conflicting_null_generation(copies: &[DeleteRecoveryInspection], authority: &DeleteRecoveryJournal) -> bool {
-    let has_receipt = copies.iter().any(|peer| receipt(peer.state));
+fn has_conflicting_null_generation(
+    copies: &[DeleteRecoveryInspection],
+    receipts: &[&DeleteRecoveryJournal],
+    authority: &DeleteRecoveryJournal,
+) -> bool {
     let null_generation = |version: &&DeleteRecoveryVersionIdentity| version.version_id.is_none_or(|id| id.is_nil());
-    let deletes_null = authority.deleted_versions.contains(&Uuid::nil())
-        || copies.iter().filter(|peer| receipt(peer.state)).any(|peer| {
-            peer.journal
-                .as_ref()
-                .is_some_and(|journal| journal.deleted_versions.contains(&Uuid::nil()))
-        });
-    let witness_only = has_receipt
-        && copies
+    let deletes_null = std::iter::once(authority)
+        .chain(receipts.iter().copied())
+        .any(|journal| journal.deleted_versions.contains(&Uuid::nil()));
+    // Replacing one null marker with another does not record the slot in deleted_versions.
+    let writes_null_marker = receipts.iter().any(|journal| {
+        journal
+            .requests
             .iter()
-            .filter(|peer| receipt(peer.state))
-            .all(|peer| peer.journal.as_ref().is_some_and(|journal| journal.requests.is_empty()));
-    if !deletes_null && !witness_only {
+            .any(|request| request.deleted && request.mark_deleted && request.version_id.is_none_or(|id| id.is_nil()))
+    });
+    let witness_only = !receipts.is_empty() && receipts.iter().all(|journal| journal.requests.is_empty());
+    if !deletes_null && !writes_null_marker && !witness_only {
         return false;
     }
     let source = authority.original_versions.iter().find(null_generation);
     copies.iter().any(|copy| {
-        let adoption_matches = if has_receipt {
-            copies.iter().filter(|peer| receipt(peer.state)).any(|peer| {
-                peer.journal
-                    .as_ref()
-                    .is_some_and(|journal| journal.matches_adoption_source(&copy.current_versions))
-            })
-        } else {
-            authority.matches_adoption_source(&copy.current_versions)
+        if copy.state != DeleteRecoveryState::Absent || copy.current_digest.is_none() {
+            return false;
+        }
+        let Some(live) = copy.current_versions.iter().find(null_generation) else {
+            return false;
         };
-        copy.state == DeleteRecoveryState::Absent
-            && copy.current_digest.is_some()
-            && copy
-                .current_versions
-                .iter()
-                .find(null_generation)
-                .is_some_and(|live| witness_only || source.is_none_or(|source| live != source))
-            && !adoption_matches
+        let conflicts =
+            witness_only || (deletes_null && source.is_none_or(|source| live != source)) || (writes_null_marker && live.deleted);
+        conflicts
+            && if receipts.is_empty() {
+                !authority.matches_adoption_source(&copy.current_versions)
+            } else {
+                !receipts
+                    .iter()
+                    .any(|journal| journal.matches_adoption_source(&copy.current_versions))
+            }
     })
 }
 
@@ -2059,7 +2061,7 @@ impl SetDisks {
                 if classify_generation_conflicts
                     && !dry_run
                     && certified_same_transaction
-                    && has_conflicting_null_generation(copies, reference)
+                    && has_conflicting_null_generation(copies, &receipts, reference)
                 {
                     // A stale settlement fingerprint alone is retryable. Confirm the same
                     // evidence on every participant under the key and transaction fences.
@@ -4091,6 +4093,103 @@ mod tests {
             .delete_bucket(bucket, &DeleteBucketOptions::default())
             .await
             .expect("returning old replica must not leave bucket residue");
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_parks_unproven_null_marker_replacement() {
+        let bucket = "recover-unproven-null-marker";
+        let (dirs, store, disks) = fixture(bucket).await;
+        let set = &store.pools[0].disk_set[0];
+        let incarnation = store.bucket_incarnation_id_from_disk(bucket).await.expect("bucket identity");
+        let first = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("first marker timestamp");
+        let marker = |seconds| {
+            let mut request = FileInfo {
+                name: "object".to_owned(),
+                mod_time: Some(first + time::Duration::seconds(seconds)),
+                deleted: true,
+                mark_deleted: true,
+                ..FileInfo::default()
+            };
+            request.set_delete_marker_incarnation(incarnation);
+            request
+        };
+        for disk in &disks {
+            disk.delete_version(bucket, "object", marker(0), true, DeleteOptions::default())
+                .await
+                .expect("write the initial null marker");
+        }
+        let transaction = Uuid::new_v4();
+        for (disk, dir) in disks.iter().zip(&dirs).take(3) {
+            disk.delete_version_recoverable(
+                bucket,
+                "object",
+                marker(1),
+                false,
+                DeleteOptions {
+                    old_data_dir: Some(transaction),
+                    delete_recovery_bucket_incarnation: Some(incarnation),
+                    ..DeleteOptions::default()
+                },
+            )
+            .await
+            .expect("prepare the null marker replacement on quorum");
+            let prepared = disk
+                .inspect_delete_transaction(bucket, "object", transaction)
+                .await
+                .expect("inspect preparation");
+            assert_eq!(prepared.state, DeleteRecoveryState::NewPrepared);
+            let mut journal = prepared.journal.expect("marker replacement journal");
+            assert!(journal.data_dirs.is_empty());
+            assert!(journal.original_versions.first().is_some_and(|source| source.deleted));
+            // Model the retained journal whose old and new DelObj share the same
+            // null slot. Fixture encoding can record the nil UUID as removed.
+            journal.deleted_versions.clear();
+            let path = dir
+                .path()
+                .join(bucket)
+                .join("object")
+                .join(transaction.to_string())
+                .join("delete-prepared");
+            std::fs::write(path, serde_json::to_vec(&journal).expect("encode prepared Case B journal"))
+                .expect("install the preparation without removed versions");
+            publish(disk, bucket, transaction).await;
+        }
+        let committed = disks[0]
+            .inspect_delete_transaction(bucket, "object", transaction)
+            .await
+            .expect("inspect the committed marker replacement");
+        assert_eq!(committed.state, DeleteRecoveryState::QuorumCommitted);
+        let journal = committed.journal.expect("marker replacement journal");
+        assert!(journal.deleted_versions.is_empty());
+        // A plain repeated DELETE can update the existing marker in place.
+        // Explicitly install a different generation on the returning drive.
+        disks[3]
+            .write_metadata("", bucket, "object", marker(2))
+            .await
+            .expect("replace the marker on the returning drive with an uncertified generation");
+        let returning = disks[3]
+            .inspect_delete_transaction(bucket, "object", transaction)
+            .await
+            .expect("inspect the returning drive");
+        assert_eq!(returning.state, DeleteRecoveryState::Absent);
+        assert!(!journal.matches_adoption_source(&returning.current_versions));
+
+        let before: Vec<_> = dirs.iter().map(|dir| snapshot(&dir.path().join(bucket))).collect();
+        let mut context = DeleteRecoveryContext::new(Some(incarnation), &|| true);
+        context.classify_generation_conflicts = true;
+        let summary = set
+            .recover_delete_object(bucket, "object", context)
+            .await
+            .expect("a stable null marker conflict is a typed blocked outcome");
+        assert_eq!(summary.blocked, 1);
+        assert_eq!(summary.conflicting_transaction, Some(transaction));
+        assert!(matches!(
+            summary.unresolved_heal_error(bucket, "object"),
+            Some(StorageError::DeleteRecoveryGenerationConflict { transaction: id, .. }) if id == transaction
+        ));
+        for (dir, expected) in dirs.iter().zip(before) {
+            assert_eq!(snapshot(&dir.path().join(bucket)), expected, "keep the marker and every receipt");
+        }
     }
 
     #[tokio::test]
@@ -6649,7 +6748,7 @@ mod tests {
         );
         assert_eq!(chosen.original_versions, vec![gen2]);
         assert!(
-            !has_conflicting_null_generation(&copies, fallback),
+            !has_conflicting_null_generation(&copies, &receipts, fallback),
             "matching receipt peer must not be misclassified as a generation conflict"
         );
     }
@@ -6700,7 +6799,7 @@ mod tests {
             make_inspection(DeleteRecoveryState::Absent, None, Some([8u8; 32]), vec![live_null]),
         ];
         assert!(
-            has_conflicting_null_generation(&copies, &witness_journal),
+            has_conflicting_null_generation(&copies, &receipt_journals(&copies), &witness_journal),
             "witness-only receipt against live null copy must classify as generation conflict instead of looping on OutdatedXLMeta"
         );
     }
@@ -6754,7 +6853,7 @@ mod tests {
             make_inspection(DeleteRecoveryState::Absent, None, Some([8u8; 32]), vec![live_null]),
         ];
         assert!(
-            !has_conflicting_null_generation(&copies, &non_null_journal),
+            !has_conflicting_null_generation(&copies, &[], &non_null_journal),
             "zero receipt peers on a non-null delete must not vacuously classify a live null version as conflicting"
         );
     }

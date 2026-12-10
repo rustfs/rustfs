@@ -2038,6 +2038,30 @@ impl SetDisks {
                             {
                                 return Err(DiskError::DiskOngoingReq);
                             }
+                            // Check the proof while the same object lock still owns the observation.
+                            // The orphan-reclaim path can release the shared lock before returning.
+                            if result.metadata_verified
+                                && latest_meta.is_canonical_delete_marker()
+                                && opts.pool == Some(self.pool_index)
+                                && opts.set == Some(self.set_index)
+                                && (_read_repair_read_lock_guard.is_some() || namespace_owner.is_some())
+                                && let Some(incarnation) = retirement
+                                    .filter(|context| !context.lifecycle_guard.is_lock_lost())
+                                    .and_then(|context| context.current_incarnation)
+                                && !incarnation.is_nil()
+                                && commit_fence.is_none_or(|check| check())
+                                && result.after.drives.len() == result.disk_count
+                                && parts_metadata.len() == result.disk_count
+                                && parts_metadata.iter().zip(disks.iter().zip(&online_disks)).all(
+                                    |(metadata, (observed, current))| {
+                                        matches!((observed, current), (Some(observed), Some(current)) if Arc::ptr_eq(observed, current))
+                                            && metadata.is_canonical_delete_marker()
+                                            && metadata.delete_marker_incarnation() == Some(incarnation)
+                                    },
+                                )
+                            {
+                                result.verified_delete_marker_incarnation = Some(*incarnation.as_bytes());
+                            }
                             return Ok((result, None));
                         }
 
@@ -4306,6 +4330,7 @@ fn finalize_object_heal_result(
     }
     if error.is_some() {
         result.quorum_selected_data_dir = None;
+        result.verified_delete_marker_incarnation = None;
     }
     (result, error)
 }
@@ -5353,6 +5378,7 @@ mod heal_result_report_tests {
             integrity_verified: true,
             repair_verified: true,
             metadata_verified: true,
+            verified_delete_marker_incarnation: Some([2; 16]),
             metadata_repair_verified: true,
             legacy_identity_unverified: true,
             quorum_selected_data_dir: Some([1; 16]),
@@ -5364,6 +5390,7 @@ mod heal_result_report_tests {
         assert!(!result.integrity_verified);
         assert!(!result.repair_verified);
         assert!(!result.metadata_verified);
+        assert_eq!(result.verified_delete_marker_incarnation, None);
         assert!(!result.metadata_repair_verified);
         assert!(!result.legacy_identity_unverified);
         assert_eq!(result.quorum_selected_data_dir, None);

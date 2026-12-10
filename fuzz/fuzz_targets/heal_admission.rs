@@ -25,12 +25,12 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-fn check_absence_receipts(input: &[u8]) {
+fn check_durable_receipts(input: &[u8], disposition: MrfVerifiedRepairDisposition, version_id: Option<[u8; 16]>) {
     let incarnation = Uuid::from_u128(1);
     let mut intent = MrfIntent {
         bucket: "fuzz-bucket".into(),
         object: "unversioned-key".into(),
-        version_id: None,
+        version_id,
         kind: MrfKind::PartialWrite,
         scope: Some(MrfScope {
             pool_index: 0,
@@ -57,7 +57,7 @@ fn check_absence_receipts(input: &[u8]) {
         delete_marker_purge: None,
         lease: Some(original.lease),
         bucket_incarnation_id: incarnation,
-        disposition: MrfVerifiedRepairDisposition::AuthoritativelyAbsent,
+        disposition,
     };
     let mut pending = vec![original, successor.clone()];
     let mut original_pending = true;
@@ -139,7 +139,12 @@ thread_local! {
 }
 
 fuzz_target!(|input: &[u8]| {
-    check_absence_receipts(input);
+    check_durable_receipts(input, MrfVerifiedRepairDisposition::AuthoritativelyAbsent, None);
+    check_durable_receipts(
+        input,
+        MrfVerifiedRepairDisposition::VerifiedHealthy,
+        input.first().filter(|byte| **byte & 1 != 0).map(|_| [2; 16]),
+    );
     check_read_quorum_window(input);
     HARNESS.with_borrow_mut(|(runtime, receiver)| {
         runtime.block_on(async {

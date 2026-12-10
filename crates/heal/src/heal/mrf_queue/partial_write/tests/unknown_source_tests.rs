@@ -305,7 +305,8 @@ async fn check_unknown_source_deleted_bucket_replay() {
         .await
         .expect("delete the bucket through its supported API");
     let mut restarted = runtime();
-    let replay = super::super::super::replay_into(&manager, &mut restarted.queue, &mut None).await;
+    let replay =
+        super::super::super::replay_into(&manager, &mut restarted.queue, &mut None, restarted.config.journal_max_bytes).await;
     assert_eq!(replay.partial_writes.len(), before.len());
     restarted.next_checkpoint_sequence = replay.next_checkpoint_sequence;
     restarted.replay_cleanup = replay.cleanup;
@@ -417,7 +418,7 @@ async fn lifecycle_v2_reader_restores_bounded_probe_schedule_and_attempt_count()
         assert!(
             matches!(entry.state, ResponsibilityState::SourceAndCurrentGenerationUnknown { since_ms: 7, next_probe_at_ms, probe_attempts } if next_probe_at_ms == deadline && probe_attempts == attempts)
         );
-        assert_eq!(runtime.partial_writes.bytes(), PartialWrites::entry_cost(entry));
+        assert_eq!(runtime.partial_writes.bytes(), PartialWrites::entry_cost(entry).resident);
         assert_eq!(runtime.partial_writes.lifecycle_summary().legacy_generation_unknown_count, 1);
     }
 }

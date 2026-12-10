@@ -167,7 +167,7 @@ async fn assert_unreadable_lifecycle_is_retained(corrupt: fn(&mut Value)) {
     let storage: Arc<dyn HealStorageAPI> = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
     let manager = Arc::new(HealManager::new_without_root_recovery_for_test(storage, None));
     let mut queue = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
-    let replay = replay_into(&manager, &mut queue, &mut None).await;
+    let replay = replay_into(&manager, &mut queue, &mut None, config.journal_max_bytes).await;
     assert!(replay.retain_journal_for_replay);
     assert!(replay.partial_writes.is_empty(), "do not synthesize source-less active responsibilities");
     let mut runtime = MrfRuntime {
@@ -311,7 +311,7 @@ async fn issue_9629_replayed_system_metadata_responsibilities_are_retired_on_sta
     let storage: Arc<dyn HealStorageAPI> = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
     let manager = Arc::new(HealManager::new_without_root_recovery_for_test(storage, None));
     let mut queue = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
-    let replay = replay_into(&manager, &mut queue, &mut None).await;
+    let replay = replay_into(&manager, &mut queue, &mut None, config.journal_max_bytes).await;
     assert!(
         replay.partial_writes.is_empty(),
         "system-metadata partial writes must be retired on replay, got {:?}",
@@ -366,7 +366,7 @@ async fn issue_9629_replayed_system_metadata_responsibilities_are_retired_on_sta
     .expect("commit mixed checkpoint");
 
     let mut queue2 = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
-    let replay2 = replay_into(&manager, &mut queue2, &mut None).await;
+    let replay2 = replay_into(&manager, &mut queue2, &mut None, config.journal_max_bytes).await;
     assert_eq!(replay2.partial_writes.len(), 1, "only user-bucket partial write should remain");
     assert_eq!(replay2.partial_writes[0].0.bucket.as_ref(), "user-bucket");
     assert_eq!(replay2.partial_writes[0].0.object.as_ref(), "important.bin");
@@ -404,7 +404,7 @@ async fn issue_9629_replayed_system_metadata_responsibilities_are_retired_on_sta
     .expect("commit migrating/non-durable system checkpoint");
 
     let mut queue3 = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
-    let replay3 = replay_into(&manager, &mut queue3, &mut None).await;
+    let replay3 = replay_into(&manager, &mut queue3, &mut None, config.journal_max_bytes).await;
     assert!(replay3.partial_writes.is_empty());
     assert_eq!(queue3.depth(), 0);
     assert!(!replay3.retain_journal_for_replay);

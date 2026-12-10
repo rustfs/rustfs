@@ -21,7 +21,7 @@ use crate::{
         ConnectRelayMaterialKind, ConnectRelayOpts, ConnectReportUploadOpts, ConnectSiteReplicationPerformanceOpts,
         ConnectTelemetryArtifactOpts, ConnectTelemetryCommands, ConnectThreadProfileScope, ConnectTopCommands, Opt,
     },
-    startup_lifecycle::{StartupRuntimeLifecycle, run_startup_runtime_lifecycle},
+    startup_lifecycle::{StartupRuntimeLifecycle, StartupShutdownFailure, run_startup_runtime_lifecycle},
     startup_preflight::{StartupServerPreflightError, bootstrap_external_prefix_compat, init_startup_server_preflight},
     startup_server::{StartupHttpServers, StartupListenContext, init_startup_http_servers, init_startup_listen_context},
     startup_services::init_startup_runtime_services,
@@ -139,16 +139,17 @@ fn run_process_on_current_thread(#[cfg(feature = "internode-transport")] build: 
 }
 
 fn shutdown_process_runtime(runtime: tokio::runtime::Runtime, result: Result<()>) {
-    let endpoint_discovery_timed_out = result
-        .as_ref()
-        .err()
-        .and_then(Error::get_ref)
-        .is_some_and(|source| source.is::<StartupEndpointDiscoveryTimeout>());
+    let retirement_timed_out = result.as_ref().err().and_then(Error::get_ref).is_some_and(|source| {
+        source.is::<StartupEndpointDiscoveryTimeout>()
+            || source
+                .downcast_ref::<StartupShutdownFailure>()
+                .is_some_and(StartupShutdownFailure::http12_retirement_timed_out)
+    });
     drop(result);
 
-    // The topology timed out before publishing disks or opening listeners. A
-    // system DNS call may still be running on the blocking pool after cancellation.
-    if endpoint_discovery_timed_out {
+    // An unresolved resolver or TLS file read can outlive its Tokio observer.
+    // Unconfirmed HTTP shutdown keeps recovery markers in place.
+    if retirement_timed_out {
         runtime.shutdown_background();
     } else {
         drop(runtime);

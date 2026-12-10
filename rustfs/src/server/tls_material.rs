@@ -1515,9 +1515,7 @@ mod tests {
         assert_owned_reload_stop(false, false, "existing").await;
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn owned_reload_late_ready_keeps_original_http_deadline_failed() {
+    async fn assert_owned_reload_retirement(release_at_deadline: bool) {
         ensure_rustls_crypto_provider();
         temp_env::async_with_vars(
             [
@@ -1549,7 +1547,7 @@ mod tests {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                 let mut outcome = super::super::http::test_retire_http12_scope(std::future::ready(()), deadline).await;
                 let pending;
-                let joined;
+                let bounded;
                 {
                     let mut observer = Box::pin(super::super::http::retire_tls_reloader(&task, &mut outcome, deadline));
                     pending = std::future::poll_fn(|cx| {
@@ -1557,23 +1555,52 @@ mod tests {
                     })
                     .await;
                     tokio::time::advance(Duration::from_secs(10)).await;
-                    drop(release_tx);
-                    joined = group.driver.get().expect("same actual driver").clone().await;
-                    // The owned result is already ready before the original observer is polled again.
-                    observer.await;
+                    // Tokio does not auto-advance a paused clock while the
+                    // blocking reader is active.
+                    tokio::time::resume();
+                    if release_at_deadline {
+                        drop(release_tx);
+                        // Leave the original observer unpolled until the join is ready.
+                        let _ = group.driver.get().expect("same actual driver").clone().await;
+                        observer.await;
+                        bounded = true;
+                    } else {
+                        bounded = tokio::time::timeout(Duration::from_secs(3), observer).await.is_ok()
+                            && !control.finished.is_cancelled();
+                        drop(release_tx);
+                    }
                 }
-                tokio::time::resume();
-                assert!(entered && pending);
+                let joined =
+                    tokio::time::timeout(Duration::from_secs(5), group.driver.get().expect("same actual driver").clone())
+                        .await
+                        .expect("released reload completes");
+                assert!(entered && pending && bounded);
                 assert!(joined.is_ok() && control.finished.is_cancelled());
                 assert_eq!(control.result.load(std::sync::atomic::Ordering::Acquire), 1);
                 assert!(
                     outcome.deadline_missed(),
                     "late Ready cannot erase the original absolute 10-second observation failure"
                 );
-                assert!(outcome.verified_scope_complete(), "cleanup genuinely joined the TLS group");
+                assert_eq!(
+                    outcome.verified_scope_complete(),
+                    release_at_deadline,
+                    "only a captured TLS join may certify retirement"
+                );
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn owned_reload_late_ready_keeps_original_http_deadline_failed() {
+        assert_owned_reload_retirement(true).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn owned_reload_retirement_is_bounded_during_blocking_read() {
+        assert_owned_reload_retirement(false).await;
     }
 
     async fn assert_reload_driver_failure(cancel: bool) {
