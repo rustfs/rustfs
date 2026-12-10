@@ -1753,11 +1753,14 @@ fn select_admin_data_usage_snapshot(
             // generation for every live set, its observed sum is only a subset,
             // not a replacement for the last complete bucket total. Keep the
             // baseline's timestamp and provenance until coverage is available.
+            // Sets marked `observation_only` carry cycle/epoch provenance solely
+            // for per-bucket companion observations and did not contribute to
+            // `observed.buckets_usage`.
             if authoritative_format
                 && observed
                     .usage_snapshot_set_states
                     .iter()
-                    .any(|state| !state.tombstone && state.scanner_cycle.is_none())
+                    .any(|state| !state.tombstone && (state.scanner_cycle.is_none() || state.observation_only))
             {
                 return (authoritative, authoritative_format);
             }
@@ -4746,6 +4749,7 @@ mod tests {
             scan_plan_digest: Some([1; 32]),
             complete: false,
             tombstone: false,
+            observation_only: false,
             segment_invalidation_proof: None,
         }];
         partial.buckets_usage.insert(
@@ -4829,6 +4833,7 @@ mod tests {
                 scan_plan_digest: Some([1; 32]),
                 complete: true,
                 tombstone: false,
+                observation_only: false,
                 segment_invalidation_proof: None,
             }],
             ..Default::default()
@@ -4919,6 +4924,30 @@ mod tests {
             "a missing set is valid diagnostic progress, not a bucket total"
         );
         (authoritative, observed)
+    }
+
+    #[test]
+    fn partial_admin_observation_does_not_replace_totals_with_observation_only_set() {
+        let (authoritative, mut observed) = usage_snapshots_with_missing_observed_set();
+        let identity = authoritative.snapshot_identity();
+        // Pool 1 has cycle/epoch provenance solely from per-bucket companion
+        // observations (not from a usable current or retained LKG set snapshot).
+        // `observed.buckets_usage` only holds Pool 0's subset and must not
+        // overwrite the complete multi-pool authoritative baseline.
+        observed.usage_snapshot_set_states[1].scanner_epoch = Some(4);
+        observed.usage_snapshot_set_states[1].scanner_cycle = Some(11);
+        observed.usage_snapshot_set_states[1].complete = false;
+        observed.usage_snapshot_set_states[1].observation_only = true;
+        assert!(observed.is_valid_partial_snapshot());
+
+        let (selected, _) = select_admin_data_usage_snapshot(authoritative, true, Some(observed));
+
+        assert_eq!(selected.buckets_usage["large-bucket"].objects_count, 510_000);
+        assert_eq!(selected.buckets_usage["large-bucket"].size, 580_000_000_000);
+        assert_eq!(selected.objects_total_count, 510_000);
+        assert_eq!(selected.objects_total_size, 580_000_000_000);
+        assert_eq!(selected.snapshot_identity(), identity);
+        assert!(selected.is_complete_bucket_usage_snapshot());
     }
 
     #[test]
@@ -8948,6 +8977,7 @@ mod tests {
                             scan_plan_digest: Some([1; 32]),
                             complete: false,
                             tombstone: false,
+                            observation_only: false,
                             segment_invalidation_proof: None,
                         }];
                         assert!(observed.is_valid_partial_snapshot());
