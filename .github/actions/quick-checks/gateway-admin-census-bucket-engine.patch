@@ -27,10 +27,79 @@ index 7949f332..52d09e31 100644
          shapes(admit + r"\.await\?; " + bucket + missing + r"\)" + owned
                 + r"metadata_listing::authorize\(&mut envelope, O::LISTING, &bucket\)\.await\?; " + answer,
 diff --git a/scripts/rustfs_metadata_listing_routes.py b/scripts/rustfs_metadata_listing_routes.py
-index 650096c7..1b2c7903 100644
 --- a/scripts/rustfs_metadata_listing_routes.py
 +++ b/scripts/rustfs_metadata_listing_routes.py
-@@ -993,23 +993,34 @@ def native_tables(root, repository, actions, strip, close, split, fail, admin_ac
+@@ -662,8 +662,9 @@
+         fail("gateway stack: GatewayStack::call must attach control-plane head before dispatch")
+     dispatch_pattern = (
+         r"let\s+service\s*=\s*match\s+self\s*\.object_lambda_fallback\s*\.as_ref\(\)\s*\{\s*"
+-        r"Some\(fallback\)\s+if\s+(?P<prefix>crate::admin::router::)?object_lambda_target\(\s*"
+-        r"request\s*\.method\(\),\s*request\s*\.uri\(\),?\s*\)\s*\.is_some\(\)\s*=>\s*"
++        r"Some\(fallback\)\s+if\s+(?P<prefix>crate::admin::router::)?"
++        r"(?:object_lambda_target\(\s*request\s*\.method\(\),\s*request\s*\.uri\(\),?\s*\)\s*\.is_some\(\)"
++        r"|is_object_lambda_request\(\s*request\s*\.method\(\),\s*request\s*\.uri\(\),?\s*\))\s*=>\s*"
+         r"(?:\{\s*fallback\s*\.clone\(\)\s*\}\s*,?|fallback\s*\.clone\(\)\s*,)\s*"
+         r"_\s*=>\s*(?:\{\s*self\s*\.service\s*\.clone\(\)\s*\}\s*,?|self\s*\.service\s*\.clone\(\)\s*,?)\s*"
+         r"\};"
+@@ -1021,43 +1022,82 @@
+                        "let s3 = GatewayEdgeService(GatewayStack::assemble(assembly).map_err(Error::other)?);"):
+         if edge.count(assignment) != 1:
+             fail("native tables: missing HTTP host assembly")
+-    one(r"Ok\(S3StackService::new\(s3\) [^;{}]*\.with_control_plane\(Some\(control_plane\)\)\)$",
++    # The assembler may return the service inline or through a binding that carries a cfg-gated
++    # final layer; either way exactly one S3 service must install the control plane and be the
++    # value the assembler returns.
++    one(r"S3StackService::new\(s3\) [^;{}]*\.with_control_plane\(Some\(control_plane\)\)",
+         edge, "installed HTTP services", fail)
+-    dispatcher = " ".join(read(STACK_DISPATCH).split())
+-    one(r"let claimed = claims_route\(request.method\(\), request.uri\(\), request.headers\(\)\);",
++    if not (edge.endswith("Ok(stack)") or edge.endswith(".with_control_plane(Some(control_plane)))")):
++        fail("metadata listings: assembled HTTP services are not returned")
++    dispatcher = " ".join(read(STACK_DISPATCH).split())
++    # The dispatch body is either the plain function form or the `dispatch_gateway_route!` macro
++    # form introduced by upstream #10250; both must install the same exclusive edge.
++    one(r"let claimed = claims_route\((?:request|\$req)\.method\(\), (?:request|\$req)\.uri\(\), "
++        r"(?:request|\$req)\.headers\(\)\);",
+         dispatcher, "edge claim", fail)
+-    one(r"if !claimed \{ let mut request = request; if let Some\(path\) = OriginalS3Path::from_uri\(request.uri\(\)\) \{ "
+-        r"request.extensions_mut\(\).insert\(path\); \} "
++    dispatch = one(
++        r"(?:"
++        r"if !claimed \{ let mut request = request; if let Some\(path\) = OriginalS3Path::from_uri\(request\.uri\(\)\) \{ "
++        r"request\.extensions_mut\(\)\.insert\(path\); \} "
+         r"(?:if let Some\(authority\) = request\.uri\(\)\.authority\(\)\.cloned\(\) \{ "
+         r"request\.extensions_mut\(\)\.insert\(OriginalS3Authority\(authority\)\); \} )?"
+-        r"return Box::pin\(self.s3.call\(request\)\); \} "
+-        r"match &mut self.control_plane \{ Some\(control_plane\) => Box::pin\(control_plane.call\(request\)\), "
+-        r"None => bare\(http::StatusCode::NOT_IMPLEMENTED\), \}", dispatcher, "exclusive edge dispatch", fail)
++        r"return Box::pin\(self\.s3\.call\(request\)\); \} "
++        r"match &mut self\.control_plane \{ Some\(control_plane\) => Box::pin\(control_plane\.call\(request\)\), "
++        r"None => bare\(http::StatusCode::NOT_IMPLEMENTED\), \}"
++        r"|"
++        r"if !claimed \{ let \$svc = \$\(\$ref_tok\)\+ \$self\.s3; let \$call_req = "
++        r"Self::attach_s3_request_extensions\(\$req\); return \$invoke; \} "
++        r"match \$\(\$ref_tok\)\+ \$self\.control_plane \{ Some\(\$svc\) => "
++        r"\{ let \$call_req = \$req; \$invoke \} None => bare\(http::StatusCode::NOT_IMPLEMENTED\), \}"
++        r")",
++        dispatcher, "exclusive edge dispatch", fail,
++    )
++    if "$self" in dispatch.group(0):
++        attach = function(dispatcher, "attach_s3_request_extensions")
++        one(r"if let Some\(path\) = OriginalS3Path::from_uri\(request\.uri\(\)\) \{ "
++            r"request\.extensions_mut\(\)\.insert\(path\); \}",
++            attach, "edge S3 path", fail)
++        one(r"if let Some\(authority\) = request\.uri\(\)\.authority\(\)\.cloned\(\) \{ "
++            r"request\.extensions_mut\(\)\.insert\(OriginalS3Authority\(authority\)\); \}",
++            attach, "edge S3 authority", fail)
+     router_src = read(ADMIN_ROUTER)
+-    shapes(r"s3_extension::route_key\(method, uri\)\.is_some\(\) \|\| parse_object_lambda_request\(method, uri\)\.is_some\(\) "
+-           r"\|\| is_control_plane_route\(method, uri, headers\)", function(router_src, "claims_route"), "edge claims")
++    shapes(r"s3_extension::route_key\(method, uri\)\.is_some\(\) \|\| "
++           r"(?:parse_object_lambda_request\(method, uri\)\.is_some\(\)|is_object_lambda_request\(method, uri\)) "
++           r"\|\| is_control_plane_route\(method, uri, headers\)",
++           function(router_src, "claims_route"), "edge claims")
+     assemble_with_return = (
+         r"Ok\(Self \{ service, keystone_auth: assembly\.keystone_auth, control_plane: false, object_lambda_fallback: None,? \}\)"
          if stack_declares_lambda_fallback
          else r"Ok\(Self \{ service, keystone_auth: assembly\.keystone_auth, control_plane: false, \}\)"
      )
@@ -73,7 +142,7 @@ index 650096c7..1b2c7903 100644
             r"let backend = Arc::new\(GatewayBackend::new\(Arc::clone\(&assembly.server_ctx\)\)\); "
             + s3_registration
             + r"let service = builder.build\(\).map_err\(GatewayAssemblyError::Service\)\?; "
-@@ -1068,7 +1079,7 @@ def native_tables(root, repository, actions, strip, close, split, fail, admin_ac
+@@ -1116,7 +1156,7 @@
      shapes(r"let listings = Arc::new\(Listings \{ server_ctx: Arc::clone\(server_ctx\), \}\); builder "
             + rf"\.register::<{kinds[0]}, _>\(Arc::clone\(&listings\)\) \.register::<{kinds[1]}, _>\(listings\)",
             function(host, "register"), "registered listing handlers")
