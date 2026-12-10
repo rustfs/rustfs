@@ -197,7 +197,23 @@ const STS_LIST_KEY: &str = "sts/";
 const POLICY_DB_USERS_LIST_KEY: &str = "policydb/users/";
 const POLICY_DB_STS_USERS_LIST_KEY: &str = "policydb/sts-users/";
 const POLICY_DB_GROUPS_LIST_KEY: &str = "policydb/groups/";
+const KNOWN_IAM_TOP_DIRS: [&str; 6] = ["users", "groups", "policies", "service-accounts", "sts", "policydb"];
 const IAM_LAZY_REWRITE_COOLDOWN: Duration = Duration::from_secs(60);
+
+fn should_coalesce_iam_partition_walk(present_top_dirs: &std::collections::HashSet<String>, matching_partitions: usize) -> bool {
+    matching_partitions > 1
+        && !present_top_dirs.is_empty()
+        && present_top_dirs.iter().all(|dir| KNOWN_IAM_TOP_DIRS.contains(&dir.as_str()))
+}
+
+fn route_coalesced_iam_item<'a>(item: &'a str, partitions: &[&'static str]) -> Option<(&'static str, &'a str)> {
+    for &key in partitions {
+        if let Some(rest) = item.strip_prefix(key) {
+            return Some((key, rest));
+        }
+    }
+    None
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecryptSource {
@@ -654,7 +670,49 @@ impl ObjectStore {
 
         // Walk only cache partitions whose top-level directory exists. Other children
         // of config/iam (notably plugin delegations) have independent lifetimes and
-        // cardinalities.
+        // cardinalities. When only known IAM partition directories are present and
+        // multiple partitions need walking, coalesce them into a single walk of
+        // `config/iam/` to avoid 6-8 sequential full-cluster scans on 4,096-drive
+        // restarts (BUG-NEW-43).
+        if let Some(present) = present_top_dirs.as_ref() {
+            let matching_partitions: Vec<&str> = IAM_PARTITIONS
+                .into_iter()
+                .filter(|key| {
+                    let top_dir = key.split('/').next().unwrap_or(key);
+                    present.contains(top_dir)
+                })
+                .collect();
+            if matching_partitions.is_empty() {
+                ctx.cancel();
+                return Ok(res);
+            }
+            if should_coalesce_iam_partition_walk(present, matching_partitions.len()) {
+                let (tx, mut rx) = mpsc::channel::<StringOrErr>(100);
+                self.list_iam_config_items(&iam_root_prefix, ctx.clone(), tx).await;
+                while let Some(v) = rx.recv().await {
+                    if let Some(err) = v.err {
+                        warn!(
+                            path_kind = "iam_config",
+                            operation = "list_items",
+                            reason = "walk_result",
+                            error = %err,
+                            "system path list failed"
+                        );
+                        record_system_path_failure("iam_config", "list_items", "walk_result");
+                        ctx.cancel();
+                        return Err(err);
+                    }
+                    if let Some(item) = v.item
+                        && let Some((partition_key, rel)) = route_coalesced_iam_item(&item, &IAM_PARTITIONS)
+                    {
+                        res.entry(partition_key.to_owned()).or_default().push(rel.to_owned());
+                    }
+                }
+                ctx.cancel();
+                return Ok(res);
+            }
+        }
+
         for key in IAM_PARTITIONS {
             if let Some(present) = present_top_dirs.as_ref() {
                 let top_dir = key.split('/').next().unwrap_or(key);
@@ -2987,5 +3045,43 @@ mod tests {
                 .await
                 .expect_err("corrupt mapped policy must be removed")
         ));
+    }
+
+    #[test]
+    fn coalesced_iam_partition_walk_routes_known_partitions_and_defers_foreign_dirs() {
+        let known_only: std::collections::HashSet<String> = ["users", "policies", "policydb", "service-accounts"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(super::should_coalesce_iam_partition_walk(&known_only, 6));
+        assert!(!super::should_coalesce_iam_partition_walk(&known_only, 1));
+
+        let with_foreign: std::collections::HashSet<String> =
+            ["users", "policies", "delegations"].into_iter().map(str::to_owned).collect();
+        assert!(!super::should_coalesce_iam_partition_walk(&with_foreign, 2));
+
+        const PARTITIONS: [&str; 8] = [
+            super::USERS_LIST_KEY,
+            super::GROUPS_LIST_KEY,
+            super::POLICIES_LIST_KEY,
+            super::SVC_ACC_LIST_KEY,
+            super::STS_LIST_KEY,
+            super::POLICY_DB_USERS_LIST_KEY,
+            super::POLICY_DB_GROUPS_LIST_KEY,
+            super::POLICY_DB_STS_USERS_LIST_KEY,
+        ];
+        assert_eq!(
+            super::route_coalesced_iam_item("users/alice/identity.json", &PARTITIONS),
+            Some((super::USERS_LIST_KEY, "alice/identity.json"))
+        );
+        assert_eq!(
+            super::route_coalesced_iam_item("policydb/users/alice.json", &PARTITIONS),
+            Some((super::POLICY_DB_USERS_LIST_KEY, "alice.json"))
+        );
+        assert_eq!(
+            super::route_coalesced_iam_item("service-accounts/sa1/identity.json", &PARTITIONS),
+            Some((super::SVC_ACC_LIST_KEY, "sa1/identity.json"))
+        );
+        assert_eq!(super::route_coalesced_iam_item("policydb/service-accounts/sa1.json", &PARTITIONS), None);
     }
 }
