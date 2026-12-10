@@ -28,6 +28,8 @@ pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::{
 };
 pub(crate) use rustfs_ecstore::api::bucket::versioning_sys::BucketVersioningSys;
 pub(crate) use rustfs_ecstore::api::capacity::path2_bucket_object_with_base_path;
+#[cfg(target_os = "linux")]
+pub(crate) use rustfs_ecstore::api::disk::delete_log_committed_paths_for_test;
 pub(crate) use rustfs_ecstore::api::disk::{DiskOption, STORAGE_FORMAT_FILE, endpoint::Endpoint, new_disk};
 pub(crate) use rustfs_ecstore::api::error::{Error as EcstoreError, is_err_object_not_found, is_err_version_not_found};
 pub(crate) use rustfs_ecstore::api::layout::{EndpointServerPools, Endpoints, PoolEndpoints};
@@ -48,7 +50,7 @@ use rustfs_storage_api as storage_contracts;
 pub(crate) mod lifecycle {
     pub(crate) use super::storage_contracts::{
         BucketOperations, BucketOptions, CompletePart, ListOperations, MakeBucketOptions, MultipartOperations, NamespaceLocking,
-        ObjectIO, ObjectOperations,
+        ObjectIO, ObjectOperations, ObjectToDelete,
     };
 
     pub(crate) use super::{

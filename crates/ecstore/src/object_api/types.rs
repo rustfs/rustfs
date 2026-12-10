@@ -341,7 +341,7 @@ pub struct QuotaAdmission {
     quota_limit: u64,
 }
 
-/// The object identity and filter inputs observed by an hourly rule.
+/// The object identity and filter inputs observed by a queued expiration rule.
 /// Never serialized or logged. The worker compares these under the write lock.
 #[doc(hidden)]
 pub struct HourlyExpiryTarget {
@@ -1355,7 +1355,7 @@ pub struct ObjectOptions {
     /// transaction lock before logical deletion. Not persisted or sent over RPC.
     #[doc(hidden)]
     pub lifecycle_expiry_policy: Option<rustfs_lifecycle::ExpiryPolicySnapshot>,
-    /// Object and matching attributes observed when hourly expiry was scheduled.
+    /// Object and matching attributes observed when current-version expiry was scheduled.
     #[doc(hidden)]
     pub hourly_expiry_target: Option<Arc<HourlyExpiryTarget>>,
     #[doc(hidden)]

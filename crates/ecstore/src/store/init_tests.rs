@@ -26529,7 +26529,7 @@ async fn dispatched_tier_delete_recovery_requires_namespace_locking() {
 #[cfg(feature = "test-util")]
 #[tokio::test]
 #[serial_test::serial(storage_class_env)]
-async fn lifecycle_delete_all_requires_namespace_locking_before_mutation() {
+async fn lifecycle_expiry_requires_namespace_locking_before_mutation() {
     temp_env::async_with_vars([("RUSTFS_LOCK_ENABLED", Some("false"))], async {
         let temp_dir = tempfile::tempdir().expect("create lock-disabled delete-all store dir");
         let (ctx, store, _shutdown) =
@@ -26568,6 +26568,20 @@ async fn lifecycle_delete_all_requires_namespace_locking_before_mutation() {
             ..Default::default()
         };
         delete_opts.ensure_lifecycle_delete_all_journal();
+
+        let expiry_opts = ObjectOptions {
+            hourly_expiry_target: Some(Arc::new(crate::object_api::HourlyExpiryTarget::from(&original))),
+            ..Default::default()
+        };
+        let expiry_error = store
+            .delete_object_with_tier_delete_journal(bucket, object, expiry_opts)
+            .await
+            .expect_err("current-version expiry must reject disabled namespace locking");
+        assert!(
+            expiry_error
+                .to_string()
+                .contains("current-version lifecycle expiry requires namespace locking")
+        );
 
         let err = store
             .delete_object_with_tier_delete_journal(bucket, object, delete_opts)
