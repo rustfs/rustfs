@@ -18108,19 +18108,23 @@ mod tests {
         record_host_disk_timeout(&addr, &format!("{addr}/disk1"));
         assert!(is_host_timeout_degraded(&addr));
 
-        let _writer = disk
-            .create_file("bucket", "bucket", "object/part.1", 16)
-            .await
-            .expect("open_write must succeed");
-        assert!(
-            disk.host_completed_ops() > before_write,
-            "successful HTTP data-plane open_write must advance host progress"
+        // A degraded host fast-fails new write streams instead of opening them.
+        let write_err = match disk.create_file("bucket", "bucket", "object/part.1", 16).await {
+            Ok(_) => panic!("degraded host must fast-fail data-plane open_write"),
+            Err(err) => err,
+        };
+        assert!(matches!(write_err, DiskError::Timeout));
+        assert_eq!(
+            disk.host_completed_ops(),
+            before_write,
+            "a fast-failed HTTP data-plane open_write must not advance host progress"
         );
         assert!(
-            !is_host_timeout_degraded(&addr),
-            "successful HTTP data-plane open_write must clear stale host timeout degradation"
+            is_host_timeout_degraded(&addr),
+            "a fast-failed HTTP data-plane open_write must not clear host timeout degradation"
         );
 
+        // A successful read still proves peer liveness and clears the degradation.
         let before_read = disk.host_completed_ops();
         let _reader = disk
             .read_file_stream("bucket", "object/part.1", 0, 16)
@@ -18129,6 +18133,21 @@ mod tests {
         assert!(
             disk.host_completed_ops() > before_read,
             "successful HTTP data-plane open_read must advance host progress"
+        );
+        assert!(
+            !is_host_timeout_degraded(&addr),
+            "successful HTTP data-plane open_read must clear stale host timeout degradation"
+        );
+
+        // Once recovered, the write path advances progress again.
+        let before_recovered_write = disk.host_completed_ops();
+        let _writer = disk
+            .create_file("bucket", "bucket", "object/part.1", 16)
+            .await
+            .expect("open_write must succeed after the host recovers");
+        assert!(
+            disk.host_completed_ops() > before_recovered_write,
+            "successful HTTP data-plane open_write must advance host progress"
         );
         clear_host_timeout_degradation(&addr);
     }
