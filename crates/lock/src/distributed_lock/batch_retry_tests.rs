@@ -897,3 +897,69 @@ async fn total_deadline_never_dispatches_after_a_delayed_peer_lookup() {
     assert!(peer.calls.lock().expect("peer calls").is_empty(), "no acquire call starts after D_total");
     assert!(peer.backend.list_lock_leases().await.is_empty());
 }
+
+async fn assert_pending_wide_quorum_completes_without_retry(peer_count: usize) {
+    // The first quorum replies include one no-grant. Pending healthy peers
+    // respond before the round deadline and must complete the original wave.
+    let gate = Arc::new(Semaphore::new(0));
+    let required_quorum = peer_count / 2 + 1;
+    let mut peers: Vec<_> = (0..required_quorum - 1)
+        .map(|_| TypedClient::new(Vec::new(), true, None))
+        .collect();
+    peers.push(TypedClient::new(vec![Plan::Retryable], true, None));
+    let pending_peers = peer_count - required_quorum;
+    for _ in 0..pending_peers {
+        peers.push(TypedClient::new(vec![Plan::ReplyGate(gate.clone())], false, None));
+    }
+    let start = Instant::now();
+    let release_in_flight = tokio::spawn(async move {
+        tokio::time::sleep_until(start + Duration::from_millis(20)).await;
+        gate.add_permits(pending_peers);
+    });
+    let results = lock_for(&peers, required_quorum)
+        .acquire_guard_batch(
+            &[ObjectKey::new("wide-in-flight", "k1"), ObjectKey::new("wide-in-flight", "k2")],
+            "owner",
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        )
+        .await;
+    release_in_flight.await.expect("in-flight reply task");
+    assert!(
+        results.iter().all(Result::is_ok),
+        "healthy in-flight peers must complete quorum on round 1"
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "round 1 must finish as soon as in-flight quorum arrives (elapsed={:?})",
+        start.elapsed()
+    );
+    for (idx, peer) in peers.iter().enumerate() {
+        assert_eq!(
+            peer.calls.lock().expect("peer call log").len(),
+            1,
+            "peer {idx} should not be retried when round 1 completes quorum"
+        );
+    }
+    drop(results);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wide_cluster_fast_retryable_no_grant_waits_for_in_flight_quorum_before_round_deadline() {
+    assert_pending_wide_quorum_completes_without_retry(8).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn wide_cluster_fast_retryable_no_grant_waits_for_in_flight_quorum_before_round_deadline_32_peers() {
+    assert_pending_wide_quorum_completes_without_retry(32).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn wide_cluster_fast_retryable_no_grant_waits_for_in_flight_quorum_before_round_deadline_128_peers() {
+    assert_pending_wide_quorum_completes_without_retry(128).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn wide_cluster_fast_retryable_no_grant_waits_for_in_flight_quorum_before_round_deadline_256_peers() {
+    assert_pending_wide_quorum_completes_without_retry(256).await;
+}

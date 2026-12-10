@@ -31,11 +31,49 @@ const SCAN_BATCH_SIZE: usize = 32;
 const RECOVERY_CONCURRENCY: usize = 4;
 const RETRY_CACHE_SIZE: usize = 1024;
 const SCAN_INTERVAL: Duration = Duration::from_secs(5);
+const LARGE_CLUSTER_DRIVE_THRESHOLD: usize = 256;
+const LARGE_CLUSTER_LEADER_INITIAL_DELAY: Duration = Duration::from_secs(60);
+const LARGE_CLUSTER_LEADER_SCAN_INTERVAL: Duration = Duration::from_secs(30);
+const LARGE_CLUSTER_FOLLOWER_INITIAL_DELAY_MIN_SECS: u64 = 120;
+const LARGE_CLUSTER_FOLLOWER_INITIAL_JITTER_SECS: u64 = 180;
+const LARGE_CLUSTER_FOLLOWER_SCAN_INTERVAL_SECS: u64 = 300;
+const LARGE_CLUSTER_FOLLOWER_SCAN_JITTER_SECS: u64 = 60;
 const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(10);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
 const LOG_COMPONENT: &str = "table_catalog";
 const LOG_SUBSYSTEM: &str = "rename";
 const EVENT_RENAME_RECOVERY: &str = "table_catalog_rename_recovery";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RenameRecoverySchedule {
+    initial_delay: Duration,
+    idle_interval: Duration,
+    idle_jitter_ms: u64,
+}
+
+fn rename_recovery_schedule_for_topology(total_drives: usize, is_pool0_leader: bool) -> RenameRecoverySchedule {
+    if total_drives < LARGE_CLUSTER_DRIVE_THRESHOLD {
+        return RenameRecoverySchedule {
+            initial_delay: Duration::ZERO,
+            idle_interval: SCAN_INTERVAL,
+            idle_jitter_ms: 1_000,
+        };
+    }
+    if is_pool0_leader {
+        RenameRecoverySchedule {
+            initial_delay: LARGE_CLUSTER_LEADER_INITIAL_DELAY,
+            idle_interval: LARGE_CLUSTER_LEADER_SCAN_INTERVAL,
+            idle_jitter_ms: 5_000,
+        }
+    } else {
+        let initial_jitter = rand::random_range(0..=LARGE_CLUSTER_FOLLOWER_INITIAL_JITTER_SECS);
+        RenameRecoverySchedule {
+            initial_delay: Duration::from_secs(LARGE_CLUSTER_FOLLOWER_INITIAL_DELAY_MIN_SECS + initial_jitter),
+            idle_interval: Duration::from_secs(LARGE_CLUSTER_FOLLOWER_SCAN_INTERVAL_SECS),
+            idle_jitter_ms: LARGE_CLUSTER_FOLLOWER_SCAN_JITTER_SECS * 1_000,
+        }
+    }
+}
 
 /// Recovery is always enabled, independently of the optional maintenance scheduler.
 pub(crate) fn spawn_table_rename_recovery(server: Arc<ServerContextSlot>, shutdown: &CancellationToken) -> CatalogBackgroundTask {
@@ -45,8 +83,17 @@ pub(crate) fn spawn_table_rename_recovery(server: Arc<ServerContextSlot>, shutdo
                 return;
             }
             if let Some(context) = server.installed_app_context() {
-                let store = ObjectTableCatalogStore::new(EcStoreTableCatalogObjectBackend::new(context.object_store()));
-                run(store, cancellation).await;
+                let object_store = context.object_store();
+                let endpoints = object_store.instance_endpoints().unwrap_or_else(|| object_store.endpoints());
+                let total_drives: usize = endpoints.as_ref().iter().map(|pool| pool.endpoints.as_ref().len()).sum();
+                let is_pool0_leader = endpoints
+                    .as_ref()
+                    .first()
+                    .and_then(|pool| pool.endpoints.as_ref().first())
+                    .is_some_and(|ep| ep.is_local);
+                let schedule = rename_recovery_schedule_for_topology(total_drives, is_pool0_leader);
+                let store = ObjectTableCatalogStore::new(EcStoreTableCatalogObjectBackend::new(object_store));
+                run_with_schedule(store, cancellation, schedule).await;
                 return;
             }
             if !wait(&cancellation, Duration::from_secs(1)).await {
@@ -191,13 +238,64 @@ impl RecoveryScan {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn run<B: TableCatalogObjectBackend>(store: ObjectTableCatalogStore<B>, cancellation: CancellationToken) {
+    run_with_schedule(
+        store,
+        cancellation,
+        RenameRecoverySchedule {
+            initial_delay: Duration::ZERO,
+            idle_interval: SCAN_INTERVAL,
+            idle_jitter_ms: 1_000,
+        },
+    )
+    .await;
+}
+
+async fn run_with_schedule<B: TableCatalogObjectBackend>(
+    store: ObjectTableCatalogStore<B>,
+    cancellation: CancellationToken,
+    schedule: RenameRecoverySchedule,
+) {
+    if !schedule.initial_delay.is_zero() && !wait(&cancellation, schedule.initial_delay).await {
+        return;
+    }
     let mut scan = RecoveryScan::default();
     loop {
         scan.pass(&store, &cancellation).await;
-        let delay = SCAN_INTERVAL + Duration::from_millis(rand::random_range(0..=1000));
+        let jitter_ms = if schedule.idle_jitter_ms > 0 {
+            rand::random_range(0..=schedule.idle_jitter_ms)
+        } else {
+            0
+        };
+        let delay = schedule.idle_interval + Duration::from_millis(jitter_ms);
         if !wait(&cancellation, delay).await {
             return;
         }
+    }
+}
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    #[test]
+    fn rename_recovery_schedule_scales_for_large_clusters() {
+        let small = rename_recovery_schedule_for_topology(64, false);
+        assert_eq!(small.initial_delay, Duration::ZERO);
+        assert_eq!(small.idle_interval, SCAN_INTERVAL);
+
+        let leader = rename_recovery_schedule_for_topology(4096, true);
+        assert_eq!(leader.initial_delay, LARGE_CLUSTER_LEADER_INITIAL_DELAY);
+        assert_eq!(leader.idle_interval, LARGE_CLUSTER_LEADER_SCAN_INTERVAL);
+
+        let follower = rename_recovery_schedule_for_topology(4096, false);
+        assert!(follower.initial_delay >= Duration::from_secs(LARGE_CLUSTER_FOLLOWER_INITIAL_DELAY_MIN_SECS));
+        assert!(
+            follower.initial_delay
+                <= Duration::from_secs(
+                    LARGE_CLUSTER_FOLLOWER_INITIAL_DELAY_MIN_SECS + LARGE_CLUSTER_FOLLOWER_INITIAL_JITTER_SECS
+                )
+        );
+        assert_eq!(follower.idle_interval, Duration::from_secs(LARGE_CLUSTER_FOLLOWER_SCAN_INTERVAL_SECS));
     }
 }

@@ -97,6 +97,7 @@ fn preflight_startup_rpc_secret_with(
 
 const LOCAL_DECOMMISSION_RESUME_RETRY_DELAY: Duration = Duration::from_secs(30);
 const LOCAL_DECOMMISSION_WATCHDOG_INTERVAL: Duration = Duration::from_secs(30);
+const LOCAL_DECOMMISSION_WATCHDOG_LARGE_CLUSTER_INTERVAL: Duration = Duration::from_secs(60);
 const LOCAL_DECOMMISSION_WATCHDOG_MAX_RETRY_DELAY: Duration = Duration::from_secs(60 * 5);
 const REBALANCE_INITIAL_RESUME_DELAY: Duration = Duration::from_secs(10);
 const REBALANCE_RESUME_RETRY_DELAY: Duration = Duration::from_secs(10);
@@ -321,14 +322,41 @@ where
     write_state.ensure_startup_identity_initialized()
 }
 
-async fn run_local_decommission_watchdog<F, Fut, W, Wait>(rx: CancellationToken, mut reconcile: F, mut wait_for_fleet_proof: W)
+#[cfg(test)]
+async fn run_local_decommission_watchdog<F, Fut, W, Wait>(rx: CancellationToken, reconcile: F, wait_for_fleet_proof: W)
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<()>>,
     W: FnMut(CancellationToken) -> Wait,
     Wait: Future<Output = bool>,
 {
+    run_local_decommission_watchdog_with_schedule(
+        rx,
+        reconcile,
+        wait_for_fleet_proof,
+        Duration::ZERO,
+        LOCAL_DECOMMISSION_WATCHDOG_INTERVAL,
+    )
+    .await;
+}
+
+async fn run_local_decommission_watchdog_with_schedule<F, Fut, W, Wait>(
+    rx: CancellationToken,
+    mut reconcile: F,
+    mut wait_for_fleet_proof: W,
+    initial_delay: Duration,
+    idle_interval: Duration,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<()>>,
+    W: FnMut(CancellationToken) -> Wait,
+    Wait: Future<Output = bool>,
+{
     let mut consecutive_failures = 0_u32;
+
+    if !initial_delay.is_zero() && !wait_for_local_decommission_resume_delay(&rx, initial_delay).await {
+        return;
+    }
 
     loop {
         if rx.is_cancelled() {
@@ -338,7 +366,7 @@ where
         let delay = match reconcile().await {
             Ok(()) => {
                 consecutive_failures = 0;
-                LOCAL_DECOMMISSION_WATCHDOG_INTERVAL
+                idle_interval
             }
             Err(err) if crate::core::pools::is_pool_activation_fleet_proof_error(&err) => {
                 info!(
@@ -401,7 +429,23 @@ async fn reconcile_local_decommission_after_init(store: &Arc<ECStore>, rx: Cance
 }
 
 async fn supervise_local_decommission_after_init(store: Arc<ECStore>, rx: CancellationToken) {
-    run_local_decommission_watchdog(
+    let total_drives: usize = store
+        .pools
+        .iter()
+        .map(|pool| pool.disk_set.iter().map(|set| set.set_drive_count).sum::<usize>())
+        .sum();
+    let has_active_decommission = pool_meta_has_active_decommission(&*store.pool_meta.read().await);
+    let (initial_delay, idle_interval) = if total_drives >= 256 {
+        let initial = if has_active_decommission {
+            Duration::ZERO
+        } else {
+            LOCAL_DECOMMISSION_WATCHDOG_LARGE_CLUSTER_INTERVAL
+        };
+        (initial, LOCAL_DECOMMISSION_WATCHDOG_LARGE_CLUSTER_INTERVAL)
+    } else {
+        (Duration::ZERO, LOCAL_DECOMMISSION_WATCHDOG_INTERVAL)
+    };
+    run_local_decommission_watchdog_with_schedule(
         rx.clone(),
         || {
             let store = store.clone();
@@ -409,6 +453,8 @@ async fn supervise_local_decommission_after_init(store: Arc<ECStore>, rx: Cancel
             async move { reconcile_local_decommission_after_init(&store, worker_rx).await }
         },
         crate::services::notification_sys::wait_for_cross_pool_fence_fleet_proof,
+        initial_delay,
+        idle_interval,
     )
     .await;
 }
@@ -663,7 +709,7 @@ impl ECStore {
                 let mut times = 0_u32;
                 let mut interval = 1;
                 loop {
-                    match init_format::connect_load_init_formats_with_instance_ctx(
+                    let retry_err = match init_format::connect_load_init_formats_with_instance_ctx(
                         &instance_ctx,
                         pool_first_is_local,
                         &mut disks,
@@ -675,25 +721,58 @@ impl ECStore {
                     {
                         Ok(fm) => break Ok(fm),
                         Err(e) if !should_retry_format_load(&e) => break Err(e),
-                        // Wrap the final error if we are giving up
-                        Err(e) if format_load_retry_exhausted(&e, times) => {
+                        // Wrap the final error if we are giving up. Large clusters
+                        // (>=256 drives) keep a wider transient retry budget so
+                        // simultaneous full-cluster warm restarts converge while
+                        // peers finish shutting down and reopening RPC listeners.
+                        Err(e)
+                            if if disks.len() >= 256 {
+                                times >= 60
+                                    && !matches!(&e, Error::ErasureReadQuorum | Error::FirstDiskWait | Error::NotFirstDisk)
+                            } else {
+                                format_load_retry_exhausted(&e, times)
+                            } =>
+                        {
                             break Err(Error::other(format!("store init failed to load formats after {times} retries: {e}")));
                         }
-                        // Retrying so just drop the error
-                        Err(_) => {}
-                    }
+                        // Retrying so capture error summary for periodic visibility
+                        Err(e) => e,
+                    };
                     times = times.saturating_add(1);
                     if interval < 16 {
                         interval *= 2;
                     }
-                    debug!(
-                        event = EVENT_STORE_FORMAT_RETRY,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_STORE_INIT,
-                        retry_count = times,
-                        retry_delay_secs = interval,
-                        "Retrying storage format load"
-                    );
+                    if disks.len() >= 256 && times.is_multiple_of(3) {
+                        info!(
+                            event = EVENT_STORE_FORMAT_RETRY,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_STORE_INIT,
+                            retry_count = times,
+                            retry_delay_secs = interval,
+                            error = %retry_err,
+                            "Retrying storage format load"
+                        );
+                    } else {
+                        debug!(
+                            event = EVENT_STORE_FORMAT_RETRY,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_STORE_INIT,
+                            retry_count = times,
+                            retry_delay_secs = interval,
+                            error = %retry_err,
+                            "Retrying storage format load"
+                        );
+                    }
+                    // Spread retries across peers on large clusters so followers do not hammer
+                    // the elected bootstrap creator in lockstep waves.
+                    let jitter_ms = if disks.len() >= 256 {
+                        let seed = u64::from(std::process::id())
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(u64::from(times).wrapping_mul(1442695040888963407));
+                        (seed >> 33) % 2500
+                    } else {
+                        0
+                    };
                     select! {
                         _ = ctx.cancelled() => {
                             return Err(Error::other(std::io::Error::new(
@@ -711,7 +790,7 @@ impl ECStore {
                             );
                             exit(0);
                         }
-                        _ = sleep(Duration::from_secs(interval)) => {
+                        _ = sleep(Duration::from_secs(interval) + Duration::from_millis(jitter_ms)) => {
                         }
                     }
                     // After waiting for peers, clear transient faulty marks so the next attempt can open RPCs again
@@ -807,6 +886,12 @@ impl ECStore {
         let wait_sec = 5;
         let join_wait_timeout = Duration::from_secs(rustfs_utils::get_env_u64("RUSTFS_POOL_JOIN_WAIT_TIMEOUT_SECS", 1800));
         let join_wait_started = tokio::time::Instant::now();
+        let total_drives: usize = ec
+            .pools
+            .iter()
+            .map(|pool| pool.disk_set.iter().map(|set| set.set_drive_count).sum::<usize>())
+            .sum();
+        let max_init_retries: usize = if total_drives >= 256 { 60 } else { 10 };
         let mut exit_count = 0;
         let mut standby_iters = 0_u64;
         loop {
@@ -859,7 +944,7 @@ impl ECStore {
                     _ = sleep(Duration::from_secs(wait_sec)) => {}
                 }
 
-                if exit_count > 10 {
+                if exit_count > max_init_retries {
                     return Err(Error::other("store init failed: init retry budget exhausted"));
                 }
 
@@ -926,6 +1011,17 @@ impl ECStore {
                         && err
                             .pool_metadata_failure()
                             .is_some_and(|failure| failure.kind == crate::error::PoolMetadataFailure::ReadUnavailable) => {}
+                Err(err)
+                    if !should_persist_pool_meta
+                        && startup_write_state.is_non_elected_bootstrap_pending_read_unavailable()
+                        && err
+                            .pool_metadata_failure()
+                            .is_some_and(|failure| failure.kind == crate::error::PoolMetadataFailure::ReadUnavailable) =>
+                {
+                    return Err(Error::other(format!(
+                        "pool metadata bootstrap pending: waiting for elected writer to initialize pool.bin ({err})"
+                    )));
+                }
                 Err(err) => return Err(err),
             }
             drop(reader);

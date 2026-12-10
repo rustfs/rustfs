@@ -1284,10 +1284,15 @@ where
     let ctx_clone = ctx;
     tokio::spawn(async move {
         let _runtime_guard = runtime_guard;
-        let initial_usage_state = {
-            let (startup_probe_store, _) = store_provider();
-            async move { initial_scanner_startup_usage_state(&startup_probe_store, replication_active).await }
-        };
+        let (startup_probe_store, _) = store_provider();
+        let startup_total_drives: usize = startup_probe_store
+            .all_set_disks()
+            .iter()
+            .map(|set| set.set_drive_count)
+            .sum();
+        let initial_usage_state =
+            async move { initial_scanner_startup_usage_state(&startup_probe_store, replication_active).await };
+        let startup_wait_started = Instant::now();
         if !wait_for_scanner_startup(
             startup,
             &ctx_clone,
@@ -1299,6 +1304,31 @@ where
         .await
         {
             return;
+        }
+        // On large clusters (>=256 drives), when cold-usage-cache startup skipped the
+        // initial delay, honor any operator-configured `RUSTFS_SCANNER_START_DELAY_SECS`
+        // (or apply a 30-90s cluster stagger) so 256 nodes do not stampede full-cluster
+        // scanner sweeps while peers are still finishing cold boot.
+        if startup_total_drives >= 256 && startup_wait_started.elapsed() < Duration::from_secs(5) {
+            let stagger = crate::runtime_config::current_scanner_runtime_config()
+                .start_delay
+                .map(randomized_cycle_delay_for)
+                .unwrap_or_else(|| Duration::from_secs(30 + (rand::random::<u64>() % 60)));
+            info!(
+                target: "rustfs::scanner",
+                event = EVENT_SCANNER_CYCLE_STATE,
+                component = LOG_COMPONENT_SCANNER,
+                subsystem = LOG_SUBSYSTEM_RUNTIME,
+                state = "large_cluster_startup_stagger",
+                total_drives = startup_total_drives,
+                delay_secs = stagger.as_secs(),
+                "Staggering cold-start scanner entry on large cluster"
+            );
+            tokio::select! {
+                biased;
+                _ = ctx_clone.cancelled() => return,
+                _ = tokio::time::sleep(stagger) => {}
+            }
         }
 
         let mut transient_backoff = ScannerRetryBackoff::default();

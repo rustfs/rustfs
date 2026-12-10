@@ -439,6 +439,11 @@ pub trait HealStorageAPI: Send + Sync {
         None
     }
 
+    /// Total configured drive slots across active pools, or `0` if unavailable.
+    fn total_cluster_drives(&self) -> usize {
+        0
+    }
+
     /// Delete one exact marker from every member of its original erasure set.
     async fn purge_delete_marker(
         &self,
@@ -1295,6 +1300,12 @@ fn is_transient_object_exists_error(err: &StorageError) -> bool {
 impl HealStorageAPI for ECStoreHealStorage {
     fn background_node_admission(&self) -> Option<Arc<NodeAdmission>> {
         self.admission.clone()
+    }
+
+    fn total_cluster_drives(&self) -> usize {
+        self.live_ecstore()
+            .active_topology_node_and_drive_counts()
+            .map_or(0, |(_, drives)| drives)
     }
 
     async fn purge_delete_marker(

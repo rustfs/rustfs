@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::site_replication_reconcile::spawn_site_replication_reconcile_task;
+use crate::site_replication_reconcile::spawn_site_replication_reconcile_task_for_endpoints;
 use crate::storage_api::startup::services::{ECStore, EndpointServerPools, ServerContextSlot, StorageAdminApi};
 use crate::{
     config::Config,
@@ -126,7 +126,7 @@ pub(crate) async fn init_startup_runtime_services(
     // scheduler, so gating on the inline disposition would leave a recovered node with
     // self-pointing replication rules until the next restart. The task waits for IAM and
     // bucket metadata itself, and its first pass runs off this path.
-    spawn_site_replication_reconcile_task(ctx.clone());
+    spawn_site_replication_reconcile_task_for_endpoints(ctx.clone(), &endpoint_pools);
     let oidc_recovery = init_auth_integrations(ctx.child_token()).await?;
     init_notification_runtime(endpoint_pools, buckets).await?;
     let enable_scanner = init_background_service_runtime(store.clone()).await?;

@@ -27,6 +27,7 @@ use crate::storage_api_contracts::admin::StorageAdminApi;
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use futures::future::join_all;
+use futures::stream::{self, StreamExt as _};
 use lazy_static::lazy_static;
 use rustfs_madmin::health::{Cpus, MemInfo, OsInfo, Partitions, ProcInfo, SysConfig, SysErrors, SysServices};
 use rustfs_madmin::metrics::RealtimeMetrics;
@@ -62,6 +63,54 @@ const TIER_CONFIG_RELOAD_RETRY_CAP: Duration = Duration::from_secs(5);
 const REMOTE_VERSION_STATE_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const REMOTE_VERSION_STATE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const REMOTE_VERSION_STATE_PROOF_TTL: Duration = Duration::from_secs(30);
+const LARGE_FLEET_CAPABILITY_PROBE_PEER_THRESHOLD: usize = 16;
+const LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY: usize = 32;
+const LARGE_FLEET_CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+const LARGE_FLEET_CAPABILITY_PROBE_INTERVAL: Duration = Duration::from_secs(60);
+const LARGE_FLEET_CAPABILITY_PROOF_TTL: Duration = Duration::from_secs(180);
+const LARGE_FLEET_CAPABILITY_DEGRADED_RETRY_BASE: Duration = Duration::from_secs(2);
+const LARGE_FLEET_CAPABILITY_DEGRADED_RETRY_CAP: Duration = Duration::from_secs(30);
+
+fn fleet_capability_probe_timeout(peer_count: usize) -> Duration {
+    if peer_count >= LARGE_FLEET_CAPABILITY_PROBE_PEER_THRESHOLD {
+        LARGE_FLEET_CAPABILITY_PROBE_TIMEOUT
+    } else {
+        REMOTE_VERSION_STATE_PROBE_TIMEOUT
+    }
+}
+
+fn fleet_capability_probe_interval(peer_count: usize) -> Duration {
+    if peer_count >= LARGE_FLEET_CAPABILITY_PROBE_PEER_THRESHOLD {
+        LARGE_FLEET_CAPABILITY_PROBE_INTERVAL
+    } else {
+        REMOTE_VERSION_STATE_PROBE_INTERVAL
+    }
+}
+
+fn fleet_capability_proof_ttl(peer_count: usize) -> Duration {
+    if peer_count >= LARGE_FLEET_CAPABILITY_PROBE_PEER_THRESHOLD {
+        LARGE_FLEET_CAPABILITY_PROOF_TTL
+    } else {
+        REMOTE_VERSION_STATE_PROOF_TTL
+    }
+}
+
+fn fleet_capability_degraded_retry_delay(peer_count: usize, consecutive_degraded: u32) -> Duration {
+    if peer_count < LARGE_FLEET_CAPABILITY_PROBE_PEER_THRESHOLD {
+        return Duration::from_millis(250);
+    }
+    let shift = consecutive_degraded.saturating_sub(1).min(4);
+    LARGE_FLEET_CAPABILITY_DEGRADED_RETRY_BASE
+        .saturating_mul(1u32 << shift)
+        .min(LARGE_FLEET_CAPABILITY_DEGRADED_RETRY_CAP)
+}
+
+fn large_fleet_probe_jitter(max_ms: u64) -> Duration {
+    if max_ms == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(Uuid::new_v4().as_u64_pair().0 % max_ms)
+}
 const MRF_LIFECYCLE_WRITER_FORMAT_VERSION: u8 = 2;
 /// Fallback poll cadence while startup has not yet published the notification
 /// system. IAM finalization starts the probe before `init_notification_runtime`
@@ -476,12 +525,13 @@ fn publish_fleet_capability_probe_result(
     match result {
         Ok(peer_epochs) => {
             let mut state = slot.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let proof_ttl = fleet_capability_proof_ttl(peer_epochs.len());
             if let Some(current) = state
                 .proof
                 .as_mut()
                 .filter(|proof| proof.topology_fingerprint == topology_fingerprint && proof.peer_epochs.as_ref() == &peer_epochs)
             {
-                current.expires_at = observed_at + REMOTE_VERSION_STATE_PROOF_TTL;
+                current.expires_at = observed_at + proof_ttl;
                 state.published.notify_waiters();
                 return None;
             }
@@ -507,7 +557,7 @@ fn publish_fleet_capability_probe_result(
             state.proof = Some(FleetCapabilityProof::new(
                 topology_fingerprint.to_string(),
                 Arc::new(peer_epochs),
-                observed_at + REMOTE_VERSION_STATE_PROOF_TTL,
+                observed_at + proof_ttl,
             ));
             state.published.notify_waiters();
             None
@@ -1540,9 +1590,12 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
 
     tokio::spawn(async move {
         let mut notification_sys_unavailable_logged = false;
+        let mut consecutive_degraded: u32 = 0;
+        let mut initial_large_fleet_stagger_done = false;
         loop {
             let Some(active_topology) = current_probe_topology() else {
                 revoke_all_fleet_capability_proofs();
+                consecutive_degraded = 0;
                 let _ = timeout(REMOTE_VERSION_STATE_PROBE_BOOTSTRAP_INTERVAL, NOTIFICATION_SYS_PUBLISHED.notified()).await;
                 continue;
             };
@@ -1567,44 +1620,55 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
                 continue;
             };
             notification_sys_unavailable_logged = false;
+            let peer_count = notification_sys.peer_clients.len();
+            let large_fleet = peer_count >= LARGE_FLEET_CAPABILITY_PROBE_PEER_THRESHOLD;
+            if large_fleet && !initial_large_fleet_stagger_done {
+                initial_large_fleet_stagger_done = true;
+                // Desynchronize large-cluster fleet probes across nodes so all
+                // peers do not issue O(N^2) HealControl sweeps in lockstep at boot.
+                sleep(large_fleet_probe_jitter(15_000)).await;
+            }
+            let probe_timeout = fleet_capability_probe_timeout(peer_count);
             let remote_version_state_probe = async {
-                timeout(
-                    REMOTE_VERSION_STATE_PROBE_TIMEOUT,
-                    notification_sys.probe_remote_version_state_fleet(topology_fingerprint),
-                )
-                .await
-                .unwrap_or_else(|_| Err(Error::other("remote version state fleet capability probe timed out")))
+                timeout(probe_timeout, notification_sys.probe_remote_version_state_fleet(topology_fingerprint))
+                    .await
+                    .unwrap_or_else(|_| Err(Error::other("remote version state fleet capability probe timed out")))
             };
             let cross_pool_fence_probe = async {
-                timeout(
-                    REMOTE_VERSION_STATE_PROBE_TIMEOUT,
-                    notification_sys.probe_cross_pool_fence_fleet(topology_fingerprint),
-                )
-                .await
-                .unwrap_or_else(|_| Err(Error::other("cross-pool fence fleet capability probe timed out")))
+                timeout(probe_timeout, notification_sys.probe_cross_pool_fence_fleet(topology_fingerprint))
+                    .await
+                    .unwrap_or_else(|_| Err(Error::other("cross-pool fence fleet capability probe timed out")))
             };
             let recovery_export_probe = async {
-                timeout(
-                    REMOTE_VERSION_STATE_PROBE_TIMEOUT,
-                    notification_sys.probe_ilm_recovery_export_fleet(topology_fingerprint),
-                )
-                .await
-                .unwrap_or_else(|_| Err(Error::other("ILM recovery export fleet capability probe timed out")))
+                timeout(probe_timeout, notification_sys.probe_ilm_recovery_export_fleet(topology_fingerprint))
+                    .await
+                    .unwrap_or_else(|_| Err(Error::other("ILM recovery export fleet capability probe timed out")))
             };
             let transition_transaction_compaction_probe = async {
                 timeout(
-                    REMOTE_VERSION_STATE_PROBE_TIMEOUT,
+                    probe_timeout,
                     notification_sys.probe_transition_transaction_compaction_fleet(topology_fingerprint),
                 )
                 .await
                 .unwrap_or_else(|_| Err(Error::other("transition transaction compaction fleet capability probe timed out")))
             };
-            let (result, fence_probe, recovery_export_result, transition_transaction_compaction_result) = tokio::join!(
-                remote_version_state_probe,
-                cross_pool_fence_probe,
-                recovery_export_probe,
-                transition_transaction_compaction_probe
-            );
+            let (result, fence_probe, recovery_export_result, transition_transaction_compaction_result) = if large_fleet {
+                // On large clusters, execute the four fleet sweeps sequentially
+                // (each with bounded peer concurrency) instead of firing 4*N
+                // simultaneous HealControl RPCs per node.
+                let fence_probe = cross_pool_fence_probe.await;
+                let result = remote_version_state_probe.await;
+                let recovery_export_result = recovery_export_probe.await;
+                let transition_transaction_compaction_result = transition_transaction_compaction_probe.await;
+                (result, fence_probe, recovery_export_result, transition_transaction_compaction_result)
+            } else {
+                tokio::join!(
+                    remote_version_state_probe,
+                    cross_pool_fence_probe,
+                    recovery_export_probe,
+                    transition_transaction_compaction_probe
+                )
+            };
             let (fence_result, journal_result, decommission_target_fence_result, reconcile_result) = match fence_probe {
                 Ok((peer_epochs, minimum_version)) => cross_pool_fence_policy_results(peer_epochs, minimum_version),
                 Err(err) => {
@@ -1745,12 +1809,55 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .proof
                     .is_none();
-            let sleep_interval = if probe_degraded {
-                Duration::from_millis(250)
+            if probe_degraded {
+                consecutive_degraded = consecutive_degraded.saturating_add(1);
             } else {
-                REMOTE_VERSION_STATE_PROBE_INTERVAL
+                consecutive_degraded = 0;
+            }
+            let sleep_interval = if probe_degraded {
+                let base = fleet_capability_degraded_retry_delay(peer_count, consecutive_degraded);
+                if large_fleet {
+                    base + large_fleet_probe_jitter(5_000)
+                } else {
+                    base
+                }
+            } else {
+                let base = fleet_capability_probe_interval(peer_count);
+                if large_fleet {
+                    base + large_fleet_probe_jitter(15_000)
+                } else {
+                    base
+                }
             };
-            let _ = timeout(sleep_interval, NOTIFICATION_SYS_PUBLISHED.notified()).await;
+            if large_fleet && probe_degraded {
+                // Honor exponential backoff while degraded on large fleets so
+                // startup readiness warmups calling `trigger_fleet_capability_probe_refresh()`
+                // cannot turn this loop into a tight 250ms O(N^2) HealControl storm,
+                // while still waking promptly if a live topology reload changes the fingerprint.
+                let min_cooldown = Duration::from_secs(2).min(sleep_interval);
+                sleep(min_cooldown).await;
+                let remaining = sleep_interval.saturating_sub(min_cooldown);
+                if !remaining.is_zero() {
+                    let deadline = tokio::time::Instant::now() + remaining;
+                    loop {
+                        if current_probe_topology().as_deref() != Some(&active_topology) {
+                            break;
+                        }
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        if timeout(deadline - now, NOTIFICATION_SYS_PUBLISHED.notified()).await.is_err() {
+                            break;
+                        }
+                        if current_probe_topology().as_deref() != Some(&active_topology) {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let _ = timeout(sleep_interval, NOTIFICATION_SYS_PUBLISHED.notified()).await;
+            }
         }
     });
 }
@@ -1836,14 +1943,18 @@ impl NotificationSys {
         if self.peer_clients.len() != self.peer_topology_hosts.len() {
             return Err(Error::other("remote version state capability fleet membership is incomplete"));
         }
-        let probes = self.peer_clients.iter().map(|client| async {
-            let client = client
-                .as_ref()
-                .ok_or_else(|| Error::other("remote version state capability peer is unreachable"))?;
-            client.probe_remote_version_state(topology_fingerprint.to_string()).await
-        });
         let mut peer_epochs = BTreeMap::new();
-        for result in join_all(probes).await {
+        let results = stream::iter(0..self.peer_clients.len())
+            .map(|idx| async move {
+                let client = self.peer_clients[idx]
+                    .as_ref()
+                    .ok_or_else(|| Error::other("remote version state capability peer is unreachable"))?;
+                client.probe_remote_version_state(topology_fingerprint.to_string()).await
+            })
+            .buffer_unordered(LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        for result in results {
             let (peer, epoch) = result?;
             insert_remote_version_state_peer(&mut peer_epochs, peer, epoch)?;
         }
@@ -1854,16 +1965,20 @@ impl NotificationSys {
         if self.peer_clients.len() != self.peer_topology_hosts.len() {
             return Err(Error::other("restore copy-back capability fleet membership is incomplete"));
         }
-        let probes = self.peer_clients.iter().map(|client| async {
-            let client = client
-                .as_ref()
-                .ok_or_else(|| Error::other("restore copy-back capability peer is unreachable"))?;
-            client
-                .probe_restore_copyback_capability(topology_fingerprint.to_string())
-                .await
-        });
         let mut peer_epochs = BTreeMap::new();
-        for result in join_all(probes).await {
+        let results = stream::iter(0..self.peer_clients.len())
+            .map(|idx| async move {
+                let client = self.peer_clients[idx]
+                    .as_ref()
+                    .ok_or_else(|| Error::other("restore copy-back capability peer is unreachable"))?;
+                client
+                    .probe_restore_copyback_capability(topology_fingerprint.to_string())
+                    .await
+            })
+            .buffer_unordered(LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        for result in results {
             let (peer, epoch) = result?;
             insert_remote_version_state_peer(&mut peer_epochs, peer, epoch)?;
         }
@@ -1880,16 +1995,20 @@ impl NotificationSys {
                 "transition transaction compaction capability fleet membership is incomplete",
             ));
         }
-        let probes = self.peer_clients.iter().map(|client| async {
-            let client = client
-                .as_ref()
-                .ok_or_else(|| Error::other("transition transaction compaction capability peer is unreachable"))?;
-            client
-                .probe_transition_transaction_compaction(topology_fingerprint.to_string())
-                .await
-        });
         let mut peer_epochs = BTreeMap::new();
-        for result in join_all(probes).await {
+        let results = stream::iter(0..self.peer_clients.len())
+            .map(|idx| async move {
+                let client = self.peer_clients[idx]
+                    .as_ref()
+                    .ok_or_else(|| Error::other("transition transaction compaction capability peer is unreachable"))?;
+                client
+                    .probe_transition_transaction_compaction(topology_fingerprint.to_string())
+                    .await
+            })
+            .buffer_unordered(LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        for result in results {
             let (peer, epoch) = result?;
             insert_remote_version_state_peer(&mut peer_epochs, peer, epoch)?;
         }
@@ -1900,15 +2019,19 @@ impl NotificationSys {
         if self.peer_clients.len() != self.peer_topology_hosts.len() {
             return Err(Error::other("cross-pool fence capability fleet membership is incomplete"));
         }
-        let probes = self.peer_clients.iter().map(|client| async {
-            let client = client
-                .as_ref()
-                .ok_or_else(|| Error::other("cross-pool fence capability peer is unreachable"))?;
-            client.probe_cross_pool_fence(topology_fingerprint.to_string()).await
-        });
         let mut peer_epochs = BTreeMap::new();
         let mut minimum_version = LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION;
-        for result in join_all(probes).await {
+        let results = stream::iter(0..self.peer_clients.len())
+            .map(|idx| async move {
+                let client = self.peer_clients[idx]
+                    .as_ref()
+                    .ok_or_else(|| Error::other("cross-pool fence capability peer is unreachable"))?;
+                client.probe_cross_pool_fence(topology_fingerprint.to_string()).await
+            })
+            .buffer_unordered(LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        for result in results {
             let (peer, version, epoch) = result?;
             if version < CROSS_POOL_FENCE_SUPPORTED_VERSION {
                 return Err(Error::other("cross-pool fence capability version is unsupported"));
@@ -1928,13 +2051,18 @@ impl NotificationSys {
             return Err(Error::other("MRF lifecycle reader fleet membership is incomplete"));
         }
         let local_member = runtime_sources::local_node_name().await;
-        let probes = self.peer_clients.iter().map(|client| async {
-            let client = client
-                .as_ref()
-                .ok_or_else(|| Error::other("MRF lifecycle reader peer is unreachable"))?;
-            client.probe_mrf_lifecycle_reader(topology_fingerprint.to_string()).await
-        });
-        let readers = join_all(probes).await.into_iter().collect::<Result<Vec<_>>>()?;
+        let readers = stream::iter(0..self.peer_clients.len())
+            .map(|idx| async move {
+                let client = self.peer_clients[idx]
+                    .as_ref()
+                    .ok_or_else(|| Error::other("MRF lifecycle reader peer is unreachable"))?;
+                client.probe_mrf_lifecycle_reader(topology_fingerprint.to_string()).await
+            })
+            .buffer_unordered(LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
         mrf_lifecycle_reader_epoch_map(&self.peer_topology_hosts, local_member, local_reader_max_format, readers)
     }
 
@@ -1948,13 +2076,17 @@ impl NotificationSys {
         }
         let mut peer_epochs = BTreeMap::new();
         insert_remote_version_state_peer(&mut peer_epochs, local_member.clone(), ilm_recovery_export_local_process_epoch())?;
-        let probes = self.peer_clients.iter().map(|client| async {
-            let client = client
-                .as_ref()
-                .ok_or_else(|| Error::other("ILM recovery export capability peer is unreachable"))?;
-            client.probe_ilm_recovery_export(topology_fingerprint.to_string()).await
-        });
-        for result in join_all(probes).await {
+        let results = stream::iter(0..self.peer_clients.len())
+            .map(|idx| async move {
+                let client = self.peer_clients[idx]
+                    .as_ref()
+                    .ok_or_else(|| Error::other("ILM recovery export capability peer is unreachable"))?;
+                client.probe_ilm_recovery_export(topology_fingerprint.to_string()).await
+            })
+            .buffer_unordered(LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        for result in results {
             let (peer, epoch) = result?;
             insert_remote_version_state_peer(&mut peer_epochs, peer, epoch)?;
         }

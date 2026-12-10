@@ -800,6 +800,27 @@ impl ECStore {
         self.pools.iter().flat_map(|pool| pool.disk_set.iter().cloned()).collect()
     }
 
+    /// Select the deterministic per-pool erasure-set cohort for scanner pause-backlog
+    /// replicas. Pools with up to 4 sets replicate across every set (preserving all
+    /// existing small-cluster behavior); wide pools (> 4 sets, e.g. 64..256 sets)
+    /// bound replication to 3 spread sets (`0`, `len/2`, `len-1`) so one scanner
+    /// claim does not issue hundreds of `TailDrained` puts and >260k distributed
+    /// lock RPCs while still tolerating multi-set and cross-pool loss.
+    pub(crate) fn select_scanner_pause_backlog_pool_sets(
+        disk_set: &[Arc<crate::set_disk::SetDisks>],
+    ) -> Vec<Arc<crate::set_disk::SetDisks>> {
+        if disk_set.len() <= 4 {
+            return disk_set.to_vec();
+        }
+        let mid = disk_set.len() / 2;
+        let last = disk_set.len() - 1;
+        vec![
+            Arc::clone(&disk_set[0]),
+            Arc::clone(&disk_set[mid]),
+            Arc::clone(&disk_set[last]),
+        ]
+    }
+
     /// Erasure sets that may receive scanner pause-backlog replicas.
     ///
     /// An actively decommissioning or already decommissioned source pool is
@@ -812,7 +833,7 @@ impl ECStore {
             .iter()
             .enumerate()
             .filter(|(pool_index, _)| pool_meta.scanner_pause_backlog_pool_writable(*pool_index))
-            .flat_map(|(_, pool)| pool.disk_set.iter().cloned())
+            .flat_map(|(_, pool)| Self::select_scanner_pause_backlog_pool_sets(&pool.disk_set))
             .collect()
     }
 

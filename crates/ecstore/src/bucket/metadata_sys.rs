@@ -63,6 +63,18 @@ pub type BucketConfigPublishHook = Box<dyn Fn(&str, &str, Option<(&[u8], OffsetD
 pub static BUCKET_CONFIG_PUBLISH_HOOK: std::sync::OnceLock<BucketConfigPublishHook> = std::sync::OnceLock::new();
 
 const BUCKET_METADATA_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const BUCKET_METADATA_REFRESH_WIDE_CLUSTER_MIN_DRIVES: usize = 256;
+const BUCKET_METADATA_REFRESH_WIDE_CLUSTER_MAX_JITTER_SECS: u64 = 180;
+const BUCKET_METADATA_REFRESH_MAX_CONCURRENT_BUCKETS: usize = 32;
+
+fn bucket_metadata_refresh_wait_duration(total_drives: usize, jitter_seed: u64) -> Duration {
+    if total_drives >= BUCKET_METADATA_REFRESH_WIDE_CLUSTER_MIN_DRIVES {
+        let jitter = jitter_seed % (BUCKET_METADATA_REFRESH_WIDE_CLUSTER_MAX_JITTER_SECS + 1);
+        BUCKET_METADATA_REFRESH_INTERVAL + Duration::from_secs(jitter)
+    } else {
+        BUCKET_METADATA_REFRESH_INTERVAL
+    }
+}
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 const LOG_SUBSYSTEM_BUCKET_METADATA: &str = "bucket_metadata";
 const EVENT_BUCKET_METADATA_LOAD_FAILED: &str = "bucket_metadata_load_failed";
@@ -310,6 +322,22 @@ pub async fn reload_bucket_metadata(api: Arc<ECStore>, bucket: &str) -> Result<(
     if is_meta_bucketname(bucket) {
         return Err(Error::other("errInvalidArgument"));
     }
+    // On large clusters (>= 16 nodes), avoid an O(N^2) distributed lock + O(N*D)
+    // all-set stat_volume storm when peers that have never cached `bucket` receive
+    // a broadcast reload (e.g. CreateBucket): clear negative/validation caches so
+    // the peer lazily loads authoritative metadata on its first request for `bucket`.
+    if api.endpoints().get_nodes().len() >= 16 {
+        let sys = bucket_metadata_sys_of(&api.ctx)?;
+        let sys = sys.read().await.clone();
+        let is_cached = sys.metadata_map.read().await.contains_key(bucket);
+        if !is_cached {
+            sys.revoke_pending_bucket_creation(bucket).await;
+            sys.missing_buckets.invalidate(bucket).await;
+            sys.fabricated_metadata.write().await.remove(bucket);
+            api.ctx.bucket_validation_caches.invalidate(bucket);
+            return Ok(());
+        }
+    }
     let namespace_lock = api.new_ns_lock(bucket, bucket).await?;
     let namespace_guard = namespace_lock
         .get_read_lock(crate::set_disk::get_lock_acquire_timeout())
@@ -372,7 +400,18 @@ fn start_refresh_buckets_metadata_loop(sys: Arc<RwLock<BucketMetadataSys>>) {
 
 async fn refresh_buckets_metadata_loop(sys: Weak<RwLock<BucketMetadataSys>>, cancel_token: CancellationToken) {
     loop {
-        if !wait_refresh_interval_or_cancel(&cancel_token, BUCKET_METADATA_REFRESH_INTERVAL).await {
+        let total_drives = if let Some(strong) = sys.upgrade() {
+            strong
+                .read()
+                .await
+                .object_store_if_live()
+                .and_then(|store| store.active_topology_node_and_drive_counts().map(|(_, drives)| drives))
+                .unwrap_or(0)
+        } else {
+            break;
+        };
+        let wait_interval = bucket_metadata_refresh_wait_duration(total_drives, rand::random::<u64>());
+        if !wait_refresh_interval_or_cancel(&cancel_token, wait_interval).await {
             break;
         }
         let Some(sys) = sys.upgrade() else {
@@ -401,7 +440,7 @@ async fn refresh_buckets_metadata_once(sys: Arc<RwLock<BucketMetadataSys>>) {
     let count = runtime_sources::endpoint_erasure_set_count()
         .map(|count| count * 10)
         .unwrap_or(10)
-        .max(1);
+        .clamp(1, BUCKET_METADATA_REFRESH_MAX_CONCURRENT_BUCKETS);
     let mut failed_buckets = HashSet::new();
 
     for chunk in buckets.chunks(count) {
@@ -7975,5 +8014,19 @@ mod tests {
         }
 
         println!("AUTHORITY_SINGLEFLIGHT_OK");
+    }
+
+    #[test]
+    fn bucket_metadata_refresh_wait_duration_staggers_wide_clusters() {
+        assert_eq!(bucket_metadata_refresh_wait_duration(16, 12345), BUCKET_METADATA_REFRESH_INTERVAL);
+        assert_eq!(bucket_metadata_refresh_wait_duration(255, 12345), BUCKET_METADATA_REFRESH_INTERVAL);
+        assert_eq!(bucket_metadata_refresh_wait_duration(256, 0), BUCKET_METADATA_REFRESH_INTERVAL);
+        let staggered = bucket_metadata_refresh_wait_duration(4096, 97);
+        assert_eq!(staggered, BUCKET_METADATA_REFRESH_INTERVAL + Duration::from_secs(97));
+        let max_staggered = bucket_metadata_refresh_wait_duration(4096, BUCKET_METADATA_REFRESH_WIDE_CLUSTER_MAX_JITTER_SECS);
+        assert_eq!(
+            max_staggered,
+            BUCKET_METADATA_REFRESH_INTERVAL + Duration::from_secs(BUCKET_METADATA_REFRESH_WIDE_CLUSTER_MAX_JITTER_SECS)
+        );
     }
 }

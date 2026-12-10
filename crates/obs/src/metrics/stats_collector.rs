@@ -541,6 +541,11 @@ async fn collect_cluster_storage_snapshot(store: &ObsStore) -> Option<ClusterSto
     })
 }
 
+fn is_cluster_metrics_reporter(store: &ObsStore) -> bool {
+    let nodes = store.endpoints().get_nodes();
+    nodes.len() <= 1 || nodes.first().is_some_and(|node| node.is_local)
+}
+
 /// Share one usage projection while storage capacity and usage settle independently.
 pub(crate) async fn collect_cluster_storage_and_usage(
     publish_usage: impl FnOnce(Option<ClusterUsageObservation>),
@@ -549,6 +554,13 @@ pub(crate) async fn collect_cluster_storage_and_usage(
         publish_usage(None);
         return None;
     };
+    // Emit cluster-wide drive/erasure-set/storage metrics only from the deterministic
+    // first cluster node so N-node clusters (e.g. 256x16 = 4,096 drives) do not multiply
+    // storage_info RPCs and OTLP series cardinality by N (13.6M -> 53k series).
+    if !is_cluster_metrics_reporter(&store) {
+        publish_usage(None);
+        return None;
+    }
     let collect_usage = async {
         let mut usage = match obs_load_data_usage_from_backend(store.clone()).await {
             Ok(usage) => Some(ClusterUsageObservation::new(store.clone(), usage)),

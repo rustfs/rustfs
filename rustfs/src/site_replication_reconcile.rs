@@ -65,33 +65,67 @@ pub(crate) fn register_site_replication_retry_drainer(drain: ReconcileHook) {
 ///
 /// Later passes are no-ops once the wiring matches — the bucket pass compares the serialized
 /// targets and rule set before writing — so a healthy deployment reads and writes nothing.
-pub(crate) fn spawn_site_replication_reconcile_task(ctx: CancellationToken) {
+pub(crate) fn spawn_site_replication_reconcile_task_for_endpoints(
+    ctx: CancellationToken,
+    endpoint_pools: &crate::storage_api::cluster::EndpointServerPools,
+) {
+    let total_drives: usize = endpoint_pools.as_ref().iter().map(|p| p.endpoints.as_ref().len()).sum();
+    let is_pool0_leader = endpoint_pools
+        .as_ref()
+        .first()
+        .is_some_and(|p| p.endpoints.as_ref().first().is_some_and(|e| e.is_local));
+    if total_drives >= 256 && !is_pool0_leader {
+        // On large clusters (>=256 drives), every node running the 30s retry
+        // drainer and periodic reconciler contends on the single erasure set
+        // owning `.rustfs.sys/config/site-replication/state.json`. Gate the
+        // cluster-wide background loops to the pool-0 leader; admin API calls
+        // on any node still read and mutate state directly.
+        return;
+    }
+    let startup_delay = if total_drives >= 256 {
+        Some(Duration::from_secs(60))
+    } else {
+        None
+    };
+    spawn_site_replication_reconcile_task_with_schedule(ctx, startup_delay.is_none(), startup_delay);
+}
+
+fn spawn_site_replication_reconcile_task_with_schedule(
+    ctx: CancellationToken,
+    run_immediately: bool,
+    startup_delay: Option<Duration>,
+) {
     if RECONCILER.get().is_none() {
         warn!("site replication reconciler is not registered; periodic reconcile disabled");
         return;
     }
 
-    spawn_reconcile_loop(ctx.clone(), RECONCILE_INTERVAL, &RECONCILER, true);
+    spawn_reconcile_loop(
+        ctx.clone(),
+        RECONCILE_INTERVAL,
+        &RECONCILER,
+        if run_immediately {
+            Duration::ZERO
+        } else {
+            startup_delay.unwrap_or(RECONCILE_INTERVAL)
+        },
+    );
 
     if RETRY_DRAINER.get().is_none() {
         warn!("site replication retry drainer is not registered; periodic retry drain disabled");
         return;
     }
-    spawn_reconcile_loop(ctx, RETRY_DRAIN_INTERVAL, &RETRY_DRAINER, false);
+    spawn_reconcile_loop(ctx, RETRY_DRAIN_INTERVAL, &RETRY_DRAINER, startup_delay.unwrap_or(RETRY_DRAIN_INTERVAL));
 }
 
 fn spawn_reconcile_loop(
     ctx: CancellationToken,
     interval: Duration,
     hook: &'static OnceLock<ReconcileHook>,
-    run_immediately: bool,
+    initial_delay: Duration,
 ) {
     tokio::spawn(async move {
-        let first_tick = if run_immediately {
-            Instant::now()
-        } else {
-            Instant::now() + interval
-        };
+        let first_tick = Instant::now() + initial_delay;
         let mut ticker = tokio::time::interval_at(first_tick, interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 

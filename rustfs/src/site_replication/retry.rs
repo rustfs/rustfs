@@ -129,6 +129,10 @@ pub(crate) fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicat
 }
 
 pub(crate) async fn migrate_collapsed_retry_queue_paths() -> S3Result<()> {
+    let mut preview_queue = load_site_replication_state().await?.retry_queue;
+    if preview_queue.is_empty() || !normalize_collapsed_retry_queue_paths(&mut preview_queue) {
+        return Ok(());
+    }
     update_site_replication_state_when_changed(|state| {
         Ok(if normalize_collapsed_retry_queue_paths(&mut state.retry_queue) {
             StateCommit::Changed(())

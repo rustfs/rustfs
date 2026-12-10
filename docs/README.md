@@ -16,6 +16,7 @@ collection:
 - [Read-only BTF declaration inspection](operations/btf-prototype-inspection.md) — bounded prototypes and scalar member layouts, explicit void handling, and independent native references.
 
 - [Internode HTTP streaming transport](operations/internode-http-transport.md) — protocol selection, pooled connection isolation, and distributed read validation.
+- [HTTP socket buffers](operations/http-socket-buffers.md) — API listener send/receive buffer settings and kernel autotuning.
 - [S3-over-RDMA on NIXL/UCX](operations/nixl-s3-over-rdma.md) — optional `nixl` feature: GET, PUT, UploadPart, and internode shard traffic over NIXL/UCX into client GPU or host memory; build, settings, wire contract, and large-PUT tuning.
 - [cuObject S3-over-RDMA](operations/cuobject-s3-over-rdma.md) — optional `cuobject` feature: GET, PUT, and UploadPart straight into client GPU/host memory via `x-amz-rdma-token` and GDS `cufile.json`; build, settings, wire contract.
 - [Erasure shard size](operations/erasure-shard-size.md) — `RUSTFS_ERASURE_SHARD_BYTES`: larger, aligned shards for new objects; rules and memory cost.

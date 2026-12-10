@@ -314,29 +314,22 @@ fn build_backend_info(
 impl ECStore {
     #[instrument(level = "debug", skip(self))]
     pub(super) async fn delete_all(&self, bucket: &str, prefix: &str) -> Result<()> {
-        let mut futures = Vec::new();
-        for sets in self.pools.iter() {
-            for set in sets.disk_set.iter() {
-                futures.push(set.delete_all(bucket, prefix));
-                // let disks = set.disks.read().await;
-                // let dd = disks.clone();
-                // for disk in dd {
-                //     if disk.is_none() {
-                //         continue;
-                //     }
-                //     // let disk = disk.as_ref().expect("operation should succeed").clone();
-                //     // futures.push(disk.delete(
-                //     //     bucket,
-                //     //     prefix,
-                //     //     DeleteOptions {
-                //     //         recursive: true,
-                //     //         immediate: false,
-                //     //     },
-                //     // ));
-                // }
-            }
-        }
-        let results = join_all(futures).await;
+        let sets: Vec<_> = self.pools.iter().flat_map(|pool| pool.disk_set.iter().cloned()).collect();
+        let results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
+            futures::stream::iter(
+                sets.into_iter()
+                    .map(|set| async move { set.delete_all(bucket, prefix).await }),
+            )
+            .buffer_unordered(limit)
+            .collect::<Vec<_>>()
+            .await
+        } else {
+            join_all(
+                sets.into_iter()
+                    .map(|set| async move { set.delete_all(bucket, prefix).await }),
+            )
+            .await
+        };
 
         let mut errs = Vec::new();
 
@@ -577,6 +570,11 @@ impl ECStore {
     }
 
     async fn get_server_pools_available_space(&self, bucket: &str, object: &str, size: i64) -> ServerPoolsAvailableSpace {
+        const WIDE_POOL_SPACE_CACHE_MIN_SETS: usize = 16;
+        let total_sets: usize = self.pools.iter().map(|pool| pool.set_count).sum();
+        let use_cache = total_sets > WIDE_POOL_SPACE_CACHE_MIN_SETS;
+        let topology_generation = self.ctx.topology_generation();
+
         let mut n_sets = vec![0; self.pools.len()];
         let mut infos = vec![Vec::new(); self.pools.len()];
         let pool_inputs = join_all(self.pools.iter().enumerate().map(|(idx, pool)| async move {
@@ -584,8 +582,24 @@ impl ECStore {
                 return (idx, 0, Vec::new());
             }
 
-            let disks = pool.get_disks_by_key(object).disk_inventory().await;
-            let disk_infos = get_disk_infos(&disks).await;
+            let set = pool.get_disks_by_key(object);
+            let set_idx = set.set_index;
+            let disk_infos = if use_cache && let Some(cached) = self.ctx.pool_space_cache.get(topology_generation, idx, set_idx) {
+                cached
+            } else {
+                let disks = set.disk_inventory().await;
+                let fetched = get_disk_infos(&disks).await;
+                let all_present_healthy = disks
+                    .iter()
+                    .zip(fetched.iter())
+                    .all(|(disk, info)| disk.is_none() || info.is_some());
+                if use_cache && !fetched.is_empty() && all_present_healthy {
+                    self.ctx
+                        .pool_space_cache
+                        .insert(topology_generation, idx, set_idx, fetched.clone());
+                }
+                fetched
+            };
             #[cfg(all(test, feature = "test-util"))]
             let disk_infos = pool_space_for_test(self.id, idx, disk_infos);
 

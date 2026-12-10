@@ -6740,6 +6740,10 @@ impl PoolMetaWriteState {
         self.elected_bootstrap_writer == Some(false)
     }
 
+    pub(crate) fn is_non_elected_bootstrap_pending_read_unavailable(&self) -> bool {
+        self.is_non_elected_bootstrap_observer() && self.identity_initialized != Some(true)
+    }
+
     pub(crate) fn identity_is_pending(&self) -> bool {
         self.identity_initialized == Some(false)
     }
@@ -18196,7 +18200,11 @@ impl ECStore {
             })
             .flat_map(|(pool_index, pool)| {
                 let writable = snapshot.scanner_pause_backlog_pool_writable(pool_index);
-                pool.disk_set.iter().map(move |set| (Arc::clone(set), writable))
+                let mut selected = ECStore::select_scanner_pause_backlog_pool_sets(&pool.disk_set);
+                if pool_index == idx && !selected.iter().any(|candidate| candidate.set_index == set.set_index) {
+                    selected.push(Arc::clone(&set));
+                }
+                selected.into_iter().map(move |set| (set, writable))
             })
             .collect();
         let mut replicas = read_scanner_pause_backlog_retirement_replicas(idx, set.set_index, sets.clone()).await?;

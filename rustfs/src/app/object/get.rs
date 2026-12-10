@@ -3879,9 +3879,13 @@ impl DefaultObjectUsecase {
         part_number: Option<usize>,
         rs: Option<&HTTPRangeSpec>,
     ) -> S3Result<ResponseChecksums> {
+        // `Range` and `partNumber` are already rejected as mutually exclusive in
+        // `validate_get_object_request`. For `GET ?partNumber=N`, `finish_get_object_read`
+        // synthesizes an `HTTPRangeSpec` solely to format `Content-Range`, so part reads
+        // must still return per-part checksums when `x-amz-checksum-mode: ENABLED`.
         if let Some(checksum_mode) = headers.get(AMZ_CHECKSUM_MODE)
             && checksum_mode.to_str().unwrap_or_default() == "ENABLED"
-            && rs.is_none()
+            && (rs.is_none() || part_number.is_some())
         {
             let (decrypted_checksums, is_multipart) = info.decrypt_checksums(part_number.unwrap_or(0), headers).map_err(|e| {
                 error!(error = %e, "GetObject checksum decryption failed");
@@ -13307,6 +13311,46 @@ mod tests {
             .await
             .expect("authorized follower succeeds independently on bypass path");
         assert_eq!(allowed_authorizer.calls(), vec![(KmsAction::DecryptAction, "finance-key".to_string())]);
+    }
+
+    #[test]
+    fn build_get_object_checksums_preserves_part_number_checksums_with_synthesized_range() {
+        let info = ObjectInfo {
+            parts: Arc::new(vec![
+                rustfs_filemeta::ObjectPartInfo {
+                    number: 1,
+                    size: 5 * 1024 * 1024,
+                    checksums: Some(HashMap::from([("CRC32".to_string(), "cGFydDE=".to_string())])),
+                    ..Default::default()
+                },
+                rustfs_filemeta::ObjectPartInfo {
+                    number: 2,
+                    size: 4096,
+                    checksums: Some(HashMap::from([("CRC32".to_string(), "cGFydDI=".to_string())])),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(AMZ_CHECKSUM_MODE, HeaderValue::from_static("ENABLED"));
+
+        let synthesized_part_range = HTTPRangeSpec {
+            is_suffix_length: false,
+            start: 5 * 1024 * 1024,
+            end: 5 * 1024 * 1024 + 4095,
+        };
+
+        // GET ?partNumber=2 with a synthesized Content-Range spec MUST still return part 2's checksum.
+        let part2 = DefaultObjectUsecase::build_get_object_checksums(&info, &headers, Some(2), Some(&synthesized_part_range))
+            .expect("partNumber=2 checksum lookup must succeed");
+        assert_eq!(part2.crc32.as_deref(), Some("cGFydDI="));
+
+        // A regular byte-range GET (part_number = None, rs = Some(..)) must still omit checksums.
+        let ranged = DefaultObjectUsecase::build_get_object_checksums(&info, &headers, None, Some(&synthesized_part_range))
+            .expect("byte-range checksum lookup must succeed");
+        assert!(ranged.crc32.is_none());
     }
 }
 

@@ -28,7 +28,7 @@ use crate::storage_api::owner::{
     ScannerPauseBacklogRetirementReplica, register_scanner_pause_backlog_retirement_planner,
 };
 use crate::{BUCKET_META_PREFIX, ECStore, EcstoreError, RUSTFS_META_BUCKET, ScannerObjectOptions, SetDisks};
-use futures::future::join_all;
+use futures::stream::{self, StreamExt as _};
 use http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -1941,16 +1941,36 @@ where
     // here would create equal-size or competing source/target commit proofs
     // that block decommission retirement (`HandoffConflict`). Defer writer
     // bootstrap until decommission hands off and retires the source replica.
-    let writable_ids = loaded.replicas.iter().map(|replica| replica.id).collect::<BTreeSet<_>>();
-    let mut retiring_sets = Vec::new();
+    let writable_pools = loaded
+        .replicas
+        .iter()
+        .map(|replica| replica.id.pool_index)
+        .collect::<BTreeSet<_>>();
+    let mut retiring_by_pool: std::collections::BTreeMap<usize, Vec<Arc<SetDisks>>> = std::collections::BTreeMap::new();
     for set in storeapi.all_set_disks() {
         let id = ScannerPauseBacklogReplicaId::from_set(&set).map_err(|err| err.to_string())?;
-        if !writable_ids.contains(&id) {
-            retiring_sets.push(set);
+        if !writable_pools.contains(&id.pool_index) {
+            retiring_by_pool.entry(id.pool_index).or_default().push(set);
+        }
+    }
+    let mut retiring_sets = Vec::new();
+    for (_, mut sets) in retiring_by_pool {
+        sets.sort_by_key(|set| set.set_index);
+        if sets.len() <= 4 {
+            retiring_sets.extend(sets);
+        } else {
+            let mid = sets.len() / 2;
+            let last = sets.len() - 1;
+            retiring_sets.push(Arc::clone(&sets[0]));
+            retiring_sets.push(Arc::clone(&sets[mid]));
+            retiring_sets.push(Arc::clone(&sets[last]));
         }
     }
     if !retiring_sets.is_empty() {
-        let retiring_replicas = join_all(retiring_sets.into_iter().map(read_scanner_pause_backlog_replica)).await;
+        let retiring_replicas = stream::iter(retiring_sets.into_iter().map(read_scanner_pause_backlog_replica))
+            .buffer_unordered(16)
+            .collect::<Vec<_>>()
+            .await;
         if retiring_replicas
             .iter()
             .any(|replica| !matches!(replica.state, ScannerPauseBacklogReplicaState::Missing))
@@ -1968,7 +1988,10 @@ where
     S: ScannerStorage,
 {
     let writable = storeapi.scanner_pause_backlog_writable_set_disks().await;
-    join_all(writable.into_iter().map(read_scanner_pause_backlog_replica)).await
+    stream::iter(writable.into_iter().map(read_scanner_pause_backlog_replica))
+        .buffer_unordered(16)
+        .collect::<Vec<_>>()
+        .await
 }
 
 async fn write_scanner_pause_backlog_record<S>(

@@ -48,7 +48,7 @@ const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 const LOG_SUBSYSTEM_TOPOLOGY_RELOAD: &str = "topology_reload";
 const EVENT_TOPOLOGY_RELOAD_STAGE: &str = "topology_reload_stage";
 const POOL_META_BOOTSTRAP_PENDING_MARKER: &str = "pool metadata bootstrap pending";
-const NON_WRITER_POOL_META_WAIT_ATTEMPTS: usize = 60;
+const NON_WRITER_POOL_META_WAIT_ATTEMPTS: usize = 440;
 const NON_WRITER_POOL_META_WAIT_INTERVAL: Duration = Duration::from_millis(500);
 const MIN_RECOMMENDED_FREE_INODES: u64 = 1_000;
 
