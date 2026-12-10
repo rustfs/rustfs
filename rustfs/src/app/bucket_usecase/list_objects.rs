@@ -364,7 +364,15 @@ fn list_objects_output(
     encoding_type: Option<gateway_dto::EncodingType>,
 ) -> S3Result<gateway_dto::ListObjectsOutput> {
     let cursor = info.next_continuation_token.as_deref().filter(|_| cursor_is_a_key);
-    let next_marker = list_objects_next_marker(&info, cursor);
+    // AWS omits NextMarker when the request has no delimiter, because clients continue from the
+    // last Key. A truncated page with no entries has no last Key, so it must keep the cursor or
+    // the client cannot resume (hidden delete-marker budget exhaustion is the common case).
+    let page_has_entries = info.objects.iter().any(|object| !object.name.is_empty()) || !info.prefixes.is_empty();
+    let next_marker = if params.delimiter.is_some() || !page_has_entries {
+        list_objects_next_marker(&info, cursor)
+    } else {
+        None
+    };
     let is_truncated = info.is_truncated;
     let (contents, common_prefixes) = page_entries(info.objects, info.prefixes, false)?;
     Ok(gateway_dto::ListObjectsOutput {
@@ -819,6 +827,40 @@ mod tests {
     }
 
     #[test]
+    fn v1_next_marker_is_absent_without_a_delimiter() {
+        let truncated = || ListObjectsV2Info {
+            is_truncated: true,
+            ..page(vec![object("a"), object("b")], &[])
+        };
+        let with_delimiter =
+            list_objects_output(truncated(), "bucket", params(None, None), None, true, None).expect("a representable page");
+        assert_eq!(with_delimiter.next_marker.as_deref(), Some("b"));
+
+        let without_delimiter =
+            parse_list_objects_v2_params(Some(String::new()), None, None, None, None).expect("valid parameters");
+        let output =
+            list_objects_output(truncated(), "bucket", without_delimiter, None, true, None).expect("a representable page");
+        assert_eq!(output.next_marker, None, "AWS omits NextMarker without a delimiter");
+
+        // A truncated page with no entries has no last Key to continue from, so the cursor must
+        // stay on the wire even without a delimiter.
+        let empty_page = ListObjectsV2Info {
+            is_truncated: true,
+            next_continuation_token: Some("scan-cursor".to_owned()),
+            ..page(vec![], &[])
+        };
+        let without_delimiter =
+            parse_list_objects_v2_params(Some(String::new()), None, None, None, None).expect("valid parameters");
+        let output =
+            list_objects_output(empty_page, "bucket", without_delimiter, None, true, None).expect("a representable page");
+        assert_eq!(
+            output.next_marker.as_deref(),
+            Some("scan-cursor"),
+            "an undelimited truncated page without entries must keep a resume token"
+        );
+    }
+
+    #[test]
     fn a_sealed_cursor_is_never_a_next_marker() {
         let info = ListObjectsV2Info {
             is_truncated: true,
@@ -1171,11 +1213,16 @@ mod tests {
                     )
                     .await
                     .expect("V1 literal cache-shaped key page should succeed");
+                let next = out
+                    .next_marker
+                    .clone()
+                    .or_else(|| out.contents.last().map(|obj| obj.key.as_str().to_owned()));
                 seen_lit.extend(out.contents.into_iter().map(|obj| obj.key.as_str().to_owned()));
                 if !out.is_truncated {
                     break;
                 }
-                lit_marker = out.next_marker;
+                // Without a delimiter AWS omits NextMarker; continue from the last Key.
+                lit_marker = next;
             }
             assert_eq!(seen_lit, lit_keys);
         });
