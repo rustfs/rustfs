@@ -379,6 +379,8 @@ pub(crate) mod prepared_publication_test_hooks {
         #[cfg(test)]
         Rollback,
         #[cfg(test)]
+        NativeCreateOpen,
+        #[cfg(test)]
         DirFsync,
         #[cfg(test)]
         CreateDirectory,
