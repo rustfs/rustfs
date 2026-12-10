@@ -277,12 +277,12 @@ static VERSION_IDENTITY_WARNED_ARNS: LazyLock<StdMutex<SourceTargetDriftTimes>> 
 /// Version purges a target refused for a reason a retry cannot change on its
 /// own. Two shapes today:
 ///
-/// - the peer denied the purge under object lock (#6850). A RustFS peer with
-///   the replicated-purge GOVERNANCE exemption
-///   (`replication_delete_may_bypass_governance`) no longer produces this for
-///   governance retention, but COMPLIANCE retention, legal hold, and targets
-///   without the exemption (older RustFS, MinIO, generic S3) still deny — and
-///   such a purge cannot succeed until the lock on the replica lapses;
+/// - the peer denied the purge under object lock (#6850). A RustFS peer lets
+///   a replicated purge through GOVERNANCE retention only when the
+///   replication credentials hold `s3:BypassGovernanceRetention`, and never
+///   through COMPLIANCE retention or legal hold; a generic S3 target applies
+///   its own rules. Such a purge cannot succeed until the lock on the
+///   replica lapses or the credentials gain the permission;
 /// - the replica cannot be identified on a target that mints its own
 ///   version ids (rustfs/backlog#2340): no ledger entry and more than one
 ///   target version carries the source ETag, so any pick could destroy a
@@ -4414,8 +4414,8 @@ async fn replicate_delete_to_target_inner<'a>(
             if object_lock_denied {
                 // Terminal for as long as the lock holds: the peer retains
                 // this version under COMPLIANCE retention or legal hold, or
-                // is a target without the replicated-purge GOVERNANCE
-                // exemption (#6850), so the sites stay diverged until the
+                // under GOVERNANCE retention the replication credentials may
+                // not bypass (#6850), so the sites stay diverged until the
                 // lock on the replica lapses. Surface it loudly instead of
                 // letting a silent failed counter and a hot heal-retry loop
                 // stand in for the divergence.
