@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt};
 use super::replication_config_store::ReplicationConfigStore;
 use super::replication_error_boundary::{Error, Result};
 use super::replication_filemeta_boundary::{
@@ -380,7 +381,6 @@ fn target_pending(delete: &DeletedObjectReplicationInfo, arn: &str) -> bool {
 }
 
 fn configured_target_arns(metadata: &BucketMetadata) -> HashSet<String> {
-    use super::replication_config_boundary::ReplicationConfigurationExt;
     metadata
         .replication_config
         .as_ref()
@@ -436,6 +436,13 @@ pub(crate) async fn admit<S: ReplicationStorage>(storage: &Arc<S>, delete: &Dele
     let (metadata, present) = load_bucket_metadata_parse_with_presence(store, &delete.bucket, true).await?;
     validate_metadata(&metadata, present, incarnation)?;
     let configured = configured_target_arns(&metadata);
+    let mut marker_purge = delete_replication_creates_marker(&delete.delete_object).then(|| ObjectOpts {
+        name: delete.delete_object.object_name.clone(),
+        version_id: version,
+        delete_marker: true,
+        op_type: ReplicationType::Delete,
+        ..Default::default()
+    });
     let mut targets = BTreeMap::new();
     for arn in delete.admitted_target_arns() {
         if !target_pending(delete, &arn) {
@@ -446,11 +453,27 @@ pub(crate) async fn admit<S: ReplicationStorage>(storage: &Arc<S>, delete: &Dele
         let Some(mut target) = stored_target(&metadata, &arn).filter(|_| configured.contains(&arn)) else {
             return Ok(false);
         };
-        if !target.adopts_source_version
-            && let Some(client) = ReplicationTargetStore::remote_target_client(&delete.bucket, &arn).await
+        if let Some(purge) = marker_purge.as_mut() {
+            purge.target_arn.clone_from(&arn);
+            // A marker-only rule relies on the legacy worker's delayed purge
+            // watcher. It does not emit an independently retryable purge.
+            if metadata
+                .replication_config
+                .as_ref()
+                .is_none_or(|config| !config.replicate(purge))
+            {
+                return Ok(false);
+            }
+        }
+        if let Some(client) = ReplicationTargetStore::remote_target_client(&delete.bucket, &arn).await
             && target.matches(&client)
         {
-            target.adopts_source_version = DeleteRetryTarget::observe(&client).adopts_source_version;
+            // Targets that allocate their own marker ID retain the ordinary
+            // creation and purge path and its recorded destination mapping.
+            if marker_purge.is_some() && client.version_identity_capability().version_addressing_unreliable() {
+                return Ok(false);
+            }
+            target.adopts_source_version |= DeleteRetryTarget::observe(&client).adopts_source_version;
         }
         targets.insert(arn, target);
     }

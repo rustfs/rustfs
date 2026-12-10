@@ -4145,6 +4145,17 @@ fn purge_target_already_clean(error: &S3ClientError) -> bool {
     matches!(error.code.as_deref(), Some("NoSuchKey" | "NoSuchVersion"))
 }
 
+async fn target_has_exact_source_version(target: &TargetClient, object: &str, version: Uuid) -> bool {
+    let version = version.to_string();
+    match head_object_for_worker(target, &target.bucket, object, Some(version.clone())).await {
+        Ok(head) => head.version_id.as_deref() == Some(version.as_str()),
+        Err(error) => {
+            matches!(classify_delete_marker_head_error(error.as_ref()), DeleteMarkerHeadOutcome::Exists)
+                && raw_header_value(error.as_ref(), "x-amz-version-id").as_deref() == Some(version.as_str())
+        }
+    }
+}
+
 fn replicate_delete_to_target(
     dobj: &DeletedObjectReplicationInfo,
     tgt_client: Arc<TargetClient>,
@@ -4222,39 +4233,31 @@ fn replicate_delete_to_target_inner<'a>(
             || target.adopts_source_version()
         {
             true
-        } else if let Some(previous_version) = previous_version {
-            let previous_version = previous_version.to_string();
-            let keeps_ids = head_object_for_worker(
-                &tgt_client,
-                &tgt_client.bucket,
-                &dobj.delete_object.object_name,
-                Some(previous_version.clone()),
-            )
-            .await
-            .is_ok_and(|head| head.version_id.as_deref() == Some(previous_version.as_str()));
+        } else {
+            let mut keeps_ids = false;
+            if is_version_purge && let Some(source_version) = dobj.delete_object.version_id.or(dobj.delete_object.delete_marker_version_id) {
+                keeps_ids = target_has_exact_source_version(&tgt_client, &dobj.delete_object.object_name, source_version).await;
+            }
+            if !keeps_ids && let Some(previous_version) = previous_version {
+                keeps_ids = target_has_exact_source_version(&tgt_client, &dobj.delete_object.object_name, previous_version).await;
+            }
             if keeps_ids {
                 tgt_client.record_version_identity_capability(VersionIdentityCapability::Adopts);
             }
             keeps_ids
-        } else {
-            false
         }
     } else {
         true
     };
 
-    if scoped.is_some()
-        && is_version_purge
-        && !allow_source_address
-        && purge_source
-            .as_ref()
-            .is_none_or(|source| !source.ledger.contains_key(&tgt_client.arn))
+    let force_version_lookup = scoped.is_some()
+        && is_version_purge && !allow_source_address
         && !dobj
             .delete_object
             .replication_state
             .as_ref()
-            .is_some_and(|state| state.target_delete_marker_version_ids.contains_key(&tgt_client.arn))
-    {
+            .is_some_and(|state| state.target_delete_marker_version_ids.contains_key(&tgt_client.arn));
+    if force_version_lookup && purge_source.is_none() {
         rinfo.version_purge_status = VersionPurgeStatusType::Failed;
         rinfo.error = Some("target version identity could not be verified for delete replay".to_string());
         return rinfo;
@@ -4287,7 +4290,11 @@ fn replicate_delete_to_target_inner<'a>(
             rinfo.version_purge_status = VersionPurgeStatusType::Failed;
             rinfo.error = Some(detail);
         };
-        match resolve_purge_replica(&tgt_client, object, source, false).await {
+        match resolve_purge_replica(&tgt_client, object, source, force_version_lookup).await {
+            PurgeReplicaResolution::SourceVersion if force_version_lookup => {
+                refuse(&mut rinfo, "unverified_version", "target version identity could not be verified for delete replay".to_string(), false);
+                return rinfo;
+            }
             PurgeReplicaResolution::SourceVersion => {}
             PurgeReplicaResolution::Resolved(assigned) => {
                 counter!(METRIC_VERSION_PURGE_REPLICA_TOTAL, "resolution" => "resolved").increment(1);
