@@ -39,9 +39,9 @@ use super::replication_resync_boundary::{
     decode_resync_file, encode_mrf_file, should_auto_resume_resync,
 };
 use super::replication_resyncer::{
-    DeleteReplicationAttempt, ReplicationAttemptDisposition, ReplicationResyncer, get_heal_replicate_object_info,
-    replicate_delete_attempt, replicate_delete_with_outcome, replicate_object, replicate_object_with_outcome,
-    update_resync_status_cas,
+    DeleteReplicationAttempt, ReplicationAttemptDisposition, ReplicationAttemptOrigin, ReplicationResyncer,
+    get_heal_replicate_object_info, replicate_delete_attempt, replicate_delete_with_outcome, replicate_object,
+    replicate_object_with_outcome, update_resync_status_cas,
 };
 use super::replication_state::ReplicationStats;
 use super::replication_storage_boundary::{
@@ -1015,7 +1015,7 @@ fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
             })
         } else {
             let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type());
-            if replicate_object_with_outcome(&roi, storage.clone(), false)
+            if replicate_object_with_outcome(&roi, storage.clone(), ReplicationAttemptOrigin::MrfReplay)
                 .await
                 .1
                 .consumes_mrf_entry()
@@ -3186,7 +3186,8 @@ fn process_replication_operation_with_retry<'a, S: ReplicationStorage>(
             ReplicationOperation::Object(obj_info) => {
                 let backlog = ReplicationBacklogGuard::for_object(stats.clone(), obj_info.as_ref());
                 let in_flight_guard = ReplicationInFlightGuard::new(in_flight.clone(), obj_info.as_ref());
-                let (_, disposition) = replicate_object_with_outcome(obj_info.as_ref(), storage, false).await;
+                let (_, disposition) =
+                    replicate_object_with_outcome(obj_info.as_ref(), storage, ReplicationAttemptOrigin::Live).await;
                 handle_object_replication_disposition(
                     disposition,
                     ObjectRetryDispositionContext {

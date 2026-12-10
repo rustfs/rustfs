@@ -2402,7 +2402,7 @@ fn resync_worker_replicate_object<'a, S: ReplicationStorage>(
 
         roi.op_type = ReplicationType::ExistingObject;
         roi.event_type = REPLICATE_EXISTING.to_string();
-        let (_, disposition) = replicate_object_with_outcome(roi, storage.clone(), true).await;
+        let (_, disposition) = replicate_object_with_outcome(roi, storage.clone(), ReplicationAttemptOrigin::ManualResync).await;
         disposition == ReplicationAttemptDisposition::LockBusy && roi.version_id.is_some_and(|id| !id.is_nil())
     })
 }
@@ -4694,9 +4694,13 @@ pub fn replicate_object<S: ReplicationStorage>(
     storage: Arc<S>,
 ) -> BoxFuture<'static, ReplicationState> {
     Box::pin(async move {
-        async move { replicate_object_with_outcome(&roi, storage, false).await.0 }
-            .boxed()
-            .await
+        async move {
+            replicate_object_with_outcome(&roi, storage, ReplicationAttemptOrigin::Live)
+                .await
+                .0
+        }
+        .boxed()
+        .await
     })
 }
 
@@ -4859,10 +4863,17 @@ fn persist_replication_state_if_current<'a, S: ReplicationStorage>(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplicationAttemptOrigin {
+    Live,
+    MrfReplay,
+    ManualResync,
+}
+
 pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
     roi: &ReplicateObjectInfo,
     storage: Arc<S>,
-    manual_resync: bool,
+    origin: ReplicationAttemptOrigin,
 ) -> BoxFuture<'_, (ReplicationState, ReplicationAttemptDisposition)> {
     Box::pin(async move {
         async move {
@@ -4946,6 +4957,7 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                 }
             };
 
+            let manual_resync = origin == ReplicationAttemptOrigin::ManualResync;
             let target_count = tgt_arns.len();
             let mut join_set = JoinSet::new();
             let mut rinfos = ReplicatedInfos {
@@ -4980,7 +4992,7 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                 let is_site_peer = tgt_client.is_site_replication_peer();
                 join_set.spawn(async move {
                     let tgt_info = if roi_clone.op_type == ReplicationType::Object {
-                        roi_clone.replicate_object(storage_clone, tgt_client).await
+                        roi_clone.replicate_object(storage_clone, tgt_client, origin).await
                     } else {
                         roi_clone.replicate_all(storage_clone, tgt_client, manual_resync).await
                     };
@@ -5292,10 +5304,11 @@ fn unavailable_object_target_info(roi: &ReplicateObjectInfo, arn: &str) -> Repli
 }
 
 trait ReplicateObjectInfoExt {
-    async fn replicate_object<S: ReplicationObjectIO>(
+    async fn replicate_object<S: ReplicationStorage>(
         &self,
         storage: Arc<S>,
         tgt_client: Arc<TargetClient>,
+        origin: ReplicationAttemptOrigin,
     ) -> ReplicatedTargetInfo;
     async fn replicate_all<S: ReplicationStorage>(
         &self,
@@ -5307,10 +5320,11 @@ trait ReplicateObjectInfoExt {
 }
 
 impl ReplicateObjectInfoExt for ReplicateObjectInfo {
-    async fn replicate_object<S: ReplicationObjectIO>(
+    async fn replicate_object<S: ReplicationStorage>(
         &self,
         storage: Arc<S>,
         tgt_client: Arc<TargetClient>,
+        origin: ReplicationAttemptOrigin,
     ) -> ReplicatedTargetInfo {
         async move {
             let bucket = self.bucket.clone();
@@ -5500,10 +5514,16 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                 }
                 Err(e) => {
                     let ledger_version_id = ledger_target_version_id(&object_info.user_defined, &tgt_client.arn);
-                    // A fresh write has no replica to find by content: an older
-                    // generation with the same bytes would be mistaken for one.
-                    // Only the ledger (a lost response of this very version) and
-                    // the AWS-style format fallback apply here.
+                    // A failed replay may have committed the PUT before losing its response.
+                    // Fresh writes and unattempted targets must avoid a content match against an older version.
+                    let content_identity: Option<&dyn SiblingLedger> = if origin == ReplicationAttemptOrigin::MrfReplay
+                        && self.version_id.is_some_and(|id| !id.is_nil())
+                        && object_info.target_replication_status(&tgt_client.arn) == ReplicationStatusType::Failed
+                    {
+                        Some(&storage)
+                    } else {
+                        None
+                    };
                     let identity = replica_identity(&object_info);
                     if let Some(fallback) = replica_head_fallback(
                         &tgt_client,
@@ -5514,7 +5534,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                             identity,
                             ledger_version_id: ledger_version_id.as_deref(),
                         },
-                        None,
+                        content_identity,
                         &e,
                     )
                     .await

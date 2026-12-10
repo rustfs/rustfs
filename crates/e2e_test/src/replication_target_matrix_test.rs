@@ -466,10 +466,13 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
         ("NO_PROXY", "127.0.0.1,localhost"),
         ("HTTP_PROXY", ""),
         ("HTTPS_PROXY", ""),
-        // The scanner heal pass is what re-drives a FAILED object.
         ("RUSTFS_SCANNER_CYCLE", "1"),
         ("RUSTFS_SCANNER_START_DELAY_SECS", "1"),
     ]);
+    if encrypted {
+        // Only MRF can reconcile the lost response in this variant.
+        env_vars.push(("RUSTFS_SCANNER_ENABLED", "false"));
+    }
     let env = OdmTestEnv::start_with(OdmEnvOptions {
         env: env_vars,
         local_kms: encrypted,
@@ -548,7 +551,7 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
         }
     }
 
-    // Shape 1: the PUT is stored, its response never arrives, heal re-drives.
+    // Shape 1: the PUT is stored, its response never arrives, and recovery re-drives.
     let heal_key = "redrive/heal.bin";
     target.inject_for_key(FakeTargetOperation::PutObject, heal_key, FakeTargetFault::DisconnectAfterResponse, 1);
     let healed = put(heal_key, 0x02, 8 * 1024).await?;
@@ -1040,9 +1043,8 @@ async fn wait_for_replication_status_and_single_version(
     target_bucket: &str,
     key: &str,
 ) -> TestResult {
-    // The lost PUT response first settles the object FAILED; only the next
-    // scanner heal pass can turn that into COMPLETED, so FAILED is transient
-    // here and the wait is for COMPLETED alone.
+    // A lost PUT response may temporarily report FAILED before recovery
+    // can prove the replica exists. Wait for COMPLETED alone.
     let converged = async {
         loop {
             let head = source_client.head_object().bucket(source_bucket).key(key).send().await?;
