@@ -6390,15 +6390,23 @@ async fn audited_replica_multi_pool_repairs_preserve_exact_version() {
 
 #[tokio::test]
 #[serial_test::serial(storage_class_env)]
-async fn multipart_listing_skips_active_rebalance_source_pool() {
+async fn multipart_listing_keeps_user_uploads_visible_during_rebalance() {
     let temp_dir = tempfile::tempdir().expect("create multipart writer-fencing store dir");
     let (_ctx, store, shutdown) =
         without_storage_class_env(build_isolated_test_store(temp_dir.path(), "writer-fencing-multipart", &[4, 4])).await;
     crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
 
     let bucket = format!("writer-fencing-multipart-{}", uuid::Uuid::new_v4());
+    let object = "shared-key.bin";
+    let created = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("fixed bucket creation time");
     store
-        .make_bucket(&bucket, &MakeBucketOptions::default())
+        .make_bucket(
+            &bucket,
+            &MakeBucketOptions {
+                created_at: Some(created),
+                ..Default::default()
+            },
+        )
         .await
         .expect("create multipart writer fencing bucket");
 
@@ -6413,35 +6421,258 @@ async fn multipart_listing_skips_active_rebalance_source_pool() {
     };
     upload_opts.add_bucket_lifecycle_lock_guard(&lifecycle_guard);
     let source_upload = store.pools[0]
-        .new_multipart_upload(&bucket, "source-only.bin", &upload_opts)
+        .new_multipart_upload(
+            &bucket,
+            object,
+            &ObjectOptions {
+                mod_time: Some(created + time::Duration::seconds(1)),
+                ..Default::default()
+            },
+        )
         .await
-        .expect("create source upload");
+        .expect("stage a legacy upload from the current bucket lifetime");
+    store.pools[0]
+        .new_multipart_upload(
+            &bucket,
+            object,
+            &ObjectOptions {
+                mod_time: Some(created - time::Duration::seconds(1)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("stage a legacy upload from a previous bucket lifetime");
     let target_upload = store.pools[1]
-        .new_multipart_upload(&bucket, "target-visible.bin", &upload_opts)
+        .new_multipart_upload(&bucket, object, &upload_opts)
         .await
         .expect("create target upload");
+    upload_opts.data_movement = true;
+    insert_str(
+        &mut upload_opts.user_defined,
+        rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD,
+        "internal copy".to_string(),
+    );
+    store.pools[1]
+        .new_multipart_upload(&bucket, object, &upload_opts)
+        .await
+        .expect("stage an internal copy in the Rebalance destination");
+    drop(lifecycle_guard);
 
     *store.rebalance_meta.write().await = Some(active_rebalance_meta_for_pool(store.pools.len(), 0));
     assert!(store.is_pool_rebalancing(0).await, "pool 0 must be marked as an active rebalance source");
 
-    let listed = store
-        .list_multipart_uploads(&bucket, "", None, None, None, 100)
+    let first = store
+        .list_multipart_uploads(&bucket, "", None, None, None, 1)
         .await
-        .expect("list multipart uploads");
-    let listed_uploads: Vec<(&str, &str)> = listed
+        .expect("first page of multipart uploads");
+    assert!(first.is_truncated);
+    assert_eq!(first.next_key_marker.as_deref(), Some(object));
+    let second = store
+        .list_multipart_uploads(&bucket, "", first.next_key_marker, first.next_upload_id_marker, None, 1)
+        .await
+        .expect("second page of multipart uploads");
+    assert!(!second.is_truncated);
+    let mut listed_uploads: Vec<&str> = first
         .uploads
         .iter()
-        .map(|upload| (upload.object.as_str(), upload.upload_id.as_str()))
+        .chain(&second.uploads)
+        .map(|upload| upload.upload_id.as_str())
         .collect();
+    listed_uploads.sort_unstable();
+    let mut expected = [source_upload.upload_id.as_str(), target_upload.upload_id.as_str()];
+    expected.sort_unstable();
+    assert_eq!(listed_uploads, expected, "list only current user uploads across both pools");
 
+    shutdown.cancel();
+}
+
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
+async fn existing_multipart_uploads_remain_readable_and_fenced_during_rebalance() {
+    use crate::storage_api_contracts::multipart::{CompletePart, MultipartAbortAuthorization, MultipartOwner, PartInfo};
+
+    struct RejectAbort;
+
+    impl MultipartAbortAuthorization for RejectAbort {
+        type Error = StorageError;
+
+        fn authorize(&self, owner: Option<&MultipartOwner>) -> Result<()> {
+            let owner = owner.expect("Abort authorization must observe the upload's actual owner");
+            Err(StorageError::InvalidUploadID(owner.bucket.clone(), owner.object.clone(), String::new()))
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("create multipart rebalance test disks");
+    let (ctx, store, shutdown) =
+        without_storage_class_env(build_isolated_test_store(temp.path(), "multipart-rebalance-existing", &[4, 4])).await;
+    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let bucket = "multipart-rebalance-existing";
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("make multipart test bucket");
+    crate::bucket::metadata_sys::update_in(
+        &ctx,
+        bucket,
+        crate::bucket::metadata::BUCKET_VERSIONING_CONFIG,
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+    )
+    .await
+    .expect("enable versioning");
+
+    let opts = ObjectOptions {
+        versioned: true,
+        ..Default::default()
+    };
+    let payload = b"multipart content staged in the rebalancing pool";
+    let mut staged = HashMap::new();
+    for key in ["aborting", "completing", "replaying"] {
+        let upload = store.pools[0]
+            .new_multipart_upload(bucket, key, &opts)
+            .await
+            .expect("create a source upload without an incarnation stamp");
+        let mut reader = PutObjReader::from_vec(payload.to_vec());
+        let part = store.pools[0]
+            .put_object_part(bucket, key, &upload.upload_id, 1, &mut reader, &opts)
+            .await
+            .expect("stage the original part");
+        staged.insert(key, (upload.upload_id, part));
+    }
+
+    let (replay_id, replay_part) = &staged["replaying"];
+    let complete_part = |part: &PartInfo| CompletePart {
+        part_num: part.part_num,
+        etag: part.etag.clone(),
+        ..Default::default()
+    };
+    let completed = Box::pin(store.clone().complete_multipart_upload(
+        bucket,
+        "replaying",
+        replay_id,
+        vec![complete_part(replay_part)],
+        &opts,
+    ))
+    .await
+    .expect("commit the replay fixture before Rebalance");
+    let replay_version = completed.version_id.expect("completion published a version");
+
+    *store.rebalance_meta.write().await = Some(active_rebalance_meta_for_pool(store.pools.len(), 0));
+    let (complete_id, original_part) = &staged["completing"];
+    let (abort_id, _) = &staged["aborting"];
+    let read = |key, id| store.list_object_parts(bucket, key, id, None, 100, &opts);
+    let parts = read("completing", complete_id)
+        .await
+        .expect("read parts on the active source");
+    assert_eq!(parts.parts.len(), 1);
+    assert_eq!(parts.parts[0].part_num, 1);
+    assert_eq!(parts.parts[0].size, original_part.size);
+    assert_eq!(parts.parts[0].etag, original_part.etag);
+    let (_, owner) = store
+        .lookup_multipart_part_binding(bucket, "completing", complete_id, &opts)
+        .await
+        .expect("observe authorized part binding on the active source");
+    assert!(owner.is_some());
     assert!(
-        !listed_uploads.contains(&("source-only.bin", source_upload.upload_id.as_str())),
-        "active source pool upload must be hidden from multipart listing"
+        store
+            .lookup_multipart_completion_binding(bucket, "completing", complete_id, &opts)
+            .await
+            .expect("observe completion binding on the active source")
+            .is_some()
     );
-    assert!(
-        listed_uploads.contains(&("target-visible.bin", target_upload.upload_id.as_str())),
-        "non-rebalancing pool upload must remain visible"
-    );
+
+    let mut replacement = PutObjReader::from_vec(b"replacement part must be rejected".to_vec());
+    assert!(matches!(
+        store
+            .put_object_part(bucket, "completing", complete_id, 1, &mut replacement, &opts)
+            .await,
+        Err(StorageError::SlowDown)
+    ));
+    assert!(matches!(
+        Box::pin(store.clone().complete_multipart_upload(
+            bucket,
+            "completing",
+            complete_id,
+            vec![complete_part(original_part)],
+            &opts
+        ))
+        .await,
+        Err(StorageError::SlowDown)
+    ));
+    assert!(matches!(
+        store.abort_multipart_upload(bucket, "aborting", abort_id, &opts).await,
+        Err(StorageError::SlowDown)
+    ));
+    let denied = ObjectOptions {
+        multipart_abort_authorization: Some(Arc::new(RejectAbort)),
+        ..opts.clone()
+    };
+    assert!(matches!(
+        store.abort_multipart_upload(bucket, "aborting", abort_id, &denied).await,
+        Err(StorageError::InvalidUploadID(..))
+    ));
+    let parts = read("completing", complete_id)
+        .await
+        .expect("rejected mutations leave the original part");
+    assert_eq!(parts.parts.len(), 1);
+    assert_eq!(parts.parts[0].etag, original_part.etag);
+    let abort_parts = read("aborting", abort_id)
+        .await
+        .expect("rejected Abort leaves the upload intact");
+    assert_eq!(abort_parts.parts.len(), 1);
+    assert_eq!(abort_parts.parts[0].etag, staged["aborting"].1.etag);
+
+    let replayed = Box::pin(store.clone().complete_multipart_upload(
+        bucket,
+        "replaying",
+        replay_id,
+        vec![complete_part(replay_part)],
+        &opts,
+    ))
+    .await
+    .expect("replay a completion that already committed on the Rebalance source");
+    assert!(replayed.multipart_completion_replayed);
+    assert_eq!(replayed.version_id, Some(replay_version));
+    let replay_versions = store
+        .inner_list_object_versions(bucket, "replaying", None, None, None, 100)
+        .await
+        .expect("list versions after completion replay");
+    assert_eq!(replay_versions.objects.len(), 1);
+
+    let target_upload = store
+        .new_multipart_upload(bucket, "aborting", &opts)
+        .await
+        .expect("new upload can use the other pool");
+    store.pools[1]
+        .get_multipart_info(bucket, "aborting", &target_upload.upload_id, &opts)
+        .await
+        .expect("new upload must use a pool that is not rebalancing");
+    store
+        .abort_multipart_upload(bucket, "aborting", &target_upload.upload_id, &opts)
+        .await
+        .expect("Abort remains available for uploads in the writable pool");
+
+    *store.rebalance_meta.write().await = None;
+    Box::pin(store.clone().complete_multipart_upload(
+        bucket,
+        "completing",
+        complete_id,
+        vec![complete_part(original_part)],
+        &opts,
+    ))
+    .await
+    .expect("complete the same upload after Rebalance ends");
+    let mut reader = store
+        .get_object_reader(bucket, "completing", None, HeaderMap::new(), &opts)
+        .await
+        .expect("read the completed object");
+    let mut body = Vec::new();
+    reader.stream.read_to_end(&mut body).await.expect("read the entire object");
+    assert_eq!(body, payload);
+    store
+        .abort_multipart_upload(bucket, "aborting", abort_id, &opts)
+        .await
+        .expect("abort the same upload after Rebalance ends");
+    assert!(matches!(read("aborting", abort_id).await, Err(StorageError::InvalidUploadID(..))));
 
     shutdown.cancel();
 }
