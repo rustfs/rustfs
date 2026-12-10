@@ -492,8 +492,7 @@ async fn replay_one(record: &DeleteRetryRecord, store: Arc<ECStore>) -> Result<b
     let mut opts = ObjectOptions::default();
     bucket.attach_to_object_options(&mut opts);
     let mut opts =
-        capture_commit_metadata_snapshot_for_options_in(&store.ctx, &record.entry.bucket, Some(record.incarnation), &opts)
-            .await?;
+        capture_commit_metadata_snapshot_for_options_in(&store.ctx, &record.entry.bucket, Some(record.incarnation), opts).await?;
     let metadata_guard = opts
         .object_lock_config_snapshot
         .as_ref()
