@@ -12990,6 +12990,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         vr.version_id
                     },
                     replication_state: vr.replication_state_internal.clone(),
+                    // A retained purge tombstone keeps the source version's
+                    // original mtime. The durable retry verifies that identity.
+                    delete_marker_mtime: goi.mod_time,
                     source_missing,
                     ..Default::default()
                 };
