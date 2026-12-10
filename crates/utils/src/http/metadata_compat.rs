@@ -420,6 +420,30 @@ pub fn get_str_ref<'a>(map: &'a HashMap<String, String>, suffix: &str) -> Option
     if map.is_empty() {
         return None;
     }
+    if map.len() <= 8 && suffix.is_ascii() {
+        let rustfs_len = RUSTFS_INTERNAL_PREFIX.len() + suffix.len();
+        let minio_len = MINIO_INTERNAL_PREFIX.len() + suffix.len();
+        let mut exact_minio = None;
+        let mut icase_fallback = None;
+        for (key, value) in map {
+            let key_len = key.len();
+            if key_len != rustfs_len && key_len != minio_len {
+                continue;
+            }
+            if key_len == rustfs_len && key.starts_with(RUSTFS_INTERNAL_PREFIX) && &key[RUSTFS_INTERNAL_PREFIX.len()..] == suffix
+            {
+                return Some(value.as_str());
+            }
+            if key_len == minio_len && key.starts_with(MINIO_INTERNAL_PREFIX) && &key[MINIO_INTERNAL_PREFIX.len()..] == suffix {
+                exact_minio = Some(value.as_str());
+                continue;
+            }
+            if icase_fallback.is_none() && matches_either_internal_key_ignore_ascii_case(key, suffix) {
+                icase_fallback = Some(value.as_str());
+            }
+        }
+        return exact_minio.or(icase_fallback);
+    }
     if let Some(v) = with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.get(k1).map(String::as_str)) {
         return Some(v);
     }
@@ -485,6 +509,11 @@ pub fn try_get_consistent_str<'a>(
 pub fn contains_key_str(map: &HashMap<String, String>, suffix: &str) -> bool {
     if map.is_empty() {
         return false;
+    }
+    if map.len() <= 8 && suffix.is_ascii() {
+        return map
+            .keys()
+            .any(|key| matches_either_internal_key_ignore_ascii_case(key, suffix));
     }
     if with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.contains_key(k1)) {
         return true;
@@ -648,6 +677,36 @@ mod tests {
         assert!(!is_internal_key("x-amz-meta-custom"));
         assert!(!is_internal_key("content-type"));
         assert!(!is_internal_key("x-rustfs-meta-custom"));
+    }
+
+    #[test]
+    fn small_and_large_map_lookup_preserves_exact_and_icase_precedence() {
+        for pad_count in [0usize, 3, 12] {
+            let mut map = HashMap::new();
+            for idx in 0..pad_count {
+                map.insert(format!("x-amz-meta-pad-{idx}"), "p".to_owned());
+            }
+            assert!(!contains_key_str(&map, SUFFIX_ACTUAL_SIZE));
+            assert_eq!(get_str_ref(&map, SUFFIX_ACTUAL_SIZE), None);
+
+            map.insert("X-Rustfs-Internal-Actual-Size".to_owned(), "icase".to_owned());
+            assert!(contains_key_str(&map, SUFFIX_ACTUAL_SIZE));
+            assert_eq!(get_str_ref(&map, SUFFIX_ACTUAL_SIZE), Some("icase"), "pad={pad_count}");
+
+            map.insert("x-minio-internal-actual-size".to_owned(), "minio-exact".to_owned());
+            assert_eq!(
+                get_str_ref(&map, SUFFIX_ACTUAL_SIZE),
+                Some("minio-exact"),
+                "exact MinIO beats mixed-case alias: pad={pad_count}"
+            );
+
+            map.insert("x-rustfs-internal-actual-size".to_owned(), "rustfs-exact".to_owned());
+            assert_eq!(
+                get_str_ref(&map, SUFFIX_ACTUAL_SIZE),
+                Some("rustfs-exact"),
+                "exact RustFS beats MinIO and mixed-case alias: pad={pad_count}"
+            );
+        }
     }
 
     #[test]

@@ -22537,6 +22537,7 @@ mod transition_commit_failure_tests {
                     parts_metadata,
                     online_disks,
                     shuffled_non_inline: None,
+                    cached_object_info: None,
                     read_quorum: 2,
                     verified_inline_body: None,
                     distributed_fence_proof: None,

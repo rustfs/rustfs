@@ -757,12 +757,16 @@ impl SetDisks {
                 Self::shuffle_disks_and_parts_metadata_by_index(&online_disks, &parts_metadata, &fi);
             (Arc::new(shuffled_files), Arc::new(shuffled_disks))
         });
+        let cached_object_info = (capability == GetObjectMetadataCacheCapability::Full
+            || capability == GetObjectMetadataCacheCapability::QuorumSelected)
+            .then(|| Arc::new((object.to_owned(), ObjectInfo::from_file_info(&fi, bucket, object, false))));
         let entry = Arc::new(GetObjectMetadataCacheEntry {
             created_at: Instant::now(),
             fi,
             parts_metadata,
             online_disks,
             shuffled_non_inline,
+            cached_object_info,
             read_quorum,
             capability,
             verified_inline_body,
@@ -5877,6 +5881,7 @@ mod metadata_cache_tests {
                     parts_metadata: vec![fi],
                     online_disks: vec![None],
                     shuffled_non_inline: None,
+                    cached_object_info: None,
                     read_quorum: 1,
                     verified_inline_body: None,
                     distributed_fence_proof: None,
@@ -6551,6 +6556,7 @@ mod metadata_cache_tests {
             fi,
             online_disks: Vec::new(),
             shuffled_non_inline: None,
+            cached_object_info: None,
             read_quorum: 0,
             capability,
             verified_inline_body: None,
@@ -7047,6 +7053,7 @@ mod metadata_cache_tests {
                     parts_metadata: vec![fi],
                     online_disks: vec![None],
                     shuffled_non_inline: None,
+                    cached_object_info: None,
                     read_quorum: 1,
                     verified_inline_body: None,
                     distributed_fence_proof: None,
@@ -7168,6 +7175,7 @@ mod metadata_cache_tests {
             parts_metadata: vec![fi],
             online_disks: Vec::new(),
             shuffled_non_inline: None,
+            cached_object_info: None,
             read_quorum: 0,
             verified_inline_body: None,
             distributed_fence_proof: None,
@@ -7480,6 +7488,7 @@ mod metadata_cache_tests {
                 fi,
                 online_disks: Vec::new(),
                 shuffled_non_inline: None,
+                cached_object_info: None,
                 read_quorum: 0,
                 verified_inline_body: None,
                 distributed_fence_proof: None,
@@ -7733,6 +7742,88 @@ mod metadata_cache_tests {
             .await
             .expect("cached inline entry");
         assert!(cached_inline.shuffled_non_inline.is_none());
+    }
+
+    #[tokio::test]
+    async fn get_object_metadata_cache_reuses_precomputed_unversioned_object_info() {
+        let set = new_metadata_cache_test_set().await;
+        let mut fi = valid_test_fileinfo("cached-object");
+        fi.version_id = None;
+        fi.metadata.insert("x-amz-meta-owner".to_string(), "team-a".to_string());
+        fi.metadata
+            .insert("content-type".to_string(), "application/octet-stream".to_string());
+
+        for capability in [
+            GetObjectMetadataCacheCapability::Full,
+            GetObjectMetadataCacheCapability::QuorumSelected,
+        ] {
+            let key_name = match capability {
+                GetObjectMetadataCacheCapability::Full => "cached-full",
+                GetObjectMetadataCacheCapability::QuorumSelected => "cached-quorum",
+                GetObjectMetadataCacheCapability::ConditionOnly => unreachable!(),
+            };
+            let mut key_fi = fi.clone();
+            key_fi.name = key_name.to_string();
+            let generation = set.get_object_metadata_cache_generation("bucket", key_name);
+            set.cache_get_object_fileinfo(
+                ("bucket", key_name),
+                generation,
+                (&key_fi, capability),
+                std::slice::from_ref(&key_fi),
+                &[],
+                0,
+            )
+            .await;
+
+            let entry = set
+                .cached_get_object_fileinfo("bucket", key_name)
+                .await
+                .expect("cached entry");
+            let (_, precomputed) = entry
+                .cached_object_info
+                .as_deref()
+                .expect("Full and QuorumSelected entries must precompute unversioned ObjectInfo");
+
+            let expected_unversioned = ObjectInfo::from_file_info(&key_fi, "bucket", key_name, false);
+            let snapshot = GetObjectFileInfo::shared(Arc::clone(&entry));
+            let hit = snapshot
+                .cached_object_info("bucket", key_name, false)
+                .expect("matching unversioned lookup hits cached_object_info");
+            assert_eq!(hit.bucket, expected_unversioned.bucket);
+            assert_eq!(hit.name, expected_unversioned.name);
+            assert_eq!(hit.version_id, expected_unversioned.version_id);
+            assert_eq!(hit.version_id, None);
+            assert_eq!(hit.user_defined, expected_unversioned.user_defined);
+            assert!(Arc::ptr_eq(&hit.parts, &precomputed.parts));
+            assert!(Arc::ptr_eq(&hit.user_defined, &precomputed.user_defined));
+
+            assert!(snapshot.cached_object_info("bucket", key_name, true).is_none());
+            assert!(snapshot.cached_object_info("other-bucket", key_name, false).is_none());
+            assert!(snapshot.cached_object_info("bucket", "other-key", false).is_none());
+
+            let versioned_info = GetObjectFileInfo::shared(Arc::clone(&entry)).into_object_info("bucket", key_name, true);
+            assert_eq!(versioned_info.version_id, Some(Uuid::nil()));
+        }
+
+        let mut cond_fi = fi;
+        cond_fi.name = "cached-condition-only".to_string();
+        let cond_gen = set.get_object_metadata_cache_generation("bucket", "cached-condition-only");
+        set.cache_get_object_fileinfo(
+            ("bucket", "cached-condition-only"),
+            cond_gen,
+            (&cond_fi, GetObjectMetadataCacheCapability::ConditionOnly),
+            std::slice::from_ref(&cond_fi),
+            &[],
+            0,
+        )
+        .await;
+        let cond_key = GetObjectMetadataCacheKey::new("bucket", "cached-condition-only", cond_gen.expect("active generation"));
+        let cond_entry = set
+            .get_object_metadata_cache
+            .get(&cond_key)
+            .await
+            .expect("ConditionOnly entry stored");
+        assert!(cond_entry.cached_object_info.is_none());
     }
 
     #[tokio::test]

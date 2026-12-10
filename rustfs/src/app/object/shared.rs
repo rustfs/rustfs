@@ -1134,13 +1134,8 @@ pub(crate) fn validate_existing_object_lock_for_write(
 }
 
 pub(super) async fn resolve_put_object_expiration(bucket: &str, obj_info: &ObjectInfo) -> Option<String> {
-    let standard = match metadata_sys::get_lifecycle_config(bucket).await {
-        Ok((config, _)) => Some(config),
-        Err(StorageError::ConfigNotFound) => None,
-        Err(_) => return None,
-    };
-    let hourly = metadata_sys::get_hourly_lifecycle_config(bucket).await.ok();
-    if standard.is_none() && hourly.as_ref().is_none_or(|config| config.rules.is_empty()) {
+    let (standard, hourly) = metadata_sys::get_expiration_lifecycle_configs(bucket).await.ok()?;
+    if standard.is_none() && hourly.is_none() {
         return None;
     }
     let mut obj_opts = lifecycle::object_opts_from_object_info(obj_info);

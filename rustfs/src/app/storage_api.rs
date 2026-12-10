@@ -980,7 +980,7 @@ pub(crate) mod bucket {
         }
 
         pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
-            HourlyLifecycleConfiguration, get_hourly_lifecycle_config,
+            HourlyLifecycleConfiguration, get_expiration_lifecycle_configs,
         };
 
         pub(crate) fn get_lifecycle_config<'a>(
@@ -1674,10 +1674,10 @@ pub(crate) mod io {
 
 pub(crate) mod options {
     #[cfg(test)]
-    pub(crate) use crate::storage::storage_api::options_consumer::VERSIONING_CONFIG_LOOKUPS;
+    pub(crate) use crate::storage::storage_api::options_consumer::{VERSIONING_CONFIG_LOOKUPS, filter_object_metadata};
     pub(crate) use crate::storage::storage_api::options_consumer::{
-        copy_dst_opts_with_replication_authorization, copy_src_opts, del_opts_with_versioning, extract_metadata,
-        extract_metadata_from_mime, extract_metadata_from_mime_with_object_name, filter_object_metadata,
+        collect_object_metadata_btree, copy_dst_opts_with_replication_authorization, copy_src_opts, del_opts_with_versioning,
+        extract_metadata, extract_metadata_from_mime, extract_metadata_from_mime_with_object_name,
         get_complete_multipart_upload_opts_with_replication_authorization, get_content_sha256_with_query, get_opts,
         has_replication_retention_update, namespace_reserved_user_metadata, normalize_content_encoding_for_storage,
         preserve_unclassified_user_metadata, put_opts_with_replication_authorization, validate_archive_content_encoding,

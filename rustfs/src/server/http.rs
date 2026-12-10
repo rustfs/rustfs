@@ -870,7 +870,7 @@ pin_project_lite::pin_project! {
     struct InFlightFuture<F> {
         #[pin]
         inner: F,
-        _guard: InFlightGuard,
+        guard: Option<InFlightGuard>,
     }
 }
 
@@ -878,7 +878,23 @@ impl<F: Future> Future for InFlightFuture<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.project().inner.poll(cx)
+        struct ReleaseUnlessPending<'a>(&'a mut Option<InFlightGuard>, bool);
+
+        impl Drop for ReleaseUnlessPending<'_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    let _ = self.0.take();
+                }
+            }
+        }
+
+        let this = self.project();
+        let mut release = ReleaseUnlessPending(this.guard, false);
+        let poll = this.inner.poll(cx);
+        if poll.is_pending() {
+            release.1 = true;
+        }
+        poll
     }
 }
 
@@ -898,7 +914,7 @@ where
         let guard = InFlightGuard::new();
         InFlightFuture {
             inner: self.inner.call(req),
-            _guard: guard,
+            guard: Some(guard),
         }
     }
 }
@@ -1956,15 +1972,13 @@ fn assemble_s3_stack(
             reserved_console.map(Either::Right),
         )
     };
-    let stack = S3StackService::new(s3)
+    Ok(S3StackService::new(s3)
         .with_native_console(NativeConsoleEdgeService::for_config(config, server_ctx))
         .with_reserved_console(reserved_console)
         .with_native_website(NativeWebsiteEdgeService::claiming(website))
         .with_native_admin(Some(native_admin))
-        .with_control_plane(Some(control_plane));
-    #[cfg(not(feature = "corpus-record"))]
-    let stack = stack.with_stateless_ready();
-    Ok(stack)
+        .with_production_ready_policy()
+        .with_control_plane(Some(control_plane)))
 }
 
 /// Gates S3 data-plane write requests (`PUT`, `POST`, `DELETE`) against the exact per-instance
@@ -11319,6 +11333,48 @@ mod tests {
         let result = futures::executor::block_on(svc.call(req));
         assert!(result.is_err(), "ErrService must return an error");
         assert_eq!(active_http_requests(), before, "gauge must net to zero on service error");
+
+        // Retaining a completed or panicked future without dropping it must still release the guard.
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        {
+            let before = active_http_requests();
+            let mut svc = InFlightLayer.layer(StatusService { status: StatusCode::OK });
+            let req = HttpRequest::builder().body(Empty::<Bytes>::new()).expect("request");
+            let mut fut = Box::pin(svc.call(req));
+            assert_eq!(active_http_requests(), before + 1, "guard must be active before poll");
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+            assert_eq!(active_http_requests(), before, "completed Ok future must release guard before drop");
+            drop(fut);
+            assert_eq!(active_http_requests(), before);
+        }
+        {
+            let before = active_http_requests();
+            let mut svc = InFlightLayer.layer(ErrService);
+            let req = HttpRequest::builder().body(Empty::<Bytes>::new()).expect("request");
+            let mut fut = Box::pin(svc.call(req));
+            assert_eq!(active_http_requests(), before + 1, "guard must be active before poll");
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+            assert_eq!(active_http_requests(), before, "completed Err future must release guard before drop");
+            drop(fut);
+            assert_eq!(active_http_requests(), before);
+        }
+        {
+            let before = active_http_requests();
+            let panic_svc = tower::service_fn(|_req: HttpRequest<Empty<Bytes>>| {
+                std::future::poll_fn(|_| -> Poll<std::result::Result<Response<Empty<Bytes>>, std::convert::Infallible>> {
+                    panic!("in-flight inner panic")
+                })
+            });
+            let mut svc = InFlightLayer.layer(panic_svc);
+            let req = HttpRequest::builder().body(Empty::<Bytes>::new()).expect("request");
+            let mut fut = Box::pin(svc.call(req));
+            assert_eq!(active_http_requests(), before + 1, "guard must be active before poll");
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(&mut cx)));
+            assert!(panicked.is_err());
+            assert_eq!(active_http_requests(), before, "unwinding poll must release guard before drop");
+            drop(fut);
+            assert_eq!(active_http_requests(), before);
+        }
     }
     #[cfg(feature = "http3")]
     #[tokio::test]
