@@ -9049,7 +9049,7 @@ impl LocalDisk {
                         Ok((disk_info, is_root_disk, physical_device_ids, healing))
                     })
                     .await
-                    .map_err(|err| std::io::Error::other(format!("disk_info cache refresh task failed: {err}")))?;
+                    .map_err(DiskError::from)?;
 
                 match probe {
                     Ok((info, is_root_disk, physical_device_ids, healing)) => Ok(DiskInfo {

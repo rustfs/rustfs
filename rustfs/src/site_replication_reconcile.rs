@@ -166,14 +166,15 @@ mod tests {
             .map(|index| Endpoint::try_from(format!("http://unavailable-peer:9000/d{index}").as_str()).expect("remote endpoint"))
             .collect::<Vec<_>>();
         assert!(endpoints.iter().all(|endpoint| !endpoint.is_local));
-        let pools = EndpointServerPools(vec![PoolEndpoints {
+        let mut pools = EndpointServerPools::default();
+        pools.0.push(PoolEndpoints {
             legacy: false,
             set_count: 16,
             drives_per_set: 16,
             endpoints: Endpoints::from(endpoints),
             cmd_line: String::new(),
             platform: "test".to_owned(),
-        }]);
+        });
         let before = CALLS.load(Ordering::SeqCst);
         let cancel = CancellationToken::new();
         spawn_site_replication_reconcile_task_for_endpoints_with_hooks(cancel.clone(), &pools, &HOOK, &HOOK);

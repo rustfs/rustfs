@@ -4761,8 +4761,10 @@ RUSTFS_REGION="us-west-2"
 
     #[test]
     fn test_pool_reload_256node_fanout_and_timeout_hierarchy() {
-        assert!(PEER_FANOUT_CONCURRENCY >= 64);
-        assert!(MAX_RELOAD_UNIQUE_HOSTS / PEER_FANOUT_CONCURRENCY <= 16);
+        const {
+            assert!(PEER_FANOUT_CONCURRENCY >= 64);
+            assert!(MAX_RELOAD_UNIQUE_HOSTS / PEER_FANOUT_CONCURRENCY <= 16);
+        }
         assert!(PEER_RPC_TIMEOUT >= Duration::from_secs(30));
         assert!(JOINING_PEER_STANDBY_WAIT >= Duration::from_secs(180));
         assert!(PEER_COMMIT_TIMEOUT > JOINING_PEER_STANDBY_WAIT);

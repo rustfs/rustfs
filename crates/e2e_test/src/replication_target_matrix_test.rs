@@ -408,7 +408,8 @@ async fn expired_retention_replication_stops_automatic_redrive_after_restart() -
         .body(ByteStream::from_static(b"plain"))
         .send()
         .await?;
-    wait_for_replication_status_and_single_version(&client, bucket, &target, target_bucket, unlocked).await?;
+    wait_for_replication_status_and_version_count(&client, bucket, &target, target_bucket, unlocked, 1).await?;
+    single_target_version(&target, target_bucket, unlocked)?;
     let heads = writes.map(|(key, _)| count(key, FakeTargetOperation::HeadObject));
     source.restart_server_preserving_data(vec![], &env).await?;
     // The restarted server has one bucket with three one-version objects. Require
@@ -473,7 +474,8 @@ async fn expired_retention_replication_stops_automatic_redrive_after_restart() -
     assert_eq!(response.status(), http::StatusCode::OK);
     assert_eq!(response.json::<String>().await?, arn);
     for (key, op) in writes {
-        wait_for_replication_status_and_single_version(&client, bucket, &replacement, replacement_bucket, key).await?;
+        wait_for_replication_status_and_version_count(&client, bucket, &replacement, replacement_bucket, key, 1).await?;
+        single_target_version(&replacement, replacement_bucket, key)?;
         assert_eq!(replacement.count_requests(op, key), 1, "{key}");
         assert_eq!(count(key, op), 2, "{key}");
     }
