@@ -86,6 +86,34 @@ pub(crate) enum TierRecoveryEntry {
     Unreadable { object: String },
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static WALK_TEST_INPUTS: std::cell::RefCell<std::collections::VecDeque<Receiver<MetaCacheEntry>>>;
+}
+
+#[cfg(test)]
+async fn walk_test_stream(
+    cancel: &CancellationToken,
+    sender: &Sender<MetaCacheEntry>,
+) -> Option<std::result::Result<ListPathRawOutcome, rustfs_filemeta::Error>> {
+    let mut input = WALK_TEST_INPUTS
+        .try_with(|inputs| inputs.borrow_mut().pop_front())
+        .ok()
+        .flatten()?;
+    loop {
+        let entry = tokio::select! {
+            _ = cancel.cancelled() => break,
+            entry = input.recv() => entry,
+        };
+        let Some(entry) = entry else { break };
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            result = sender.send(entry) => if result.is_err() { break; },
+        }
+    }
+    Some(Ok(ListPathRawOutcome::default()))
+}
+
 enum ListingMergeOutput {
     Entries(Sender<MetaCacheEntry>),
     TierRecovery {
@@ -2140,6 +2168,11 @@ impl ECStore {
             inputs.push(list_out_rx);
             let rx_clone = rx.clone();
             futures.push(async move {
+                #[cfg(test)]
+                if let Some(result) = walk_test_stream(&rx_clone, &sender).await {
+                    return result;
+                }
+
                 let mut ask_disks = get_list_quorum(&opts.ask_disks, set.set_drive_count as i32);
                 if ask_disks == -1 {
                     let new_disks = get_quorum_disks(&disks, &infos, disks.len().div_ceil(2));
@@ -3893,28 +3926,65 @@ mod test {
     }
 
     #[tokio::test]
-    async fn wide_listing_merge_yields_before_unbounded_inputs_finish() {
-        let cancel = CancellationToken::new();
-        let mut inputs = Vec::new();
+    async fn wide_metadata_walk_yields_before_all_set_producers_finish() {
+        let (_dirs, native) = single_set_store(4).await;
+        let ctx = native.ctx.clone();
+        // Storage I/O is replaced at the per-set producer boundary below; the
+        // real store scheduler must still select and merge more than 32 inputs.
+        let wide = Arc::new(ECStore {
+            id: Uuid::new_v4(),
+            disk_map: HashMap::new(),
+            pools: vec![native.pools[0].clone(); 33],
+            peer_sys: crate::cluster::rpc::S3PeerSys::new_with_instance_ctx(
+                &crate::layout::endpoints::EndpointServerPools::default(),
+                ctx.clone(),
+            ),
+            pool_meta: tokio::sync::RwLock::new(crate::core::pools::PoolMeta::default()),
+            rebalance_meta: tokio::sync::RwLock::new(None),
+            decommission_cancelers: tokio::sync::RwLock::new(Vec::new()),
+            start_gate: tokio::sync::Mutex::new(()),
+            pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
+            ctx,
+            bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
+        });
+        let mut inputs = std::collections::VecDeque::new();
         let mut producers = Vec::new();
         for index in 0..33 {
             let (tx, rx) = list_merged_entry_channel();
             tx.send(test_meta_entry(&format!("object-{index:02}")))
                 .await
                 .expect("initial stream head");
-            inputs.push(rx);
+            inputs.push_back(rx);
             producers.push(tx);
         }
-        let (tx, mut rx) = mpsc::channel(1);
-        let merge = tokio::spawn(merge_entry_channels(cancel.clone(), inputs, tx, 1));
-        let first = timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("stream must yield while every producer remains open")
-            .expect("first ordered entry");
-        assert_eq!(first.name, "object-00");
+        let cancel = CancellationToken::new();
+        let (sender, mut output) = mpsc::channel(1);
+        let walk = tokio::spawn(super::WALK_TEST_INPUTS.scope(
+            std::cell::RefCell::new(inputs),
+            wide.walk_merged_entries(
+                cancel.clone(),
+                RUSTFS_META_BUCKET,
+                "config/iam/",
+                super::WalkOptions::default(),
+                super::ListingMergeOutput::Entries(sender),
+            ),
+        ));
+        let first = timeout(Duration::from_secs(5), output.recv()).await;
         cancel.cancel();
         drop(producers);
-        merge.await.expect("merge task").expect("cancelled stream");
+        timeout(Duration::from_secs(5), walk)
+            .await
+            .expect("cancelled walk terminates")
+            .expect("walk task")
+            .expect("cancelled walk");
+        assert_eq!(
+            first
+                .expect("wide walk must stream before its producers finish")
+                .expect("first entry")
+                .name,
+            "object-00"
+        );
     }
 
     #[tokio::test]
