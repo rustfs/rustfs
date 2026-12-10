@@ -2429,8 +2429,13 @@ impl ECStore {
         Box::pin(
             async move {
                 // TODO(backlog): support cached bucket listing via opts.cached
+                // Bound wide-cluster (>32 sets) ListVolumes fanout so a single ListBuckets
+                // or background maintenance call does not fire 256*16=4,096 concurrent RPCs
+                // at once and saturate peer drive I/O slots (BUG-NEW-42).
+                let total_sets: usize = self.pools.iter().map(|pool| pool.disk_set.len()).sum();
+                let max_concurrency = Self::bucket_sets_concurrency_limit(total_sets).unwrap_or(usize::MAX);
                 Ok(self
-                    .list_bucket_from_sets(opts, usize::MAX, BucketInfoQuorum::Write, None)
+                    .list_bucket_from_sets(opts, max_concurrency, BucketInfoQuorum::Write, None)
                     .await?
                     .buckets)
             }
@@ -5646,6 +5651,10 @@ mod tests {
             SCANNER_BUCKET_LIST_SET_CONCURRENCY
         );
         assert_eq!(bucket_list_set_concurrency(100, usize::MAX), 100);
+        assert_eq!(ECStore::bucket_sets_concurrency_limit(16), None);
+        assert_eq!(ECStore::bucket_sets_concurrency_limit(32), None);
+        assert_eq!(ECStore::bucket_sets_concurrency_limit(64), Some(32));
+        assert_eq!(ECStore::bucket_sets_concurrency_limit(256), Some(16));
     }
 
     #[tokio::test]
