@@ -28,7 +28,7 @@ use std::time::Duration as StdDuration;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(crate) mod catalog_test_support {
     pub(crate) use crate::test_support::*;
     pub(crate) use rustfs_table_catalog::test_support::*;

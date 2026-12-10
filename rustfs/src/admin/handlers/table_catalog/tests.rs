@@ -19,7 +19,7 @@ use crate::table_catalog::test_support::{
     manifest_avro_bytes as test_manifest_avro_bytes, manifest_list_avro_bytes as test_manifest_list_avro_bytes,
     manifest_list_avro_entries as test_manifest_list_avro_entries,
 };
-use crate::table_catalog::{IcebergCatalogBackupExt, TableCatalogObjectBackend, TableCatalogStore};
+use crate::table_catalog::{TableCatalogObjectBackend, TableCatalogStore};
 use bytes::Bytes;
 use datafusion::arrow::array::Int32Array;
 use rustfs_iam::store::{Store as _, UserType};
