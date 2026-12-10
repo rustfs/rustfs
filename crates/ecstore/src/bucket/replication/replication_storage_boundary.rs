@@ -34,6 +34,7 @@ pub(crate) use crate::storage_api_contracts::object::{
     DeletedObject, EcstoreObjectOperations, HTTPPreconditions, ObjectIO, ObjectOperations, ObjectToDelete,
 };
 pub(crate) use crate::storage_api_contracts::range::HTTPRangeSpec;
+pub(crate) use crate::store::BucketIncarnationFenceGuard;
 pub(crate) use rustfs_replication::{DeletedObject as ReplicationDeletedObject, ObjectToDelete as ReplicationObjectToDelete};
 
 type ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>;

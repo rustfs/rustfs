@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) use rustfs_replication::{DeleteRetryRecord, DeleteRetryTarget};
+
 use super::replication_error_boundary::{Error, Result};
 use super::replication_filemeta_boundary::MrfReplicateEntry;
 
@@ -53,7 +55,7 @@ pub(crate) const MRF_META_FORMAT: u16 = rustfs_replication::mrf::MRF_META_FORMAT
 )]
 pub(crate) const MRF_META_VERSION: u16 = rustfs_replication::mrf::MRF_META_VERSION;
 
-fn map_replication_error(err: rustfs_replication::ResyncStateError) -> Error {
+pub(crate) fn map_replication_error(err: rustfs_replication::ResyncStateError) -> Error {
     match err {
         rustfs_replication::ResyncStateError::CorruptedFormat => Error::CorruptedFormat,
         // Keep the io error typed so its kind survives into StorageError::Io

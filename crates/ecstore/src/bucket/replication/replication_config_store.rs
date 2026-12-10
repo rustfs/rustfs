@@ -14,7 +14,7 @@
 
 use super::replication_error_boundary::Result;
 use super::replication_storage_boundary::{
-    HTTPPreconditions, ObjectInfo, ObjectOptions, ReplicationObjectIO, WriteCommitGuard, WriteCompletion,
+    HTTPPreconditions, ObjectInfo, ObjectOptions, ReplicationObjectIO, ReplicationStorage, WriteCommitGuard, WriteCompletion,
 };
 use crate::config::{com, storageclass};
 use std::sync::Arc;
@@ -99,6 +99,34 @@ impl ReplicationConfigStore {
             },
         )
         .await
+    }
+
+    pub(crate) async fn create_if_absent_tail_drained<S>(api: Arc<S>, file: &str, data: Vec<u8>) -> Result<()>
+    where
+        S: ReplicationObjectIO,
+    {
+        com::save_config_with_opts_quiet(
+            api,
+            file,
+            data,
+            &ObjectOptions {
+                http_preconditions: Some(HTTPPreconditions {
+                    if_none_match: Some("*".to_owned()),
+                    ..Default::default()
+                }),
+                max_parity: true,
+                write_completion: WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn delete<S>(api: Arc<S>, file: &str) -> Result<()>
+    where
+        S: ReplicationStorage,
+    {
+        com::delete_config(api, file).await
     }
 
     pub(crate) async fn save_conditional_no_lock<S>(
