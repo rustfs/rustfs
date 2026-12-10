@@ -141,8 +141,8 @@ where
     /// Marks every mounted host as having an unconditional `Poll::Ready(Ok(()))` readiness check,
     /// avoiding full-table `Arc::make_mut` detachment on per-request `Oneshot` clones.
     ///
-    /// Adding any host afterward resets this flag so callers must re-opt in only once every
-    /// mounted host satisfies [`StatelessReadyService`].
+    /// Type-changing host builders (`with_native_console`, `with_native_website`) reset this flag
+    /// so callers must re-opt in whenever `C` or `W` changes.
     #[cfg(any(test, not(feature = "corpus-record")))]
     pub(crate) fn with_stateless_ready(mut self) -> Self
     where
@@ -151,6 +151,24 @@ where
         W: StatelessReadyService,
     {
         self.stateless_ready = true;
+        self
+    }
+
+    /// Enables [`Self::with_stateless_ready`] in standard builds where `s3` is not wrapped by the
+    /// stateful corpus-recording middleware.
+    #[cfg(not(feature = "corpus-record"))]
+    pub(crate) fn with_production_ready_policy(self) -> Self
+    where
+        G: StatelessReadyService,
+        C: StatelessReadyService,
+        W: StatelessReadyService,
+    {
+        self.with_stateless_ready()
+    }
+
+    /// Keeps stateful `poll_ready` delegation when `corpus-record` wraps `s3` in `Either`.
+    #[cfg(feature = "corpus-record")]
+    pub(crate) fn with_production_ready_policy(self) -> Self {
         self
     }
 
@@ -173,11 +191,12 @@ where
     /// Attaches the reserved-console SigV4 host used when the native console is disabled on this
     /// listener (e.g. the S3 port while a dedicated console listener serves assets).
     pub(crate) fn with_reserved_console(self, reserved_console: Option<G>) -> Self {
+        let stateless_ready = self.stateless_ready;
         let mut services = self.into_services();
         services.reserved_console = reserved_console;
         Self {
             services: Arc::new(services),
-            stateless_ready: false,
+            stateless_ready,
         }
     }
 
@@ -200,21 +219,23 @@ where
 
     /// Attaches the signed admin service.
     pub(crate) fn with_native_admin(self, native_admin: Option<G>) -> Self {
+        let stateless_ready = self.stateless_ready;
         let mut services = self.into_services();
         services.native_admin = native_admin;
         Self {
             services: Arc::new(services),
-            stateless_ready: false,
+            stateless_ready,
         }
     }
 
     /// Attaches the host of every other claimed route.
     pub(crate) fn with_control_plane(self, control_plane: Option<G>) -> Self {
+        let stateless_ready = self.stateless_ready;
         let mut services = self.into_services();
         services.control_plane = control_plane;
         Self {
             services: Arc::new(services),
-            stateless_ready: false,
+            stateless_ready,
         }
     }
 }
@@ -230,59 +251,15 @@ fn bare<R: Default, E>(status: http::StatusCode) -> Answer<R, E> {
     })
 }
 
-macro_rules! dispatch_gateway_route {
-    ($self:ident, $req:ident, ($($ref_tok:tt)+), |$svc:ident, $call_req:ident| $invoke:expr) => {{
-        if let Some((claim, $svc)) = $($ref_tok)+ $self.native_website
-            && claim($req.uri(), $req.headers())
-        {
-            let $call_req = $req;
-            return $invoke;
-        }
-        let claimed = claims_route($req.method(), $req.uri(), $req.headers());
-        if claimed && ($req.headers().contains_key("x-auth-token") || $req.headers().contains_key("x-storage-token")) {
-            return bare(http::StatusCode::FORBIDDEN);
-        }
-        if claims_native_console_route($req.method(), $req.uri()) {
-            if let Some($svc) = $($ref_tok)+ $self.native_console {
-                let $call_req = $req;
-                return $invoke;
-            }
-            if let Some($svc) = $($ref_tok)+ $self.reserved_console {
-                let $call_req = $req;
-                return $invoke;
-            }
-        }
-        if let Some($svc) = $($ref_tok)+ $self.native_admin
-            && claims_native_admin_read($req.method(), $req.uri())
-        {
-            let $call_req = $req;
-            return $invoke;
-        }
-        if !claimed {
-            let $svc = $($ref_tok)+ $self.s3;
-            let $call_req = Self::attach_s3_request_extensions($req);
-            return $invoke;
-        }
-        match $($ref_tok)+ $self.control_plane {
-            Some($svc) => {
-                let $call_req = $req;
-                $invoke
-            }
-            // Only a selection assembled without its host gets here; it answers, never falls back.
-            None => bare(http::StatusCode::NOT_IMPLEMENTED),
-        }
-    }};
-}
-
 impl<G, C, W> GatewayServices<G, C, W> {
-    fn attach_s3_request_extensions<B>(mut request: Request<B>) -> Request<B> {
-        if let Some(path) = OriginalS3Path::from_uri(request.uri()) {
-            request.extensions_mut().insert(path);
+    fn attach_s3_request_extensions<B>(mut req: Request<B>) -> Request<B> {
+        if let Some(path) = OriginalS3Path::from_uri(req.uri()) {
+            req.extensions_mut().insert(path);
         }
-        if let Some(authority) = request.uri().authority().cloned() {
-            request.extensions_mut().insert(OriginalS3Authority(authority));
+        if let Some(authority) = req.uri().authority().cloned() {
+            req.extensions_mut().insert(OriginalS3Authority(authority));
         }
-        request
+        req
     }
 
     fn call<B, R, E>(&mut self, request: Request<B>) -> Answer<R, E>
@@ -295,10 +272,46 @@ impl<G, C, W> GatewayServices<G, C, W> {
         W::Future: Send + 'static,
         R: Default,
     {
-        dispatch_gateway_route!(self, request, (&mut), |svc, req| Box::pin(svc.call(req)))
+        if let Some((claim, website)) = &mut self.native_website
+            && claim(request.uri(), request.headers())
+        {
+            return Box::pin(website.call(request));
+        }
+        let claimed = claims_route(request.method(), request.uri(), request.headers());
+        if claimed && (request.headers().contains_key("x-auth-token") || request.headers().contains_key("x-storage-token")) {
+            return bare(http::StatusCode::FORBIDDEN);
+        }
+        if claims_native_console_route(request.method(), request.uri()) {
+            if let Some(console) = &mut self.native_console {
+                return Box::pin(console.call(request));
+            }
+            if let Some(reserved_console) = &mut self.reserved_console {
+                return Box::pin(reserved_console.call(request));
+            }
+        }
+        if let Some(admin) = &mut self.native_admin
+            && claims_native_admin_read(request.method(), request.uri())
+        {
+            return Box::pin(admin.call(request));
+        }
+        if !claimed {
+            let mut request = request;
+            if let Some(path) = OriginalS3Path::from_uri(request.uri()) {
+                request.extensions_mut().insert(path);
+            }
+            if let Some(authority) = request.uri().authority().cloned() {
+                request.extensions_mut().insert(OriginalS3Authority(authority));
+            }
+            return Box::pin(self.s3.call(request));
+        }
+        match &mut self.control_plane {
+            Some(control_plane) => Box::pin(control_plane.call(request)),
+            // Only a selection assembled without its host gets here; it answers, never falls back.
+            None => bare(http::StatusCode::NOT_IMPLEMENTED),
+        }
     }
 
-    fn call_cloned<B, R, E>(&self, request: Request<B>) -> Answer<R, E>
+    fn call_cloned<B, R, E>(&self, req: Request<B>) -> Answer<R, E>
     where
         G: Service<Request<B>, Response = http::Response<R>, Error = E> + Clone,
         C: Service<Request<B>, Response = http::Response<R>, Error = E> + Clone,
@@ -308,10 +321,43 @@ impl<G, C, W> GatewayServices<G, C, W> {
         W::Future: Send + 'static,
         R: Default,
     {
-        dispatch_gateway_route!(self, request, (&), |svc, req| {
-            let mut svc = svc.clone();
-            Box::pin(svc.call(req))
-        })
+        if let Some((claim, website)) = &self.native_website
+            && claim(req.uri(), req.headers())
+        {
+            let mut website = website.clone();
+            return Box::pin(website.call(req));
+        }
+        let is_claimed = claims_route(req.method(), req.uri(), req.headers());
+        if is_claimed && (req.headers().contains_key("x-auth-token") || req.headers().contains_key("x-storage-token")) {
+            return bare(http::StatusCode::FORBIDDEN);
+        }
+        if claims_native_console_route(req.method(), req.uri()) {
+            if let Some(console) = &self.native_console {
+                let mut console = console.clone();
+                return Box::pin(console.call(req));
+            }
+            if let Some(reserved_console) = &self.reserved_console {
+                let mut reserved_console = reserved_console.clone();
+                return Box::pin(reserved_console.call(req));
+            }
+        }
+        if let Some(admin) = &self.native_admin
+            && claims_native_admin_read(req.method(), req.uri())
+        {
+            let mut admin = admin.clone();
+            return Box::pin(admin.call(req));
+        }
+        if !is_claimed {
+            let mut s3 = self.s3.clone();
+            return Box::pin(s3.call(Self::attach_s3_request_extensions(req)));
+        }
+        match &self.control_plane {
+            Some(control_plane) => {
+                let mut control_plane = control_plane.clone();
+                Box::pin(control_plane.call(req))
+            }
+            None => bare(http::StatusCode::NOT_IMPLEMENTED),
+        }
     }
 }
 
@@ -942,8 +988,14 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
 
-        // Attaching another host resets stateless_ready to false until re-enabled.
-        let reset = bare_stateless.with_control_plane(Some(Named("control-plane")));
+        // Same-type host builders preserve stateless_ready, whereas type-changing
+        // `with_native_console` and `with_native_website` reset stateless_ready to false.
+        let preserved = bare_stateless
+            .with_reserved_console(Some(Named("reserved")))
+            .with_native_admin(Some(Named("admin")))
+            .with_control_plane(Some(Named("control-plane")));
+        assert!(preserved.stateless_ready);
+        let reset = preserved.with_native_console(Some(Named("console")));
         assert!(!reset.stateless_ready);
     }
 

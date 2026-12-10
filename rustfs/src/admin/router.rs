@@ -932,7 +932,7 @@ pub struct S3Router<T> {
 /// routes and every control-plane route.
 pub(crate) fn claims_route(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
     s3_extension::route_key(method, uri).is_some()
-        || is_object_lambda_request(method, uri)
+        || parse_object_lambda_request(method, uri).is_some()
         || is_control_plane_route(method, uri, headers)
 }
 

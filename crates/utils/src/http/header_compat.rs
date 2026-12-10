@@ -163,8 +163,37 @@ fn with_prefixed_key<R>(prefix: &str, suffix: &str, f: impl FnOnce(&str) -> R) -
 
 /// Get header value: tries x-rustfs-{suffix} first, then x-minio-{suffix}. Case-insensitive.
 pub fn get_header<'a>(headers: &'a HeaderMap, suffix: &str) -> Option<Cow<'a, str>> {
-    let val = with_prefixed_key(RUSTFS_PREFIX, suffix, |k| headers.get(k))
-        .or_else(|| with_prefixed_key(MINIO_PREFIX, suffix, |k| headers.get(k)));
+    if headers.is_empty() {
+        return None;
+    }
+    let val = if headers.len() <= 16 && suffix.is_ascii() {
+        let rustfs_len = RUSTFS_PREFIX.len() + suffix.len();
+        let minio_len = MINIO_PREFIX.len() + suffix.len();
+        let suffix_bytes = suffix.as_bytes();
+        let mut rustfs_val = None;
+        let mut minio_val = None;
+        for (name, value) in headers {
+            let name_bytes = name.as_str().as_bytes();
+            if name_bytes.len() == rustfs_len
+                && name_bytes.starts_with(RUSTFS_PREFIX.as_bytes())
+                && super::metadata_compat::eq_slice_ignore_ascii_case(&name_bytes[RUSTFS_PREFIX.len()..], suffix_bytes)
+            {
+                rustfs_val = Some(value);
+                break;
+            }
+            if minio_val.is_none()
+                && name_bytes.len() == minio_len
+                && name_bytes.starts_with(MINIO_PREFIX.as_bytes())
+                && super::metadata_compat::eq_slice_ignore_ascii_case(&name_bytes[MINIO_PREFIX.len()..], suffix_bytes)
+            {
+                minio_val = Some(value);
+            }
+        }
+        rustfs_val.or(minio_val)
+    } else {
+        with_prefixed_key(RUSTFS_PREFIX, suffix, |k| headers.get(k))
+            .or_else(|| with_prefixed_key(MINIO_PREFIX, suffix, |k| headers.get(k)))
+    };
     val.and_then(|v| v.to_str().ok().map(Cow::Borrowed))
 }
 
@@ -217,6 +246,51 @@ mod tests {
         let borrowed = get_header_map_ref(&headers, suffix).expect("find RustFS header");
         assert_eq!(borrowed, "rustfs");
         assert_eq!(borrowed.as_ptr(), headers[&rustfs_key(suffix)].as_ptr());
+    }
+
+    #[test]
+    fn get_header_small_and_large_maps_preserve_precedence_and_non_utf8_semantics() {
+        for pad_count in [0usize, 5, 20] {
+            let mut headers = HeaderMap::new();
+            for idx in 0..pad_count {
+                let name: http::HeaderName = format!("x-pad-{idx}").parse().expect("header name");
+                headers.insert(name, HeaderValue::from_static("pad"));
+            }
+            assert_eq!(get_header(&headers, "source-proxy-request"), None);
+
+            headers.append("x-minio-source-proxy-request", HeaderValue::from_static("minio-first"));
+            headers.append("x-minio-source-proxy-request", HeaderValue::from_static("minio-second"));
+            assert_eq!(
+                get_header(&headers, "source-proxy-request").as_deref(),
+                Some("minio-first"),
+                "pad={pad_count}"
+            );
+            assert_eq!(
+                get_header(&headers, "Source-Proxy-Request").as_deref(),
+                Some("minio-first"),
+                "mixed-case suffix must match: pad={pad_count}"
+            );
+
+            // Adding RustFS header after MinIO still wins and selects the first RustFS value.
+            headers.append("x-rustfs-source-proxy-request", HeaderValue::from_static("rustfs-first"));
+            headers.append("x-rustfs-source-proxy-request", HeaderValue::from_static("rustfs-second"));
+            assert_eq!(
+                get_header(&headers, "source-proxy-request").as_deref(),
+                Some("rustfs-first"),
+                "pad={pad_count}"
+            );
+
+            // Non-UTF-8 RustFS value must return None rather than falling back to MinIO.
+            headers.insert(
+                "x-rustfs-source-proxy-request",
+                HeaderValue::from_bytes(&[0xff]).expect("opaque header value"),
+            );
+            assert_eq!(
+                get_header(&headers, "source-proxy-request"),
+                None,
+                "non-UTF8 RustFS header must not fall through to MinIO: pad={pad_count}"
+            );
+        }
     }
 
     #[test]

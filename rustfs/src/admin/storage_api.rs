@@ -18,10 +18,6 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use rustfs_storage_api as storage_contracts;
 
-pub(crate) mod managed {
-    pub(crate) use crate::storage::storage_api::managed::{BUCKET_VECTOR_STORAGE_PREFIX, BucketHandle};
-}
-
 pub(crate) mod integrity {
     pub(crate) use crate::storage::storage_api::ecstore_integrity::{
         IntegrityError, JobRequest, control_job, create_job, get_job, inventory, readiness, resume_job,
@@ -317,10 +313,6 @@ pub(crate) mod metadata {
     pub(crate) const OBJECT_LOCK_CONFIG: &str = super::ecstore_bucket::metadata::OBJECT_LOCK_CONFIG;
 
     pub(crate) type BucketMetadata = super::ecstore_bucket::metadata::BucketMetadata;
-
-    pub(crate) fn table_catalog_path_hash(value: &str) -> String {
-        super::ecstore_bucket::metadata::table_catalog_path_hash(value)
-    }
 }
 
 pub(crate) mod durability {
@@ -1046,7 +1038,7 @@ pub(crate) mod data_usage {
 }
 
 pub(crate) mod access {
-    pub(crate) use crate::app::{authorize_owned_internal_object_request, authorize_owned_request};
+    pub(crate) use crate::app::authorize_owned_request;
     pub(crate) use crate::storage::storage_api::access_consumer::{ReqInfo, authorize_get_object};
     pub(crate) use crate::storage::storage_api::request_context_consumer::{RequestContext, spawn_traced};
 }
@@ -1143,7 +1135,6 @@ pub(crate) mod object {
     pub(crate) use crate::storage::storage_api::StorageObjectOptions;
     #[cfg(test)]
     pub(crate) use crate::storage::storage_api::StoragePutObjReader;
-    pub(crate) use crate::storage::storage_api::ecstore_object::WriteCommitGuard;
 }
 
 pub(crate) mod rebalance {

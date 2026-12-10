@@ -340,7 +340,6 @@ pub fn table_name_from_marker_path(namespace: &Namespace, object_key: &str) -> O
         .map(ToString::to_string)
 }
 
-#[cfg(test)]
 pub fn metadata_location_from_metadata_file_path(
     namespace: &Namespace,
     table: &IdentifierSegment,

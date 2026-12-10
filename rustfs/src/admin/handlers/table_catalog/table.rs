@@ -82,36 +82,6 @@ impl Operation for RestRenameTableHandler {
     }
 }
 
-// Authorization has completed before ownership moves to the mutation task. A
-// disconnected request must not strand the persisted bucket-wide rename fence.
-pub(super) fn rename_table_response<S>(
-    store: S,
-    warehouse: String,
-    source_namespace: crate::table_catalog::Namespace,
-    source_table: crate::table_catalog::IdentifierSegment,
-    destination_namespace: crate::table_catalog::Namespace,
-    destination_table: crate::table_catalog::IdentifierSegment,
-) -> BoxFuture<'static, S3Result<()>>
-where
-    S: crate::table_catalog::TableCatalogStore + Send + 'static,
-{
-    Box::pin(async move {
-        crate::admin::handlers::supervise_admin_mutation("table rename", async move {
-            store
-                .rename_table(
-                    &warehouse,
-                    &source_namespace.public_name(),
-                    source_table.as_str(),
-                    &destination_namespace.public_name(),
-                    destination_table.as_str(),
-                )
-                .await
-                .map_err(catalog_store_error)
-        })
-        .await
-    })
-}
-
 pub struct RestCreateTableHandler {}
 
 #[async_trait::async_trait]

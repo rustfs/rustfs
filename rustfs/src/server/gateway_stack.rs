@@ -408,7 +408,9 @@ impl GatewayStack {
         let http1 = request.version() < http::Version::HTTP_2;
         let is_head = request.method() == http::Method::HEAD;
         let service = match self.object_lambda_fallback.as_ref() {
-            Some(fallback) if crate::admin::router::is_object_lambda_request(request.method(), request.uri()) => fallback.clone(),
+            Some(fallback) if crate::admin::router::object_lambda_target(request.method(), request.uri()).is_some() => {
+                fallback.clone()
+            }
             _ => self.service.clone(),
         };
         async move {

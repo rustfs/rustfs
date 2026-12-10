@@ -663,7 +663,7 @@ pub fn commit_log_matches_prepared(log: &CommitLogEntry, prepared: &PreparedCata
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct CatalogCommitFields {
+pub struct CatalogCommitFields {
     pub table_bucket: String,
     pub namespace: String,
     pub table: String,
@@ -676,7 +676,7 @@ pub(crate) struct CatalogCommitFields {
     pub writer: Option<String>,
 }
 impl CatalogCommitFields {
-    pub(crate) fn from_prepared(prepared: &PreparedCatalogCommit) -> Self {
+    pub fn from_prepared(prepared: &PreparedCatalogCommit) -> Self {
         Self {
             table_bucket: prepared.resource_identity().storage_bucket_id().to_string(),
             namespace: prepared.namespace().public_name(),
@@ -801,7 +801,7 @@ pub(crate) fn vector_committed_history_versions(
 }
 
 #[async_trait::async_trait]
-pub(crate) trait CatalogCommitPreparation: Send + Sync {
+pub trait CatalogCommitPreparation: Send + Sync {
     async fn prepare(
         &self,
         current: &TableEntry,
@@ -809,7 +809,7 @@ pub(crate) trait CatalogCommitPreparation: Send + Sync {
     ) -> TableCatalogStoreResult<PreparedCatalogCommit>;
 }
 
-pub(crate) enum CatalogCommitInput<'a> {
+pub enum CatalogCommitInput<'a> {
     Prepared(Box<PreparedCatalogCommit>),
     Pending {
         fields: Box<CatalogCommitFields>,

@@ -274,7 +274,7 @@
     {
       "invariant": "catalog-borrowed-publication",
       "suite": "rustfs",
-      "name": "admin::handlers::table_catalog::tests::commit_backend_borrowed_put_preserves_owner_authorization_and_precondition"
+      "name": "app::table_usecase::tests::commit_backend_borrowed_put_preserves_owner_authorization_and_precondition"
     },
     {
       "invariant": "directory-marker-quorum",

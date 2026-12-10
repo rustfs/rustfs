@@ -169,6 +169,7 @@ run_layer_model_self_tests() {
   assert_source_layer 'interface' rustfs/src/protocols/client.rs
   assert_source_layer 'interface' rustfs/src/protocols/client/owned.rs
   assert_source_layer 'interface' rustfs/src/vector/protocol/gateway_error_bridge.rs
+  assert_source_layer 'infra' rustfs/src/vector/protocol/mod.rs
   assert_source_layer 'infra' rustfs/src/vector/protocol/gateway.rs
   assert_source_layer 'infra' rustfs/src/vector/protocol/dto.rs
   assert_source_layer 'infra' rustfs/src/vector/engine.rs
@@ -207,6 +208,7 @@ run_layer_model_self_tests() {
   assert_dedicated_test_file 'yes' rustfs/src/vector/lance/golden_corpus_tests.rs
   assert_dedicated_test_file 'yes' rustfs/src/vector/lance/schema_index_tests.rs
   assert_dedicated_test_file 'yes' rustfs/src/vector/pagination/tests.rs
+  assert_dedicated_test_file 'yes' rustfs/src/vector/protocol_access_tests.rs
   assert_dedicated_test_file 'no' rustfs/src/app/lifecycle_transition_api_test_support.rs
   assert_dedicated_test_file 'no' rustfs/src/app/lifecycle_transition_api.rs
   assert_dedicated_test_file 'no' rustfs/src/app/bucket_usecase/cors.rs
