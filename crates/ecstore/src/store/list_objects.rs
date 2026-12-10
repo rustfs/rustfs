@@ -1275,6 +1275,23 @@ impl ListPathOptions {
 }
 
 impl ECStore {
+    /// Whether `marker` is a listing scan cursor minted for exactly this request scope.
+    ///
+    /// A ListObjects V1 client may resume from any literal key, including one whose name ends in
+    /// the internal scan-cursor tag. Only a marker that parses and validates as a cursor for this
+    /// bucket, prefix and delimiter may bypass the literal `StartAfter` escaping; every other
+    /// scan-shaped marker is a literal key and the page must resume after it verbatim.
+    pub fn marker_resumes_scan(bucket: &str, prefix: &str, delimiter: Option<&str>, marker: &str) -> bool {
+        let mut opts = ListPathOptions {
+            bucket: bucket.to_owned(),
+            prefix: prefix.to_owned(),
+            separator: delimiter.filter(|value| !value.is_empty()).map(str::to_owned),
+            marker: Some(marker.to_owned()),
+            ..Default::default()
+        };
+        opts.parse_object_marker().is_ok() && opts.scan_marker
+    }
+
     async fn list_unversioned_authoritative_page(
         self: Arc<Self>,
         bucket: &str,
@@ -3615,6 +3632,9 @@ mod protected_migration_tests;
 #[cfg(test)]
 mod test {
     use super::{
+        ECStore, ListingScanContinuation, encode_listing_scan_marker, escape_list_marker, merge_entry_channels_with_cuts,
+    };
+    use super::{
         ENV_API_LIST_OBJECTS_QUORUM, GatherResultsState, ListPathOptions, ListSourceMode, MAX_OBJECT_LIST, RUSTFS_META_BUCKET,
         VersionMarker, gather_results, list_merged_entry_channel, list_metadata_resolution_params, list_objects_paginate,
         list_objects_quorum_from_env, max_keys_plus_one, merge_entry_channels, normalize_list_quorum,
@@ -3622,7 +3642,6 @@ mod test {
         reset_scanner_namespace_mutation_generation_for_test, scanner_namespace_mutation_generation, send_or_cancel,
         version_marker_for_entries, walk_result_from_set_errors,
     };
-    use super::{ListingScanContinuation, encode_listing_scan_marker, escape_list_marker, merge_entry_channels_with_cuts};
     use crate::bucket::replication::ReplicationState;
     use crate::cache_value::metacache_set::ListPathRawOutcome;
     use crate::cache_value::metacache_set::{ListPathRawOptions, list_path_raw_with_outcome};
@@ -6479,6 +6498,29 @@ mod test {
         assert_eq!(literal.marker, Some(marker));
         assert!(!literal.scan_marker);
         assert!(literal.pending_prefix.is_none());
+    }
+
+    #[test]
+    fn marker_resumes_scan_requires_a_cursor_bound_to_the_request() {
+        let opts = ListPathOptions {
+            bucket: "bucket".to_owned(),
+            prefix: "allowed/".to_owned(),
+            separator: Some("/".to_owned()),
+            ..Default::default()
+        };
+        let cursor = encode_listing_scan_marker(&opts, "allowed/pending/099", &[], &[]).expect("cursor");
+        assert!(ECStore::marker_resumes_scan("bucket", "allowed/", Some("/"), &cursor));
+        assert!(!ECStore::marker_resumes_scan("other", "allowed/", Some("/"), &cursor));
+        assert!(!ECStore::marker_resumes_scan("bucket", "outside/", Some("/"), &cursor));
+        assert!(!ECStore::marker_resumes_scan("bucket", "allowed/", None, &cursor));
+        assert!(!ECStore::marker_resumes_scan("bucket", "allowed/", Some("-"), &cursor));
+        assert!(!ECStore::marker_resumes_scan(
+            "bucket",
+            "allowed/",
+            Some("/"),
+            "allowed/lit[rustfs_cache:v2,scan:1,payload:literal]"
+        ));
+        assert!(!ECStore::marker_resumes_scan("bucket", "allowed/", Some("/"), "allowed/plain"));
     }
 
     #[test]
