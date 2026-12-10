@@ -4138,7 +4138,9 @@ fn scoped_version_purge_source(
     history: &[ObjectInfo],
     decision: &ReplicateDecision,
 ) -> Option<VersionPurgeSource> {
-    if !is_version_delete_replication(&delete.delete_object) || source.delete_marker {
+    // Pending data purges project as deleted for visibility, while their
+    // version history still holds the payload geometry and replica ledger.
+    if !is_version_delete_replication(&delete.delete_object) || source.data_blocks == 0 {
         return None;
     }
     let (ledger, corrupt) = replication_target_versions(&source.user_defined);
@@ -6895,6 +6897,44 @@ fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
 mod tests {
     use super::super::replication_filemeta_boundary::ReplicateTargetDecision;
     use super::super::replication_object_decision_boundary::ReplicationMultipartPlanError;
+
+    #[test]
+    fn guarded_data_purge_preserves_ledger_for_hidden_payload_versions() {
+        let version = Uuid::from_u128(1);
+        let arn = "arn:rustfs:replication:target";
+        let mut metadata = HashMap::new();
+        insert_str(
+            &mut metadata,
+            &format!("{SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX}{arn}"),
+            "assigned-version".to_owned(),
+        );
+        let delete = DeletedObjectReplicationInfo {
+            delete_object: super::super::replication_storage_boundary::ReplicationDeletedObject {
+                version_id: Some(version),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let source = ObjectInfo {
+            version_id: Some(version),
+            delete_marker: true,
+            data_blocks: 1,
+            etag: Some("source-etag".to_owned()),
+            user_defined: Arc::new(metadata),
+            ..Default::default()
+        };
+        let decision = replicate_decision_for_admitted_targets(&[arn.to_owned()]);
+        let purge_source = scoped_version_purge_source(&delete, &source, &[], &decision)
+            .expect("hidden payload keeps its exact replica identity");
+        assert_eq!(purge_source.ledger[arn], "assigned-version");
+        assert_eq!(purge_source.etag.as_deref(), Some("source-etag"));
+
+        let marker = ObjectInfo {
+            data_blocks: 0,
+            ..source
+        };
+        assert!(scoped_version_purge_source(&delete, &marker, &[], &decision).is_none());
+    }
 
     #[test]
     fn retention_retry_admission_requires_agreeing_aliases_for_the_exact_target() {

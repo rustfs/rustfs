@@ -16,7 +16,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
-use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt};
@@ -536,6 +535,7 @@ async fn replay_record(store: &Arc<ReplicationObjectStore>, file: &str, recovery
 #[cfg(test)]
 mod tests {
     use super::*;
+    use time::OffsetDateTime;
 
     fn record(incarnation: Uuid, version: Uuid, creates_marker: bool) -> DeleteRetryRecord {
         let delete = DeletedObjectReplicationInfo {
