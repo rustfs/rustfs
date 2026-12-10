@@ -70,12 +70,14 @@ runs:
     - name: Patch and test the pinned route collector
       shell: bash
       env:
-        CENSUS_PATCH: ${{ github.action_path }}/gateway-admin-census-bucket-engine.patch
+        CENSUS_PATCH: ${{ github.action_path }}/gateway-admin-census-host-layout.patch
       run: |
-        # Remove this compatibility patch when the Gateway Cargo pin supports bucket-engine assembly.
+        # Remove this compatibility patch when the Gateway Cargo pin recognizes the current host layout.
         git -C target/gateway-admin-census apply --index "$CENSUS_PATCH"
         python3 -B target/gateway-admin-census/scripts/test_metadata_listing_routes.py \
-          NativeMetadataTests.test_counted_listing_rechecks_authorization_before_metrics_and_answer
+          NativeMetadataTests.test_counted_listing_rechecks_authorization_before_metrics_and_answer \
+          NativeMetadataTests.test_http_services_accepts_returned_stateless_stack \
+          NativeMetadataTests.test_shared_edge_keeps_claimed_routes_out_of_s3
 
     - name: Compare registered admin routes with the gateway native inventory
       shell: bash

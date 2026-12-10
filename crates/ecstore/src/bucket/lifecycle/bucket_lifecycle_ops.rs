@@ -179,7 +179,7 @@ const TIER_FREE_VERSION_RECOVERY_MAX_IDLE_INTERVAL: StdDuration = StdDuration::f
 const TIER_FREE_VERSION_RECOVERY_JITTER_PERCENT: u64 = 10;
 const TIER_FREE_VERSION_RECOVERY_LEADER_LOCK: &str = "tier-free-version-recovery/leader.lock";
 const TIER_FREE_VERSION_RECOVERY_LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(1);
-const DATE_EXPIRY_EXISTING_OBJECTS_GRACE_SECS: i64 = 5;
+const DATE_EXPIRY_EXISTING_OBJECTS_GRACE: StdDuration = StdDuration::from_secs(5);
 const EXPIRY_WORKER_QUEUE_CAPACITY: usize = 1000;
 const DEFAULT_MANUAL_TRANSITION_JOB_RECOVERY_LIMIT: usize = 100;
 
@@ -4681,18 +4681,18 @@ fn lifecycle_rule_has_date_expiration(lc: &PersistedLifecycleConfiguration, rule
     })
 }
 
-fn should_defer_date_expiry_for_recent_config_update(lc: &PersistedLifecycleConfiguration, now: OffsetDateTime) -> bool {
-    lc.expiry_updated_at
-        .as_ref()
-        .is_some_and(|updated_at| match rustfs_lifecycle::parse_lifecycle_date(updated_at) {
-            Ok(updated_at) => {
-                now.unix_timestamp().saturating_sub(updated_at.unix_timestamp()) < DATE_EXPIRY_EXISTING_OBJECTS_GRACE_SECS
-            }
-            Err(error) => {
-                warn!(error = %error, "Deferring date expiry with an unreadable update timestamp");
-                true
-            }
-        })
+fn existing_date_expiry_grace_remaining(lc: &PersistedLifecycleConfiguration, now: OffsetDateTime) -> StdDuration {
+    let Some(updated_at) = lc.expiry_updated_at.as_deref() else {
+        return StdDuration::ZERO;
+    };
+    let elapsed = match rustfs_lifecycle::parse_lifecycle_date(updated_at) {
+        Ok(updated_at) => StdDuration::try_from(now - updated_at).unwrap_or_default(),
+        Err(error) => {
+            warn!(error = %error, "Deferring date expiry with an unreadable update timestamp");
+            StdDuration::ZERO
+        }
+    };
+    DATE_EXPIRY_EXISTING_OBJECTS_GRACE.saturating_sub(elapsed)
 }
 
 async fn apply_existing_object_expiry(
@@ -4717,14 +4717,10 @@ struct ExistingObjectExpiryContext<'a> {
     lock_config: Option<Arc<ObjectLockConfiguration>>,
     bucket_incarnation_id: Uuid,
     src: &'a LcEventSrc,
-    defer_date_expiry_once: bool,
+    date_grace_deadline: Option<tokio::time::Instant>,
 }
 
-async fn enqueue_expiry_for_existing_object_group(
-    context: &ExistingObjectExpiryContext<'_>,
-    object_infos: &[ObjectInfo],
-    date_expiry_deferred_once: &mut bool,
-) {
+async fn enqueue_expiry_for_existing_object_group(context: &mut ExistingObjectExpiryContext<'_>, object_infos: &[ObjectInfo]) {
     if object_infos.is_empty() {
         return;
     }
@@ -4788,12 +4784,12 @@ async fn enqueue_expiry_for_existing_object_group(
                 }
                 let now = OffsetDateTime::now_utc();
                 if event.due.is_some_and(|due| due.unix_timestamp() <= now.unix_timestamp()) {
-                    if context.defer_date_expiry_once
-                        && !*date_expiry_deferred_once
+                    if context.date_grace_deadline.is_some()
                         && lifecycle_rule_has_date_expiration(&context.lc, &event.rule_id)
+                        && let Some(deadline) = context.date_grace_deadline.take()
+                        && deadline > tokio::time::Instant::now()
                     {
-                        tokio::time::sleep(StdDuration::from_secs(DATE_EXPIRY_EXISTING_OBJECTS_GRACE_SECS as u64)).await;
-                        *date_expiry_deferred_once = true;
+                        tokio::time::sleep_until(deadline).await;
                     }
 
                     if event.action == IlmAction::DeleteVersionAction {
@@ -4871,8 +4867,9 @@ pub async fn enqueue_expiry_for_existing_objects(api: Arc<ECStore>, bucket: &str
     let mut marker = None;
     let mut version_marker = None;
     let src = LcEventSrc::Scanner;
-    let defer_date_expiry_once = should_defer_date_expiry_for_recent_config_update(&lc, OffsetDateTime::now_utc());
-    let expiry_context = ExistingObjectExpiryContext {
+    // Listing and evaluation count towards the grace period of this policy update.
+    let grace_remaining = existing_date_expiry_grace_remaining(&lc, OffsetDateTime::now_utc());
+    let mut expiry_context = ExistingObjectExpiryContext {
         hourly: configs.hourly,
         api: api.clone(),
         bucket,
@@ -4880,9 +4877,8 @@ pub async fn enqueue_expiry_for_existing_objects(api: Arc<ECStore>, bucket: &str
         lock_config: lock_config.clone(),
         bucket_incarnation_id: configs.bucket_incarnation_id,
         src: &src,
-        defer_date_expiry_once,
+        date_grace_deadline: (!grace_remaining.is_zero()).then(|| tokio::time::Instant::now() + grace_remaining),
     };
-    let mut date_expiry_deferred_once = false;
     let mut pending_group = Vec::new();
     let mut pending_object = None::<String>;
 
@@ -4894,7 +4890,7 @@ pub async fn enqueue_expiry_for_existing_objects(api: Arc<ECStore>, bucket: &str
 
         for object in page.objects {
             if pending_object.as_ref().is_some_and(|name| name != &object.name) {
-                enqueue_expiry_for_existing_object_group(&expiry_context, &pending_group, &mut date_expiry_deferred_once).await;
+                enqueue_expiry_for_existing_object_group(&mut expiry_context, &pending_group).await;
                 pending_group.clear();
             }
             pending_object = Some(object.name.clone());
@@ -4902,7 +4898,7 @@ pub async fn enqueue_expiry_for_existing_objects(api: Arc<ECStore>, bucket: &str
         }
 
         if !page.is_truncated {
-            enqueue_expiry_for_existing_object_group(&expiry_context, &pending_group, &mut date_expiry_deferred_once).await;
+            enqueue_expiry_for_existing_object_group(&mut expiry_context, &pending_group).await;
             return Ok(());
         }
 
@@ -6356,7 +6352,7 @@ mod tests {
     use super::lifecycle_transition_publication_guard;
     use super::metadata_boundary::get_expiry_configs;
     use super::{
-        DATE_EXPIRY_EXISTING_OBJECTS_GRACE_SECS, DEFAULT_TRANSITION_QUEUE_CAPACITY, DEFAULT_TRANSITION_WORKERS_ABSOLUTE_MAX,
+        DATE_EXPIRY_EXISTING_OBJECTS_GRACE, DEFAULT_TRANSITION_QUEUE_CAPACITY, DEFAULT_TRANSITION_WORKERS_ABSOLUTE_MAX,
         DEFAULT_TRANSITION_WORKERS_CAP, EVENT_LIFECYCLE_EVALUATION_FAILED, EVENT_LIFECYCLE_EXPIRED_DETECTED,
         EVENT_LIFECYCLE_NOT_ENQUEUED, ExpiryState, ExpiryTask, FreeVersionTask, ManualTransitionJobRecoveryOutcome,
         ManualTransitionQueueSnapshot, ManualTransitionRunOptions, ManualTransitionRunReport, StaleMultipartUploadCandidate,
@@ -6365,18 +6361,18 @@ mod tests {
         cleanup_empty_multipart_sha_dirs_on_local_disks, cleanup_stale_multipart_uploads_once_at,
         enqueue_recovered_free_version_with_state, enqueue_transition_for_existing_objects_scoped,
         enqueue_transition_with_lifecycle, enqueue_transition_with_lifecycle_report, eval_action_from_lifecycle,
-        get_lock_acquire_timeout, is_lifecycle_expiry_already_gone, jitter_tier_free_version_recovery_delay,
-        lifecycle_action_blocked_by_replication, lifecycle_delete_all_versions_replication_scan, lifecycle_deleted_object,
-        lifecycle_replication_blocks_action, lifecycle_rule_has_date_expiration, lifecycle_version_delete_target,
-        manual_transition_duration_elapsed, manual_transition_has_more_after_limit, manual_transition_recovery_progress_sink,
-        manual_transition_version_marker, manual_transition_worker_failure_reason,
-        mark_delete_opts_skip_decommissioned_on_remote_success, merge_stale_multipart_candidate,
-        persist_manual_transition_job_progress_if_owned, persist_manual_transition_page_checkpoint,
-        recover_manual_transition_job, recover_manual_transition_jobs, resolve_tier_free_version_recovery_enabled,
-        resolve_transition_queue_capacity, resolve_transition_queue_send_timeout, resolve_transition_worker_count,
-        resolve_transition_workers_absolute_max, run_tier_free_version_recovery_coordinator, run_tier_free_version_recovery_loop,
-        select_restore_s3_location, set_lifecycle_observability_observer, set_recovered_free_version_enqueue_observer,
-        should_defer_date_expiry_for_recent_config_update, transitioned_cleanup_tuple, transitioned_object_delete_opts,
+        existing_date_expiry_grace_remaining, get_lock_acquire_timeout, is_lifecycle_expiry_already_gone,
+        jitter_tier_free_version_recovery_delay, lifecycle_action_blocked_by_replication,
+        lifecycle_delete_all_versions_replication_scan, lifecycle_deleted_object, lifecycle_replication_blocks_action,
+        lifecycle_rule_has_date_expiration, lifecycle_version_delete_target, manual_transition_duration_elapsed,
+        manual_transition_has_more_after_limit, manual_transition_recovery_progress_sink, manual_transition_version_marker,
+        manual_transition_worker_failure_reason, mark_delete_opts_skip_decommissioned_on_remote_success,
+        merge_stale_multipart_candidate, persist_manual_transition_job_progress_if_owned,
+        persist_manual_transition_page_checkpoint, recover_manual_transition_job, recover_manual_transition_jobs,
+        resolve_tier_free_version_recovery_enabled, resolve_transition_queue_capacity, resolve_transition_queue_send_timeout,
+        resolve_transition_worker_count, resolve_transition_workers_absolute_max, run_tier_free_version_recovery_coordinator,
+        run_tier_free_version_recovery_loop, select_restore_s3_location, set_lifecycle_observability_observer,
+        set_recovered_free_version_enqueue_observer, transitioned_cleanup_tuple, transitioned_object_delete_opts,
         wait_for_tier_free_version_recovery,
     };
     #[cfg(feature = "test-util")]
@@ -10503,22 +10499,33 @@ mod tests {
     }
 
     #[test]
-    fn should_defer_date_expiry_for_recent_config_update_respects_grace_window() {
-        let now = OffsetDateTime::now_utc();
-        let recent = PersistedLifecycleConfiguration {
-            expiry_updated_at: Some(lifecycle::format_lifecycle_date(now - time::Duration::seconds(1)).unwrap()),
-            rules: Vec::new(),
-        };
-        let stale = PersistedLifecycleConfiguration {
-            expiry_updated_at: Some(
-                lifecycle::format_lifecycle_date(now - time::Duration::seconds(DATE_EXPIRY_EXISTING_OBJECTS_GRACE_SECS + 1))
-                    .unwrap(),
-            ),
-            rules: Vec::new(),
+    fn existing_date_expiry_grace_counts_time_since_policy_update() {
+        let now = rustfs_lifecycle::parse_lifecycle_date("2026-01-10T00:00:10Z").expect("fixed clock");
+        let config = |stamp: &str| PersistedLifecycleConfiguration {
+            expiry_updated_at: Some(stamp.to_owned()),
+            ..Default::default()
         };
 
-        assert!(should_defer_date_expiry_for_recent_config_update(&recent, now));
-        assert!(!should_defer_date_expiry_for_recent_config_update(&stale, now));
+        assert_eq!(
+            existing_date_expiry_grace_remaining(&config("2026-01-10T00:00:08.750Z"), now),
+            StdDuration::from_millis(3_750)
+        );
+        assert_eq!(
+            existing_date_expiry_grace_remaining(&config("2026-01-10T00:00:05Z"), now),
+            StdDuration::ZERO
+        );
+        assert_eq!(
+            existing_date_expiry_grace_remaining(&config("2026-01-10T00:00:12Z"), now),
+            DATE_EXPIRY_EXISTING_OBJECTS_GRACE
+        );
+        assert_eq!(
+            existing_date_expiry_grace_remaining(&PersistedLifecycleConfiguration::default(), now),
+            StdDuration::ZERO
+        );
+        assert_eq!(
+            existing_date_expiry_grace_remaining(&config("unreadable"), now),
+            DATE_EXPIRY_EXISTING_OBJECTS_GRACE
+        );
     }
 
     #[test]
