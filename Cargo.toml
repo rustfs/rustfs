@@ -23,6 +23,7 @@ members = [
     "crates/console-assets", # Isolated rust-embed console static assets
     "crates/data-usage", # Shared data usage models and algorithms
     "crates/config", # Configuration management
+    "crates/connect", # RustFS Connect agent, offline enrollment, and diagnostics
     "crates/connect-symbol-catalog", # Release-only CPU profile symbol catalog generator
     "crates/credentials", # Credential management system
     "crates/crypto", # Cryptography and security features
@@ -127,6 +128,7 @@ rustfs-common = { path = "crates/common", version = "1.1.0" }
 rustfs-console-assets = { path = "crates/console-assets", version = "1.1.0" }
 rustfs-data-usage = { path = "crates/data-usage", version = "1.1.0" }
 rustfs-config = { path = "./crates/config", version = "1.1.0" }
+rustfs-connect = { path = "crates/connect", version = "1.1.0" }
 rustfs-concurrency = { path = "./crates/concurrency", version = "1.1.0" }
 rustfs-credentials = { path = "crates/credentials", version = "1.1.0" }
 rustfs-crypto = { path = "crates/crypto", version = "1.1.0" }

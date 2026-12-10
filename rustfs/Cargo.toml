@@ -64,7 +64,7 @@ path = "tests/embedded_gateway_stack_test/main.rs"
 [features]
 internode-transport = ["rustfs-ecstore/internode-transport", "rustfs-rio/internode-transport"]
 default = ["ftps", "webdav", "gcs"]
-fips = ["rustls/fips", "tokio-rustls/fips", "rustfs-tls-runtime/fips", "rustfs-ecstore/fips", "rustfs-on-demand-migration/fips", "rustfs-protocols/fips", "rustfs-s3-client/fips", "rustfs-targets/fips", "rustfs-utils/fips", "rustfs-gateway-adapter/fips", "rustfs-gateway/fips", "rustfs-gateway-http/fips"]
+fips = ["rustls/fips", "tokio-rustls/fips", "rustfs-tls-runtime/fips", "rustfs-ecstore/fips", "rustfs-on-demand-migration/fips", "rustfs-protocols/fips", "rustfs-s3-client/fips", "rustfs-targets/fips", "rustfs-utils/fips", "rustfs-gateway-adapter/fips", "rustfs-gateway/fips", "rustfs-gateway-http/fips", "rustfs-connect/fips"]
 gcs = ["rustfs-ecstore/gcs", "rustfs-on-demand-migration/gcs"]
 metrics-gpu = ["rustfs-obs/gpu"]
 ftps = ["rustfs-protocols/ftps"]
@@ -79,9 +79,9 @@ full = ["metrics-gpu", "ftps", "swift", "webdav", "sftp", "pyroscope", "gcs"]
 corpus-record = ["dep:rustfs-gateway-corpus-recorder"]
 e2e-test-hooks = ["rustfs-ecstore/e2e-test-hooks", "rustfs-scanner/e2e-test-hooks"]
 # Shortens Connect credentials only in debug E2E builds.
-connect-e2e-short-credentials = []
+connect-e2e-short-credentials = ["rustfs-connect/connect-e2e-short-credentials"]
 # Builds the dedicated rustfs-cli-e2e target with a build-time public enrollment root.
-offline-enrollment-e2e-root = []
+offline-enrollment-e2e-root = ["rustfs-connect/offline-enrollment-e2e-root"]
 m-compatible = ["rustfs-ecstore/m-compatible", "rustfs-sse/m-compatible"]
 # Registers the node-local, non-durable `memory` bucket engine (tests and
 # benchmarks of the bucket engine framework; single-node deployments only).
@@ -92,7 +92,7 @@ bucket-engines = ["dep:rustfs-kvcache"]
 cuobject = ["dep:rustfs-cuobject", "rustfs-cuobject/server"]
 # NIXL/UCX transport for S3-over-RDMA; replaces cuobject when both are enabled.
 nixl = ["dep:rustfs-nixl", "rustfs-nixl/sys"]
-pyroscope = ["rustfs-obs/pyroscope", "dep:pyroscope", "dep:object", "dep:symbolic-demangle"]
+pyroscope = ["rustfs-obs/pyroscope", "rustfs-connect/pyroscope"]
 # Tokio runtime telemetry. Requires `--cfg tokio_unstable`; use `make build-profiling`.
 dial9 = ["rustfs-obs/dial9"]
 # Diagnostic-only Rust GlobalAlloc live-byte accounting; adds per-allocation atomic updates.
@@ -265,6 +265,7 @@ rustfs-common = { workspace = true }
 rustfs-heal-contracts = { workspace = true }
 rustfs-scanner-metrics = { workspace = true }
 rustfs-config = { workspace = true, features = ["notify", "server-config-model"] }
+rustfs-connect = { workspace = true }
 rustfs-crypto = { workspace = true }
 rustfs-credentials = { workspace = true }
 rustfs-ecstore = { workspace = true }
@@ -370,7 +371,6 @@ snap.workspace = true
 zstd.workspace = true
 
 # Cryptography and Security
-ed25519-dalek.workspace = true
 rustls = { workspace = true, default-features = false, features = ["aws-lc-rs", "logging", "tls12", "prefer-post-quantum", "std"] }
 rustls-pki-types = { workspace = true }
 rustix = { workspace = true, features = ["param", "fs", "process", "time"] }
@@ -417,7 +417,6 @@ chacha20poly1305 = { workspace = true }
 # Observability and Metrics
 metrics = { workspace = true }
 opentelemetry = { workspace = true }
-opentelemetry-proto = { workspace = true, features = ["trace"] }
 tracing-opentelemetry = { workspace = true }
 # Data structures
 hashbrown = { workspace = true, features = ["serde", "rayon"] }
@@ -427,14 +426,10 @@ rustfs-mimalloc = { workspace = true }
 libsystemd.workspace = true
 rustfs-mimalloc = { workspace = true, features = ["no_thp"] }
 
-[target.'cfg(any(all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")), all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
-pyroscope = { workspace = true, optional = true, features = ["backend-pprof-rs"] }
-
-[target.'cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-object = { workspace = true, optional = true, features = ["read", "std", "elf"] }
-symbolic-demangle = { version = "=13.9.0", default-features = false, features = ["rust"], optional = true }
-
 [dev-dependencies]
+ed25519-dalek.workspace = true
+opentelemetry-proto = { workspace = true, features = ["trace"] }
+rustfs-connect = { workspace = true, features = ["test-util"] }
 h2.workspace = true
 aws-sdk-s3vectors = { workspace = true, features = ["rt-tokio"] }
 aws-sdk-s3tables = { workspace = true, features = ["rt-tokio"] }
