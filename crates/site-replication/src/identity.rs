@@ -78,7 +78,7 @@ pub fn same_identity_endpoint(left: &str, right: &str) -> bool {
     site_identity_key(left) == site_identity_key(right)
 }
 
-pub(crate) fn mark_unknown_peer_sync_enabled(peers: &mut BTreeMap<String, PeerInfo>) {
+pub fn mark_unknown_peer_sync_enabled(peers: &mut BTreeMap<String, PeerInfo>) {
     for peer in peers.values_mut() {
         if peer.sync_state == SyncStatus::Unknown {
             peer.sync_state = SyncStatus::Enable;
@@ -86,7 +86,7 @@ pub(crate) fn mark_unknown_peer_sync_enabled(peers: &mut BTreeMap<String, PeerIn
     }
 }
 
-pub(crate) fn is_https_endpoint(endpoint: &str) -> bool {
+pub fn is_https_endpoint(endpoint: &str) -> bool {
     canonical_endpoint(endpoint).starts_with("https://")
 }
 

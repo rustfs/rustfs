@@ -371,16 +371,10 @@ pub(crate) mod site_replication {
     };
     pub(crate) use crate::storage::storage_api::ecstore_object::WriteCommitGuard;
 
-    #[cfg(test)]
-    pub(crate) use crate::storage::storage_api::ecstore_bucket::replication::merge_incoming_replication_config;
-    pub(crate) use crate::storage::storage_api::ecstore_bucket::replication::{
-        OperatorRuleContract, assign_site_replication_rule_priorities, is_site_replication_role,
-        replication_target_arn_deployment_id, site_replication_rule_deployment_id,
-    };
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::replication::OperatorRuleContract;
     pub(crate) use crate::storage::storage_api::ecstore_bucket::target::{
-        ARN, BucketTarget, BucketTargetType, BucketTargets, Credentials,
+        BucketTarget, BucketTargetType, BucketTargets, Credentials, LatencyStat,
     };
-    pub(crate) use crate::storage::storage_api::ecstore_bucket::utils::{deserialize, serialize};
     pub(crate) use crate::storage::storage_api::ecstore_bucket::versioning::VersioningApi;
     #[cfg(test)]
     pub(crate) use crate::storage::storage_api::ecstore_config::com::save_config;
@@ -399,20 +393,6 @@ pub(crate) mod site_replication {
             capture_bucket_metadata_incarnation, get, get_replication_config, get_versioning_config, list_bucket_targets,
             update_if_incarnation, update_under_transaction_lock,
         };
-    }
-
-    /// S3 wire types for the service module, funneled here so the module
-    /// itself stays off the direct s3s surface (s3s footprint ratchet).
-    pub(crate) mod s3 {
-        pub(crate) use rustfs_gateway_types::dto::Status;
-        pub(crate) use rustfs_gateway_types::persistence::PersistedVersioningConfiguration as VersioningConfiguration;
-        pub(crate) use rustfs_gateway_types::persistence::{
-            PersistedLifecycleConfiguration, PersistedLifecycleRule, PersistedOptionalReplicationStatus,
-            PersistedReplicationConfiguration, PersistedReplicationDestination, PersistedReplicationRule,
-            PersistedReplicationStatus, PersistedSourceSelectionCriteria,
-        };
-        #[cfg(test)]
-        pub(crate) use rustfs_gateway_types::persistence::{PersistedLifecycleExpiration, PersistedTransition};
     }
 }
 
