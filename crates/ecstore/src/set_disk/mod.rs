@@ -7797,6 +7797,34 @@ fn republishes_data_movement_delete_marker(opts: &ObjectOptions, goi: &ObjectInf
         && opts.version_id.as_deref().and_then(|id| Uuid::parse_str(id).ok()) == Some(goi.version_id.unwrap_or_else(Uuid::nil))
 }
 
+/// Whether an authorized replication DELETE re-delivers the creation of a
+/// delete marker this set already holds.
+///
+/// The source's S3 client re-sends a marker-creation DELETE when its response
+/// is lost after the target committed it. Resolved like a replica marker
+/// purge, the retry removes the marker it just created: the same request
+/// alternately creates and removes it, and the key stays readable here after
+/// it was deleted on the source.
+///
+/// Limited to `replica_delete_marker_create`, the one request shape that is
+/// only ever a creation. A null marker and a marker that is being purged
+/// locally keep their existing handling.
+fn redelivers_replica_delete_marker_create(opts: &ObjectOptions, goi: &ObjectInfo, version_found: bool) -> bool {
+    opts.replica_delete_marker_create
+        && opts.delete_marker
+        && !opts.data_movement
+        && version_found
+        && goi.delete_marker
+        && opts.delete_marker_replication_status() == ReplicationStatusType::Replica
+        && opts.version_purge_status().is_empty()
+        && goi.version_purge_status.is_empty()
+        && opts
+            .version_id
+            .as_deref()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .is_some_and(|id| !id.is_nil() && goi.version_id == Some(id))
+}
+
 /// Whether a plain client delete addressed to an explicit version removed an
 /// existing delete marker, so the response must carry delete-marker semantics
 /// (`x-amz-delete-marker: true` / `DeleteMarker` in `DeleteObjects` entries).
@@ -7822,6 +7850,12 @@ fn explicit_delete_removed_marker(opts: &ObjectOptions, goi: &ObjectInfo, versio
 
 fn resolve_delete_version_state(opts: &ObjectOptions, goi: &ObjectInfo, version_found: bool) -> (bool, bool) {
     if republishes_data_movement_delete_marker(opts, goi, version_found) {
+        return (true, true);
+    }
+    // Republish in place: the marker and its other replication metadata stay,
+    // and a drive that missed a first delivery that reached quorum receives
+    // the marker.
+    if redelivers_replica_delete_marker_create(opts, goi, version_found) {
         return (true, true);
     }
     let mut mark_delete = goi.version_id.is_some() || ((opts.versioned || opts.version_suspended) && opts.version_id.is_none());
@@ -10402,6 +10436,128 @@ mod tests {
             !delete_marker,
             "replica purge of an existing delete marker version must remove that version, not preserve delete-marker semantics"
         );
+    }
+
+    fn replica_marker_create_opts(version_id: Uuid) -> ObjectOptions {
+        ObjectOptions {
+            versioned: true,
+            version_id: Some(version_id.to_string()),
+            delete_marker: true,
+            replica_delete_marker_create: true,
+            replication_request: true,
+            delete_replication: Some(ReplicationState {
+                replica_status: ReplicationStatusType::Replica,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_delete_version_state_keeps_existing_marker_for_redelivered_replica_marker_creation() {
+        // The source's S3 client retries a marker-creation DELETE whose response
+        // was lost. The marker it names is already here; resolving the retry as a
+        // removal would make the same request alternately create and remove it.
+        let version_id = Uuid::new_v4();
+        let opts = replica_marker_create_opts(version_id);
+        let current = ObjectInfo {
+            version_id: Some(version_id),
+            delete_marker: true,
+            ..Default::default()
+        };
+
+        assert!(redelivers_replica_delete_marker_create(&opts, &current, true));
+        assert_eq!(
+            resolve_delete_version_state(&opts, &current, true),
+            (true, true),
+            "a re-delivered marker creation must republish the marker in place"
+        );
+        assert!(
+            !explicit_delete_removed_marker(&opts, &current, true),
+            "a kept marker is not reported as a removed one"
+        );
+    }
+
+    #[test]
+    fn redelivered_replica_marker_creation_is_limited_to_the_unambiguous_creation_shape() {
+        let version_id = Uuid::new_v4();
+        let marker = ObjectInfo {
+            version_id: Some(version_id),
+            delete_marker: true,
+            ..Default::default()
+        };
+        let create = replica_marker_create_opts(version_id);
+
+        // First delivery: the marker is not here yet and is still created.
+        assert!(!redelivers_replica_delete_marker_create(&create, &ObjectInfo::default(), false));
+        assert_eq!(resolve_delete_version_state(&create, &ObjectInfo::default(), false), (false, true));
+
+        // Marker purge: the version is addressed in the query and no
+        // delete-marker header is sent. It still removes the marker.
+        let purge = ObjectOptions {
+            delete_marker: false,
+            replica_delete_marker_create: false,
+            ..create.clone()
+        };
+        assert!(!redelivers_replica_delete_marker_create(&purge, &marker, true));
+        assert_eq!(resolve_delete_version_state(&purge, &marker, true), (false, false));
+
+        // Query version plus delete-marker header: a peer that sends this shape
+        // uses it for marker purges too, so it keeps removing a present marker.
+        let ambiguous = ObjectOptions {
+            replica_delete_marker_create: false,
+            ..create.clone()
+        };
+        assert!(!redelivers_replica_delete_marker_create(&ambiguous, &marker, true));
+        assert_eq!(resolve_delete_version_state(&ambiguous, &marker, true), (false, false));
+
+        // The named version exists but is not a delete marker.
+        let data_version = ObjectInfo {
+            delete_marker: false,
+            ..marker.clone()
+        };
+        assert!(!redelivers_replica_delete_marker_create(&create, &data_version, true));
+
+        // A different version answered the lookup.
+        let other_version = ObjectInfo {
+            version_id: Some(Uuid::new_v4()),
+            ..marker.clone()
+        };
+        assert!(!redelivers_replica_delete_marker_create(&create, &other_version, true));
+
+        // The local marker is itself being purged: do not revive it.
+        let purging_marker = ObjectInfo {
+            version_purge_status: VersionPurgeStatusType::Pending,
+            ..marker.clone()
+        };
+        assert!(!redelivers_replica_delete_marker_create(&create, &purging_marker, true));
+        assert_eq!(resolve_delete_version_state(&create, &purging_marker, true), (false, false));
+
+        // The flag alone is not trusted without the replica status the request
+        // layer sets for an authorized replication delete.
+        let not_replica = ObjectOptions {
+            delete_replication: None,
+            ..create.clone()
+        };
+        assert!(!redelivers_replica_delete_marker_create(&not_replica, &marker, true));
+
+        // Data movement republishes markers through its own identity checks.
+        let data_movement = ObjectOptions {
+            data_movement: true,
+            ..create
+        };
+        assert!(!redelivers_replica_delete_marker_create(&data_movement, &marker, true));
+
+        // A null marker keeps its existing handling.
+        let null_marker = ObjectInfo {
+            version_id: Some(Uuid::nil()),
+            ..marker
+        };
+        assert!(!redelivers_replica_delete_marker_create(
+            &replica_marker_create_opts(Uuid::nil()),
+            &null_marker,
+            true
+        ));
     }
 
     #[test]

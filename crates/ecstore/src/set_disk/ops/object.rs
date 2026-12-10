@@ -58,8 +58,8 @@ use super::super::{
     issue3031_diag_enabled, join_all, known_put_object_storage_size, part_checksum_algorithm, path_join_buf, put_restore_opts,
     record_compression_total_memory, record_get_codec_streaming_gate_decision, record_get_direct_memory_decision,
     record_get_object_pipeline_failure, record_get_object_pipeline_failure_for_path, record_get_object_reader_path_observation,
-    record_get_stage_duration_if_enabled, record_lock_acquire, reduce_read_quorum_errs, reduce_write_quorum_errs,
-    release_materialized_read_lock, replication_write_may_pass_worm_gate_with_inbound_metadata,
+    record_get_stage_duration_if_enabled, record_lock_acquire, redelivers_replica_delete_marker_create, reduce_read_quorum_errs,
+    reduce_write_quorum_errs, release_materialized_read_lock, replication_write_may_pass_worm_gate_with_inbound_metadata,
     republishes_data_movement_delete_marker, require_restore_operation_id, resolve_delete_version_state,
     resolve_tiered_decommission_write_quorum_result, resolve_write_layout, restore_commit_operation_id_from_metadata,
     restore_operation_id_from_metadata, send_event, set_disk_delete_creates_delete_marker,
@@ -13826,7 +13826,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
             fi.set_tier_free_version_id(&find_vid.to_string());
 
-            let marker_incarnation = if republishes_data_movement_delete_marker(&opts, &goi, version_found) {
+            let marker_incarnation = if republishes_data_movement_delete_marker(&opts, &goi, version_found)
+                || redelivers_replica_delete_marker_create(&opts, &goi, version_found)
+            {
                 // Keep the existing marker's birth identity, including an
                 // unknown legacy identity, identical on newly repaired disks.
                 authoritative_file_info.delete_marker_incarnation()
@@ -33949,6 +33951,258 @@ mod degraded_missing_delete_tests {
             "chunked 1,002-mutation guarded batch must succeed against LocalDisk: {:?}",
             errs.iter().flatten().take(3).collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod replica_delete_marker_redelivery_tests {
+    use super::hermetic_set_disks_support::hermetic_set_disks_isolated;
+    use super::*;
+    use crate::bucket::replication::ReplicationStatusType;
+    use rustfs_filemeta::VersionType;
+
+    /// What the request layer builds for an authorized replication DELETE
+    /// that addresses `version_id`.
+    fn replica_version_delete_options(version_id: Uuid, mod_time: OffsetDateTime) -> ObjectOptions {
+        let mut opts = ObjectOptions {
+            versioned: true,
+            version_id: Some(version_id.to_string()),
+            replication_request: true,
+            mod_time: Some(mod_time),
+            object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(ObjectLockConfigState::ConfirmedAbsent))),
+            ..Default::default()
+        };
+        opts.set_replica_status(ReplicationStatusType::Replica);
+        opts
+    }
+
+    /// The marker-creation shape: the version comes from the source-version
+    /// headers, with the delete-marker header and no `versionId` query.
+    fn replica_marker_create_options(version_id: Uuid, mod_time: OffsetDateTime) -> ObjectOptions {
+        ObjectOptions {
+            delete_marker: true,
+            replica_delete_marker_create: true,
+            ..replica_version_delete_options(version_id, mod_time)
+        }
+    }
+
+    async fn put_data_version(set: &SetDisks, bucket: &str, key: &str, mod_time: OffsetDateTime) -> Uuid {
+        set.put_object(
+            bucket,
+            key,
+            &mut PutObjReader::from_vec(b"replicated body".to_vec()),
+            &ObjectOptions {
+                versioned: true,
+                mod_time: Some(mod_time),
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("put the data version")
+        .version_id
+        .expect("a versioned put returns its version id")
+    }
+
+    async fn versions_on_every_disk(disks: &[DiskStore], bucket: &str, key: &str) -> Vec<Vec<(Option<Uuid>, VersionType)>> {
+        let mut per_disk = Vec::with_capacity(disks.len());
+        for disk in disks {
+            let raw = disk
+                .read_all(bucket, &format!("{key}/{STORAGE_FORMAT_FILE}"))
+                .await
+                .expect("read xl.meta");
+            let meta = FileMeta::load(&raw).expect("decode xl.meta");
+            per_disk.push(
+                meta.versions
+                    .iter()
+                    .map(|version| (version.header.version_id, version.header.version_type.clone()))
+                    .collect(),
+            );
+        }
+        per_disk
+    }
+
+    async fn marker_mod_time_on_every_disk(
+        disks: &[DiskStore],
+        bucket: &str,
+        key: &str,
+        marker: Uuid,
+    ) -> Vec<Option<OffsetDateTime>> {
+        let mut per_disk = Vec::with_capacity(disks.len());
+        for disk in disks {
+            let raw = disk
+                .read_all(bucket, &format!("{key}/{STORAGE_FORMAT_FILE}"))
+                .await
+                .expect("read xl.meta");
+            let meta = FileMeta::load(&raw).expect("decode xl.meta");
+            per_disk.push(
+                meta.versions
+                    .iter()
+                    .find(|version| version.header.version_id == Some(marker))
+                    .and_then(|version| version.header.mod_time),
+            );
+        }
+        per_disk
+    }
+
+    async fn current_is_hidden(set: &SetDisks, bucket: &str, key: &str) -> bool {
+        let current = ObjectOptions {
+            versioned: true,
+            ..Default::default()
+        };
+        match set.get_object_info(bucket, key, &current).await {
+            Ok(info) => info.delete_marker,
+            Err(err) => is_err_object_not_found(&err),
+        }
+    }
+
+    #[tokio::test]
+    async fn redelivered_replica_marker_creation_keeps_the_marker() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "replica-marker-redelivery";
+        let key = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+
+        let put_time = OffsetDateTime::now_utc() - time::Duration::seconds(20);
+        let marker_time = put_time + time::Duration::seconds(1);
+        let data_version = put_data_version(&set, bucket, key, put_time).await;
+        let marker = Uuid::new_v4();
+        let expected = vec![(Some(marker), VersionType::Delete), (Some(data_version), VersionType::Object)];
+
+        // The source's S3 client re-sends the request when its response is
+        // lost, so the target sees the identical creation more than once.
+        for delivery in 1..=3 {
+            let info = set
+                .delete_object(bucket, key, replica_marker_create_options(marker, marker_time))
+                .await
+                .unwrap_or_else(|err| panic!("delivery {delivery} of the marker creation failed: {err:?}"));
+            assert!(info.delete_marker, "delivery {delivery} must answer with delete-marker semantics");
+            assert_eq!(info.version_id, Some(marker), "delivery {delivery} must answer with the marker version");
+
+            for (disk, versions) in versions_on_every_disk(&disks, bucket, key).await.into_iter().enumerate() {
+                assert_eq!(
+                    versions, expected,
+                    "disk {disk} must hold the marker above the data version after delivery {delivery}"
+                );
+            }
+            assert_eq!(
+                marker_mod_time_on_every_disk(&disks, bucket, key, marker).await,
+                vec![Some(marker_time); disks.len()],
+                "the marker must keep the source modification time after delivery {delivery}"
+            );
+            assert!(
+                current_is_hidden(&set, bucket, key).await,
+                "the key must read as deleted after delivery {delivery}"
+            );
+            set.get_object_info(
+                bucket,
+                key,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(data_version.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|err| panic!("the data version must survive delivery {delivery}: {err:?}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn redelivered_replica_marker_creation_restores_the_marker_on_a_drive_that_missed_it() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "replica-marker-redelivery-degraded";
+        let key = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+
+        let put_time = OffsetDateTime::now_utc() - time::Duration::seconds(20);
+        let marker_time = put_time + time::Duration::seconds(1);
+        let data_version = put_data_version(&set, bucket, key, put_time).await;
+        let marker = Uuid::new_v4();
+        let meta_path = format!("{key}/{STORAGE_FORMAT_FILE}");
+        let before_marker = disks[0]
+            .read_all(bucket, &meta_path)
+            .await
+            .expect("read xl.meta before the marker");
+
+        set.delete_object(bucket, key, replica_marker_create_options(marker, marker_time))
+            .await
+            .expect("first delivery creates the marker");
+        // The first delivery reached write quorum without this drive.
+        disks[0]
+            .write_all(bucket, &meta_path, before_marker)
+            .await
+            .expect("roll one drive back to the state before the marker");
+        assert_eq!(
+            versions_on_every_disk(&disks, bucket, key).await[0],
+            vec![(Some(data_version), VersionType::Object)],
+            "the fixture drive must lack the marker before the re-delivery"
+        );
+
+        set.delete_object(bucket, key, replica_marker_create_options(marker, marker_time))
+            .await
+            .expect("the re-delivered creation succeeds");
+
+        let expected = vec![(Some(marker), VersionType::Delete), (Some(data_version), VersionType::Object)];
+        for (disk, versions) in versions_on_every_disk(&disks, bucket, key).await.into_iter().enumerate() {
+            assert_eq!(versions, expected, "disk {disk} must hold the marker after the re-delivery");
+        }
+        assert_eq!(
+            marker_mod_time_on_every_disk(&disks, bucket, key, marker).await,
+            vec![Some(marker_time); disks.len()],
+            "every drive must hold the marker with the source modification time"
+        );
+        assert!(current_is_hidden(&set, bucket, key).await, "the key must read as deleted");
+    }
+
+    #[tokio::test]
+    async fn replica_marker_purge_shapes_still_remove_the_marker() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "replica-marker-purge";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+
+        let put_time = OffsetDateTime::now_utc() - time::Duration::seconds(20);
+        let marker_time = put_time + time::Duration::seconds(1);
+        let purge_time = marker_time + time::Duration::seconds(1);
+
+        // `versionId` query without the delete-marker header: a marker purge.
+        // `versionId` query with the delete-marker header: a peer that sends
+        // this shape uses it for marker purges too, so a present marker is
+        // still removed.
+        for (key, purge_carries_marker_header) in [("purged", false), ("ambiguous", true)] {
+            let data_version = put_data_version(&set, bucket, key, put_time).await;
+            let marker = Uuid::new_v4();
+            set.delete_object(bucket, key, replica_marker_create_options(marker, marker_time))
+                .await
+                .expect("create the replica marker");
+            assert!(current_is_hidden(&set, bucket, key).await, "{key}: the marker hides the key");
+
+            let purge = ObjectOptions {
+                delete_marker: purge_carries_marker_header,
+                ..replica_version_delete_options(marker, purge_time)
+            };
+            set.delete_object(bucket, key, purge)
+                .await
+                .unwrap_or_else(|err| panic!("{key}: the marker purge failed: {err:?}"));
+
+            for (disk, versions) in versions_on_every_disk(&disks, bucket, key).await.into_iter().enumerate() {
+                assert_eq!(
+                    versions,
+                    vec![(Some(data_version), VersionType::Object)],
+                    "{key}: disk {disk} must hold only the data version after the purge"
+                );
+            }
+            assert!(
+                !current_is_hidden(&set, bucket, key).await,
+                "{key}: the data version must be current again after the purge"
+            );
+        }
     }
 }
 
