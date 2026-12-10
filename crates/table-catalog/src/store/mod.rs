@@ -16,16 +16,21 @@ use super::*;
 use crate::storage_api::table::{WriteCommitGuard, WriteCompletion};
 use futures::future::BoxFuture;
 
-pub(crate) mod backup_types;
-pub(crate) mod cleanup;
+pub mod backup_types;
+pub mod cleanup;
 mod directory_index;
 pub use directory_index::{TableDirectoryPhase, TableDirectoryState, TableDirectoryStatus};
 mod manifest;
-pub(crate) mod object;
-pub(crate) mod object_backup;
-pub(crate) use object_backup::{
-    OBJECT_CATALOG_BACKUP_MAX_SIZE, OBJECT_CATALOG_BACKUP_REFERENCE_MAX_OBJECTS, ObjectCatalogBackup, ObjectCatalogBackupObject,
-    ObjectCatalogBackupReference, ObjectCatalogBackupReferenceKind, append_backup_object, backup_sha256, safe_object_key,
+pub mod object;
+pub mod object_backup;
+pub use object_backup::{
+    OBJECT_CATALOG_BACKUP_INVENTORY_VERSION, OBJECT_CATALOG_BACKUP_MAX_SIZE, OBJECT_CATALOG_BACKUP_OBJECT_MAX_SIZE,
+    OBJECT_CATALOG_BACKUP_REFERENCE_HASH_MAX_SIZE, OBJECT_CATALOG_BACKUP_REFERENCE_MAX_OBJECTS,
+    OBJECT_CATALOG_RESTORE_STATE_VERSION, ObjectCatalogBackup, ObjectCatalogBackupObject, ObjectCatalogBackupReference,
+    ObjectCatalogBackupReferenceKind, ObjectCatalogRestoreDelete, ObjectCatalogRestoreIntent, ObjectCatalogRestoreState,
+    ObjectCatalogRestoreStateKind, ObjectCatalogRestoreWrite, append_backup_object, backup_sha256, catalog_backup_fingerprint,
+    catalog_backup_inventory_identity, catalog_backup_verification_totals, restore_request_fingerprint, safe_object_key,
+    validate_object_catalog_backup_reference_shape,
 };
 mod publication_deadline;
 mod reader;
@@ -43,17 +48,19 @@ mod registration_cache_tests;
 pub use registration_cache::TableCatalogRegistrationCache;
 pub(crate) use registration_cache::claim_bucket_reap_cooldown_slot;
 
-pub use backup_types::{TableCatalogBackupObjectPreparationReport, TableCatalogBackupReport, TableCatalogRestoreReport};
-#[cfg(test)]
-pub(super) use backup_types::{TableCatalogBackupStatus, TableCatalogRestoreStatus};
-pub(crate) use manifest::table_catalog_backing_manifest;
+pub use backup_types::{
+    TableCatalogBackupObjectPreparationReport, TableCatalogBackupObjectPreparationStatus, TableCatalogBackupReport,
+    TableCatalogBackupStatus, TableCatalogRestoreReport, TableCatalogRestoreStatus,
+};
+pub use cleanup::{EmptyTableBucketCleanup, TableBucketDisablement, cleanup_conflict};
+pub use manifest::table_catalog_backing_manifest;
 pub use object::ObjectTableCatalogStore;
 #[cfg(test)]
 pub(super) use object::bounded_table_entry_objects_for_data_plane_scan;
 
-struct PeriodicTableMaintenanceQueueGuard<'a> {
-    table_id: &'a str,
-    current_job: Option<&'a TableMaintenanceSchedulerJobSummary>,
+pub struct PeriodicTableMaintenanceQueueGuard<'a> {
+    pub table_id: &'a str,
+    pub current_job: Option<&'a TableMaintenanceSchedulerJobSummary>,
 }
 
 pub(crate) fn catalog_lock_acquisition_error(operation: &str, err: rustfs_lock::LockError) -> TableCatalogStoreError {
@@ -492,7 +499,7 @@ pub trait TableCatalogStore: Send + Sync {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RestIdempotencyWritePrecondition {
+pub enum RestIdempotencyWritePrecondition {
     IfAbsent,
     Overwrite { etag: Option<String> },
 }
@@ -502,8 +509,8 @@ pub struct RestIdempotencyLease {
     pub principal_scope: String,
     pub idempotency_key: String,
     pub existing_receipt: Option<RestMutationIdempotencyReceipt>,
-    pub(crate) write_precondition: RestIdempotencyWritePrecondition,
-    pub(crate) lock_guard: TableCatalogLockGuard,
+    pub write_precondition: RestIdempotencyWritePrecondition,
+    pub lock_guard: TableCatalogLockGuard,
 }
 
 impl RestIdempotencyLease {
@@ -590,7 +597,7 @@ impl Drop for TableCommitPublicationCompletion<'_> {
     }
 }
 
-pub(crate) struct TableCommitLockPublication<'a, B> {
+pub struct TableCommitLockPublication<'a, B> {
     paths: TableCatalogObjectPaths,
     backend: &'a B,
     preparation: Arc<TablePublicationPreparation>,
@@ -607,7 +614,7 @@ struct TableCommitLockPublicationState {
 }
 
 impl<'a, B> TableCommitLockPublication<'a, B> {
-    pub(crate) fn new(backend: &'a B, paths: &TableCatalogObjectPaths) -> Self {
+    pub fn new(backend: &'a B, paths: &TableCatalogObjectPaths) -> Self {
         Self {
             paths: paths.clone(),
             backend,
@@ -616,7 +623,7 @@ impl<'a, B> TableCommitLockPublication<'a, B> {
         }
     }
 
-    fn attach_catalog_migration_read_guard(&self, guard: TableCatalogLockGuard) -> TableCatalogStoreResult<()> {
+    pub fn attach_catalog_migration_read_guard(&self, guard: TableCatalogLockGuard) -> TableCatalogStoreResult<()> {
         if guard.is_lock_lost() {
             return Err(TableCatalogStoreError::Conflict(
                 "table-bucket catalog migration read permit was lost".to_string(),
@@ -651,7 +658,7 @@ impl<'a, B> TableCommitLockPublication<'a, B> {
         Ok(())
     }
 
-    pub(crate) fn attach_catalog_write_guard(&self, guard: TableCatalogLockGuard) -> TableCatalogStoreResult<()> {
+    pub fn attach_catalog_write_guard(&self, guard: TableCatalogLockGuard) -> TableCatalogStoreResult<()> {
         if guard.is_lock_lost() {
             return Err(TableCatalogStoreError::Conflict("table catalog write lock was lost".to_string()));
         }
@@ -1543,11 +1550,7 @@ impl TableCatalogObjectPaths {
     }
 
     /// Returns the table maintenance directory and record name for a canonical catalog path.
-    pub(crate) fn historical_table_maintenance_path<'a>(
-        &self,
-        table_bucket: &str,
-        object: &'a str,
-    ) -> Option<(&'a str, &'a str)> {
+    pub fn historical_table_maintenance_path<'a>(&self, table_bucket: &str, object: &'a str) -> Option<(&'a str, &'a str)> {
         let namespace_prefix = self.namespace_entries_prefix(table_bucket);
         let relative = object.strip_prefix(&namespace_prefix)?;
         let (head, tail) = relative.rsplit_once(&format!("/{MAINTENANCE_ROOT}/"))?;
@@ -2265,46 +2268,6 @@ where
         }
     }
 
-    pub fn run_table_maintenance_scheduler_once<'a>(
-        &'a self,
-        table_bucket: &'a str,
-        namespace: &'a str,
-        table: &'a str,
-        scheduler_id: String,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerRunResult>> {
-        match self {
-            Self::ObjectBacked(store) => store.run_table_maintenance_scheduler_once(table_bucket, namespace, table, scheduler_id),
-        }
-    }
-
-    pub fn queue_periodic_table_maintenance<'a>(
-        &'a self,
-        entry: &'a TableEntry,
-        scheduler_id: String,
-        expected_job: Option<&'a TableMaintenanceSchedulerJobSummary>,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerRunResult>> {
-        Box::pin(async move {
-            let guard = PeriodicTableMaintenanceQueueGuard {
-                table_id: &entry.table_id,
-                current_job: expected_job,
-            };
-            match self {
-                Self::ObjectBacked(store) => {
-                    store
-                        .run_table_maintenance_scheduler_once_with_guard_at(
-                            &entry.table_bucket,
-                            &entry.namespace,
-                            &entry.table,
-                            scheduler_id,
-                            OffsetDateTime::now_utc(),
-                            Some(&guard),
-                        )
-                        .await
-                }
-            }
-        })
-    }
-
     pub fn apply_table_maintenance_quarantine_operation<'a>(
         &'a self,
         table_bucket: &'a str,
@@ -2317,39 +2280,6 @@ where
             Self::ObjectBacked(store) => {
                 store.apply_table_maintenance_quarantine_operation(table_bucket, namespace, table, job_id, request)
             }
-        }
-    }
-
-    pub fn run_table_metadata_maintenance_worker_once<'a>(
-        &'a self,
-        table_bucket: &'a str,
-        namespace: &'a str,
-        table: &'a str,
-        worker_id: String,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
-        match self {
-            Self::ObjectBacked(store) => {
-                store.run_table_metadata_maintenance_worker_once(table_bucket, namespace, table, worker_id)
-            }
-        }
-    }
-
-    pub fn run_table_metadata_maintenance_worker_once_conditionally<'a>(
-        &'a self,
-        table_bucket: &'a str,
-        namespace: &'a str,
-        table: &'a str,
-        worker_id: String,
-        condition: &'a TableMaintenanceWorkerCondition,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
-        match self {
-            Self::ObjectBacked(store) => store.run_table_metadata_maintenance_worker_once_conditionally(
-                table_bucket,
-                namespace,
-                table,
-                worker_id,
-                condition,
-            ),
         }
     }
 
@@ -2367,37 +2297,6 @@ where
                 store.heartbeat_table_metadata_maintenance_job(table_bucket, namespace, table, job_id, lease_id, worker_id)
             }
         }
-    }
-
-    pub fn export_table_catalog_entry<'a>(
-        &'a self,
-        table_bucket: &'a str,
-        namespace: &'a str,
-        table: &'a str,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogExport>> {
-        Box::pin(async move {
-            match self {
-                Self::ObjectBacked(store) => store.export_table_catalog_entry(table_bucket, namespace, table).await,
-            }
-        })
-    }
-
-    pub fn diagnose_table_catalog<'a>(
-        &'a self,
-        table_bucket: &'a str,
-        namespace: &'a str,
-        table: &'a str,
-        retain_recent_metadata_files: usize,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogDiagnosticsReport>> {
-        Box::pin(async move {
-            match self {
-                Self::ObjectBacked(store) => {
-                    store
-                        .diagnose_table_catalog(table_bucket, namespace, table, retain_recent_metadata_files)
-                        .await
-                }
-            }
-        })
     }
 
     pub fn recover_table_commits<'a>(

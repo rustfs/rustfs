@@ -60,8 +60,10 @@ members = [
     "crates/s3-client", # S3 client for engine-side consumption of remote S3 endpoints (tiering, transition targets)
     "crates/s3-types", # S3 event and error type definitions
     "crates/s3-ops", # S3 operation definitions and mapping
+    "crates/s3tables-protocol", # Stateless S3 Tables gateway dialect and Apache Iceberg REST protocol contracts
     "crates/s3select-api", # S3 Select API interface
     "crates/s3select-query", # S3 Select query engine
+    "crates/s3vectors-protocol", # S3 Vectors stateless wire protocol, gateway dialect, and pagination codec
     "crates/scanner", # Scanner for data integrity checks and health monitoring
     "crates/scanner-metrics", # Scanner metrics and cycle telemetry
     "crates/security-governance", # Security governance contracts
@@ -73,6 +75,7 @@ members = [
     "crates/sse", # S3 server-side encryption key resolution and metadata
     "crates/storage-api", # Storage API contracts
     "crates/table-catalog", # S3 Tables (Iceberg REST) and S3 Vectors catalog engine
+    "crates/table-iceberg", # Apache Iceberg table format and compaction engine
     "crates/test-utils", # Shared test bootstrap helpers (dev-dependency only)
     "crates/targets", # Target-specific configurations and utilities
     "crates/trusted-proxies", # Trusted proxies management
@@ -162,8 +165,10 @@ rustfs-rio-v2 = { path = "crates/rio-v2", version = "1.1.0" }
 rustfs-s3-client = { path = "crates/s3-client", version = "1.1.0" }
 rustfs-s3-types = { path = "crates/s3-types", version = "1.1.0" }
 rustfs-s3-ops = { path = "crates/s3-ops", version = "1.1.0" }
+rustfs-s3tables-protocol = { path = "crates/s3tables-protocol", version = "1.1.0" }
 rustfs-s3select-api = { path = "crates/s3select-api", version = "1.1.0", default-features = false }
 rustfs-s3select-query = { path = "crates/s3select-query", version = "1.1.0" }
+rustfs-s3vectors-protocol = { path = "crates/s3vectors-protocol", version = "1.1.0" }
 rustfs-scanner = { path = "crates/scanner", version = "1.1.0" }
 rustfs-security-governance = { path = "crates/security-governance", version = "1.1.0" }
 rustfs-bucket-engine = { path = "crates/bucket-engine", version = "1.1.0" }
@@ -174,6 +179,7 @@ rustfs-site-replication = { path = "crates/site-replication", version = "1.1.0" 
 rustfs-sse = { path = "crates/sse", version = "1.1.0" }
 rustfs-storage-api = { path = "crates/storage-api", version = "1.1.0" }
 rustfs-table-catalog = { path = "crates/table-catalog", version = "1.1.0" }
+rustfs-table-iceberg = { path = "crates/table-iceberg", version = "1.1.0" }
 rustfs-trusted-proxies = { path = "crates/trusted-proxies", version = "1.1.0" }
 rustfs-targets = { path = "crates/targets", version = "1.1.0" }
 rustfs-test-utils = { path = "crates/test-utils", version = "1.1.0" }

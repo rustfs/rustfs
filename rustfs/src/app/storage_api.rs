@@ -2001,6 +2001,29 @@ pub(crate) mod context {
     pub(crate) use crate::storage::storage_api::{Endpoint, Endpoints, PoolEndpoints};
 }
 
+pub(crate) mod table_usecase {
+    pub(crate) mod contract {
+        pub(crate) mod bucket {
+            pub(crate) use super::super::super::storage_contracts::{
+                BucketOperations, BucketOptions, DeleteBucketOptions, MakeBucketOptions,
+            };
+        }
+
+        #[cfg(test)]
+        pub(crate) mod namespace {
+            pub(crate) use super::super::super::storage_contracts::NamespaceLocking;
+        }
+    }
+
+    pub(crate) use super::access::ReqInfo;
+    pub(crate) use super::error::StorageError;
+    pub(crate) use super::request_context::RequestContext;
+    pub(crate) use crate::storage::storage_api::ECStore;
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata::table_catalog_path_hash;
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::utils::check_valid_bucket_name_strict;
+    pub(crate) use crate::storage::storage_api::ecstore_object::WriteCommitGuard;
+}
+
 #[cfg(test)]
 pub(crate) mod test {
     pub(crate) use super::EndpointServerPools;

@@ -1,0 +1,108 @@
+# Copyright 2026 RustFS Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "rustfs-table-iceberg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+description = "Apache Iceberg metadata, Avro manifest, and DataFusion/Parquet compaction engine for RustFS S3 Tables."
+keywords = ["rustfs", "s3tables", "iceberg", "catalog"]
+categories = ["web-programming", "filesystem"]
+authors.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+test-support = ["rustfs-table-catalog/test-support"]
+hotpath = [
+    "hotpath/hotpath",
+    "hotpath/tokio",
+    "hotpath/futures",
+    "rustfs-io-metrics/hotpath",
+    "rustfs-keystone/hotpath",
+    "rustfs-s3select-api/hotpath",
+    "rustfs-storage-api/hotpath",
+    "rustfs-table-catalog/hotpath",
+    "rustfs-utils/hotpath",
+]
+hotpath-alloc = [
+    "hotpath",
+    "hotpath/hotpath-alloc",
+    "rustfs-io-metrics/hotpath-alloc",
+    "rustfs-keystone/hotpath-alloc",
+    "rustfs-s3select-api/hotpath-alloc",
+    "rustfs-storage-api/hotpath-alloc",
+    "rustfs-table-catalog/hotpath-alloc",
+    "rustfs-utils/hotpath-alloc",
+]
+hotpath-cpu = [
+    "hotpath",
+    "hotpath/hotpath-cpu",
+    "rustfs-io-metrics/hotpath-cpu",
+    "rustfs-keystone/hotpath-cpu",
+    "rustfs-s3select-api/hotpath-cpu",
+    "rustfs-storage-api/hotpath-cpu",
+    "rustfs-table-catalog/hotpath-cpu",
+    "rustfs-utils/hotpath-cpu",
+]
+
+[dependencies]
+hotpath.workspace = true
+rustfs-io-metrics = { workspace = true }
+rustfs-keystone = { workspace = true }
+rustfs-s3select-api = { workspace = true, default-features = true }
+rustfs-storage-api = { workspace = true }
+rustfs-table-catalog = { workspace = true }
+rustfs-utils = { workspace = true, features = ["crypto", "path"] }
+
+apache-avro = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true, features = ["serde"] }
+datafusion = { workspace = true, default-features = false, features = ["parquet", "recursive_protection", "sql"] }
+flate2 = { workspace = true }
+futures = { workspace = true }
+hex-simd = { workspace = true }
+http = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = { workspace = true }
+snap = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true, features = ["parsing", "formatting", "serde", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "io-util"] }
+tokio-util = { workspace = true, features = ["io", "time", "rt"] }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v4", "v5", "fast-rng", "macro-diagnostics", "serde"] }
+zstd = { workspace = true }
+
+[dev-dependencies]
+rustfs-credentials = { workspace = true }
+rustfs-table-catalog = { workspace = true, features = ["test-support"] }
+serial_test = { workspace = true }
+temp-env = { workspace = true, features = ["async_closure"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util", "fs", "rt-multi-thread", "macros"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "time"] }

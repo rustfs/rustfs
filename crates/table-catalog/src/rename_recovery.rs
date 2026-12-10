@@ -201,7 +201,7 @@ impl RecoveryScan {
     }
 }
 
-pub(super) fn run<B: TableCatalogObjectBackend>(
+pub fn run<B: TableCatalogObjectBackend>(
     store: ObjectTableCatalogStore<B>,
     cancellation: CancellationToken,
 ) -> BoxFuture<'static, ()> {

@@ -144,6 +144,7 @@ pub(crate) async fn init_startup_runtime_services(
         let heartbeat = start_heartbeat_runtime(heartbeat_config.clone(), heartbeat_nodes, store.clone(), &ctx)?;
         let inventory = start_inventory_runtime(heartbeat_config, heartbeat_nodes, inventory_drives, store, &ctx)?;
 
+        use crate::table_catalog::IcebergPeriodicMaintenanceRuntimeExt as _;
         let table_maintenance = maintenance_config
             .map(|config| crate::table_catalog::PeriodicMaintenanceRuntime::spawn(config, server_ctx.clone(), &ctx));
 

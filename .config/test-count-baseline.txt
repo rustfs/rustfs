@@ -12,7 +12,7 @@
 # Regenerate with:
 #   scripts/check_test_count_ratchet.sh --update
 e2e_test	1026	20
-rustfs	6922	64
+rustfs	6847	64
 rustfs-audit	70	0
 rustfs-cgroup-resources	31	0
 rustfs-checksums	28	1
@@ -56,6 +56,8 @@ rustfs-s3-ops	8	0
 rustfs-s3-types	105	0
 rustfs-s3select-api	232	0
 rustfs-s3select-query	235	2
+rustfs-s3tables-protocol	24	0
+rustfs-s3vectors-protocol	71	0
 rustfs-scanner	1392	20
 rustfs-scanner-metrics	90	0
 rustfs-security-governance	20	0
@@ -63,7 +65,8 @@ rustfs-signer	34	0
 rustfs-site-replication	134	0
 rustfs-sse	145	0
 rustfs-storage-api	34	0
-rustfs-table-catalog	752	0
+rustfs-table-catalog	234	0
+rustfs-table-iceberg	518	0
 rustfs-targets	612	26
 rustfs-test-utils	1	0
 rustfs-tls-runtime	44	0

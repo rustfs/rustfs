@@ -18,7 +18,7 @@ use futures::future::BoxFuture;
 
 const DIRECTORY_KIND: &str = "table-entry-directory";
 const DIRECTORY_VERSION: u16 = 1;
-const DIRECTORY_PAGE_SIZE: usize = 128;
+pub const DIRECTORY_PAGE_SIZE: usize = 128;
 pub(super) const DIRECTORY_STATE_MAX_SIZE: usize = 16 * 1024;
 const ENV_DIRECTORY_ENABLE: &str = "RUSTFS_TABLE_CATALOG_DIRECTORY_INDEX";
 const ENV_DIRECTORY_FLEET: &str = "RUSTFS_TABLE_CATALOG_DIRECTORY_INDEX_FLEET_CONFIRMED";
@@ -62,11 +62,11 @@ pub(super) struct TableDirectoryScan {
 }
 
 impl TableCatalogObjectPaths {
-    pub(crate) fn table_directory_prefix(&self, table_bucket: &str) -> String {
+    pub fn table_directory_prefix(&self, table_bucket: &str) -> String {
         format!("{}table-entry-directory/v1/", self.table_bucket_root_prefix(table_bucket))
     }
 
-    fn table_directory_candidate(&self, entry: &TableEntry) -> TableCatalogStoreResult<String> {
+    pub fn table_directory_candidate(&self, entry: &TableEntry) -> TableCatalogStoreResult<String> {
         let namespace = parse_namespace_for_store(&entry.namespace)?;
         let table = self.parse_name(&entry.table)?;
         Ok(format!(
@@ -517,7 +517,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub(crate) fn directory_candidate_target<'a>(
+    pub fn directory_candidate_target<'a>(
         &'a self,
         table_bucket: &'a str,
         candidate: &'a str,
@@ -823,39 +823,6 @@ mod tests {
                 .table,
             "orders"
         );
-    }
-
-    #[tokio::test]
-    async fn backup_and_restore_treat_directory_objects_as_derived() {
-        let (backend, store) = fixture().await;
-        let baseline = store
-            .create_object_catalog_backup("warehouse", None)
-            .await
-            .expect("empty enabled catalog is a valid backup source");
-        let namespace = Namespace::parse("sales").unwrap();
-        let orphan = entry("warehouse", &namespace, "aborted");
-        let table = IdentifierSegment::parse("aborted").unwrap();
-        let target = store.paths.table_entry_path("warehouse", &namespace, &table);
-        let candidate = store.paths.table_directory_candidate(&orphan).unwrap();
-        // This is the exact immutable path reference a writer persists before its
-        // entry PUT. An aborted PUT followed by rollback leaves only the candidate.
-        backend.seed_object(RUSTFS_META_BUCKET, &candidate, target.into_bytes()).await;
-        finish(&store).await;
-        let with_directory = store.create_object_catalog_backup("warehouse", None).await.unwrap();
-        assert_eq!(with_directory.backup_id, baseline.backup_id);
-        assert!(matches!(
-            store.restore_object_catalog_backup("warehouse", &baseline.backup_id, None, false).await,
-            Err(TableCatalogStoreError::Conflict(message)) if message.contains("disable the table directory")
-        ));
-
-        store.disable_table_directory("warehouse").await.unwrap();
-        let after_rollback = store.create_object_catalog_backup("warehouse", None).await.unwrap();
-        assert_eq!(after_rollback.backup_id, baseline.backup_id);
-        store
-            .restore_object_catalog_backup("warehouse", &after_rollback.backup_id, None, false)
-            .await
-            .expect("derived candidates must not count as restore targets");
-        assert!(backend.object_exists(RUSTFS_META_BUCKET, &candidate).await.unwrap());
     }
 
     #[tokio::test]

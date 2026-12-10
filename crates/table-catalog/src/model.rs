@@ -251,21 +251,21 @@ pub struct TableEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TableWarehouseIndexEntry {
-    pub(super) version: u16,
-    pub(super) table_bucket: String,
-    pub(super) namespace: String,
-    pub(super) table: String,
-    pub(super) table_id: String,
-    pub(super) warehouse_object_prefix: String,
-    pub(super) state: TableCatalogEntryState,
+    pub version: u16,
+    pub table_bucket: String,
+    pub namespace: String,
+    pub table: String,
+    pub table_id: String,
+    pub warehouse_object_prefix: String,
+    pub state: TableCatalogEntryState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TableWarehouseIndexStateEntry {
-    pub(super) version: u16,
-    pub(super) table_bucket: String,
-    pub(super) state: TableCatalogEntryState,
+    pub version: u16,
+    pub table_bucket: String,
+    pub state: TableCatalogEntryState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1019,19 +1019,19 @@ pub struct TableMetadataMaintenanceReferencedObjectReport {
 }
 
 pub struct TableMaintenanceHeartbeatRef<'a> {
-    pub(super) table_bucket: &'a str,
-    pub(super) namespace: &'a str,
-    pub(super) table: &'a str,
-    pub(super) job_id: &'a str,
-    pub(super) lease_id: &'a str,
-    pub(super) worker_id: &'a str,
+    pub table_bucket: &'a str,
+    pub namespace: &'a str,
+    pub table: &'a str,
+    pub job_id: &'a str,
+    pub lease_id: &'a str,
+    pub worker_id: &'a str,
 }
 
 pub struct TableMaintenancePreflightContext<'a> {
-    pub(super) table_bucket: &'a str,
-    pub(super) namespace: &'a Namespace,
-    pub(super) table: &'a IdentifierSegment,
-    pub(super) entry: &'a TableEntry,
+    pub table_bucket: &'a str,
+    pub namespace: &'a Namespace,
+    pub table: &'a IdentifierSegment,
+    pub entry: &'a TableEntry,
 }
 
 pub struct TableMaintenanceWorkerControlReport<'a> {
@@ -1668,7 +1668,7 @@ impl CatalogMetadataRef {
     pub fn etag(&self) -> Option<&str> {
         self.etag.as_deref()
     }
-    pub(crate) fn verify_read(&self, object: &TableCatalogObject) -> TableCatalogStoreResult<()> {
+    pub fn verify_read(&self, object: &TableCatalogObject) -> TableCatalogStoreResult<()> {
         let read = Self::from_read(self.object_key.clone(), object)?;
         if self.content_length != read.content_length
             || self.content_sha256 != read.content_sha256
@@ -2368,9 +2368,9 @@ impl VectorCommitBindingV1 {
 
 /// An opaque JSON array used only to preserve an existing record's JSON field shape.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CatalogJsonArray(Vec<serde_json::Value>);
+pub struct CatalogJsonArray(Vec<serde_json::Value>);
 impl CatalogJsonArray {
-    pub(crate) fn from_canonical_bytes(bytes: &[u8]) -> TableCatalogStoreResult<Self> {
+    pub fn from_canonical_bytes(bytes: &[u8]) -> TableCatalogStoreResult<Self> {
         if bytes.len() > 1024 * 1024 {
             return Err(TableCatalogStoreError::Invalid(
                 "catalog compatibility JSON exceeds its size limit".to_string(),
@@ -2386,15 +2386,15 @@ impl CatalogJsonArray {
         }
         Ok(Self(values))
     }
-    pub(crate) fn into_values(self) -> Vec<serde_json::Value> {
+    pub fn into_values(self) -> Vec<serde_json::Value> {
         self.0
     }
-    pub(crate) fn matches_values(&self, values: &[serde_json::Value]) -> bool {
+    pub fn matches_values(&self, values: &[serde_json::Value]) -> bool {
         self.0 == values
     }
 }
 impl PreparedCatalogCommit {
-    pub(crate) fn compatibility_json_array(&self) -> TableCatalogStoreResult<CatalogJsonArray> {
+    pub fn compatibility_json_array(&self) -> TableCatalogStoreResult<CatalogJsonArray> {
         if self.resource_identity().format() == CatalogFormat::Lance && self.legacy_requirements.is_empty() {
             return Ok(CatalogJsonArray(Vec::new()));
         }
