@@ -130,6 +130,12 @@ pub fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicationRetr
 
 pub fn migrate_collapsed_retry_queue_paths(host: &'static dyn SiteReplicationHost) -> BoxFuture<'static, S3Result<()>> {
     Box::pin(async move {
+        // Avoid acquiring an exclusive distributed lock on every reconcile tick
+        // when there are no legacy collapsed retry-queue paths to normalize.
+        let mut preview_queue = load_site_replication_state(host).await?.retry_queue;
+        if preview_queue.is_empty() || !normalize_collapsed_retry_queue_paths(&mut preview_queue) {
+            return Ok(());
+        }
         update_site_replication_state_when_changed(host, |state| {
             Ok(if normalize_collapsed_retry_queue_paths(&mut state.retry_queue) {
                 StateCommit::Changed(())

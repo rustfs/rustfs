@@ -18488,6 +18488,29 @@ async fn test_local_disk_disk_info() {
 }
 
 #[tokio::test]
+async fn test_local_disk_disk_info_concurrent_cached_reads_succeed_without_blocking() {
+    use tempfile::tempdir;
+
+    let dir = tempdir().expect("tempdir");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf8 path")).expect("endpoint");
+    let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local disk"));
+
+    let first = disk.disk_info(&DiskInfoOptions::default()).await.expect("initial disk_info");
+    assert!(first.total > 0);
+
+    let mut handles = Vec::with_capacity(32);
+    for _ in 0..32 {
+        let d = Arc::clone(&disk);
+        handles.push(tokio::spawn(async move { d.disk_info(&DiskInfoOptions::default()).await }));
+    }
+    for handle in handles {
+        let info = handle.await.expect("join").expect("cached disk_info");
+        assert_eq!(info.total, first.total);
+        assert_eq!(info.physical_device_ids, first.physical_device_ids);
+    }
+}
+
+#[tokio::test]
 async fn test_read_file_stream_rejects_offset_length_overflow() {
     use tempfile::tempdir;
 

@@ -839,6 +839,15 @@ pub async fn stage_prefix_local_disks_preserving_rpc_map(
     runtime_sources::stage_prefix_local_disks_preserving_rpc_map(instance_ctx, prefix_pools).await
 }
 
+fn remote_lock_peer_addr(endpoint: &Endpoint) -> String {
+    let grid_host = endpoint.grid_host();
+    if !grid_host.is_empty() {
+        grid_host
+    } else {
+        endpoint.url.to_string()
+    }
+}
+
 fn build_lock_clients_map(endpoint_pools: &EndpointServerPools) -> HashMap<String, Arc<dyn LockClient>> {
     let mut unique_endpoints: HashMap<String, &Endpoint> = HashMap::new();
 
@@ -876,7 +885,7 @@ fn build_lock_clients_map(endpoint_pools: &EndpointServerPools) -> HashMap<Strin
         } else if let Some(existing_remote) = existing_map.as_ref().and_then(|map| map.get(&key)).cloned() {
             clients.insert(key, existing_remote);
         } else {
-            clients.insert(key, Arc::new(RemoteClient::new(endpoint.url.to_string())) as Arc<dyn LockClient>);
+            clients.insert(key, Arc::new(RemoteClient::new(remote_lock_peer_addr(endpoint))) as Arc<dyn LockClient>);
         }
     }
 
@@ -2747,5 +2756,15 @@ mod tests {
             bare_local_path_for_promoted_disk_ref(&instance_ctx, &loopback_url).as_deref(),
             Some(bare_path)
         );
+    }
+
+    #[test]
+    fn remote_lock_peer_addr_strips_disk_path_to_share_control_channel() {
+        let ep = Endpoint::try_from("http://node02:9000/data/rustfs2").expect("valid URL endpoint");
+        assert_eq!(remote_lock_peer_addr(&ep), "http://node02:9000");
+        assert_eq!(remote_lock_peer_addr(&ep), ep.grid_host());
+
+        let v6_ep = Endpoint::try_from("https://[fd00::2]:9000/data/rustfs4").expect("valid IPv6 endpoint");
+        assert_eq!(remote_lock_peer_addr(&v6_ep), "https://[fd00::2]:9000");
     }
 }

@@ -4224,7 +4224,10 @@ fn configure_listener_socket(socket: &socket2::Socket, recv_buffer_bytes: usize)
             "Socket option is unavailable"
         );
     }
-    if let Err(e) = socket.set_send_buffer_size(4 * rustfs_config::MI_B) {
+    let send_buffer_bytes = rustfs_utils::get_env_usize("RUSTFS_HTTP_SOCKET_SEND_BUFFER_BYTES", 4 * rustfs_config::MI_B);
+    if send_buffer_bytes > 0
+        && let Err(e) = socket.set_send_buffer_size(send_buffer_bytes)
+    {
         debug!(
             event = EVENT_SOCKET_OPTION_UNAVAILABLE,
             component = LOG_COMPONENT_SERVER,

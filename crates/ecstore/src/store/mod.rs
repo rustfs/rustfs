@@ -802,6 +802,14 @@ impl ECStore {
         self.pools.iter().flat_map(|pool| pool.disk_set.iter().cloned()).collect()
     }
 
+    /// Retain every member named by existing pause-backlog commit proofs.
+    /// Shrinking this cohort requires a durable membership handoff first.
+    pub(crate) fn select_scanner_pause_backlog_pool_sets(
+        disk_set: &[Arc<crate::set_disk::SetDisks>],
+    ) -> Vec<Arc<crate::set_disk::SetDisks>> {
+        disk_set.to_vec()
+    }
+
     /// Erasure sets that may receive scanner pause-backlog replicas.
     ///
     /// An actively decommissioning or already decommissioned source pool is
@@ -817,7 +825,7 @@ impl ECStore {
                 .iter()
                 .enumerate()
                 .filter(|(pool_index, _)| pool_meta.scanner_pause_backlog_pool_writable(*pool_index))
-                .flat_map(|(_, pool)| pool.disk_set.iter().cloned())
+                .flat_map(|(_, pool)| Self::select_scanner_pause_backlog_pool_sets(&pool.disk_set))
                 .collect()
         })
     }
