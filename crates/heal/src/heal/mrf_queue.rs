@@ -444,26 +444,45 @@ impl MrfQueue {
         }
     }
 
-    pub(crate) fn try_push_typed(&mut self, intent: MrfIntent) -> MrfQueuePushResult {
+    fn try_push_typed(&mut self, intent: MrfIntent) -> MrfQueuePushResult {
+        self.try_push_with_limits(intent, self.capacity, self.byte_budget, usize::MAX)
+    }
+
+    // Own the ingress lease until either the queue accepts it or it can be released.
+    fn try_push_with_limits(
+        &mut self,
+        intent: MrfIntent,
+        capacity: usize,
+        byte_budget: usize,
+        journal_budget: usize,
+    ) -> MrfQueuePushResult {
         if intent.bucket.len() > MRF_MAX_IDENTITY_COMPONENT || intent.object.len() > MRF_MAX_IDENTITY_COMPONENT {
+            rustfs_common::mrf_channel::release_mrf_intent(&intent);
             counter!("rustfs_heal_mrf_dropped_total", "reason" => "identity_oversized").increment(1);
             return MrfQueuePushResult::Rejected;
         }
+
         let key = queue_key(&intent);
-        if self.pending_keys.contains(&key) {
-            counter!("rustfs_heal_mrf_coalesced_total", "layer" => "queue").increment(1);
-            return MrfQueuePushResult::Coalesced;
-        }
         let cost = intent.estimated_bytes();
-        if self.pending.len() >= self.capacity || self.bytes + cost > self.byte_budget {
-            counter!("rustfs_heal_mrf_dropped_total", "reason" => "queue_overflow").increment(1);
-            return MrfQueuePushResult::Rejected;
+        let journal_cost = journal_record_len(&intent);
+        if self.pending.len() >= capacity || self.bytes + cost > byte_budget || self.journal_bytes + journal_cost > journal_budget
+        {
+            // Existing work remains coalescible even when a new record would not fit.
+            if !self.pending_keys.contains(&key) {
+                rustfs_common::mrf_channel::release_mrf_intent(&intent);
+                counter!("rustfs_heal_mrf_dropped_total", "reason" => "queue_overflow").increment(1);
+                return MrfQueuePushResult::Rejected;
+            }
+        } else if self.pending_keys.insert(key) {
+            self.bytes += cost;
+            self.journal_bytes += journal_cost;
+            self.pending.push_back(intent);
+            return MrfQueuePushResult::Enqueued;
         }
-        self.bytes += cost;
-        self.journal_bytes += journal_record_len(&intent);
-        self.pending_keys.insert(key);
-        self.pending.push_back(intent);
-        MrfQueuePushResult::Enqueued
+
+        rustfs_common::mrf_channel::release_mrf_intent(&intent);
+        counter!("rustfs_heal_mrf_coalesced_total", "layer" => "queue").increment(1);
+        MrfQueuePushResult::Coalesced
     }
 
     fn raise_limits_for_replay(&mut self, intents: usize, bytes: usize) {
@@ -1506,24 +1525,19 @@ impl MrfRuntime {
             }
             return;
         }
-        if !self.queue.pending_keys.contains(&queue_key(&intent))
-            && (self.queue.depth() + self.partial_writes.depth() >= self.queue.capacity
-                || self.queue.bytes() + self.partial_writes.bytes() + intent.estimated_bytes() > self.queue.byte_budget
-                || self.queue.journal_bytes + self.partial_writes.checkpoint_bytes().journal + journal_record_len(&intent)
-                    > self.config.journal_max_bytes)
+        let available_entries = self.queue.capacity.saturating_sub(self.partial_writes.depth());
+        let available_bytes = self.queue.byte_budget.saturating_sub(self.partial_writes.bytes());
+        let available_journal = self
+            .config
+            .journal_max_bytes
+            .saturating_sub(self.partial_writes.checkpoint_bytes().journal);
+        if self
+            .queue
+            .try_push_with_limits(intent, available_entries, available_bytes, available_journal)
+            == MrfQueuePushResult::Enqueued
         {
-            rustfs_common::mrf_channel::release_mrf_intent(&intent);
-            counter!("rustfs_heal_mrf_dropped_total", "reason" => "queue_overflow").increment(1);
-            return;
-        }
-        match self.queue.try_push_typed(intent.clone()) {
-            MrfQueuePushResult::Enqueued => {
-                self.new_since_flush += 1;
-                self.dirty = true;
-            }
-            MrfQueuePushResult::Coalesced | MrfQueuePushResult::Rejected => {
-                rustfs_common::mrf_channel::release_mrf_intent(&intent);
-            }
+            self.new_since_flush += 1;
+            self.dirty = true;
         }
     }
 
@@ -2706,14 +2720,8 @@ async fn replay_into(
             partial_writes.push((intent, restored));
             continue;
         }
-        let result = queue.try_push_typed(intent.clone());
-        match result {
-            MrfQueuePushResult::Enqueued => {}
-            MrfQueuePushResult::Coalesced => rustfs_common::mrf_channel::release_mrf_intent(&intent),
-            MrfQueuePushResult::Rejected => {
-                rearm_incomplete = true;
-                rustfs_common::mrf_channel::release_mrf_intent(&intent);
-            }
+        if queue.try_push_typed(intent) == MrfQueuePushResult::Rejected {
+            rearm_incomplete = true;
         }
     }
     if retired_system_metadata > 0 {
@@ -5265,6 +5273,40 @@ mod tests {
             !tiny.try_push(intent("bucket", "object2", 0)),
             "byte budget must drop before the second intent fits"
         );
+    }
+
+    #[test]
+    fn full_mrf_ingress_keeps_existing_work_coalescible_at_every_limit() {
+        let original = intent("bucket", "first", 0);
+        let duplicate = intent("bucket", "first", 1);
+        let distinct = intent("bucket", "other", 0);
+        let resident = original.estimated_bytes();
+        let journal = journal_record_len(&original);
+
+        for (max_entries, max_resident, max_journal) in [
+            (1, usize::MAX, usize::MAX),
+            (usize::MAX, resident, usize::MAX),
+            (usize::MAX, usize::MAX, journal),
+        ] {
+            let mut queue = MrfQueue::new(usize::MAX, usize::MAX);
+            assert_eq!(
+                queue.try_push_with_limits(original.clone(), max_entries, max_resident, max_journal),
+                MrfQueuePushResult::Enqueued,
+            );
+            assert_eq!(
+                queue.try_push_with_limits(duplicate.clone(), max_entries, max_resident, max_journal),
+                MrfQueuePushResult::Coalesced,
+            );
+            assert_eq!(
+                queue.try_push_with_limits(distinct.clone(), max_entries, max_resident, max_journal),
+                MrfQueuePushResult::Rejected,
+            );
+            assert_eq!(queue.depth(), 1);
+            assert_eq!(queue.bytes(), resident);
+            assert_eq!(queue.journal_bytes, journal);
+            let pending = queue.pop_front().expect("the original record remains executable");
+            assert_eq!(pending.attempts, original.attempts);
+        }
     }
 
     #[test]
