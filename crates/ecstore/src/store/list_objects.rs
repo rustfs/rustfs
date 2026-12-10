@@ -95,7 +95,7 @@ tokio::task_local! {
 async fn walk_test_stream(
     cancel: &CancellationToken,
     sender: &Sender<MetaCacheEntry>,
-) -> Option<std::result::Result<ListPathRawOutcome, rustfs_filemeta::Error>> {
+) -> Option<crate::disk::error::Result<()>> {
     let mut input = WALK_TEST_INPUTS
         .try_with(|inputs| inputs.borrow_mut().pop_front())
         .ok()
@@ -111,7 +111,7 @@ async fn walk_test_stream(
             result = sender.send(entry) => if result.is_err() { break; },
         }
     }
-    Some(Ok(ListPathRawOutcome::default()))
+    Some(Ok(()))
 }
 
 enum ListingMergeOutput {
