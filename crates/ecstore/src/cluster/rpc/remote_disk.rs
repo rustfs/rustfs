@@ -18105,8 +18105,8 @@ mod tests {
 
         let before_write = disk.host_completed_ops();
         record_host_disk_timeout(&addr, &format!("{addr}/disk0"));
-        record_host_disk_timeout(&addr, &format!("{addr}/disk1"));
-        assert!(is_host_timeout_degraded(&addr));
+        // One stale timeout leaves the write admissible. Two would intentionally fast-fail.
+        assert!(!is_host_timeout_degraded(&addr));
 
         let _writer = disk
             .create_file("bucket", "bucket", "object/part.1", 16)
@@ -18116,9 +18116,10 @@ mod tests {
             disk.host_completed_ops() > before_write,
             "successful HTTP data-plane open_write must advance host progress"
         );
+        record_host_disk_timeout(&addr, &format!("{addr}/disk1"));
         assert!(
             !is_host_timeout_degraded(&addr),
-            "successful HTTP data-plane open_write must clear stale host timeout degradation"
+            "successful HTTP data-plane open_write must clear the earlier disk timeout"
         );
 
         let before_read = disk.host_completed_ops();
