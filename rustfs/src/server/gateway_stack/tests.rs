@@ -1520,12 +1520,19 @@ fn early_auth_handoff_enforces_exact_binding_and_one_shot_consumption() {
         code: rustfs_s3_types::S3ErrorCode::NoSuchBucket,
         message: "captured-pre-authz".to_owned(),
     };
+    let expected_req_ctx = crate::storage_api::server::http::request_context::RequestContext::fallback();
+    let expected_req_id = expected_req_ctx.request_id.clone();
     handoff.store(
         42,
         Some("ak-1".to_owned()),
         Some("tok-1".to_owned()),
         info,
-        Some(sample_headers),
+        EarlyEnvelopeParts {
+            headers: Some(sample_headers),
+            request_context: Some(expected_req_ctx),
+            region: Some("us-east-1".to_owned()),
+            service: Some("s3".to_owned()),
+        },
         Some(AuthorizedReadProof {
             operation: "GetObject",
             bucket: "b".to_owned(),
@@ -1535,11 +1542,30 @@ fn early_auth_handoff_enforces_exact_binding_and_one_shot_consumption() {
         }),
     );
 
-    // Header handoff matches server_ctx and is one-shot.
-    assert!(handoff.take_headers(999).is_none(), "wrong server_ctx must not consume headers");
-    let handed_headers = handoff.take_headers(42).expect("matching server_ctx must take headers");
+    // Envelope-parts handoff matches server_ctx and access_key and is one-shot.
+    assert!(
+        handoff.take_envelope_parts(999, Some("ak-1")).is_none(),
+        "wrong server_ctx must not consume envelope parts"
+    );
+    assert!(
+        handoff.take_envelope_parts(42, Some("ak-other")).is_none(),
+        "wrong access_key must not consume envelope parts"
+    );
+    let handed_parts = handoff
+        .take_envelope_parts(42, Some("ak-1"))
+        .expect("matching server_ctx and access_key must take envelope parts");
+    let handed_headers = handed_parts.headers.expect("headers must be preserved");
     assert_eq!(handed_headers.get(http::header::HOST).unwrap(), "example.test");
-    assert!(handoff.take_headers(42).is_none(), "header handoff must be one-shot");
+    assert_eq!(
+        handed_parts.request_context.as_ref().map(|c| c.request_id.as_str()),
+        Some(expected_req_id.as_str())
+    );
+    assert_eq!(handed_parts.region.as_deref(), Some("us-east-1"));
+    assert_eq!(handed_parts.service.as_deref(), Some("s3"));
+    assert!(
+        handoff.take_envelope_parts(42, Some("ak-1")).is_none(),
+        "envelope-parts handoff must be one-shot"
+    );
 
     // Caller binding succeeds once and rejects second consumption.
     let taken = handoff
@@ -1571,7 +1597,7 @@ fn early_auth_handoff_enforces_exact_binding_and_one_shot_consumption() {
         Some("ak-1".to_owned()),
         None,
         ReqInfo::default(),
-        None,
+        EarlyEnvelopeParts::default(),
         Some(AuthorizedReadProof {
             operation: "GetObject",
             bucket: "b".to_owned(),
@@ -1592,7 +1618,7 @@ fn early_auth_handoff_enforces_exact_binding_and_one_shot_consumption() {
         Some("ak-1".to_owned()),
         None,
         ReqInfo::default(),
-        None,
+        EarlyEnvelopeParts::default(),
         Some(AuthorizedReadProof {
             operation: "GetObject",
             bucket: "b".to_owned(),
@@ -1647,6 +1673,20 @@ async fn live_root_caches_arc_and_invalidates_on_credential_rotation() {
         "credential rotation must invalidate cached Arc<RootCredentials>"
     );
     assert_eq!(rotated.access_key(), "cachedroottwo");
+
+    // Rotating only the secret key (same access key) must also invalidate the cache.
+    let _ = context.publish_action_credentials(rustfs_credentials::Credentials {
+        access_key: "cachedroottwo".to_owned(),
+        secret_key: "cached-root-secret-three".to_owned(),
+        status: "on".to_owned(),
+        ..Default::default()
+    });
+    let secret_rotated = lookup().expect("secret-rotated root lookup");
+    assert!(
+        !Arc::ptr_eq(&rotated, &secret_rotated),
+        "secret-only rotation must invalidate cached Arc<RootCredentials>"
+    );
+    assert_eq!(secret_rotated.access_key(), "cachedroottwo");
 }
 
 /// Verifies that `GatewayStack`'s `SigV4Authenticator` selects the build's expected crypto backend

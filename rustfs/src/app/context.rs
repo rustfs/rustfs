@@ -24,7 +24,7 @@ mod runtime_sources;
 mod server_slot;
 mod startup;
 
-pub(crate) use envelope::RequestHead;
+pub(crate) use envelope::{DirectEnvelopeParts, EarlyHandoffEnvelopeParts, RequestHead};
 pub use envelope::{RequestCredentials, RequestEnvelope};
 pub(crate) use envelope::{authorize_owned_internal_object_request, authorize_owned_request};
 pub use global::*;
@@ -268,6 +268,11 @@ pub async fn resolve_local_node_name() -> Option<String> {
 /// Resolve action credentials using AppContext-first precedence.
 pub fn resolve_action_credentials() -> Option<Credentials> {
     get_global_app_context().and_then(resolve_action_credentials_with)
+}
+
+/// Resolve shared action credentials using AppContext-first precedence without cloning.
+pub fn resolve_action_credentials_shared() -> Option<Arc<Credentials>> {
+    get_global_app_context().and_then(|context| context.action_credentials_ref().get_shared())
 }
 
 /// Resolve region using AppContext-first precedence.

@@ -318,13 +318,15 @@ impl Default for HttpCompressionConfig {
 /// the number of configured extensions/MIME patterns.
 #[derive(Clone, Debug)]
 pub struct HttpCompressionPredicate {
-    config: HttpCompressionConfig,
+    config: std::sync::Arc<HttpCompressionConfig>,
 }
 
 impl HttpCompressionPredicate {
     /// Create a new compression predicate with the given configuration
     pub fn new(config: HttpCompressionConfig) -> Self {
-        Self { config }
+        Self {
+            config: std::sync::Arc::new(config),
+        }
     }
 }
 

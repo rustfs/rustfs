@@ -55,10 +55,9 @@ pub struct EmptyBodyContentLengthCompatService<S> {
 
 impl<S, ReqBody, ResBody> Service<HttpRequest<ReqBody>> for EmptyBodyContentLengthCompatService<S>
 where
-    S: Service<HttpRequest<ReqBody>, Response = Response<ResBody>> + Clone + Send + 'static,
+    S: Service<HttpRequest<ReqBody>, Response = Response<ResBody>>,
     S::Future: Send + 'static,
     S::Error: Into<Box<dyn std::error::Error + Send + Sync>> + Send + 'static,
-    ReqBody: Send + 'static,
     ResBody: Send + 'static,
 {
     type Response = Response<ResBody>;
@@ -76,8 +75,8 @@ where
             req.headers_mut().remove(http::header::TRANSFER_ENCODING);
         }
 
-        let mut inner = self.inner.clone();
-        Box::pin(async move { inner.call(req).await.map_err(Into::into) })
+        let inner_fut = self.inner.call(req);
+        Box::pin(async move { inner_fut.await.map_err(Into::into) })
     }
 }
 

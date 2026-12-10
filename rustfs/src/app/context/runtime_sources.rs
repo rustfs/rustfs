@@ -154,6 +154,15 @@ pub fn action_credentials() -> Option<Credentials> {
     get_global_action_cred()
 }
 
+pub fn action_credentials_shared() -> Option<Arc<Credentials>> {
+    static GLOBAL_SHARED: std::sync::OnceLock<Arc<Credentials>> = std::sync::OnceLock::new();
+    if let Some(shared) = GLOBAL_SHARED.get() {
+        return Some(Arc::clone(shared));
+    }
+    let cred = get_global_action_cred()?;
+    Some(Arc::clone(GLOBAL_SHARED.get_or_init(|| Arc::new(cred))))
+}
+
 pub fn region() -> Option<rustfs_s3_types::Region> {
     get_global_region()
 }
