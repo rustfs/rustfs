@@ -68,6 +68,7 @@ ALL_TARGETS = (
     "path_containment",
     "peer_ip_snapshot",
     "policy_ingress",
+    "replication_expired_retention",
     "sigv4_request",
 )
 
@@ -124,6 +125,7 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
     "path_containment": ("crates/ecstore/**", "crates/utils/**"),
     "peer_ip_snapshot": ("rustfs/src/server/http/cluster_peer_ips.rs", "rustfs/src/server/http/cluster_peer_ips/**"),
     "policy_ingress": ("crates/policy/**", "crates/security-governance/**", "rustfs/src/vector/**"),
+    "replication_expired_retention": ("crates/replication/**", "crates/ecstore/src/bucket/replication/**"),
     "sigv4_request": ("crates/signer/**", "crates/utils/**", "rustfs/src/auth.rs"),
 }
 

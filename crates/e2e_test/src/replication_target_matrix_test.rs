@@ -31,14 +31,14 @@
 //! Adding a target behavior the fleet has shown: add the mode to the fake
 //! target, add a row here, and record any cell that is red before the fix.
 
-use crate::common::{init_logging, replication_fast_env};
+use crate::common::{RustFSTestEnvironment, admin_request, init_logging, replication_fast_env};
 use crate::fake_s3_target::{BucketMode, FAKE_ACCESS_KEY, FAKE_SECRET_KEY};
 use crate::fake_s3_target::{FakeS3Target, FaultAction as FakeTargetFault, Operation as FakeTargetOperation, RequestRecord};
 use crate::on_demand_migration::common::{OdmEnvOptions, OdmTestEnv, fake_source_client};
 use crate::replication_extension_test::{
     LOOPBACK_REPLICATION_TARGET_ENV, ReplicationTargetOptions, delete_bucket_replication, enable_bucket_versioning,
     get_replication_reset_status, put_bucket_replication, put_bucket_replication_with_delete_statuses,
-    set_replication_target_with_options, start_bucket_replication_reset,
+    send_set_replication_target_update_request, set_replication_target_with_options, start_bucket_replication_reset,
 };
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::ProvideErrorMetadata;
@@ -235,8 +235,8 @@ impl ObjectShape {
                     .await?;
                 Ok(body)
             }
-            ObjectShape::Multipart => multipart_put(client, bucket, key, 0x44, false).await,
-            ObjectShape::LockedMultipart => multipart_put(client, bucket, key, 0x55, true).await,
+            ObjectShape::Multipart => multipart_put(client, bucket, key, 0x44, None).await,
+            ObjectShape::LockedMultipart => multipart_put(client, bucket, key, 0x55, Some(retain_until())).await,
             ObjectShape::OdmPreservedMd5Multipart => odm_preserved_md5_multipart(env, bucket, key).await,
             ObjectShape::Checksummed => {
                 let body = payload(40 * 1024, 0x66);
@@ -315,6 +315,169 @@ async fn matrix_mint_own_version_ids_redrive_does_not_duplicate() -> TestResult 
     run_redrive_does_not_duplicate(RedriveObjects::Plaintext).await
 }
 
+#[tokio::test]
+async fn expired_retention_replication_stops_automatic_redrive_after_restart() -> TestResult {
+    init_logging();
+    let target = FakeS3Target::start().await?;
+    let target_bucket = "expired-retention-target";
+    target.create_bucket_with_object_lock(target_bucket);
+    let mut env = replication_fast_env();
+    env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    env.extend_from_slice(&[
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("HTTP_PROXY", ""),
+        ("HTTPS_PROXY", ""),
+        ("RUSTFS_SCANNER_CYCLE", "1"),
+        ("RUSTFS_SCANNER_START_DELAY_SECS", "1"),
+    ]);
+    let mut source = RustFSTestEnvironment::new().await?;
+    source.start_rustfs_server_with_env(vec![], &env).await?;
+    let client = source.create_s3_client();
+    let bucket = "expired-retention-source";
+    client
+        .create_bucket()
+        .bucket(bucket)
+        .object_lock_enabled_for_bucket(true)
+        .send()
+        .await?;
+    enable_bucket_versioning(&source, bucket).await?;
+
+    let expired = "expired.bin";
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let deadline = DateTime::from_secs(i64::try_from(now)? + 8);
+    client
+        .put_object()
+        .bucket(bucket)
+        .key(expired)
+        .object_lock_mode(ObjectLockMode::Compliance)
+        .object_lock_retain_until_date(deadline)
+        .body(ByteStream::from_static(b"retained payload"))
+        .send()
+        .await?;
+    let expired_multipart = "expired-multipart.bin";
+    multipart_put(&client, bucket, expired_multipart, 0x66, Some(deadline)).await?;
+    sleep(Duration::from_secs(9)).await;
+
+    let writes = [
+        (expired, FakeTargetOperation::PutObject),
+        (expired_multipart, FakeTargetOperation::CreateMultipartUpload),
+    ];
+    for (key, op) in writes {
+        target.inject_for_key(op, key, FakeTargetFault::ExpiredRetention, 16);
+    }
+    let arn = set_replication_target_with_options(
+        &source,
+        bucket,
+        ReplicationTargetOptions {
+            endpoint: &target.address(),
+            access_key: FAKE_ACCESS_KEY,
+            secret_key: FAKE_SECRET_KEY,
+            target_bucket,
+            secure: false,
+            skip_tls_verify: false,
+            ca_cert_pem: None,
+        },
+    )
+    .await?;
+    put_bucket_replication(&source, bucket, &arn).await?;
+    for (key, _) in writes {
+        assert_eq!(wait_for_terminal_replication_status(&client, bucket, key).await?, "FAILED");
+    }
+
+    let count = |key, op| {
+        target
+            .requests()
+            .iter()
+            .filter(|request| request.operation == op && request.key.as_deref() == Some(key))
+            .count()
+    };
+    for (key, op) in writes {
+        assert_eq!(count(key, op), 1, "{key}");
+    }
+
+    // A validation error with identical code and text on an unlocked version
+    // is retryable. Its success also confirms a healthy worker and target.
+    let unlocked = "unlocked.bin";
+    target.inject_for_key(FakeTargetOperation::PutObject, unlocked, FakeTargetFault::ExpiredRetention, 1);
+    client
+        .put_object()
+        .bucket(bucket)
+        .key(unlocked)
+        .body(ByteStream::from_static(b"plain"))
+        .send()
+        .await?;
+    wait_for_replication_status_and_single_version(&client, bucket, &target, target_bucket, unlocked).await?;
+    let heads = writes.map(|(key, _)| count(key, FakeTargetOperation::HeadObject));
+    source.restart_server_preserving_data(vec![], &env).await?;
+    // The restarted server has one bucket with three one-version objects. Require
+    // a completed physical scan covering all three before checking the request counts.
+    wait_until("post-restart scan of the replication bucket", || async {
+        let (status, body) = admin_request(
+            &source.url,
+            http::Method::GET,
+            "/rustfs/admin/v3/scanner/status",
+            None,
+            &source.access_key,
+            &source.secret_key,
+        )
+        .await?;
+        assert_eq!(status, http::StatusCode::OK);
+        let report: serde_json::Value = serde_json::from_str(&body)?;
+        let metrics = &report["metrics"];
+        Ok(metrics["last_cycle_result"].as_str() == Some("success")
+            && metrics["last_cycle_objects_scanned"]
+                .as_u64()
+                .is_some_and(|scanned| scanned >= 3))
+    })
+    .await?;
+    for ((key, op), head_count) in writes.into_iter().zip(heads) {
+        assert_eq!(count(key, FakeTargetOperation::HeadObject), head_count, "{key}");
+        assert_eq!(count(key, op), 1, "{key}");
+        assert_eq!(wait_for_terminal_replication_status(&client, bucket, key).await?, "FAILED");
+    }
+
+    let (reset_arn, _) = start_bucket_replication_reset(&source, bucket).await?;
+    assert_eq!(reset_arn, arn);
+    timeout(Duration::from_secs(30), async {
+        while writes.iter().any(|&(key, op)| count(key, op) < 2) {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?;
+    sleep(Duration::from_secs(3)).await;
+    for (key, op) in writes {
+        assert_eq!(count(key, op), 2, "{key}");
+        assert_eq!(wait_for_terminal_replication_status(&client, bucket, key).await?, "FAILED");
+    }
+    assert_eq!(count(expired_multipart, FakeTargetOperation::UploadPart), 0);
+
+    let replacement = FakeS3Target::start().await?;
+    let replacement_bucket = "accepts-expired-retention";
+    replacement.create_bucket_with_object_lock(replacement_bucket);
+    let response = send_set_replication_target_update_request(
+        &source,
+        bucket,
+        &["creds"],
+        serde_json::json!({
+            "arn": arn,
+            "endpoint": replacement.address(),
+            "credentials": { "accessKey": FAKE_ACCESS_KEY, "secretKey": FAKE_SECRET_KEY },
+            "targetbucket": replacement_bucket,
+            "secure": false,
+            "type": "replication"
+        }),
+    )
+    .await?;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(response.json::<String>().await?, arn);
+    for (key, op) in writes {
+        wait_for_replication_status_and_single_version(&client, bucket, &replacement, replacement_bucket, key).await?;
+        assert_eq!(replacement.count_requests(op, key), 1, "{key}");
+        assert_eq!(count(key, op), 2, "{key}");
+    }
+    Ok(())
+}
+
 /// The same re-drives for SSE-KMS objects against a target that also computes
 /// its own ETags (AWS S3). The source ETag is a keyed fingerprint
 /// (docs/operations/encrypted-etags.md) while the replica reports the MD5 of
@@ -348,10 +511,13 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
         ("NO_PROXY", "127.0.0.1,localhost"),
         ("HTTP_PROXY", ""),
         ("HTTPS_PROXY", ""),
-        // The scanner heal pass is what re-drives a FAILED object.
         ("RUSTFS_SCANNER_CYCLE", "1"),
         ("RUSTFS_SCANNER_START_DELAY_SECS", "1"),
     ]);
+    if encrypted {
+        // Only MRF can reconcile the lost response in this variant.
+        env_vars.push(("RUSTFS_SCANNER_ENABLED", "false"));
+    }
     let env = OdmTestEnv::start_with(OdmEnvOptions {
         env: env_vars,
         local_kms: encrypted,
@@ -430,7 +596,7 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
         }
     }
 
-    // Shape 1: the PUT is stored, its response never arrives, heal re-drives.
+    // Shape 1: the PUT is stored, its response never arrives, and recovery re-drives.
     let heal_key = "redrive/heal.bin";
     target.inject_for_key(FakeTargetOperation::PutObject, heal_key, FakeTargetFault::DisconnectAfterResponse, 1);
     let healed = put(heal_key, 0x02, 8 * 1024).await?;
@@ -922,9 +1088,8 @@ async fn wait_for_replication_status_and_single_version(
     target_bucket: &str,
     key: &str,
 ) -> TestResult {
-    // The lost PUT response first settles the object FAILED; only the next
-    // scanner heal pass can turn that into COMPLETED, so FAILED is transient
-    // here and the wait is for COMPLETED alone.
+    // A lost PUT response may temporarily report FAILED before recovery
+    // can prove the replica exists. Wait for COMPLETED alone.
     let converged = async {
         loop {
             let head = source_client.head_object().bucket(source_bucket).key(key).send().await?;
@@ -1314,15 +1479,15 @@ async fn multipart_put(
     bucket: &str,
     key: &str,
     fill: u8,
-    locked: bool,
+    lock_deadline: Option<DateTime>,
 ) -> Result<Bytes, Box<dyn Error + Send + Sync>> {
     let part_one = payload(5 * 1024 * 1024, fill);
     let part_two = payload(256 * 1024, fill.wrapping_add(1));
     let mut create = client.create_multipart_upload().bucket(bucket).key(key);
-    if locked {
+    if let Some(lock_deadline) = lock_deadline {
         create = create
             .object_lock_mode(ObjectLockMode::Governance)
-            .object_lock_retain_until_date(retain_until());
+            .object_lock_retain_until_date(lock_deadline);
     }
     let upload_id = create
         .send()
