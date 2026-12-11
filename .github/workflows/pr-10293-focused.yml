@@ -1,0 +1,40 @@
+name: PR 10293 lease CI regression
+on:
+  push:
+    branches: ["cxymds/validation/pr-10293-lock-ci"]
+permissions:
+  contents: read
+jobs:
+  regressions:
+    # The ecstore test binary and ci-dev cache require the workspace builder's disk.
+    runs-on: sm-standard-4
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          persist-credentials: false
+          ref: c1fbcb1f527719da961726ae0fcf5cfbcb4c0f01
+      - name: Verify exact product commit
+        run: test "$(git rev-parse HEAD)" = "c1fbcb1f527719da961726ae0fcf5cfbcb4c0f01"
+      - uses: ./.github/actions/setup
+        with:
+          cache-shared-key: ci-dev-ea7eec74fe14
+          cache-save-if: 'false'
+          install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
+      - run: cargo fmt --all --check
+      - name: Verify the failed workspace cases and lease coverage
+        env:
+          CARGO_BUILD_JOBS: '2'
+        run: |
+          cargo nextest run --locked -p rustfs-ecstore -p rustfs-lock --lib --profile ci --no-tests fail --no-fail-fast \
+            -E 'test(/real_creation_guard_loss_(lifecycle|metadata|namespace)_(before_grant|before_retry_consume|during_rollback_metadata_cleanup)$/) | test(/(complete_fences_upload_lock_loss_before_commit|data_movement_cleanup_aborts_after_outer_lock_loss|data_movement_cleanup_aborts_after_bucket_fence_loss|commit_lock_lost_after_upload_cleans_remote_candidate_and_preserves_source|restore_finalize_rejects_acquired_lock_loss_after_commit|tagging_lock_lost_before_metadata_write_fails_closed|concurrent_queued_if_none_match_and_if_match_writes_enforce_exact_single_winner|same_name_key_writes_succeed_on_unversioned_versioned_and_hard_quota_buckets|same_name_object_write_lock_does_not_block_other_keys_on_versioned_bucket|short_write_lease_admits_reads_after_an_owner_stops_renewing|distributed_write_lock_survives_past_ttl_with_heartbeat)$/)'
+      - name: Repeat the conditional hot-key write race
+        env:
+          CARGO_BUILD_JOBS: '2'
+        run: |
+          for round in {1..8}; do
+            echo "Hot-key race round $round"
+            cargo nextest run --locked -p rustfs-ecstore -p rustfs-lock --lib --profile ci --no-tests fail \
+              -E 'test(concurrent_queued_if_none_match_and_if_match_writes_enforce_exact_single_winner)'
+          done
