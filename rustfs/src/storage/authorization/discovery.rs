@@ -103,7 +103,14 @@ impl ListBucketsIamAuthorization {
     /// `deny_only` evaluation reports whether no Deny matched, so its negation is the
     /// explicit-deny answer. An explicit deny must not fall through to the per-bucket
     /// discovery fallback: an allow on `s3:ListBucket` does not override it.
+    ///
+    /// A policy plugin answers the whole authorization, and its "not allowed" is a
+    /// missing grant, not proof that a Deny matched; the plugin owns its own decision
+    /// and the per-bucket discovery fallback stays available to plugin deployments.
     pub(crate) async fn is_list_all_my_buckets_explicitly_denied(&self) -> bool {
+        if self.prepared.uses_policy_plugin() {
+            return false;
+        }
         !self
             .iam_store
             .eval_prepared(
