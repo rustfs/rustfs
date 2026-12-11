@@ -460,8 +460,8 @@ dav-server = { version = "0.12.0", default-features = false }
 
 # Performance Analysis and Memory Profiling
 rustfs-mimalloc = { version = "0.8.0" }
-# Hotpath 0.33 infers type-qualified names for methods without explicit labels or impl_type.
-hotpath = { version = "=0.33.3", default-features = false }
+# Hotpath 0.33+ infers type-qualified names for methods without explicit labels or impl_type.
+hotpath = { version = "=0.34.0", default-features = false }
 # Snapshot testing for output format regression detection
 insta = { version = "1.49" }
 
@@ -525,6 +525,13 @@ debug = false
 [profile.profiling]
 inherits = "release"
 debug = true
+strip = "none"
+
+# hotpath-cloud benchmarks: symbols for Callgrind, fast uncached builds.
+[profile.hotpath]
+inherits = "release"
+lto = false
+codegen-units = 16
 strip = "none"
 
 # Pin upstream fixes until compatible crates.io releases are available.
