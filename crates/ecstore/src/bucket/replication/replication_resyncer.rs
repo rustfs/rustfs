@@ -45,8 +45,8 @@ use super::replication_resync_boundary::ResyncStatusType;
 #[cfg(test)]
 use super::replication_resync_boundary::should_count_head_proxy_failure;
 use super::replication_resync_boundary::{
-    BucketReplicationResyncStatus, DeleteRetryTarget, ResyncOpts, TargetReplicationResyncStatus, decode_resync_file,
-    encode_resync_file, is_version_id_mismatch, resync_state_accepts_update, resync_status_duration,
+    BucketReplicationResyncStatus, DeleteRetryTarget, RESYNC_SCAN_INCOMPLETE_ERROR, ResyncOpts, TargetReplicationResyncStatus,
+    decode_resync_file, encode_resync_file, is_version_id_mismatch, resync_state_accepts_update, resync_status_duration,
     sanitize_resync_error_detail, should_auto_resume_resync,
 };
 #[cfg(test)]
@@ -79,7 +79,6 @@ use aws_sdk_s3::types::{CompletedPart, ObjectLockLegalHoldStatus, ObjectLockRete
 use aws_smithy_types::body::SdkBody;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use futures::future::join_all;
 use futures::stream::StreamExt;
 use http::HeaderMap;
 use http_body::Frame;
@@ -100,6 +99,7 @@ use rustfs_utils::{DEFAULT_SIP_HASH_KEY, get_env_usize, sip_hash};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::pin::Pin;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::task::{Context, Poll};
@@ -117,7 +117,9 @@ use tracing::{debug, error, info, trace, warn};
 
 /// Longest a single drive read of the resync bucket walk may go unanswered.
 const BACKGROUND_WALKDIR_STALL_TIMEOUT: TokioDuration = TokioDuration::from_secs(60);
+const RESYNC_WORKER_COUNT: usize = 10;
 const RESYNC_WORKER_QUEUE_DEPTH: usize = 100;
+const RESYNC_RESULTS_CAPACITY: usize = RESYNC_WORKER_COUNT * 4;
 const ENV_REPL_RESYNC_MAX_JOBS: &str = "RUSTFS_REPL_RESYNC_MAX_JOBS";
 const DEFAULT_REPL_RESYNC_MAX_JOBS: usize = 2;
 const MAX_REPL_RESYNC_MAX_JOBS: usize = 32;
@@ -182,40 +184,57 @@ where
     }))
 }
 
-fn finish_resync_workers(
+async fn finish_resync_workers(
     worker_txs: Vec<tokio::sync::mpsc::Sender<ReplicateObjectInfo>>,
     results_tx: tokio::sync::mpsc::Sender<TargetReplicationResyncStatus>,
-    futures: Vec<JoinHandle<()>>,
-    abort: bool,
-) -> BoxFuture<'static, bool> {
-    Box::pin(async move {
-        drop(worker_txs);
-        drop(results_tx);
+    mut workers: JoinSet<()>,
+    collector: JoinHandle<()>,
+    cancellation_token: &CancellationToken,
+) -> bool {
+    drop(worker_txs);
+    drop(results_tx);
 
-        if abort {
-            for future in &futures {
-                future.abort();
+    let mut aborted = false;
+    let mut failed = false;
+    loop {
+        let result = tokio::select! {
+            biased;
+            () = cancellation_token.cancelled(), if !aborted => {
+                workers.abort_all();
+                aborted = true;
+                continue;
             }
+            result = workers.join_next() => result,
+        };
+        let Some(result) = result else {
+            break;
+        };
+        if let Err(err) = result
+            && !(aborted && err.is_cancelled())
+        {
+            failed = true;
+            error!(
+                event = EVENT_RESYNC_TASK_FAILED,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                error = %err,
+                "Replication resync worker failed"
+            );
         }
+    }
 
-        let mut failed = false;
-        for result in join_all(futures).await {
-            if let Err(err) = result
-                && !(abort && err.is_cancelled())
-            {
-                failed = true;
-                error!(
-                    event = EVENT_RESYNC_TASK_FAILED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                    error = %err,
-                    "Replication resync task failed"
-                );
-            }
-        }
-
-        failed
-    })
+    // Results accepted before cancellation still contribute to the terminal snapshot.
+    if let Err(err) = collector.await {
+        error!(
+            event = EVENT_RESYNC_TASK_FAILED,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+            error = %err,
+            "Replication resync result collector failed"
+        );
+        return true;
+    }
+    failed
 }
 
 fn has_raw_status(err: &SdkError<HeadObjectError>, status: u16) -> bool {
@@ -1324,8 +1343,6 @@ fn audit_ssec_passthrough_replica<'a>(
     })
 }
 
-static RESYNC_WORKER_COUNT: usize = 10;
-
 type ResyncCancelKey = (String, String, String);
 
 fn configured_resync_max_jobs() -> usize {
@@ -1404,6 +1421,13 @@ impl ReplicationResyncer {
     where
         S: ReplicationObjectIO,
     {
+        self.update_status(ResyncStatusUpdate::Explicit(status), opts, obj_layer)
+    }
+
+    fn update_status<S>(&self, update: ResyncStatusUpdate, opts: ResyncOpts, obj_layer: Arc<S>) -> BoxFuture<'_, Result<()>>
+    where
+        S: ReplicationObjectIO,
+    {
         Box::pin(async move {
             let (updated_target, status_duration) = {
                 let mut status_map = self.status_map.write().await;
@@ -1444,6 +1468,12 @@ impl ReplicationResyncer {
                     return Ok(());
                 }
 
+                let status = match update {
+                    ResyncStatusUpdate::Explicit(status) => status,
+                    ResyncStatusUpdate::ScanIncomplete => ResyncStatusType::ResyncFailed,
+                    ResyncStatusUpdate::ScanComplete if state.failed_count > 0 => ResyncStatusType::ResyncFailed,
+                    ResyncStatusUpdate::ScanComplete => ResyncStatusType::ResyncCompleted,
+                };
                 if state.resync_status == ResyncStatusType::ResyncCanceled && status != ResyncStatusType::ResyncCanceled {
                     debug!(
                         event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
@@ -1471,6 +1501,10 @@ impl ReplicationResyncer {
                     state.start_time = Some(now);
                 }
                 state.resync_status = status;
+                if matches!(update, ResyncStatusUpdate::ScanIncomplete) {
+                    // A partial scan can already have object failures. Scan coverage takes precedence.
+                    state.error = Some(RESYNC_SCAN_INCOMPLETE_ERROR.to_owned());
+                }
                 state.last_update = Some(now);
                 let status_duration = resync_status_duration(status, state.start_time, now);
 
@@ -1482,6 +1516,7 @@ impl ReplicationResyncer {
             // Persist through the CAS so a stale cached map can never clobber
             // states other nodes finalized for other targets; re-run the staleness
             // and canceled-is-terminal guards against the freshest persisted entry.
+            let status = updated_target.resync_status;
             let updated_last_update = updated_target.last_update;
             let (final_map, saved) = update_resync_status_cas(&opts.bucket, obj_layer, |persisted| {
                 if let Some(current) = persisted.targets_map.get(&opts.arn) {
@@ -1541,63 +1576,87 @@ impl ReplicationResyncer {
         })
     }
 
-    pub fn inc_stats<'a>(&'a self, status: &'a TargetReplicationResyncStatus, opts: ResyncOpts) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            let mut status_map = self.status_map.write().await;
-            let now = OffsetDateTime::now_utc();
+    pub(super) async fn record_progress(
+        &self,
+        opts: &ResyncOpts,
+        results: impl IntoIterator<Item = TargetReplicationResyncStatus>,
+    ) {
+        let mut totals = TargetReplicationResyncStatus::default();
+        let mut last_object = None;
+        for result in results {
+            last_object = Some(result.object);
+            totals.replicated_count += result.replicated_count;
+            totals.replicated_size += result.replicated_size;
+            totals.failed_count += result.failed_count;
+            totals.failed_size += result.failed_size;
+            if totals.error.is_none() && result.failed_count > 0 {
+                totals.error = result.error.filter(|detail| !detail.trim().is_empty());
+            }
+        }
+        let Some(last_object) = last_object else {
+            return;
+        };
 
-            let bucket_status = if let Some(bucket_status) = status_map.get_mut(&opts.bucket) {
-                bucket_status
+        let mut status_map = self.status_map.write().await;
+        let now = OffsetDateTime::now_utc();
+
+        let bucket_status = if let Some(bucket_status) = status_map.get_mut(&opts.bucket) {
+            bucket_status
+        } else {
+            let mut bucket_status = BucketReplicationResyncStatus::new();
+            bucket_status.id = 0;
+            status_map.insert(opts.bucket.clone(), bucket_status);
+            status_map.get_mut(&opts.bucket).expect("bucket should be in status map")
+        };
+
+        let state = if let Some(state) = bucket_status.targets_map.get_mut(&opts.arn) {
+            state
+        } else {
+            let state = TargetReplicationResyncStatus::new();
+            bucket_status.targets_map.insert(opts.arn.clone(), state);
+            bucket_status
+                .targets_map
+                .get_mut(&opts.arn)
+                .expect("ARN should be in targets map")
+        };
+
+        if !resync_state_accepts_update(state, opts) {
+            debug!(
+                event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                bucket = %opts.bucket,
+                arn = %opts.arn,
+                incoming_resync_id = %opts.resync_id,
+                current_resync_id = %state.resync_id,
+                reason = "stale_stats_update",
+                "Skipped stale resync stats update"
+            );
+            return;
+        }
+
+        if state.resync_id.is_empty() {
+            state.resync_id = opts.resync_id.clone();
+        }
+        if state.bucket.is_empty() {
+            state.bucket = opts.bucket.clone();
+        }
+        state.object = last_object;
+        state.replicated_count += totals.replicated_count;
+        state.replicated_size += totals.replicated_size;
+        state.failed_count += totals.failed_count;
+        state.failed_size += totals.failed_size;
+        if state.error.is_none()
+            && let Some(detail) = totals.error.as_deref().and_then(sanitize_resync_error_detail)
+        {
+            state.error = Some(if detail == RESYNC_SCAN_INCOMPLETE_ERROR {
+                "target request failed".to_owned()
             } else {
-                let mut bucket_status = BucketReplicationResyncStatus::new();
-                bucket_status.id = 0;
-                status_map.insert(opts.bucket.clone(), bucket_status);
-                status_map.get_mut(&opts.bucket).expect("bucket should be in status map")
-            };
-
-            let state = if let Some(state) = bucket_status.targets_map.get_mut(&opts.arn) {
-                state
-            } else {
-                let state = TargetReplicationResyncStatus::new();
-                bucket_status.targets_map.insert(opts.arn.clone(), state);
-                bucket_status
-                    .targets_map
-                    .get_mut(&opts.arn)
-                    .expect("ARN should be in targets map")
-            };
-
-            if !resync_state_accepts_update(state, &opts) {
-                debug!(
-                    event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                    bucket = %opts.bucket,
-                    arn = %opts.arn,
-                    incoming_resync_id = %opts.resync_id,
-                    current_resync_id = %state.resync_id,
-                    reason = "stale_stats_update",
-                    "Skipped stale resync stats update"
-                );
-                return;
-            }
-
-            if state.resync_id.is_empty() {
-                state.resync_id = opts.resync_id.clone();
-            }
-            if state.bucket.is_empty() {
-                state.bucket = opts.bucket.clone();
-            }
-            state.object = status.object.clone();
-            state.replicated_count += status.replicated_count;
-            state.replicated_size += status.replicated_size;
-            state.failed_count += status.failed_count;
-            state.failed_size += status.failed_size;
-            if state.error.is_none() && status.failed_count > 0 {
-                state.error = status.error.as_deref().and_then(sanitize_resync_error_detail);
-            }
-            state.last_update = Some(now);
-            bucket_status.last_update = Some(now);
-        })
+                detail
+            });
+        }
+        state.last_update = Some(now);
+        bucket_status.last_update = Some(now);
     }
 
     fn reset_recovered_scan_progress<'a>(&'a self, opts: &'a ResyncOpts) -> BoxFuture<'a, bool> {
@@ -1623,17 +1682,6 @@ impl ReplicationResyncer {
             state.object.clear();
             state.error = None;
             true
-        })
-    }
-
-    fn target_has_resync_failures<'a>(&'a self, opts: &'a ResyncOpts) -> BoxFuture<'a, bool> {
-        Box::pin(async move {
-            self.status_map
-                .read()
-                .await
-                .get(&opts.bucket)
-                .and_then(|status| status.targets_map.get(&opts.arn))
-                .is_some_and(|status| status.failed_count > 0)
         })
     }
 
@@ -1711,12 +1759,12 @@ impl ReplicationResyncer {
 
     fn resync_bucket_mark_status<S: ReplicationObjectIO>(
         &self,
-        status: ResyncStatusType,
+        update: ResyncStatusUpdate,
         opts: ResyncOpts,
         storage: Arc<S>,
     ) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            if let Err(err) = self.mark_status(status, opts.clone(), storage.clone()).await {
+            if let Err(err) = self.update_status(update, opts.clone(), storage).await {
                 error!(
                     event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
                     component = LOG_COMPONENT_ECSTORE,
@@ -1799,8 +1847,12 @@ impl ReplicationResyncer {
                         error = %err,
                         "Failed to look up replication config during resync"
                     );
-                    self.resync_bucket_mark_status(ResyncStatusType::ResyncFailed, opts.clone(), storage.clone())
-                        .await;
+                    self.resync_bucket_mark_status(
+                        ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncFailed),
+                        opts.clone(),
+                        storage.clone(),
+                    )
+                    .await;
                     return None;
                 }
             };
@@ -1817,8 +1869,12 @@ impl ReplicationResyncer {
                         reason = "target_list_failed",
                         "Failed to list bucket targets during resync"
                     );
-                    self.resync_bucket_mark_status(ResyncStatusType::ResyncFailed, opts.clone(), storage.clone())
-                        .await;
+                    self.resync_bucket_mark_status(
+                        ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncFailed),
+                        opts.clone(),
+                        storage.clone(),
+                    )
+                    .await;
                     return None;
                 }
             };
@@ -1835,8 +1891,12 @@ impl ReplicationResyncer {
                     reason = "replication_config_invalid",
                     "Replication resync config is invalid"
                 );
-                self.resync_bucket_mark_status(ResyncStatusType::ResyncFailed, opts.clone(), storage.clone())
-                    .await;
+                self.resync_bucket_mark_status(
+                    ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncFailed),
+                    opts.clone(),
+                    storage.clone(),
+                )
+                .await;
                 return None;
             }
 
@@ -1860,8 +1920,12 @@ impl ReplicationResyncer {
                     reason = "target_arn_missing_from_replication_config",
                     "Replication resync target ARN missing from replication config"
                 );
-                self.resync_bucket_mark_status(ResyncStatusType::ResyncFailed, opts.clone(), storage.clone())
-                    .await;
+                self.resync_bucket_mark_status(
+                    ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncFailed),
+                    opts.clone(),
+                    storage.clone(),
+                )
+                .await;
                 return None;
             }
 
@@ -1875,8 +1939,12 @@ impl ReplicationResyncer {
                     reason = "target_client_missing",
                     "Replication resync target client missing from bucket targets"
                 );
-                self.resync_bucket_mark_status(ResyncStatusType::ResyncFailed, opts.clone(), storage.clone())
-                    .await;
+                self.resync_bucket_mark_status(
+                    ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncFailed),
+                    opts.clone(),
+                    storage.clone(),
+                )
+                .await;
                 return None;
             };
 
@@ -1912,52 +1980,6 @@ impl ReplicationResyncer {
         })
     }
 
-    /// Drain and join the resync worker tasks after a fatal dispatch error,
-    /// logging any observed task failure and persisting the failed status.
-    fn finish_resync_failed<'a, S: ReplicationObjectIO>(
-        &'a self,
-        worker_txs: Vec<tokio::sync::mpsc::Sender<ReplicateObjectInfo>>,
-        results_tx: tokio::sync::mpsc::Sender<TargetReplicationResyncStatus>,
-        futures: Vec<JoinHandle<()>>,
-        join_failure_reason: &'a str,
-        opts: &'a ResyncOpts,
-        storage: &'a Arc<S>,
-    ) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            let worker_failed = finish_resync_workers(worker_txs, results_tx, futures, false).await;
-            if worker_failed {
-                error!(
-                    event = EVENT_RESYNC_TASK_FAILED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                    bucket = %opts.bucket,
-                    arn = %opts.arn,
-                    reason = join_failure_reason,
-                    "Replication resync worker cleanup observed task failure"
-                );
-            }
-            self.resync_bucket_mark_status(ResyncStatusType::ResyncFailed, opts.clone(), storage.clone())
-                .await;
-        })
-    }
-
-    /// Abort the resync worker tasks after cancellation and persist the
-    /// canceled status.
-    fn finish_resync_canceled<'a, S: ReplicationObjectIO>(
-        &'a self,
-        worker_txs: Vec<tokio::sync::mpsc::Sender<ReplicateObjectInfo>>,
-        results_tx: tokio::sync::mpsc::Sender<TargetReplicationResyncStatus>,
-        futures: Vec<JoinHandle<()>>,
-        opts: &'a ResyncOpts,
-        storage: &'a Arc<S>,
-    ) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            finish_resync_workers(worker_txs, results_tx, futures, true).await;
-            self.resync_bucket_mark_status(ResyncStatusType::ResyncCanceled, opts.clone(), storage.clone())
-                .await;
-        })
-    }
-
     /// Spawn the collector task that folds per-object resync results into the
     /// aggregated resync stats.
     fn spawn_resync_results_collector(
@@ -1966,13 +1988,14 @@ impl ReplicationResyncer {
     ) -> (tokio::sync::mpsc::Sender<TargetReplicationResyncStatus>, JoinHandle<()>) {
         // mpsc, not broadcast: a lagging broadcast receiver returns Err(Lagged) which
         // would end the collector and silently drop every subsequent worker result.
-        let (results_tx, mut results_rx) = tokio::sync::mpsc::channel::<TargetReplicationResyncStatus>(RESYNC_WORKER_COUNT * 4);
+        let (results_tx, mut results_rx) = tokio::sync::mpsc::channel(RESYNC_RESULTS_CAPACITY);
 
-        let opts_clone = opts.clone();
-
+        let opts = opts.clone();
         let results_fut = tokio::spawn(async move {
-            while let Some(st) = results_rx.recv().await {
-                resyncer.inc_stats(&st, opts_clone.clone()).await;
+            // Drain what is ready, without waiting for a full batch to publish progress.
+            let mut results = Vec::with_capacity(RESYNC_RESULTS_CAPACITY);
+            while results_rx.recv_many(&mut results, RESYNC_RESULTS_CAPACITY).await != 0 {
+                resyncer.record_progress(&opts, results.drain(..)).await;
             }
         });
 
@@ -2020,23 +2043,20 @@ impl ReplicationResyncer {
                 }
                 self.mark_resync_started(heal, &opts, &storage).await;
 
-                let (rx, walk_failed, walk_task) = spawn_resync_walk_task(&storage, &cancellation_token, &opts);
-
-                let mut futures = vec![walk_task];
-
-                let (results_tx, results_fut) = Self::spawn_resync_results_collector(self.clone(), &opts);
-
-                futures.push(results_fut);
+                let work_cancellation = cancellation_token.child_token();
+                let (rx, walk_task) = spawn_resync_walk_task(&storage, &work_cancellation, &opts);
+                let (results_tx, collector) = Self::spawn_resync_results_collector(self.clone(), &opts);
+                let mut workers = JoinSet::new();
 
                 let (deferred_tx, deferred_rx) = tokio::sync::mpsc::channel(RESYNC_WORKER_COUNT * RESYNC_WORKER_QUEUE_DEPTH);
                 let worker_txs = spawn_resync_object_workers(
-                    &cancellation_token,
+                    &work_cancellation,
                     &target_client,
                     &storage,
                     &opts,
                     &results_tx,
                     deferred_tx,
-                    &mut futures,
+                    &mut workers,
                 );
 
                 self.drive_resync_dispatch(
@@ -2046,8 +2066,10 @@ impl ReplicationResyncer {
                     ResyncRunState {
                         worker_txs,
                         results_tx,
-                        futures,
-                        walk_failed,
+                        workers,
+                        collector,
+                        work_cancellation,
+                        walk_task,
                         target_client,
                         deferred_rx,
                     },
@@ -2078,120 +2100,113 @@ impl ReplicationResyncer {
             let ResyncRunState {
                 worker_txs,
                 results_tx,
-                futures,
-                walk_failed,
+                workers,
+                collector,
+                work_cancellation,
+                mut walk_task,
                 target_client,
                 mut deferred_rx,
             } = state;
 
-            while let Some(res) = rx.recv().await {
-                if let Some(err) = res.err {
-                    error!(
-                        event = EVENT_RESYNC_RUNTIME_CHANNEL_FAILED,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                        bucket = %opts.bucket,
-                        arn = %opts.arn,
-                        reason = "object_info_failed",
-                        error = %err,
-                        "Failed to receive resync object info"
-                    );
-                    cancellation_token.cancel();
-                    drop(rx);
-                    self.finish_resync_failed(
-                        worker_txs,
-                        results_tx,
-                        futures,
-                        "worker_join_failed_after_object_info_error",
-                        opts,
-                        storage,
-                    )
-                    .await;
-                    return;
-                }
-
-                if cancellation_token.is_cancelled() {
-                    drop(rx);
-                    self.finish_resync_canceled(worker_txs, results_tx, futures, opts, storage)
-                        .await;
-                    return;
-                }
-
-                let Some(object) = res.item else {
-                    continue;
-                };
-
-                let mut roi = match get_heal_replicate_object_info(&object, rcfg).await {
-                    Ok(roi) => roi,
-                    Err(err) => {
+            let completion_stamp_suffix = format!("{SUFFIX_REPLICATION_RESET_ARN_PREFIX}{}", opts.arn);
+            let dispatch = async {
+                while let Some(res) = rx.recv().await {
+                    if let Some(err) = res.err {
                         error!(
-                            event = EVENT_RESYNC_CONFIG_LOOKUP_SKIPPED,
+                            event = EVENT_RESYNC_RUNTIME_CHANNEL_FAILED,
                             component = LOG_COMPONENT_ECSTORE,
                             subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
                             bucket = %opts.bucket,
                             arn = %opts.arn,
-                            object = %object.name,
+                            reason = "object_info_failed",
                             error = %err,
-                            "Failed to classify object for replication resync"
+                            "Failed to receive resync object info"
                         );
-                        cancellation_token.cancel();
-                        drop(rx);
-                        self.finish_resync_failed(
-                            worker_txs,
-                            results_tx,
-                            futures,
-                            "worker_join_failed_after_classification_error",
-                            opts,
-                            storage,
-                        )
-                        .await;
-                        return;
+                        return true;
                     }
-                };
-                roi.existing_obj_resync.targets.retain(|arn, _| arn == &opts.arn);
-                if !roi.existing_obj_resync.must_resync_target(&opts.arn)
-                    && !resync_version_has_completion_stamp(&roi, &object, opts)
-                {
-                    continue;
-                }
 
-                if cancellation_token.is_cancelled() {
-                    drop(rx);
-                    self.finish_resync_canceled(worker_txs, results_tx, futures, opts, storage)
-                        .await;
-                    return;
-                }
+                    let Some(object) = res.item else {
+                        continue;
+                    };
 
-                let worker_idx = sip_hash(&roi.name, RESYNC_WORKER_COUNT, &DEFAULT_SIP_HASH_KEY);
+                    let mut roi = match get_heal_replicate_object_info(&object, rcfg).await {
+                        Ok(roi) => roi,
+                        Err(err) => {
+                            error!(
+                                event = EVENT_RESYNC_CONFIG_LOOKUP_SKIPPED,
+                                component = LOG_COMPONENT_ECSTORE,
+                                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                                bucket = %opts.bucket,
+                                arn = %opts.arn,
+                                object = %object.name,
+                                error = %err,
+                                "Failed to classify object for replication resync"
+                            );
+                            return true;
+                        }
+                    };
+                    if !roi.existing_obj_resync.must_resync_target(&opts.arn)
+                        && !resync_version_has_completion_stamp(&roi, &object, opts, &completion_stamp_suffix)
+                    {
+                        continue;
+                    }
 
-                if let Err(err) = worker_txs[worker_idx].send(roi).await {
-                    error!(
-                        event = EVENT_RESYNC_RUNTIME_CHANNEL_FAILED,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                        bucket = %opts.bucket,
-                        arn = %opts.arn,
-                        reason = "worker_queue_send_failed",
-                        error = %err,
-                        "Failed to send resync object to worker"
-                    );
-                    cancellation_token.cancel();
-                    drop(rx);
-                    self.finish_resync_failed(
-                        worker_txs,
-                        results_tx,
-                        futures,
-                        "worker_join_failed_after_queue_send_error",
-                        opts,
-                        storage,
-                    )
-                    .await;
-                    return;
+                    roi.existing_obj_resync.targets.retain(|arn, _| arn == &opts.arn);
+                    let worker_idx = sip_hash(&roi.name, RESYNC_WORKER_COUNT, &DEFAULT_SIP_HASH_KEY);
+
+                    if let Err(err) = worker_txs[worker_idx].send(roi).await {
+                        if cancellation_token.is_cancelled() {
+                            return false;
+                        }
+                        error!(
+                            event = EVENT_RESYNC_RUNTIME_CHANNEL_FAILED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                            bucket = %opts.bucket,
+                            arn = %opts.arn,
+                            reason = "worker_queue_send_failed",
+                            error = %err,
+                            "Failed to send resync object to worker"
+                        );
+                        return true;
+                    }
                 }
+                false
+            };
+            let dispatch_failed = cancellation_token.run_until_cancelled(dispatch).await.unwrap_or(false);
+
+            drop(rx);
+            if dispatch_failed {
+                work_cancellation.cancel();
             }
 
-            let worker_failed = finish_resync_workers(worker_txs, results_tx, futures, false).await;
-            let scan_failed = walk_failed.load(Ordering::Relaxed) || worker_failed;
+            let finish_walk = async {
+                if let Some(result) = work_cancellation.run_until_cancelled(&mut walk_task).await {
+                    return result;
+                }
+                // The walk only reads source metadata. Stop and join it before releasing the run.
+                walk_task.abort();
+                walk_task.await
+            };
+            let (walk_result, worker_failed) = tokio::join!(
+                finish_walk,
+                finish_resync_workers(worker_txs, results_tx, workers, collector, &work_cancellation)
+            );
+            let walk_failed = match walk_result {
+                Ok(failed) => failed,
+                Err(err) if work_cancellation.is_cancelled() && err.is_cancelled() => false,
+                Err(err) => {
+                    error!(
+                        event = EVENT_RESYNC_TASK_FAILED,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                        error = %err,
+                        "Replication resync walk task failed"
+                    );
+                    true
+                }
+            };
+            let scan_failed = dispatch_failed || walk_failed || worker_failed;
             if !scan_failed && !cancellation_token.is_cancelled() {
                 // A timed-out lock can belong to a concurrent worker transferring
                 // this exact version. Verify after the scan has drained, without
@@ -2200,26 +2215,34 @@ impl ReplicationResyncer {
                     .for_each_concurrent(RESYNC_WORKER_COUNT, |roi| {
                         let target_client = &target_client;
                         async move {
-                            if !cancellation_token.is_cancelled() {
-                                let status = resync_worker_verify_object(&roi, storage, target_client).await;
-                                self.inc_stats(&status, opts.clone()).await;
+                            if let Some(status) = cancellation_token
+                                .run_until_cancelled(resync_worker_verify_object(roi, storage, target_client))
+                                .await
+                            {
+                                self.record_progress(opts, [status]).await;
                             }
                         }
                     })
                     .await;
             }
 
-            let status = if cancellation_token.is_cancelled() {
-                ResyncStatusType::ResyncCanceled
-            } else if scan_failed || self.target_has_resync_failures(opts).await {
-                ResyncStatusType::ResyncFailed
+            let update = if cancellation_token.is_cancelled() {
+                ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncCanceled)
+            } else if scan_failed {
+                ResyncStatusUpdate::ScanIncomplete
             } else {
-                ResyncStatusType::ResyncCompleted
+                ResyncStatusUpdate::ScanComplete
             };
 
-            self.resync_bucket_mark_status(status, opts.clone(), storage.clone()).await;
+            self.resync_bucket_mark_status(update, opts.clone(), storage.clone()).await;
         })
     }
+}
+
+enum ResyncStatusUpdate {
+    Explicit(ResyncStatusType),
+    ScanComplete,
+    ScanIncomplete,
 }
 
 /// Worker-pool channel and task state for one resync run, handed from setup to
@@ -2227,8 +2250,10 @@ impl ReplicationResyncer {
 struct ResyncRunState {
     worker_txs: Vec<tokio::sync::mpsc::Sender<ReplicateObjectInfo>>,
     results_tx: tokio::sync::mpsc::Sender<TargetReplicationResyncStatus>,
-    futures: Vec<JoinHandle<()>>,
-    walk_failed: Arc<AtomicBool>,
+    workers: JoinSet<()>,
+    collector: JoinHandle<()>,
+    work_cancellation: CancellationToken,
+    walk_task: JoinHandle<bool>,
     target_client: Arc<TargetClient>,
     deferred_rx: tokio::sync::mpsc::Receiver<ReplicateObjectInfo>,
 }
@@ -2249,19 +2274,13 @@ fn resync_walk_options() -> WalkOptions {
 }
 
 /// Spawn the bucket walk task that feeds object listings into the resync
-/// dispatch loop, surfacing walk failures through the returned flag.
+/// dispatch loop. The task result reports whether the walk failed.
 fn spawn_resync_walk_task<S: ReplicationStorage>(
     storage: &Arc<S>,
     cancellation_token: &CancellationToken,
     opts: &ResyncOpts,
-) -> (
-    tokio::sync::mpsc::Receiver<StorageObjectInfoOrErr<ObjectInfo, Error>>,
-    Arc<AtomicBool>,
-    JoinHandle<()>,
-) {
+) -> (tokio::sync::mpsc::Receiver<StorageObjectInfoOrErr<ObjectInfo, Error>>, JoinHandle<bool>) {
     let (tx, rx) = tokio::sync::mpsc::channel(100);
-    let walk_failed = Arc::new(AtomicBool::new(false));
-    let walk_failed_task = walk_failed.clone();
     let walk_storage = storage.clone();
     let walk_cancellation = cancellation_token.clone();
     let walk_bucket = opts.bucket.clone();
@@ -2271,7 +2290,6 @@ fn spawn_resync_walk_task<S: ReplicationStorage>(
             .walk(walk_cancellation, &walk_bucket, "", tx, resync_walk_options())
             .await
         {
-            walk_failed_task.store(true, Ordering::Relaxed);
             error!(
                 event = EVENT_RESYNC_RUNTIME_SKIPPED,
                 component = LOG_COMPONENT_ECSTORE,
@@ -2282,15 +2300,24 @@ fn spawn_resync_walk_task<S: ReplicationStorage>(
                 error = %err,
                 "Replication resync bucket walk failed"
             );
+            return true;
         }
+        false
     });
-    (rx, walk_failed, walk_task)
+    (rx, walk_task)
 }
 
 #[derive(Debug)]
 enum ResyncVerificationError {
     Head(HeadObjectSdkError),
     UnexpectedMarkerState,
+    UnconfirmedDelivery,
+}
+
+#[derive(Default)]
+struct ResyncMarkerDelivery {
+    acknowledged: bool,
+    version_id: Option<String>,
 }
 
 fn recorded_marker_version<'a>(roi: &'a ReplicateObjectInfo, arn: &str) -> Option<&'a str> {
@@ -2311,31 +2338,52 @@ fn resync_head_version(roi: &ReplicateObjectInfo, arn: &str) -> Option<String> {
 }
 
 async fn verify_resync_marker_head(
-    result: &std::result::Result<HeadObjectOutput, HeadObjectSdkError>,
+    mut result: std::result::Result<HeadObjectOutput, HeadObjectSdkError>,
     roi: &ReplicateObjectInfo,
     target: &TargetClient,
-) -> bool {
+) -> std::result::Result<(), ResyncVerificationError> {
     let recorded = recorded_marker_version(roi, &target.arn).is_some();
-    if !roi.version_purge_status.is_empty() {
-        return matches!(result, Err(err) if classify_delete_marker_head_error(err) == DeleteMarkerHeadOutcome::Missing);
-    }
-    if !recorded && roi.version_id.is_none() {
-        return latest_head_is_delete_marker(result);
-    }
+    let purge = !roi.version_purge_status.is_empty();
+    let versionless = !recorded && roi.version_id.is_none();
+    let recheck_latest = !purge
+        && !recorded
+        && !versionless
+        && result
+            .as_ref()
+            .is_err_and(|err| match classify_delete_marker_head_error(err) {
+                DeleteMarkerHeadOutcome::Missing => target.version_identity_capability().version_addressing_unreliable(),
+                DeleteMarkerHeadOutcome::Ambiguous => rejects_source_version_id(err),
+                DeleteMarkerHeadOutcome::Exists => false,
+            });
 
-    // A recorded target ID is authoritative. Only an unusable source ID
-    // warrants checking the latest version, which may be a different marker.
-    let recheck_latest = match result {
-        Ok(head) => return head.delete_marker == Some(true),
-        Err(err) => match classify_delete_marker_head_error(err) {
-            DeleteMarkerHeadOutcome::Exists => return true,
-            DeleteMarkerHeadOutcome::Missing => target.version_identity_capability().version_addressing_unreliable(),
-            DeleteMarkerHeadOutcome::Ambiguous => rejects_source_version_id(err),
-        },
+    let verified = if purge {
+        matches!(&result, Err(err) if classify_delete_marker_head_error(err) == DeleteMarkerHeadOutcome::Missing)
+    } else if versionless || recheck_latest {
+        // The latest marker can belong to another DELETE. Require a successful
+        // delivery for this version or a completion stamp for this resync.
+        if !matches!(
+            roi.target_statuses.get(&target.arn),
+            Some(ReplicationStatusType::Completed | ReplicationStatusType::CompletedLegacy)
+        ) {
+            return Err(ResyncVerificationError::UnconfirmedDelivery);
+        }
+        if recheck_latest {
+            result = head_object_for_worker(target, &target.bucket, &roi.name, None).await;
+        }
+        latest_head_is_delete_marker(&result)
+    } else {
+        match &result {
+            Ok(head) => head.delete_marker == Some(true),
+            Err(err) => classify_delete_marker_head_error(err) == DeleteMarkerHeadOutcome::Exists,
+        }
     };
-    !recorded
-        && recheck_latest
-        && latest_head_is_delete_marker(&head_object_for_worker(target, &target.bucket, &roi.name, None).await)
+    if verified {
+        return Ok(());
+    }
+    Err(match result {
+        Ok(_) => ResyncVerificationError::UnexpectedMarkerState,
+        Err(err) => ResyncVerificationError::Head(err),
+    })
 }
 
 /// Classify the target HEAD verification result for one resynced object,
@@ -2353,16 +2401,13 @@ fn verify_resync_head_result<'a>(
 ) -> BoxFuture<'a, (i64, Option<ResyncVerificationError>)> {
     Box::pin(async move {
         if roi.delete_marker {
-            if verify_resync_marker_head(&head_result, roi, target_client).await {
+            let verification = verify_resync_marker_head(head_result, roi, target_client).await;
+            if verification.is_ok() {
                 st.replicated_count += 1;
-                return (0, None);
+            } else {
+                st.failed_count += 1;
             }
-            st.failed_count += 1;
-            let error = match head_result {
-                Ok(_) => ResyncVerificationError::UnexpectedMarkerState,
-                Err(err) => ResyncVerificationError::Head(err),
-            };
-            return (0, Some(error));
+            return (0, verification.err());
         }
 
         match head_result {
@@ -2440,7 +2485,12 @@ fn resync_source_object_info<'a, S: ReplicationStorage>(
     })
 }
 
-fn resync_version_has_completion_stamp(roi: &ReplicateObjectInfo, object: &ObjectInfo, opts: &ResyncOpts) -> bool {
+fn resync_version_has_completion_stamp(
+    roi: &ReplicateObjectInfo,
+    object: &ObjectInfo,
+    opts: &ResyncOpts,
+    completion_stamp_suffix: &str,
+) -> bool {
     if opts.resync_id.is_empty()
         || !roi.version_purge_status.is_empty()
         || !roi.existing_obj_resync.targets.contains_key(&opts.arn)
@@ -2452,8 +2502,7 @@ fn resync_version_has_completion_stamp(roi: &ReplicateObjectInfo, object: &Objec
         return false;
     }
 
-    let suffix = format!("{SUFFIX_REPLICATION_RESET_ARN_PREFIX}{}", opts.arn);
-    get_consistent_str(&object.user_defined, &suffix)
+    get_consistent_str(&object.user_defined, completion_stamp_suffix)
         .and_then(|stamp| stamp.split_once(';'))
         .is_some_and(|(timestamp, resync_id)| resync_id == opts.resync_id && OffsetDateTime::parse(timestamp, &Rfc3339).is_ok())
 }
@@ -2471,8 +2520,24 @@ fn resync_worker_replicate_object<'a, S: ReplicationStorage>(
         }
         if roi.delete_marker || !roi.version_purge_status.is_empty() {
             let doi = resync_existing_delete_replication_info(roi, target_arn);
-            let state = roi.replication_state.get_or_insert_default();
-            replicate_delete_attempt_inner(&doi, storage.clone(), false, None, Some(state)).await;
+            let mut delivery = ResyncMarkerDelivery::default();
+            let attempt = replicate_delete_attempt_inner(&doi, storage.clone(), false, None, Some(&mut delivery)).await;
+            if roi.delete_marker && roi.version_purge_status.is_empty() {
+                // Discard a status from an earlier run, including on early exits
+                // that settled stale source work without contacting the target.
+                if attempt == DeleteReplicationAttempt::Completed && delivery.acknowledged {
+                    roi.target_statuses
+                        .insert(target_arn.to_owned(), ReplicationStatusType::Completed);
+                } else {
+                    roi.target_statuses.remove(target_arn);
+                }
+                if let Some(id) = delivery.version_id {
+                    roi.replication_state
+                        .get_or_insert_default()
+                        .target_delete_marker_version_ids
+                        .insert(target_arn.to_owned(), id);
+                }
+            }
             return false;
         }
 
@@ -2484,80 +2549,77 @@ fn resync_worker_replicate_object<'a, S: ReplicationStorage>(
 }
 
 /// Verify the exact target version, including versions completed before restart.
-fn resync_worker_verify_object<'a, S: ReplicationStorage>(
-    roi: &'a ReplicateObjectInfo,
-    storage: &'a Arc<S>,
-    target_client: &'a Arc<TargetClient>,
-) -> BoxFuture<'a, TargetReplicationResyncStatus> {
-    Box::pin(async move {
-        let mut st = TargetReplicationResyncStatus {
-            object: roi.name.clone(),
-            bucket: roi.bucket.clone(),
-            ..Default::default()
-        };
+async fn resync_worker_verify_object<S: ReplicationStorage>(
+    roi: ReplicateObjectInfo,
+    storage: &Arc<S>,
+    target_client: &Arc<TargetClient>,
+) -> TargetReplicationResyncStatus {
+    let mut st = TargetReplicationResyncStatus::default();
+    let reset_id = &target_client.reset_id;
 
-        let reset_id = target_client.reset_id.clone();
+    if roi.delete_marker
+        && roi
+            .replication_state
+            .as_ref()
+            .is_some_and(|state| state.target_delete_marker_version_ids_corrupt)
+    {
+        st.object = roi.name;
+        st.failed_count = 1;
+        st.error = Some("inconsistent target delete marker version IDs".to_owned());
+        return st;
+    }
 
-        if roi.delete_marker
-            && roi
-                .replication_state
-                .as_ref()
-                .is_some_and(|state| state.target_delete_marker_version_ids_corrupt)
-        {
-            st.failed_count = 1;
-            st.error = Some("inconsistent target delete marker version IDs".to_owned());
-            return st;
+    let head_result = head_object_for_worker(
+        target_client.as_ref(),
+        &target_client.bucket,
+        &roi.name,
+        resync_head_version(&roi, &target_client.arn),
+    )
+    .await;
+    let source = if head_result.is_err() && !roi.delete_marker {
+        resync_source_object_info(storage, &roi).await
+    } else {
+        None
+    };
+    let (size, err) = verify_resync_head_result(head_result, &roi, source.as_ref(), &mut st, target_client).await;
+
+    if err.is_some() {
+        debug!(
+            event = EVENT_RESYNC_OBJECT_PROCESSED,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+            reset_id = %reset_id,
+            bucket = %roi.bucket,
+            object = %roi.name,
+            version_id = %roi.version_id.unwrap_or_default(),
+            size,
+            error = ?err,
+            "Processed resync object with verification error"
+        );
+    } else {
+        trace!(
+            event = EVENT_RESYNC_OBJECT_PROCESSED,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+            reset_id = %reset_id,
+            bucket = %roi.bucket,
+            object = %roi.name,
+            version_id = %roi.version_id.unwrap_or_default(),
+            size,
+            "Processed resync object"
+        );
+    }
+    st.object = roi.name;
+    st.error = match err {
+        Some(ResyncVerificationError::Head(err)) => resync_target_error_detail(&err),
+        Some(ResyncVerificationError::UnexpectedMarkerState) => {
+            Some("unexpected target version during delete marker verification".to_owned())
         }
-        let head_result = head_object_for_worker(
-            target_client.as_ref(),
-            &target_client.bucket,
-            &roi.name,
-            resync_head_version(roi, &target_client.arn),
-        )
-        .await;
-        let source = if head_result.is_err() && !roi.delete_marker {
-            resync_source_object_info(storage, roi).await
-        } else {
-            None
-        };
-        let (size, err) = verify_resync_head_result(head_result, roi, source.as_ref(), &mut st, target_client).await;
+        Some(ResyncVerificationError::UnconfirmedDelivery) => Some("target delete marker delivery was not confirmed".to_owned()),
+        None => None,
+    };
 
-        if err.is_some() {
-            debug!(
-                event = EVENT_RESYNC_OBJECT_PROCESSED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                reset_id = %reset_id,
-                bucket = %roi.bucket,
-                object = %roi.name,
-                version_id = %roi.version_id.unwrap_or_default(),
-                size,
-                error = ?err,
-                "Processed resync object with verification error"
-            );
-        } else {
-            trace!(
-                event = EVENT_RESYNC_OBJECT_PROCESSED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                reset_id = %reset_id,
-                bucket = %roi.bucket,
-                object = %roi.name,
-                version_id = %roi.version_id.unwrap_or_default(),
-                size,
-                "Processed resync object"
-            );
-        }
-        st.error = match err {
-            Some(ResyncVerificationError::Head(err)) => resync_target_error_detail(&err),
-            Some(ResyncVerificationError::UnexpectedMarkerState) => {
-                Some("unexpected target version during delete marker verification".to_owned())
-            }
-            None => None,
-        };
-
-        st
-    })
+    st
 }
 
 /// Spawn the per-object resync worker pool, wiring every worker to the shared
@@ -2569,7 +2631,7 @@ fn spawn_resync_object_workers<S: ReplicationStorage>(
     opts: &ResyncOpts,
     results_tx: &tokio::sync::mpsc::Sender<TargetReplicationResyncStatus>,
     deferred_tx: tokio::sync::mpsc::Sender<ReplicateObjectInfo>,
-    futures: &mut Vec<JoinHandle<()>>,
+    workers: &mut JoinSet<()>,
 ) -> Vec<tokio::sync::mpsc::Sender<ReplicateObjectInfo>> {
     let mut worker_txs = Vec::new();
 
@@ -2585,7 +2647,7 @@ fn spawn_resync_object_workers<S: ReplicationStorage>(
         let bucket_name = opts.bucket.clone();
         let target_arn = opts.arn.clone();
 
-        let f = tokio::spawn(async move {
+        workers.spawn(async move {
             while let Some(mut roi) = rx.recv().await {
                 if cancel_token.is_cancelled() {
                     return;
@@ -2600,7 +2662,7 @@ fn spawn_resync_object_workers<S: ReplicationStorage>(
                     };
                 }
 
-                let st = resync_worker_verify_object(&roi, &storage, &target_client).await;
+                let st = resync_worker_verify_object(roi, &storage, &target_client).await;
 
                 if cancel_token.is_cancelled() {
                     return;
@@ -2619,8 +2681,6 @@ fn spawn_resync_object_workers<S: ReplicationStorage>(
                 }
             }
         });
-
-        futures.push(f);
     }
 
     worker_txs
@@ -2923,7 +2983,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
     storage: Arc<S>,
     mut retry_lock: bool,
     scoped: Option<DeleteReplayContext<'a>>,
-    resync_state: Option<&'a mut ReplicationState>,
+    resync_marker: Option<&'a mut ResyncMarkerDelivery>,
 ) -> BoxFuture<'a, DeleteReplicationAttempt> {
     Box::pin(async move {
         async move {
@@ -3300,12 +3360,13 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 &dobj.delete_object.replication_state.clone().unwrap_or_default(),
                 delete_version_id,
             );
-            // The scan snapshot predates this DELETE. Verify the ID the target
-            // just assigned, even when it replaced a previously recorded ID.
-            if let Some(state) = resync_state
-                && let Some(id) = drs.target_delete_marker_version_ids.get(&dobj.target_arn)
-            {
-                state.target_delete_marker_version_ids.insert(dobj.target_arn.clone(), id.clone());
+            // Only this attempt can acknowledge delivery. The merged state may
+            // also contain IDs and successful statuses from an earlier run.
+            if let Some(delivery) = resync_marker {
+                delivery.acknowledged = rinfos.targets.iter().any(|target| {
+                    target.arn == dobj.target_arn && target.replication_status == ReplicationStatusType::Completed
+                });
+                delivery.version_id = drs.target_delete_marker_version_ids.get(&dobj.target_arn).cloned();
             }
             let source_status = if scoped.is_some() {
                 if is_version_purge {
@@ -7565,23 +7626,23 @@ mod tests {
                 user_defined: Arc::new(metadata.clone()),
                 ..Default::default()
             };
-            assert!(!resync_version_has_completion_stamp(&roi, &object, &opts));
+            assert!(!resync_version_has_completion_stamp(&roi, &object, &opts, &suffix));
         }
         insert_str(&mut metadata, &suffix, "2026-12-03T00:00:00Z;run".to_string());
         let object = ObjectInfo {
             user_defined: Arc::new(metadata),
             ..Default::default()
         };
-        assert!(resync_version_has_completion_stamp(&roi, &object, &opts));
+        assert!(resync_version_has_completion_stamp(&roi, &object, &opts, &suffix));
         roi.target_statuses
             .insert(opts.arn.clone(), ReplicationStatusType::CompletedLegacy);
-        assert!(resync_version_has_completion_stamp(&roi, &object, &opts));
+        assert!(resync_version_has_completion_stamp(&roi, &object, &opts, &suffix));
 
         roi.target_statuses.insert(opts.arn.clone(), ReplicationStatusType::Failed);
-        assert!(!resync_version_has_completion_stamp(&roi, &object, &opts));
+        assert!(!resync_version_has_completion_stamp(&roi, &object, &opts, &suffix));
         roi.target_statuses.insert(opts.arn.clone(), ReplicationStatusType::Completed);
         roi.existing_obj_resync.targets.clear();
-        assert!(!resync_version_has_completion_stamp(&roi, &object, &opts));
+        assert!(!resync_version_has_completion_stamp(&roi, &object, &opts, &suffix));
     }
 
     #[test]
@@ -8084,12 +8145,9 @@ mod tests {
         };
         roi.existing_obj_resync.targets.entry(opts.arn.clone()).or_default();
         roi.target_statuses.insert(opts.arn.clone(), ReplicationStatusType::Completed);
-        insert_str(
-            Arc::make_mut(&mut object.user_defined),
-            &format!("{SUFFIX_REPLICATION_RESET_ARN_PREFIX}{}", opts.arn),
-            "2026-12-03T00:00:00Z;run".to_string(),
-        );
-        assert!(resync_version_has_completion_stamp(&roi, &object, &opts));
+        let suffix = format!("{SUFFIX_REPLICATION_RESET_ARN_PREFIX}{}", opts.arn);
+        insert_str(Arc::make_mut(&mut object.user_defined), &suffix, "2026-12-03T00:00:00Z;run".to_string());
+        assert!(resync_version_has_completion_stamp(&roi, &object, &opts, &suffix));
         assert!(!roi.existing_obj_resync.must_resync_target(&opts.arn));
 
         let version_id = roi.version_id.expect("test source has a version ID").to_string();
@@ -8667,6 +8725,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resync_worker_rejects_unrelated_latest_marker_after_denied_delete() {
+        use super::super::replication_metadata_boundary::{
+            init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks,
+        };
+        use super::super::replication_storage_boundary::{BucketOperations, MakeBucketOptions, ObjectOperations};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = format!("resync-marker-{}", Uuid::new_v4());
+        store
+            .make_bucket(
+                &bucket,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create source bucket");
+        let marker = store
+            .delete_object(
+                &bucket,
+                "gone.txt",
+                ObjectOptions {
+                    versioned: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create source marker");
+        assert!(marker.delete_marker);
+        let denied = Arc::new(AtomicBool::new(false));
+        let received = denied.clone();
+        let (endpoint, server) = spawn_scripted_target_server(4, move |line| {
+            if line.starts_with("DELETE ") {
+                received.store(true, Ordering::SeqCst);
+                empty_response("403 Forbidden")
+            } else if line.contains("versionId=") {
+                empty_response("404 Not Found")
+            } else {
+                "HTTP/1.1 404 Not Found\r\nX-Amz-Delete-Marker: true\r\nX-Amz-Version-Id: unrelated\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+            }
+        });
+        let mut target = test_target_client(endpoint);
+        Arc::get_mut(&mut target).expect("unique test client").source_bucket = bucket.clone();
+        register_test_target(&target).await;
+        target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+        let mut roi = delete_marker_roi();
+        roi.bucket = bucket;
+        roi.version_id = Some(marker.version_id.expect("source marker version"));
+        roi.mod_time = marker.mod_time;
+        roi.replication_state = Some(ReplicationState {
+            replicate_decision_str: replicate_decision_for_admitted_targets(std::slice::from_ref(&target.arn)).to_string(),
+            ..Default::default()
+        });
+        roi.existing_obj_resync
+            .targets
+            .entry(target.arn.clone())
+            .or_default()
+            .replicate = true;
+        roi.target_statuses
+            .insert(target.arn.clone(), ReplicationStatusType::Completed);
+
+        let previous = head_object_for_worker(&target, &target.bucket, &roi.name, None).await;
+        assert!(latest_head_is_delete_marker(&previous));
+        assert!(!resync_worker_replicate_object(&mut roi, &store, &target.arn).await);
+        assert!(denied.load(Ordering::SeqCst), "the target must reject this marker's DELETE");
+        let status = resync_worker_verify_object(roi, &store, &target).await;
+        assert_eq!((status.replicated_count, status.failed_count), (0, 1));
+        assert_eq!(status.error.as_deref(), Some("target delete marker delivery was not confirmed"));
+        let latest = head_object_for_worker(&target, &target.bucket, &status.object, None).await;
+        assert!(latest_head_is_delete_marker(&latest));
+        let requests = server.join().expect("target requests");
+        assert!(requests[1].starts_with("DELETE "));
+        assert!(requests[2].contains("versionId="));
+    }
+
+    #[tokio::test]
+    async fn resync_verification_preserves_latest_head_error() {
+        let (endpoint, server) = spawn_scripted_target_server(2, |line| {
+            if line.contains("versionId=") {
+                empty_response("404 Not Found")
+            } else {
+                empty_response("403 Forbidden")
+            }
+        });
+        let target = test_target_client(endpoint);
+        target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+        let mut roi = delete_marker_roi();
+        roi.target_statuses
+            .insert(target.arn.clone(), ReplicationStatusType::Completed);
+        let head = head_object_for_worker(&target, &target.bucket, &roi.name, resync_head_version(&roi, &target.arn)).await;
+        let mut st = TargetReplicationResyncStatus::default();
+        let (_, err) = verify_resync_head_result(head, &roi, None, &mut st, &target).await;
+        assert_eq!((st.replicated_count, st.failed_count), (0, 1));
+        assert!(matches!(err, Some(ResyncVerificationError::Head(err)) if has_raw_status(&err, 403)));
+        assert!(!server.join().expect("target requests")[1].contains("versionId="));
+    }
+
+    #[tokio::test]
     async fn resync_verification_fails_missing_delete_marker() {
         for capability in [VersionIdentityCapability::Unknown, VersionIdentityCapability::Adopts] {
             let (endpoint, server) = spawn_scripted_target_server(1, |_| empty_response("404 Not Found"));
@@ -8721,7 +8880,9 @@ mod tests {
             });
             let target = test_target_client(endpoint);
             target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
-            let roi = delete_marker_roi();
+            let mut roi = delete_marker_roi();
+            roi.target_statuses
+                .insert(target.arn.clone(), ReplicationStatusType::Completed);
             let mut st = TargetReplicationResyncStatus::default();
             let head = head_object_for_worker(&target, &target.bucket, &roi.name, roi.version_id.map(|id| id.to_string())).await;
             let (_, err) = verify_resync_head_result(head, &roi, None, &mut st, &target).await;
@@ -8757,17 +8918,25 @@ mod tests {
 
     #[tokio::test]
     async fn resync_verification_requires_marker_header_on_versionless_head() {
-        for (marker, success) in [("", false), ("X-Amz-Delete-Marker: true\r\n", true)] {
+        for (marker, confirmed, success) in [
+            ("", true, false),
+            ("X-Amz-Delete-Marker: true\r\n", false, false),
+            ("X-Amz-Delete-Marker: true\r\n", true, true),
+        ] {
             let (endpoint, server) = spawn_scripted_target_server(1, move |_| {
                 format!("HTTP/1.1 404 Not Found\r\n{marker}Content-Length: 0\r\nConnection: close\r\n\r\n")
             });
             let target = test_target_client(endpoint);
-            let roi = ReplicateObjectInfo {
+            let mut roi = ReplicateObjectInfo {
                 version_id: None,
                 ..delete_marker_roi()
             };
+            if confirmed {
+                roi.target_statuses
+                    .insert(target.arn.clone(), ReplicationStatusType::Completed);
+            }
             let head = head_object_for_worker(&target, &target.bucket, &roi.name, resync_head_version(&roi, &target.arn)).await;
-            assert_eq!(verify_resync_marker_head(&head, &roi, &target).await, success);
+            assert_eq!(verify_resync_marker_head(head, &roi, &target).await.is_ok(), success);
             assert!(!server.join().expect("target requests")[0].contains("versionId="));
         }
     }
@@ -8908,8 +9077,8 @@ mod tests {
     }
 
     /// AWS answers `HEAD ?versionId=<source marker id>` with a bodiless 400.
-    /// The marker is verified through the latest version instead: a
-    /// versionless 404 with `x-amz-delete-marker: true` proves it propagated.
+    /// After an acknowledged delivery, verify the latest marker through
+    /// the versionless 404 with `x-amz-delete-marker: true`.
     #[tokio::test]
     async fn resync_verification_accepts_latest_delete_marker_when_target_rejects_source_id() {
         let (endpoint, server) = spawn_scripted_target_server(2, |line| {
@@ -8921,7 +9090,9 @@ mod tests {
             }
         });
         let target = test_target_client(endpoint);
-        let roi = delete_marker_roi();
+        let mut roi = delete_marker_roi();
+        roi.target_statuses
+            .insert(target.arn.clone(), ReplicationStatusType::Completed);
         let mut st = TargetReplicationResyncStatus::default();
 
         let head_result =
@@ -8946,7 +9117,9 @@ mod tests {
             }
         });
         let target = test_target_client(endpoint);
-        let roi = delete_marker_roi();
+        let mut roi = delete_marker_roi();
+        roi.target_statuses
+            .insert(target.arn.clone(), ReplicationStatusType::Completed);
         let mut st = TargetReplicationResyncStatus::default();
 
         let head_result =
@@ -10262,12 +10435,13 @@ mod tests {
     async fn test_finish_resync_workers_closes_result_collector() {
         let (worker_tx, mut worker_rx) = tokio::sync::mpsc::channel::<ReplicateObjectInfo>(1);
         let (results_tx, mut results_rx) = tokio::sync::mpsc::channel::<TargetReplicationResyncStatus>(1);
-        let worker = tokio::spawn(async move { while worker_rx.recv().await.is_some() {} });
+        let mut workers = JoinSet::new();
+        workers.spawn(async move { while worker_rx.recv().await.is_some() {} });
         let collector = tokio::spawn(async move { while results_rx.recv().await.is_some() {} });
 
         let failed = tokio::time::timeout(
             TokioDuration::from_secs(1),
-            finish_resync_workers(vec![worker_tx], results_tx, vec![worker, collector], false),
+            finish_resync_workers(vec![worker_tx], results_tx, workers, collector, &CancellationToken::new()),
         )
         .await
         .expect("resync worker cleanup should not hang after closing senders");
@@ -10278,11 +10452,13 @@ mod tests {
     #[tokio::test]
     async fn test_finish_resync_workers_reports_join_failure() {
         let (results_tx, _results_rx) = tokio::sync::mpsc::channel::<TargetReplicationResyncStatus>(1);
-        let failed_worker = tokio::spawn(async {
+        let mut workers = JoinSet::new();
+        workers.spawn(async {
             panic!("intentional resync worker failure");
         });
 
-        let failed = finish_resync_workers(Vec::new(), results_tx, vec![failed_worker], false).await;
+        let failed =
+            finish_resync_workers(Vec::new(), results_tx, workers, tokio::spawn(async {}), &CancellationToken::new()).await;
 
         assert!(failed);
     }
@@ -10315,6 +10491,7 @@ mod tests {
             .insert(opts.arn.clone(), existing.clone());
 
         opts.resync_id = "previous".to_string();
+        resyncer.record_progress(&opts, [existing.clone(), existing.clone()]).await;
         assert!(!resyncer.reset_recovered_scan_progress(&opts).await);
         assert_eq!(resyncer.status_map.read().await[&opts.bucket].targets_map[&opts.arn], existing);
 
@@ -10325,7 +10502,7 @@ mod tests {
             replicated_size: 12,
             ..Default::default()
         };
-        resyncer.inc_stats(&result, opts.clone()).await;
+        resyncer.record_progress(&opts, [result]).await;
         let status_map = resyncer.status_map.read().await;
         let target = &status_map[&opts.bucket].targets_map[&opts.arn];
         assert_eq!(target.resync_status, ResyncStatusType::ResyncStarted);
@@ -10334,22 +10511,315 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_target_has_resync_failures_reads_accumulated_stats() {
+    async fn resync_dispatch_persists_scan_outcome() {
+        use super::super::replication_metadata_boundary::test_support::isolated_store_over_temp_disks;
+
+        #[derive(Clone, Copy)]
+        enum Scan {
+            Complete,
+            WalkFailed,
+            EntryFailed,
+            WorkerAborted,
+            Canceled,
+        }
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
         let resyncer = ReplicationResyncer::new().await;
+        let client = test_target_client("http://127.0.0.1:1".to_owned());
+        let cases = [
+            ("success", Scan::Complete, None, ResyncStatusType::ResyncCompleted, None),
+            (
+                "target",
+                Scan::Complete,
+                Some("AccessDenied"),
+                ResyncStatusType::ResyncFailed,
+                Some("AccessDenied"),
+            ),
+            (
+                "walk",
+                Scan::WalkFailed,
+                Some("AccessDenied"),
+                ResyncStatusType::ResyncFailed,
+                Some(RESYNC_SCAN_INCOMPLETE_ERROR),
+            ),
+            (
+                "entry",
+                Scan::EntryFailed,
+                None,
+                ResyncStatusType::ResyncFailed,
+                Some(RESYNC_SCAN_INCOMPLETE_ERROR),
+            ),
+            (
+                "worker",
+                Scan::WorkerAborted,
+                None,
+                ResyncStatusType::ResyncFailed,
+                Some(RESYNC_SCAN_INCOMPLETE_ERROR),
+            ),
+            ("cancel", Scan::Canceled, None, ResyncStatusType::ResyncCanceled, None),
+            (
+                "reserved",
+                Scan::Complete,
+                Some(RESYNC_SCAN_INCOMPLETE_ERROR),
+                ResyncStatusType::ResyncFailed,
+                Some("target request failed"),
+            ),
+        ];
+
+        for (run, scan, object_error, status, error) in cases {
+            let opts = ResyncOpts {
+                bucket: format!("resync-scan-{run}"),
+                arn: "arn:replication::dest".to_owned(),
+                resync_id: run.to_owned(),
+                resync_before: None,
+            };
+            if let Some(detail) = object_error {
+                resyncer
+                    .record_progress(
+                        &opts,
+                        [TargetReplicationResyncStatus {
+                            failed_count: 1,
+                            failed_size: 17,
+                            error: Some(detail.to_owned()),
+                            ..Default::default()
+                        }],
+                    )
+                    .await;
+            }
+            let token = CancellationToken::new();
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let walk = tokio::spawn(async move {
+                if matches!(scan, Scan::EntryFailed) {
+                    tx.send(StorageObjectInfoOrErr {
+                        item: None,
+                        err: Some(Error::other("fixture walk entry error")),
+                    })
+                    .await
+                    .expect("dispatch receives walk error");
+                }
+                if matches!(scan, Scan::Canceled | Scan::EntryFailed) {
+                    // Keep the result stream open without producing more entries.
+                    std::future::pending::<()>().await;
+                    drop(tx);
+                }
+                matches!(scan, Scan::WalkFailed)
+            });
+            let mut workers = JoinSet::new();
+            let worker_handle = if matches!(scan, Scan::WorkerAborted | Scan::Canceled) {
+                let worker = workers.spawn(std::future::pending());
+                if matches!(scan, Scan::WorkerAborted) {
+                    worker.abort();
+                }
+                Some(worker)
+            } else {
+                None
+            };
+            let (results_tx, _) = tokio::sync::mpsc::channel(1);
+            let (_, deferred_rx) = tokio::sync::mpsc::channel(1);
+            let walk_handle = walk.abort_handle();
+            let config = ReplicationConfig::new(None, None);
+            let mut dispatch = resyncer.drive_resync_dispatch(
+                &token,
+                rx,
+                &config,
+                ResyncRunState {
+                    worker_txs: Vec::new(),
+                    results_tx,
+                    workers,
+                    collector: tokio::spawn(async {}),
+                    work_cancellation: token.child_token(),
+                    walk_task: walk,
+                    target_client: client.clone(),
+                    deferred_rx,
+                },
+                &opts,
+                &store,
+            );
+            if matches!(scan, Scan::Canceled) {
+                assert!(futures::poll!(dispatch.as_mut()).is_pending(), "dispatch waits for the first walk entry");
+                token.cancel();
+            }
+            tokio::time::timeout(TokioDuration::from_secs(10), dispatch)
+                .await
+                .expect("dispatch and terminal status write finish even if the walk does not return");
+            assert!(walk_handle.is_finished(), "the walk must be joined before publishing the outcome");
+            if let Some(worker_handle) = worker_handle {
+                assert!(worker_handle.is_finished(), "workers must be joined before publishing the outcome");
+            }
+
+            let path = ReplicationMetadataStore::bucket_resync_file_path(&opts.bucket);
+            let (bytes, _) = ReplicationConfigStore::read_no_lock_with_metadata(store.clone(), &path)
+                .await
+                .expect("read durable resync status");
+            let persisted = decode_resync_file(&bytes).expect("decode durable resync status");
+            let target = &persisted.targets_map[&opts.arn];
+            assert_eq!(target.resync_id, run);
+            assert_eq!(target.resync_status, status, "{run}");
+            assert_eq!(target.error.as_deref(), error, "{run}");
+            assert_eq!(target.failed_count, i64::from(object_error.is_some()), "{run}");
+            assert_eq!(target.failed_size, 17 * i64::from(object_error.is_some()), "{run}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resync_dispatch_stops_stalled_workers_and_persists_collected_progress() {
+        use super::super::replication_metadata_boundary::test_support::isolated_store_over_temp_disks;
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let resyncer = Arc::new(ReplicationResyncer::new().await);
+        let config = ReplicationConfig::new(None, None);
+        let target_client = test_target_client("http://127.0.0.1:1".into());
+        for (run, fatal_dispatch, expected_status, expected_error) in [
+            ("cancel", false, ResyncStatusType::ResyncCanceled, None),
+            ("fatal", true, ResyncStatusType::ResyncFailed, Some(RESYNC_SCAN_INCOMPLETE_ERROR)),
+        ] {
+            let token = CancellationToken::new();
+            let opts = ResyncOpts {
+                bucket: format!("resync-stalled-worker-{run}"),
+                arn: "arn:replication::dest".into(),
+                resync_id: run.into(),
+                ..Default::default()
+            };
+            let (walk_tx, rx) = tokio::sync::mpsc::channel(1);
+            let walk_tx = fatal_dispatch.then_some(walk_tx);
+            let (results_tx, collector) = ReplicationResyncer::spawn_resync_results_collector(resyncer.clone(), &opts);
+            let progress_lock = resyncer.status_map.write().await;
+            results_tx
+                .try_send(TargetReplicationResyncStatus {
+                    object: "completed-before-stop".into(),
+                    replicated_count: 1,
+                    replicated_size: 17,
+                    ..Default::default()
+                })
+                .expect("queue completed progress before stopping");
+            let (_, deferred_rx) = tokio::sync::mpsc::channel(1);
+            let (worker_tx, mut worker_rx) = tokio::sync::mpsc::channel::<ReplicateObjectInfo>(1);
+            let (worker_started, worker_pending) = tokio::sync::oneshot::channel();
+            let mut workers = JoinSet::new();
+            let worker = workers.spawn(async move {
+                if !fatal_dispatch {
+                    // The operator cancels after the drain has already closed the work queue.
+                    assert!(worker_rx.recv().await.is_none());
+                }
+                worker_started.send(()).expect("signal that the worker has entered its stall");
+                std::future::pending::<()>().await;
+            });
+
+            let dispatch = resyncer.drive_resync_dispatch(
+                &token,
+                rx,
+                &config,
+                ResyncRunState {
+                    worker_txs: vec![worker_tx],
+                    results_tx,
+                    workers,
+                    collector,
+                    work_cancellation: token.child_token(),
+                    walk_task: tokio::spawn(async { false }),
+                    target_client: target_client.clone(),
+                    deferred_rx,
+                },
+                &opts,
+                &store,
+            );
+            let stop_while_worker_is_pending = async {
+                worker_pending.await.expect("the worker is stalled before the stop signal");
+                if let Some(walk_tx) = walk_tx {
+                    walk_tx
+                        .send(StorageObjectInfoOrErr {
+                            item: None,
+                            err: Some(Error::other("fatal dispatch fixture")),
+                        })
+                        .await
+                        .expect("dispatch receives the entry failure");
+                } else {
+                    token.cancel();
+                }
+                drop(progress_lock);
+            };
+            tokio::time::timeout(TokioDuration::from_secs(10), async {
+                tokio::join!(dispatch, stop_while_worker_is_pending);
+            })
+            .await
+            .expect("the terminal write must not wait for the stalled worker operation");
+            assert!(worker.is_finished(), "{run}");
+            assert_eq!(token.is_cancelled(), !fatal_dispatch, "{run}");
+
+            let path = ReplicationMetadataStore::bucket_resync_file_path(&opts.bucket);
+            let (bytes, _) = ReplicationConfigStore::read_no_lock_with_metadata(store.clone(), &path)
+                .await
+                .expect("read durable resync status");
+            let persisted = decode_resync_file(&bytes).expect("decode durable resync status");
+            let target = &persisted.targets_map[&opts.arn];
+            assert_eq!(target.resync_status, expected_status, "{run}");
+            assert_eq!(target.error.as_deref(), expected_error, "{run}");
+            assert_eq!((target.replicated_count, target.replicated_size), (1, 17), "{run}");
+            assert_eq!(target.object, "completed-before-stop", "{run}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resync_dispatch_cancels_stalled_deferred_head() {
+        use super::super::replication_metadata_boundary::test_support::isolated_store_over_temp_disks;
+        use tokio::io::AsyncReadExt;
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let resyncer = ReplicationResyncer::new().await;
+        let token = CancellationToken::new();
         let opts = ResyncOpts {
-            bucket: "bucket".to_string(),
-            arn: "arn:replication::dest".to_string(),
-            resync_id: "run-new".to_string(),
-            resync_before: None,
-        };
-        let status = TargetReplicationResyncStatus {
-            failed_count: 1,
+            bucket: "resync-deferred-cancel".into(),
+            arn: "arn:replication::dest".into(),
+            resync_id: "run".into(),
             ..Default::default()
         };
+        let config = ReplicationConfig::new(None, None);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind target fixture");
+        let target_client = test_target_client(format!("http://{}", listener.local_addr().expect("get target address")));
+        let (walk_tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(walk_tx);
+        let (results_tx, _) = tokio::sync::mpsc::channel(1);
+        let (deferred_tx, deferred_rx) = tokio::sync::mpsc::channel(1);
+        deferred_tx.try_send(delete_marker_roi()).expect("queue deferred HEAD");
+        drop(deferred_tx);
 
-        resyncer.inc_stats(&status, opts.clone()).await;
+        let dispatch = resyncer.drive_resync_dispatch(
+            &token,
+            rx,
+            &config,
+            ResyncRunState {
+                worker_txs: Vec::new(),
+                results_tx,
+                workers: JoinSet::new(),
+                collector: tokio::spawn(async {}),
+                work_cancellation: token.child_token(),
+                walk_task: tokio::spawn(async { false }),
+                target_client,
+                deferred_rx,
+            },
+            &opts,
+            &store,
+        );
+        let stall_head = async {
+            let (mut stream, _) = listener.accept().await.expect("the verification client connects");
+            let mut method = [0; 5];
+            stream.read_exact(&mut method).await.expect("read target request method");
+            assert_eq!(&method, b"HEAD ");
+            token.cancel();
+            stream
+        };
+        // Hold the open TCP connection until dispatch finishes without a response.
+        let ((), _stalled_stream) =
+            tokio::time::timeout(TokioDuration::from_secs(10), async { tokio::join!(dispatch, stall_head) })
+                .await
+                .expect("cancel must wake deferred verification");
 
-        assert!(resyncer.target_has_resync_failures(&opts).await);
+        let path = ReplicationMetadataStore::bucket_resync_file_path(&opts.bucket);
+        let (bytes, _) = ReplicationConfigStore::read_no_lock_with_metadata(store.clone(), &path)
+            .await
+            .expect("read durable resync status");
+        let persisted = decode_resync_file(&bytes).expect("decode durable resync status");
+        assert_eq!(persisted.targets_map[&opts.arn].resync_status, ResyncStatusType::ResyncCanceled);
     }
 
     #[test]
@@ -10381,7 +10851,7 @@ mod tests {
         let (_dirs, store) = isolated_store_over_temp_disks().await;
         let disks = store.pools[0].disk_set[0].disks.read().await.clone();
         let mod_time = OffsetDateTime::now_utc();
-        join_all(disks.iter().enumerate().map(|(slot, disk)| async move {
+        futures::future::join_all(disks.iter().enumerate().map(|(slot, disk)| async move {
             let disk = disk.as_ref().expect("fixture drive is online");
             disk.make_volume(bucket).await.expect("create bucket volume");
             for index in 0..OBJECT_COUNT {
@@ -10416,7 +10886,7 @@ mod tests {
             resync_id: "run".to_string(),
             resync_before: None,
         };
-        let (mut rx, walk_failed, walk_task) = spawn_resync_walk_task(&store, &CancellationToken::new(), &opts);
+        let (mut rx, walk_task) = spawn_resync_walk_task(&store, &CancellationToken::new(), &opts);
 
         // A replication worker that is busy for several walk budgets.
         tokio::time::sleep(DRIVE_WALK_BUDGET * 4).await;
@@ -10431,15 +10901,45 @@ mod tests {
         let (listed, joined) = tokio::time::timeout(TokioDuration::from_secs(30), async { tokio::join!(drain, walk_task) })
             .await
             .expect("resync walk must terminate");
-        joined.expect("resync walk task must not panic");
-
-        assert!(!walk_failed.load(Ordering::Relaxed), "a slow consumer must not fail the resync walk");
+        assert!(
+            !joined.expect("resync walk task must not panic"),
+            "a slow consumer must not fail the resync walk"
+        );
         assert_eq!(listed, OBJECT_COUNT, "the walk must list the whole bucket");
     }
 
     #[tokio::test]
-    async fn test_inc_stats_retains_first_sanitized_error_across_success() {
+    async fn resync_progress_folds_results_before_locking_shared_status() {
         let resyncer = ReplicationResyncer::new().await;
+        let opts = ResyncOpts {
+            bucket: "bucket".into(),
+            arn: "arn:replication::dest".into(),
+            resync_id: "run".into(),
+            ..Default::default()
+        };
+        let results = [" \t ", "AccessDenied", "OtherError"].into_iter().map(|detail| {
+            assert!(resyncer.status_map.try_read().is_ok(), "batch iteration must run without the status lock");
+            TargetReplicationResyncStatus {
+                failed_count: 1,
+                failed_size: 5,
+                error: Some(detail.to_owned()),
+                object: detail.to_owned(),
+                ..Default::default()
+            }
+        });
+
+        resyncer.record_progress(&opts, results).await;
+
+        let statuses = resyncer.status_map.read().await;
+        let target = &statuses[&opts.bucket].targets_map[&opts.arn];
+        assert_eq!((target.failed_count, target.failed_size), (3, 15));
+        assert_eq!(target.error.as_deref(), Some("AccessDenied"));
+        assert_eq!(target.object, "OtherError");
+    }
+
+    #[tokio::test]
+    async fn resync_collector_drains_ready_batches_in_order() {
+        let resyncer = Arc::new(ReplicationResyncer::new().await);
         let opts = ResyncOpts {
             bucket: "bucket".to_string(),
             arn: "arn:replication::dest".to_string(),
@@ -10448,6 +10948,7 @@ mod tests {
         };
         let failed = TargetReplicationResyncStatus {
             failed_count: 1,
+            failed_size: 3,
             object: "failed-object".to_string(),
             error: Some("Authorization: Bearer status-secret".to_string()),
             ..Default::default()
@@ -10460,18 +10961,38 @@ mod tests {
         };
         let succeeded = TargetReplicationResyncStatus {
             replicated_count: 1,
+            replicated_size: 17,
             object: "successful-object".to_string(),
             ..Default::default()
         };
 
-        resyncer.inc_stats(&failed, opts.clone()).await;
-        resyncer.inc_stats(&later_failure, opts.clone()).await;
-        resyncer.inc_stats(&succeeded, opts.clone()).await;
+        let (results_tx, collector) = ReplicationResyncer::spawn_resync_results_collector(resyncer.clone(), &opts);
+        results_tx.try_send(failed).expect("queue the first failure");
+        for _ in 1..RESYNC_RESULTS_CAPACITY {
+            results_tx
+                .try_send(later_failure.clone())
+                .expect("fill the rest of the result queue before the collector runs");
+        }
+        tokio::time::timeout(TokioDuration::from_secs(2), results_tx.send(succeeded))
+            .await
+            .expect("the collector must free space for the trailing success")
+            .expect("queue the trailing success");
+        let workers_failed = tokio::time::timeout(
+            TokioDuration::from_secs(2),
+            finish_resync_workers(Vec::new(), results_tx, JoinSet::new(), collector, &CancellationToken::new()),
+        )
+        .await
+        .expect("closing the sender drains all queued progress");
+        assert!(!workers_failed);
 
         let status_map = resyncer.status_map.read().await;
         let target = &status_map["bucket"].targets_map["arn:replication::dest"];
-        assert_eq!(target.failed_count, 2);
-        assert_eq!(target.replicated_count, 1);
+        assert_eq!(
+            target.failed_count,
+            i64::try_from(RESYNC_RESULTS_CAPACITY).expect("queue capacity fits in i64")
+        );
+        assert_eq!(target.failed_size, 3);
+        assert_eq!((target.replicated_count, target.replicated_size), (1, 17));
         assert_eq!(target.object, "successful-object");
         assert_eq!(target.error.as_deref(), Some("[redacted sensitive resync error detail]"));
     }
