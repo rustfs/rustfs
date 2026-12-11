@@ -79,7 +79,6 @@ use aws_sdk_s3::types::{CompletedPart, ObjectLockLegalHoldStatus, ObjectLockRete
 use aws_smithy_types::body::SdkBody;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use futures::future::join_all;
 use futures::stream::StreamExt;
 use http::HeaderMap;
 use http_body::Frame;
@@ -185,40 +184,57 @@ where
     }))
 }
 
-fn finish_resync_workers(
+async fn finish_resync_workers(
     worker_txs: Vec<tokio::sync::mpsc::Sender<ReplicateObjectInfo>>,
     results_tx: tokio::sync::mpsc::Sender<TargetReplicationResyncStatus>,
-    futures: Vec<JoinHandle<()>>,
-    abort: bool,
-) -> BoxFuture<'static, bool> {
-    Box::pin(async move {
-        drop(worker_txs);
-        drop(results_tx);
+    mut workers: JoinSet<()>,
+    collector: JoinHandle<()>,
+    cancellation_token: &CancellationToken,
+) -> bool {
+    drop(worker_txs);
+    drop(results_tx);
 
-        if abort {
-            for future in &futures {
-                future.abort();
+    let mut aborted = false;
+    let mut failed = false;
+    loop {
+        let result = tokio::select! {
+            biased;
+            () = cancellation_token.cancelled(), if !aborted => {
+                workers.abort_all();
+                aborted = true;
+                continue;
             }
+            result = workers.join_next() => result,
+        };
+        let Some(result) = result else {
+            break;
+        };
+        if let Err(err) = result
+            && !(aborted && err.is_cancelled())
+        {
+            failed = true;
+            error!(
+                event = EVENT_RESYNC_TASK_FAILED,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                error = %err,
+                "Replication resync worker failed"
+            );
         }
+    }
 
-        let mut failed = false;
-        for result in join_all(futures).await {
-            if let Err(err) = result
-                && !(abort && err.is_cancelled())
-            {
-                failed = true;
-                error!(
-                    event = EVENT_RESYNC_TASK_FAILED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                    error = %err,
-                    "Replication resync task failed"
-                );
-            }
-        }
-
-        failed
-    })
+    // Results accepted before cancellation still contribute to the terminal snapshot.
+    if let Err(err) = collector.await {
+        error!(
+            event = EVENT_RESYNC_TASK_FAILED,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+            error = %err,
+            "Replication resync result collector failed"
+        );
+        return true;
+    }
+    failed
 }
 
 fn has_raw_status(err: &SdkError<HeadObjectError>, status: u16) -> bool {
@@ -2027,21 +2043,20 @@ impl ReplicationResyncer {
                 }
                 self.mark_resync_started(heal, &opts, &storage).await;
 
-                let (rx, walk_task) = spawn_resync_walk_task(&storage, &cancellation_token, &opts);
-
-                let (results_tx, results_fut) = Self::spawn_resync_results_collector(self.clone(), &opts);
-
-                let mut futures = vec![results_fut];
+                let work_cancellation = cancellation_token.child_token();
+                let (rx, walk_task) = spawn_resync_walk_task(&storage, &work_cancellation, &opts);
+                let (results_tx, collector) = Self::spawn_resync_results_collector(self.clone(), &opts);
+                let mut workers = JoinSet::new();
 
                 let (deferred_tx, deferred_rx) = tokio::sync::mpsc::channel(RESYNC_WORKER_COUNT * RESYNC_WORKER_QUEUE_DEPTH);
                 let worker_txs = spawn_resync_object_workers(
-                    &cancellation_token,
+                    &work_cancellation,
                     &target_client,
                     &storage,
                     &opts,
                     &results_tx,
                     deferred_tx,
-                    &mut futures,
+                    &mut workers,
                 );
 
                 self.drive_resync_dispatch(
@@ -2051,7 +2066,9 @@ impl ReplicationResyncer {
                     ResyncRunState {
                         worker_txs,
                         results_tx,
-                        futures,
+                        workers,
+                        collector,
+                        work_cancellation,
                         walk_task,
                         target_client,
                         deferred_rx,
@@ -2083,7 +2100,9 @@ impl ReplicationResyncer {
             let ResyncRunState {
                 worker_txs,
                 results_tx,
-                futures,
+                workers,
+                collector,
+                work_cancellation,
                 mut walk_task,
                 target_client,
                 mut deferred_rx,
@@ -2157,24 +2176,25 @@ impl ReplicationResyncer {
             let dispatch_failed = cancellation_token.run_until_cancelled(dispatch).await.unwrap_or(false);
 
             drop(rx);
-            let abort = !dispatch_failed && cancellation_token.is_cancelled();
             if dispatch_failed {
-                cancellation_token.cancel();
+                work_cancellation.cancel();
             }
 
             let finish_walk = async {
-                if let Some(result) = cancellation_token.run_until_cancelled(&mut walk_task).await {
+                if let Some(result) = work_cancellation.run_until_cancelled(&mut walk_task).await {
                     return result;
                 }
                 // The walk only reads source metadata. Stop and join it before releasing the run.
                 walk_task.abort();
                 walk_task.await
             };
-            let (walk_result, worker_failed) =
-                tokio::join!(finish_walk, finish_resync_workers(worker_txs, results_tx, futures, abort));
+            let (walk_result, worker_failed) = tokio::join!(
+                finish_walk,
+                finish_resync_workers(worker_txs, results_tx, workers, collector, cancellation_token)
+            );
             let walk_failed = match walk_result {
                 Ok(failed) => failed,
-                Err(err) if cancellation_token.is_cancelled() && err.is_cancelled() => false,
+                Err(err) if work_cancellation.is_cancelled() && err.is_cancelled() => false,
                 Err(err) => {
                     error!(
                         event = EVENT_RESYNC_TASK_FAILED,
@@ -2206,7 +2226,7 @@ impl ReplicationResyncer {
                     .await;
             }
 
-            let update = if !dispatch_failed && cancellation_token.is_cancelled() {
+            let update = if cancellation_token.is_cancelled() {
                 ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncCanceled)
             } else if scan_failed {
                 ResyncStatusUpdate::ScanIncomplete
@@ -2230,7 +2250,9 @@ enum ResyncStatusUpdate {
 struct ResyncRunState {
     worker_txs: Vec<tokio::sync::mpsc::Sender<ReplicateObjectInfo>>,
     results_tx: tokio::sync::mpsc::Sender<TargetReplicationResyncStatus>,
-    futures: Vec<JoinHandle<()>>,
+    workers: JoinSet<()>,
+    collector: JoinHandle<()>,
+    work_cancellation: CancellationToken,
     walk_task: JoinHandle<bool>,
     target_client: Arc<TargetClient>,
     deferred_rx: tokio::sync::mpsc::Receiver<ReplicateObjectInfo>,
@@ -2511,7 +2533,7 @@ fn spawn_resync_object_workers<S: ReplicationStorage>(
     opts: &ResyncOpts,
     results_tx: &tokio::sync::mpsc::Sender<TargetReplicationResyncStatus>,
     deferred_tx: tokio::sync::mpsc::Sender<ReplicateObjectInfo>,
-    futures: &mut Vec<JoinHandle<()>>,
+    workers: &mut JoinSet<()>,
 ) -> Vec<tokio::sync::mpsc::Sender<ReplicateObjectInfo>> {
     let mut worker_txs = Vec::new();
 
@@ -2527,7 +2549,7 @@ fn spawn_resync_object_workers<S: ReplicationStorage>(
         let bucket_name = opts.bucket.clone();
         let target_arn = opts.arn.clone();
 
-        let f = tokio::spawn(async move {
+        workers.spawn(async move {
             while let Some(mut roi) = rx.recv().await {
                 if cancel_token.is_cancelled() {
                     return;
@@ -2561,8 +2583,6 @@ fn spawn_resync_object_workers<S: ReplicationStorage>(
                 }
             }
         });
-
-        futures.push(f);
     }
 
     worker_txs
@@ -10093,12 +10113,13 @@ mod tests {
     async fn test_finish_resync_workers_closes_result_collector() {
         let (worker_tx, mut worker_rx) = tokio::sync::mpsc::channel::<ReplicateObjectInfo>(1);
         let (results_tx, mut results_rx) = tokio::sync::mpsc::channel::<TargetReplicationResyncStatus>(1);
-        let worker = tokio::spawn(async move { while worker_rx.recv().await.is_some() {} });
+        let mut workers = JoinSet::new();
+        workers.spawn(async move { while worker_rx.recv().await.is_some() {} });
         let collector = tokio::spawn(async move { while results_rx.recv().await.is_some() {} });
 
         let failed = tokio::time::timeout(
             TokioDuration::from_secs(1),
-            finish_resync_workers(vec![worker_tx], results_tx, vec![worker, collector], false),
+            finish_resync_workers(vec![worker_tx], results_tx, workers, collector, &CancellationToken::new()),
         )
         .await
         .expect("resync worker cleanup should not hang after closing senders");
@@ -10109,11 +10130,13 @@ mod tests {
     #[tokio::test]
     async fn test_finish_resync_workers_reports_join_failure() {
         let (results_tx, _results_rx) = tokio::sync::mpsc::channel::<TargetReplicationResyncStatus>(1);
-        let failed_worker = tokio::spawn(async {
+        let mut workers = JoinSet::new();
+        workers.spawn(async {
             panic!("intentional resync worker failure");
         });
 
-        let failed = finish_resync_workers(Vec::new(), results_tx, vec![failed_worker], false).await;
+        let failed =
+            finish_resync_workers(Vec::new(), results_tx, workers, tokio::spawn(async {}), &CancellationToken::new()).await;
 
         assert!(failed);
     }
@@ -10258,15 +10281,13 @@ mod tests {
                 }
                 matches!(scan, Scan::WalkFailed)
             });
-            let mut workers = Vec::new();
+            let mut workers = JoinSet::new();
             let worker_handle = if matches!(scan, Scan::WorkerAborted | Scan::Canceled) {
-                let worker = tokio::spawn(std::future::pending());
+                let worker = workers.spawn(std::future::pending());
                 if matches!(scan, Scan::WorkerAborted) {
                     worker.abort();
                 }
-                let handle = worker.abort_handle();
-                workers.push(worker);
-                Some(handle)
+                Some(worker)
             } else {
                 None
             };
@@ -10281,7 +10302,9 @@ mod tests {
                 ResyncRunState {
                     worker_txs: Vec::new(),
                     results_tx,
-                    futures: workers,
+                    workers,
+                    collector: tokio::spawn(async {}),
+                    work_cancellation: token.child_token(),
                     walk_task: walk,
                     target_client: client.clone(),
                     deferred_rx,
@@ -10313,6 +10336,85 @@ mod tests {
             assert_eq!(target.failed_count, i64::from(object_error.is_some()), "{run}");
             assert_eq!(target.failed_size, 17 * i64::from(object_error.is_some()), "{run}");
         }
+    }
+
+    #[tokio::test]
+    async fn resync_dispatch_cancels_during_worker_drain() {
+        use super::super::replication_metadata_boundary::test_support::isolated_store_over_temp_disks;
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let resyncer = Arc::new(ReplicationResyncer::new().await);
+        let token = CancellationToken::new();
+        let opts = ResyncOpts {
+            bucket: "resync-cancel-during-drain".into(),
+            arn: "arn:replication::dest".into(),
+            resync_id: "run".into(),
+            ..Default::default()
+        };
+        let config = ReplicationConfig::new(None, None);
+        let (walk_tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(walk_tx);
+        let (results_tx, collector) = ReplicationResyncer::spawn_resync_results_collector(resyncer.clone(), &opts);
+        let progress_lock = resyncer.status_map.write().await;
+        results_tx
+            .try_send(TargetReplicationResyncStatus {
+                object: "completed-before-cancel".into(),
+                replicated_count: 1,
+                replicated_size: 17,
+                ..Default::default()
+            })
+            .expect("queue already completed progress");
+        let (_, deferred_rx) = tokio::sync::mpsc::channel(1);
+        let (worker_tx, mut worker_rx) = tokio::sync::mpsc::channel::<ReplicateObjectInfo>(1);
+        let (drain_started, drain_entered) = tokio::sync::oneshot::channel();
+        let mut workers = JoinSet::new();
+        let worker = workers.spawn(async move {
+            assert!(worker_rx.recv().await.is_none());
+            drain_started
+                .send(())
+                .expect("notify once the drain closes the dispatch senders");
+            std::future::pending::<()>().await;
+        });
+
+        let dispatch = resyncer.drive_resync_dispatch(
+            &token,
+            rx,
+            &config,
+            ResyncRunState {
+                worker_txs: vec![worker_tx],
+                results_tx,
+                workers,
+                collector,
+                work_cancellation: token.child_token(),
+                walk_task: tokio::spawn(async { false }),
+                target_client: test_target_client("http://127.0.0.1:1".into()),
+                deferred_rx,
+            },
+            &opts,
+            &store,
+        );
+        let cancel_during_drain = async {
+            drain_entered.await.expect("worker observed the drain");
+            token.cancel();
+            drop(progress_lock);
+        };
+        tokio::time::timeout(TokioDuration::from_secs(10), async {
+            tokio::join!(dispatch, cancel_during_drain);
+        })
+        .await
+        .expect("cancellation must wake the worker drain");
+        assert!(worker.is_finished());
+
+        let path = ReplicationMetadataStore::bucket_resync_file_path(&opts.bucket);
+        let (bytes, _) = ReplicationConfigStore::read_no_lock_with_metadata(store.clone(), &path)
+            .await
+            .expect("read durable resync status");
+        let persisted = decode_resync_file(&bytes).expect("decode durable resync status");
+        let target = &persisted.targets_map[&opts.arn];
+        assert_eq!(target.resync_status, ResyncStatusType::ResyncCanceled);
+        assert_eq!((target.replicated_count, target.replicated_size), (1, 17));
+        assert_eq!(target.object, "completed-before-cancel");
+        assert!(target.error.is_none());
     }
 
     #[tokio::test]
@@ -10348,7 +10450,9 @@ mod tests {
             ResyncRunState {
                 worker_txs: Vec::new(),
                 results_tx,
-                futures: Vec::new(),
+                workers: JoinSet::new(),
+                collector: tokio::spawn(async {}),
+                work_cancellation: token.child_token(),
                 walk_task: tokio::spawn(async { false }),
                 target_client,
                 deferred_rx,
@@ -10407,7 +10511,7 @@ mod tests {
         let (_dirs, store) = isolated_store_over_temp_disks().await;
         let disks = store.pools[0].disk_set[0].disks.read().await.clone();
         let mod_time = OffsetDateTime::now_utc();
-        join_all(disks.iter().enumerate().map(|(slot, disk)| async move {
+        futures::future::join_all(disks.iter().enumerate().map(|(slot, disk)| async move {
             let disk = disk.as_ref().expect("fixture drive is online");
             disk.make_volume(bucket).await.expect("create bucket volume");
             for index in 0..OBJECT_COUNT {
@@ -10535,7 +10639,7 @@ mod tests {
             .expect("queue the trailing success");
         let workers_failed = tokio::time::timeout(
             TokioDuration::from_secs(2),
-            finish_resync_workers(Vec::new(), results_tx, vec![collector], false),
+            finish_resync_workers(Vec::new(), results_tx, JoinSet::new(), collector, &CancellationToken::new()),
         )
         .await
         .expect("closing the sender drains all queued progress");
