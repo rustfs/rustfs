@@ -127,6 +127,9 @@ stage_env() {
       fi
       ;;
     p2)
+      # Inline-data renames drop JSON towards proven peers by default, so the dual-write baselines
+      # (before, rollback) also turn off RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY. The other phases
+      # pin operator states and leave it at its default; fleet confirmation takes precedence over it.
       if [[ "${phase}" == "after" || "${phase}" == "canary" ]]; then
         # Only enable after the msgpack json-fallback counter has read zero across a window and
         # the fleet confirmation gate has passed.
@@ -134,14 +137,16 @@ stage_env() {
           'RUSTFS_INTERNODE_RPC_MSGPACK_ONLY=true' \
           'RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED=true'
       elif [[ "${phase}" == "request-only" ]]; then
-        # Requesting msgpack-only without fleet confirmation must keep the compatibility JSON fields.
+        # Requesting msgpack-only without fleet confirmation keeps the compatibility JSON fields on
+        # metadata RPCs; inline-data renames keep their per-peer default.
         printf '%s\n' \
           'RUSTFS_INTERNODE_RPC_MSGPACK_ONLY=true' \
           'RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED=false'
       else
         printf '%s\n' \
           'RUSTFS_INTERNODE_RPC_MSGPACK_ONLY=false' \
-          'RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED=false'
+          'RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED=false' \
+          'RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY=false'
       fi
       ;;
     p3)
@@ -167,7 +172,7 @@ ENV_LINES="$(stage_env "${STAGE}" "${PHASE}")"
 case "${STAGE}" in
   p0) RESET_VARS=(RUSTFS_INTERNODE_RPC_TCP_NODELAY RUSTFS_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE RUSTFS_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE RUSTFS_INTERNODE_RPC_MAX_MESSAGE_SIZE) ;;
   p1) RESET_VARS=(RUSTFS_INTERNODE_CHANNEL_ISOLATION RUSTFS_INTERNODE_BULK_CHANNELS RUSTFS_INTERNODE_BULK_HTTP2_STREAM_WINDOW_SIZE RUSTFS_INTERNODE_BULK_HTTP2_CONN_WINDOW_SIZE RUSTFS_INTERNODE_BULK_CONCURRENCY_LIMIT RUSTFS_INTERNODE_BULK_BUFFER_SIZE RUSTFS_INTERNODE_BULK_BODY_CONCURRENCY_LIMIT RUSTFS_INTERNODE_BULK_BODY_WAIT_TIMEOUT_MS) ;;
-  p2) RESET_VARS=(RUSTFS_INTERNODE_RPC_MSGPACK_ONLY RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED) ;;
+  p2) RESET_VARS=(RUSTFS_INTERNODE_RPC_MSGPACK_ONLY RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY) ;;
   p3) RESET_VARS=(RUSTFS_INTERNODE_PREWARM RUSTFS_INTERNODE_OFFLINE_BYPASS RUSTFS_INTERNODE_OFFLINE_REPROBE_SECS RUSTFS_INTERNODE_OFFLINE_FAILURE_THRESHOLD) ;;
 esac
 ARTIFACT_STAGE="${STAGE}"
@@ -182,7 +187,7 @@ ENV_FILE="${OUT_DIR}/server-env.sh"
   echo "# RustFS server env for internode stage ${STAGE} / phase ${PHASE}."
   if [[ "${STAGE}" == "p0" ]]; then echo "# Transport feature: ${TRANSPORT_FEATURE}"; fi
   if [[ "${STAGE}" == "p2" && "${PHASE}" == "canary" ]]; then
-    echo "# Source this only on the selected canary RustFS node before starting that node; keep the rest on p2/before or p2/request-only env."
+    echo "# Source this only on the selected canary RustFS node before starting that node; keep the rest on p2/request-only env (p2/before for a dual-write baseline)."
   else
     echo "# Source this on EVERY rustfs node before starting the server, then run the bench."
   fi

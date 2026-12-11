@@ -107,9 +107,10 @@ pub const DEFAULT_INTERNODE_RPC_LARGE_PAYLOAD_WARN_BYTES: usize = 8 * 1024 * 102
 /// Request stopping the JSON compatibility strings on internode metadata RPCs and sending only the
 /// msgpack `_bin` payloads (grpc-optimization P2-1).
 ///
-/// Defaults to `false` (dual-write, byte-for-byte legacy behavior). This is only a request; RustFS
-/// keeps JSON compatibility fields unless [`ENV_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED`] is also
-/// true after the release-window convergence and rollback gates pass. See
+/// Defaults to `false` (dual-write). This is only a request; RustFS keeps JSON compatibility fields
+/// unless [`ENV_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED`] is also true after the release-window
+/// convergence and rollback gates pass. `RenameData` requests that carry inline object data are
+/// governed separately by [`ENV_INTERNODE_RPC_INLINE_DATA_BINARY`]. See
 /// `docs/operations/internode-msgpack-json-convergence-runbook.md`.
 pub const ENV_INTERNODE_RPC_MSGPACK_ONLY: &str = "RUSTFS_INTERNODE_RPC_MSGPACK_ONLY";
 pub const DEFAULT_INTERNODE_RPC_MSGPACK_ONLY: bool = false;
@@ -124,14 +125,34 @@ pub const DEFAULT_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED: bool = false;
 /// Permit current per-peer capability proof to replace fleet-wide confirmation.
 ///
 /// This remains ineffective unless [`ENV_INTERNODE_RPC_MSGPACK_ONLY`] is also enabled. Unknown,
-/// unsupported, revoked, or stale connection generations keep dual-writing JSON.
+/// unsupported, revoked, or stale connection generations keep dual-writing JSON. The same proof
+/// also gates inline-data renames under [`ENV_INTERNODE_RPC_INLINE_DATA_BINARY`].
 pub const ENV_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY: &str = "RUSTFS_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY";
 pub const DEFAULT_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY: bool = false;
 
-// Compile-time invariants: dual-write by default so the base build is byte-for-byte legacy behavior.
+// Compile-time invariants: metadata-only requests dual-write by default.
 const _: () = assert!(!DEFAULT_INTERNODE_RPC_MSGPACK_ONLY);
 const _: () = assert!(!DEFAULT_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED);
 const _: () = assert!(!DEFAULT_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY);
+
+/// Let a `RenameData` request whose `FileInfo` carries inline object data omit its JSON copy for a
+/// destination with a current per-peer capability proof, without the msgpack-only flags above.
+///
+/// JSON spells inline data as a decimal byte array, about 3.6 wire bytes per data byte, beside its
+/// msgpack copy. The omission needs the authenticated proof used by
+/// [`ENV_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY`]: the destination's exact boot epoch and physical
+/// connection generation, bound by the pre-dispatch generation guard. Unknown, unsupported, revoked,
+/// or reconnecting peers keep dual-writing. Defaults to `true`; set `false` and restart for a
+/// single-env rollback to dual-write for these requests. It is read once per process and applies
+/// only to the node that sets it. Metadata-only requests ignore this switch, and
+/// [`ENV_INTERNODE_RPC_MSGPACK_ONLY`] with [`ENV_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED`] takes
+/// precedence over it.
+pub const ENV_INTERNODE_RPC_INLINE_DATA_BINARY: &str = "RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY";
+pub const DEFAULT_INTERNODE_RPC_INLINE_DATA_BINARY: bool = true;
+
+// Compile-time invariant: inline-data renames reach proven peers once by default; `false` restores
+// the dual write.
+const _: () = assert!(DEFAULT_INTERNODE_RPC_INLINE_DATA_BINARY);
 
 /// Require target-bound v2 signatures on every internode gRPC request, rejecting the legacy
 /// constant-target fallback instead of accepting it (<https://github.com/rustfs/backlog/issues/1327>).
@@ -544,6 +565,7 @@ mod tests {
             "RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED"
         );
         assert_eq!(ENV_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY, "RUSTFS_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY");
+        assert_eq!(ENV_INTERNODE_RPC_INLINE_DATA_BINARY, "RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY");
     }
 
     #[test]

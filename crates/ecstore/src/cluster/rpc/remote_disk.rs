@@ -4795,6 +4795,45 @@ fn validate_decoded_file_info(file_info: &FileInfo) -> Result<()> {
     file_info.validate_for_metadata_read().map_err(Into::into)
 }
 
+/// Inline object data lets a proven peer receive the rename once; an absent or empty buffer is
+/// metadata and keeps the operator-gated policy.
+fn rename_data_msgpack_payload(fi: &FileInfo) -> MsgpackPayload {
+    if fi.data.as_ref().is_some_and(|data| !data.is_empty()) {
+        MsgpackPayload::InlineObjectData
+    } else {
+        MsgpackPayload::Metadata
+    }
+}
+
+/// Bind a `RenameData` request to the canonical body of the encoding it carries, using the digest
+/// scheme of the RPC that publishes it: quota-fenced renames add the topology envelope, while
+/// pool-metadata CAS, multipart, scanner-lease and incarnation-bound renames require the digest
+/// and ordinary renames keep the rolling-upgrade digest.
+fn bind_rename_data_request_body(
+    request: &mut Request<RenameDataRequest>,
+    multipart_rename: bool,
+    pool_meta_cas: bool,
+    quota_fenced: bool,
+) -> Result<()> {
+    if quota_fenced && !pool_meta_cas {
+        let canonical_body = rustfs_protos::canonical_rename_data_request_body(request.get_ref());
+        return attach_quota_mutation_body_digest(request, canonical_body);
+    }
+    let sha256 = crate::cluster::rpc::hash_canonical_body(|sink| {
+        rustfs_protos::write_canonical_rename_data_request_body(request.get_ref(), sink)
+    });
+    let body = request.get_ref();
+    if pool_meta_cas {
+        let sha256 = sha256.map_err(|_| Error::other("pool metadata CAS body length cannot be represented"))?;
+        crate::cluster::rpc::set_tonic_canonical_body_sha256(request, sha256).map_err(Error::other)
+    } else if multipart_rename || !body.scanner_publication_lease_token.is_empty() || !body.bucket_incarnation_id.is_empty() {
+        let sha256 = sha256.map_err(|_| Error::other("rename_data request length cannot be represented"))?;
+        crate::cluster::rpc::set_tonic_canonical_body_sha256(request, sha256).map_err(Error::other)
+    } else {
+        attach_mutation_body_sha256(request, sha256, "rename_data request length cannot be represented")
+    }
+}
+
 // Dropping preparation is safe only before the mutation enters the transport.
 async fn before_rename_dispatch<T>(mut deadline: Option<RenameDispatchDeadline>, prepare: impl Future<Output = T>) -> Option<T> {
     let Some(deadline) = deadline.as_mut() else {
@@ -5014,12 +5053,7 @@ impl RemoteDisk {
                 let collect_prepare_timing = prepare_started.is_some();
                 let prepared = before_rename_dispatch(dispatch_deadline, async {
                     let get_client_started = collect_prepare_timing.then(Instant::now);
-                    let payload = if fi.data.as_ref().is_some_and(|data| !data.is_empty()) {
-                        MsgpackPayload::InlineObjectData
-                    } else {
-                        MsgpackPayload::Metadata
-                    };
-                    let client = self.get_client_with_msgpack_policy(payload).await;
+                    let client = self.get_client_with_msgpack_policy(rename_data_msgpack_payload(fi)).await;
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_GET_CLIENT,
                         get_client_started,
@@ -5110,28 +5144,7 @@ impl RemoteDisk {
                     });
                     let canonical_body_digest_started = collect_prepare_timing.then(Instant::now);
                     policy.guard_request(&mut request);
-                    if quota_fenced && !pool_meta_cas {
-                        let canonical_body = rustfs_protos::canonical_rename_data_request_body(request.get_ref());
-                        attach_quota_mutation_body_digest(&mut request, canonical_body)?;
-                    } else {
-                        let sha256 = crate::cluster::rpc::hash_canonical_body(|sink| {
-                            rustfs_protos::write_canonical_rename_data_request_body(request.get_ref(), sink)
-                        });
-                        if pool_meta_cas {
-                            let sha256 =
-                                sha256.map_err(|_| Error::other("pool metadata CAS body length cannot be represented"))?;
-                            crate::cluster::rpc::set_tonic_canonical_body_sha256(&mut request, sha256).map_err(Error::other)?;
-                        } else if multipart_rename || scanner_publication_lease_token.is_some() || incarnation_bound {
-                            let sha256 = sha256.map_err(|_| Error::other("rename_data request length cannot be represented"))?;
-                            crate::cluster::rpc::set_tonic_canonical_body_sha256(&mut request, sha256).map_err(Error::other)?;
-                        } else {
-                            attach_mutation_body_sha256(
-                                &mut request,
-                                sha256,
-                                "rename_data request length cannot be represented",
-                            )?;
-                        }
-                    }
+                    bind_rename_data_request_body(&mut request, multipart_rename, pool_meta_cas, quota_fenced)?;
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_CANONICAL_BODY_DIGEST,
                         canonical_body_digest_started,
@@ -9044,6 +9057,124 @@ mod tests {
                 body.contains("let mut retried_dual_write = false;"),
                 "{function} must bound retry to one attempt"
             );
+        }
+    }
+
+    #[test]
+    fn rename_data_payload_is_inline_only_for_non_empty_data() {
+        let mut file_info = sample_rename_data_file_info();
+        assert_eq!(rename_data_msgpack_payload(&file_info), MsgpackPayload::Metadata);
+        file_info.data = Some(Bytes::new());
+        assert_eq!(
+            rename_data_msgpack_payload(&file_info),
+            MsgpackPayload::Metadata,
+            "an empty inline buffer is metadata"
+        );
+        file_info.data = Some(Bytes::from_static(b"x"));
+        assert_eq!(rename_data_msgpack_payload(&file_info), MsgpackPayload::InlineObjectData);
+    }
+
+    #[test]
+    fn every_rename_data_rpc_binds_the_binary_only_inline_body() {
+        use crate::cluster::rpc::http_auth::{RPC_CONTENT_SHA256_HEADER, RollingMutationBodyDigest};
+        use sha2::{Digest as _, Sha256};
+
+        runtime_sources::ensure_test_rpc_secret();
+        crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+        let topology = crate::services::notification_sys::configured_fleet_topology_fingerprint()
+            .expect("quota renames need the configured fleet topology");
+        let inline: Bytes = (0..64 * 1024).map(|index| (index % 251) as u8).collect::<Vec<_>>().into();
+        let incarnation = Bytes::copy_from_slice(Uuid::new_v4().as_bytes());
+
+        // (RPC, source volume, metadata marker, incarnation, quota envelope, rolling digest)
+        for (rpc, src_volume, marker, bucket_incarnation_id, quota, rolling) in [
+            ("RenameData", "tmp", None, Bytes::new(), false, true),
+            ("RenameDataAtIncarnation", "tmp", None, incarnation, false, false),
+            (
+                "RenameDataWithQuotaFence",
+                "tmp",
+                Some(crate::disk::QUOTA_MUTATION_FENCE_METADATA_SUFFIX),
+                Bytes::new(),
+                true,
+                false,
+            ),
+            (
+                "RenameDataWithPoolMetaCas",
+                "tmp",
+                Some(crate::disk::POOL_META_NATIVE_CAS_METADATA_SUFFIX),
+                Bytes::new(),
+                false,
+                false,
+            ),
+            (
+                "RenameMultipartData",
+                crate::disk::RUSTFS_META_MULTIPART_BUCKET,
+                None,
+                Bytes::new(),
+                false,
+                false,
+            ),
+        ] {
+            let mut file_info = sample_rename_data_file_info();
+            file_info.data = Some(inline.clone());
+            if let Some(marker) = marker {
+                rustfs_utils::http::metadata_compat::insert_str(&mut file_info.metadata, marker, Uuid::new_v4().to_string());
+            }
+            assert_eq!(rename_data_msgpack_payload(&file_info), MsgpackPayload::InlineObjectData, "{rpc}");
+            // Same flags as `rename_data_observed`.
+            let multipart_rename = src_volume == crate::disk::RUSTFS_META_MULTIPART_BUCKET;
+            let pool_meta_cas = rustfs_utils::http::metadata_compat::contains_key_str(
+                &file_info.metadata,
+                crate::disk::POOL_META_NATIVE_CAS_METADATA_SUFFIX,
+            );
+            let quota_fenced = rustfs_utils::http::metadata_compat::contains_key_str(
+                &file_info.metadata,
+                crate::disk::QUOTA_MUTATION_FENCE_METADATA_SUFFIX,
+            );
+            let file_info_bin = Bytes::from(encode_file_info_msgpack(&file_info).expect("FileInfo msgpack"));
+            let bound = |omit_json: bool| {
+                let mut request = Request::new(RenameDataRequest {
+                    bucket_incarnation_id: bucket_incarnation_id.clone(),
+                    disk: "http://peer:9000/data".to_string(),
+                    src_volume: src_volume.to_string(),
+                    src_path: "upload".to_string(),
+                    file_info: compat_json(&file_info, &MsgpackSendPolicy::for_test(omit_json)).expect("compat JSON"),
+                    dst_volume: "bucket".to_string(),
+                    dst_path: "object".to_string(),
+                    file_info_bin: file_info_bin.clone(),
+                    scanner_publication_lease_token: Bytes::new(),
+                });
+                bind_rename_data_request_body(&mut request, multipart_rename, pool_meta_cas, quota_fenced)
+                    .unwrap_or_else(|err| panic!("{rpc} body must bind: {err}"));
+                let canonical = rustfs_protos::canonical_rename_data_request_body(request.get_ref()).expect("canonical body");
+                let canonical = if quota {
+                    rustfs_protos::canonical_quota_mutation_request_body(&topology, &canonical).expect("quota envelope")
+                } else {
+                    canonical
+                };
+                let digest = request
+                    .metadata()
+                    .get(RPC_CONTENT_SHA256_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_else(|| panic!("{rpc} must carry a body digest"))
+                    .to_owned();
+                assert_eq!(
+                    digest,
+                    hex_simd::encode_to_string(Sha256::digest(&canonical), hex_simd::AsciiCase::Lower),
+                    "{rpc}"
+                );
+                assert_eq!(request.extensions().get::<RollingMutationBodyDigest>().is_some(), rolling, "{rpc}");
+                (request.into_inner(), digest)
+            };
+
+            let (binary_only, binary_digest) = bound(true);
+            let (dual_write, dual_digest) = bound(false);
+            assert!(binary_only.file_info.is_empty(), "{rpc} must omit JSON for a proven peer");
+            assert!(!dual_write.file_info.is_empty(), "{rpc} keeps JSON otherwise");
+            assert_ne!(binary_digest, dual_digest, "{rpc}: the digest covers the encoding actually sent");
+            let decoded: FileInfo =
+                decode_msgpack_or_json(&binary_only.file_info_bin, &binary_only.file_info, "FileInfo").expect("binary FileInfo");
+            assert_eq!(decoded.data.as_deref(), Some(&inline[..]), "{rpc} carries the inline data once");
         }
     }
 
