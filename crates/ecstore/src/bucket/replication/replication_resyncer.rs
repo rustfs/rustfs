@@ -2084,98 +2084,97 @@ impl ReplicationResyncer {
                 worker_txs,
                 results_tx,
                 futures,
-                walk_task,
+                mut walk_task,
                 target_client,
                 mut deferred_rx,
             } = state;
 
             let completion_stamp_suffix = format!("{SUFFIX_REPLICATION_RESET_ARN_PREFIX}{}", opts.arn);
-            let dispatch_failed = loop {
-                let Some(res) = rx.recv().await else {
-                    break false;
-                };
-                if let Some(err) = res.err {
-                    error!(
-                        event = EVENT_RESYNC_RUNTIME_CHANNEL_FAILED,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                        bucket = %opts.bucket,
-                        arn = %opts.arn,
-                        reason = "object_info_failed",
-                        error = %err,
-                        "Failed to receive resync object info"
-                    );
-                    break true;
-                }
-
-                if cancellation_token.is_cancelled() {
-                    break false;
-                }
-
-                let Some(object) = res.item else {
-                    continue;
-                };
-
-                let mut roi = match get_heal_replicate_object_info(&object, rcfg).await {
-                    Ok(roi) => roi,
-                    Err(err) => {
+            let dispatch = async {
+                while let Some(res) = rx.recv().await {
+                    if let Some(err) = res.err {
                         error!(
-                            event = EVENT_RESYNC_CONFIG_LOOKUP_SKIPPED,
+                            event = EVENT_RESYNC_RUNTIME_CHANNEL_FAILED,
                             component = LOG_COMPONENT_ECSTORE,
                             subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
                             bucket = %opts.bucket,
                             arn = %opts.arn,
-                            object = %object.name,
+                            reason = "object_info_failed",
                             error = %err,
-                            "Failed to classify object for replication resync"
+                            "Failed to receive resync object info"
                         );
-                        break true;
+                        return true;
                     }
-                };
-                if !roi.existing_obj_resync.must_resync_target(&opts.arn)
-                    && !resync_version_has_completion_stamp(&roi, &object, opts, &completion_stamp_suffix)
-                {
-                    continue;
-                }
 
-                if cancellation_token.is_cancelled() {
-                    break false;
-                }
+                    let Some(object) = res.item else {
+                        continue;
+                    };
 
-                roi.existing_obj_resync.targets.retain(|arn, _| arn == &opts.arn);
-                let worker_idx = sip_hash(&roi.name, RESYNC_WORKER_COUNT, &DEFAULT_SIP_HASH_KEY);
-
-                if let Err(err) = worker_txs[worker_idx].send(roi).await {
-                    if cancellation_token.is_cancelled() {
-                        break false;
+                    let mut roi = match get_heal_replicate_object_info(&object, rcfg).await {
+                        Ok(roi) => roi,
+                        Err(err) => {
+                            error!(
+                                event = EVENT_RESYNC_CONFIG_LOOKUP_SKIPPED,
+                                component = LOG_COMPONENT_ECSTORE,
+                                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                                bucket = %opts.bucket,
+                                arn = %opts.arn,
+                                object = %object.name,
+                                error = %err,
+                                "Failed to classify object for replication resync"
+                            );
+                            return true;
+                        }
+                    };
+                    if !roi.existing_obj_resync.must_resync_target(&opts.arn)
+                        && !resync_version_has_completion_stamp(&roi, &object, opts, &completion_stamp_suffix)
+                    {
+                        continue;
                     }
-                    error!(
-                        event = EVENT_RESYNC_RUNTIME_CHANNEL_FAILED,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                        bucket = %opts.bucket,
-                        arn = %opts.arn,
-                        reason = "worker_queue_send_failed",
-                        error = %err,
-                        "Failed to send resync object to worker"
-                    );
-                    break true;
+
+                    roi.existing_obj_resync.targets.retain(|arn, _| arn == &opts.arn);
+                    let worker_idx = sip_hash(&roi.name, RESYNC_WORKER_COUNT, &DEFAULT_SIP_HASH_KEY);
+
+                    if let Err(err) = worker_txs[worker_idx].send(roi).await {
+                        if cancellation_token.is_cancelled() {
+                            return false;
+                        }
+                        error!(
+                            event = EVENT_RESYNC_RUNTIME_CHANNEL_FAILED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                            bucket = %opts.bucket,
+                            arn = %opts.arn,
+                            reason = "worker_queue_send_failed",
+                            error = %err,
+                            "Failed to send resync object to worker"
+                        );
+                        return true;
+                    }
                 }
+                false
             };
+            let dispatch_failed = cancellation_token.run_until_cancelled(dispatch).await.unwrap_or(false);
 
             drop(rx);
             let abort = !dispatch_failed && cancellation_token.is_cancelled();
             if dispatch_failed {
                 cancellation_token.cancel();
-            } else if abort {
-                walk_task.abort();
             }
 
+            let finish_walk = async {
+                if let Some(result) = cancellation_token.run_until_cancelled(&mut walk_task).await {
+                    return result;
+                }
+                // The walk only reads source metadata. Stop and join it before releasing the run.
+                walk_task.abort();
+                walk_task.await
+            };
             let (walk_result, worker_failed) =
-                tokio::join!(walk_task, finish_resync_workers(worker_txs, results_tx, futures, abort));
+                tokio::join!(finish_walk, finish_resync_workers(worker_txs, results_tx, futures, abort));
             let walk_failed = match walk_result {
                 Ok(failed) => failed,
-                Err(err) if abort && err.is_cancelled() => false,
+                Err(err) if cancellation_token.is_cancelled() && err.is_cancelled() => false,
                 Err(err) => {
                     error!(
                         event = EVENT_RESYNC_TASK_FAILED,
@@ -2196,8 +2195,10 @@ impl ReplicationResyncer {
                     .for_each_concurrent(RESYNC_WORKER_COUNT, |roi| {
                         let target_client = &target_client;
                         async move {
-                            if !cancellation_token.is_cancelled() {
-                                let status = resync_worker_verify_object(roi, storage, target_client).await;
+                            if let Some(status) = cancellation_token
+                                .run_until_cancelled(resync_worker_verify_object(roi, storage, target_client))
+                                .await
+                            {
                                 self.record_progress(opts, [status]).await;
                             }
                         }
@@ -10240,9 +10241,6 @@ mod tests {
                     .await;
             }
             let token = CancellationToken::new();
-            if matches!(scan, Scan::Canceled) {
-                token.cancel();
-            }
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             let walk = tokio::spawn(async move {
                 if matches!(scan, Scan::EntryFailed) {
@@ -10253,36 +10251,55 @@ mod tests {
                     .await
                     .expect("dispatch receives walk error");
                 }
+                if matches!(scan, Scan::Canceled | Scan::EntryFailed) {
+                    // Keep the result stream open without producing more entries.
+                    std::future::pending::<()>().await;
+                    drop(tx);
+                }
                 matches!(scan, Scan::WalkFailed)
             });
             let mut workers = Vec::new();
-            if matches!(scan, Scan::WorkerAborted) {
+            let worker_handle = if matches!(scan, Scan::WorkerAborted | Scan::Canceled) {
                 let worker = tokio::spawn(std::future::pending());
-                worker.abort();
+                if matches!(scan, Scan::WorkerAborted) {
+                    worker.abort();
+                }
+                let handle = worker.abort_handle();
                 workers.push(worker);
-            }
+                Some(handle)
+            } else {
+                None
+            };
             let (results_tx, _) = tokio::sync::mpsc::channel(1);
             let (_, deferred_rx) = tokio::sync::mpsc::channel(1);
-            tokio::time::timeout(
-                TokioDuration::from_secs(10),
-                resyncer.drive_resync_dispatch(
-                    &token,
-                    rx,
-                    &ReplicationConfig::new(None, None),
-                    ResyncRunState {
-                        worker_txs: Vec::new(),
-                        results_tx,
-                        futures: workers,
-                        walk_task: walk,
-                        target_client: client.clone(),
-                        deferred_rx,
-                    },
-                    &opts,
-                    &store,
-                ),
-            )
-            .await
-            .expect("dispatch and terminal status write finish");
+            let walk_handle = walk.abort_handle();
+            let config = ReplicationConfig::new(None, None);
+            let mut dispatch = resyncer.drive_resync_dispatch(
+                &token,
+                rx,
+                &config,
+                ResyncRunState {
+                    worker_txs: Vec::new(),
+                    results_tx,
+                    futures: workers,
+                    walk_task: walk,
+                    target_client: client.clone(),
+                    deferred_rx,
+                },
+                &opts,
+                &store,
+            );
+            if matches!(scan, Scan::Canceled) {
+                assert!(futures::poll!(dispatch.as_mut()).is_pending(), "dispatch waits for the first walk entry");
+                token.cancel();
+            }
+            tokio::time::timeout(TokioDuration::from_secs(10), dispatch)
+                .await
+                .expect("dispatch and terminal status write finish even if the walk does not return");
+            assert!(walk_handle.is_finished(), "the walk must be joined before publishing the outcome");
+            if let Some(worker_handle) = worker_handle {
+                assert!(worker_handle.is_finished(), "workers must be joined before publishing the outcome");
+            }
 
             let path = ReplicationMetadataStore::bucket_resync_file_path(&opts.bucket);
             let (bytes, _) = ReplicationConfigStore::read_no_lock_with_metadata(store.clone(), &path)
@@ -10296,6 +10313,69 @@ mod tests {
             assert_eq!(target.failed_count, i64::from(object_error.is_some()), "{run}");
             assert_eq!(target.failed_size, 17 * i64::from(object_error.is_some()), "{run}");
         }
+    }
+
+    #[tokio::test]
+    async fn resync_dispatch_cancels_stalled_deferred_head() {
+        use super::super::replication_metadata_boundary::test_support::isolated_store_over_temp_disks;
+        use tokio::io::AsyncReadExt;
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let resyncer = ReplicationResyncer::new().await;
+        let token = CancellationToken::new();
+        let opts = ResyncOpts {
+            bucket: "resync-deferred-cancel".into(),
+            arn: "arn:replication::dest".into(),
+            resync_id: "run".into(),
+            ..Default::default()
+        };
+        let config = ReplicationConfig::new(None, None);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind target fixture");
+        let target_client = test_target_client(format!("http://{}", listener.local_addr().expect("get target address")));
+        let (walk_tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(walk_tx);
+        let (results_tx, _) = tokio::sync::mpsc::channel(1);
+        let (deferred_tx, deferred_rx) = tokio::sync::mpsc::channel(1);
+        deferred_tx.try_send(delete_marker_roi()).expect("queue deferred HEAD");
+        drop(deferred_tx);
+
+        let dispatch = resyncer.drive_resync_dispatch(
+            &token,
+            rx,
+            &config,
+            ResyncRunState {
+                worker_txs: Vec::new(),
+                results_tx,
+                futures: Vec::new(),
+                walk_task: tokio::spawn(async { false }),
+                target_client,
+                deferred_rx,
+            },
+            &opts,
+            &store,
+        );
+        let stall_head = async {
+            let (mut stream, _) = listener.accept().await.expect("the verification client connects");
+            let mut method = [0; 5];
+            stream.read_exact(&mut method).await.expect("read target request method");
+            assert_eq!(&method, b"HEAD ");
+            token.cancel();
+            stream
+        };
+        // Hold the open TCP connection until dispatch finishes without a response.
+        let ((), _stalled_stream) =
+            tokio::time::timeout(TokioDuration::from_secs(10), async { tokio::join!(dispatch, stall_head) })
+                .await
+                .expect("cancel must wake deferred verification");
+
+        let path = ReplicationMetadataStore::bucket_resync_file_path(&opts.bucket);
+        let (bytes, _) = ReplicationConfigStore::read_no_lock_with_metadata(store.clone(), &path)
+            .await
+            .expect("read durable resync status");
+        let persisted = decode_resync_file(&bytes).expect("decode durable resync status");
+        assert_eq!(persisted.targets_map[&opts.arn].resync_status, ResyncStatusType::ResyncCanceled);
     }
 
     #[test]
