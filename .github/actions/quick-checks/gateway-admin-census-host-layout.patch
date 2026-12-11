@@ -27,10 +27,10 @@ index 7949f332..52d09e31 100644
          shapes(admit + r"\.await\?; " + bucket + missing + r"\)" + owned
                 + r"metadata_listing::authorize\(&mut envelope, O::LISTING, &bucket\)\.await\?; " + answer,
 diff --git a/scripts/rustfs_metadata_listing_routes.py b/scripts/rustfs_metadata_listing_routes.py
-index 44ecf740..9017f4b7 100644
+index ef497a0d..722c967b 100644
 --- a/scripts/rustfs_metadata_listing_routes.py
 +++ b/scripts/rustfs_metadata_listing_routes.py
-@@ -641,8 +641,8 @@ def gateway_stack_lambda_field(stack, close, split, fail):
+@@ -652,8 +652,8 @@ def gateway_stack_lambda_field(stack, close, split, fail):
      return True
 
 
@@ -41,7 +41,7 @@ index 44ecf740..9017f4b7 100644
      impl_match = direct_item(stack, r"\bimpl\s+GatewayStack\s*\{", "GatewayStack impl", close, fail)
      impl_body = stack[impl_match.end():close(stack, impl_match.end() - 1, "{", "}")]
      call_match = direct_item(
-@@ -660,17 +660,23 @@ def verify_gateway_stack_call_lambda_fallback(stack, close, split, fail):
+@@ -671,17 +671,23 @@ def verify_gateway_stack_call_lambda_fallback(stack, close, split, fail):
      attach = re.search(attach_pattern, call_body)
      if not attach:
          fail("gateway stack: GatewayStack::call must attach control-plane head before dispatch")
@@ -68,7 +68,7 @@ index 44ecf740..9017f4b7 100644
      dispatch = dispatches[0]
      if dispatch.start() < attach.end():
          fail("gateway stack: GatewayStack::call must attach control-plane head before selecting object_lambda_fallback")
-@@ -970,6 +976,75 @@ STACK_DISPATCH = "rustfs/src/server/stack.rs"
+@@ -984,6 +990,75 @@ STACK_DISPATCH = "rustfs/src/server/stack.rs"
  ADMIN_ROUTER = "rustfs/src/admin/router.rs"
 
 
@@ -144,7 +144,7 @@ index 44ecf740..9017f4b7 100644
  def native_tables(root, repository, actions, strip, close, split, fail, admin_actions=None):
      """Read each table from its host registrations and the dependency its Cargo.lock selects."""
      def read(path):
-@@ -1017,47 +1092,63 @@ def native_tables(root, repository, actions, strip, close, split, fail, admin_ac
+@@ -1031,47 +1106,63 @@ def native_tables(root, repository, actions, strip, close, split, fail, admin_ac
          if not function(stack, entry).endswith(result):
              fail(f"native tables: unsupported GatewayStack::{entry} return")
      edge = function(read(HTTP_HOST), "assemble_s3_stack")
@@ -233,7 +233,7 @@ index 44ecf740..9017f4b7 100644
             r"let backend = Arc::new\(GatewayBackend::new\(Arc::clone\(&assembly.server_ctx\)\)\); "
             + s3_registration
             + r"let service = builder.build\(\).map_err\(GatewayAssemblyError::Service\)\?; "
-@@ -1116,7 +1207,7 @@ def native_tables(root, repository, actions, strip, close, split, fail, admin_ac
+@@ -1130,7 +1221,7 @@ def native_tables(root, repository, actions, strip, close, split, fail, admin_ac
      shapes(r"let listings = Arc::new\(Listings \{ server_ctx: Arc::clone\(server_ctx\), \}\); builder "
             + rf"\.register::<{kinds[0]}, _>\(Arc::clone\(&listings\)\) \.register::<{kinds[1]}, _>\(listings\)",
             function(host, "register"), "registered listing handlers")
@@ -242,20 +242,20 @@ index 44ecf740..9017f4b7 100644
      app = read(NATIVE_ACCESS)
      shapes(r"authorize_bucket_listing\(req, bucket, listing.action\(\)\).await", function(app, "authorize"), "listing access")
      arms = re.fullmatch(r"match self \{ (.*?) \}", function(app, "action"))
-@@ -1162,7 +1253,7 @@ def native_tables(root, repository, actions, strip, close, split, fail, admin_ac
+@@ -1178,7 +1269,7 @@ def native_tables(root, repository, actions, strip, close, split, fail, admin_ac
      if stack_declares_lambda_fallback:
          if control_table is None:
              fail("control plane: object_lambda_fallback requires the published control_plane table")
 -        verify_gateway_stack_call_lambda_fallback(stack, close, split, fail)
 +        verify_gateway_stack_call_lambda_fallback(stack, close, split, fail, shared_edge=shared_edge)
          verify_object_lambda_dialect(control, close, fail)
-         fallback_in_prefix = verify_control_assemble_prefix(control_assemble, has_native_routes, True, fail)
+         fallback_in_prefix = verify_control_assemble_prefix(control_assemble, has_native_routes, True, fail, scoped=scoped)
          bindings = control_bindings(
 diff --git a/scripts/test_metadata_listing_routes.py b/scripts/test_metadata_listing_routes.py
-index afc71170..c26199c1 100644
+index 65320628..ff156c72 100644
 --- a/scripts/test_metadata_listing_routes.py
 +++ b/scripts/test_metadata_listing_routes.py
-@@ -1076,6 +1076,109 @@ class NativeMetadataTests(unittest.TestCase):
+@@ -1238,6 +1238,109 @@ class NativeMetadataTests(unittest.TestCase):
                  with self.assertRaises(inventory.InventoryError):
                      self._run_extension_inventory({**files, path: files[path].replace(before, after)})
 
