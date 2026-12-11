@@ -2273,40 +2273,14 @@ impl ECStore {
         opts: WalkOptions,
         output: ListingMergeOutput,
     ) -> Result<()> {
-        const WALK_MERGED_MAX_CONCURRENT_SETS: usize = 32;
         let all_sets: Vec<Arc<SetDisks>> = self.pools.iter().flat_map(|eset| eset.disk_set.iter().cloned()).collect();
         let walk_started = std::time::Instant::now();
 
-        let errs = if all_sets.len() > WALK_MERGED_MAX_CONCURRENT_SETS
-            && opts.limit == 0
-            && opts.marker.is_none()
-            && let ListingMergeOutput::Entries(output_sender) = output
-        {
-            // Stream wide-cluster metadata walks directly into the caller channel in
-            // bounded waves of <=32 sets (<=512 walk_dir streams instead of 4,096) with
-            // zero intermediate vector buffering, preserving full channel backpressure.
-            let mut all_errs = Vec::with_capacity(all_sets.len());
-            for chunk in all_sets.chunks(WALK_MERGED_MAX_CONCURRENT_SETS) {
-                if rx.is_cancelled() || output_sender.is_closed() {
-                    break;
-                }
-                let wave_errs = self
-                    .walk_merged_set_batch(
-                        rx.child_token(),
-                        bucket,
-                        prefix,
-                        &opts,
-                        chunk.to_vec(),
-                        ListingMergeOutput::Entries(output_sender.clone()),
-                    )
-                    .await?;
-                all_errs.extend(wave_errs);
-            }
-            all_errs
-        } else {
-            self.walk_merged_set_batch(rx, bucket, prefix, &opts, all_sets, output)
-                .await?
-        };
+        // Migration can leave the same key in any set. Arbitrate all copies in
+        // one merge before emitting their version stack or accepting metadata.
+        let errs = self
+            .walk_merged_set_batch(rx, bucket, prefix, &opts, all_sets, output)
+            .await?;
 
         rustfs_io_metrics::record_stage_duration(
             "store_list_objects_walk_internal",
@@ -4181,7 +4155,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn wide_metadata_walk_streams_across_multiple_waves_with_bounded_concurrency() {
+    async fn wide_metadata_walk_streams_across_all_sets() {
         let (_dirs, native) = single_set_store(4).await;
         let ctx = native.ctx.clone();
         let wide = Arc::new(ECStore {
@@ -4225,18 +4199,119 @@ mod test {
         let mut received = Vec::new();
         while let Some(entry) = timeout(Duration::from_secs(5), output.recv())
             .await
-            .expect("wave entry must stream promptly")
+            .expect("wide walk entry must stream promptly")
         {
             received.push(entry.name);
         }
         timeout(Duration::from_secs(5), walk)
             .await
-            .expect("multi-wave walk completes")
+            .expect("wide walk completes")
             .expect("walk task")
-            .expect("multi-wave walk ok");
+            .expect("wide walk ok");
         assert_eq!(received.len(), 35);
         assert_eq!(received.first().map(String::as_str), Some("object-00"));
         assert_eq!(received.last().map(String::as_str), Some("object-34"));
+    }
+
+    async fn run_wide_metadata_walk(entries: Vec<(usize, MetaCacheEntry)>) -> (Result<()>, Vec<MetaCacheEntry>) {
+        let (_dirs, native) = single_set_store(4).await;
+        let ctx = native.ctx.clone();
+        let wide = Arc::new(ECStore {
+            id: Uuid::new_v4(),
+            disk_map: HashMap::new(),
+            pools: vec![native.pools[0].clone(); 33],
+            peer_sys: crate::cluster::rpc::S3PeerSys::new_with_instance_ctx(
+                &crate::layout::endpoints::EndpointServerPools::default(),
+                ctx.clone(),
+            ),
+            pool_meta: tokio::sync::RwLock::new(crate::core::pools::PoolMeta::default()),
+            rebalance_meta: tokio::sync::RwLock::new(None),
+            decommission_cancelers: tokio::sync::RwLock::new(Vec::new()),
+            start_gate: tokio::sync::Mutex::new(()),
+            pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
+            ctx,
+            bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
+        });
+        let mut entries_by_set: HashMap<_, _> = entries.into_iter().collect();
+        let mut inputs = std::collections::VecDeque::new();
+        for index in 0..33 {
+            let (sender, receiver) = list_merged_entry_channel();
+            if let Some(entry) = entries_by_set.remove(&index) {
+                sender.send(entry).await.expect("seed set stream");
+            }
+            drop(sender);
+            inputs.push_back(receiver);
+        }
+        assert!(entries_by_set.is_empty(), "fixture set indices must be in range");
+        let (sender, mut output) = mpsc::channel(1);
+        let walk = tokio::spawn(super::WALK_TEST_INPUTS.scope(
+            std::cell::RefCell::new(inputs),
+            wide.walk_merged_entries(
+                CancellationToken::new(),
+                RUSTFS_META_BUCKET,
+                "",
+                super::WalkOptions::default(),
+                super::ListingMergeOutput::Entries(sender),
+            ),
+        ));
+        let mut received = Vec::new();
+        while let Some(entry) = timeout(Duration::from_secs(5), output.recv())
+            .await
+            .expect("wide walk must make progress")
+        {
+            received.push(entry);
+        }
+        let result = timeout(Duration::from_secs(5), walk)
+            .await
+            .expect("wide walk must finish")
+            .expect("wide walk task must not panic");
+        (result, received)
+    }
+
+    #[tokio::test]
+    async fn wide_metadata_walk_merges_version_stacks_across_set_32_boundary() {
+        let time = time::OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("valid timestamp");
+        let marker = test_delete_marker_meta_entry("key", time + time::Duration::seconds(1));
+        let object = test_object_meta_entry_with_erasure_versions("key", &[(time, "historical", 4, 2)]);
+        for (first, last) in [(marker.clone(), object.clone()), (object, marker)] {
+            let (result, mut received) = run_wide_metadata_walk(vec![(0, first), (1, test_meta_entry("z")), (32, last)]).await;
+            result.expect("versions in different sets must merge");
+            assert_eq!(
+                received.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
+                ["key", "z"],
+                "wide walks must globally order and deduplicate keys"
+            );
+            let merged = received.first_mut().expect("merged key");
+            assert!(merged.is_latest_delete_marker(), "a newer marker must stay current across all sets");
+            let versions = merged.file_info_versions("bucket").expect("decode merged version stack");
+            assert_eq!(versions.versions.len(), 2, "retain both the marker and historical object");
+            assert!(versions.versions[0].deleted && versions.versions[0].is_latest);
+            assert!(!versions.versions[1].deleted && !versions.versions[1].is_latest);
+            assert_eq!(versions.versions[1].version_id, Some(Uuid::from_u128(1)));
+        }
+    }
+
+    #[tokio::test]
+    async fn wide_metadata_walk_rejects_conflicting_version_across_set_32_boundary() {
+        let time = time::OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("valid timestamp");
+        let original = test_object_meta_entry_with_erasure_versions("key", &[(time, "original", 4, 2)]);
+        let conflicting = rewrite_test_version(original.clone(), |version| {
+            version
+                .object
+                .as_mut()
+                .expect("object version")
+                .meta_user
+                .insert("etag".to_owned(), "changed".to_owned());
+        });
+        for (first, last) in [(original.clone(), conflicting.clone()), (conflicting, original)] {
+            let (result, received) = run_wide_metadata_walk(vec![(0, first), (32, last)]).await;
+            assert_eq!(
+                result.expect_err("same-version conflicts across all sets must fail closed"),
+                StorageError::FileCorrupt
+            );
+            assert!(received.is_empty(), "conflicting metadata must not be emitted before validation");
+        }
     }
 
     #[tokio::test]
