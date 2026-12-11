@@ -947,6 +947,12 @@ pub(crate) fn read_admin_server_config_snapshot(api: Arc<ECStore>) -> BoxFuture<
     Box::pin(async move { ecstore_config::com::read_server_config_snapshot(api).await })
 }
 
+pub(crate) fn read_optional_admin_server_config(
+    api: Arc<ECStore>,
+) -> BoxFuture<'static, Result<Option<rustfs_config::server_config::Config>>> {
+    Box::pin(async move { ecstore_config::com::read_optional_server_config(api).await })
+}
+
 pub(crate) fn save_admin_server_config_snapshot<'a>(
     api: Arc<ECStore>,
     cfg: &'a rustfs_config::server_config::Config,
@@ -1092,8 +1098,8 @@ pub(crate) mod config {
     pub(crate) use super::{
         AdminServerConfigSaveResult, AdminServerConfigSnapshot, RUSTFS_META_BUCKET, STORAGE_CLASS_SUB_SYS, delete_admin_config,
         init_admin_config_defaults, read_admin_config, read_admin_config_without_migrate, read_admin_server_config_snapshot,
-        read_admin_server_config_with_generation, read_existing_admin_server_config_no_lock, save_admin_config,
-        save_admin_server_config_snapshot, with_admin_server_config_read_lock,
+        read_admin_server_config_with_generation, read_existing_admin_server_config_no_lock, read_optional_admin_server_config,
+        save_admin_config, save_admin_server_config_snapshot, with_admin_server_config_read_lock,
     };
     #[cfg(test)]
     pub(crate) use super::{

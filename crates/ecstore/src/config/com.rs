@@ -1305,6 +1305,8 @@ fn apply_external_storage_class_map(cfg: &mut Config, root: &Map<String, Value>)
     Ok(applied)
 }
 
+const INVALID_CONSOLE_STORAGE_UNITS_MODE: &str = "\0invalid";
+
 fn decode_server_config_blob(data: &[u8]) -> Result<Config> {
     let maintenance = super::vector_maintenance::decode(data)?;
     if let Ok(mut cfg) = Config::unmarshal(data) {
@@ -1331,8 +1333,35 @@ fn decode_server_config_blob(data: &[u8]) -> Result<Config> {
     let has_oidc = apply_external_oidc_map(&mut cfg, &root);
     let has_notify = apply_external_notify_map(&mut cfg, &root);
     let has_audit = apply_external_audit_map(&mut cfg, &root);
+    let has_storage_units = if let Some(section) = root.get(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS) {
+        // Presentation-only corruption must not make storage configuration unreadable.
+        // Retain a sentinel so the narrow GET fails instead of claiming the default.
+        let mode = section
+            .as_object()
+            .and_then(|section| section.get(rustfs_config::CONSOLE_STORAGE_UNITS_MODE))
+            .and_then(Value::as_str)
+            .unwrap_or(INVALID_CONSOLE_STORAGE_UNITS_MODE);
+        cfg.0
+            .entry(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS.to_owned())
+            .or_default()
+            .entry(DEFAULT_DELIMITER.to_owned())
+            .or_default()
+            .insert(rustfs_config::CONSOLE_STORAGE_UNITS_MODE.to_owned(), mode.to_owned());
+        true
+    } else {
+        false
+    };
     let has_header = root.contains_key("version") || root.contains_key("region") || root.contains_key("credential");
-    if !has_storage && !has_scanner && !has_heal && !has_oidc && !has_notify && !has_audit && !has_header && !has_maintenance {
+    if !has_storage
+        && !has_scanner
+        && !has_heal
+        && !has_oidc
+        && !has_notify
+        && !has_audit
+        && !has_storage_units
+        && !has_header
+        && !has_maintenance
+    {
         return Err(Error::other("unrecognized external server config shape"));
     }
     diagnostics.report();
@@ -2044,6 +2073,31 @@ fn encode_server_config_blob(cfg: &Config, seed: Option<&[u8]>) -> Result<Vec<u8
         root.insert("region".to_string(), Value::String(RUSTFS_REGION.to_string()));
     }
 
+    let existing_units = root.remove(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS);
+    let mode = cfg
+        .0
+        .get(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS)
+        .and_then(|targets| targets.get(DEFAULT_DELIMITER))
+        .and_then(|kvs| kvs.lookup(rustfs_config::CONSOLE_STORAGE_UNITS_MODE));
+    if mode.as_deref() == Some(INVALID_CONSOLE_STORAGE_UNITS_MODE) {
+        if let Some(raw) = existing_units {
+            root.insert(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS.to_owned(), raw);
+        }
+    } else {
+        let mut units = match existing_units {
+            Some(Value::Object(section)) => section,
+            _ => Map::new(),
+        };
+        if let Some(mode) = mode {
+            units.insert(rustfs_config::CONSOLE_STORAGE_UNITS_MODE.to_owned(), Value::String(mode));
+        } else {
+            units.remove(rustfs_config::CONSOLE_STORAGE_UNITS_MODE);
+        }
+        if !units.is_empty() {
+            root.insert(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS.to_owned(), Value::Object(units));
+        }
+    }
+
     let sc_seed = root.remove("storageclass").filter(Value::is_object);
     let sc_rendered = build_storageclass_object(cfg);
     if let Some(value) = sync_rendered_scalar_config_value(sc_seed, &sc_rendered, storage_class_config_descriptor())? {
@@ -2178,6 +2232,16 @@ fn configs_semantically_equal(lhs: &Config, rhs: &Config) -> bool {
         && build_semantic_oidc_object(lhs) == build_semantic_oidc_object(rhs)
         && build_notify_object(lhs) == build_notify_object(rhs)
         && build_audit_object(lhs) == build_audit_object(rhs)
+        && lhs
+            .0
+            .get(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS)
+            .and_then(|targets| targets.get(DEFAULT_DELIMITER))
+            .and_then(|kvs| kvs.lookup(rustfs_config::CONSOLE_STORAGE_UNITS_MODE))
+            == rhs
+                .0
+                .get(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS)
+                .and_then(|targets| targets.get(DEFAULT_DELIMITER))
+                .and_then(|kvs| kvs.lookup(rustfs_config::CONSOLE_STORAGE_UNITS_MODE))
 }
 
 fn is_object_not_found(err: &Error) -> bool {
@@ -2663,6 +2727,27 @@ pub async fn read_server_config_with_generation(api: Arc<ECStore>) -> Result<(Co
     }
 }
 
+/// Read the persisted server config without taking the exclusive transaction
+/// lock or creating a missing object. Other read/decode failures remain errors.
+pub async fn read_optional_server_config<S>(api: Arc<S>) -> Result<Option<Config>>
+where
+    S: ObjectIO<
+            Error = Error,
+            RangeSpec = HTTPRangeSpec,
+            HeaderMap = HeaderMap,
+            ObjectOptions = ObjectOptions,
+            ObjectInfo = ObjectInfo,
+            GetObjectReader = GetObjectReader,
+            PutObjectReader = PutObjReader,
+        >,
+{
+    match read_config_with_metadata_inner(api, &server_config_path(), &ObjectOptions::default(), true, None).await {
+        Ok((raw, _)) => Ok(Some(decode_persisted_server_config(&raw)?.merge())),
+        Err(Error::ConfigNotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// One serialized read of the persisted server config used as the seed and
 /// compare-and-swap fence for an admin update.
 #[derive(Debug)]
@@ -2683,7 +2768,9 @@ impl ServerConfigSnapshot {
 
     pub fn ensure_lock_held(&self) -> Result<()> {
         if self._guard.is_lock_lost() {
-            return Err(Error::other("server config transaction lock was lost"));
+            return Err(Error::Lock(rustfs_lock::LockError::Internal {
+                message: "server config transaction lock was lost".to_owned(),
+            }));
         }
         Ok(())
     }
@@ -2978,9 +3065,9 @@ mod tests {
         heal_config_descriptor, is_standard_object_server_config, lookup_configs, map_system_metadata_write_error,
         new_and_save_server_config, read_config, read_config_no_lock_preserve_empty_with_metadata,
         read_config_no_lock_preserve_empty_with_metadata_no_repair, read_config_preserve_empty, read_config_with_metadata,
-        read_config_without_migrate, read_server_config_snapshot, save_config_with_opts_inner, save_server_config,
-        save_server_config_snapshot, save_server_config_snapshot_with_generation, server_config_transaction_lock_path,
-        storage_class_kvs_mut,
+        read_config_without_migrate, read_optional_server_config, read_server_config_snapshot, save_config_with_opts_inner,
+        save_server_config, save_server_config_snapshot, save_server_config_snapshot_with_generation,
+        server_config_transaction_lock_path, storage_class_kvs_mut,
     };
     use crate::config::{audit, heal, notify, oidc, scanner};
     use crate::disk::{RUSTFS_META_BUCKET, endpoint::Endpoint};
@@ -5790,6 +5877,151 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn console_storage_units_snapshot_persists_and_preserves_other_settings() {
+        let baseline =
+            encode_server_config_blob(&config_with_scanner_cycle("61"), None).expect("baseline scanner config should encode");
+        let store = Arc::new(RecoveryMockStore::new(RecoveryReadState::Blob(baseline), None));
+        let snapshot = read_server_config_snapshot(store.clone())
+            .await
+            .expect("read shared config snapshot");
+        let mut updated = snapshot.config.clone();
+        updated
+            .0
+            .entry(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS.to_owned())
+            .or_default()
+            .entry(DEFAULT_DELIMITER.to_owned())
+            .or_default()
+            .insert(rustfs_config::CONSOLE_STORAGE_UNITS_MODE.to_owned(), "decimal".to_owned());
+        assert!(
+            save_server_config_snapshot(store.clone(), &updated, &snapshot)
+                .await
+                .expect("save unit preference")
+        );
+        drop(snapshot);
+
+        let reloaded = read_server_config_snapshot(store.clone())
+            .await
+            .expect("reload shared preference from object store");
+        assert_eq!(
+            reloaded
+                .config
+                .get_value(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS, DEFAULT_DELIMITER)
+                .expect("persisted preference target")
+                .get(rustfs_config::CONSOLE_STORAGE_UNITS_MODE),
+            "decimal"
+        );
+        assert_eq!(
+            reloaded
+                .config
+                .get_value(SCANNER_SUB_SYS, DEFAULT_DELIMITER)
+                .expect("scanner config preserved")
+                .get(SCANNER_CYCLE),
+            "61"
+        );
+        assert!(
+            !save_server_config_snapshot(store, &reloaded.config, &reloaded)
+                .await
+                .expect("unchanged preference is not rewritten")
+        );
+    }
+
+    #[tokio::test]
+    async fn console_storage_units_config_reads_propagate_quorum_failure() {
+        let store = Arc::new(RecoveryMockStore::new(RecoveryReadState::QuorumError, None));
+        let read = read_optional_server_config(store.clone())
+            .await
+            .expect_err("an unreadable config must not be treated as absent on GET");
+        assert_eq!(read, Error::ErasureReadQuorum);
+        let snapshot = read_server_config_snapshot(store.clone())
+            .await
+            .expect_err("an unreadable config must not seed an empty PUT transaction");
+        assert_eq!(snapshot, Error::ErasureReadQuorum);
+        assert_eq!(store.write_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn console_storage_units_codec_isolates_malformed_section_from_other_config() {
+        for invalid in [
+            r#"{"version":"33","console_storage_units":{"mode":"bogus"}}"#,
+            r#"{"version":"33","console_storage_units":{"mode":1}}"#,
+            r#"{"version":"33","console_storage_units":null}"#,
+            r#"{"version":"33","console_storage_units":{}}"#,
+        ] {
+            let mut config =
+                decode_server_config_blob(invalid.as_bytes()).expect("presentation corruption must not break server config");
+            let mode = config
+                .get_value(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS, DEFAULT_DELIMITER)
+                .expect("malformed section must be marked present")
+                .get(rustfs_config::CONSOLE_STORAGE_UNITS_MODE);
+            assert_ne!(mode, "binary");
+            assert_ne!(mode, "decimal");
+            config
+                .0
+                .entry(SCANNER_SUB_SYS.to_owned())
+                .or_default()
+                .entry(DEFAULT_DELIMITER.to_owned())
+                .or_default()
+                .insert(SCANNER_CYCLE.to_owned(), "61".to_owned());
+            let encoded =
+                encode_server_config_blob(&config, Some(invalid.as_bytes())).expect("unrelated scanner update must not fail");
+            let original: serde_json::Value = serde_json::from_str(invalid).expect("original JSON");
+            let rewritten: serde_json::Value = serde_json::from_slice(&encoded).expect("rewritten JSON");
+            assert_eq!(rewritten["console_storage_units"], original["console_storage_units"]);
+            assert_eq!(
+                decode_server_config_blob(&encoded)
+                    .expect("rewritten server config")
+                    .get_value(SCANNER_SUB_SYS, DEFAULT_DELIMITER)
+                    .expect("scanner target")
+                    .get(SCANNER_CYCLE),
+                "61"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn optional_server_config_read_does_not_lock_or_initialize_and_rejects_empty_object() {
+        let missing = Arc::new(RecoveryMockStore::new(RecoveryReadState::Missing, None));
+        let transaction = read_server_config_snapshot(missing.clone()).await.expect("missing snapshot");
+        let absent = tokio::time::timeout(std::time::Duration::from_secs(1), read_optional_server_config(missing.clone()))
+            .await
+            .expect("ordinary read must not wait for transaction")
+            .expect("missing config is not a storage failure");
+        assert!(absent.is_none());
+        assert_eq!(missing.write_calls.load(Ordering::SeqCst), 0);
+        drop(transaction);
+
+        let empty = Arc::new(RecoveryMockStore::new(RecoveryReadState::Blob(Vec::new()), None));
+        assert!(
+            read_optional_server_config(empty).await.is_err(),
+            "existing empty object is corrupt, not absent"
+        );
+    }
+
+    #[test]
+    fn valid_update_repairs_malformed_presentation_seed() {
+        let raw = br#"{"version":"33","console_storage_units":null}"#;
+        let mut config = decode_server_config_blob(raw).expect("other server settings still decode");
+        config
+            .0
+            .entry(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS.to_owned())
+            .or_default()
+            .entry(DEFAULT_DELIMITER.to_owned())
+            .or_default()
+            .insert(rustfs_config::CONSOLE_STORAGE_UNITS_MODE.to_owned(), "decimal".to_owned());
+        let encoded = encode_server_config_blob(&config, Some(raw)).expect("valid update repairs section");
+        let value: serde_json::Value = serde_json::from_slice(&encoded).expect("repaired JSON");
+        assert_eq!(value["console_storage_units"]["mode"], "decimal");
+        assert_eq!(
+            decode_server_config_blob(&encoded)
+                .expect("repaired server config decodes")
+                .get_value(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS, DEFAULT_DELIMITER)
+                .expect("repaired target")
+                .get(rustfs_config::CONSOLE_STORAGE_UNITS_MODE),
+            "decimal"
+        );
+    }
+
+    #[tokio::test]
     async fn missing_server_config_is_created_with_if_none_match() {
         let store = Arc::new(RecoveryMockStore::new(RecoveryReadState::Missing, None));
         let cfg = config_with_scanner_cycle("61");
@@ -5930,7 +6162,9 @@ mod tests {
             .await
             .expect_err("a lost config lease must fence persistence");
 
-        assert!(err.to_string().contains("transaction lock was lost"));
+        assert!(
+            matches!(err, Error::Lock(rustfs_lock::LockError::Internal { message }) if message.contains("transaction lock was lost"))
+        );
         assert_eq!(store.write_calls.load(Ordering::SeqCst), 0);
     }
 
