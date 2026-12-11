@@ -14326,6 +14326,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
 
         let (mark_delete, mut delete_marker) = resolve_delete_version_state(&opts, &goi, version_found);
+        // A header-addressed creation only authorizes a new marker or an
+        // idempotent re-publication. Check the resolved write under the same
+        // locks that protect the version lookup and commit.
+        if opts.replica_delete_marker_create && (!delete_marker || (version_found && !mark_delete)) {
+            return Err(StorageError::PrefixAccessDenied(bucket.to_owned(), object.to_owned()));
+        }
         let delete_marker_purge = explicit_delete_removed_marker(&opts, &goi, version_found)
             .then_some(delete_marker_purge_candidate)
             .flatten();
@@ -35760,6 +35766,26 @@ mod replica_delete_marker_redelivery_tests {
             Ok(info) => info.delete_marker,
             Err(err) => is_err_object_not_found(&err),
         }
+    }
+
+    #[tokio::test]
+    async fn replica_marker_creation_rejects_a_data_version_under_the_write_lock() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "replica-marker-collision";
+        let key = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let now = OffsetDateTime::now_utc();
+        let data = put_data_version(&set, bucket, key, now).await;
+        let before = versions_on_every_disk(&disks, bucket, key).await;
+        let error = set
+            .delete_object(bucket, key, replica_marker_create_options(data, now))
+            .await
+            .expect_err("cannot delete data with a marker creation");
+        assert!(matches!(error, StorageError::PrefixAccessDenied(_, _)), "{error:?}");
+        assert_eq!(versions_on_every_disk(&disks, bucket, key).await, before);
+        assert!(!current_is_hidden(&set, bucket, key).await);
     }
 
     #[tokio::test]

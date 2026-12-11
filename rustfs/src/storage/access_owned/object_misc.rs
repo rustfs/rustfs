@@ -34,7 +34,7 @@ use crate::storage::authorization::{
 };
 use crate::storage::authorization_actions::delete_object_authorize_action;
 use crate::storage::denial_audit::DenialAuditor;
-use crate::storage::options::destination_version_id;
+use crate::storage::options::{destination_version_id, replica_delete_marker_create};
 use crate::storage::storage_api::runtime_sources_consumer::ServerContextSlot;
 use futures::future::BoxFuture;
 use rustfs_policy::policy::action::{Action, S3Action};
@@ -113,8 +113,8 @@ fn authorize_delete_object_erased<'a>(
 }
 
 /// DeleteObject's decision, in the legacy order: `NoSuchBucket` before policy, then
-/// `DeleteObject[Version]` for the version storage deletes (a replica delete names it through its
-/// source-version header), `ForceDeleteObject` for a force delete, the authenticated-caller rule
+/// `DeleteObject` for marker creation or `DeleteObjectVersion` for a version removal,
+/// `ForceDeleteObject` for a force delete, the authenticated-caller rule
 /// for a recursive force delete, and `BypassGovernanceRetention` when the header asks for it.
 /// Returns the guard `bucket_generation` becomes.
 pub(crate) fn decide_delete_object<'a, R: AuthorizationRequest + ?Sized>(
@@ -149,8 +149,9 @@ fn decide_delete_object_erased<'a>(
             .get(AMZ_BUCKET_REPLICATION_STATUS)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value == ReplicationStatusType::Replica.as_str());
-        // Storage reads the source-version header only for a replica request, so any other request is
-        // authorized for the version its query names.
+        // Keep the destination ID visible to version-scoped policies. For a marker
+        // creation it identifies the new marker and grants no authority to remove data.
+        let creates_marker = replica_request && replica_delete_marker_create(version_id, req.headers());
         let version_id = if replica_request {
             destination_version_id(version_id, req.headers())
         } else {
@@ -161,7 +162,11 @@ fn decide_delete_object_erased<'a>(
         req_info.object = Some(key.to_owned());
         req_info.version_id = version_id;
         let authenticated = req_info.is_owner || req_info.cred.is_some();
-        let action = delete_object_authorize_action(req_info.version_id.as_deref());
+        let action = if creates_marker {
+            Action::S3Action(S3Action::DeleteObjectAction)
+        } else {
+            delete_object_authorize_action(req_info.version_id.as_deref())
+        };
 
         authorize_request(req, action).await?;
 
