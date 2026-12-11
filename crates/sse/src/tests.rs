@@ -2252,12 +2252,38 @@ impl FakeAwsKms {
     }
 }
 
-/// Run `test` with the global KMS service on the AWS backend, pointed at a
-/// [`FakeAwsKms`], and no SSE provider injected — the wiring a deployment
-/// with `RUSTFS_KMS_BACKEND=aws` and no local master key has.
+/// A server whose KMS service is the one its manager runs, and nothing else.
+///
+/// The service reaches the code under test only through this host. A test
+/// using it registers no process-wide provider, so a test running beside it
+/// cannot send requests to its KMS.
+struct KmsServiceHost(Arc<rustfs_kms::KmsServiceManager>);
+
+#[async_trait]
+impl crate::host::SseHost for KmsServiceHost {
+    async fn encryption_service(&self) -> Option<Arc<rustfs_kms::service::ObjectEncryptionService>> {
+        self.0.get_encryption_service().await
+    }
+
+    fn kms_service_manager(&self) -> Option<Arc<rustfs_kms::KmsServiceManager>> {
+        Some(self.0.clone())
+    }
+
+    async fn bucket_encryption(&self, bucket: &str) -> Result<Option<crate::host::BucketEncryption>, SseError> {
+        HOST.bucket_encryption(bucket).await
+    }
+
+    fn kms_key_authorizer(&self) -> &dyn KmsKeyAuthorizer {
+        &NoPolicySubsystem
+    }
+}
+
+/// Run `test` against a host whose KMS service runs on the AWS backend,
+/// pointed at a [`FakeAwsKms`], and no SSE provider injected — the wiring a
+/// deployment with `RUSTFS_KMS_BACKEND=aws` and no local master key has.
 async fn with_aws_kms_backend<F, Fut>(test: F)
 where
-    F: FnOnce(Arc<FakeAwsKms>) -> Fut,
+    F: FnOnce(Arc<FakeAwsKms>, Arc<KmsServiceHost>) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     let _guard = lock_sse_test_state().await;
@@ -2286,14 +2312,12 @@ where
                 panic!("the AWS constructor must create an AWS backend configuration");
             };
             aws.endpoint_url = Some(fake.endpoint.clone());
-            let manager = rustfs_kms::init_global_kms_service_manager();
+            // A private manager: the process-wide one refuses to leave the
+            // local backend once another test in this process configured it.
+            let manager = Arc::new(rustfs_kms::KmsServiceManager::new());
             manager.reconfigure(config).await.expect("start the AWS KMS backend");
-            let provider = KmsSseDekProvider::new_with_service_manager(manager.clone())
-                .await
-                .expect("kms provider should initialize from the AWS-backed manager");
-            crate::kms::provider::set_sse_dek_provider_for_test(Arc::new(provider));
 
-            test(fake.clone()).await;
+            test(fake.clone(), Arc::new(KmsServiceHost(manager.clone()))).await;
 
             manager.stop().await.expect("stop the AWS KMS backend");
         },
@@ -2319,10 +2343,11 @@ fn aws_sse_kms_write() -> EncryptionRequest<'static> {
 }
 
 async fn read_managed_object(
+    host: &dyn crate::host::SseHost,
     metadata: &HashMap<String, String>,
 ) -> Result<crate::core::keying::material::DecryptionMaterial, SseError> {
     sse_decryption(
-        &HOST,
+        host,
         DecryptionRequest {
             bucket: "bucket",
             key: "dir/object",
@@ -2344,8 +2369,8 @@ async fn read_managed_object(
 /// asked to decrypt.
 #[tokio::test]
 async fn sse_kms_object_written_through_the_aws_backend_reads_back() {
-    with_aws_kms_backend(|aws| async move {
-        let material = sse_encryption(&HOST, aws_sse_kms_write())
+    with_aws_kms_backend(|aws, host| async move {
+        let material = sse_encryption(host.as_ref(), aws_sse_kms_write())
             .await
             .expect("sse-kms encryption")
             .expect("managed sse-kms material");
@@ -2361,7 +2386,7 @@ async fn sse_kms_object_written_through_the_aws_backend_reads_back() {
             "the stored data key must identify itself as KMS-wrapped"
         );
 
-        let decrypted = read_managed_object(&metadata)
+        let decrypted = read_managed_object(host.as_ref(), &metadata)
             .await
             .expect("an object written through the AWS backend must decrypt");
 
@@ -2379,8 +2404,8 @@ async fn sse_kms_object_written_through_the_aws_backend_reads_back() {
 /// route has to hold there too.
 #[tokio::test]
 async fn sse_kms_object_with_a_bare_aws_data_key_reads_back() {
-    with_aws_kms_backend(|aws| async move {
-        let material = sse_encryption(&HOST, aws_sse_kms_write())
+    with_aws_kms_backend(|aws, host| async move {
+        let material = sse_encryption(host.as_ref(), aws_sse_kms_write())
             .await
             .expect("sse-kms encryption")
             .expect("managed sse-kms material");
@@ -2409,7 +2434,7 @@ async fn sse_kms_object_with_a_bare_aws_data_key_reads_back() {
         assert!(replaced > 0, "the stored data key must have been replaced");
         assert!(!rustfs_kms::is_data_key_envelope(&bare));
 
-        let decrypted = read_managed_object(&metadata)
+        let decrypted = read_managed_object(host.as_ref(), &metadata)
             .await
             .expect("an object carrying a bare AWS data key must decrypt");
 
@@ -2447,7 +2472,7 @@ async fn bare_data_key_stays_with_the_local_provider_without_an_aws_backend() {
             (INTERNAL_ENCRYPTION_KEY_ID_HEADER.to_string(), "test-key".to_string()),
         ]);
 
-        let error = read_managed_object(&metadata)
+        let error = read_managed_object(&HOST, &metadata)
             .await
             .expect_err("a bare blob has no owner without a KMS");
 
@@ -3424,7 +3449,7 @@ async fn install_test_kms_provider(key_name: &str) {
 
     reset_sse_dek_provider();
     let manager = configure_test_global_local_kms().await;
-    manager
+    let created = manager
         .get_encryption_service()
         .await
         .expect("encryption service should exist")
@@ -3436,8 +3461,13 @@ async fn install_test_kms_provider(key_name: &str) {
             tags: HashMap::new(),
             origin: None,
         })
-        .await
-        .expect("kms test key should be created");
+        .await;
+    // The key directory lives as long as the process, so an earlier test in
+    // the same process may already have created this key.
+    match created {
+        Ok(_) | Err(rustfs_kms::KmsError::KeyAlreadyExists { .. }) => {}
+        Err(error) => panic!("kms test key should be created: {error:?}"),
+    }
     let provider = KmsSseDekProvider::new_with_service_manager(manager)
         .await
         .expect("kms provider should initialize from the configured test manager");
