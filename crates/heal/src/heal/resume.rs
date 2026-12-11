@@ -474,7 +474,7 @@ pub struct ResumeState {
 }
 
 impl ResumeState {
-    // RUSTFS_COMPAT_TODO(10282): remove after supported upgrades no longer admit generations exhausted by the generic task timeout.
+    // RUSTFS_COMPAT_TODO(rustfs-10282-replacement-timeout): re-arm a legacy generic-deadline failure. Remove after the minimum supported direct upgrade bypasses the generic deadline and retained timeout intents are resolved.
     fn legacy_replacement_timeout_can_rearm(&self) -> bool {
         self.error_message.as_deref() == Some("Heal task timeout")
             && self.schema_version == CURRENT_RESUME_SCHEMA
