@@ -1987,7 +1987,10 @@ impl ECStore {
         {
             // Wide-cluster bounded-wave merge for finite-limit listings (BUG-NEW-17):
             // Avoid opening 256 sets x 16 drives = 4,096 concurrent walk_dir streams
-            // simultaneously while keeping memory strictly O(opts.limit) per wave.
+            // simultaneously. Each wave caps its retained buffer at `opts.limit + 16`
+            // entries until the final k-way merge, bounding total retained entries to
+            // `ceil(all_sets.len() / 32) * (opts.limit + 16)` (e.g., <= 8 * 1,016 = 8,128
+            // entries at 256 sets and limit=1000).
             let mut wave_buffers: Vec<Vec<MetaCacheEntry>> = Vec::new();
             let mut wave_outcomes: Vec<Result<ListPathRawOutcome>> = Vec::new();
             let mut all_errs: Vec<Option<StorageError>> = Vec::with_capacity(all_sets.len());
