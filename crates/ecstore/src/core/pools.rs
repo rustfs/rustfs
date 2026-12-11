@@ -19569,6 +19569,225 @@ impl ECStore {
         )))
     }
 
+    /// Clear any leftover target-capacity pending intent or adopted marker that an
+    /// older binary persisted for a set-local scanner object before it was excluded
+    /// from cross-pool migration.
+    ///
+    /// Fast-paths immediately when the active reservation has no pending intents or
+    /// temporary markers, and never touches intents belonging to any other object.
+    async fn reconcile_set_local_scanner_leftover_capacity_intents(
+        &self,
+        rx: &CancellationToken,
+        idx: usize,
+        generation: OffsetDateTime,
+        set: &Arc<SetDisks>,
+        entry: &MetaCacheEntry,
+        bucket: &str,
+    ) -> Result<()> {
+        let has_unresolved_markers = {
+            let pool_meta = self.pool_meta.read().await;
+            pool_meta
+                .pools
+                .get(idx)
+                .and_then(|pool| pool.decommission.as_ref())
+                .filter(|info| info.start_time == Some(generation) && !info.complete && !info.failed && !info.canceled)
+                .and_then(|info| info.capacity_reservation.as_ref())
+                .filter(|reservation| reservation.active())
+                .is_some_and(|reservation| {
+                    reservation
+                        .targets
+                        .iter()
+                        .any(|target| target.pending_physical_bytes > 0 || !target.temporary_mutations.is_empty())
+                })
+        };
+        if !has_unresolved_markers {
+            return Ok(());
+        }
+        if self.decommission_cancel_requested(idx, rx).await {
+            rx.cancel();
+        }
+        decommission_cancel_signal_result(rx.is_cancelled())?;
+        self.ensure_decommission_generation_current(idx, generation).await?;
+        let Some(owner) = self.decommission_capacity_owner_for_worker(idx, generation).await? else {
+            return Ok(());
+        };
+        let fivs = match set.load_file_info_versions_exact(bucket, &entry.name).await {
+            Ok(Some(fivs)) => fivs,
+            Ok(None) => return Ok(()),
+            Err(err)
+                if is_err_object_not_found(&err) || is_err_version_not_found(&err) || matches!(err, Error::ErasureReadQuorum) =>
+            {
+                return Ok(());
+            }
+            Err(err) => {
+                return Err(with_decommission_entry_context(
+                    "set_local_scanner_intent_cleanup",
+                    bucket,
+                    &entry.name,
+                    err,
+                ));
+            }
+        };
+        let mut candidate_ids = HashSet::with_capacity(fivs.versions.len().saturating_mul(2));
+        for version in &fivs.versions {
+            let mutation_id = decommission_capacity_version_mutation_id(owner, bucket, version);
+            candidate_ids.insert(mutation_id);
+            candidate_ids.insert(decommission_adopted_intent_mutation_id(mutation_id));
+        }
+        if candidate_ids.is_empty() {
+            return Ok(());
+        }
+        let (model_version, target_pool_indices) = {
+            let pool_meta = self.pool_meta.read().await;
+            let Some(reservation) = pool_meta
+                .pools
+                .get(idx)
+                .and_then(|pool| pool.decommission.as_ref())
+                .and_then(|info| info.capacity_reservation.as_ref())
+                .filter(|reservation| reservation.admits_cleanup_owner(owner))
+            else {
+                return Ok(());
+            };
+            let mut matched: Vec<usize> = reservation
+                .targets
+                .iter()
+                .filter(|target| {
+                    (target.pending_physical_bytes > 0
+                        && target.pending_mutation_id.is_some_and(|id| candidate_ids.contains(&id)))
+                        || target
+                            .temporary_mutations
+                            .iter()
+                            .any(|mutation| candidate_ids.contains(&mutation.mutation_id))
+                })
+                .map(|target| target.pool_index)
+                .collect();
+            matched.sort_unstable();
+            matched.dedup();
+            (reservation.model_version, matched)
+        };
+        if target_pool_indices.is_empty() {
+            return Ok(());
+        }
+
+        let mut target_guards = Vec::with_capacity(target_pool_indices.len());
+        match model_version {
+            DECOMMISSION_CAPACITY_LEGACY_MODEL_VERSION => {}
+            DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION => {
+                for target_pool_index in &target_pool_indices {
+                    let guard = self
+                        .acquire_decommission_capacity_target_guard_retried(*target_pool_index)
+                        .await?;
+                    ensure_decommission_capacity_target_fence(
+                        &guard,
+                        *target_pool_index,
+                        "set-local scanner leftover intent cleanup",
+                    )?;
+                    target_guards.push((*target_pool_index, guard));
+                }
+            }
+            version => {
+                return Err(Error::DecommissionCapacity(format!(
+                    "set-local scanner leftover intent cleanup found unsupported lock model {version}"
+                )));
+            }
+        }
+
+        let mut save_guard = self.pool_meta_save_gate.write().await;
+        let (write_guard, mut snapshot) = self
+            .acquire_pool_meta_write_guard(&mut save_guard, "set-local scanner leftover intent cleanup failed")
+            .await?;
+        for (target_pool_index, guard) in &target_guards {
+            ensure_decommission_capacity_target_fence(
+                guard,
+                *target_pool_index,
+                "set-local scanner leftover intent cleanup write",
+            )?;
+        }
+        let now = OffsetDateTime::now_utc();
+        let mut changed = false;
+        {
+            let Some(pool) = snapshot.pools.get_mut(idx) else {
+                return Ok(());
+            };
+            let Some(reservation) = pool
+                .decommission
+                .as_mut()
+                .and_then(|info| info.capacity_reservation.as_mut())
+                .filter(|reservation| reservation.admits_cleanup_owner(owner) && reservation.model_version == model_version)
+            else {
+                return Ok(());
+            };
+            for target_pool_index in &target_pool_indices {
+                let Some(target) = reservation
+                    .targets
+                    .iter_mut()
+                    .find(|target| target.pool_index == *target_pool_index)
+                else {
+                    continue;
+                };
+                if target.pending_physical_bytes > 0 && target.pending_mutation_id.is_some_and(|id| candidate_ids.contains(&id)) {
+                    let cleared = target.pending_physical_bytes;
+                    target.pending_physical_bytes = 0;
+                    target.pending_mutation_id = None;
+                    reservation.pending_target_physical_bytes = reservation.pending_target_physical_bytes.saturating_sub(cleared);
+                    changed = true;
+                }
+                for mutation_id in &candidate_ids {
+                    let (released, marker_changed) =
+                        release_decommission_target_temporary_mutation(target, *mutation_id, usize::MAX);
+                    if released > 0 {
+                        reservation.inflight_target_physical_bytes =
+                            reservation.inflight_target_physical_bytes.saturating_sub(released);
+                    }
+                    changed |= marker_changed;
+                }
+            }
+            if changed {
+                renew_decommission_capacity_reservation(reservation, now, true);
+                pool.last_update = pool.last_update.max(now);
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        let capacity_infos = self.get_decommission_all_pool_capacity_infos().await?;
+        let capacity_result =
+            ensure_decommission_capacity_reservations_available(&snapshot, &capacity_infos, "set_local_scanner_cleanup", None);
+        if let Err(err) = &capacity_result {
+            snapshot.mark_decommission_capacity_blocked(idx, err.to_string(), now)?;
+        }
+        let outcome = snapshot
+            .save_no_lock_armed(
+                self.pools.clone(),
+                &mut save_guard,
+                PoolMetaPersistenceFence::Owned(Arc::clone(&write_guard)),
+                &[idx],
+            )
+            .await?;
+        ensure_pool_meta_write_fence(&write_guard, "set-local scanner leftover intent cleanup save failed")?;
+        for (target_pool_index, guard) in &target_guards {
+            ensure_decommission_capacity_target_fence(
+                guard,
+                *target_pool_index,
+                "set-local scanner leftover intent cleanup save",
+            )?;
+        }
+        {
+            let mut pool_meta = self.pool_meta.write().await;
+            publish_decommission_capacity_update(&mut pool_meta, &outcome.committed, idx)?;
+        }
+        ensure_pool_meta_write_fence(&write_guard, "set-local scanner leftover intent cleanup publication failed")?;
+        for (target_pool_index, guard) in &target_guards {
+            ensure_decommission_capacity_target_fence(
+                guard,
+                *target_pool_index,
+                "set-local scanner leftover intent cleanup publication",
+            )?;
+        }
+        outcome.disarm();
+        capacity_result
+    }
+
     #[allow(unused_assignments, clippy::too_many_arguments)]
     async fn decommission_entry_attempt(
         self: &Arc<Self>,
@@ -19605,6 +19824,8 @@ impl ECStore {
         // Copying one onto another set can overwrite unrelated cache contents or
         // leave an unresolvable target-capacity intent after a conditional PUT.
         if is_decommission_set_local_scanner_object(&bucket, &entry.name) {
+            self.reconcile_set_local_scanner_leftover_capacity_intents(&rx, idx, generation, &set, &entry, &bucket)
+                .await?;
             return Ok(DecommissionEntryAttemptOutcome::Complete);
         }
         let durable_ilm_record = if bucket == RUSTFS_META_BUCKET {
@@ -24362,6 +24583,267 @@ mod tests {
             reader.stream.read_to_end(&mut actual).await.expect("read conflict object");
             assert_eq!(actual, expected);
         }
+    }
+
+    async fn run_set_local_usage_cache_resume_recovery_case(adopt_before_resume: bool) {
+        use crate::object_api::PutObjReader;
+        use tokio::io::AsyncReadExt as _;
+
+        let (_temp_dirs, store, _other_store) =
+            Box::pin(crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None)).await;
+        let user_bucket = "decommission-usage-cache-resume";
+        Box::pin(store.make_bucket(user_bucket, &MakeBucketOptions::default()))
+            .await
+            .expect("create user bucket");
+        let incarnation = Box::pin(store.bucket_incarnation_id(user_bucket))
+            .await
+            .expect("user bucket incarnation");
+
+        let staging_object = "buckets/photos/.usage-cache.bin.bkp.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/staging";
+        let source_body = b"source set staging marker";
+        let target_body = b"independent older target set staging marker";
+        let source_time = OffsetDateTime::now_utc();
+        for (pool_index, body, mod_time) in [
+            (0, source_body.as_slice(), source_time),
+            (1, target_body.as_slice(), source_time - Duration::seconds(1)),
+        ] {
+            store.pools[pool_index]
+                .get_disks_by_key(staging_object)
+                .put_object(
+                    RUSTFS_META_BUCKET,
+                    staging_object,
+                    &mut PutObjReader::from_vec(body.to_vec()),
+                    &ObjectOptions {
+                        mod_time: Some(mod_time),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("seed distinct set-local staging objects");
+        }
+        let ordinary_object = "ordinary-after-resume";
+        store.pools[0]
+            .put_object(
+                user_bucket,
+                ordinary_object,
+                &mut PutObjReader::from_vec(b"ordinary payload".to_vec()),
+                &ObjectOptions {
+                    expected_bucket_incarnation_id: Some(incarnation),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed ordinary object on source pool");
+
+        let layout = DecommissionErasureLayout { data: 1, parity: 0 };
+        set_decommission_capacity_info_overrides_for_test(
+            store.id,
+            vec![vec![
+                DecommissionPoolCapacityInfo::for_test(0, layout, 0, 16_384, 16_384),
+                DecommissionPoolCapacityInfo::for_test(1, layout, 131_072, 131_072, 0),
+            ]],
+        );
+        Box::pin(store.save_current_pool_meta_for_decommission_start(&[0], Vec::new()))
+            .await
+            .expect("activate decommission capacity reservation");
+        let generation = store
+            .active_decommission_generation(0)
+            .await
+            .expect("active decommission generation");
+
+        // Compute the exact mutation id an older binary persisted for the set-local staging object
+        // before it was excluded from cross-pool migration, and leave its target capacity intent persisted.
+        let source_fivs = store.pools[0]
+            .get_disks_by_key(staging_object)
+            .load_file_info_versions_exact(RUSTFS_META_BUCKET, staging_object)
+            .await
+            .expect("load source staging versions")
+            .expect("source staging versions present");
+        let source_version = source_fivs.versions.first().expect("source staging version");
+        let owner = store
+            .decommission_capacity_owner_for_worker(0, generation)
+            .await
+            .expect("load worker capacity owner")
+            .expect("active capacity owner");
+        let staging_mutation_id = decommission_capacity_version_mutation_id(owner, RUSTFS_META_BUCKET, source_version);
+
+        // First verify an unrelated object's pending intent is NOT cleared when skipping a set-local object.
+        let unrelated_mutation_id = uuid::Uuid::new_v4();
+        leave_unfinalized_decommission_target_intent(&store, 1, unrelated_mutation_id, 64).await;
+        Box::pin(store.decommission_entry_for_test(
+            0,
+            MetaCacheEntry {
+                name: staging_object.to_string(),
+                ..Default::default()
+            },
+            RUSTFS_META_BUCKET.to_string(),
+            store.pools[0].get_disks_by_key(staging_object),
+        ))
+        .await
+        .expect("set-local entry must not fail when an unrelated object holds a pending intent");
+        assert_eq!(
+            leftover_intent_test_target(&store, 1).await.pending_mutation_id,
+            Some(unrelated_mutation_id),
+            "skipping a set-local object must never clear an unrelated object's pending intent"
+        );
+        // Settle the unrelated intent via adoption + reset to a fresh reservation for the real recovery scenario.
+        // Instead, replace the unrelated intent by clearing it with a successful dummy commit for unrelated_mutation_id.
+        let unrelated_owner = owner.with_mutation_id(unrelated_mutation_id);
+        store
+            .run_decommission_capacity_admitted_mutation_with_capacity_lease(1, Some(unrelated_owner), Some(64), |_| async {
+                Ok(())
+            })
+            .await
+            .expect("settle unrelated control intent");
+        assert_eq!(leftover_intent_test_target(&store, 1).await.pending_mutation_id, None);
+
+        // Now persist the pre-fix unresolved target capacity intent for the set-local staging object.
+        leave_unfinalized_decommission_target_intent(&store, 1, staging_mutation_id, source_body.len()).await;
+
+        if adopt_before_resume {
+            store
+                .adopt_previous_incarnation_decommission_capacity_intents(0, generation)
+                .await
+                .expect("relaunch adopts leftover intent into inflight marker");
+            let adopted = leftover_intent_test_target(&store, 1).await;
+            assert_eq!(adopted.pending_mutation_id, None);
+            assert!(
+                adopted.inflight_physical_bytes > 0
+                    && adopted
+                        .temporary_mutations
+                        .iter()
+                        .any(|m| m.mutation_id == decommission_adopted_intent_mutation_id(staging_mutation_id)),
+                "adoption should place the leftover intent into an adopted inflight marker: {adopted:?}"
+            );
+        } else {
+            let blocked_err = Box::pin(store.decommission_entry_for_test(
+                0,
+                MetaCacheEntry {
+                    name: ordinary_object.to_string(),
+                    ..Default::default()
+                },
+                user_bucket.to_string(),
+                store.pools[0].get_disks_by_key(ordinary_object),
+            ))
+            .await
+            .expect_err("persisted set-local pending intent must block ordinary object before recovery");
+            assert!(
+                blocked_err.to_string().contains("unresolved target capacity intent"),
+                "expected unresolved target capacity intent before recovery, got: {blocked_err}"
+            );
+        }
+
+        // Resuming the set-local staging entry on the fixed binary must clear its leftover intent/adopted marker.
+        Box::pin(store.decommission_entry_for_test(
+            0,
+            MetaCacheEntry {
+                name: staging_object.to_string(),
+                ..Default::default()
+            },
+            RUSTFS_META_BUCKET.to_string(),
+            store.pools[0].get_disks_by_key(staging_object),
+        ))
+        .await
+        .expect("resumed set-local entry must clear its leftover capacity intent cleanly");
+
+        let target_after = leftover_intent_test_target(&store, 1).await;
+        assert_eq!(target_after.pending_mutation_id, None, "pending intent must be cleared");
+        assert_eq!(target_after.pending_physical_bytes, 0, "pending bytes must be cleared");
+        assert_eq!(target_after.inflight_physical_bytes, 0, "adopted inflight bytes must be cleared");
+        assert!(
+            target_after.temporary_mutations.is_empty(),
+            "adopted markers must be cleared: {:?}",
+            target_after.temporary_mutations
+        );
+        {
+            let meta = store.pool_meta.read().await;
+            assert!(
+                decommission_over_budget_target_pools(&meta).is_empty(),
+                "target pool must not remain over temporary-copy budget after recovery"
+            );
+            let res = meta.pools[0]
+                .decommission
+                .as_ref()
+                .and_then(|info| info.capacity_reservation.as_ref())
+                .expect("active reservation");
+            assert_eq!(res.pending_target_physical_bytes, 0);
+            assert_eq!(res.inflight_target_physical_bytes, 0);
+        }
+        let mut persisted = PoolMeta::default();
+        Box::pin(persisted.load_no_lock_from_replicas(store.pools.clone()))
+            .await
+            .expect("reload durable pool.bin after recovery");
+        let persisted_res = persisted.pools[0]
+            .decommission
+            .as_ref()
+            .and_then(|info| info.capacity_reservation.as_ref())
+            .expect("persisted reservation");
+        assert_eq!(persisted_res.pending_target_physical_bytes, 0);
+        assert_eq!(persisted_res.inflight_target_physical_bytes, 0);
+        assert!(
+            persisted_res
+                .targets
+                .iter()
+                .all(|t| t.pending_mutation_id.is_none() && t.temporary_mutations.is_empty())
+        );
+
+        // Independent source and target set-local staging objects must remain untouched.
+        for (pool_index, expected) in [(0, source_body.as_slice()), (1, target_body.as_slice())] {
+            let mut reader = store.pools[pool_index]
+                .get_disks_by_key(staging_object)
+                .get_object_reader(RUSTFS_META_BUCKET, staging_object, None, HeaderMap::new(), &ObjectOptions::default())
+                .await
+                .expect("each set retains its own staging object");
+            let mut actual = Vec::new();
+            reader.stream.read_to_end(&mut actual).await.expect("read staging object");
+            assert_eq!(actual, expected, "pool {pool_index}");
+        }
+
+        // The very next ordinary object must now migrate cleanly to Pool 1.
+        Box::pin(store.decommission_entry_for_test(
+            0,
+            MetaCacheEntry {
+                name: ordinary_object.to_string(),
+                ..Default::default()
+            },
+            user_bucket.to_string(),
+            store.pools[0].get_disks_by_key(ordinary_object),
+        ))
+        .await
+        .expect("ordinary object must migrate once leftover set-local intent is cleared");
+
+        let mut migrated = store.pools[1]
+            .get_object_reader(user_bucket, ordinary_object, None, HeaderMap::new(), &ObjectOptions::default())
+            .await
+            .expect("ordinary object must exist on target pool 1");
+        let mut migrated_body = Vec::new();
+        migrated
+            .stream
+            .read_to_end(&mut migrated_body)
+            .await
+            .expect("read migrated ordinary object");
+        assert_eq!(migrated_body, b"ordinary payload");
+        let src_err = store.pools[0]
+            .get_object_info(user_bucket, ordinary_object, &ObjectOptions::default())
+            .await
+            .expect_err("migrated ordinary object must be removed from source pool 0");
+        assert!(is_err_object_not_found(&src_err), "unexpected source state: {src_err:?}");
+
+        let meta = store.pool_meta.read().await;
+        let info = meta.pools[0].decommission.as_ref().expect("final progress");
+        assert_eq!((info.items_decommissioned, info.items_decommission_failed), (1, 0));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn decommission_resumes_and_clears_preexisting_set_local_usage_cache_pending_intent() {
+        run_set_local_usage_cache_resume_recovery_case(false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn decommission_resumes_and_clears_adopted_set_local_usage_cache_intent_after_relaunch() {
+        run_set_local_usage_cache_resume_recovery_case(true).await;
     }
 
     #[tokio::test]
