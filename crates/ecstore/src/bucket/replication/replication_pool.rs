@@ -6139,7 +6139,7 @@ mod tests {
             replicated_size: 12,
             ..Default::default()
         };
-        pool.resyncer.inc_stats(&progress, new_opts).await;
+        pool.resyncer.record_progress(&new_opts, [progress]).await;
         shared.allow_first_read.notify_one();
         old_writer
             .await

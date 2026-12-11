@@ -205,6 +205,40 @@ pub(crate) async fn read_scanner_pause_backlog_retirement_replicas(
     Ok(replicas)
 }
 
+/// Inspect cohort retirement reads to determine whether any replica references
+/// legacy full-pool commit membership outside the bounded cohort.
+pub(crate) fn scanner_pause_backlog_retirement_needs_full_membership(replicas: &[ScannerPauseBacklogRetirementRead]) -> bool {
+    replicas.iter().any(|read| {
+        let Some(data) = read.replica.data.as_deref() else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) else {
+            return true;
+        };
+        match value
+            .get("committed")
+            .and_then(|c| c.get("replicas"))
+            .and_then(|r| r.as_array())
+        {
+            Some(members) => members.iter().any(|member| {
+                let member_set_id = member
+                    .get("set_id")
+                    .and_then(|id| id.as_str())
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok());
+                let member_pool = member.get("pool_index").and_then(|v| v.as_u64()).map(|v| v as usize);
+                let member_set = member.get("set_index").and_then(|v| v.as_u64()).map(|v| v as usize);
+                !replicas.iter().any(|candidate| {
+                    member_set_id.is_some_and(|id| candidate.replica.set_id == Some(id))
+                        || (member_set_id.is_none()
+                            && member_pool == Some(candidate.replica.pool_index)
+                            && member_set == Some(candidate.replica.set_index))
+                })
+            }),
+            None => value.get("stable").is_some_and(|s| !s.is_null()),
+        }
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("scanner pause backlog native retirement planner is unavailable during {phase}")]
 struct ScannerPauseBacklogPlannerUnavailable {
@@ -363,6 +397,65 @@ pub mod test_util {
 mod tests {
     use super::*;
     use crate::data_movement::data_movement_stage_source_as;
+    use proptest::prelude::*;
+
+    fn cohort_probe_read(
+        data: Vec<u8>,
+        pool_index: usize,
+        set_index: usize,
+        set_id: uuid::Uuid,
+    ) -> ScannerPauseBacklogRetirementRead {
+        ScannerPauseBacklogRetirementRead {
+            replica: ScannerPauseBacklogRetirementReplica {
+                pool_index,
+                set_index,
+                set_id: Some(set_id),
+                writable: true,
+                data: Some(data),
+            },
+            etag: None,
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn retirement_cohort_probe_expands_malformed_bytes(data in prop::collection::vec(any::<u8>(), 0..4097)) {
+            prop_assume!(serde_json::from_slice::<serde_json::Value>(&data).is_err());
+            let read = cohort_probe_read(data, 0, 0, uuid::Uuid::from_u128(1));
+            prop_assert!(scanner_pause_backlog_retirement_needs_full_membership(&[read]));
+        }
+
+        #[test]
+        fn retirement_cohort_probe_respects_persistent_membership(
+            pool in any::<usize>(),
+            set in any::<usize>(),
+            identity in 1_u128..u128::MAX,
+            outside in any::<bool>(),
+            legacy in any::<bool>(),
+        ) {
+            let current = uuid::Uuid::from_u128(identity);
+            let member_id = uuid::Uuid::from_u128(identity + u128::from(outside));
+            let mut member = serde_json::json!({"pool_index": pool, "set_index": set});
+            if legacy {
+                member["set_index"] = serde_json::json!(if outside { set ^ 1 } else { set });
+            } else {
+                member["set_id"] = serde_json::json!(member_id);
+            }
+            let data = serde_json::to_vec(&serde_json::json!({"committed": {"replicas": [member]}}))
+                .expect("encode cohort discovery fixture");
+            let read = cohort_probe_read(data, pool, set, current);
+            prop_assert_eq!(scanner_pause_backlog_retirement_needs_full_membership(&[read]), outside);
+        }
+    }
+
+    #[test]
+    fn retirement_cohort_probe_expands_deep_json_and_legacy_stable_records() {
+        let deep = format!("{}0{}", "[".repeat(512), "]".repeat(512));
+        for data in [deep.into_bytes(), br#"{"stable":{"generation":1}}"#.to_vec()] {
+            let read = cohort_probe_read(data, 0, 0, uuid::Uuid::from_u128(1));
+            assert!(scanner_pause_backlog_retirement_needs_full_membership(&[read]));
+        }
+    }
 
     fn failing_planner(
         source_pool_index: usize,

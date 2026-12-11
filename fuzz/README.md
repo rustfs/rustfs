@@ -49,6 +49,8 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
   - Exercises RustFS-owned bucket policy and policy-doc JSON ingress behavior, including strict-vs-tolerant unknown-field expectations.
 - `sigv4_request`
   - Exercises public SigV4 request canonicalization and signing APIs (`try_sign_v4`, `try_pre_sign_v4`) using bounded `Arbitrary` requests and raw corpus fixtures with fixed test credentials and timestamp. No-panic client signing is paired with separate server-side presigned header rejection tests and rejection-branch mutation verification.
+- `bucket_resync_status`
+  - Exercises bucket resync snapshot decoding and checks that the fixed incomplete-scan error survives persistence alongside independently sanitized target errors.
 - `replication_expired_retention`
   - Exercises the S3 error classification that stops retrying a rejected retention deadline. Transport failures, unrelated service errors, and future or missing deadlines must remain eligible for retry.
 - `notify_xml`

@@ -365,3 +365,11 @@ required-features = ["rustfs-replication"]
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "bucket_resync_status"
+path = "fuzz_targets/bucket_resync_status.rs"
+required-features = ["rustfs-replication"]
+test = false
+doc = false
+bench = false
