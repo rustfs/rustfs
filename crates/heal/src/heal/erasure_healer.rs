@@ -466,31 +466,11 @@ impl ErasureSetHealer {
         );
 
         let (resume_manager, checkpoint_manager, replacement_buckets) = if let Some(task_id) = &self.replacement_task_id {
-            let resume = ResumeManager::load_replacement_intent(self.disk.clone(), task_id).await?;
-            let state = resume.get_state().await;
-            if state.completed
-                || state.set_disk_id != set_disk_id
-                || state.replacement_targets.as_slice() != self.target_endpoints.as_ref()
-                || state.replacement_generation.as_deref() != Some(task_id.as_str())
-            {
-                return Err(Error::TaskExecutionFailed {
-                    message: format!("Replacement resume intent does not match task {task_id}"),
-                });
-            }
-
-            let checkpoint = match CheckpointManager::load_resumable(&self.disk, task_id).await? {
-                Some(checkpoint) => checkpoint,
-                None => CheckpointManager::new(self.disk.clone(), task_id.clone()).await?,
-            };
-            self.restore_interrupted_checkpoint_rewind(&resume, &checkpoint, &state)
-                .await?;
-            let current = resume
-                .prepare_replacement_bucket_pass(self.storage.as_ref(), Some(&checkpoint))
-                .await?;
+            let (resume, checkpoint, current) = self.initialize_replacement_resume_state(task_id, set_disk_id).await?;
             (resume, checkpoint, Some(current))
         } else {
             let task_id = self.get_or_create_task_id(set_disk_id).await?;
-            let (resume, checkpoint) = self.initialize_resume_state(&task_id, set_disk_id, buckets).await?;
+            let (resume, checkpoint) = self.initialize_ordinary_resume_state(&task_id, set_disk_id, buckets).await?;
             (resume, checkpoint, None)
         };
         let buckets = replacement_buckets.as_deref().unwrap_or(buckets);
@@ -603,8 +583,36 @@ impl ErasureSetHealer {
         Ok(task_id)
     }
 
-    /// initialize or resume resume state
-    async fn initialize_resume_state(
+    async fn initialize_replacement_resume_state(
+        &self,
+        task_id: &str,
+        set_disk_id: &str,
+    ) -> Result<(ResumeManager, CheckpointManager, Vec<String>)> {
+        let resume = ResumeManager::load_replacement_intent(self.disk.clone(), task_id).await?;
+        let state = resume.get_state().await;
+        if state.completed
+            || state.set_disk_id != set_disk_id
+            || state.replacement_targets.as_slice() != self.target_endpoints.as_ref()
+            || state.replacement_generation.as_deref() != Some(task_id)
+        {
+            return Err(Error::TaskExecutionFailed {
+                message: format!("Replacement resume intent does not match task {task_id}"),
+            });
+        }
+
+        let checkpoint = match CheckpointManager::load_resumable(&self.disk, task_id).await? {
+            Some(checkpoint) => checkpoint,
+            None => CheckpointManager::new(self.disk.clone(), task_id.to_owned()).await?,
+        };
+        self.restore_interrupted_checkpoint_rewind(&resume, &checkpoint, &state)
+            .await?;
+        let current = resume
+            .prepare_replacement_bucket_pass(self.storage.as_ref(), Some(&checkpoint))
+            .await?;
+        Ok((resume, checkpoint, current))
+    }
+
+    async fn initialize_ordinary_resume_state(
         &self,
         task_id: &str,
         set_disk_id: &str,
@@ -3980,7 +3988,7 @@ mod resume_loop_tests {
 
         let (_, checkpoint) = env
             .healer
-            .initialize_resume_state(&env.task_id, "pool_0_set_0", &["b".to_string()])
+            .initialize_ordinary_resume_state(&env.task_id, "pool_0_set_0", &["b".to_string()])
             .await
             .expect("resume initialization should repair a stale checkpoint");
         let checkpoint = checkpoint.get_checkpoint().await;
@@ -4745,7 +4753,7 @@ mod resume_loop_tests {
 
         let (resume, checkpoint) = env
             .healer
-            .initialize_resume_state(&env.task_id, "pool_0_set_0", &["b".to_owned()])
+            .initialize_ordinary_resume_state(&env.task_id, "pool_0_set_0", &["b".to_owned()])
             .await
             .expect("restart must finish the interrupted checkpoint rewind");
         assert!(!resume.get_state().await.delete_recovery_rescan_pending);
