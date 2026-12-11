@@ -2697,7 +2697,7 @@ impl Erasure {
         R: crate::erasure::coding::ShardSource,
     {
         let outcome = self
-            .decode_inner(writer, readers, offset, length, total_length, None, Vec::new(), Vec::new())
+            .decode_inner(writer, readers, offset, length, total_length, None, Vec::new(), Vec::new(), None)
             .await;
         (outcome.written, outcome.error)
     }
@@ -2717,7 +2717,17 @@ impl Erasure {
         R: crate::erasure::coding::ShardSource,
     {
         let outcome = self
-            .decode_inner(writer, readers, offset, length, total_length, Some(read_costs), Vec::new(), Vec::new())
+            .decode_inner(
+                writer,
+                readers,
+                offset,
+                length,
+                total_length,
+                Some(read_costs),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
             .await;
         (outcome.written, outcome.error)
     }
@@ -2786,6 +2796,7 @@ impl Erasure {
                 read_costs,
                 deferred_handles,
                 deferred_reopeners,
+                None,
             )
             .await;
         (outcome.written, outcome.error)
@@ -2816,6 +2827,38 @@ impl Erasure {
             read_costs,
             deferred_handles,
             deferred_reopeners,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal<W, R>(
+        &self,
+        writer: &mut W,
+        readers: Vec<Option<BitrotReader<R>>>,
+        offset: usize,
+        length: usize,
+        total_length: usize,
+        read_costs: Option<Vec<ShardReadCost>>,
+        deferred_handles: Vec<Option<DeferredReaderStripeHandle>>,
+        deferred_reopeners: Vec<Option<DeferredReaderReopener<R>>>,
+        exact_quorum_signal: &std::sync::atomic::AtomicBool,
+    ) -> DecodeOutcome
+    where
+        W: AsyncWrite + Send + Sync + Unpin,
+        R: crate::erasure::coding::ShardSource,
+    {
+        self.decode_inner(
+            writer,
+            readers,
+            offset,
+            length,
+            total_length,
+            read_costs,
+            deferred_handles,
+            deferred_reopeners,
+            Some(exact_quorum_signal),
         )
         .await
     }
@@ -3311,6 +3354,7 @@ impl Erasure {
         read_costs: Option<Vec<ShardReadCost>>,
         deferred_handles: Vec<Option<DeferredReaderStripeHandle>>,
         deferred_reopeners: Vec<Option<DeferredReaderReopener<R>>>,
+        exact_quorum_signal: Option<&std::sync::atomic::AtomicBool>,
     ) -> DecodeOutcome
     where
         W: AsyncWrite + Send + Sync + Unpin,
@@ -3445,7 +3489,11 @@ impl Erasure {
                     let Some((mut shards, mut errs)) = current.take() else {
                         break;
                     };
-                    exact_quorum |= shards.iter().filter(|shard| shard.is_some()).count() == self.data_shards;
+                    let stripe_exact_quorum = shards.iter().filter(|shard| shard.is_some()).count() == self.data_shards;
+                    exact_quorum |= stripe_exact_quorum;
+                    if stripe_exact_quorum && let Some(signal) = exact_quorum_signal {
+                        signal.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
 
                     if idx + 1 < blocks.len() {
                         // Overlap: read stripe idx+1 while reconstructing/emitting idx.
@@ -3567,7 +3615,11 @@ impl Erasure {
                 let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
                 let stripe_read_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
                 let (mut shards, mut errs) = reader.read().await;
-                exact_quorum |= shards.iter().filter(|shard| shard.is_some()).count() == self.data_shards;
+                let stripe_exact_quorum = shards.iter().filter(|shard| shard.is_some()).count() == self.data_shards;
+                exact_quorum |= stripe_exact_quorum;
+                if stripe_exact_quorum && let Some(signal) = exact_quorum_signal {
+                    signal.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 record_get_stage_duration_if_enabled(
                     GET_OBJECT_PATH_LEGACY_DUPLEX,
                     GET_STAGE_STRIPE_READ,

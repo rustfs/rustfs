@@ -6992,10 +6992,9 @@ impl SetDisks {
                             ),
                                   (cleanup_bucket, cleanup_object),
                                   targets,
-                                  old_current_source_all_successful_checked,
-                                  all_online_local_succeeded| {
+                                  tail_summary| {
                                 cleanup_set.observe_tier_free_version_rename_data_source_capability(
-                                    old_current_source_all_successful_checked,
+                                    tail_summary.old_current_source_all_successful_checked,
                                 );
                                 drop(object_lock_guard);
                                 drop(write_context);
@@ -7027,7 +7026,10 @@ impl SetDisks {
                                         .await;
                                     let tmp_delete_started = rustfs_io_metrics::put_stage_timer();
                                     if zero_target_cleanup
-                                        && (all_online_local_succeeded
+                                        && (tail_summary.all_online_local_succeeded
+                                            || (direct_inline_commit
+                                                && tail_summary.all_slots_converged
+                                                && !issue3031_diag_enabled())
                                             || rename_tail_cleanup_zero_target_tmp_delete_skip_enabled())
                                     {
                                         rustfs_io_metrics::record_put_object_stage_duration(
@@ -7416,11 +7418,12 @@ impl SetDisks {
                     );
                 }
 
-                let all_local_disks_cleaned_tmp = all_commit_disks_local
+                let skip_tmp_cleanup = (all_commit_disks_local
                     && online_disks.len() == commit_set.set_drive_count
                     && online_disks.iter().all(Option::is_some)
-                    && !issue3031_diag_enabled();
-                if !tail_owns_tmp_cleanup && !all_local_disks_cleaned_tmp {
+                    && !issue3031_diag_enabled())
+                    || (direct_inline_commit && !needs_immediate_heal && !issue3031_diag_enabled());
+                if !tail_owns_tmp_cleanup && !skip_tmp_cleanup {
                     let cleanup_set = commit_set.clone();
                     cleanup_runtime::spawn(commit_cleanup_reservation.clone(), async move {
                         let mut cleanup_tmp_dir_buffer = Uuid::encode_buffer();

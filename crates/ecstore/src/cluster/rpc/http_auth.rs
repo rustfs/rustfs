@@ -50,10 +50,10 @@ use rustfs_io_metrics::internode_metrics::{
     global_internode_metrics,
 };
 use rustfs_object_data_cache::{MemoryBasis, resolve_effective_memory};
-use rustfs_utils::crypto::{HmacSha256, KeyInit, Mac};
+use rustfs_utils::crypto::{HmacSha256, KeyInit, Mac, Sha256Hasher, sha256};
 use rustfs_utils::get_env_bool;
-use sha2::Digest as _;
-use sha2::Sha256;
+#[cfg(test)]
+use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap, hash_map::RandomState};
 use std::net::IpAddr;
 use std::sync::{LazyLock, Mutex, Once};
@@ -2773,15 +2773,15 @@ pub fn gen_tonic_signature_headers(
 /// Streaming SHA-256 sink for canonical RPC request bodies, eliminating intermediate `Vec<u8>`
 /// allocations and copies on hot-path mutations such as `rename_data` and `delete_version`.
 #[derive(Default)]
-pub struct CanonicalSha256Sink(Sha256);
+pub struct CanonicalSha256Sink(Sha256Hasher);
 
 impl CanonicalSha256Sink {
     pub fn new() -> Self {
-        Self(Sha256::new())
+        Self(Sha256Hasher::new())
     }
 
     pub fn finalize(self) -> [u8; 32] {
-        self.0.finalize().into()
+        self.0.finalize()
     }
 }
 
@@ -2822,7 +2822,7 @@ pub fn set_tonic_rolling_canonical_body_sha256<T>(request: &mut tonic::Request<T
 /// Do not pass a protobuf re-encoding here: unknown fields and map ordering are
 /// not a stable mixed-version contract.
 pub fn set_tonic_canonical_body_digest<T>(request: &mut tonic::Request<T>, canonical_body: &[u8]) -> std::io::Result<()> {
-    set_tonic_canonical_body_sha256(request, Sha256::digest(canonical_body).into())
+    set_tonic_canonical_body_sha256(request, sha256(canonical_body))
 }
 
 pub fn set_tonic_mutation_body_digest<T: rustfs_protos::CanonicalMutationBody>(
@@ -2877,7 +2877,7 @@ pub fn verify_tonic_canonical_body_sha256<T>(request: &tonic::Request<T>, sha256
 }
 
 pub fn verify_tonic_canonical_body_digest<T>(request: &tonic::Request<T>, canonical_body: &[u8]) -> std::io::Result<()> {
-    verify_tonic_canonical_body_sha256(request, Sha256::digest(canonical_body).into())
+    verify_tonic_canonical_body_sha256(request, sha256(canonical_body))
 }
 
 pub fn verify_tonic_mutation_body_sha256<T>(request: &tonic::Request<T>, sha256: [u8; 32]) -> std::io::Result<()> {
