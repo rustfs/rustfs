@@ -1727,6 +1727,10 @@ impl crate::storage_api_contracts::object::ObjectOperations for ECStore {
         self.handle_get_object_info(bucket, object, opts).await
     }
 
+    async fn try_confirm_objects_absent(&self, bucket: &str, objects: &[&str]) -> bool {
+        self.try_confirm_metadata_absent(bucket, objects).await
+    }
+
     async fn get_object_info_for_delete(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         ECStore::get_object_info_for_delete(self, bucket, object, opts).await
     }

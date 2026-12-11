@@ -11581,6 +11581,17 @@ mod batch_delete_miss_probe {
     }
 }
 
+fn batch_reports_all_missing(keys: &[&str], responses: &[crate::disk::BatchReadVersionResp]) -> bool {
+    responses.len() == keys.len()
+        && responses.iter().zip(keys).enumerate().all(|(index, (response, key))| {
+            response.index == index
+                && response.path == *key
+                && response.version_id.is_empty()
+                && !response.success
+                && response.error_code == DiskError::FileNotFound.to_u32()
+        })
+}
+
 impl SetDisks {
     async fn read_metadata_all_drives_clean_not_found(
         &self,
@@ -11623,6 +11634,44 @@ impl SetDisks {
             && errs.len() == self.set_drive_count
             && errs.iter().all(|err| matches!(err, Some(DiskError::FileNotFound)));
         all_drives_clean_not_found.then_some(metadata_fanout_diagnostics)
+    }
+
+    /// The caller holds every object read lock. Only an explicit FileNotFound
+    /// for each key on every unchanged disk can bypass ordinary quorum reads.
+    pub(crate) async fn batch_confirms_absence(&self, bucket: &str, keys: &[&str]) -> bool {
+        use crate::disk::disk_store::get_drive_metadata_timeout;
+        use crate::disk::{BatchReadVersionItem, BatchReadVersionReq, Disk, ReadOptions};
+
+        let disks = self.get_disks_internal().await;
+        if self.set_drive_count == 0 || disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
+            return false;
+        }
+        let req = BatchReadVersionReq {
+            items: keys
+                .iter()
+                .map(|key| BatchReadVersionItem {
+                    org_volume: String::new(),
+                    volume: bucket.to_owned(),
+                    path: (*key).to_owned(),
+                    version_id: String::new(),
+                })
+                .collect(),
+            opts: ReadOptions {
+                read_data: true,
+                ..Default::default()
+            },
+        };
+        let reads = disks.iter().flatten().map(|disk| async {
+            let result = match disk.as_ref() {
+                Disk::Remote(remote) => remote.batch_read_version_for_absence(req.clone()).await,
+                _ => disk.batch_read_version(req.clone()).await,
+            };
+            result.is_ok_and(|responses| batch_reports_all_missing(keys, &responses))
+        });
+        let Ok(results) = tokio::time::timeout(get_drive_metadata_timeout(), futures::future::join_all(reads)).await else {
+            return false;
+        };
+        results.into_iter().all(|absent| absent) && self.disks_unchanged(&disks).await
     }
 
     async fn disks_unchanged(&self, probed: &[Option<DiskStore>]) -> bool {
@@ -15591,6 +15640,68 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         let mut reader = get_object_reader.stream;
         tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod batch_absence_tests {
+    use super::*;
+    use crate::disk::BatchReadVersionResp;
+
+    #[test]
+    fn batch_reports_all_missing_requires_exact_negative_evidence() {
+        let keys = ["global", "snapshot", "bucket", "intent"];
+        let missing = keys
+            .iter()
+            .enumerate()
+            .map(|(index, path)| BatchReadVersionResp {
+                index,
+                path: (*path).to_owned(),
+                error_code: DiskError::FileNotFound.to_u32(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        assert!(batch_reports_all_missing(&keys, &missing));
+        assert!(!batch_reports_all_missing(&keys, &missing[..3]));
+        let mut extra = missing.clone();
+        extra.push(missing[0].clone());
+        assert!(!batch_reports_all_missing(&keys, &extra));
+        for mutate in [
+            (|r: &mut BatchReadVersionResp| r.index = 0) as fn(&mut BatchReadVersionResp),
+            |r| r.path = "other".into(),
+            |r| r.version_id = "stale".into(),
+            |r| r.success = true,
+            |r| r.error_code = DiskError::FileCorrupt.to_u32(),
+            |r| r.error_code = DiskError::DiskNotFound.to_u32(),
+            |r| r.error_code = u32::MAX,
+        ] {
+            let mut bad = missing.clone();
+            mutate(&mut bad[2]);
+            assert!(!batch_reports_all_missing(&keys, &bad));
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_confirms_absence_requires_all_disks_and_all_keys() {
+        let (_dirs, disks, set) = hermetic_set_disks_support::hermetic_set_disks_isolated(4).await;
+        let bucket = "batch-absence";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create volume");
+        }
+        let keys = ["global", "snapshot", "bucket", "intent"];
+        assert!(set.batch_confirms_absence(bucket, &keys).await);
+        set.disks.write().await[0] = None;
+        assert!(!set.batch_confirms_absence(bucket, &keys).await);
+        set.disks.write().await[0] = Some(disks[0].clone());
+        set.put_object(
+            bucket,
+            "intent",
+            &mut PutObjReader::from_vec(b"active".to_vec()),
+            &ObjectOptions::default(),
+        )
+        .await
+        .expect("publish control object");
+        assert!(!set.batch_confirms_absence(bucket, &keys).await);
     }
 }
 

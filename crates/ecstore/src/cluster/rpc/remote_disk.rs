@@ -542,13 +542,31 @@ fn parse_batch_metadata_rpc_mode(raw: &str) -> BatchMetadataRpcMode {
     }
 }
 
-fn batch_metadata_rpc_mode_from_env() -> BatchMetadataRpcMode {
+fn configured_batch_metadata_rpc_mode() -> Option<BatchMetadataRpcMode> {
     rustfs_utils::get_env_opt_str(ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE)
         .or_else(|| rustfs_utils::get_env_opt_str(ENV_RUSTFS_METADATA_BATCH_READ))
         .or_else(|| rustfs_utils::get_env_opt_str(LEGACY_ENV_RUSTFS_BATCH_METADATA_RPC))
         .as_deref()
         .map(parse_batch_metadata_rpc_mode)
-        .unwrap_or(BatchMetadataRpcMode::Off)
+}
+
+fn batch_metadata_rpc_mode_from_env() -> BatchMetadataRpcMode {
+    configured_batch_metadata_rpc_mode().unwrap_or(BatchMetadataRpcMode::Off)
+}
+
+// An explicit batch needs no GET aggregation window. Honor the operator's
+// existing override and negotiate with older peers when it is unset.
+fn absence_batch_mode_from_env() -> BatchMetadataRpcMode {
+    configured_batch_metadata_rpc_mode().unwrap_or(BatchMetadataRpcMode::Auto)
+}
+
+fn absence_batch_mode() -> BatchMetadataRpcMode {
+    static MODE: std::sync::LazyLock<BatchMetadataRpcMode> = std::sync::LazyLock::new(absence_batch_mode_from_env);
+    *MODE
+}
+
+pub(crate) fn absence_batch_enabled() -> bool {
+    absence_batch_mode().should_attempt()
 }
 
 fn batch_metadata_rpc_mode() -> BatchMetadataRpcMode {
@@ -5303,6 +5321,10 @@ impl RemoteDisk {
             get_max_timeout_duration(),
         )
         .await
+    }
+
+    pub(crate) async fn batch_read_version_for_absence(&self, req: BatchReadVersionReq) -> Result<Vec<BatchReadVersionResp>> {
+        self.batch_read_version_with_mode(req, absence_batch_mode()).await
     }
 
     async fn batch_read_version_with_mode(
@@ -10686,6 +10708,27 @@ mod tests {
         assert_eq!(BATCH_READ_VERSION_GATE_OFF_UNARY, "off_unary");
         assert_eq!(BATCH_READ_VERSION_GATE_FALLBACK_UNIMPLEMENTED, "fallback_unimplemented");
         assert_eq!(BATCH_READ_VERSION_GATE_UNSUPPORTED_NO_FALLBACK, "unsupported_no_fallback");
+    }
+
+    #[test]
+    fn catalog_control_batch_negotiates_by_default_and_honors_explicit_off() {
+        for (value, expected) in [
+            (None, BatchMetadataRpcMode::Auto),
+            (Some("off"), BatchMetadataRpcMode::Off),
+            (Some("invalid"), BatchMetadataRpcMode::Off),
+        ] {
+            temp_env::with_vars(
+                [
+                    (ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE, value),
+                    (ENV_RUSTFS_METADATA_BATCH_READ, None),
+                    (LEGACY_ENV_RUSTFS_BATCH_METADATA_RPC, None),
+                ],
+                || {
+                    assert_eq!(absence_batch_mode_from_env(), expected);
+                    assert_eq!(batch_metadata_rpc_mode_from_env(), BatchMetadataRpcMode::Off);
+                },
+            );
+        }
     }
 
     #[test]

@@ -445,6 +445,13 @@ pub trait ObjectOperations: Send + Sync + fmt::Debug {
         object: &str,
         opts: &Self::ObjectOptions,
     ) -> Result<Self::ObjectInfo, Self::Error>;
+
+    /// Return true only when every requested object is known to be absent under
+    /// the normal read locks. False is inconclusive and requires ordinary reads.
+    async fn try_confirm_objects_absent(&self, _bucket: &str, _objects: &[&str]) -> bool {
+        false
+    }
+
     /// Metadata lookup that also returns an explicitly addressed delete
     /// marker instead of rejecting the version read. A single erasure set
     /// already answers `get_object_info` that way; multi-pool stores override
