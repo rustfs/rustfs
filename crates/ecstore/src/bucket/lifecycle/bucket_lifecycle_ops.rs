@@ -2515,15 +2515,29 @@ pub async fn init_background_expiry(api: Arc<ECStore>) {
 
     ExpiryState::resize_workers(workers, api.clone()).await;
     if cluster_total_drives_for_ilm_recovery(&api) >= 256 {
-        // Delay and stagger global `.rustfs.sys/ilm/` sweeps on large clusters so
-        // pool-0 leader metadata and IAM startup complete without competing against
-        // 5 simultaneous 256-set walk_dir scans.
+        // Every surviving node retains ILM recovery workers so pool-0 leader loss never
+        // strands queued lifecycle recovery. On wide clusters (>=256 drives), stagger
+        // non-first survivors across a wider window so 256 nodes do not simultaneously
+        // launch 5 global `.rustfs.sys/ilm/` sweeps during startup or hot expansion.
+        let is_pool0_leader = api
+            .pools
+            .first()
+            .is_some_and(|pool| pool.endpoints.endpoints.as_ref().first().is_some_and(|ep| ep.is_local));
+        let initial_delay = if is_pool0_leader {
+            StdDuration::from_secs(120)
+        } else {
+            StdDuration::from_secs(180 + rand::random::<u64>() % 300)
+        };
+        let step_delay = if is_pool0_leader {
+            StdDuration::from_secs(5)
+        } else {
+            StdDuration::from_secs(15)
+        };
         let cancel_token = api.ctx.background_cancel_token().unwrap_or_default();
         tokio::spawn(async move {
-            let step_delay = StdDuration::from_secs(5);
             select! {
                 _ = cancel_token.cancelled() => return,
-                _ = tokio::time::sleep(StdDuration::from_secs(120 + rand::random::<u64>() % 60)) => {}
+                _ = tokio::time::sleep(initial_delay) => {}
             }
             let _ = spawn_tier_free_version_recovery_once(api.clone(), &TIER_FREE_VERSION_RECOVERY_STARTED);
             select! {

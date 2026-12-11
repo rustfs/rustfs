@@ -205,6 +205,40 @@ pub(crate) async fn read_scanner_pause_backlog_retirement_replicas(
     Ok(replicas)
 }
 
+/// Inspect cohort retirement reads to determine whether any replica references
+/// legacy full-pool commit membership outside the bounded cohort.
+pub(crate) fn scanner_pause_backlog_retirement_needs_full_membership(replicas: &[ScannerPauseBacklogRetirementRead]) -> bool {
+    replicas.iter().any(|read| {
+        let Some(data) = read.replica.data.as_deref() else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) else {
+            return true;
+        };
+        match value
+            .get("committed")
+            .and_then(|c| c.get("replicas"))
+            .and_then(|r| r.as_array())
+        {
+            Some(members) => members.iter().any(|member| {
+                let member_set_id = member
+                    .get("set_id")
+                    .and_then(|id| id.as_str())
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok());
+                let member_pool = member.get("pool_index").and_then(|v| v.as_u64()).map(|v| v as usize);
+                let member_set = member.get("set_index").and_then(|v| v.as_u64()).map(|v| v as usize);
+                !replicas.iter().any(|candidate| {
+                    member_set_id.is_some_and(|id| candidate.replica.set_id == Some(id))
+                        || (member_set_id.is_none()
+                            && member_pool == Some(candidate.replica.pool_index)
+                            && member_set == Some(candidate.replica.set_index))
+                })
+            }),
+            None => value.get("stable").is_some_and(|s| !s.is_null()),
+        }
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("scanner pause backlog native retirement planner is unavailable during {phase}")]
 struct ScannerPauseBacklogPlannerUnavailable {
