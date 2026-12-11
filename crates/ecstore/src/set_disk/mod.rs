@@ -9418,7 +9418,8 @@ pub async fn stat_all_dirs(disks: &[Option<DiskStore>], bucket: &str, prefix: &s
     errs
 }
 
-const GLOBAL_MIN_PART_SIZE: ByteSize = ByteSize::mib(5);
+/// Live S3 accepts non-final parts of 64 KiB and above; the published 5 MiB minimum is stale.
+const GLOBAL_MIN_PART_SIZE: ByteSize = ByteSize::kib(64);
 fn is_min_allowed_part_size(size: i64) -> bool {
     size >= GLOBAL_MIN_PART_SIZE.as_u64() as i64
 }

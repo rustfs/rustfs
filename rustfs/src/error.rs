@@ -427,7 +427,7 @@ impl ApiError {
                 CONTENT_SHA256_MISMATCH_MESSAGE.to_string()
             }
             S3ErrorCode::BadDigest => "The Content-Md5 you specified did not match what we received.".to_string(),
-            S3ErrorCode::EntityTooSmall => "Your proposed upload is smaller than the minimum allowed object size.".to_string(),
+            S3ErrorCode::EntityTooSmall => "Your proposed upload is smaller than the minimum allowed size".to_string(),
             S3ErrorCode::EntityTooLarge => "Your proposed upload exceeds the maximum allowed object size.".to_string(),
             S3ErrorCode::InternalError => "We encountered an internal error, please try again.".to_string(),
             S3ErrorCode::InvalidAccessKeyId => "The Access Key Id you provided does not exist in our records.".to_string(),

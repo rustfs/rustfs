@@ -1229,13 +1229,13 @@ fn test_check_part_constants() {
 
 #[test]
 fn test_is_min_allowed_part_size() {
-    // Test minimum part size validation
+    // Live S3 accepts 64 KiB non-final parts; its documentation still states 5 MiB.
     assert!(!is_min_allowed_part_size(0));
-    assert!(!is_min_allowed_part_size(1024)); // 1KB - too small
-    assert!(!is_min_allowed_part_size(1024 * 1024)); // 1MB - too small
-    assert!(is_min_allowed_part_size(5 * 1024 * 1024)); // 5MB - minimum allowed
-    assert!(is_min_allowed_part_size(10 * 1024 * 1024)); // 10MB - allowed
-    assert!(is_min_allowed_part_size(100 * 1024 * 1024)); // 100MB - allowed
+    assert!(!is_min_allowed_part_size(1024)); // 1 KiB - too small
+    assert!(!is_min_allowed_part_size(64 * 1024 - 1)); // one byte below the live minimum
+    assert!(is_min_allowed_part_size(64 * 1024)); // the live minimum
+    assert!(is_min_allowed_part_size(5 * 1024 * 1024));
+    assert!(is_min_allowed_part_size(100 * 1024 * 1024));
 }
 
 #[test]
@@ -8638,7 +8638,8 @@ async fn multipart_streaming_get_blocks_overwrite_across_part_boundary() {
             let set_disks = make_local_bucket_test_set_disks().await;
             let bucket = "snapshot-multipart-overwrite";
             let object = "object";
-            let part_size = usize::try_from(GLOBAL_MIN_PART_SIZE.as_u64()).expect("minimum part size should fit usize");
+            // Fixture size, not the wire minimum: keep the snapshot large enough to cross blocks.
+            let part_size = 5 * 1024 * 1024;
             let first_part = vec![0x41; part_size];
             let second_part = vec![0x42; part_size];
             let replacement = vec![0x43; first_part.len() + second_part.len()];

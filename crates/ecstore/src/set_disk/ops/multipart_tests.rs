@@ -85,6 +85,72 @@ async fn multipart_upload_persists_block_size_for_later_parts_and_completion() {
     assert_eq!(completed.effective_ec_block_size(), Some(65_536));
 }
 
+/// Live S3 accepts a 64 KiB non-final part and exempts the final part, whatever its size.
+#[tokio::test]
+async fn complete_multipart_upload_accepts_a_64_kib_non_final_part() {
+    let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+    let bucket = "ec-min-part-64k";
+    make_bucket_on_all(&disk_stores, bucket).await;
+
+    let upload = set_disks
+        .new_multipart_upload(bucket, "object", &ObjectOptions::default())
+        .await
+        .expect("multipart upload should be created");
+    let mut parts = Vec::new();
+    for (part_num, size) in [(1, 64 * 1024), (2, 1)] {
+        let mut reader = PutObjReader::from_vec(vec![0x61; size]);
+        let part = set_disks
+            .put_object_part(bucket, "object", &upload.upload_id, part_num, &mut reader, &ObjectOptions::default())
+            .await
+            .expect("part upload should succeed");
+        parts.push(CompletePart {
+            part_num: part.part_num,
+            etag: part.etag,
+            ..Default::default()
+        });
+    }
+
+    let completed = set_disks
+        .complete_multipart_upload(bucket, "object", &upload.upload_id, parts, &ObjectOptions::default())
+        .await
+        .expect("a 64 KiB non-final part and a 1-byte final part must complete");
+    assert_eq!(completed.size, 64 * 1024 + 1);
+}
+
+#[tokio::test]
+async fn complete_multipart_upload_rejects_a_non_final_part_below_64_kib() {
+    let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+    let bucket = "ec-min-part-below-64k";
+    make_bucket_on_all(&disk_stores, bucket).await;
+
+    let upload = set_disks
+        .new_multipart_upload(bucket, "object", &ObjectOptions::default())
+        .await
+        .expect("multipart upload should be created");
+    let mut parts = Vec::new();
+    for (part_num, size) in [(1, 64 * 1024 - 1), (2, 1)] {
+        let mut reader = PutObjReader::from_vec(vec![0x61; size]);
+        let part = set_disks
+            .put_object_part(bucket, "object", &upload.upload_id, part_num, &mut reader, &ObjectOptions::default())
+            .await
+            .expect("part upload should succeed");
+        parts.push(CompletePart {
+            part_num: part.part_num,
+            etag: part.etag,
+            ..Default::default()
+        });
+    }
+
+    let error = set_disks
+        .complete_multipart_upload(bucket, "object", &upload.upload_id, parts, &ObjectOptions::default())
+        .await
+        .expect_err("a non-final part one byte below the 64 KiB minimum must be refused");
+    assert!(
+        matches!(error, StorageError::EntityTooSmall(1, size, minimum) if size == 64 * 1024 - 1 && minimum == 64 * 1024),
+        "unexpected error: {error:?}"
+    );
+}
+
 #[tokio::test]
 async fn multipart_writer_setup_opens_disks_concurrently_and_preserves_error_slots() {
     use crate::cluster::rpc::internode_data_transport::{
@@ -4307,7 +4373,7 @@ async fn cancelled_put_object_part_keeps_upload_lock_through_commit() {
 async fn put_object_part_different_part_numbers_commit_concurrently() {
     use tokio::io::AsyncReadExt as _;
 
-    const PART1_SIZE: usize = 5 * 1024 * 1024; // non-final parts must be >= 5MiB to complete
+    const PART1_SIZE: usize = 5 * 1024 * 1024; // non-final parts must be >= 64 KiB to complete
     const PART2_SIZE: usize = 4096;
 
     let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
