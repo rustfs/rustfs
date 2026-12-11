@@ -28,7 +28,7 @@ use crate::storage_api::owner::{
     ScannerPauseBacklogRetirementReplica, register_scanner_pause_backlog_retirement_planner,
 };
 use crate::{BUCKET_META_PREFIX, ECStore, EcstoreError, RUSTFS_META_BUCKET, ScannerObjectOptions, SetDisks};
-use futures::future::join_all;
+use futures::stream::{self, StreamExt as _};
 use http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -1950,7 +1950,10 @@ where
         }
     }
     if !retiring_sets.is_empty() {
-        let retiring_replicas = join_all(retiring_sets.into_iter().map(read_scanner_pause_backlog_replica)).await;
+        let retiring_replicas = stream::iter(retiring_sets.into_iter().map(read_scanner_pause_backlog_replica))
+            .buffer_unordered(16)
+            .collect::<Vec<_>>()
+            .await;
         if retiring_replicas
             .iter()
             .any(|replica| !matches!(replica.state, ScannerPauseBacklogReplicaState::Missing))
@@ -1968,7 +1971,10 @@ where
     S: ScannerStorage,
 {
     let writable = storeapi.scanner_pause_backlog_writable_set_disks().await;
-    join_all(writable.into_iter().map(read_scanner_pause_backlog_replica)).await
+    stream::iter(writable.into_iter().map(read_scanner_pause_backlog_replica))
+        .buffer_unordered(16)
+        .collect::<Vec<_>>()
+        .await
 }
 
 async fn write_scanner_pause_backlog_record<S>(
@@ -2716,6 +2722,41 @@ mod tests {
             assert_eq!(surviving.ledger, expected);
             assert!(surviving.all_current_replicas_stable());
             shutdown_native_retirement_store(reordered).await;
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn native_wide_pool_upgrade_recovers_full_membership_commit_before_stabilization() {
+        run_native_retirement_test(async || {
+            let (_root, store) = native_pause_backlog_store(1, 5).await;
+            let now = unix_now();
+            let stable = durable_ledger(now);
+            let committed = claim_scanner_pause_backlog_writer(&stable, now + 1).expect("next durable generation");
+            let members = native_replica_ids(&store);
+            assert_eq!(members.len(), 5);
+            let record = replica_record_for_members(&stable, &committed, &members);
+            for member in &members {
+                replace_native_pause_backlog_replica(&store, *member, record.clone()).await;
+            }
+
+            // Older writers acknowledge a complete commit even if stabilization
+            // fails. An upgrade must read every member of that existing proof.
+            let recovered = load_scanner_pause_backlog(Arc::clone(&store))
+                .await
+                .expect("recover old complete commit");
+            assert_eq!(
+                recovered.ledger, committed,
+                "a committed generation must not roll back to its older stable value"
+            );
+            assert_eq!(recovered.replica_count, members.len());
+            assert_eq!(recovered.persistence_state, "committed_pending_stabilization");
+            let stabilized = stabilize_scanner_pause_backlog(Arc::clone(&store), &recovered)
+                .await
+                .expect("stabilize every legacy member");
+            assert_eq!(stabilized.ledger, committed);
+            assert!(stabilized.all_current_replicas_stable());
+            shutdown_native_retirement_store(store).await;
         });
     }
 

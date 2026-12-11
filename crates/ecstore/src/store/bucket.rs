@@ -573,12 +573,36 @@ impl ECStore {
         })
     }
 
+    #[inline]
+    pub(super) fn bucket_sets_concurrency_limit(set_count: usize) -> Option<usize> {
+        if set_count > 64 {
+            // On ultra-wide topologies (e.g. 256 sets x 16 drives = 4,096 drives),
+            // cap concurrent set fanout to 16 sets (~256 RPCs, <=1 RPC/peer) to avoid
+            // HTTP/2 stream saturation during concurrent CreateBucket/DeleteBucket bursts.
+            Some(16)
+        } else if set_count > 32 {
+            Some(32)
+        } else {
+            None
+        }
+    }
+
     async fn ensure_bucket_volume_absent_on_all_sets(&self, bucket: &str) -> Result<()> {
         let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
         if sets.is_empty() {
             return Err(StorageError::ErasureReadQuorum);
         }
-        let results = join_all(sets.iter().map(|set| set.ensure_bucket_volume_absent_on_every_disk(bucket))).await;
+        let results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
+            stream::iter(
+                sets.into_iter()
+                    .map(|set| async move { set.ensure_bucket_volume_absent_on_every_disk(bucket).await }),
+            )
+            .buffer_unordered(limit)
+            .collect::<Vec<_>>()
+            .await
+        } else {
+            join_all(sets.iter().map(|set| set.ensure_bucket_volume_absent_on_every_disk(bucket))).await
+        };
         for result in results {
             result?;
         }
@@ -1545,14 +1569,18 @@ impl ECStore {
     }
 
     async fn make_bucket_on_sets(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
-        let results = futures::future::join_all(
-            self.bucket_sets()
-                .map(|(_, _, set)| async move { set.make_bucket(bucket, opts).await }),
-        )
-        .await;
-        if results.is_empty() {
+        let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
+        if sets.is_empty() {
             return Err(StorageError::ErasureWriteQuorum);
         }
+        let results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
+            stream::iter(sets.into_iter().map(|set| async move { set.make_bucket(bucket, opts).await }))
+                .buffer_unordered(limit)
+                .collect::<Vec<_>>()
+                .await
+        } else {
+            futures::future::join_all(sets.into_iter().map(|set| async move { set.make_bucket(bucket, opts).await })).await
+        };
 
         let mut bucket_exists_error = None;
         let mut first_hard_error = None;
@@ -1577,14 +1605,25 @@ impl ECStore {
 
     async fn delete_bucket_on_sets(&self, bucket: &str, opts: &DeleteBucketOptions) -> Result<()> {
         let _invalidate = self.ctx.bucket_validation_caches.invalidate_on_exit(bucket);
-        let results = futures::future::join_all(
-            self.bucket_sets()
-                .map(|(_, _, set)| async move { set.delete_bucket(bucket, opts).await }),
-        )
-        .await;
-        if results.is_empty() {
+        let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
+        if sets.is_empty() {
             return Err(StorageError::ErasureWriteQuorum);
         }
+        let results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
+            stream::iter(
+                sets.into_iter()
+                    .map(|set| async move { set.delete_bucket(bucket, opts).await }),
+            )
+            .buffer_unordered(limit)
+            .collect::<Vec<_>>()
+            .await
+        } else {
+            futures::future::join_all(
+                sets.into_iter()
+                    .map(|set| async move { set.delete_bucket(bucket, opts).await }),
+            )
+            .await
+        };
 
         let mut deleted = false;
         let mut first_error = None;
@@ -2242,11 +2281,22 @@ impl ECStore {
     /// existence; an incomplete expansion set is precisely what repair fixes.
     /// Callers must hold the bucket namespace lock through the subsequent heal.
     pub(crate) async fn bucket_exists_for_heal(&self, bucket: &str) -> Result<bool> {
-        let results = futures::future::join_all(
-            self.bucket_sets()
-                .map(|(_, _, set)| async move { set.get_bucket_info(bucket, &BucketOptions::default()).await }),
-        )
-        .await;
+        let sets: Vec<_> = self.bucket_sets().map(|(_, _, set)| set).collect();
+        let results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
+            stream::iter(
+                sets.into_iter()
+                    .map(|set| async move { set.get_bucket_info(bucket, &BucketOptions::default()).await }),
+            )
+            .buffer_unordered(limit)
+            .collect::<Vec<_>>()
+            .await
+        } else {
+            futures::future::join_all(
+                sets.into_iter()
+                    .map(|set| async move { set.get_bucket_info(bucket, &BucketOptions::default()).await }),
+            )
+            .await
+        };
         let mut first_error = None;
         for result in results {
             match result {
@@ -2277,14 +2327,25 @@ impl ECStore {
         // One host may participate in several pools after expansion. Resolve the
         // namespace against each erasure set so disks from different pools can
         // never be combined into one bucket quorum.
-        // Bucket validation is request-path IO. Keep the previous peer fanout's
-        // latency shape by probing every set concurrently; scanner listings use
-        // a separate bounded path below because they run continuously.
-        let mut scoped_results = futures::future::join_all(self.bucket_sets().map(|(pool_index, set_index, set)| {
-            let result = probe(set);
-            async move { (pool_index, set_index, result.await) }
-        }))
-        .await;
+        // On small/medium clusters keep the full concurrent fanout latency shape;
+        // on wide clusters (>32 sets, e.g. 256 sets = 4,096 drives) bound concurrent
+        // set probes to avoid 4,096-RPC bursts per node at startup/lookup.
+        let sets: Vec<(usize, usize, Arc<SetDisks>)> = self.bucket_sets().collect();
+        let mut scoped_results = if let Some(limit) = Self::bucket_sets_concurrency_limit(sets.len()) {
+            stream::iter(sets.into_iter().map(|(pool_index, set_index, set)| {
+                let result = probe(set);
+                async move { (pool_index, set_index, result.await) }
+            }))
+            .buffer_unordered(limit)
+            .collect::<Vec<_>>()
+            .await
+        } else {
+            futures::future::join_all(sets.into_iter().map(|(pool_index, set_index, set)| {
+                let result = probe(set);
+                async move { (pool_index, set_index, result.await) }
+            }))
+            .await
+        };
         scoped_results.sort_unstable_by_key(|(pool_index, set_index, _)| (*pool_index, *set_index));
 
         let mut first_success = None;
@@ -2368,8 +2429,13 @@ impl ECStore {
         Box::pin(
             async move {
                 // TODO(backlog): support cached bucket listing via opts.cached
+                // Bound wide-cluster (>32 sets) ListVolumes fanout so a single ListBuckets
+                // or background maintenance call does not fire 256*16=4,096 concurrent RPCs
+                // at once and saturate peer drive I/O slots (BUG-NEW-42).
+                let total_sets: usize = self.pools.iter().map(|pool| pool.disk_set.len()).sum();
+                let max_concurrency = Self::bucket_sets_concurrency_limit(total_sets).unwrap_or(usize::MAX);
                 Ok(self
-                    .list_bucket_from_sets(opts, usize::MAX, BucketInfoQuorum::Write, None)
+                    .list_bucket_from_sets(opts, max_concurrency, BucketInfoQuorum::Write, None)
                     .await?
                     .buckets)
             }
@@ -2391,6 +2457,7 @@ impl ECStore {
     /// read quorum. Metadata loading still validates persisted configuration;
     /// this listing must not be used as a complete scanner or mutation view.
     pub fn list_buckets_for_metadata_startup(&self) -> futures::future::BoxFuture<'_, Result<Vec<BucketInfo>>> {
+        const STARTUP_BUCKET_LIST_SET_CONCURRENCY: usize = 16;
         Box::pin(async move {
             Ok(self
                 .list_bucket_from_sets(
@@ -2398,7 +2465,7 @@ impl ECStore {
                         no_metadata: true,
                         ..Default::default()
                     },
-                    SCANNER_BUCKET_LIST_SET_CONCURRENCY,
+                    STARTUP_BUCKET_LIST_SET_CONCURRENCY,
                     BucketInfoQuorum::Read,
                     None,
                 )
@@ -5584,6 +5651,10 @@ mod tests {
             SCANNER_BUCKET_LIST_SET_CONCURRENCY
         );
         assert_eq!(bucket_list_set_concurrency(100, usize::MAX), 100);
+        assert_eq!(ECStore::bucket_sets_concurrency_limit(16), None);
+        assert_eq!(ECStore::bucket_sets_concurrency_limit(32), None);
+        assert_eq!(ECStore::bucket_sets_concurrency_limit(64), Some(32));
+        assert_eq!(ECStore::bucket_sets_concurrency_limit(256), Some(16));
     }
 
     #[tokio::test]

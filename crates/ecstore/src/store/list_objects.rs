@@ -86,6 +86,31 @@ pub(crate) enum TierRecoveryEntry {
     Unreadable { object: String },
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static WALK_TEST_INPUTS: std::cell::RefCell<std::collections::VecDeque<Receiver<MetaCacheEntry>>>;
+}
+
+#[cfg(test)]
+async fn walk_test_stream(cancel: &CancellationToken, sender: &Sender<MetaCacheEntry>) -> Option<crate::disk::error::Result<()>> {
+    let mut input = WALK_TEST_INPUTS
+        .try_with(|inputs| inputs.borrow_mut().pop_front())
+        .ok()
+        .flatten()?;
+    loop {
+        let entry = tokio::select! {
+            _ = cancel.cancelled() => break,
+            entry = input.recv() => entry,
+        };
+        let Some(entry) = entry else { break };
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            result = sender.send(entry) => if result.is_err() { break; },
+        }
+    }
+    Some(Ok(()))
+}
+
 enum ListingMergeOutput {
     Entries(Sender<MetaCacheEntry>),
     TierRecovery {
@@ -2094,135 +2119,164 @@ impl ECStore {
         opts: WalkOptions,
         output: ListingMergeOutput,
     ) -> Result<()> {
-        let mut futures = Vec::new();
-        let mut inputs = Vec::new();
+        let all_sets: Vec<Arc<SetDisks>> = self.pools.iter().flat_map(|eset| eset.disk_set.iter().cloned()).collect();
+        let walk_started = std::time::Instant::now();
 
-        for eset in self.pools.iter() {
-            for set in eset.disk_set.iter() {
-                let online_disks = set.get_online_disks_with_healing_and_info(true);
-                let (mut disks, infos, _) = match &output {
-                    ListingMergeOutput::Entries(_) => online_disks.await,
-                    ListingMergeOutput::TierRecovery { sender, .. } => tokio::select! {
-                        _ = rx.cancelled() => return Ok(()),
-                        _ = sender.closed() => return Ok(()),
-                        disks = online_disks => disks,
-                    },
-                };
-                let opts = opts.clone();
-
-                let (sender, list_out_rx) = mpsc::channel::<MetaCacheEntry>(1);
-                inputs.push(list_out_rx);
-                let rx_clone = rx.clone();
-                futures.push(async move {
-                    let mut ask_disks = get_list_quorum(&opts.ask_disks, set.set_drive_count as i32);
-                    if ask_disks == -1 {
-                        let new_disks = get_quorum_disks(&disks, &infos, disks.len().div_ceil(2));
-                        if !new_disks.is_empty() {
-                            disks = new_disks;
-                        } else {
-                            ask_disks = get_list_quorum("strict", set.set_drive_count as i32);
-                        }
-                    }
-
-                    if set.set_drive_count == 4 {
-                        ask_disks = bounded_usize_to_i32(disks.len());
-                    } else if ask_disks > bounded_usize_to_i32(disks.len()) {
-                        ask_disks = clamp_ask_disks_to_available(ask_disks, disks.len());
-                    }
-
-                    let listing_quorum = listing_quorum_from_ask_disks(ask_disks);
-                    let fallback_disks = {
-                        if let Some(asked_disks) = positive_ask_disks(ask_disks)
-                            && disks.len() > asked_disks
-                        {
-                            let mut rand = rand::rng();
-                            disks.shuffle(&mut rand);
-                            disks.split_off(asked_disks)
-                        } else {
-                            Vec::new()
-                        }
-                    };
-
-                    let resolver = list_metadata_resolution_params(bucket.to_owned(), listing_quorum, !opts.latest_only);
-
-                    let path = base_dir_from_prefix(prefix);
-                    ensure_non_empty_listing_disks(bucket, &path, &disks).map_err(to_filemeta_err)?;
-
-                    let mut filter_prefix = {
-                        prefix
-                            .trim_start_matches(&path)
-                            .trim_start_matches(SLASH_SEPARATOR)
-                            .trim_end_matches(SLASH_SEPARATOR)
-                            .to_owned()
-                    };
-
-                    if filter_prefix == path {
-                        filter_prefix = "".to_owned();
-                    }
-
-                    let tx1 = sender.clone();
-                    let tx2 = sender.clone();
-
-                    list_path_raw(
-                        rx_clone,
-                        ListPathRawOptions {
-                            disks: disks.into_iter().map(Some).collect(),
-                            fallback_disks: fallback_disks.into_iter().map(Some).collect(),
-                            bucket: bucket.to_owned(),
-                            path,
-                            recursive: true,
-                            incl_deleted: !opts.latest_only,
-                            filter_prefix: Some(filter_prefix),
-                            forward_to: opts.marker.clone(),
-                            min_disks: listing_quorum,
-                            per_disk_limit: bounded_usize_to_i32(opts.limit),
-                            // Skip the total walkdir timeout for listing operations.
-                            // Large buckets (millions of objects) can take longer than
-                            // the default 5s walkdir timeout to produce the first page
-                            // of results. The stall timeout still protects against
-                            // drives that stop making forward progress.
-                            skip_walkdir_total_timeout: opts.walkdir_timeout.is_none(),
-                            walkdir_timeout: opts.walkdir_timeout,
-                            walkdir_stall_timeout: opts.walkdir_stall_timeout,
-                            agreed: Some(Box::new(move |entry: MetaCacheEntry| {
-                                Box::pin({
-                                    let value = tx1.clone();
-                                    async move {
-                                        if entry.is_dir() {
-                                            return Ok(());
-                                        }
-                                        if let Err(err) = value.send(entry).await {
-                                            error!("list_path send fail {:?}", err);
-                                        }
-                                        Ok(())
-                                    }
-                                })
-                            })),
-                            partial: Some(Box::new(move |entries: MetaCacheEntries, _: &[Option<DiskError>]| {
-                                Box::pin({
-                                    let value = tx2.clone();
-                                    let resolver = resolver.clone();
-                                    async move {
-                                        if let Some(entry) = entries.resolve(resolver)
-                                            && let Err(err) = value.send(entry).await
-                                        {
-                                            error!("list_path send fail {:?}", err);
-                                        }
-                                    }
-                                })
-                            })),
-                            finished: None,
-                            ..Default::default()
+        // Preserve streaming backpressure across the entire merge. Buffering complete
+        // set waves makes unbounded metadata walks retain the whole directory.
+        // Gather online disks with bounded concurrency across sets instead of
+        // probing all sets serially one by one.
+        type SetOnlineDisksEntry = (usize, Arc<SetDisks>, Vec<DiskStore>, Vec<DiskInfo>);
+        let mut disk_infos_by_set: Vec<SetOnlineDisksEntry> =
+            if all_sets.len() > 16 && matches!(output, ListingMergeOutput::Entries(_)) {
+                use futures::StreamExt as _;
+                futures::stream::iter(all_sets.into_iter().enumerate().map(|(idx, set)| async move {
+                    let (disks, infos, _) = set.get_online_disks_with_healing_and_info(true).await;
+                    (idx, set, disks, infos)
+                }))
+                .buffer_unordered(32)
+                .collect()
+                .await
+            } else {
+                let mut gathered = Vec::with_capacity(all_sets.len());
+                for (idx, set) in all_sets.into_iter().enumerate() {
+                    let online_disks = set.get_online_disks_with_healing_and_info(true);
+                    let (disks, infos, _) = match &output {
+                        ListingMergeOutput::Entries(_) => online_disks.await,
+                        ListingMergeOutput::TierRecovery { sender, .. } => tokio::select! {
+                            _ = rx.cancelled() => return Ok(()),
+                            _ = sender.closed() => return Ok(()),
+                            disks = online_disks => disks,
                         },
-                    )
-                    .await
-                });
-            }
+                    };
+                    gathered.push((idx, set, disks, infos));
+                }
+                gathered
+            };
+        disk_infos_by_set.sort_unstable_by_key(|(idx, _, _, _)| *idx);
+
+        let mut futures = Vec::with_capacity(disk_infos_by_set.len());
+        let mut inputs = Vec::with_capacity(disk_infos_by_set.len());
+
+        for (_, set, mut disks, infos) in disk_infos_by_set {
+            let opts = opts.clone();
+
+            let (sender, list_out_rx) = mpsc::channel::<MetaCacheEntry>(1);
+            inputs.push(list_out_rx);
+            let rx_clone = rx.clone();
+            futures.push(async move {
+                #[cfg(test)]
+                if let Some(result) = walk_test_stream(&rx_clone, &sender).await {
+                    return result;
+                }
+
+                let mut ask_disks = get_list_quorum(&opts.ask_disks, set.set_drive_count as i32);
+                if ask_disks == -1 {
+                    let new_disks = get_quorum_disks(&disks, &infos, disks.len().div_ceil(2));
+                    if !new_disks.is_empty() {
+                        disks = new_disks;
+                    } else {
+                        ask_disks = get_list_quorum("strict", set.set_drive_count as i32);
+                    }
+                }
+
+                if set.set_drive_count == 4 {
+                    ask_disks = bounded_usize_to_i32(disks.len());
+                } else if ask_disks > bounded_usize_to_i32(disks.len()) {
+                    ask_disks = clamp_ask_disks_to_available(ask_disks, disks.len());
+                }
+
+                let listing_quorum = listing_quorum_from_ask_disks(ask_disks);
+                let fallback_disks = {
+                    if let Some(asked_disks) = positive_ask_disks(ask_disks)
+                        && disks.len() > asked_disks
+                    {
+                        let mut rand = rand::rng();
+                        disks.shuffle(&mut rand);
+                        disks.split_off(asked_disks)
+                    } else {
+                        Vec::new()
+                    }
+                };
+
+                let resolver = list_metadata_resolution_params(bucket.to_owned(), listing_quorum, !opts.latest_only);
+
+                let path = base_dir_from_prefix(prefix);
+                ensure_non_empty_listing_disks(bucket, &path, &disks).map_err(to_filemeta_err)?;
+
+                let mut filter_prefix = {
+                    prefix
+                        .trim_start_matches(&path)
+                        .trim_start_matches(SLASH_SEPARATOR)
+                        .trim_end_matches(SLASH_SEPARATOR)
+                        .to_owned()
+                };
+
+                if filter_prefix == path {
+                    filter_prefix = "".to_owned();
+                }
+
+                let tx1 = sender.clone();
+                let tx2 = sender.clone();
+
+                list_path_raw(
+                    rx_clone,
+                    ListPathRawOptions {
+                        disks: disks.into_iter().map(Some).collect(),
+                        fallback_disks: fallback_disks.into_iter().map(Some).collect(),
+                        bucket: bucket.to_owned(),
+                        path,
+                        recursive: true,
+                        incl_deleted: !opts.latest_only,
+                        filter_prefix: Some(filter_prefix),
+                        forward_to: opts.marker.clone(),
+                        min_disks: listing_quorum,
+                        per_disk_limit: bounded_usize_to_i32(opts.limit),
+                        // Skip the total walkdir timeout for listing operations.
+                        // Large buckets (millions of objects) can take longer than
+                        // the default 5s walkdir timeout to produce the first page
+                        // of results. The stall timeout still protects against
+                        // drives that stop making forward progress.
+                        skip_walkdir_total_timeout: opts.walkdir_timeout.is_none(),
+                        walkdir_timeout: opts.walkdir_timeout,
+                        walkdir_stall_timeout: opts.walkdir_stall_timeout,
+                        agreed: Some(Box::new(move |entry: MetaCacheEntry| {
+                            Box::pin({
+                                let value = tx1.clone();
+                                async move {
+                                    if entry.is_dir() {
+                                        return Ok(());
+                                    }
+                                    if let Err(err) = value.send(entry).await {
+                                        error!("list_path send fail {:?}", err);
+                                    }
+                                    Ok(())
+                                }
+                            })
+                        })),
+                        partial: Some(Box::new(move |entries: MetaCacheEntries, _: &[Option<DiskError>]| {
+                            Box::pin({
+                                let value = tx2.clone();
+                                let resolver = resolver.clone();
+                                async move {
+                                    if let Some(entry) = entries.resolve(resolver)
+                                        && let Err(err) = value.send(entry).await
+                                    {
+                                        error!("list_path send fail {:?}", err);
+                                    }
+                                }
+                            })
+                        })),
+                        finished: None,
+                        ..Default::default()
+                    },
+                )
+                .await
+            });
         }
 
         let merge_task = spawn_listing_merge(rx, inputs, output);
 
-        let walk_started = std::time::Instant::now();
         let walk_results = join_all(futures).await;
         merge_task.await.map_err(Error::from)??;
         let mut errs = Vec::new();
@@ -3866,6 +3920,68 @@ mod test {
             name: name.to_owned(),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn wide_metadata_walk_yields_before_all_set_producers_finish() {
+        let (_dirs, native) = single_set_store(4).await;
+        let ctx = native.ctx.clone();
+        // Storage I/O is replaced at the per-set producer boundary below; the
+        // real store scheduler must still select and merge more than 32 inputs.
+        let wide = Arc::new(ECStore {
+            id: Uuid::new_v4(),
+            disk_map: HashMap::new(),
+            pools: vec![native.pools[0].clone(); 33],
+            peer_sys: crate::cluster::rpc::S3PeerSys::new_with_instance_ctx(
+                &crate::layout::endpoints::EndpointServerPools::default(),
+                ctx.clone(),
+            ),
+            pool_meta: tokio::sync::RwLock::new(crate::core::pools::PoolMeta::default()),
+            rebalance_meta: tokio::sync::RwLock::new(None),
+            decommission_cancelers: tokio::sync::RwLock::new(Vec::new()),
+            start_gate: tokio::sync::Mutex::new(()),
+            pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
+            ctx,
+            bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
+        });
+        let mut inputs = std::collections::VecDeque::new();
+        let mut producers = Vec::new();
+        for index in 0..33 {
+            let (tx, rx) = list_merged_entry_channel();
+            tx.send(test_meta_entry(&format!("object-{index:02}")))
+                .await
+                .expect("initial stream head");
+            inputs.push_back(rx);
+            producers.push(tx);
+        }
+        let cancel = CancellationToken::new();
+        let (sender, mut output) = mpsc::channel(1);
+        let walk = tokio::spawn(super::WALK_TEST_INPUTS.scope(
+            std::cell::RefCell::new(inputs),
+            wide.walk_merged_entries(
+                cancel.clone(),
+                RUSTFS_META_BUCKET,
+                "config/iam/",
+                super::WalkOptions::default(),
+                super::ListingMergeOutput::Entries(sender),
+            ),
+        ));
+        let first = timeout(Duration::from_secs(5), output.recv()).await;
+        cancel.cancel();
+        drop(producers);
+        timeout(Duration::from_secs(5), walk)
+            .await
+            .expect("cancelled walk terminates")
+            .expect("walk task")
+            .expect("cancelled walk");
+        assert_eq!(
+            first
+                .expect("wide walk must stream before its producers finish")
+                .expect("first entry")
+                .name,
+            "object-00"
+        );
     }
 
     #[tokio::test]

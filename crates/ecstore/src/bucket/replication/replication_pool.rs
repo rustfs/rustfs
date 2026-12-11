@@ -1256,11 +1256,20 @@ fn spawn_mrf_replay_loop_with_notify<S: ReplicationStorage>(
         let max_retained_backoff = MRF_RETAINED_RETRY_MAX_INTERVAL.clamp(debounce, period);
         let mut pending_wake_deadline: Option<tokio::time::Instant> = None;
         let mut retained_retry_backoff: Option<Duration> = None;
+        // Spread the initial periodic replay across large clusters so hundreds of nodes
+        // do not race on `.rustfs.sys/config/replication/mrf.bin` in lockstep at `period`.
+        // Short test periods (< 60s) stay completely deterministic without jitter.
+        let mut first_periodic_jitter = if period >= Duration::from_secs(60) {
+            Duration::from_secs((uuid::Uuid::new_v4().as_u128() as u64) % 60)
+        } else {
+            Duration::ZERO
+        };
         loop {
+            let sleep_period = period.saturating_add(std::mem::take(&mut first_periodic_jitter));
             let (trigger, min_interval) = match (&wake_notify, pending_wake_deadline) {
                 (Some(notify), Some(deadline)) => {
                     tokio::select! {
-                        _ = tokio::time::sleep(period) => {
+                        _ = tokio::time::sleep(sleep_period) => {
                             pending_wake_deadline = None;
                             (MrfReplayTrigger::Periodic, period)
                         }
@@ -1285,13 +1294,13 @@ fn spawn_mrf_replay_loop_with_notify<S: ReplicationStorage>(
                 }
                 (Some(notify), None) => {
                     tokio::select! {
-                        _ = tokio::time::sleep(period) => (MrfReplayTrigger::Periodic, period),
+                        _ = tokio::time::sleep(sleep_period) => (MrfReplayTrigger::Periodic, period),
                         _ = notify.notified() => (MrfReplayTrigger::DirectWake, debounce),
                     }
                 }
                 (None, Some(deadline)) => {
                     tokio::select! {
-                        _ = tokio::time::sleep(period) => {
+                        _ = tokio::time::sleep(sleep_period) => {
                             pending_wake_deadline = None;
                             (MrfReplayTrigger::Periodic, period)
                         }
@@ -1302,7 +1311,7 @@ fn spawn_mrf_replay_loop_with_notify<S: ReplicationStorage>(
                     }
                 }
                 (None, None) => {
-                    tokio::time::sleep(period).await;
+                    tokio::time::sleep(sleep_period).await;
                     (MrfReplayTrigger::Periodic, period)
                 }
             };
