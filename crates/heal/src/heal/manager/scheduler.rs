@@ -140,9 +140,9 @@ pub(super) fn running_mainline_pacer_with_runtime(
     runtime: &HealRuntime,
 ) -> Option<crate::heal::pacing::ForegroundPacing> {
     let pace_running = request.source == HealRequestSource::Admin
-        || (request.source == HealRequestSource::AutoHeal
-            && matches!(&request.heal_type, HealType::ErasureSet { .. })
-            && !request.heal_endpoints.is_empty());
+        || request
+            .heal_type
+            .is_automatic_replacement(request.source, &request.heal_endpoints);
     if !pace_running || !config.mainline_throttle_enable {
         return None;
     }
@@ -443,7 +443,14 @@ impl HealManager {
             }
 
             if let Some(mut request) = selected_request {
-                request.options.timeout.get_or_insert(config.task_timeout);
+                // Replacement work has its own durable retry budget and resumes
+                // from a checkpoint. A generic task deadline can strand a drive.
+                if !request
+                    .heal_type
+                    .is_automatic_replacement(request.source, &request.heal_endpoints)
+                {
+                    request.options.timeout.get_or_insert(config.task_timeout);
+                }
                 let task_priority = request.priority;
                 let task_type_label = heal_request_type_label(&request).to_string();
                 let task_set_label = heal_request_set_metric_label(&request);

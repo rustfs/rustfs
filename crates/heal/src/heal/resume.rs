@@ -474,6 +474,29 @@ pub struct ResumeState {
 }
 
 impl ResumeState {
+    // RUSTFS_COMPAT_TODO(rustfs-10282-replacement-timeout): re-arm a legacy generic-deadline failure. Remove after the minimum supported direct upgrade bypasses the generic deadline and retained timeout intents are resolved.
+    fn legacy_replacement_timeout_can_rearm(&self) -> bool {
+        self.error_message.as_deref() == Some("Heal task timeout")
+            && self.schema_version == CURRENT_RESUME_SCHEMA
+            && self.task_type == "erasure_set"
+            && self.replacement_phase == ReplacementPhase::Rebuilding
+            && !self.completed
+            && self.max_retries > 0
+            && self.retry_count >= self.max_retries
+            && matches!(self.replacement_execution_protocol, 1 | 2)
+            && self.replacement_handoff.is_none()
+            && self.replacement_legacy_successor.is_none()
+            && is_replacement_intent(self)
+            && validate_resume_task_id(&self.task_id).is_ok()
+            && super::utils::parse_set_disk_id(&self.set_disk_id).is_ok()
+    }
+
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn legacy_replacement_timeout_can_rearm_for_test(&self) -> bool {
+        self.legacy_replacement_timeout_can_rearm()
+    }
+
     pub fn new(task_id: String, task_type: String, set_disk_id: String, buckets: Vec<String>) -> Self {
         Self {
             schema_version: CURRENT_RESUME_SCHEMA,
@@ -1349,15 +1372,81 @@ impl ResumeManager {
         self.save_state_strict().await
     }
 
-    /// Re-arm an exhausted generation when its target is unavailable, or when
-    /// a pre-readiness-aware release left the durable transient-skip marker at
-    /// the retry ceiling.  The compatibility path is one-shot; an exhausted
-    /// ready generation with no such marker remains terminal.
+    async fn rearm_legacy_replacement_timeout(
+        &self,
+        storage: &dyn crate::heal::storage::HealStorageAPI,
+        state: &ResumeState,
+    ) -> Result<bool> {
+        let execution = storage.replacement_execution(&state.replacement_targets).await?;
+        let current = Self::load_from_disk_at(self.disk.clone(), &state.task_id, ResumeStateFile::ReplacementIntent).await?;
+        if current.get_state().await != *state {
+            return Err(replacement_recovery_conflict("timed-out replacement changed before retry admission"));
+        }
+        if execution.identities() != state.replacement_target_identities
+            || !storage
+                .replacement_targets_ready_for_retry(
+                    &state.set_disk_id,
+                    &state.replacement_targets,
+                    &state.replacement_target_identities,
+                )
+                .await?
+        {
+            return Err(Error::ReplacementTargetNotReady(
+                "timed-out replacement no longer has the same ready targets".to_string(),
+            ));
+        }
+        let owner = format!("{}:{}", state.set_disk_id, state.task_id);
+        if execution
+            .markers()
+            .await?
+            .iter()
+            .any(|marker| marker.as_deref() != Some(owner.as_str()))
+        {
+            return Err(Error::ReplacementOwnershipConflict(
+                "timed-out replacement no longer owns every target marker".to_string(),
+            ));
+        }
+        if Self::replacement_completion_proof_if_present(self.disk.clone(), &state.task_id)
+            .await?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        // The generation stays exhausted until the CAS below. Rewind first so
+        // even a protocol-1 executor cannot consume an old cursor after admission.
+        if let Some(checkpoint) = CheckpointManager::load_resumable(&self.disk, &state.task_id).await? {
+            checkpoint.reset_for_full_rescan().await?;
+        }
+        {
+            let mut next = current.state.write().await;
+            next.retry_count = next.max_retries - 1;
+            next.replacement_retry_waiting_for_target = false;
+            next.dangling_delete_retry_not_before = None;
+            next.set_current_item(None, None);
+            next.pending_buckets = if next.replacement_bucket_incarnations.is_none() {
+                next.replacement_buckets.clone()
+            } else {
+                next.replacement_bucket_pass_buckets()
+            };
+            next.reset_for_retry();
+            // Admit one pass and consume the old reason in the same revision.
+            next.error_message = Some("Replacement heal interrupted by a legacy task deadline; retry pending".to_string());
+        }
+        current.save_state_strict().await?;
+        *self.state.write().await = current.get_state().await;
+        Ok(true)
+    }
+
+    /// Re-arm an exhausted generation after a readiness deferral or one
+    /// bounded compatibility recovery of a legacy failure.
     pub(crate) async fn rearm_replacement_recovery_if_needed(
         &self,
         storage: &dyn crate::heal::storage::HealStorageAPI,
     ) -> Result<bool> {
         let state = self.get_state().await;
+        if state.legacy_replacement_timeout_can_rearm() {
+            return self.rearm_legacy_replacement_timeout(storage, &state).await;
+        }
         if !replacement_retry_is_exhausted_active(&state) {
             return Ok(false);
         }
