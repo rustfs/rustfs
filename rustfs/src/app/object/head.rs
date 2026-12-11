@@ -830,6 +830,7 @@ impl DefaultObjectUsecase {
                     sse_customer_algorithm,
                     sse_customer_key_md5,
                     ssekms_key_id: sse_kms_key_id,
+                    bucket_key_enabled: rustfs_sse::stored_bucket_key_enabled(metadata_map),
                     checksum_crc32,
                     checksum_crc32c,
                     checksum_sha1,

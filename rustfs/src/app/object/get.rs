@@ -2528,6 +2528,7 @@ impl GetObjectResumeContext {
             {
                 return Err(GetObjectResumeFailure::Fatal);
             }
+            let prepared = crate::storage::sse::bind_bucket_key_reader(prepared, self.principal.as_ref());
             let reader = prepared.into_reader().await.map_err(|err| {
                 debug!(
                     bucket = %self.bucket,
@@ -3460,7 +3461,9 @@ impl DefaultObjectUsecase {
                     envelope,
                     input,
                     part_number,
-                    prepared.with_headers(store_headers).into_reader(),
+                    crate::storage::sse::bind_bucket_key_reader(prepared, read_principal.as_ref())
+                        .with_headers(store_headers)
+                        .into_reader(),
                 ),
             )
             .await
@@ -3791,7 +3794,10 @@ impl DefaultObjectUsecase {
                             || {
                                 #[cfg(test)]
                                 record_cold_fill_reader_open_for_test(&reader_open_plan);
-                                let open_reader = prepared.with_headers(h).into_reader();
+                                let open_reader =
+                                    crate::storage::sse::bind_bucket_key_reader(prepared, producer_principal.as_ref())
+                                        .with_headers(h)
+                                        .into_reader();
                                 async move { track_object_read_setup(object_traffic_health.as_deref(), open_reader).await }
                             },
                             ColdFillProducerExecution {
@@ -3866,7 +3872,9 @@ impl DefaultObjectUsecase {
                     envelope,
                     input,
                     part_number,
-                    prepared.with_headers(store_headers).into_reader(),
+                    crate::storage::sse::bind_bucket_key_reader(prepared, read_principal.as_ref())
+                        .with_headers(store_headers)
+                        .into_reader(),
                 ),
             )
             .await
@@ -3912,7 +3920,9 @@ impl DefaultObjectUsecase {
                     envelope,
                     input,
                     part_number,
-                    prepared.with_headers(store_headers).into_reader(),
+                    crate::storage::sse::bind_bucket_key_reader(prepared, read_principal.as_ref())
+                        .with_headers(store_headers)
+                        .into_reader(),
                 ),
             )
             .await
@@ -4979,6 +4989,7 @@ impl DefaultObjectUsecase {
                 sse_customer_algorithm,
                 sse_customer_key_md5,
                 ssekms_key_id,
+                bucket_key_enabled: rustfs_sse::stored_bucket_key_enabled(&info.user_defined),
                 checksum_crc32: checksums.crc32,
                 checksum_crc32c: checksums.crc32c,
                 checksum_sha1: checksums.sha1,

@@ -1073,6 +1073,13 @@ impl PreparedGetObjectReader {
         self
     }
 
+    /// Attach the request's encryption resolver after authorizing this metadata snapshot.
+    #[must_use]
+    pub fn with_encryption_resolver(mut self, resolver: Arc<dyn crate::object_api::ObjectEncryptionResolver>) -> Self {
+        self.opts.read_encryption_resolver = Some(resolver);
+        self
+    }
+
     /// Attaches or clears the one-shot body sink before constructing the reader.
     #[must_use]
     pub fn with_sink(mut self, sink: Option<crate::object_api::GetObjectSink>) -> Self {
@@ -1671,6 +1678,14 @@ impl SelectObjectSnapshot {
 
     pub fn object_info(&self) -> &ObjectInfo {
         &self.object_info
+    }
+
+    /// Attach the encryption resolver after authorizing this snapshot. Range
+    /// readers still verify the selected generation before using the resolver.
+    #[must_use]
+    pub fn with_encryption_resolver(mut self, resolver: Arc<dyn crate::object_api::ObjectEncryptionResolver>) -> Self {
+        self.opts.read_encryption_resolver = Some(resolver);
+        self
     }
 
     pub fn logical_size(&self) -> u64 {

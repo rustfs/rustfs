@@ -15,6 +15,7 @@
 //! Write entry points: resolve the encryption material for a new object or multipart upload.
 
 use crate::core::audit::{envelope_master_key_version, record_managed_kms_outcome};
+use crate::core::keying::bucket::wrap_object_dek;
 use crate::core::keying::context::build_object_encryption_context;
 use crate::core::keying::material::EncryptionMaterial;
 use crate::core::keying::{
@@ -172,6 +173,17 @@ impl EncryptionRequest<'_> {
 /// }
 /// ```
 pub async fn sse_encryption(host: &dyn SseHost, request: EncryptionRequest<'_>) -> Result<Option<EncryptionMaterial>, SseError> {
+    sse_encryption_with_bucket_key(host, request, None).await
+}
+
+/// Resolve a write with an explicit request-level Bucket Key override, when present.
+/// # Errors
+/// Returns the same encryption errors as `sse_encryption`, including unavailable Bucket Keys.
+pub async fn sse_encryption_with_bucket_key(
+    host: &dyn SseHost,
+    request: EncryptionRequest<'_>,
+    bucket_key_override: Option<bool>,
+) -> Result<Option<EncryptionMaterial>, SseError> {
     let host = operation_host(host, request.principal);
     let scheme = resolve_write_scheme(
         host,
@@ -180,6 +192,7 @@ pub async fn sse_encryption(host: &dyn SseHost, request: EncryptionRequest<'_>) 
             server_side_encryption: request.server_side_encryption,
             ssekms_key_id: request.ssekms_key_id,
             ssekms_context: request.ssekms_context.as_ref(),
+            bucket_key_override,
             sse_customer_algorithm: request.sse_customer_algorithm,
             sse_customer_key: request.sse_customer_key,
             sse_customer_key_md5: request.sse_customer_key_md5,
@@ -187,15 +200,18 @@ pub async fn sse_encryption(host: &dyn SseHost, request: EncryptionRequest<'_>) 
     )
     .await?;
 
-    let (server_side_encryption, kms_key_id) = match scheme {
+    let (server_side_encryption, kms_key_id, bucket_key_enabled) = match scheme {
         None => return Ok(None),
         Some(WriteScheme::SseC { algorithm, key, key_md5 }) => {
             return apply_ssec_encryption_material(request.bucket, request.key, algorithm, key, key_md5, request.content_size)
                 .await
                 .map(Some);
         }
-        Some(WriteScheme::SseS3) => (String::from(AMZ_ENCRYPTION_AES), None),
-        Some(WriteScheme::SseKms { key_id }) => (String::from(AMZ_ENCRYPTION_KMS), key_id),
+        Some(WriteScheme::SseS3) => (String::from(AMZ_ENCRYPTION_AES), None, false),
+        Some(WriteScheme::SseKms {
+            key_id,
+            bucket_key_enabled,
+        }) => (String::from(AMZ_ENCRYPTION_KMS), key_id, bucket_key_enabled),
     };
 
     apply_managed_encryption_material(
@@ -205,6 +221,7 @@ pub async fn sse_encryption(host: &dyn SseHost, request: EncryptionRequest<'_>) 
             key: request.key,
             server_side_encryption,
             kms_key_id,
+            bucket_key_enabled,
             ssekms_context: request.ssekms_context,
             content_size: request.content_size,
             principal: request.principal,
@@ -246,6 +263,17 @@ pub async fn sse_prepare_encryption(
     host: &dyn SseHost,
     request: PrepareEncryptionRequest<'_>,
 ) -> Result<Option<EncryptionMaterial>, SseError> {
+    sse_prepare_encryption_with_bucket_key(host, request, None).await
+}
+
+/// Resolve multipart encryption with an explicit request-level Bucket Key override.
+/// # Errors
+/// Returns the same encryption errors as `sse_prepare_encryption`.
+pub async fn sse_prepare_encryption_with_bucket_key(
+    host: &dyn SseHost,
+    request: PrepareEncryptionRequest<'_>,
+    bucket_key_override: Option<bool>,
+) -> Result<Option<EncryptionMaterial>, SseError> {
     let host = operation_host(host, request.principal);
     let scheme = resolve_write_scheme(
         host,
@@ -254,6 +282,7 @@ pub async fn sse_prepare_encryption(
             server_side_encryption: request.server_side_encryption,
             ssekms_key_id: request.ssekms_key_id,
             ssekms_context: request.ssekms_context.as_ref(),
+            bucket_key_override,
             sse_customer_algorithm: request.sse_customer_algorithm,
             sse_customer_key: request.sse_customer_key,
             sse_customer_key_md5: request.sse_customer_key_md5,
@@ -261,15 +290,18 @@ pub async fn sse_prepare_encryption(
     )
     .await?;
 
-    let (server_side_encryption, kms_key_id) = match scheme {
+    let (server_side_encryption, kms_key_id, bucket_key_enabled) = match scheme {
         None => return Ok(None),
         Some(WriteScheme::SseC { algorithm, key, key_md5 }) => {
             return apply_ssec_prepare_encryption_material(request.bucket, request.key, algorithm, Some(key), key_md5)
                 .await
                 .map(Some);
         }
-        Some(WriteScheme::SseS3) => (String::from(AMZ_ENCRYPTION_AES), None),
-        Some(WriteScheme::SseKms { key_id }) => (String::from(AMZ_ENCRYPTION_KMS), key_id),
+        Some(WriteScheme::SseS3) => (String::from(AMZ_ENCRYPTION_AES), None, false),
+        Some(WriteScheme::SseKms {
+            key_id,
+            bucket_key_enabled,
+        }) => (String::from(AMZ_ENCRYPTION_KMS), key_id, bucket_key_enabled),
     };
 
     // A session records no plaintext size: the parts decide it.
@@ -280,6 +312,7 @@ pub async fn sse_prepare_encryption(
             key: request.key,
             server_side_encryption,
             kms_key_id,
+            bucket_key_enabled,
             ssekms_context: request.ssekms_context,
             content_size: 0,
             principal: request.principal,
@@ -355,6 +388,7 @@ pub(crate) struct ManagedEncryptionRequest<'a> {
     pub(crate) key: &'a str,
     pub(crate) server_side_encryption: String,
     pub(crate) kms_key_id: Option<String>,
+    pub(crate) bucket_key_enabled: bool,
     pub(crate) ssekms_context: Option<HashMap<String, String>>,
     pub(crate) content_size: i64,
     pub(crate) principal: Option<&'a SseKmsPrincipal>,
@@ -399,6 +433,7 @@ pub(crate) async fn apply_managed_encryption_material_inner(
         key,
         server_side_encryption,
         kms_key_id,
+        bucket_key_enabled: bucket_key_requested,
         ssekms_context,
         content_size,
         principal,
@@ -432,50 +467,72 @@ pub(crate) async fn apply_managed_encryption_material_inner(
         }
     }
 
-    let object_context = build_object_encryption_context(bucket, key, ssekms_context.clone());
-    let (kms_key_id, (data_key, encrypted_data_key)) = match (service, kms_key_id) {
-        (Some(service), key_id @ Some(_)) => {
-            let key = service
-                .create_data_key(&key_id, &object_context)
-                .await
-                .map_err(kms_operation_error)?;
-            (key_id, key)
-        }
-        #[cfg(any(test, feature = "test-util"))]
-        (None, Some(key_id)) if encryption_type == SSEType::SseKms => {
-            // The existing injected provider can stand in for a KMS in tests.
-            let Some(provider) = host
-                .local_sse_dek_provider()
-                .ok()
-                .filter(|provider| !provider.wraps_dek_with_local_master_key())
-            else {
-                return Err(sse_kms_unavailable_error(host.kms_configured_but_unavailable().await));
-            };
-            let key = provider.generate_sse_dek(&object_context, &key_id).await?;
-            (Some(key_id), key)
-        }
-        (None, _) if encryption_type == SSEType::SseKms => {
-            return Err(sse_kms_unavailable_error(host.kms_configured_but_unavailable().await));
-        }
-        (service, key_id) => match host.local_sse_dek_provider() {
-            Ok(provider) => {
-                let key_id = key_id.unwrap_or_else(|| "default".to_owned());
+    let bucket_key_service = service.as_ref().filter(|service| {
+        bucket_key_requested
+            && encryption_type == SSEType::SseKms
+            && host.bucket_key_writes_enabled()
+            && service.supports_bucket_keys()
+    });
+    let (kms_key_id, (data_key, encrypted_data_key)) = if let Some(service) = bucket_key_service {
+        let key_id = kms_key_id
+            .as_deref()
+            .ok_or_else(|| SseError::internal("Missing KMS key for Bucket Key"))?;
+        let wrapped = wrap_object_dek(
+            service,
+            bucket,
+            key,
+            key_id,
+            principal.map(SseKmsPrincipal::account),
+            ssekms_context.as_ref(),
+        )
+        .await?;
+        (kms_key_id, wrapped)
+    } else {
+        let object_context = build_object_encryption_context(bucket, key, ssekms_context.clone());
+        match (service, kms_key_id) {
+            (Some(service), key_id @ Some(_)) => {
+                let key = service
+                    .create_data_key(&key_id, &object_context)
+                    .await
+                    .map_err(kms_operation_error)?;
+                (key_id, key)
+            }
+            #[cfg(any(test, feature = "test-util"))]
+            (None, Some(key_id)) if encryption_type == SSEType::SseKms => {
+                // The existing injected provider can stand in for a KMS in tests.
+                let Some(provider) = host
+                    .local_sse_dek_provider()
+                    .ok()
+                    .filter(|provider| !provider.wraps_dek_with_local_master_key())
+                else {
+                    return Err(sse_kms_unavailable_error(host.kms_configured_but_unavailable().await));
+                };
                 let key = provider.generate_sse_dek(&object_context, &key_id).await?;
                 (Some(key_id), key)
             }
-            Err(local_error) => {
-                // Older deployments may have provisioned this KMS key without setting a default.
-                let Some(service) = service.filter(|_| local_error.code == S3ErrorCode::InvalidRequest) else {
-                    return Err(local_error);
-                };
-                let legacy_key_id = Some("default".to_owned());
-                let key = match service.create_data_key(&legacy_key_id, &object_context).await {
-                    Err(rustfs_kms::KmsError::KeyNotFound { .. }) => return Err(local_error),
-                    result => result.map_err(kms_operation_error)?,
-                };
-                (legacy_key_id, key)
+            (None, _) if encryption_type == SSEType::SseKms => {
+                return Err(sse_kms_unavailable_error(host.kms_configured_but_unavailable().await));
             }
-        },
+            (service, key_id) => match host.local_sse_dek_provider() {
+                Ok(provider) => {
+                    let key_id = key_id.unwrap_or_else(|| "default".to_owned());
+                    let key = provider.generate_sse_dek(&object_context, &key_id).await?;
+                    (Some(key_id), key)
+                }
+                Err(local_error) => {
+                    // Older deployments may have provisioned this KMS key without setting a default.
+                    let Some(service) = service.filter(|_| local_error.code == S3ErrorCode::InvalidRequest) else {
+                        return Err(local_error);
+                    };
+                    let legacy_key_id = Some("default".to_owned());
+                    let key = match service.create_data_key(&legacy_key_id, &object_context).await {
+                        Err(rustfs_kms::KmsError::KeyNotFound { .. }) => return Err(local_error),
+                        result => result.map_err(kms_operation_error)?,
+                    };
+                    (legacy_key_id, key)
+                }
+            },
+        }
     };
 
     let algorithm = server_side_encryption.as_str().to_string();

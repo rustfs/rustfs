@@ -305,8 +305,7 @@ pub async fn sealed_etag_for_response(host: &dyn SseHost, request: DecryptionReq
 
     let host = operation_host(host, request.principal);
     let (stored, kms_key_id) = resolve_stored_managed_key(host, request.metadata).await?;
-    let bound = request.principal.is_some_and(|principal| principal.maintenance.is_some());
-    let (opened, _) = open_under_stored_data_key(host, request.bucket, request.key, &stored, &kms_key_id, bound)
+    let (opened, _) = open_under_stored_data_key(host, request.bucket, request.key, &stored, &kms_key_id, request.principal)
         .await
         .ok()?;
     open_sealed_etag(opened.key_kind, opened.key_bytes, &sealed)
@@ -412,8 +411,7 @@ async fn apply_managed_decryption_material_inner(
     // key beyond "not yours" — not whether it is disabled, pending deletion, or unreadable.
     authorize_sse_kms_key(host, principal, stored.sse_type, KmsAction::DecryptAction, &kms_key_id).await?;
 
-    let bound = principal.is_some_and(|principal| principal.maintenance.is_some());
-    let (opened, algorithm) = open_under_stored_data_key(host, bucket, key, &stored, &kms_key_id, bound).await?;
+    let (opened, algorithm) = open_under_stored_data_key(host, bucket, key, &stored, &kms_key_id, principal).await?;
 
     Ok(Some(DecryptionMaterial {
         sse_type: stored.sse_type,

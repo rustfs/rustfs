@@ -12546,6 +12546,7 @@ dependencies = [
  "hmac 0.13.0",
  "http",
  "md-5",
+ "proptest",
  "rand 0.10.4",
  "rustfs-config",
  "rustfs-kms",

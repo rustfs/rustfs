@@ -1017,6 +1017,7 @@ pub(super) struct PutObjectContentInput {
 pub(super) struct PutObjectSseInput {
     pub(super) server_side_encryption: Option<String>,
     pub(super) ssekms_key_id: Option<String>,
+    pub(super) bucket_key_enabled: Option<bool>,
     pub(super) sse_customer_algorithm: Option<String>,
     pub(super) sse_customer_key: Option<String>,
     pub(super) sse_customer_key_md5: Option<String>,
@@ -1498,6 +1499,7 @@ impl DefaultObjectUsecase {
             sse_customer_key,
             sse_customer_key_md5,
             ssekms_key_id,
+            bucket_key_enabled,
             content_md5,
             object_lock_legal_hold_status,
             object_lock_mode,
@@ -1599,6 +1601,7 @@ impl DefaultObjectUsecase {
             sse: PutObjectSseInput {
                 server_side_encryption,
                 ssekms_key_id,
+                bucket_key_enabled,
                 sse_customer_algorithm,
                 sse_customer_key,
                 sse_customer_key_md5,
@@ -1688,6 +1691,11 @@ impl DefaultObjectUsecase {
         // Echo XXHash3/64/128 / SHA-512 checksums that s3s PutObjectOutput has no typed
         // field for (#1256).
         inject_additional_checksum_headers(&mut output.headers, &committed.put_extra_checksum_headers);
+        if rustfs_sse::stored_bucket_key_enabled(&committed.obj_info.user_defined) == Some(true) {
+            output
+                .headers
+                .insert(rustfs_sse::BUCKET_KEY_HEADER, HeaderValue::from_static("true"));
+        }
         if let Some(block_size) = committed.obj_info.effective_ec_block_size()
             && let Ok(value) = HeaderValue::from_str(&block_size.to_string())
         {
@@ -1780,6 +1788,7 @@ impl DefaultObjectUsecase {
         let PutObjectSseInput {
             server_side_encryption,
             ssekms_key_id,
+            bucket_key_enabled,
             sse_customer_algorithm,
             sse_customer_key,
             sse_customer_key_md5,
@@ -2421,7 +2430,7 @@ impl DefaultObjectUsecase {
         let encryption_material = match &origin {
             PutObjectOrigin::Managed { context, .. } if context.encryption() == &ManagedEncryption::Unencrypted => None,
             _ if opts.preserve_ciphertext => None,
-            _ => match sse_encryption(encryption_request).await {
+            _ => match crate::storage::sse::sse_encryption_with_bucket_key(encryption_request, bucket_key_enabled).await {
                 Ok(material) => material,
                 Err(err) => return Err(fail_put_object(completion, err.into())),
             },
