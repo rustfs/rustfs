@@ -1847,6 +1847,163 @@ impl ECStore {
             return Ok(outcome);
         }
 
+        let all_sets: Vec<&Arc<SetDisks>> = self.pools.iter().flat_map(|sets| sets.disk_set.iter()).collect();
+        const LIST_MERGED_MAX_CONCURRENT_SETS: usize = 32;
+        let bounded_wave_cap = (opts.limit > 0 && (!list_path_folds_common_prefixes(&opts) || !opts.recursive))
+            .then(|| (opts.limit as usize).saturating_add(16));
+        if all_sets.len() > LIST_MERGED_MAX_CONCURRENT_SETS
+            && let Some(wave_entry_cap) = bounded_wave_cap
+        {
+            // Wide-cluster bounded-wave merge for finite-limit listings (BUG-NEW-17):
+            // Avoid opening 256 sets x 16 drives = 4,096 concurrent walk_dir streams
+            // simultaneously. Each wave caps its retained buffer at `opts.limit + 16`
+            // entries until the final k-way merge, bounding total retained entries to
+            // `ceil(all_sets.len() / 32) * (opts.limit + 16)` (e.g., <= 8 * 1,016 = 8,128
+            // entries at 256 sets and limit=1000).
+            let mut wave_buffers: Vec<Vec<MetaCacheEntry>> = Vec::new();
+            let mut wave_outcomes: Vec<Result<ListPathRawOutcome>> = Vec::new();
+            let mut all_errs: Vec<Option<StorageError>> = Vec::with_capacity(all_sets.len());
+            let mut any_limit_reached = false;
+
+            for chunk in all_sets.chunks(LIST_MERGED_MAX_CONCURRENT_SETS) {
+                if rx.is_cancelled() {
+                    break;
+                }
+                let wave_cancel = rx.child_token();
+                let mut futures = Vec::with_capacity(chunk.len());
+                let mut inputs = Vec::with_capacity(chunk.len());
+                let mut completions = Vec::with_capacity(chunk.len());
+                for set in chunk {
+                    let (send, recv) = list_merged_entry_channel();
+                    let (complete, completion) = oneshot::channel();
+                    inputs.push(recv);
+                    completions.push(Some(completion));
+                    let set_opts = opts.clone();
+                    let rx_clone = wave_cancel.clone();
+                    futures.push(async move {
+                        let result = if set_opts.authoritative {
+                            set.list_versions_authoritatively(rx_clone, set_opts, send).await
+                        } else {
+                            set.list_path(rx_clone, set_opts, send).await
+                        };
+                        let terminal = match &result {
+                            Err(StorageError::FileNotFound | StorageError::VolumeNotFound) => Ok(ListPathRawOutcome::default()),
+                            result => result.clone(),
+                        };
+                        let _ = complete.send(terminal);
+                        result
+                    });
+                }
+
+                let (wave_tx, mut wave_rx) = mpsc::channel::<MetaCacheEntry>(64);
+                let merge_cancel = wave_cancel.clone();
+                let merge_task = AbortOnDropHandle::new(tokio::spawn(
+                    async move {
+                        let result = merge_entry_channels_with_cuts(merge_cancel.clone(), inputs, completions, wave_tx, 1).await;
+                        if result.is_err() || result.as_ref().is_ok_and(|cut| cut.is_some()) {
+                            merge_cancel.cancel();
+                        }
+                        result
+                    }
+                    .instrument(tracing::Span::current()),
+                ));
+                let drain_cancel = wave_cancel.clone();
+                let drain_task = AbortOnDropHandle::new(tokio::spawn(async move {
+                    let mut collected = Vec::with_capacity(wave_entry_cap.min(1024));
+                    let mut capped = false;
+                    while let Some(entry) = wave_rx.recv().await {
+                        collected.push(entry);
+                        if collected.len() >= wave_entry_cap {
+                            capped = true;
+                            drain_cancel.cancel();
+                            break;
+                        }
+                    }
+                    (collected, capped)
+                }));
+
+                let results = join_all(futures).await;
+                let scan_cut = merge_task.await.map_err(Error::from)??;
+                let (collected, capped) = drain_task.await.map_err(Error::from)?;
+                let mut wave_limit_reached = scan_cut.is_some() || capped;
+                for result in results {
+                    match result {
+                        Ok(set_outcome) => {
+                            wave_limit_reached |= set_outcome.limit_reached;
+                            all_errs.push(None);
+                        }
+                        Err(StorageError::OperationCanceled) if capped => {
+                            all_errs.push(None);
+                        }
+                        Err(err) => all_errs.push(Some(err)),
+                    }
+                }
+                any_limit_reached |= wave_limit_reached;
+                let wave_cut = if capped {
+                    collected.last().map(|entry| entry.name.clone()).or(scan_cut)
+                } else {
+                    scan_cut
+                };
+                wave_buffers.push(collected);
+                wave_outcomes.push(Ok(ListPathRawOutcome {
+                    limit_reached: wave_limit_reached,
+                    scan_cut: wave_cut,
+                }));
+            }
+
+            let mut final_inputs = Vec::with_capacity(wave_buffers.len());
+            let mut final_completions = Vec::with_capacity(wave_buffers.len());
+            let mut feeder_handles = Vec::with_capacity(wave_buffers.len());
+            for (entries, wave_outcome) in wave_buffers.into_iter().zip(wave_outcomes) {
+                let (send, recv) = list_merged_entry_channel();
+                let (complete, completion) = oneshot::channel();
+                final_inputs.push(recv);
+                final_completions.push(Some(completion));
+                let rx_clone = rx.clone();
+                feeder_handles.push(AbortOnDropHandle::new(tokio::spawn(async move {
+                    for entry in entries {
+                        if rx_clone.is_cancelled() || send.send(entry).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = complete.send(wave_outcome);
+                })));
+            }
+
+            let final_cancel = rx.clone();
+            let final_merge_task = AbortOnDropHandle::new(tokio::spawn(
+                async move {
+                    let result =
+                        merge_entry_channels_with_cuts(final_cancel.clone(), final_inputs, final_completions, sender, 1).await;
+                    if result.is_err() || result.as_ref().is_ok_and(|cut| cut.is_some()) {
+                        final_cancel.cancel();
+                    }
+                    result
+                }
+                .instrument(tracing::Span::current()),
+            ));
+            let scan_cut = final_merge_task.await.map_err(Error::from)??;
+            for handle in feeder_handles {
+                let _ = handle.await;
+            }
+
+            let outcome = ListPathRawOutcome {
+                limit_reached: any_limit_reached || scan_cut.is_some(),
+                scan_cut,
+            };
+            if is_all_not_found(&all_errs) {
+                return Ok(outcome);
+            }
+            if let Some(err) = all_errs.iter().flatten().next() {
+                return Err(err.clone());
+            }
+            rustfs_io_metrics::record_stage_duration(
+                "store_list_objects_list_merged",
+                merge_started.elapsed().as_secs_f64() * 1000.0,
+            );
+            return Ok(outcome);
+        }
+
         let mut futures = Vec::new();
         let mut inputs = Vec::new();
         let mut completions = Vec::new();
@@ -1991,15 +2148,47 @@ impl ECStore {
         let all_sets: Vec<Arc<SetDisks>> = self.pools.iter().flat_map(|eset| eset.disk_set.iter().cloned()).collect();
         let walk_started = std::time::Instant::now();
 
-        // Preserve streaming backpressure across the entire merge. Buffering complete
-        // set waves makes unbounded metadata walks retain the whole directory.
+        // Migration can leave the same key in any set. Arbitrate all copies in
+        // one merge before emitting their version stack or accepting metadata.
+        let errs = self
+            .walk_merged_set_batch(rx, bucket, prefix, &opts, all_sets, output)
+            .await?;
+
+        rustfs_io_metrics::record_stage_duration(
+            "store_list_objects_walk_internal",
+            walk_started.elapsed().as_secs_f64() * 1000.0,
+        );
+
+        let result = walk_result_from_set_errors(&errs);
+        if let Err(err) = &result {
+            error!(
+                bucket = %bucket,
+                prefix = %prefix,
+                error = ?err,
+                set_errors = ?errs,
+                "walk_internal list_path_raw tasks failed"
+            );
+        }
+
+        result
+    }
+
+    async fn walk_merged_set_batch(
+        &self,
+        rx: CancellationToken,
+        bucket: &str,
+        prefix: &str,
+        opts: &WalkOptions,
+        batch_sets: Vec<Arc<SetDisks>>,
+        output: ListingMergeOutput,
+    ) -> Result<Vec<Option<Error>>> {
         // Gather online disks with bounded concurrency across sets instead of
         // probing all sets serially one by one.
         type SetOnlineDisksEntry = (usize, Arc<SetDisks>, Vec<DiskStore>, Vec<DiskInfo>);
         let mut disk_infos_by_set: Vec<SetOnlineDisksEntry> =
-            if all_sets.len() > 16 && matches!(output, ListingMergeOutput::Entries(_)) {
+            if batch_sets.len() > 16 && matches!(output, ListingMergeOutput::Entries(_)) {
                 use futures::StreamExt as _;
-                futures::stream::iter(all_sets.into_iter().enumerate().map(|(idx, set)| async move {
+                futures::stream::iter(batch_sets.into_iter().enumerate().map(|(idx, set)| async move {
                     let (disks, infos, _) = set.get_online_disks_with_healing_and_info(true).await;
                     (idx, set, disks, infos)
                 }))
@@ -2007,14 +2196,14 @@ impl ECStore {
                 .collect()
                 .await
             } else {
-                let mut gathered = Vec::with_capacity(all_sets.len());
-                for (idx, set) in all_sets.into_iter().enumerate() {
+                let mut gathered = Vec::with_capacity(batch_sets.len());
+                for (idx, set) in batch_sets.into_iter().enumerate() {
                     let online_disks = set.get_online_disks_with_healing_and_info(true);
                     let (disks, infos, _) = match &output {
                         ListingMergeOutput::Entries(_) => online_disks.await,
                         ListingMergeOutput::TierRecovery { sender, .. } => tokio::select! {
-                            _ = rx.cancelled() => return Ok(()),
-                            _ = sender.closed() => return Ok(()),
+                            _ = rx.cancelled() => return Ok(Vec::new()),
+                            _ = sender.closed() => return Ok(Vec::new()),
                             disks = online_disks => disks,
                         },
                     };
@@ -2148,30 +2337,14 @@ impl ECStore {
 
         let walk_results = join_all(futures).await;
         merge_task.await.map_err(Error::from)??;
-        let mut errs = Vec::new();
+        let mut errs = Vec::with_capacity(walk_results.len());
         for walk_result in walk_results {
             match walk_result {
                 Ok(_) => errs.push(None),
                 Err(err) => errs.push(Some(err.into())),
             }
         }
-        rustfs_io_metrics::record_stage_duration(
-            "store_list_objects_walk_internal",
-            walk_started.elapsed().as_secs_f64() * 1000.0,
-        );
-
-        let result = walk_result_from_set_errors(&errs);
-        if let Err(err) = &result {
-            error!(
-                bucket = %bucket,
-                prefix = %prefix,
-                error = ?err,
-                set_errors = ?errs,
-                "walk_internal list_path_raw tasks failed"
-            );
-        }
-
-        result
+        Ok(errs)
     }
 
     async fn walk_authoritatively(
@@ -3851,6 +4024,166 @@ mod test {
                 .name,
             "object-00"
         );
+    }
+
+    #[tokio::test]
+    async fn wide_metadata_walk_streams_across_all_sets() {
+        let (_dirs, native) = single_set_store(4).await;
+        let ctx = native.ctx.clone();
+        let wide = Arc::new(ECStore {
+            id: Uuid::new_v4(),
+            disk_map: HashMap::new(),
+            pools: vec![native.pools[0].clone(); 35],
+            peer_sys: crate::cluster::rpc::S3PeerSys::new_with_instance_ctx(
+                &crate::layout::endpoints::EndpointServerPools::default(),
+                ctx.clone(),
+            ),
+            pool_meta: tokio::sync::RwLock::new(crate::core::pools::PoolMeta::default()),
+            rebalance_meta: tokio::sync::RwLock::new(None),
+            decommission_cancelers: tokio::sync::RwLock::new(Vec::new()),
+            start_gate: tokio::sync::Mutex::new(()),
+            pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
+            ctx,
+            bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
+        });
+        let mut inputs = std::collections::VecDeque::new();
+        for index in 0..35 {
+            let (tx, rx) = list_merged_entry_channel();
+            tx.send(test_meta_entry(&format!("object-{index:02}")))
+                .await
+                .expect("seed stream entry");
+            drop(tx);
+            inputs.push_back(rx);
+        }
+        let cancel = CancellationToken::new();
+        let (sender, mut output) = mpsc::channel(1);
+        let walk = tokio::spawn(super::WALK_TEST_INPUTS.scope(
+            std::cell::RefCell::new(inputs),
+            wide.walk_merged_entries(
+                cancel,
+                RUSTFS_META_BUCKET,
+                "config/iam/",
+                super::WalkOptions::default(),
+                super::ListingMergeOutput::Entries(sender),
+            ),
+        ));
+        let mut received = Vec::new();
+        while let Some(entry) = timeout(Duration::from_secs(5), output.recv())
+            .await
+            .expect("wide walk entry must stream promptly")
+        {
+            received.push(entry.name);
+        }
+        timeout(Duration::from_secs(5), walk)
+            .await
+            .expect("wide walk completes")
+            .expect("walk task")
+            .expect("wide walk ok");
+        assert_eq!(received.len(), 35);
+        assert_eq!(received.first().map(String::as_str), Some("object-00"));
+        assert_eq!(received.last().map(String::as_str), Some("object-34"));
+    }
+
+    async fn run_wide_metadata_walk(entries: Vec<(usize, MetaCacheEntry)>) -> (Result<()>, Vec<MetaCacheEntry>) {
+        let (_dirs, native) = single_set_store(4).await;
+        let ctx = native.ctx.clone();
+        let wide = Arc::new(ECStore {
+            id: Uuid::new_v4(),
+            disk_map: HashMap::new(),
+            pools: vec![native.pools[0].clone(); 33],
+            peer_sys: crate::cluster::rpc::S3PeerSys::new_with_instance_ctx(
+                &crate::layout::endpoints::EndpointServerPools::default(),
+                ctx.clone(),
+            ),
+            pool_meta: tokio::sync::RwLock::new(crate::core::pools::PoolMeta::default()),
+            rebalance_meta: tokio::sync::RwLock::new(None),
+            decommission_cancelers: tokio::sync::RwLock::new(Vec::new()),
+            start_gate: tokio::sync::Mutex::new(()),
+            pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
+            ctx,
+            bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
+        });
+        let mut entries_by_set: HashMap<_, _> = entries.into_iter().collect();
+        let mut inputs = std::collections::VecDeque::new();
+        for index in 0..33 {
+            let (sender, receiver) = list_merged_entry_channel();
+            if let Some(entry) = entries_by_set.remove(&index) {
+                sender.send(entry).await.expect("seed set stream");
+            }
+            drop(sender);
+            inputs.push_back(receiver);
+        }
+        assert!(entries_by_set.is_empty(), "fixture set indices must be in range");
+        let (sender, mut output) = mpsc::channel(1);
+        let walk = tokio::spawn(super::WALK_TEST_INPUTS.scope(
+            std::cell::RefCell::new(inputs),
+            wide.walk_merged_entries(
+                CancellationToken::new(),
+                RUSTFS_META_BUCKET,
+                "",
+                super::WalkOptions::default(),
+                super::ListingMergeOutput::Entries(sender),
+            ),
+        ));
+        let mut received = Vec::new();
+        while let Some(entry) = timeout(Duration::from_secs(5), output.recv())
+            .await
+            .expect("wide walk must make progress")
+        {
+            received.push(entry);
+        }
+        let result = timeout(Duration::from_secs(5), walk)
+            .await
+            .expect("wide walk must finish")
+            .expect("wide walk task must not panic");
+        (result, received)
+    }
+
+    #[tokio::test]
+    async fn wide_metadata_walk_merges_version_stacks_across_set_32_boundary() {
+        let time = time::OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("valid timestamp");
+        let marker = test_delete_marker_meta_entry("key", time + time::Duration::seconds(1));
+        let object = test_object_meta_entry_with_erasure_versions("key", &[(time, "historical", 4, 2)]);
+        for (first, last) in [(marker.clone(), object.clone()), (object, marker)] {
+            let (result, mut received) = run_wide_metadata_walk(vec![(0, first), (1, test_meta_entry("z")), (32, last)]).await;
+            result.expect("versions in different sets must merge");
+            assert_eq!(
+                received.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
+                ["key", "z"],
+                "wide walks must globally order and deduplicate keys"
+            );
+            let merged = received.first_mut().expect("merged key");
+            assert!(merged.is_latest_delete_marker(), "a newer marker must stay current across all sets");
+            let versions = merged.file_info_versions("bucket").expect("decode merged version stack");
+            assert_eq!(versions.versions.len(), 2, "retain both the marker and historical object");
+            assert!(versions.versions[0].deleted && versions.versions[0].is_latest);
+            assert!(!versions.versions[1].deleted && !versions.versions[1].is_latest);
+            assert_eq!(versions.versions[1].version_id, Some(Uuid::from_u128(1)));
+        }
+    }
+
+    #[tokio::test]
+    async fn wide_metadata_walk_rejects_conflicting_version_across_set_32_boundary() {
+        let time = time::OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("valid timestamp");
+        let original = test_object_meta_entry_with_erasure_versions("key", &[(time, "original", 4, 2)]);
+        let conflicting = rewrite_test_version(original.clone(), |version| {
+            version
+                .object
+                .as_mut()
+                .expect("object version")
+                .meta_user
+                .insert("etag".to_owned(), "changed".to_owned());
+        });
+        for (first, last) in [(original.clone(), conflicting.clone()), (conflicting, original)] {
+            let (result, received) = run_wide_metadata_walk(vec![(0, first), (32, last)]).await;
+            assert_eq!(
+                result.expect_err("same-version conflicts across all sets must fail closed"),
+                StorageError::FileCorrupt
+            );
+            assert!(received.is_empty(), "conflicting metadata must not be emitted before validation");
+        }
     }
 
     #[tokio::test]

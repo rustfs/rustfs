@@ -18135,6 +18135,7 @@ impl ECStore {
         use data_movement::scanner_backlog::{
             SCANNER_PAUSE_BACKLOG_PATH, ScannerPauseBacklogRetirementPhase, persist_native_scanner_pause_backlog_replica,
             plan_scanner_pause_backlog_retirement, read_scanner_pause_backlog_retirement_replicas,
+            scanner_pause_backlog_retirement_needs_full_membership,
         };
 
         if expected.versions.is_empty() && expected.free_versions.is_empty() {
@@ -18185,29 +18186,36 @@ impl ECStore {
         if snapshot.scanner_pause_backlog_pool_writable(idx) {
             return Err(Error::other("scanner pause backlog source still belongs to writable membership"));
         }
-        let sets: Vec<_> = self
-            .pools
-            .iter()
-            .enumerate()
-            // Queued pools can still carry members of the last native commit.
-            // Read their proof without admitting them as handoff destinations.
-            .filter(|(pool_index, _)| {
-                *pool_index == idx
-                    || snapshot
-                        .pools
-                        .get(*pool_index)
-                        .is_some_and(|pool| !pool.decommission.as_ref().is_some_and(|info| info.complete))
-            })
-            .flat_map(|(pool_index, pool)| {
-                let writable = snapshot.scanner_pause_backlog_pool_writable(pool_index);
-                let mut selected = ECStore::select_scanner_pause_backlog_pool_sets(&pool.disk_set);
-                if pool_index == idx && !selected.iter().any(|candidate| candidate.set_index == set.set_index) {
-                    selected.push(Arc::clone(&set));
-                }
-                selected.into_iter().map(move |set| (set, writable))
-            })
-            .collect();
+        let collect_sets = |select: fn(&[Arc<SetDisks>]) -> Vec<Arc<SetDisks>>| -> Vec<(Arc<SetDisks>, bool)> {
+            self.pools
+                .iter()
+                .enumerate()
+                // Queued pools can still carry members of the last native commit.
+                // Read their proof without admitting them as handoff destinations.
+                .filter(|(pool_index, _)| {
+                    *pool_index == idx
+                        || snapshot
+                            .pools
+                            .get(*pool_index)
+                            .is_some_and(|pool| !pool.decommission.as_ref().is_some_and(|info| info.complete))
+                })
+                .flat_map(|(pool_index, pool)| {
+                    let writable = snapshot.scanner_pause_backlog_pool_writable(pool_index);
+                    let mut selected = select(&pool.disk_set);
+                    if pool_index == idx && !selected.iter().any(|candidate| candidate.set_index == set.set_index) {
+                        selected.push(Arc::clone(&set));
+                    }
+                    selected.into_iter().map(move |set| (set, writable))
+                })
+                .collect()
+        };
+        let all_sets = collect_sets(ECStore::select_scanner_pause_backlog_pool_sets);
+        let mut sets = collect_sets(ECStore::select_scanner_pause_backlog_cohort_sets);
         let mut replicas = read_scanner_pause_backlog_retirement_replicas(idx, set.set_index, sets.clone()).await?;
+        if sets.len() < all_sets.len() && scanner_pause_backlog_retirement_needs_full_membership(&replicas) {
+            sets = all_sets;
+            replicas = read_scanner_pause_backlog_retirement_replicas(idx, set.set_index, sets.clone()).await?;
+        }
         if let Some(plan) =
             plan_scanner_pause_backlog_retirement(idx, &replicas, ScannerPauseBacklogRetirementPhase::InitialRead)?
         {

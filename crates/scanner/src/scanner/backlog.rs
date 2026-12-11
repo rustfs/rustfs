@@ -1941,16 +1941,21 @@ where
     // here would create equal-size or competing source/target commit proofs
     // that block decommission retirement (`HandoffConflict`). Defer writer
     // bootstrap until decommission hands off and retires the source replica.
-    let writable_ids = loaded.replicas.iter().map(|replica| replica.id).collect::<BTreeSet<_>>();
+    let writable_pools = loaded
+        .replicas
+        .iter()
+        .map(|replica| replica.id.pool_index)
+        .collect::<BTreeSet<_>>();
     let mut retiring_sets = Vec::new();
     for set in storeapi.all_set_disks() {
         let id = ScannerPauseBacklogReplicaId::from_set(&set).map_err(|err| err.to_string())?;
-        if !writable_ids.contains(&id) {
+        if !writable_pools.contains(&id.pool_index) {
             retiring_sets.push(set);
         }
     }
     if !retiring_sets.is_empty() {
-        let retiring_replicas = stream::iter(retiring_sets.into_iter().map(read_scanner_pause_backlog_replica))
+        let retiring_cohort = select_scanner_pause_backlog_cohort_from_sets(&retiring_sets);
+        let retiring_replicas = stream::iter(retiring_cohort.into_iter().map(read_scanner_pause_backlog_replica))
             .buffer_unordered(16)
             .collect::<Vec<_>>()
             .await;
@@ -1966,15 +1971,76 @@ where
     Ok(())
 }
 
+fn select_scanner_pause_backlog_cohort_from_sets(sets: &[Arc<SetDisks>]) -> Vec<Arc<SetDisks>> {
+    let mut by_pool: std::collections::BTreeMap<usize, Vec<Arc<SetDisks>>> = std::collections::BTreeMap::new();
+    for set in sets {
+        by_pool.entry(set.pool_index).or_default().push(Arc::clone(set));
+    }
+    let mut selected = Vec::new();
+    for (_, mut pool_sets) in by_pool {
+        pool_sets.sort_by_key(|set| set.set_index);
+        if pool_sets.len() <= ECStore::SCANNER_PAUSE_BACKLOG_COHORT_POOL_THRESHOLD {
+            selected.extend(pool_sets);
+        } else {
+            let mid = pool_sets.len() / 2;
+            let last = pool_sets.len() - 1;
+            selected.push(Arc::clone(&pool_sets[0]));
+            selected.push(Arc::clone(&pool_sets[mid]));
+            selected.push(Arc::clone(&pool_sets[last]));
+        }
+    }
+    selected
+}
+
+fn cohort_replica_requires_full_membership(replica: &ScannerPauseBacklogReplica, cohort: &[ScannerPauseBacklogReplica]) -> bool {
+    match &replica.state {
+        ScannerPauseBacklogReplicaState::Valid(record) => match &record.committed {
+            Some(committed) => committed.replicas.iter().any(|member| {
+                !cohort.iter().any(|candidate| {
+                    member.set_id.is_some_and(|id| candidate.id.set_id == Some(id))
+                        || (member.set_id.is_none()
+                            && candidate.id.pool_index == member.pool_index
+                            && candidate.id.set_index == member.set_index)
+                })
+            }),
+            // Legacy stable-only record without a commit membership proof: consult all
+            // writable sets so stable consensus cannot drop legacy members.
+            None => record.stable.is_some(),
+        },
+        // If a cohort member could not be read cleanly, read full membership so we
+        // never miss a legacy commit proof stored on other sets.
+        ScannerPauseBacklogReplicaState::Unavailable(_) | ScannerPauseBacklogReplicaState::Invalid(_) => true,
+        ScannerPauseBacklogReplicaState::Missing | ScannerPauseBacklogReplicaState::FutureSchema(_) => false,
+    }
+}
+
 async fn read_scanner_pause_backlog_replicas<S>(storeapi: Arc<S>) -> Vec<ScannerPauseBacklogReplica>
 where
     S: ScannerStorage,
 {
-    let writable = storeapi.scanner_pause_backlog_writable_set_disks().await;
-    stream::iter(writable.into_iter().map(read_scanner_pause_backlog_replica))
+    let all_writable = storeapi.scanner_pause_backlog_writable_set_disks().await;
+    let cohort = select_scanner_pause_backlog_cohort_from_sets(&all_writable);
+    let mut replicas = stream::iter(cohort.iter().cloned().map(read_scanner_pause_backlog_replica))
         .buffer_unordered(16)
         .collect::<Vec<_>>()
-        .await
+        .await;
+    if cohort.len() < all_writable.len()
+        && replicas
+            .iter()
+            .any(|replica| cohort_replica_requires_full_membership(replica, &replicas))
+    {
+        let cohort_keys: BTreeSet<(usize, usize)> = cohort.iter().map(|set| (set.pool_index, set.set_index)).collect();
+        let remaining = all_writable
+            .into_iter()
+            .filter(|set| !cohort_keys.contains(&(set.pool_index, set.set_index)));
+        let extra = stream::iter(remaining.map(read_scanner_pause_backlog_replica))
+            .buffer_unordered(16)
+            .collect::<Vec<_>>()
+            .await;
+        replicas.extend(extra);
+        replicas.sort_by_key(|replica| (replica.id.pool_index, replica.id.set_index));
+    }
+    replicas
 }
 
 async fn write_scanner_pause_backlog_record<S>(
@@ -2001,19 +2067,29 @@ where
 {
     let data = encode_scanner_pause_backlog_record(&record)?;
 
-    let writable = storeapi.scanner_pause_backlog_writable_set_disks().await;
-    if writable.is_empty() {
+    let all_writable = storeapi.scanner_pause_backlog_writable_set_disks().await;
+    if all_writable.is_empty() {
         return Err("scanner pause backlog has no surviving writable set".to_string());
     }
     let loaded_ids = loaded.replicas.iter().map(|replica| replica.id).collect::<BTreeSet<_>>();
-    let writable_ids = writable
+    let cohort = select_scanner_pause_backlog_cohort_from_sets(&all_writable);
+    let cohort_ids = cohort
         .iter()
         .map(|set| ScannerPauseBacklogReplicaId::from_set(set))
         .collect::<Result<BTreeSet<_>, _>>()
         .map_err(|error| error.to_string())?;
-    if writable_ids != loaded_ids {
+    let all_writable_ids = all_writable
+        .iter()
+        .map(|set| ScannerPauseBacklogReplicaId::from_set(set))
+        .collect::<Result<BTreeSet<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let (writable, writable_ids) = if loaded_ids == cohort_ids {
+        (cohort, cohort_ids)
+    } else if loaded_ids == all_writable_ids {
+        (all_writable, all_writable_ids)
+    } else {
         return Err("scanner pause backlog replica topology changed during commit".to_string());
-    }
+    };
 
     let revisions = loaded
         .replicas
@@ -2742,6 +2818,62 @@ mod tests {
                 .await
                 .expect("stabilize every legacy member");
             assert_eq!(stabilized.ledger, committed);
+            assert!(stabilized.all_current_replicas_stable());
+            shutdown_native_retirement_store(store).await;
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn native_ultrawide_pool_uses_bounded_three_set_cohort_on_fresh_bootstrap() {
+        run_native_retirement_test(async || {
+            let (_root, store) = native_pause_backlog_store(1, 36).await;
+            let now = unix_now();
+            let controller = ScannerPauseBacklogController::claim(Arc::clone(&store), now)
+                .await
+                .expect("bootstrap ultra-wide 36-set pool with bounded 3-set cohort");
+            assert_eq!(controller.loaded.replica_count, 3);
+            let set_indices: Vec<usize> = controller.loaded.replicas.iter().map(|r| r.id.set_index).collect();
+            assert_eq!(set_indices, vec![0, 18, 35]);
+            assert!(controller.loaded.all_current_replicas_stable());
+            let reloaded = load_scanner_pause_backlog(Arc::clone(&store))
+                .await
+                .expect("reload bounded 3-set cohort");
+            assert_eq!(reloaded.replica_count, 3);
+            assert_eq!(reloaded.ledger, controller.loaded.ledger);
+            drop(controller);
+            shutdown_native_retirement_store(store).await;
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn native_ultrawide_pool_upgrade_recovers_full_membership_commit_before_stabilization() {
+        run_native_retirement_test(async || {
+            let (_root, store) = native_pause_backlog_store(1, 36).await;
+            let now = unix_now();
+            let stable = durable_ledger(now);
+            let committed = claim_scanner_pause_backlog_writer(&stable, now + 1).expect("next durable generation");
+            let members = native_replica_ids(&store);
+            assert_eq!(members.len(), 36);
+            let record = replica_record_for_members(&stable, &committed, &members);
+            for member in &members {
+                replace_native_pause_backlog_replica(&store, *member, record.clone()).await;
+            }
+
+            // Even when a pool exceeds the 32-set cohort threshold, probing the 3-set
+            // cohort discovers the legacy 36-member commit proof and reads every member.
+            let recovered = load_scanner_pause_backlog(Arc::clone(&store))
+                .await
+                .expect("recover legacy 36-set commit proof");
+            assert_eq!(recovered.ledger, committed);
+            assert_eq!(recovered.replica_count, 36);
+            assert_eq!(recovered.persistence_state, "committed_pending_stabilization");
+            let stabilized = stabilize_scanner_pause_backlog(Arc::clone(&store), &recovered)
+                .await
+                .expect("stabilize every legacy member");
+            assert_eq!(stabilized.ledger, committed);
+            assert_eq!(stabilized.replica_count, 36);
             assert!(stabilized.all_current_replicas_stable());
             shutdown_native_retirement_store(store).await;
         });

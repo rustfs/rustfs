@@ -79,20 +79,40 @@ fn spawn_site_replication_reconcile_task_for_endpoints_with_hooks(
     retry_drainer: &'static OnceLock<ReconcileHook>,
 ) {
     let total_drives: usize = endpoint_pools.as_ref().iter().map(|p| p.endpoints.as_ref().len()).sum();
+    let is_pool0_leader = endpoint_pools
+        .as_ref()
+        .first()
+        .is_some_and(|p| p.endpoints.as_ref().first().is_some_and(|e| e.is_local));
     // Every survivor retains recovery workers; the mutation paths already serialize
     // their durable updates. A configured first endpoint is not a failover election.
+    // On wide clusters (>=256 drives), keep startup delay <=120s for fast failover
+    // while spacing non-first steady-state retry-drain ticks to avoid 256-node
+    // 30s lock/state polling storms.
     let startup_delay = if total_drives >= 256 {
         Some(Duration::from_secs(60 + rand::random::<u64>() % 60))
     } else {
         None
     };
-    spawn_site_replication_reconcile_task_with_schedule(ctx, startup_delay.is_none(), startup_delay, reconciler, retry_drainer);
+    let retry_drain_interval = if total_drives >= 256 && !is_pool0_leader {
+        Duration::from_secs(120)
+    } else {
+        RETRY_DRAIN_INTERVAL
+    };
+    spawn_site_replication_reconcile_task_with_schedule(
+        ctx,
+        startup_delay.is_none(),
+        startup_delay,
+        retry_drain_interval,
+        reconciler,
+        retry_drainer,
+    );
 }
 
 fn spawn_site_replication_reconcile_task_with_schedule(
     ctx: CancellationToken,
     run_immediately: bool,
     startup_delay: Option<Duration>,
+    retry_drain_interval: Duration,
     reconciler: &'static OnceLock<ReconcileHook>,
     retry_drainer: &'static OnceLock<ReconcileHook>,
 ) {
@@ -116,7 +136,7 @@ fn spawn_site_replication_reconcile_task_with_schedule(
         warn!("site replication retry drainer is not registered; periodic retry drain disabled");
         return;
     }
-    spawn_reconcile_loop(ctx, RETRY_DRAIN_INTERVAL, retry_drainer, startup_delay.unwrap_or(RETRY_DRAIN_INTERVAL));
+    spawn_reconcile_loop(ctx, retry_drain_interval, retry_drainer, startup_delay.unwrap_or(retry_drain_interval));
 }
 
 fn spawn_reconcile_loop(
