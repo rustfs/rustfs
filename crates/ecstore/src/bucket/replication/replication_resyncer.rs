@@ -45,8 +45,8 @@ use super::replication_resync_boundary::ResyncStatusType;
 #[cfg(test)]
 use super::replication_resync_boundary::should_count_head_proxy_failure;
 use super::replication_resync_boundary::{
-    BucketReplicationResyncStatus, DeleteRetryTarget, ResyncOpts, TargetReplicationResyncStatus, decode_resync_file,
-    encode_resync_file, is_version_id_mismatch, resync_state_accepts_update, resync_status_duration,
+    BucketReplicationResyncStatus, DeleteRetryTarget, RESYNC_SCAN_INCOMPLETE_ERROR, ResyncOpts, TargetReplicationResyncStatus,
+    decode_resync_file, encode_resync_file, is_version_id_mismatch, resync_state_accepts_update, resync_status_duration,
     sanitize_resync_error_detail, should_auto_resume_resync,
 };
 #[cfg(test)]
@@ -100,6 +100,7 @@ use rustfs_utils::{DEFAULT_SIP_HASH_KEY, get_env_usize, sip_hash};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::pin::Pin;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::task::{Context, Poll};
@@ -1404,6 +1405,13 @@ impl ReplicationResyncer {
     where
         S: ReplicationObjectIO,
     {
+        self.update_status(ResyncStatusUpdate::Explicit(status), opts, obj_layer)
+    }
+
+    fn update_status<S>(&self, update: ResyncStatusUpdate, opts: ResyncOpts, obj_layer: Arc<S>) -> BoxFuture<'_, Result<()>>
+    where
+        S: ReplicationObjectIO,
+    {
         Box::pin(async move {
             let (updated_target, status_duration) = {
                 let mut status_map = self.status_map.write().await;
@@ -1444,6 +1452,12 @@ impl ReplicationResyncer {
                     return Ok(());
                 }
 
+                let status = match update {
+                    ResyncStatusUpdate::Explicit(status) => status,
+                    ResyncStatusUpdate::ScanIncomplete => ResyncStatusType::ResyncFailed,
+                    ResyncStatusUpdate::ScanComplete if state.failed_count > 0 => ResyncStatusType::ResyncFailed,
+                    ResyncStatusUpdate::ScanComplete => ResyncStatusType::ResyncCompleted,
+                };
                 if state.resync_status == ResyncStatusType::ResyncCanceled && status != ResyncStatusType::ResyncCanceled {
                     debug!(
                         event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
@@ -1471,6 +1485,10 @@ impl ReplicationResyncer {
                     state.start_time = Some(now);
                 }
                 state.resync_status = status;
+                if matches!(update, ResyncStatusUpdate::ScanIncomplete) {
+                    // A partial scan can already have object failures. Scan coverage takes precedence.
+                    state.error = Some(RESYNC_SCAN_INCOMPLETE_ERROR.to_owned());
+                }
                 state.last_update = Some(now);
                 let status_duration = resync_status_duration(status, state.start_time, now);
 
@@ -1482,6 +1500,7 @@ impl ReplicationResyncer {
             // Persist through the CAS so a stale cached map can never clobber
             // states other nodes finalized for other targets; re-run the staleness
             // and canceled-is-terminal guards against the freshest persisted entry.
+            let status = updated_target.resync_status;
             let updated_last_update = updated_target.last_update;
             let (final_map, saved) = update_resync_status_cas(&opts.bucket, obj_layer, |persisted| {
                 if let Some(current) = persisted.targets_map.get(&opts.arn) {
@@ -1593,7 +1612,13 @@ impl ReplicationResyncer {
             state.failed_count += status.failed_count;
             state.failed_size += status.failed_size;
             if state.error.is_none() && status.failed_count > 0 {
-                state.error = status.error.as_deref().and_then(sanitize_resync_error_detail);
+                state.error = status.error.as_deref().and_then(sanitize_resync_error_detail).map(|detail| {
+                    if detail == RESYNC_SCAN_INCOMPLETE_ERROR {
+                        "target request failed".to_owned()
+                    } else {
+                        detail
+                    }
+                });
             }
             state.last_update = Some(now);
             bucket_status.last_update = Some(now);
@@ -1623,17 +1648,6 @@ impl ReplicationResyncer {
             state.object.clear();
             state.error = None;
             true
-        })
-    }
-
-    fn target_has_resync_failures<'a>(&'a self, opts: &'a ResyncOpts) -> BoxFuture<'a, bool> {
-        Box::pin(async move {
-            self.status_map
-                .read()
-                .await
-                .get(&opts.bucket)
-                .and_then(|status| status.targets_map.get(&opts.arn))
-                .is_some_and(|status| status.failed_count > 0)
         })
     }
 
@@ -1711,12 +1725,12 @@ impl ReplicationResyncer {
 
     fn resync_bucket_mark_status<S: ReplicationObjectIO>(
         &self,
-        status: ResyncStatusType,
+        update: ResyncStatusUpdate,
         opts: ResyncOpts,
         storage: Arc<S>,
     ) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            if let Err(err) = self.mark_status(status, opts.clone(), storage.clone()).await {
+            if let Err(err) = self.update_status(update, opts.clone(), storage).await {
                 error!(
                     event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
                     component = LOG_COMPONENT_ECSTORE,
@@ -1799,8 +1813,12 @@ impl ReplicationResyncer {
                         error = %err,
                         "Failed to look up replication config during resync"
                     );
-                    self.resync_bucket_mark_status(ResyncStatusType::ResyncFailed, opts.clone(), storage.clone())
-                        .await;
+                    self.resync_bucket_mark_status(
+                        ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncFailed),
+                        opts.clone(),
+                        storage.clone(),
+                    )
+                    .await;
                     return None;
                 }
             };
@@ -1817,8 +1835,12 @@ impl ReplicationResyncer {
                         reason = "target_list_failed",
                         "Failed to list bucket targets during resync"
                     );
-                    self.resync_bucket_mark_status(ResyncStatusType::ResyncFailed, opts.clone(), storage.clone())
-                        .await;
+                    self.resync_bucket_mark_status(
+                        ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncFailed),
+                        opts.clone(),
+                        storage.clone(),
+                    )
+                    .await;
                     return None;
                 }
             };
@@ -1835,8 +1857,12 @@ impl ReplicationResyncer {
                     reason = "replication_config_invalid",
                     "Replication resync config is invalid"
                 );
-                self.resync_bucket_mark_status(ResyncStatusType::ResyncFailed, opts.clone(), storage.clone())
-                    .await;
+                self.resync_bucket_mark_status(
+                    ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncFailed),
+                    opts.clone(),
+                    storage.clone(),
+                )
+                .await;
                 return None;
             }
 
@@ -1860,8 +1886,12 @@ impl ReplicationResyncer {
                     reason = "target_arn_missing_from_replication_config",
                     "Replication resync target ARN missing from replication config"
                 );
-                self.resync_bucket_mark_status(ResyncStatusType::ResyncFailed, opts.clone(), storage.clone())
-                    .await;
+                self.resync_bucket_mark_status(
+                    ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncFailed),
+                    opts.clone(),
+                    storage.clone(),
+                )
+                .await;
                 return None;
             }
 
@@ -1875,8 +1905,12 @@ impl ReplicationResyncer {
                     reason = "target_client_missing",
                     "Replication resync target client missing from bucket targets"
                 );
-                self.resync_bucket_mark_status(ResyncStatusType::ResyncFailed, opts.clone(), storage.clone())
-                    .await;
+                self.resync_bucket_mark_status(
+                    ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncFailed),
+                    opts.clone(),
+                    storage.clone(),
+                )
+                .await;
                 return None;
             };
 
@@ -1909,52 +1943,6 @@ impl ReplicationResyncer {
                     "Failed to update resync status"
                 );
             }
-        })
-    }
-
-    /// Drain and join the resync worker tasks after a fatal dispatch error,
-    /// logging any observed task failure and persisting the failed status.
-    fn finish_resync_failed<'a, S: ReplicationObjectIO>(
-        &'a self,
-        worker_txs: Vec<tokio::sync::mpsc::Sender<ReplicateObjectInfo>>,
-        results_tx: tokio::sync::mpsc::Sender<TargetReplicationResyncStatus>,
-        futures: Vec<JoinHandle<()>>,
-        join_failure_reason: &'a str,
-        opts: &'a ResyncOpts,
-        storage: &'a Arc<S>,
-    ) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            let worker_failed = finish_resync_workers(worker_txs, results_tx, futures, false).await;
-            if worker_failed {
-                error!(
-                    event = EVENT_RESYNC_TASK_FAILED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                    bucket = %opts.bucket,
-                    arn = %opts.arn,
-                    reason = join_failure_reason,
-                    "Replication resync worker cleanup observed task failure"
-                );
-            }
-            self.resync_bucket_mark_status(ResyncStatusType::ResyncFailed, opts.clone(), storage.clone())
-                .await;
-        })
-    }
-
-    /// Abort the resync worker tasks after cancellation and persist the
-    /// canceled status.
-    fn finish_resync_canceled<'a, S: ReplicationObjectIO>(
-        &'a self,
-        worker_txs: Vec<tokio::sync::mpsc::Sender<ReplicateObjectInfo>>,
-        results_tx: tokio::sync::mpsc::Sender<TargetReplicationResyncStatus>,
-        futures: Vec<JoinHandle<()>>,
-        opts: &'a ResyncOpts,
-        storage: &'a Arc<S>,
-    ) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            finish_resync_workers(worker_txs, results_tx, futures, true).await;
-            self.resync_bucket_mark_status(ResyncStatusType::ResyncCanceled, opts.clone(), storage.clone())
-                .await;
         })
     }
 
@@ -2020,13 +2008,11 @@ impl ReplicationResyncer {
                 }
                 self.mark_resync_started(heal, &opts, &storage).await;
 
-                let (rx, walk_failed, walk_task) = spawn_resync_walk_task(&storage, &cancellation_token, &opts);
-
-                let mut futures = vec![walk_task];
+                let (rx, walk_task) = spawn_resync_walk_task(&storage, &cancellation_token, &opts);
 
                 let (results_tx, results_fut) = Self::spawn_resync_results_collector(self.clone(), &opts);
 
-                futures.push(results_fut);
+                let mut futures = vec![results_fut];
 
                 let (deferred_tx, deferred_rx) = tokio::sync::mpsc::channel(RESYNC_WORKER_COUNT * RESYNC_WORKER_QUEUE_DEPTH);
                 let worker_txs = spawn_resync_object_workers(
@@ -2047,7 +2033,7 @@ impl ReplicationResyncer {
                         worker_txs,
                         results_tx,
                         futures,
-                        walk_failed,
+                        walk_task,
                         target_client,
                         deferred_rx,
                     },
@@ -2079,12 +2065,15 @@ impl ReplicationResyncer {
                 worker_txs,
                 results_tx,
                 futures,
-                walk_failed,
+                walk_task,
                 target_client,
                 mut deferred_rx,
             } = state;
 
-            while let Some(res) = rx.recv().await {
+            let dispatch_failed = loop {
+                let Some(res) = rx.recv().await else {
+                    break false;
+                };
                 if let Some(err) = res.err {
                     error!(
                         event = EVENT_RESYNC_RUNTIME_CHANNEL_FAILED,
@@ -2096,25 +2085,11 @@ impl ReplicationResyncer {
                         error = %err,
                         "Failed to receive resync object info"
                     );
-                    cancellation_token.cancel();
-                    drop(rx);
-                    self.finish_resync_failed(
-                        worker_txs,
-                        results_tx,
-                        futures,
-                        "worker_join_failed_after_object_info_error",
-                        opts,
-                        storage,
-                    )
-                    .await;
-                    return;
+                    break true;
                 }
 
                 if cancellation_token.is_cancelled() {
-                    drop(rx);
-                    self.finish_resync_canceled(worker_txs, results_tx, futures, opts, storage)
-                        .await;
-                    return;
+                    break false;
                 }
 
                 let Some(object) = res.item else {
@@ -2134,18 +2109,7 @@ impl ReplicationResyncer {
                             error = %err,
                             "Failed to classify object for replication resync"
                         );
-                        cancellation_token.cancel();
-                        drop(rx);
-                        self.finish_resync_failed(
-                            worker_txs,
-                            results_tx,
-                            futures,
-                            "worker_join_failed_after_classification_error",
-                            opts,
-                            storage,
-                        )
-                        .await;
-                        return;
+                        break true;
                     }
                 };
                 roi.existing_obj_resync.targets.retain(|arn, _| arn == &opts.arn);
@@ -2156,15 +2120,15 @@ impl ReplicationResyncer {
                 }
 
                 if cancellation_token.is_cancelled() {
-                    drop(rx);
-                    self.finish_resync_canceled(worker_txs, results_tx, futures, opts, storage)
-                        .await;
-                    return;
+                    break false;
                 }
 
                 let worker_idx = sip_hash(&roi.name, RESYNC_WORKER_COUNT, &DEFAULT_SIP_HASH_KEY);
 
                 if let Err(err) = worker_txs[worker_idx].send(roi).await {
+                    if cancellation_token.is_cancelled() {
+                        break false;
+                    }
                     error!(
                         event = EVENT_RESYNC_RUNTIME_CHANNEL_FAILED,
                         component = LOG_COMPONENT_ECSTORE,
@@ -2175,23 +2139,35 @@ impl ReplicationResyncer {
                         error = %err,
                         "Failed to send resync object to worker"
                     );
-                    cancellation_token.cancel();
-                    drop(rx);
-                    self.finish_resync_failed(
-                        worker_txs,
-                        results_tx,
-                        futures,
-                        "worker_join_failed_after_queue_send_error",
-                        opts,
-                        storage,
-                    )
-                    .await;
-                    return;
+                    break true;
                 }
+            };
+
+            drop(rx);
+            let abort = !dispatch_failed && cancellation_token.is_cancelled();
+            if dispatch_failed {
+                cancellation_token.cancel();
+            } else if abort {
+                walk_task.abort();
             }
 
-            let worker_failed = finish_resync_workers(worker_txs, results_tx, futures, false).await;
-            let scan_failed = walk_failed.load(Ordering::Relaxed) || worker_failed;
+            let (walk_result, worker_failed) =
+                tokio::join!(walk_task, finish_resync_workers(worker_txs, results_tx, futures, abort));
+            let walk_failed = match walk_result {
+                Ok(failed) => failed,
+                Err(err) if abort && err.is_cancelled() => false,
+                Err(err) => {
+                    error!(
+                        event = EVENT_RESYNC_TASK_FAILED,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                        error = %err,
+                        "Replication resync walk task failed"
+                    );
+                    true
+                }
+            };
+            let scan_failed = dispatch_failed || walk_failed || worker_failed;
             if !scan_failed && !cancellation_token.is_cancelled() {
                 // A timed-out lock can belong to a concurrent worker transferring
                 // this exact version. Verify after the scan has drained, without
@@ -2209,17 +2185,23 @@ impl ReplicationResyncer {
                     .await;
             }
 
-            let status = if cancellation_token.is_cancelled() {
-                ResyncStatusType::ResyncCanceled
-            } else if scan_failed || self.target_has_resync_failures(opts).await {
-                ResyncStatusType::ResyncFailed
+            let update = if !dispatch_failed && cancellation_token.is_cancelled() {
+                ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncCanceled)
+            } else if scan_failed {
+                ResyncStatusUpdate::ScanIncomplete
             } else {
-                ResyncStatusType::ResyncCompleted
+                ResyncStatusUpdate::ScanComplete
             };
 
-            self.resync_bucket_mark_status(status, opts.clone(), storage.clone()).await;
+            self.resync_bucket_mark_status(update, opts.clone(), storage.clone()).await;
         })
     }
+}
+
+enum ResyncStatusUpdate {
+    Explicit(ResyncStatusType),
+    ScanComplete,
+    ScanIncomplete,
 }
 
 /// Worker-pool channel and task state for one resync run, handed from setup to
@@ -2228,7 +2210,7 @@ struct ResyncRunState {
     worker_txs: Vec<tokio::sync::mpsc::Sender<ReplicateObjectInfo>>,
     results_tx: tokio::sync::mpsc::Sender<TargetReplicationResyncStatus>,
     futures: Vec<JoinHandle<()>>,
-    walk_failed: Arc<AtomicBool>,
+    walk_task: JoinHandle<bool>,
     target_client: Arc<TargetClient>,
     deferred_rx: tokio::sync::mpsc::Receiver<ReplicateObjectInfo>,
 }
@@ -2249,19 +2231,13 @@ fn resync_walk_options() -> WalkOptions {
 }
 
 /// Spawn the bucket walk task that feeds object listings into the resync
-/// dispatch loop, surfacing walk failures through the returned flag.
+/// dispatch loop. The task result reports whether the walk failed.
 fn spawn_resync_walk_task<S: ReplicationStorage>(
     storage: &Arc<S>,
     cancellation_token: &CancellationToken,
     opts: &ResyncOpts,
-) -> (
-    tokio::sync::mpsc::Receiver<StorageObjectInfoOrErr<ObjectInfo, Error>>,
-    Arc<AtomicBool>,
-    JoinHandle<()>,
-) {
+) -> (tokio::sync::mpsc::Receiver<StorageObjectInfoOrErr<ObjectInfo, Error>>, JoinHandle<bool>) {
     let (tx, rx) = tokio::sync::mpsc::channel(100);
-    let walk_failed = Arc::new(AtomicBool::new(false));
-    let walk_failed_task = walk_failed.clone();
     let walk_storage = storage.clone();
     let walk_cancellation = cancellation_token.clone();
     let walk_bucket = opts.bucket.clone();
@@ -2271,7 +2247,6 @@ fn spawn_resync_walk_task<S: ReplicationStorage>(
             .walk(walk_cancellation, &walk_bucket, "", tx, resync_walk_options())
             .await
         {
-            walk_failed_task.store(true, Ordering::Relaxed);
             error!(
                 event = EVENT_RESYNC_RUNTIME_SKIPPED,
                 component = LOG_COMPONENT_ECSTORE,
@@ -2282,9 +2257,11 @@ fn spawn_resync_walk_task<S: ReplicationStorage>(
                 error = %err,
                 "Replication resync bucket walk failed"
             );
+            return true;
         }
+        false
     });
-    (rx, walk_failed, walk_task)
+    (rx, walk_task)
 }
 
 /// Classify the target HEAD verification result for one resynced object,
@@ -10172,22 +10149,137 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_target_has_resync_failures_reads_accumulated_stats() {
+    async fn resync_dispatch_persists_scan_outcome() {
+        use super::super::replication_metadata_boundary::test_support::isolated_store_over_temp_disks;
+
+        #[derive(Clone, Copy)]
+        enum Scan {
+            Complete,
+            WalkFailed,
+            EntryFailed,
+            WorkerAborted,
+            Canceled,
+        }
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
         let resyncer = ReplicationResyncer::new().await;
-        let opts = ResyncOpts {
-            bucket: "bucket".to_string(),
-            arn: "arn:replication::dest".to_string(),
-            resync_id: "run-new".to_string(),
-            resync_before: None,
-        };
-        let status = TargetReplicationResyncStatus {
-            failed_count: 1,
-            ..Default::default()
-        };
+        let client = test_target_client("http://127.0.0.1:1".to_owned());
+        let cases = [
+            ("success", Scan::Complete, None, ResyncStatusType::ResyncCompleted, None),
+            (
+                "target",
+                Scan::Complete,
+                Some("AccessDenied"),
+                ResyncStatusType::ResyncFailed,
+                Some("AccessDenied"),
+            ),
+            (
+                "walk",
+                Scan::WalkFailed,
+                Some("AccessDenied"),
+                ResyncStatusType::ResyncFailed,
+                Some(RESYNC_SCAN_INCOMPLETE_ERROR),
+            ),
+            (
+                "entry",
+                Scan::EntryFailed,
+                None,
+                ResyncStatusType::ResyncFailed,
+                Some(RESYNC_SCAN_INCOMPLETE_ERROR),
+            ),
+            (
+                "worker",
+                Scan::WorkerAborted,
+                None,
+                ResyncStatusType::ResyncFailed,
+                Some(RESYNC_SCAN_INCOMPLETE_ERROR),
+            ),
+            ("cancel", Scan::Canceled, None, ResyncStatusType::ResyncCanceled, None),
+            (
+                "reserved",
+                Scan::Complete,
+                Some(RESYNC_SCAN_INCOMPLETE_ERROR),
+                ResyncStatusType::ResyncFailed,
+                Some("target request failed"),
+            ),
+        ];
 
-        resyncer.inc_stats(&status, opts.clone()).await;
+        for (run, scan, object_error, status, error) in cases {
+            let opts = ResyncOpts {
+                bucket: format!("resync-scan-{run}"),
+                arn: "arn:replication::dest".to_owned(),
+                resync_id: run.to_owned(),
+                resync_before: None,
+            };
+            if let Some(detail) = object_error {
+                resyncer
+                    .inc_stats(
+                        &TargetReplicationResyncStatus {
+                            failed_count: 1,
+                            failed_size: 17,
+                            error: Some(detail.to_owned()),
+                            ..Default::default()
+                        },
+                        opts.clone(),
+                    )
+                    .await;
+            }
+            let token = CancellationToken::new();
+            if matches!(scan, Scan::Canceled) {
+                token.cancel();
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let walk = tokio::spawn(async move {
+                if matches!(scan, Scan::EntryFailed) {
+                    tx.send(StorageObjectInfoOrErr {
+                        item: None,
+                        err: Some(Error::other("fixture walk entry error")),
+                    })
+                    .await
+                    .expect("dispatch receives walk error");
+                }
+                matches!(scan, Scan::WalkFailed)
+            });
+            let mut workers = Vec::new();
+            if matches!(scan, Scan::WorkerAborted) {
+                let worker = tokio::spawn(std::future::pending());
+                worker.abort();
+                workers.push(worker);
+            }
+            let (results_tx, _) = tokio::sync::mpsc::channel(1);
+            let (_, deferred_rx) = tokio::sync::mpsc::channel(1);
+            tokio::time::timeout(
+                TokioDuration::from_secs(10),
+                resyncer.drive_resync_dispatch(
+                    &token,
+                    rx,
+                    &ReplicationConfig::new(None, None),
+                    ResyncRunState {
+                        worker_txs: Vec::new(),
+                        results_tx,
+                        futures: workers,
+                        walk_task: walk,
+                        target_client: client.clone(),
+                        deferred_rx,
+                    },
+                    &opts,
+                    &store,
+                ),
+            )
+            .await
+            .expect("dispatch and terminal status write finish");
 
-        assert!(resyncer.target_has_resync_failures(&opts).await);
+            let path = ReplicationMetadataStore::bucket_resync_file_path(&opts.bucket);
+            let (bytes, _) = ReplicationConfigStore::read_no_lock_with_metadata(store.clone(), &path)
+                .await
+                .expect("read durable resync status");
+            let persisted = decode_resync_file(&bytes).expect("decode durable resync status");
+            let target = &persisted.targets_map[&opts.arn];
+            assert_eq!(target.resync_id, run);
+            assert_eq!(target.resync_status, status, "{run}");
+            assert_eq!(target.error.as_deref(), error, "{run}");
+            assert_eq!(target.failed_count, i64::from(object_error.is_some()), "{run}");
+            assert_eq!(target.failed_size, 17 * i64::from(object_error.is_some()), "{run}");
+        }
     }
 
     #[test]
@@ -10254,7 +10346,7 @@ mod tests {
             resync_id: "run".to_string(),
             resync_before: None,
         };
-        let (mut rx, walk_failed, walk_task) = spawn_resync_walk_task(&store, &CancellationToken::new(), &opts);
+        let (mut rx, walk_task) = spawn_resync_walk_task(&store, &CancellationToken::new(), &opts);
 
         // A replication worker that is busy for several walk budgets.
         tokio::time::sleep(DRIVE_WALK_BUDGET * 4).await;
@@ -10269,9 +10361,10 @@ mod tests {
         let (listed, joined) = tokio::time::timeout(TokioDuration::from_secs(30), async { tokio::join!(drain, walk_task) })
             .await
             .expect("resync walk must terminate");
-        joined.expect("resync walk task must not panic");
-
-        assert!(!walk_failed.load(Ordering::Relaxed), "a slow consumer must not fail the resync walk");
+        assert!(
+            !joined.expect("resync walk task must not panic"),
+            "a slow consumer must not fail the resync walk"
+        );
         assert_eq!(listed, OBJECT_COUNT, "the walk must list the whole bucket");
     }
 

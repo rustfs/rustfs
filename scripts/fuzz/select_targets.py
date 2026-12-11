@@ -44,6 +44,7 @@ MAX_BUDGET_SECONDS = 3600
 ALL_TARGETS = (
     "admission_permit",
     "archive_extract",
+    "bucket_resync_status",
     "bucket_validation",
     "fuzz_bitrot_framing",
     "fuzz_compression_stream",
@@ -89,6 +90,7 @@ FULL_TRIGGER_PATTERNS = (
 TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
     "admission_permit": ("crates/concurrency/**",),
     "archive_extract": ("crates/utils/**",),
+    "bucket_resync_status": ("crates/replication/src/resync.rs", "crates/ecstore/src/bucket/replication/**"),
     "bucket_validation": ("crates/ecstore/**", "crates/utils/**", "rustfs/src/vector/**"),
     "fuzz_bitrot_framing": ("crates/ecstore/**", "crates/utils/**"),
     "fuzz_compression_stream": ("crates/rio/**", "crates/utils/**"),

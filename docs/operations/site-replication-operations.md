@@ -171,6 +171,8 @@ worker capacity, and target latency. Use queue depth and the rate of
 `Metrics.errors` rather than the formula alone to decide whether convergence is
 progressing.
 
+For bucket replication resync status, `Failed` with `Error: Bucket resync scan incomplete` means the source scan or its workers did not finish. The reported counts cover only the progress recorded before the failure. Resolve the underlying problem and start a new resync to revisit versions that may have been missed. A completed scan with failed versions retains its first available per-version error. Older records and failures before scanning may have no error detail.
+
 ## Changing a site's address
 
 Every site stores each peer's endpoint, its own included. The local entry is
