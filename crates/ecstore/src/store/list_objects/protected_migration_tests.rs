@@ -117,8 +117,20 @@ fn protected_decommission_resumes_and_reconciles_existing_target() {
             )
             .expect("check exact target")
         );
+        assert!(
+            resolve_data_movement_overwrite_resume_result_for(
+                &Error::PreconditionFailed,
+                Ok(Some(source.clone())),
+                &target,
+                1,
+                0,
+                checksum_gate
+            )
+            .expect("check reverse-direction preexisting origin")
+        );
     }
     assert!(ECStore::is_equivalent_decommission_capacity_target(&source, &target));
+    assert!(ECStore::is_equivalent_decommission_capacity_target(&target, &source));
 }
 
 #[test]

@@ -14853,10 +14853,22 @@ impl ECStore {
             .await
     }
 
+    pub(crate) async fn reconcile_decommission_capacity_after_overwrite_resume(
+        &self,
+        owner: DecommissionCapacityOwner,
+        target_pool_index: usize,
+        expected_data_bytes: usize,
+        preexisting_or_superseded: bool,
+    ) -> Result<()> {
+        self.reconcile_equivalent_decommission_target(owner, target_pool_index, expected_data_bytes, preexisting_or_superseded)
+            .await
+    }
+
     pub(crate) async fn reconcile_decommission_capacity_for_preexisting_target(
         &self,
         owner: DecommissionCapacityOwner,
         target_pool_index: usize,
+        source: &ObjectInfo,
         target: &ObjectInfo,
     ) -> Result<()> {
         let expected_data_bytes = usize::try_from(target.size)
@@ -14865,7 +14877,7 @@ impl ECStore {
             owner,
             target_pool_index,
             expected_data_bytes,
-            data_movement::is_owned_data_movement_target(target),
+            data_movement::is_owned_data_movement_target(target) || data_movement::is_owned_data_movement_target(source),
         )
         .await
     }
@@ -28883,6 +28895,252 @@ mod tests {
             "unexpected reconciliation error: {err}"
         );
         assert_eq!(leftover_intent_test_target(&store, 1).await, before);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn decommission_reconciles_rebalanced_source_back_to_preexisting_origin_with_zero_consumed_capacity() {
+        use crate::object_api::PutObjReader;
+        use crate::storage_api_contracts::bucket::{BucketOperations as _, MakeBucketOptions};
+        use crate::storage_api_contracts::object::ObjectIO as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let (_temp_dirs, store, _other_store) =
+            crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+        let bucket = "bkt-general";
+        let dup_key = "iam-verify/post-upgrade-ep0.txt";
+        let dup_body = b"prod-rw-ok".to_vec();
+        let other_key = "iam-verify/other-object.txt";
+        let other_body = b"second-obj".to_vec();
+
+        Box::pin(store.make_bucket(bucket, &MakeBucketOptions::default()))
+            .await
+            .expect("create bucket");
+        let incarnation = store.bucket_incarnation_id(bucket).await.expect("bucket incarnation");
+
+        // 1. Original client PUT lands on Pool 0 (no logical-body-revision-v1, no data-moved).
+        let origin = Box::pin(store.pools[0].put_object(
+            bucket,
+            dup_key,
+            &mut PutObjReader::from_vec(dup_body.clone()),
+            &ObjectOptions {
+                expected_bucket_incarnation_id: Some(incarnation),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("put original object on pool 0");
+        assert!(!data_movement::is_owned_data_movement_target(&origin));
+        assert!(origin.data_dir.is_some());
+
+        // 2. Simulate rebalance copying Pool 0 -> Pool 1 while source cleanup on Pool 0
+        // was interrupted/deferred, leaving BOTH Pool 0 (origin) and Pool 1 (data-moved
+        // with logical-body-revision-v1 = origin.data_dir) present.
+        {
+            let mut rebalance_meta = store.rebalance_meta.write().await;
+            let mut meta = RebalanceMeta::new();
+            let mut p0_stat = crate::services::rebalance::RebalanceStats {
+                participating: true,
+                ..Default::default()
+            };
+            p0_stat.info.status = crate::services::rebalance::RebalStatus::Started;
+            let p1_stat = crate::services::rebalance::RebalanceStats::default();
+            meta.pool_stats = vec![p0_stat, p1_stat];
+            *rebalance_meta = Some(meta);
+        }
+        let rebalance_reader = store.pools[0]
+            .get_object_reader(
+                bucket,
+                dup_key,
+                None,
+                HeaderMap::new(),
+                &ObjectOptions {
+                    version_id: Some(data_movement::data_movement_exact_version_id(origin.version_id)),
+                    no_lock: true,
+                    data_movement: true,
+                    raw_data_movement_read: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("read origin from pool 0");
+        let rebalanced = data_movement::migrate_object(
+            Arc::clone(&store),
+            0,
+            bucket.to_string(),
+            rebalance_reader,
+            Some(incarnation),
+            "rebalance_object",
+        )
+        .await
+        .expect("rebalance copy to pool 1");
+        assert_eq!(rebalanced, data_movement::DataMovementCopy::Committed);
+        *store.rebalance_meta.write().await = None;
+
+        // Also seed a second object exclusively on Pool 1 to verify no pending intent blocks it.
+        Box::pin(store.pools[1].put_object(
+            bucket,
+            other_key,
+            &mut PutObjReader::from_vec(other_body.clone()),
+            &ObjectOptions {
+                expected_bucket_incarnation_id: Some(incarnation),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("put second object on pool 1");
+
+        // 3. Activate Pool 1 decommission targeting Pool 0 with 0 consumed bytes so far.
+        let layout = DecommissionErasureLayout { data: 1, parity: 0 };
+        set_decommission_capacity_info_overrides_for_test(
+            store.id,
+            vec![vec![
+                DecommissionPoolCapacityInfo::for_test(0, layout, 1 << 30, 1 << 30, 0),
+                DecommissionPoolCapacityInfo::for_test(1, layout, 0, 64 << 20, 64 << 20),
+            ]],
+        );
+        store
+            .save_current_pool_meta_for_decommission_start(&[1], Vec::new())
+            .await
+            .expect("activate pool 1 decommission");
+
+        // 4. Exercise the decommission worker entry path on Pool 1 -> Pool 0 for the
+        // duplicated object. It must reconcile against Pool 0's preexisting original
+        // copy, clean up Pool 1's redundant copy, preserve Pool 0's original data_dir
+        // and payload bytes, and record zero target consumption and zero pending intent.
+        store
+            .decommission_entry_with_retry_state_for_test(
+                CancellationToken::new(),
+                1,
+                MetaCacheEntry {
+                    name: dup_key.to_string(),
+                    ..Default::default()
+                },
+                bucket.to_string(),
+                store.pools[1].get_disks_by_key(dup_key),
+                Some(incarnation),
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .await
+            .expect("decommission worker must reconcile rebalanced copy and clean up pool 1 source");
+
+        let pool1_missing = store.pools[1]
+            .get_object_info(bucket, dup_key, &ObjectOptions::default())
+            .await
+            .expect_err("pool 1 redundant copy must be removed after decommission worker cleanup");
+        assert!(
+            crate::error::is_err_object_not_found(&pool1_missing),
+            "expected ObjectNotFound on pool 1 after cleanup, got {pool1_missing:?}"
+        );
+
+        let mut pool0_reader = store.pools[0]
+            .get_object_reader(bucket, dup_key, None, HeaderMap::new(), &ObjectOptions::default())
+            .await
+            .expect("pool 0 original object must remain readable");
+        assert_eq!(
+            pool0_reader.object_info.data_dir, origin.data_dir,
+            "pool 0 must retain its original data_dir without being overwritten"
+        );
+        assert!(
+            !data_movement::is_owned_data_movement_target(&pool0_reader.object_info),
+            "pool 0 origin copy must remain an unmoved object"
+        );
+        let mut pool0_bytes = Vec::new();
+        pool0_reader
+            .read_to_end(&mut pool0_bytes)
+            .await
+            .expect("read preserved bytes from pool 0");
+        assert_eq!(pool0_bytes, dup_body);
+
+        let mut persisted_after_dup = PoolMeta::default();
+        persisted_after_dup
+            .load_no_lock_from_replicas(store.pools.clone())
+            .await
+            .expect("reload pool_meta after duplicate reconciliation");
+        let decomm_after_dup = persisted_after_dup.pools[1]
+            .decommission
+            .as_ref()
+            .expect("pool 1 decommission state");
+        assert_eq!(decomm_after_dup.items_decommission_failed, 0);
+        let res_after_dup = decomm_after_dup
+            .capacity_reservation
+            .as_ref()
+            .expect("pool 1 capacity reservation");
+        assert_eq!(res_after_dup.pending_target_physical_bytes, 0);
+        assert_eq!(res_after_dup.consumed_target_physical_bytes, 0);
+        assert_eq!(res_after_dup.committed_data_bytes, 0);
+        let target_after_dup = res_after_dup
+            .targets
+            .iter()
+            .find(|t| t.pool_index == 0)
+            .expect("pool 0 target allocation");
+        assert_eq!(target_after_dup.pending_physical_bytes, 0);
+        assert_eq!(target_after_dup.pending_mutation_id, None);
+        assert_eq!(target_after_dup.consumed_physical_bytes, 0);
+
+        // 5. The second object on Pool 1 must migrate and clean up cleanly through the
+        // worker right after, charging target consumption exclusively for `other_key`.
+        store
+            .decommission_entry_with_retry_state_for_test(
+                CancellationToken::new(),
+                1,
+                MetaCacheEntry {
+                    name: other_key.to_string(),
+                    ..Default::default()
+                },
+                bucket.to_string(),
+                store.pools[1].get_disks_by_key(other_key),
+                Some(incarnation),
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .await
+            .expect("second object must migrate and clean up cleanly via decommission worker");
+
+        let other_pool1_missing = store.pools[1]
+            .get_object_info(bucket, other_key, &ObjectOptions::default())
+            .await
+            .expect_err("second object must be removed from pool 1 after worker cleanup");
+        assert!(
+            crate::error::is_err_object_not_found(&other_pool1_missing),
+            "expected ObjectNotFound for second object on pool 1, got {other_pool1_missing:?}"
+        );
+
+        let mut other_pool0_reader = store.pools[0]
+            .get_object_reader(bucket, other_key, None, HeaderMap::new(), &ObjectOptions::default())
+            .await
+            .expect("second object must be readable on pool 0");
+        let mut other_pool0_bytes = Vec::new();
+        other_pool0_reader
+            .read_to_end(&mut other_pool0_bytes)
+            .await
+            .expect("read migrated second object from pool 0");
+        assert_eq!(other_pool0_bytes, other_body);
+
+        let mut persisted_after_other = PoolMeta::default();
+        persisted_after_other
+            .load_no_lock_from_replicas(store.pools.clone())
+            .await
+            .expect("reload pool_meta after second object migration");
+        let decomm_after_other = persisted_after_other.pools[1]
+            .decommission
+            .as_ref()
+            .expect("pool 1 decommission state after second object");
+        assert_eq!(decomm_after_other.items_decommission_failed, 0);
+        let res_after_other = decomm_after_other
+            .capacity_reservation
+            .as_ref()
+            .expect("pool 1 capacity reservation after second object");
+        assert_eq!(res_after_other.pending_target_physical_bytes, 0);
+        assert_eq!(res_after_other.committed_data_bytes, other_body.len());
+        assert_eq!(res_after_other.consumed_target_physical_bytes, other_body.len());
+        let target_after_other = res_after_other
+            .targets
+            .iter()
+            .find(|t| t.pool_index == 0)
+            .expect("pool 0 target allocation after second object");
+        assert_eq!(target_after_other.pending_physical_bytes, 0);
+        assert_eq!(target_after_other.pending_mutation_id, None);
+        assert_eq!(target_after_other.consumed_physical_bytes, other_body.len());
     }
 
     fn pool_meta_replica_test_meta(cmd_line: &str) -> PoolMeta {
