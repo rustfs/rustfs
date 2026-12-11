@@ -2190,7 +2190,7 @@ impl ReplicationResyncer {
             };
             let (walk_result, worker_failed) = tokio::join!(
                 finish_walk,
-                finish_resync_workers(worker_txs, results_tx, workers, collector, cancellation_token)
+                finish_resync_workers(worker_txs, results_tx, workers, collector, &work_cancellation)
             );
             let walk_failed = match walk_result {
                 Ok(failed) => failed,
@@ -10339,82 +10339,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resync_dispatch_cancels_during_worker_drain() {
+    async fn resync_dispatch_stops_stalled_workers_and_persists_collected_progress() {
         use super::super::replication_metadata_boundary::test_support::isolated_store_over_temp_disks;
 
         let (_dirs, store) = isolated_store_over_temp_disks().await;
         let resyncer = Arc::new(ReplicationResyncer::new().await);
-        let token = CancellationToken::new();
-        let opts = ResyncOpts {
-            bucket: "resync-cancel-during-drain".into(),
-            arn: "arn:replication::dest".into(),
-            resync_id: "run".into(),
-            ..Default::default()
-        };
         let config = ReplicationConfig::new(None, None);
-        let (walk_tx, rx) = tokio::sync::mpsc::channel(1);
-        drop(walk_tx);
-        let (results_tx, collector) = ReplicationResyncer::spawn_resync_results_collector(resyncer.clone(), &opts);
-        let progress_lock = resyncer.status_map.write().await;
-        results_tx
-            .try_send(TargetReplicationResyncStatus {
-                object: "completed-before-cancel".into(),
-                replicated_count: 1,
-                replicated_size: 17,
+        let target_client = test_target_client("http://127.0.0.1:1".into());
+        for (run, fatal_dispatch, expected_status, expected_error) in [
+            ("cancel", false, ResyncStatusType::ResyncCanceled, None),
+            ("fatal", true, ResyncStatusType::ResyncFailed, Some(RESYNC_SCAN_INCOMPLETE_ERROR)),
+        ] {
+            let token = CancellationToken::new();
+            let opts = ResyncOpts {
+                bucket: format!("resync-stalled-worker-{run}"),
+                arn: "arn:replication::dest".into(),
+                resync_id: run.into(),
                 ..Default::default()
+            };
+            let (walk_tx, rx) = tokio::sync::mpsc::channel(1);
+            let walk_tx = fatal_dispatch.then_some(walk_tx);
+            let (results_tx, collector) = ReplicationResyncer::spawn_resync_results_collector(resyncer.clone(), &opts);
+            let progress_lock = resyncer.status_map.write().await;
+            results_tx
+                .try_send(TargetReplicationResyncStatus {
+                    object: "completed-before-stop".into(),
+                    replicated_count: 1,
+                    replicated_size: 17,
+                    ..Default::default()
+                })
+                .expect("queue completed progress before stopping");
+            let (_, deferred_rx) = tokio::sync::mpsc::channel(1);
+            let (worker_tx, mut worker_rx) = tokio::sync::mpsc::channel::<ReplicateObjectInfo>(1);
+            let (worker_started, worker_pending) = tokio::sync::oneshot::channel();
+            let mut workers = JoinSet::new();
+            let worker = workers.spawn(async move {
+                if !fatal_dispatch {
+                    // The operator cancels after the drain has already closed the work queue.
+                    assert!(worker_rx.recv().await.is_none());
+                }
+                worker_started.send(()).expect("signal that the worker has entered its stall");
+                std::future::pending::<()>().await;
+            });
+
+            let dispatch = resyncer.drive_resync_dispatch(
+                &token,
+                rx,
+                &config,
+                ResyncRunState {
+                    worker_txs: vec![worker_tx],
+                    results_tx,
+                    workers,
+                    collector,
+                    work_cancellation: token.child_token(),
+                    walk_task: tokio::spawn(async { false }),
+                    target_client: target_client.clone(),
+                    deferred_rx,
+                },
+                &opts,
+                &store,
+            );
+            let stop_while_worker_is_pending = async {
+                worker_pending.await.expect("the worker is stalled before the stop signal");
+                if let Some(walk_tx) = walk_tx {
+                    walk_tx
+                        .send(StorageObjectInfoOrErr {
+                            item: None,
+                            err: Some(Error::other("fatal dispatch fixture")),
+                        })
+                        .await
+                        .expect("dispatch receives the entry failure");
+                } else {
+                    token.cancel();
+                }
+                drop(progress_lock);
+            };
+            tokio::time::timeout(TokioDuration::from_secs(10), async {
+                tokio::join!(dispatch, stop_while_worker_is_pending);
             })
-            .expect("queue already completed progress");
-        let (_, deferred_rx) = tokio::sync::mpsc::channel(1);
-        let (worker_tx, mut worker_rx) = tokio::sync::mpsc::channel::<ReplicateObjectInfo>(1);
-        let (drain_started, drain_entered) = tokio::sync::oneshot::channel();
-        let mut workers = JoinSet::new();
-        let worker = workers.spawn(async move {
-            assert!(worker_rx.recv().await.is_none());
-            drain_started
-                .send(())
-                .expect("notify once the drain closes the dispatch senders");
-            std::future::pending::<()>().await;
-        });
-
-        let dispatch = resyncer.drive_resync_dispatch(
-            &token,
-            rx,
-            &config,
-            ResyncRunState {
-                worker_txs: vec![worker_tx],
-                results_tx,
-                workers,
-                collector,
-                work_cancellation: token.child_token(),
-                walk_task: tokio::spawn(async { false }),
-                target_client: test_target_client("http://127.0.0.1:1".into()),
-                deferred_rx,
-            },
-            &opts,
-            &store,
-        );
-        let cancel_during_drain = async {
-            drain_entered.await.expect("worker observed the drain");
-            token.cancel();
-            drop(progress_lock);
-        };
-        tokio::time::timeout(TokioDuration::from_secs(10), async {
-            tokio::join!(dispatch, cancel_during_drain);
-        })
-        .await
-        .expect("cancellation must wake the worker drain");
-        assert!(worker.is_finished());
-
-        let path = ReplicationMetadataStore::bucket_resync_file_path(&opts.bucket);
-        let (bytes, _) = ReplicationConfigStore::read_no_lock_with_metadata(store.clone(), &path)
             .await
-            .expect("read durable resync status");
-        let persisted = decode_resync_file(&bytes).expect("decode durable resync status");
-        let target = &persisted.targets_map[&opts.arn];
-        assert_eq!(target.resync_status, ResyncStatusType::ResyncCanceled);
-        assert_eq!((target.replicated_count, target.replicated_size), (1, 17));
-        assert_eq!(target.object, "completed-before-cancel");
-        assert!(target.error.is_none());
+            .expect("the terminal write must not wait for the stalled worker operation");
+            assert!(worker.is_finished(), "{run}");
+            assert_eq!(token.is_cancelled(), !fatal_dispatch, "{run}");
+
+            let path = ReplicationMetadataStore::bucket_resync_file_path(&opts.bucket);
+            let (bytes, _) = ReplicationConfigStore::read_no_lock_with_metadata(store.clone(), &path)
+                .await
+                .expect("read durable resync status");
+            let persisted = decode_resync_file(&bytes).expect("decode durable resync status");
+            let target = &persisted.targets_map[&opts.arn];
+            assert_eq!(target.resync_status, expected_status, "{run}");
+            assert_eq!(target.error.as_deref(), expected_error, "{run}");
+            assert_eq!((target.replicated_count, target.replicated_size), (1, 17), "{run}");
+            assert_eq!(target.object, "completed-before-stop", "{run}");
+        }
     }
 
     #[tokio::test]
