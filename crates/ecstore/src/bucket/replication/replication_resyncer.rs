@@ -2308,20 +2308,22 @@ fn verify_resync_head_result<'a>(
                 (roi.size, None)
             }
             Err(err) if roi.delete_marker => {
-                // A marker creation is verified by either absence (404) or
-                // presence (405). A marker-version purge has the opposite goal:
-                // only absence proves completion. All other outcomes remain
-                // failed (backlog#862 / #799 B13).
+                // A created marker is proven by presence (405). Absence (404)
+                // only proves a marker-version purge; for a creation it means
+                // the marker never arrived. The exception is a target that
+                // mints its own version ids: the source id never existed
+                // there, so the latest version is the evidence (rustfs#10298).
+                // All other outcomes remain failed (backlog#862 / #799 B13).
                 let retryable = if roi.version_purge_status.is_empty() {
                     match classify_delete_marker_head_error(&err) {
+                        DeleteMarkerHeadOutcome::Exists => false,
                         // A target that mints its own version ids never holds the
                         // source marker id; verify the marker on the latest version.
-                        DeleteMarkerHeadOutcome::Ambiguous => {
-                            let mints_own = rejects_source_version_id(&err)
-                                || target_client.version_identity_capability().version_addressing_unreliable();
+                        DeleteMarkerHeadOutcome::Ambiguous | DeleteMarkerHeadOutcome::Missing => {
+                            let mints_own = target_client.version_identity_capability().version_addressing_unreliable()
+                                || rejects_source_version_id(&err);
                             !(mints_own && latest_target_version_is_delete_marker(target_client, &roi.name).await)
                         }
-                        DeleteMarkerHeadOutcome::Exists | DeleteMarkerHeadOutcome::Missing => false,
                     }
                 } else {
                     !matches!(classify_delete_marker_head_error(&err), DeleteMarkerHeadOutcome::Missing)
@@ -8635,6 +8637,83 @@ mod tests {
 
         assert!(err.is_none(), "{err:?}");
         assert_eq!((size, st.replicated_count, st.failed_count), (0, 1, 0));
+        server.join().expect("test HTTP server should finish");
+    }
+
+    /// A marker creation that is absent on the target is not delivered. A
+    /// version-addressed 404 must count as failed; only a target known to
+    /// mint its own ids can be verified through the latest version
+    /// (rustfs#10298).
+    #[tokio::test]
+    async fn resync_verification_fails_delete_marker_creation_when_target_answers_404() {
+        for capability in [VersionIdentityCapability::Unknown, VersionIdentityCapability::Adopts] {
+            let (endpoint, server) = spawn_head_status_server(404);
+            let target = test_target_client(endpoint);
+            target.record_version_identity_capability(capability);
+            let roi = delete_marker_roi();
+            let mut st = TargetReplicationResyncStatus::default();
+
+            let head_result =
+                head_object_for_worker(target.as_ref(), &target.bucket, &roi.name, roi.version_id.map(|v| v.to_string())).await;
+            let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target).await;
+
+            assert!(err.is_some(), "a 404 must not count as a propagated delete marker ({capability:?})");
+            assert_eq!((size, st.replicated_count, st.failed_count), (0, 0, 1), "{capability:?}");
+            server.join().expect("test HTTP server should finish");
+        }
+    }
+
+    /// A target known to mint its own version ids never holds the source
+    /// marker id. Its 404 is ambiguous, so the latest target version decides:
+    /// a delete marker there proves the creation propagated.
+    #[tokio::test]
+    async fn resync_verification_accepts_latest_delete_marker_after_404_for_creation_on_mints_own_target() {
+        let (endpoint, server) = spawn_scripted_target_server(2, |line| {
+            if line.contains("versionId=") {
+                empty_response("404 Not Found")
+            } else {
+                "HTTP/1.1 404 Not Found\r\nX-Amz-Delete-Marker: true\r\nX-Amz-Version-Id: target-marker\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            }
+        });
+        let target = test_target_client(endpoint);
+        target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+        let roi = delete_marker_roi();
+        let mut st = TargetReplicationResyncStatus::default();
+
+        let head_result =
+            head_object_for_worker(target.as_ref(), &target.bucket, &roi.name, roi.version_id.map(|v| v.to_string())).await;
+        let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target).await;
+
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!((size, st.replicated_count, st.failed_count), (0, 1, 0));
+        let seen = server.join().expect("test HTTP server should finish");
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(!seen[1].contains("versionId="), "the re-check must address the latest version: {seen:?}");
+    }
+
+    /// The same ambiguous 404 on a minting target still fails when the latest
+    /// version is live data instead of a delete marker.
+    #[tokio::test]
+    async fn resync_verification_fails_marker_creation_after_404_when_latest_target_version_is_live() {
+        let (endpoint, server) = spawn_scripted_target_server(2, |line| {
+            if line.contains("versionId=") {
+                empty_response("404 Not Found")
+            } else {
+                empty_response("200 OK")
+            }
+        });
+        let target = test_target_client(endpoint);
+        target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+        let roi = delete_marker_roi();
+        let mut st = TargetReplicationResyncStatus::default();
+
+        let head_result =
+            head_object_for_worker(target.as_ref(), &target.bucket, &roi.name, roi.version_id.map(|v| v.to_string())).await;
+        let (size, err) = verify_resync_head_result(head_result, &roi, None, &mut st, &target).await;
+
+        assert!(err.is_some(), "a live latest version must not verify the marker");
+        assert_eq!((size, st.replicated_count, st.failed_count), (0, 0, 1));
         server.join().expect("test HTTP server should finish");
     }
 
