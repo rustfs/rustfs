@@ -24304,8 +24304,8 @@ mod transition_upload_integrity_tests {
                 .await
         });
         barrier.wait_until_paused().await;
-        tokio::time::advance(Duration::from_secs(11)).await;
-        tokio::task::yield_now().await;
+        // Run each heartbeat deadline on the paused clock before lease expiry.
+        tokio::time::sleep(Duration::from_secs(11)).await;
         assert!(refresh_calls.load(Ordering::SeqCst) > 0, "restore finalization lock must attempt renewal");
         barrier.release();
 
@@ -25108,8 +25108,7 @@ mod transition_upload_integrity_tests {
             .await
         });
         barrier.wait_until_paused().await;
-        tokio::time::advance(Duration::from_secs(11)).await;
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_secs(11)).await;
         assert!(
             refresh_calls.load(Ordering::SeqCst) > 0,
             "test must drive the real distributed-lock heartbeat before cleanup commit"
@@ -25484,8 +25483,7 @@ mod transition_upload_integrity_tests {
         let transition_set = Arc::clone(&set_disks);
         let transition = tokio::spawn(async move { transition_set.transition_object(bucket, object, &opts).await });
         barrier.wait_until_paused().await;
-        tokio::time::advance(Duration::from_secs(11)).await;
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_secs(11)).await;
         assert!(
             refresh_calls.load(Ordering::SeqCst) > 0,
             "test must drive the real distributed-lock heartbeat before the commit fence"
@@ -25952,8 +25950,7 @@ mod transition_upload_integrity_tests {
                 .await
         });
         barrier.wait_until_paused().await;
-        tokio::time::advance(Duration::from_secs(11)).await;
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_secs(11)).await;
         assert!(
             refresh_calls.load(Ordering::SeqCst) > 0,
             "test must drive the real distributed-lock heartbeat before the tagging commit fence"

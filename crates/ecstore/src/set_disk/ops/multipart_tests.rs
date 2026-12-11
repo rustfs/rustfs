@@ -6862,8 +6862,9 @@ async fn complete_fences_upload_lock_loss_before_commit() {
                 .await
         });
         barrier.wait_until_paused().await;
-        tokio::time::advance(Duration::from_secs(11)).await;
-        tokio::task::yield_now().await;
+        // The paused clock must process healthy object-lock renewals before
+        // the upload-specific heartbeat fails.
+        tokio::time::sleep(Duration::from_secs(11)).await;
         assert!(
             refresh_calls.load(Ordering::Acquire) > 0,
             "upload lock heartbeat should reach the test client"

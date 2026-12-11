@@ -46,6 +46,8 @@ fn uses_short_object_write_lease(resource: &ObjectKey) -> bool {
     resource.version.is_none()
         && !crate::bucket::utils::is_meta_bucketname(resource.bucket.as_ref())
         && !resource.object.is_empty()
+        // The bucket namespace guard shares its key with a same-name object.
+        && resource.object != resource.bucket
         && resource.object.as_ref() != crate::storage_api_contracts::bucket::BUCKET_LIFECYCLE_LOCK_OBJECT
         && resource.object.as_ref() != rustfs_common::table_catalog::TABLE_BUCKET_PUBLICATION_LOCK_PATH
 }
