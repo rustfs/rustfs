@@ -822,6 +822,7 @@ mod tests {
     #[test_case("*", "mybucket/myobject" => true; "all objects")]
     #[test_case("*", "key/mykey" => true; "all keys")]
     #[test_case("*", "" => true; "unscoped action")]
+    #[test_case("arn:aws:s3:::*","/" => true; "account-level list resource")]
     #[test_case("arn:aws:s3:::*","mybucket" => true; "1")]
     #[test_case("arn:aws:s3:::*","mybucket/myobject" => true; "2")]
     #[test_case("arn:aws:s3:::mybucket*","mybucket" => true; "3")]

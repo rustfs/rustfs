@@ -310,6 +310,70 @@ async fn list_buckets_filters_with_iam_bucket_resources() -> Result<(), Box<dyn 
         ]
     );
 
+    let explicit_deny_access_key = "list-buckets-explicit-deny";
+    let explicit_deny_secret_key = "list-buckets-explicit-deny-secret-1234567890";
+    create_user(&env, explicit_deny_access_key, explicit_deny_secret_key).await?;
+    let explicit_deny_policy_name = "deny-list-all-buckets";
+    let explicit_deny_policy = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Deny",
+                "Action": ["s3:ListAllMyBuckets"],
+                "Resource": ["arn:aws:s3:::*"]
+            },
+            {
+                "Effect": "Allow",
+                "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+                "Resource": ["arn:aws:s3:::*"]
+            }
+        ]
+    })
+    .to_string();
+    admin_ok(
+        &env,
+        http::Method::PUT,
+        &format!("/rustfs/admin/v3/add-canned-policy?name={explicit_deny_policy_name}"),
+        Some(explicit_deny_policy),
+    )
+    .await?;
+    admin_ok(
+        &env,
+        http::Method::PUT,
+        &format!(
+            "/rustfs/admin/v3/set-user-or-group-policy?policyName={explicit_deny_policy_name}&userOrGroup={explicit_deny_access_key}&isGroup=false"
+        ),
+        Some(String::new()),
+    )
+    .await?;
+    let explicit_deny_client = user_client(&env, explicit_deny_access_key, explicit_deny_secret_key, None);
+    let explicitly_denied = explicit_deny_client
+        .list_buckets()
+        .send()
+        .await
+        .expect_err("an explicit ListAllMyBuckets deny must not fall back to per-bucket visibility");
+    assert_eq!(
+        explicitly_denied.as_service_error().and_then(ProvideErrorMetadata::code),
+        Some("AccessDenied")
+    );
+    // The deny is scoped to the account-level list; bucket-level access still works.
+    explicit_deny_client
+        .list_objects_v2()
+        .bucket("benchmark-artifacts")
+        .send()
+        .await?;
+
+    let denial_log_path = env.capture_log_path.as_deref().expect("server log path should be configured");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let denial_log = loop {
+        let denial_log = tokio::fs::read_to_string(denial_log_path).await?;
+        if denial_log.contains("iam_explicit_deny") || Instant::now() >= deadline {
+            break denial_log;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(denial_log.contains("iam_explicit_deny"), "missing iam_explicit_deny in {denial_log}");
+
     let group_user = "benchmark-group-user";
     let group_secret = "benchmark-group-secret-1234567890";
     let group_name = "benchmark-group";
