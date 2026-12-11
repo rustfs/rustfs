@@ -185,6 +185,10 @@ mod archive_download_integrity_test;
 #[cfg(test)]
 mod list_objects_v2_pagination_test;
 
+// Signed wire coverage for max-keys above the page ceiling (gateway#1718 pin).
+#[cfg(test)]
+mod signed_list_objects_max_keys_test;
+
 // Regression test for Issue #3107: mc mirror small-bucket listing must not time out.
 #[cfg(test)]
 mod mc_mirror_small_bucket_test;
