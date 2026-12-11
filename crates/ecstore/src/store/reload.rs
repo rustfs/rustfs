@@ -56,6 +56,37 @@ const POOL_META_LOCK_RETRY_BASE_MS: u64 = 150;
 const POOL_META_LOCK_RETRY_MAX_MS: u64 = 1_000;
 const MIN_RECOMMENDED_FREE_INODES: u64 = 1_000;
 
+#[cfg(test)]
+type PoolMetaLockRetryHook = Arc<dyn Fn(usize) + Send + Sync>;
+
+#[cfg(test)]
+static TEST_POOL_META_LOCK_RETRY_HOOK: std::sync::LazyLock<std::sync::Mutex<Option<PoolMetaLockRetryHook>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+#[cfg(test)]
+struct ScopedPoolMetaLockRetryHook;
+
+#[cfg(test)]
+impl ScopedPoolMetaLockRetryHook {
+    fn install(hook: impl Fn(usize) + Send + Sync + 'static) -> Self {
+        let mut slot = TEST_POOL_META_LOCK_RETRY_HOOK
+            .lock()
+            .expect("pool meta lock retry hook mutex");
+        assert!(slot.is_none(), "concurrent test pool meta lock retry hook");
+        *slot = Some(Arc::new(hook));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedPoolMetaLockRetryHook {
+    fn drop(&mut self) {
+        *TEST_POOL_META_LOCK_RETRY_HOOK
+            .lock()
+            .expect("pool meta lock retry hook mutex") = None;
+    }
+}
+
 /// Intended maintenance operation mode for a live topology reload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2137,6 +2168,14 @@ impl ECStore {
                             error = %err,
                             "Topology reload pool.bin lock timed out; retrying after backoff"
                         );
+                        #[cfg(test)]
+                        if let Some(hook) = TEST_POOL_META_LOCK_RETRY_HOOK
+                            .lock()
+                            .expect("pool meta lock retry hook mutex")
+                            .clone()
+                        {
+                            hook(lock_retry_attempt);
+                        }
                         tokio::select! {
                             _ = shutdown_token.cancelled() => {
                                 return Err(Error::other("topology reload cancelled while retrying pool.bin lock"));
@@ -2742,17 +2781,40 @@ mod tests {
                     .expect("acquire shared pool.bin read lock");
 
                 let observed_save_gate_locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let observed_save_gate_free_during_backoff = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let retry_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let first_retry_observed = Arc::new(tokio::sync::Notify::new());
+
+                let store_hook = Arc::clone(&store);
+                let free_flag_hook = Arc::clone(&observed_save_gate_free_during_backoff);
+                let retry_attempts_hook = Arc::clone(&retry_attempts);
+                let first_retry_hook = Arc::clone(&first_retry_observed);
+                let _retry_hook = ScopedPoolMetaLockRetryHook::install(move |attempt| {
+                    retry_attempts_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if store_hook.pool_meta_save_gate.try_read().is_ok() {
+                        free_flag_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if attempt == 1 {
+                        first_retry_hook.notify_one();
+                    }
+                });
+
                 let observed_save_gate_locked_bg = Arc::clone(&observed_save_gate_locked);
                 let store_bg = Arc::clone(&store);
+                let first_retry_wait = Arc::clone(&first_retry_observed);
                 let releaser = tokio::spawn(async move {
-                    // Hold longer than pool1 disk/format staging + 1s lock timeout so Attempt 1
-                    // is guaranteed to hit `LockError::Timeout` and exercise reload's retry loop.
-                    let deadline = tokio::time::Instant::now() + Duration::from_millis(2_400);
-                    while tokio::time::Instant::now() < deadline {
+                    // Keep `shared_holder` held until Attempt 1 deterministically enters the
+                    // `pool_meta_lock_retry` path; only then drop it so Attempt 2 can commit.
+                    let notified = first_retry_wait.notified();
+                    tokio::pin!(notified);
+                    loop {
                         if store_bg.pool_meta_save_gate.try_read().is_err() {
                             observed_save_gate_locked_bg.store(true, std::sync::atomic::Ordering::SeqCst);
                         }
-                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        tokio::select! {
+                            _ = &mut notified => break,
+                            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                        }
                     }
                     drop(shared_holder);
                 });
@@ -2771,9 +2833,18 @@ mod tests {
                 releaser.await.expect("shared holder task must finish");
 
                 assert_eq!(outcome.new_pool_count, 2);
+                assert_eq!(
+                    retry_attempts.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "Attempt 1 must time out under the held shared lock and Attempt 2 must succeed"
+                );
                 assert!(
                     observed_save_gate_locked.load(std::sync::atomic::Ordering::SeqCst),
                     "elected writer topology reload must hold live self.pool_meta_save_gate during pool.bin commit"
+                );
+                assert!(
+                    observed_save_gate_free_during_backoff.load(std::sync::atomic::Ordering::SeqCst),
+                    "elected writer topology reload must release live self.pool_meta_save_gate before retry backoff"
                 );
                 for pool in &outcome.store.pools {
                     pool.stop_endpoint_monitor();
@@ -2850,10 +2921,19 @@ mod tests {
 
                 let reload_shutdown = CancellationToken::new();
                 let cancel_trigger = reload_shutdown.clone();
-                let cancel_task = tokio::spawn(async move {
-                    // Cancel after Attempt 1 times out so backoff cancellation is exercised.
-                    tokio::time::sleep(Duration::from_millis(1_300)).await;
-                    cancel_trigger.cancel();
+                let retry_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let observed_save_gate_free_during_backoff = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let retry_attempts_hook = Arc::clone(&retry_attempts);
+                let free_flag_hook = Arc::clone(&observed_save_gate_free_during_backoff);
+                let store_hook = Arc::clone(&store);
+                let _retry_hook = ScopedPoolMetaLockRetryHook::install(move |attempt| {
+                    retry_attempts_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if store_hook.pool_meta_save_gate.try_read().is_ok() {
+                        free_flag_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if attempt == 1 {
+                        cancel_trigger.cancel();
+                    }
                 });
 
                 let started = Instant::now();
@@ -2871,8 +2951,16 @@ mod tests {
                     Ok(_) => panic!("cancelled reload must abort instead of burning every retry attempt"),
                     Err(err) => err,
                 };
-                cancel_task.await.expect("cancel task must finish");
 
+                assert_eq!(
+                    retry_attempts.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "cancellation during first retry backoff must stop before Attempt 2"
+                );
+                assert!(
+                    observed_save_gate_free_during_backoff.load(std::sync::atomic::Ordering::SeqCst),
+                    "live self.pool_meta_save_gate must be free during retry backoff"
+                );
                 assert!(err.to_string().contains("cancelled"), "expected cancellation error, got: {err}");
                 assert!(
                     started.elapsed() < Duration::from_secs(4),
@@ -2959,8 +3047,40 @@ mod tests {
                     .await
                     .expect("acquire shared pool.bin read lock");
 
+                let observed_save_gate_locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let observed_save_gate_free_during_backoff = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let retry_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let first_retry_observed = Arc::new(tokio::sync::Notify::new());
+
+                let store_hook = Arc::clone(&store);
+                let free_flag_hook = Arc::clone(&observed_save_gate_free_during_backoff);
+                let retry_attempts_hook = Arc::clone(&retry_attempts);
+                let first_retry_hook = Arc::clone(&first_retry_observed);
+                let _retry_hook = ScopedPoolMetaLockRetryHook::install(move |attempt| {
+                    retry_attempts_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if store_hook.pool_meta_save_gate.try_read().is_ok() {
+                        free_flag_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if attempt == 1 {
+                        first_retry_hook.notify_one();
+                    }
+                });
+
+                let observed_save_gate_locked_bg = Arc::clone(&observed_save_gate_locked);
+                let store_bg = Arc::clone(&store);
+                let first_retry_wait = Arc::clone(&first_retry_observed);
                 let releaser = tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(2_400)).await;
+                    let notified = first_retry_wait.notified();
+                    tokio::pin!(notified);
+                    loop {
+                        if store_bg.pool_meta_save_gate.try_read().is_err() {
+                            observed_save_gate_locked_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        tokio::select! {
+                            _ = &mut notified => break,
+                            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                        }
+                    }
                     drop(shared_holder);
                 });
 
@@ -2979,6 +3099,19 @@ mod tests {
 
                 assert_eq!(outcome.previous_pool_count, 2);
                 assert_eq!(outcome.new_pool_count, 1);
+                assert_eq!(
+                    retry_attempts.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "decommission removal Attempt 1 must hit LockError::Timeout before holder drops, and Attempt 2 must succeed"
+                );
+                assert!(
+                    observed_save_gate_locked.load(std::sync::atomic::Ordering::SeqCst),
+                    "elected writer decommission removal must hold live self.pool_meta_save_gate during pool.bin commit"
+                );
+                assert!(
+                    observed_save_gate_free_during_backoff.load(std::sync::atomic::Ordering::SeqCst),
+                    "elected writer decommission removal must release live self.pool_meta_save_gate before retry backoff"
+                );
                 for pool in &outcome.store.pools {
                     pool.stop_endpoint_monitor();
                 }
