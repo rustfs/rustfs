@@ -51,6 +51,31 @@ def archive(path, members, binary):
 
 
 class ReleaseBuildTests(unittest.TestCase):
+    def test_arm_musl_selects_lld_and_preserves_existing_rustflags(self):
+        setup = next(step for step in workflow_document(SOURCE)['jobs']['build-rustfs']['steps']
+                     if step.get('uses') == './.github/actions/setup')
+        selector = setup['with'].get('install-fast-linker', 'false')
+        match = re.fullmatch(r"\$\{\{ matrix.target == '([^']+)' \}\}", selector)
+        self.assertIsNotNone(match, 'Native ARM musl must opt in to the shared linker setup')
+        for target in MATRIX:
+            self.assertEqual(target['target'] == match[1], target['target_id'] == 'linux-aarch64-musl')
+
+        shared = workflow_document((ROOT / '.github/actions/setup/action.yml').read_text())
+        body = next(step['run'] for step in shared['runs']['steps']
+                    if step.get('name') == 'Install fast linker (lld) and configure RUSTFLAGS (Ubuntu)')
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'github-env'
+            calls = Path(directory) / 'apt-calls'
+            script = 'sudo() { printf "%s\\n" "$*" >> "$APT_CALLS"; };\n' + body
+            result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', script],
+                                    env={**os.environ, 'GITHUB_ENV': str(output), 'APT_CALLS': str(calls),
+                                         'RUSTFLAGS': '-C target-feature=+crt-static'},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('install -y lld', calls.read_text())
+            self.assertEqual(output.read_text().strip(),
+                             'RUSTFLAGS=-C target-feature=+crt-static -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=2')
+
     def test_candidate_callers_and_all_nested_build_jobs_stay_read_only(self):
         read_only = {"actions": "read", "contents": "read"}
         build = workflow_document(SOURCE)
@@ -177,7 +202,8 @@ BIN
                 environment = {**os.environ, 'BUILD_TYPE': 'candidate', 'VERSION': version,
                                'TARGET_ID': target['target_id'], 'BUILD_TARGET': target['target'],
                                'BUILD_OS': target['platform'] + '-' + target['target'].split('-')[0],
-                               'RUSTFLAGS': '-C target-feature=+crt-static' if target['target_id'] == 'linux-x86_64-musl' else '',
+                               'RUSTFLAGS': {'linux-x86_64-musl': '-C target-feature=+crt-static',
+                                             'linux-aarch64-musl': '-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=2'}.get(target['target_id'], ''),
                                'PATH': str(tools) + os.pathsep + os.environ['PATH']}
                 result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', script], cwd=path,
                                         env=environment, capture_output=True, text=True)
@@ -196,6 +222,8 @@ BIN
                     self.assertIn('-C force-frame-pointers=yes', rustflags)
                     if target['target_id'] == 'linux-x86_64-musl':
                         self.assertEqual(rustflags, '-C target-feature=+crt-static -C force-frame-pointers=yes')
+                    elif target['target_id'] == 'linux-aarch64-musl':
+                        self.assertEqual(rustflags, '-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=2 -C force-frame-pointers=yes')
                 else:
                     self.assertNotIn('-C force-frame-pointers=yes', rustflags)
 
