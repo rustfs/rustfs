@@ -35789,6 +35789,31 @@ mod replica_delete_marker_redelivery_tests {
     }
 
     #[tokio::test]
+    async fn replica_marker_creation_preserves_data_with_a_drive_offline() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "replica-marker-degraded";
+        let key = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let now = OffsetDateTime::now_utc();
+        let data = put_data_version(&set, bucket, key, now - time::Duration::seconds(1)).await;
+        let marker = Uuid::new_v4();
+        disks[0].force_offline_for_test();
+
+        let created = set
+            .delete_object(bucket, key, replica_marker_create_options(marker, now))
+            .await
+            .expect("deliver a marker with write quorum");
+        assert!(created.delete_marker);
+        assert_eq!(created.version_id, Some(marker));
+        assert!(current_is_hidden(&set, bucket, key).await);
+        for versions in versions_on_every_disk(&disks[1..], bucket, key).await {
+            assert_eq!(versions, vec![(Some(marker), VersionType::Delete), (Some(data), VersionType::Object)]);
+        }
+    }
+
+    #[tokio::test]
     async fn redelivered_replica_marker_creation_keeps_the_marker() {
         let (_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
         let bucket = "replica-marker-redelivery";

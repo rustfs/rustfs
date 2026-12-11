@@ -426,6 +426,31 @@ fn replica_marker_creation_preserves_versions_without_delete_object_version() {
         assert!(!preserved.delete_marker);
         assert_eq!(preserved.version_id.expect("surviving version").to_string(), data);
 
+        // A legacy grant for permanent version deletion does not authorize
+        // marker creation. An explicit query must still select the version action.
+        let legacy = serde_json::json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Principal":{"AWS":"*"},"Action":["s3:DeleteObjectVersion","s3:ReplicateDelete"],"Resource":format!("arn:aws:s3:::{bucket}/*")}
+        ]});
+        store
+            .update_bucket_metadata_config(
+                &bucket,
+                crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_POLICY_CONFIG,
+                serde_json::to_vec(&legacy).expect("encode legacy policy"),
+            )
+            .await
+            .expect("publish legacy version-only policy");
+        for prefix in ["rustfs", "minio"] {
+            let mut create = replica(prefix, &marker).build();
+            let denied = authorize_delete_object(&slot, &mut create, &bucket, "key", None)
+                .await
+                .expect_err("marker creation requires DeleteObject");
+            assert_eq!(denied.code(), &S3ErrorCode::AccessDenied);
+            let mut purge = replica(prefix, &marker).build();
+            authorize_delete_object(&slot, &mut purge, &bucket, "key", Some(&marker))
+                .await
+                .expect("explicit version deletion remains authorized");
+        }
+
         let policy = serde_json::json!({"Version":"2012-10-17","Statement":[
             {"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:DeleteObject","Resource":format!("arn:aws:s3:::{bucket}/*")}
         ]});
