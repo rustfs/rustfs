@@ -136,7 +136,7 @@ thread_local! {
 }
 
 /// Runs `f` with both caches disabled on this thread, to compare against.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) async fn bypassed<T>(f: impl Future<Output = T>) -> T {
     BYPASS.with(|bypass| bypass.set(true));
     let out = f.await;
@@ -427,7 +427,7 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
-    #[cfg(unix)]
+    #[cfg(all(unix, any(test, target_os = "linux")))]
     pub(crate) fn of(path: &Path) -> std::io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
         #[cfg(test)]
@@ -444,7 +444,7 @@ impl Stamp {
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(all(not(unix), test))]
     pub(crate) fn of(_path: &Path) -> std::io::Result<Self> {
         Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "stamps need unix metadata"))
     }
@@ -531,13 +531,13 @@ fn frozen_stamp(path: &Path) -> Option<Stamp> {
 /// back-dated an hour: the directory looks quiet, and no change to it shows
 /// in its stamp, as after a wall-clock step back. Only the RustFS generation
 /// can then invalidate its listing.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) struct FrozenStamp {
     root: u32,
     relative: Vec<u8>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn freeze_stamp(dir: &Path) -> FrozenStamp {
     let (root, relative) = split_root(dir).expect("frozen directory below a registered disk root");
     let mut stamp = Stamp::of(dir).expect("stamp of the frozen directory");
@@ -547,7 +547,7 @@ pub(crate) fn freeze_stamp(dir: &Path) -> FrozenStamp {
     FrozenStamp { root, relative }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 impl Drop for FrozenStamp {
     fn drop(&mut self) {
         FROZEN_STAMPS
@@ -732,7 +732,7 @@ pub(crate) fn install(dir: &Path, ticket: ReadTicket, stamp: Stamp, mut listing:
 }
 
 /// Whether `dir` currently has a listing that would pass its generation check.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn is_cached(dir: &Path) -> bool {
     directory_slot(dir).is_some_and(|slot| lookup(dir, slot).is_some())
 }
@@ -783,10 +783,10 @@ pub(crate) fn frozen_object_stamps(dir: &Path) -> Option<ObjectStamps> {
 /// with `stamps` back-dated an hour: it looks quiet, and no change to it
 /// shows in its stamps, as after a wall-clock step back. Only the RustFS
 /// generation can then invalidate its cached read.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) struct FrozenObject(PathBuf);
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn freeze_object_stamps(dir: &Path, mut stamps: ObjectStamps) -> FrozenObject {
     for stamp in [&mut stamps.dir, &mut stamps.meta] {
         stamp.mtime = (stamp.mtime.0 - 3600, stamp.mtime.1);
@@ -796,7 +796,7 @@ pub(crate) fn freeze_object_stamps(dir: &Path, mut stamps: ObjectStamps) -> Froz
     FrozenObject(dir.to_path_buf())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 impl Drop for FrozenObject {
     fn drop(&mut self) {
         FROZEN_OBJECTS.lock().retain(|(frozen, _)| *frozen != self.0);

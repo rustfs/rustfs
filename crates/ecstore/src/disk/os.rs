@@ -2978,6 +2978,8 @@ pub(crate) struct DiskBlockingQueue {
     fsync_worker_policy: FsyncWorkerPolicy,
     #[cfg(test)]
     before_idle_spin: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    after_response_sent: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3053,6 +3055,8 @@ impl DiskBlockingQueue {
             fsync_worker_policy,
             #[cfg(test)]
             before_idle_spin: Mutex::new(None),
+            #[cfg(test)]
+            after_response_sent: Mutex::new(None),
         })
     }
 
@@ -3271,6 +3275,8 @@ impl DiskBlockingQueue {
         let (tx, rx) = oneshot::channel();
         let dispatch = StageTimer::new(true, stages.0);
         let resource_unit = super::io_admission::current_resource_unit();
+        #[cfg(test)]
+        let after_response_sent = self.after_response_sent.lock().take();
         self.enqueue_on_lane(
             lane,
             Box::new(move || {
@@ -3279,7 +3285,13 @@ impl DiskBlockingQueue {
                 drop(dispatch);
                 let _execution = StageTimer::new(true, stages.1);
                 let result = operation(&|| tx.is_closed());
+                // Native work has ended before its waiter observes completion.
+                drop(_resource_unit);
                 let _ = tx.send(result);
+                #[cfg(test)]
+                if let Some(after_response_sent) = after_response_sent {
+                    after_response_sent();
+                }
             }),
         );
         rx.await.map_err(|err| io::Error::other(format!("{label}: {err}")))?
@@ -5316,6 +5328,7 @@ pub(crate) mod multipart_source_syscall_failures {
         arm(&FAILURES, stage, path, error, false)
     }
     /// Fails the first `stage` on any direct child of `dir`.
+    #[cfg(target_os = "linux")]
     pub(crate) fn fail_once_below(stage: Stage, dir: &Path, kind: io::ErrorKind) -> FailureGuard {
         let error = io::Error::new(kind, "injected native physical syscall failure");
         arm(&FAILURES_BELOW, stage, dir, error, true)
@@ -14978,6 +14991,75 @@ mod tests {
                     .expect("idle worker retires without stranded jobs");
                 }
                 assert_eq!(completed.load(Ordering::Relaxed), 8 * 8 * 64);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resource_disk_queue_releases_unit_before_publishing_completion() {
+        use crate::disk::io_admission::with_background_resource_unit;
+        use rustfs_concurrency::adaptive::AdaptiveAdmission;
+        use std::num::NonZeroU16;
+
+        for lane in [
+            DiskBlockingLane::Foreground,
+            DiskBlockingLane::Isolated,
+            DiskBlockingLane::Fsync,
+            DiskBlockingLane::MetadataRead,
+        ] {
+            for fail in [false, true] {
+                let queue = DiskBlockingQueue::new();
+                let gate = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
+                let (paused_tx, paused_rx) = oneshot::channel();
+                let (release_tx, release_rx) = oneshot::channel::<()>();
+                let (finished_tx, finished_rx) = oneshot::channel();
+                *queue.after_response_sent.lock() = Some(Box::new(move || {
+                    let _ = paused_tx.send(());
+                    let _ = release_rx.blocking_recv();
+                    let _ = finished_tx.send(());
+                }));
+                let result = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    with_background_resource_unit(
+                        gate.acquire().await,
+                        queue.run_on_lane(
+                            lane,
+                            "completion ordering test failed",
+                            DiskBlockingQueue::test_stages_for_lane(lane),
+                            move |_| {
+                                if fail {
+                                    Err(io::Error::other("expected native operation failure"))
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                        ),
+                    ),
+                )
+                .await;
+                let paused = tokio::time::timeout(Duration::from_secs(5), paused_rx).await;
+                let retained_at_completion = gate.snapshot().active;
+                // Always release the blocking worker before asserting, including in the negative control.
+                drop(release_tx);
+                let finished = tokio::time::timeout(Duration::from_secs(5), finished_rx).await;
+
+                paused
+                    .expect("worker reached completion pause")
+                    .expect("worker reported completion pause");
+                finished
+                    .expect("worker cleanup completed")
+                    .expect("worker reported cleanup completion");
+                let result = result.expect("the response must arrive before worker cleanup");
+                if fail {
+                    assert_eq!(result.expect_err("native failure must reach its caller").kind(), io::ErrorKind::Other);
+                } else {
+                    result.expect("native success must reach its caller");
+                }
+                assert_eq!(
+                    retained_at_completion, 0,
+                    "completed native work must return its unit before notifying its waiter"
+                );
+                assert_eq!(gate.snapshot().active, 0, "the worker must not retain its producer after cleanup");
             }
         }
     }

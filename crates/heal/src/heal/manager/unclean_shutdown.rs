@@ -725,8 +725,22 @@ impl HealManager {
         let notify = self.notify.clone();
         let cancelled = self.cancel_token.clone();
         let runtime = self.runtime.clone();
+        let large_cluster = storage.total_cluster_drives() >= 256;
         work.spawn(move |_| async move {
-            let mut ticker = runtime.interval_skip(config.read().await.heal_interval);
+            let base_interval = config.read().await.heal_interval;
+            let effective = if large_cluster {
+                base_interval.max(Duration::from_secs(30))
+            } else {
+                base_interval
+            };
+            if large_cluster {
+                let jitter_ms = (uuid::Uuid::new_v4().as_u128() as u64) % 30_000;
+                tokio::select! {
+                    _ = cancelled.cancelled() => return,
+                    _ = runtime.sleep(Duration::from_secs(15) + Duration::from_millis(jitter_ms)) => {}
+                }
+            }
+            let mut ticker = runtime.interval_skip(effective);
             while !pending.is_empty() {
                 tokio::select! {
                     _ = cancelled.cancelled() => return,

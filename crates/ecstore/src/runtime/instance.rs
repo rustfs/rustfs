@@ -79,6 +79,46 @@ pub(crate) const SCANNER_PUBLICATION_LEASE_MAX_ENTRIES: usize = 256;
 /// have started movement after the lease was abandoned.
 pub(crate) const SCANNER_PUBLICATION_LEASE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
+const POOL_SPACE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+const POOL_SPACE_CACHE_MAX_ENTRIES: usize = 1024;
+
+type PoolSpaceCacheKey = (u64, usize, usize);
+type PoolSpaceCacheEntry = (std::time::Instant, Vec<Option<crate::disk::DiskInfo>>);
+
+/// Bounded short-TTL cache of healthy set-level `DiskInfo` vectors for multi-pool
+/// write placement, automatically scoped by topology hot-reload generation.
+#[derive(Debug, Default)]
+pub(crate) struct PoolSpaceDiskInfoCache {
+    entries: parking_lot::RwLock<HashMap<PoolSpaceCacheKey, PoolSpaceCacheEntry>>,
+}
+
+impl PoolSpaceDiskInfoCache {
+    pub(crate) fn get(&self, generation: u64, pool_idx: usize, set_idx: usize) -> Option<Vec<Option<crate::disk::DiskInfo>>> {
+        self.get_with_ttl(generation, pool_idx, set_idx, POOL_SPACE_CACHE_TTL)
+    }
+
+    pub(crate) fn get_with_ttl(
+        &self,
+        generation: u64,
+        pool_idx: usize,
+        set_idx: usize,
+        ttl: std::time::Duration,
+    ) -> Option<Vec<Option<crate::disk::DiskInfo>>> {
+        let guard = self.entries.read();
+        let (cached_at, infos) = guard.get(&(generation, pool_idx, set_idx))?;
+        (cached_at.elapsed() < ttl).then(|| infos.clone())
+    }
+
+    pub(crate) fn insert(&self, generation: u64, pool_idx: usize, set_idx: usize, infos: Vec<Option<crate::disk::DiskInfo>>) {
+        let now = std::time::Instant::now();
+        let mut guard = self.entries.write();
+        if guard.len() >= POOL_SPACE_CACHE_MAX_ENTRIES {
+            guard.retain(|&(entry_gen, _, _), (ts, _)| entry_gen == generation && ts.elapsed() < POOL_SPACE_CACHE_TTL);
+        }
+        guard.insert((generation, pool_idx, set_idx), (now, infos));
+    }
+}
+
 /// Observational leases hold data-movement fencing but may coexist with
 /// ordinary namespace commits; authoritative leases require a stable namespace.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -390,6 +430,10 @@ pub struct InstanceContext {
     /// miss physical directory propagation onto newly expanded pools.
     bucket_topology_gate: Arc<RwLock<()>>,
     pub(crate) bucket_validation_caches: BucketValidationCaches,
+    /// Short-lived per-generation cache of set-level [`crate::disk::DiskInfo`] snapshots
+    /// used by multi-pool write placement (`get_server_pools_available_space`) on wide
+    /// clusters (>16 total sets) to avoid firing 48+ remote `DiskInfo` RPCs per `PutObject`.
+    pub(crate) pool_space_cache: PoolSpaceDiskInfoCache,
     /// Set while an operator decommission start runs on this instance. A
     /// start runs detached from its caller, so this keeps abandoned requests
     /// and their retries from stacking concurrent starts and preflight heals.
@@ -564,6 +608,7 @@ impl InstanceContext {
             data_movement_operation_gate: Arc::new(RwLock::new(())),
             bucket_topology_gate: Arc::new(RwLock::new(())),
             bucket_validation_caches: BucketValidationCaches::default(),
+            pool_space_cache: PoolSpaceDiskInfoCache::default(),
             decommission_start_in_flight: AtomicBool::new(false),
             decommission_pauses: std::sync::Mutex::new(HashMap::new()),
             decommission_count_ledgers: std::sync::Mutex::new(HashMap::new()),
@@ -2801,5 +2846,32 @@ mod multipart_instance_authority_tests {
         assert!(matches!(replaced_local, ProofVerificationContext::Local(_)));
         assert!(replaced_local.validate_endpoint(&local_c.0[0].endpoints.as_ref()[0]).is_ok());
         assert!(replaced_local.same_authority(&ctx.multipart_proof_verification_context()));
+    }
+
+    #[test]
+    fn pool_space_disk_info_cache_scopes_by_generation_and_expires_by_ttl() {
+        let cache = PoolSpaceDiskInfoCache::default();
+        let sample = vec![Some(crate::disk::DiskInfo {
+            total: 1024 * 1024,
+            free: 512 * 1024,
+            used: 512 * 1024,
+            ..Default::default()
+        })];
+
+        assert!(cache.get(1, 0, 3).is_none());
+        cache.insert(1, 0, 3, sample);
+
+        let hit = cache.get(1, 0, 3).expect("same generation must hit");
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].as_ref().map(|d| d.free), Some(512 * 1024));
+
+        assert!(
+            cache.get(2, 0, 3).is_none(),
+            "hot-reload topology generation bump must invalidate cached pool space"
+        );
+        assert!(
+            cache.get_with_ttl(1, 0, 3, std::time::Duration::ZERO).is_none(),
+            "zero TTL must treat cached snapshot as expired"
+        );
     }
 }

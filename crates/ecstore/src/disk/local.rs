@@ -9764,63 +9764,91 @@ impl LocalDisk {
             slot_cohort,
         };
         let root_clone = root.clone();
+        let cached_physical_device_ids: Arc<OnceLock<Vec<String>>> = Arc::new(OnceLock::new());
         let update_fn: UpdateFn<DiskInfo> = Box::new(move || {
             let disk_id = id;
             let root = root_clone.clone();
+            let physical_device_ids_cell = Arc::clone(&cached_physical_device_ids);
             Box::pin(async move {
-                match get_disk_info(root.clone()).await {
-                    Ok((info, is_root_disk)) => {
-                        let physical_device_ids = match win32_volume_path(&root).and_then(|volume_path| {
-                            rustfs_utils::os::get_physical_device_ids(volume_path.to_string_lossy().as_ref())
-                        }) {
-                            Ok(ids) => ids,
-                            Err(err) => {
-                                warn!(
-                                    event = EVENT_DISK_LOCAL_STARTUP_CLEANUP,
-                                    component = LOG_COMPONENT_ECSTORE,
-                                    subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
-                                    root = ?root,
-                                    state = "physical_device_id_lookup_failed",
-                                    error = ?err,
-                                    "Disk local startup metadata lookup failed"
-                                );
-                                Vec::new()
-                            }
+                let root_disk_threshold = runtime_sources::root_disk_threshold_for_erasure_disk().await;
+                let probe =
+                    tokio::task::spawn_blocking(move || -> Result<(rustfs_utils::os::DiskInfo, bool, Vec<String>, bool)> {
+                        let drive_path = root.to_string_lossy().to_string();
+                        check_path_length(&drive_path)?;
+                        let disk_info = win32_volume_path(Path::new(&drive_path))
+                            .and_then(|volume_path| get_info(&volume_path))
+                            .inspect_err(|err| {
+                                log_startup_disk_io_error("get_disk_info_stat", Path::new(&drive_path), err);
+                            })?;
+                        let is_root_disk = match root_disk_threshold {
+                            Some(threshold) if threshold > 0 => disk_info.total <= threshold,
+                            Some(_) => is_root_disk(&drive_path, SLASH_SEPARATOR).unwrap_or_default(),
+                            None => false,
                         };
+                        let physical_device_ids = physical_device_ids_cell
+                            .get_or_init(|| {
+                                match win32_volume_path(&root).and_then(|volume_path| {
+                                    rustfs_utils::os::get_physical_device_ids(volume_path.to_string_lossy().as_ref())
+                                }) {
+                                    Ok(ids) => ids,
+                                    Err(err) => {
+                                        warn!(
+                                            event = EVENT_DISK_LOCAL_STARTUP_CLEANUP,
+                                            component = LOG_COMPONENT_ECSTORE,
+                                            subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                                            root = ?root,
+                                            state = "physical_device_id_lookup_failed",
+                                            error = ?err,
+                                            "Disk local startup metadata lookup failed"
+                                        );
+                                        Vec::new()
+                                    }
+                                }
+                            })
+                            .clone();
                         // An erasure-set heal drops a marker on the disks it is
                         // rebuilding (see rustfs-heal); surface it so scanner
                         // coordination, lock selection and admin/metrics see
-                        // the rebuild. Refreshed with this cache (~1s).
-                        let healing = tokio::fs::try_exists(root.join(RUSTFS_META_BUCKET).join(super::HEALING_MARKER_PATH))
-                            .await
+                        // the rebuild. Refreshed with this cache (~2s).
+                        let healing = root
+                            .join(RUSTFS_META_BUCKET)
+                            .join(super::HEALING_MARKER_PATH)
+                            .try_exists()
                             .unwrap_or(false);
-                        let disk_info = DiskInfo {
-                            total: info.total,
-                            free: info.free,
-                            used: info.used,
-                            used_inodes: info.files.saturating_sub(info.ffree),
-                            free_inodes: info.ffree,
-                            major: info.major,
-                            minor: info.minor,
-                            fs_type: info.fstype,
-                            root_disk: is_root_disk,
-                            physical_device_ids,
-                            id: disk_id,
-                            healing,
-                            ..Default::default()
-                        };
-                        // if root {
-                        //     return Err(Error::new(DiskError::DriveIsRoot));
-                        // }
+                        Ok((disk_info, is_root_disk, physical_device_ids, healing))
+                    })
+                    .await
+                    .map_err(DiskError::from)?;
 
-                        Ok(disk_info)
-                    }
+                match probe {
+                    Ok((info, is_root_disk, physical_device_ids, healing)) => Ok(DiskInfo {
+                        total: info.total,
+                        free: info.free,
+                        used: info.used,
+                        used_inodes: info.files.saturating_sub(info.ffree),
+                        free_inodes: info.ffree,
+                        major: info.major,
+                        minor: info.minor,
+                        fs_type: info.fstype,
+                        root_disk: is_root_disk,
+                        physical_device_ids,
+                        id: disk_id,
+                        healing,
+                        ..Default::default()
+                    }),
                     Err(err) => Err(err.into()),
                 }
             })
         });
 
-        let cache = Cache::new(update_fn, Duration::from_secs(1), Opts::default());
+        let cache = Cache::new(
+            update_fn,
+            Duration::from_secs(2),
+            Opts {
+                return_last_good: true,
+                no_wait: true,
+            },
+        );
 
         // TODO(backlog): add O_DIRECT I/O support for performance-critical paths
         // TODO(backlog): populate DiskInfo in constructor

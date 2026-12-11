@@ -1197,7 +1197,16 @@ impl RemotePeerS3Client {
     }
 
     pub fn new(node: Option<Node>, pools: Option<Vec<usize>>) -> Self {
-        let addr = node.as_ref().map(|v| v.url.to_string()).unwrap_or_default();
+        let addr = node
+            .as_ref()
+            .map(|v| {
+                if !v.grid_host.is_empty() {
+                    v.grid_host.clone()
+                } else {
+                    v.url.to_string()
+                }
+            })
+            .unwrap_or_default();
         let client = Self {
             pools,
             addr,
@@ -3425,5 +3434,19 @@ mod tests {
             recorded_mixed.contains(&Level::ERROR),
             "real quorum failure must still emit ERROR, got {recorded_mixed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn remote_peer_s3_client_uses_canonical_grid_host_to_share_control_channel() {
+        let ep = crate::layout::endpoint::Endpoint::try_from("http://node02:9000/data/rustfs1").expect("valid endpoint");
+        let node = Node {
+            url: ep.url.clone(),
+            pools: vec![0],
+            is_local: false,
+            grid_host: ep.grid_host(),
+        };
+        let client = RemotePeerS3Client::new(Some(node), Some(vec![0]));
+        assert_eq!(client.addr, "http://node02:9000");
+        drop(client);
     }
 }
