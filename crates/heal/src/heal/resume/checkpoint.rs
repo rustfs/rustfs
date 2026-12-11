@@ -545,7 +545,7 @@ impl CheckpointManager {
         Self::load_resumable(disk, task_id).await.map(|_| true)
     }
 
-    pub(super) async fn load_resumable(disk: &DiskStore, task_id: &str) -> Result<Option<Self>> {
+    pub(in crate::heal) async fn load_resumable(disk: &DiskStore, task_id: &str) -> Result<Option<Self>> {
         validate_resume_task_id(task_id)?;
         if Self::is_blocked(disk, task_id).await {
             return Err(Error::InvalidCheckpoint(format!("Resume task {task_id} has a blocked checkpoint")));

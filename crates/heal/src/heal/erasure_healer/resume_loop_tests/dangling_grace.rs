@@ -52,7 +52,7 @@ async fn replacement_env() -> Env {
     .await
     .expect("replacement intent should persist before scanning");
     env.resume
-        .prepare_replacement_bucket_pass(env.storage.as_ref())
+        .prepare_replacement_bucket_pass(env.storage.as_ref(), None)
         .await
         .expect("the new replacement generation must admit its bucket identities before direct execution");
     // Admission durably resets the companion checkpoint. Reload its current

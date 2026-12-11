@@ -272,7 +272,7 @@ impl HealTask {
             buckets = if state.completed {
                 state.replacement_buckets
             } else {
-                self.await_with_control(manager.prepare_replacement_bucket_pass(self.storage.as_ref()))
+                self.await_with_control(manager.prepare_replacement_bucket_pass(self.storage.as_ref(), None))
                     .await?
             };
             Some((disk, manager, identities))
