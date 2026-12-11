@@ -366,6 +366,9 @@ jobs:
           # finds that tag's own warm cache and falls back to main's.
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           install-cross-tools: ${{ matrix.cross }}
+          # GNU ld can overflow CALL26 relocations in large static ARM binaries.
+          # Keep the target's Cortex-A53 workaround and use LLD branch thunks.
+          install-fast-linker: ${{ matrix.target == 'aarch64-unknown-linux-musl' }}
           install-test-tools: 'false'
 
       - name: Download static console assets
