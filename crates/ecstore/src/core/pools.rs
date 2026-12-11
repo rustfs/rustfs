@@ -14673,17 +14673,6 @@ impl ECStore {
                 "exact delete object identity changed before capacity reconciliation",
             ));
         }
-        if self.single_pool()
-            && !self
-                .pool_meta
-                .read()
-                .await
-                .pools
-                .iter()
-                .any(|pool| pool.decommission.is_some())
-        {
-            return Ok(());
-        }
 
         let (reconciliations, model_version) = {
             let save_guard = self.pool_meta_save_gate.read().await;
