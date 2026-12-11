@@ -243,10 +243,30 @@ mod tests {
 
     #[test]
     fn every_code_matches_the_s3s_default_message() {
+        // Live S3 does not always match the pinned legacy renderer. Each entry is a
+        // code whose RustFS message deliberately follows live AWS, pinned exactly so
+        // the divergence cannot drift. The only entry: live AWS returned the
+        // EntityTooSmall message without "object" and without a trailing period on
+        // 2026-12-10 (issue #10209).
+        const LIVE_AWS_MESSAGES: &[(&str, &str)] =
+            &[("EntityTooSmall", "Your proposed upload is smaller than the minimum allowed size")];
+
+        fn live_aws_message(name: &str) -> Option<&'static str> {
+            LIVE_AWS_MESSAGES
+                .iter()
+                .find(|(code, _)| *code == name)
+                .map(|(_, message)| *message)
+        }
+
         let mut mismatches = Vec::new();
         for code in S3ErrorCode::NAMED {
             let legacy_error = legacy_s3s::S3Error::new(oracle(code.as_str()));
             let owned_error = S3Error::with_default_message(code.clone());
+            if let Some(live) = live_aws_message(code.as_str()) {
+                assert_eq!(owned_error.message(), Some(live), "{code} must carry the live AWS message");
+                assert_eq!(code.default_message(), Some(live), "{code} default must carry the live AWS message");
+                continue;
+            }
             assert_eq!(owned_error.message(), legacy_error.message(), "{code}");
             let legacy = legacy_error.code().default_message();
             if legacy.is_none() {
