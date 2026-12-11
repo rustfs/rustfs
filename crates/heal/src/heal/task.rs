@@ -155,6 +155,10 @@ pub enum HealType {
 }
 
 impl HealType {
+    pub(crate) fn is_automatic_replacement(&self, source: HealRequestSource, endpoints: &[String]) -> bool {
+        source == HealRequestSource::AutoHeal && matches!(self, Self::ErasureSet { .. }) && !endpoints.is_empty()
+    }
+
     pub(crate) fn kind_label(&self) -> &'static str {
         match self {
             Self::Cluster => "cluster",
@@ -1300,10 +1304,7 @@ impl HealTask {
     }
 
     async fn execute_with_owner(&self, parent: Option<super::manager::HealWork>) -> Result<()> {
-        if self.source == HealRequestSource::AutoHeal
-            && !self.heal_endpoints.is_empty()
-            && matches!(self.heal_type, HealType::ErasureSet { .. })
-        {
+        if self.heal_type.is_automatic_replacement(self.source, &self.heal_endpoints) {
             // The waiter may be cancelled or dropped while storage owns a
             // blocking write. Keep the entire executor, including its leases,
             // alive until that write and failure persistence have finished.

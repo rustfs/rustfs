@@ -666,7 +666,7 @@ impl ErasureSetHealer {
             {
                 // Resume is published before its companion checkpoint reset.
                 // Finish that rewind after a crash before clearing the obligation.
-                checkpoint_manager.reset_after_delete_recovery().await?;
+                checkpoint_manager.reset_for_full_rescan().await?;
                 resume_manager.set_delete_recovery_rescan_pending(false).await?;
             }
             if self.admin_task.is_none()
@@ -1026,7 +1026,7 @@ impl ErasureSetHealer {
             // background worker settled and collected its proof before this
             // retry. Aggregate counters only support a whole-set rewind.
             resume_manager.restart_scan_after_delete_recovery().await?;
-            checkpoint_manager.reset_after_delete_recovery().await?;
+            checkpoint_manager.reset_for_full_rescan().await?;
             resume_manager.set_delete_recovery_rescan_pending(false).await?;
             return Err(Error::transient_skip("Delete recovery settled; ordinary coverage must be rescanned"));
         }

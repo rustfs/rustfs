@@ -123,7 +123,7 @@ impl HealTask {
             None
         };
 
-        let mut is_auto_replacement = matches!(self.source, HealRequestSource::AutoHeal) && !self.heal_endpoints.is_empty();
+        let mut is_auto_replacement = self.heal_type.is_automatic_replacement(self.source, &self.heal_endpoints);
         if is_auto_replacement
             && crate::heal::replacement_readiness::directory_backed_replacement_fallback_enabled()
             && self

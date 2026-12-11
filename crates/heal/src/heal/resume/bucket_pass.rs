@@ -112,7 +112,7 @@ impl ResumeManager {
                 CheckpointManager::new(self.disk.clone(), previous.task_id.clone()).await?
             };
             // Unlike the throttled retry writer this is durable before clearing the intent.
-            checkpoint.reset_after_delete_recovery().await?;
+            checkpoint.reset_for_full_rescan().await?;
             self.state.write().await.replacement_bucket_pass_reset_pending = false;
             self.save_state_strict().await?;
         }
