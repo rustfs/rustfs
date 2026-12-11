@@ -10199,9 +10199,8 @@ async fn test_replication_check_flags_version_minting_target() -> TestResult {
         "the failure must carry a machine-readable code: {payload}"
     );
     // The probe PUT itself succeeded (fidelity is judged from its response).
-    // The mutation phases address the id the target assigned — the ledger
-    // the worker records per object (rustfs/backlog#2340) — so they run and
-    // pass on a drifting target, and cleanup uses the same id.
+    // Marker creation uses a fresh source ID. Purge and cleanup use
+    // the version IDs the target returned.
     assert_eq!(target_report["Phases"]["Put"]["Status"], "OK", "{payload}");
     assert_eq!(target_report["Phases"]["DeleteMarker"]["Status"], "OK", "{payload}");
     assert_eq!(target_report["Phases"]["VersionDelete"]["Status"], "OK", "{payload}");
@@ -10223,6 +10222,28 @@ async fn test_replication_check_flags_version_minting_target() -> TestResult {
         uuid::Uuid::parse_str(probe_query_version).is_ok(),
         "the probe versionId query must be the source uuid, got {probe_query_version}"
     );
+
+    let marker = target
+        .requests()
+        .into_iter()
+        .find(|request| request.operation == FakeTargetOperation::DeleteObject && request.version_id.is_none())
+        .ok_or("expected marker creation without a versionId query")?;
+    let marker_id = marker
+        .source_version_id
+        .as_deref()
+        .ok_or("marker source version ID missing")?;
+    assert!(!uuid::Uuid::parse_str(marker_id)?.is_nil());
+    assert_ne!(marker_id, probe_query_version);
+    let purge = target
+        .requests()
+        .into_iter()
+        .find(|request| {
+            request.operation == FakeTargetOperation::DeleteObject
+                && request.source_version_id.is_some()
+                && request.version_id.is_some()
+        })
+        .ok_or("expected version-addressed probe purge")?;
+    assert_ne!(purge.version_id.as_deref(), Some(marker_id));
 
     // No probe residue: cleanup must address the version id the target
     // actually assigned, not the source id (which never matched anything).
