@@ -31,6 +31,7 @@ static FAILURES: LazyLock<Mutex<HashMap<String, &'static str>>> = LazyLock::new(
 struct PreformatRecoveryStorage {
     execution: Arc<ReplacementExecution>,
     historical_topology: bool,
+    ready_rebuilding_target: bool,
     probe_calls: AtomicUsize,
     identity_calls: AtomicUsize,
     change_identity_on_call: usize,
@@ -58,6 +59,9 @@ impl HealStorageAPI for PreformatRecoveryStorage {
     ) -> Result<bool> {
         if expected != self.execution.identities() {
             return Ok(false);
+        }
+        if self.ready_rebuilding_target {
+            return Ok(true);
         }
         for disk in self.execution.test_disks() {
             if !matches!(disk.get_disk_id().await, Ok(Some(id)) if !id.is_nil()) {
@@ -152,11 +156,150 @@ async fn preformat_recovery_fixture() -> (Vec<tempfile::TempDir>, ResumeManager,
         PreformatRecoveryStorage {
             execution,
             historical_topology: true,
+            ready_rebuilding_target: false,
             probe_calls: AtomicUsize::new(0),
             identity_calls: AtomicUsize::new(0),
             change_identity_on_call: usize::MAX,
         },
     )
+}
+
+async fn legacy_timeout_fixture() -> (Vec<tempfile::TempDir>, ResumeManager, PreformatRecoveryStorage) {
+    let (dirs, manager, replacement) = fixture(1).await;
+    let initial = manager.get_state().await;
+    let execution = ReplacementExecution::for_test(replacement.test_disks().to_vec(), initial.replacement_target_identities);
+    {
+        let mut state = manager.state.write().await;
+        state.replacement_phase = ReplacementPhase::Rebuilding;
+        state.retry_count = state.max_retries;
+        state.error_message = Some(Error::TaskTimeout.to_string());
+        state.complete_bucket("old-bucket");
+        state.set_resume_cursor(Some("interrupted-page".to_string()));
+    }
+    manager.save_state_strict().await.expect("persist legacy deadline exhaustion");
+    let checkpoint = CheckpointManager::new(manager.disk.clone(), initial.task_id)
+        .await
+        .expect("persist replacement checkpoint");
+    checkpoint.update_position(2, 3).await.expect("persist pre-timeout progress");
+    (
+        dirs,
+        manager,
+        PreformatRecoveryStorage {
+            execution,
+            historical_topology: false,
+            ready_rebuilding_target: true,
+            probe_calls: AtomicUsize::new(0),
+            identity_calls: AtomicUsize::new(0),
+            change_identity_on_call: usize::MAX,
+        },
+    )
+}
+
+#[tokio::test]
+async fn legacy_replacement_timeout_rearms_once_and_rewinds_after_restart() {
+    let (_dirs, manager, storage) = legacy_timeout_fixture().await;
+    let initial = manager.get_state().await;
+    assert_eq!(initial.replacement_execution_protocol, 1);
+    assert_eq!(initial.resume_cursor.as_deref(), Some("interrupted-page"));
+    let markers = storage.execution.markers().await.expect("read original markers");
+    assert!(
+        manager
+            .rearm_replacement_recovery_if_needed(&storage)
+            .await
+            .expect("admit one retry")
+    );
+
+    let manager = ResumeManager::load_replacement_intent(manager.disk.clone(), &initial.task_id)
+        .await
+        .expect("reload after admission and before traversal");
+    let admitted = manager.get_state().await;
+    assert_eq!(admitted.replacement_revision, initial.replacement_revision + 1);
+    assert_eq!(admitted.retry_count, initial.max_retries - 1);
+    assert!(admitted.resume_cursor.is_none());
+    assert!(admitted.completed_buckets.is_empty());
+    assert_eq!(admitted.pending_buckets, ["old-bucket"]);
+    assert_eq!(storage.execution.markers().await.expect("read admitted markers"), markers);
+    let checkpoint = CheckpointManager::load_from_disk(manager.disk.clone(), &initial.task_id)
+        .await
+        .expect("load rewound checkpoint");
+    assert_eq!(checkpoint.resume_position().await, (0, 0));
+    manager
+        .record_replacement_failure(&Error::TaskTimeout, admitted.max_retries)
+        .await
+        .expect("persist the outcome of an explicit deadline");
+    assert!(
+        !manager
+            .rearm_replacement_recovery_if_needed(&storage)
+            .await
+            .expect("no second retry")
+    );
+    assert_eq!(manager.get_state().await.retry_count, initial.max_retries);
+    assert_eq!(storage.execution.markers().await.expect("read terminal markers"), markers);
+}
+
+#[tokio::test]
+async fn legacy_replacement_timeout_refuses_changed_mount_owner_or_revision() {
+    let (_dirs, manager, mut storage) = legacy_timeout_fixture().await;
+    let initial = manager.get_state().await;
+    let original_execution = storage.execution.clone();
+    let mut changed_identities = initial.replacement_target_identities.clone();
+    changed_identities[0].filesystem_identity = "new-mount:fs-1:root-1".to_string();
+    storage.execution = ReplacementExecution::for_test(original_execution.test_disks().to_vec(), changed_identities);
+    assert!(matches!(
+        manager.rearm_replacement_recovery_if_needed(&storage).await,
+        Err(Error::ReplacementTargetNotReady(_))
+    ));
+    assert_eq!(manager.get_state().await, initial);
+    storage.execution = original_execution;
+
+    storage.execution.test_disks()[0]
+        .write_all(RUSTFS_META_BUCKET, HEALING_MARKER_PATH, "another-owner".into())
+        .await
+        .expect("change marker owner");
+    assert!(matches!(
+        manager.rearm_replacement_recovery_if_needed(&storage).await,
+        Err(Error::ReplacementOwnershipConflict(_))
+    ));
+    assert_eq!(manager.get_state().await, initial);
+
+    let current = ResumeManager::load_replacement_intent(manager.disk.clone(), &initial.task_id)
+        .await
+        .expect("load next writer");
+    current
+        .record_replacement_resolution_failure(&Error::other("new observation"))
+        .await
+        .expect("advance the durable revision");
+    assert!(manager.rearm_replacement_recovery_if_needed(&storage).await.is_err());
+    let persisted = ResumeManager::load_replacement_intent(manager.disk.clone(), &initial.task_id)
+        .await
+        .expect("reload after stale admission");
+    assert_eq!(persisted.get_state().await, current.get_state().await);
+}
+
+#[tokio::test]
+async fn legacy_replacement_timeout_keeps_corrupt_checkpoint_exhausted() {
+    let (_dirs, manager, storage) = legacy_timeout_fixture().await;
+    let initial = manager.get_state().await;
+    let checkpoint_path = format!("{BUCKET_META_PREFIX}/{}_{RESUME_CHECKPOINT_FILE}", initial.task_id);
+    manager
+        .disk
+        .write_all(RUSTFS_META_BUCKET, &checkpoint_path, "corrupted checkpoint".into())
+        .await
+        .expect("corrupt interrupted checkpoint");
+    assert!(manager.rearm_replacement_recovery_if_needed(&storage).await.is_err());
+    let current = ResumeManager::load_replacement_intent(manager.disk.clone(), &initial.task_id)
+        .await
+        .expect("read still-exhausted intent");
+    assert_eq!(current.get_state().await, initial);
+    assert_eq!(
+        manager
+            .disk
+            .read_all(RUSTFS_META_BUCKET, &checkpoint_path)
+            .await
+            .expect("read retained bytes")
+            .as_ref(),
+        b"corrupted checkpoint"
+    );
 }
 
 #[tokio::test]

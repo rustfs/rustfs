@@ -36,8 +36,6 @@ use std::collections::HashMap;
 
 const RUSTFS_INTERNAL_PREFIX: &str = "x-rustfs-internal-";
 const MINIO_INTERNAL_PREFIX: &str = "x-minio-internal-";
-const RUSTFS_HEADER_PREFIX: &str = "x-rustfs-";
-const MINIO_HEADER_PREFIX: &str = "x-minio-";
 
 pub(crate) const AMZ_BUCKET_REPLICATION_STATUS: &str = "X-Amz-Replication-Status";
 pub(crate) const AMZ_OBJECT_LOCK_LEGAL_HOLD: &str = "X-Amz-Object-Lock-Legal-Hold";
@@ -55,18 +53,9 @@ pub(crate) const SSEC_KEY_HEADER: &str = "x-amz-server-side-encryption-customer-
 pub(crate) const SSEC_KEY_MD5_HEADER: &str = "x-amz-server-side-encryption-customer-key-md5";
 pub(crate) const SUFFIX_ACTUAL_SIZE: &str = "actual-size";
 pub(crate) const SUFFIX_REPLICATION_STATUS: &str = "replication-status";
-pub(crate) const SUFFIX_REPLICATION_RESET_STATUS: &str = "replication-reset-status";
 
 fn internal_keys(suffix: &str) -> (String, String) {
     (format!("{RUSTFS_INTERNAL_PREFIX}{suffix}"), format!("{MINIO_INTERNAL_PREFIX}{suffix}"))
-}
-
-fn rustfs_header_key(suffix: &str) -> String {
-    format!("{RUSTFS_HEADER_PREFIX}{suffix}")
-}
-
-fn minio_header_key(suffix: &str) -> String {
-    format!("{MINIO_HEADER_PREFIX}{suffix}")
 }
 
 pub(crate) fn internal_key_rustfs(suffix: &str) -> String {
@@ -103,10 +92,11 @@ pub(crate) fn get_consistent_internal_metadata<'a>(map: &'a HashMap<String, Stri
     value.map(String::as_str)
 }
 
-pub(crate) fn get_header_metadata(map: &HashMap<String, String>, suffix: &str) -> Option<String> {
-    let rustfs_key = rustfs_header_key(suffix);
-    let minio_key = minio_header_key(suffix);
-    map.get(&rustfs_key).cloned().or_else(|| map.get(&minio_key).cloned())
+/// Borrow the legacy reset stamp, preferring the RustFS spelling.
+pub(crate) fn legacy_reset_status(map: &HashMap<String, String>) -> Option<&str> {
+    map.get("x-rustfs-replication-reset-status")
+        .or_else(|| map.get("x-minio-replication-reset-status"))
+        .map(String::as_str)
 }
 
 pub(crate) fn has_prefix_fold(s: &str, prefix: &str) -> bool {
@@ -132,8 +122,8 @@ pub(crate) fn insert_internal_metadata(map: &mut HashMap<String, String>, suffix
 #[cfg(test)]
 mod tests {
     use super::{
-        SUFFIX_ACTUAL_SIZE, SUFFIX_REPLICATION_RESET_STATUS, get_consistent_internal_metadata, get_header_metadata,
-        get_internal_metadata, has_prefix_fold, insert_internal_metadata, internal_key_rustfs, trim_etag,
+        SUFFIX_ACTUAL_SIZE, get_consistent_internal_metadata, get_internal_metadata, has_prefix_fold, insert_internal_metadata,
+        internal_key_rustfs, legacy_reset_status, trim_etag,
     };
     use std::collections::HashMap;
 
@@ -196,13 +186,13 @@ mod tests {
     }
 
     #[test]
-    fn header_metadata_prefers_rustfs_then_minio() {
+    fn legacy_reset_status_prefers_rustfs_then_minio() {
         let mut metadata = HashMap::from([("x-minio-replication-reset-status".to_string(), "old".to_string())]);
 
-        assert_eq!(get_header_metadata(&metadata, SUFFIX_REPLICATION_RESET_STATUS).as_deref(), Some("old"));
+        assert_eq!(legacy_reset_status(&metadata), Some("old"));
 
         metadata.insert("x-rustfs-replication-reset-status".to_string(), "new".to_string());
-        assert_eq!(get_header_metadata(&metadata, SUFFIX_REPLICATION_RESET_STATUS).as_deref(), Some("new"));
+        assert_eq!(legacy_reset_status(&metadata), Some("new"));
     }
 
     #[test]
@@ -240,6 +230,5 @@ mod tests {
         assert_eq!(SSEC_KEY_MD5_HEADER, "x-amz-server-side-encryption-customer-key-md5");
         assert_eq!(SUFFIX_ACTUAL_SIZE, "actual-size");
         assert_eq!(SUFFIX_REPLICATION_STATUS, "replication-status");
-        assert_eq!(SUFFIX_REPLICATION_RESET_STATUS, "replication-reset-status");
     }
 }

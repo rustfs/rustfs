@@ -6062,6 +6062,7 @@ dependencies = [
  "rustfs-concurrency",
  "rustfs-ecstore",
  "rustfs-filemeta",
+ "rustfs-heal",
  "rustfs-heal-contracts",
  "rustfs-kms",
  "rustfs-lifecycle",
@@ -6176,6 +6177,40 @@ version = "0.4.0"
 source = "git+https://github.com/rustfs/gateway.git?rev=99271689c945141a48683028cd2a83f760c4edf5#99271689c945141a48683028cd2a83f760c4edf5"
 dependencies = [
  "quick-xml 0.41.0",
+]
+
+[[package]]
+name = "rustfs-heal"
+version = "1.1.0"
+dependencies = [
+ "async-trait",
+ "base64-simd",
+ "bytes",
+ "crc-fast",
+ "futures",
+ "hotpath",
+ "jiff",
+ "metrics",
+ "rustfs-common",
+ "rustfs-concurrency",
+ "rustfs-config",
+ "rustfs-ecstore",
+ "rustfs-heal-contracts",
+ "rustfs-io-metrics",
+ "rustfs-lock",
+ "rustfs-madmin",
+ "rustfs-rio",
+ "rustfs-storage-api",
+ "rustfs-utils",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -187,7 +187,7 @@ impl PeerControlClient {
             )
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "internode control deadline elapsed"))??;
-            Ok(Box::new(reader))
+            Ok(Box::new(reader) as FileReader)
         })
     }
 }

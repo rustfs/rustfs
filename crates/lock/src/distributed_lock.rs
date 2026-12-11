@@ -2375,14 +2375,35 @@ impl DistributedLock {
                 })
                 .collect();
             let mut excluded_pending = false;
+            let mut can_retry_without_pending = false;
             let mut peer_outcomes = Vec::with_capacity(self.clients.len());
             let mut rollback_grants = 0usize;
             // A peer batch can contain both successful and unresolved keys. Keep
             // consuming its entire output until every key is settled or D_total.
             while !round.pending.is_empty() && results.iter().any(Option::is_none) {
+                let wait_until = if can_retry_without_pending {
+                    round_deadline.min(deadline)
+                } else {
+                    deadline
+                };
                 let joined = tokio::select! {
                     biased;
-                    _ = self.runtime.sleep_until(deadline) => break,
+                    _ = self.runtime.sleep_until(wait_until) => {
+                        if can_retry_without_pending && self.runtime.now_instant() < deadline {
+                            for (key, peers) in eligible.iter_mut().enumerate() {
+                                if results[key].is_none() {
+                                    for (peer, enabled) in peers.iter_mut().enumerate() {
+                                        if pending_by_key[key][peer] {
+                                            *enabled = false;
+                                            peer_cleanup_pending[key][peer] = true;
+                                        }
+                                    }
+                                }
+                            }
+                            excluded_pending = true;
+                        }
+                        break;
+                    }
                     joined = round.pending.join_next() => joined,
                 };
                 let Some(joined) = joined else { break };
@@ -2492,8 +2513,11 @@ impl DistributedLock {
                 }
                 // Completed eligible peers can form a new quorum after rollback,
                 // even when a silent peer could complete the current quorum.
-                // Keep waiting only for keys without enough completed peers.
-                let can_retry_without_pending = results.iter().enumerate().all(|(key, result)| {
+                // However, on wide clusters (e.g., 256 peers, quorum 129) a single
+                // fast RetryableNoGrant among the first `required_quorum` replies
+                // must NOT abort the remaining in-flight peers before `round_deadline`
+                // while those pending peers can still complete quorum in this round.
+                can_retry_without_pending = results.iter().enumerate().all(|(key, result)| {
                     if result.is_some() || cleanup_pending[key] {
                         return true;
                     }
@@ -2506,7 +2530,17 @@ impl DistributedLock {
                             .count()
                             >= required_quorum
                 });
-                if can_retry_without_pending && !round.pending.is_empty() {
+                let any_key_can_reach_quorum_with_pending = results.iter().enumerate().any(|(key, result)| {
+                    if result.is_some() || cleanup_pending[key] {
+                        return false;
+                    }
+                    let pending_votes = pending_by_key[key].iter().filter(|&&value| value).count();
+                    pending_votes > 0 && achieved[key].saturating_add(pending_votes) >= required_quorum
+                });
+                if can_retry_without_pending
+                    && !round.pending.is_empty()
+                    && (now >= round_deadline || !any_key_can_reach_quorum_with_pending)
+                {
                     for (key, peers) in eligible.iter_mut().enumerate() {
                         if results[key].is_none() {
                             for (peer, enabled) in peers.iter_mut().enumerate() {
@@ -3600,7 +3634,21 @@ impl DistributedLock {
                 break;
             }
             let remaining = deadline.saturating_duration_since(now);
-            let scaled_follower_wait = CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT
+            let base_follower_timeout = if peer_count >= 128 {
+                Duration::from_millis(350)
+            } else if peer_count >= 32 {
+                Duration::from_millis(160)
+            } else {
+                CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT
+            };
+            let delivery_slack = if peer_count >= 128 {
+                Duration::from_millis(150)
+            } else if peer_count >= 32 {
+                Duration::from_millis(80)
+            } else {
+                CANONICAL_FOLLOWER_DELIVERY_SLACK
+            };
+            let scaled_follower_wait = base_follower_timeout
                 .saturating_mul(1u32.checked_shl(phase2_contentions.min(4)).unwrap_or(16))
                 .min(CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT_MAX);
             let follower_wait = remaining.min(scaled_follower_wait);
@@ -3609,7 +3657,7 @@ impl DistributedLock {
             let follower_started = self.runtime.now_instant();
             let follower_valid_until = follower_started.checked_add(request.ttl).unwrap_or(follower_started);
             let phase2_deadline = follower_started
-                .checked_add(follower_wait.saturating_add(CANONICAL_FOLLOWER_DELIVERY_SLACK))
+                .checked_add(follower_wait.saturating_add(delivery_slack))
                 .unwrap_or(deadline)
                 .min(deadline);
             for (idx, &failed) in failed_peers.iter().enumerate() {

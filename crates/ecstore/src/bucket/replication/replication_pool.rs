@@ -18,7 +18,7 @@ use super::replication_error_boundary::{Error as EcstoreError, is_err_object_not
 use super::replication_filemeta_boundary::{
     MrfOpKind, MrfReplicateEntry, REPLICATE_HEAL_DELETE, ReplicateDecision, ReplicateObjectInfo, ReplicatedTargetInfo,
     ReplicationGenerationSnapshot, ReplicationStatusType, ReplicationType, ReplicationWorkerOperation, ResyncDecision,
-    replicate_decision_for_admitted_targets, replication_statuses_map, version_purge_statuses_map,
+    replicate_decision_for_admitted_targets,
 };
 use super::replication_lock_boundary::ReplicationLockTiming;
 use super::replication_logging::{EVENT_REPLICATION_CONFIG_LOOKUP_SKIPPED, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REPLICATION};
@@ -1029,7 +1029,7 @@ fn replay_mrf_object_entry<'a, S: ReplicationStorage>(
 }
 
 /// Rebuild admitted object work with its original retry count.
-async fn admitted_mrf_replicate_object(
+pub(super) async fn admitted_mrf_replicate_object(
     oi: ObjectInfo,
     entry: &MrfReplicateEntry,
     op_type: ReplicationType,
@@ -1256,11 +1256,20 @@ fn spawn_mrf_replay_loop_with_notify<S: ReplicationStorage>(
         let max_retained_backoff = MRF_RETAINED_RETRY_MAX_INTERVAL.clamp(debounce, period);
         let mut pending_wake_deadline: Option<tokio::time::Instant> = None;
         let mut retained_retry_backoff: Option<Duration> = None;
+        // Spread the initial periodic replay across large clusters so hundreds of nodes
+        // do not race on `.rustfs.sys/config/replication/mrf.bin` in lockstep at `period`.
+        // Short test periods (< 60s) stay completely deterministic without jitter.
+        let mut first_periodic_jitter = if period >= Duration::from_secs(60) {
+            Duration::from_secs((uuid::Uuid::new_v4().as_u128() as u64) % 60)
+        } else {
+            Duration::ZERO
+        };
         loop {
+            let sleep_period = period.saturating_add(std::mem::take(&mut first_periodic_jitter));
             let (trigger, min_interval) = match (&wake_notify, pending_wake_deadline) {
                 (Some(notify), Some(deadline)) => {
                     tokio::select! {
-                        _ = tokio::time::sleep(period) => {
+                        _ = tokio::time::sleep(sleep_period) => {
                             pending_wake_deadline = None;
                             (MrfReplayTrigger::Periodic, period)
                         }
@@ -1285,13 +1294,13 @@ fn spawn_mrf_replay_loop_with_notify<S: ReplicationStorage>(
                 }
                 (Some(notify), None) => {
                     tokio::select! {
-                        _ = tokio::time::sleep(period) => (MrfReplayTrigger::Periodic, period),
+                        _ = tokio::time::sleep(sleep_period) => (MrfReplayTrigger::Periodic, period),
                         _ = notify.notified() => (MrfReplayTrigger::DirectWake, debounce),
                     }
                 }
                 (None, Some(deadline)) => {
                     tokio::select! {
-                        _ = tokio::time::sleep(period) => {
+                        _ = tokio::time::sleep(sleep_period) => {
                             pending_wake_deadline = None;
                             (MrfReplayTrigger::Periodic, period)
                         }
@@ -1302,7 +1311,7 @@ fn spawn_mrf_replay_loop_with_notify<S: ReplicationStorage>(
                     }
                 }
                 (None, None) => {
-                    tokio::time::sleep(period).await;
+                    tokio::time::sleep(sleep_period).await;
                     (MrfReplayTrigger::Periodic, period)
                 }
             };
@@ -3934,15 +3943,15 @@ async fn replicate_object_info_from_object_info(
     op_type: ReplicationType,
     notification_bucket_incarnation: Option<uuid::Uuid>,
 ) -> ReplicateObjectInfo {
-    let tgt_statuses = replication_statuses_map(oi.replication_status_internal.as_deref().unwrap_or_default());
-    super::replication_resyncer::filter_expired_retention_retries(&oi, &tgt_statuses, &mut dsc, None).await;
-    let purge_statuses = version_purge_statuses_map(&oi.version_purge_status_internal.clone().unwrap_or_default());
+    let mut rstate = oi.replication_state();
+    super::replication_resyncer::filter_expired_retention_retries(&oi, &rstate.targets, &mut dsc, None).await;
+    let target_statuses = rstate.targets.clone();
+    let target_purge_statuses = rstate.purge_targets.clone();
     let replication_generation = oi.replication_generation_snapshot();
     let tm = replication_generation
         .timestamp
         .as_deref()
         .map(|value| OffsetDateTime::parse(value, &Rfc3339).unwrap_or(OffsetDateTime::UNIX_EPOCH));
-    let mut rstate = oi.replication_state();
     rstate.replicate_decision_str = dsc.to_string();
     let asz = oi.get_actual_size_or_physical();
     let ssec = replication_object_is_ssec_encrypted(&oi.user_defined);
@@ -3966,8 +3975,8 @@ async fn replicate_object_info_from_object_info(
         replication_state: Some(rstate),
         op_type,
         dsc,
-        target_statuses: tgt_statuses,
-        target_purge_statuses: purge_statuses,
+        target_statuses,
+        target_purge_statuses,
         replication_timestamp: tm,
         replication_generation,
         user_tags: (*oi.user_tags).clone(),
@@ -6130,7 +6139,7 @@ mod tests {
             replicated_size: 12,
             ..Default::default()
         };
-        pool.resyncer.inc_stats(&progress, new_opts).await;
+        pool.resyncer.record_progress(&new_opts, [progress]).await;
         shared.allow_first_read.notify_one();
         old_writer
             .await
