@@ -74,7 +74,7 @@ fn should_skip_new_version(mod_time_unix_nanos: Option<i128>, started_at_secs: u
 
 struct PageConcurrencyGuard {
     in_flight: Arc<AtomicUsize>,
-    set_label: String,
+    gauge: metrics::Gauge,
 }
 
 struct ErasureSetPassCounters<'a> {
@@ -85,25 +85,17 @@ struct ErasureSetPassCounters<'a> {
 }
 
 impl PageConcurrencyGuard {
-    fn new(in_flight: Arc<AtomicUsize>, set_label: String) -> Self {
+    fn new(in_flight: Arc<AtomicUsize>, gauge: metrics::Gauge) -> Self {
         let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-        gauge!(
-            "rustfs_heal_page_concurrency_current",
-            "set" => set_label.clone()
-        )
-        .set(current as f64);
-        Self { in_flight, set_label }
+        gauge.set(current as f64);
+        Self { in_flight, gauge }
     }
 }
 
 impl Drop for PageConcurrencyGuard {
     fn drop(&mut self) {
         let current = self.in_flight.fetch_sub(1, Ordering::SeqCst) - 1;
-        gauge!(
-            "rustfs_heal_page_concurrency_current",
-            "set" => self.set_label.clone()
-        )
-        .set(current as f64);
+        self.gauge.set(current as f64);
     }
 }
 
@@ -1528,6 +1520,8 @@ impl ErasureSetHealer {
         // transient cache id that changes between identical pages.
         let mut previous_page_last: Option<(String, Option<String>)> = None;
         let in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_gauge = gauge!("rustfs_heal_page_concurrency_current", "set" => set_disk_id.to_string());
+        let bucket_name: Arc<str> = Arc::from(bucket);
         // Per-bucket sample caps for per-object warn! lines: a flapping rebuild
         // disk can fail/skip hundreds of thousands of versions in one sweep, so
         // only the first few occurrences warn and the rest demote to debug!.
@@ -1726,18 +1720,22 @@ impl ErasureSetHealer {
                     continue;
                 }
 
-                resume_manager
-                    .set_current_item(Some(bucket.to_string()), Some(item.name.clone()))
-                    .await?;
+                // The replacement cursor and outcome ledger persist coverage.
+                // Sample the diagnostic position once per page of admitted work.
+                if self.replacement_task_id.is_none() || page_tasks.is_empty() {
+                    resume_manager
+                        .set_current_item(Some(bucket.to_string()), Some(item.name.clone()))
+                        .await?;
+                }
 
                 let storage = self.storage.clone();
-                let bucket_name = bucket.to_string();
-                let object_name = item.name.clone();
-                let version_id = item.version_id.clone();
+                let bucket_name = bucket_name.clone();
+                let object_name = item.name;
+                let version_id = item.version_id;
                 let dedup_key = key;
                 let cancel_token = self.cancel_token.clone();
                 let in_flight = in_flight.clone();
-                let set_label = set_disk_id.to_string();
+                let in_flight_gauge = in_flight_gauge.clone();
                 let heal_opts = self.heal_opts;
                 let semaphore = semaphore.clone();
                 let target_endpoints = self.target_endpoints.clone();
@@ -1767,7 +1765,7 @@ impl ErasureSetHealer {
                             Err(err) => return (dedup_key, object_name, version_id, (0, Err(err), saw_slow_down), None),
                         };
 
-                        let in_flight_guard = PageConcurrencyGuard::new(in_flight.clone(), set_label.clone());
+                        let in_flight_guard = PageConcurrencyGuard::new(in_flight.clone(), in_flight_gauge.clone());
 
                         if let (Some(identity), Some(task_id)) = (admin_identity.take(), admin_task_id.take()) {
                             let (result, canonical) = admin::heal_object_with_runtime(
@@ -1821,7 +1819,7 @@ impl ErasureSetHealer {
                                     if receipt.disposition == HealObjectDisposition::AuthoritativelyAbsent
                                         && receipt.verified_for(&HealObjectIdentity {
                                             kind: HealObjectKind::Object,
-                                            bucket: bucket_name.clone(),
+                                            bucket: bucket_name.to_string(),
                                             object: object_name.clone(),
                                             version_id: version_id.clone(),
                                             bucket_incarnation_id: incarnation,
@@ -2197,7 +2195,7 @@ mod tests {
         let mut pending_heal = Box::pin({
             let in_flight = in_flight.clone();
             async move {
-                let _guard = PageConcurrencyGuard::new(in_flight, "pool_0_set_0".to_string());
+                let _guard = PageConcurrencyGuard::new(in_flight, metrics::Gauge::noop());
                 std::future::pending::<()>().await;
             }
         });
@@ -4328,7 +4326,9 @@ mod resume_loop_tests {
                     .await
                     .is_ok();
                     let started = env.storage.calls().len();
+                    let current_item = env.resume.get_state().await.current_object;
                     gate.add_permits(objects.len());
+                    assert_eq!(current_item.as_deref(), Some("a"), "diagnostic position samples the page once");
                     assert!(two_started, "automatic replacement should start two repairs before either finishes");
                     assert_eq!(started, 2, "configured concurrency must bound in-flight repairs");
                 };
