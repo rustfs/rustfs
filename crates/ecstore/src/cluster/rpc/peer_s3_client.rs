@@ -812,6 +812,20 @@ fn try_acquire_bucket_heal_movement_guard<'a>(
     gate.try_read().map(Some).map_err(|_| Error::TooManyOpenFiles)
 }
 
+fn bucket_heal_write_guard_error(error: crate::error::StorageError) -> Error {
+    if error.pool_metadata_failure().is_some_and(|failure| {
+        matches!(
+            failure.kind,
+            crate::error::PoolMetadataFailure::ReadUnavailable | crate::error::PoolMetadataFailure::TransactionUnknown
+        )
+    }) {
+        // Quorum clones and legacy peer RPCs retain this existing SlowDown code,
+        // while an I/O error's typed pool-metadata source does not survive both.
+        return Error::TooManyOpenFiles;
+    }
+    error.narrow_to_disk().unwrap_or_else(Error::other)
+}
+
 async fn acquire_bucket_heal_write_guard<'a>(
     gate: Option<&'a PoolMetaSaveGate>,
 ) -> Result<Option<PoolMetaSaveGateWriteGuard<'a>>> {
@@ -821,7 +835,7 @@ async fn acquire_bucket_heal_write_guard<'a>(
     let guard = gate.write().await;
     guard
         .ensure_write_safe("bucket heal cannot run while pool metadata requires recovery")
-        .map_err(|e| e.narrow_to_disk().unwrap_or_else(Error::other))?;
+        .map_err(bucket_heal_write_guard_error)?;
     Ok(Some(guard))
 }
 
@@ -2507,6 +2521,76 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("bucket heal cannot run while pool metadata requires recovery")
+        );
+        assert!(matches!(err, Error::Io(_)), "operator recovery must remain terminal");
+        let state = gate.try_write().expect("refused bucket heal must release its save guard");
+        let still_blocked = state
+            .ensure_write_safe("after refused bucket heal")
+            .expect_err("bucket-heal refusal must not clear the metadata write block");
+        assert_eq!(
+            still_blocked.pool_metadata_failure().expect("typed write block").kind,
+            crate::error::PoolMetadataFailure::RecoveryRequired
+        );
+    }
+
+    #[test]
+    fn bucket_heal_metadata_refusals_keep_retry_authority_through_quorum_and_rpc() {
+        use crate::error::{PoolMetadataError, PoolMetadataFailure, StorageError};
+
+        let clients = [test_peer(&[0]), test_peer(&[1])];
+        for (kind, retryable) in [
+            (PoolMetadataFailure::ReadUnavailable, true),
+            (PoolMetadataFailure::TransactionUnknown, true),
+            (PoolMetadataFailure::RecoveryRequired, false),
+            (PoolMetadataFailure::FenceLost, false),
+        ] {
+            let context = PoolMetadataError {
+                kind,
+                operation: "bucket heal cannot run while pool metadata requires recovery".to_owned(),
+                phase: "native_heal",
+                since: std::time::UNIX_EPOCH.into(),
+                source: None,
+            };
+            let display_only = context.to_string();
+            for (error, typed) in [
+                (StorageError::other(context), true),
+                (StorageError::other(display_only), false),
+            ] {
+                let local = bucket_heal_write_guard_error(error);
+                let wire: rustfs_protos::proto_gen::node_service::Error = local.clone().into();
+                for (peer_error, transport) in [(local, "local"), (Error::from(wire), "legacy RPC")] {
+                    let errors = [None, Some(peer_error)];
+                    let participants = pool_participant_errors(&clients, &errors, 1);
+                    assert_eq!(participants.len(), 1, "the other pool must not supply success quorum");
+                    let reduced = reduce_pool_write_quorum_errs(&participants).expect("refusal must remain an error");
+                    if retryable && typed {
+                        assert_eq!(reduced, Error::TooManyOpenFiles, "{kind:?}, {transport}");
+                    } else {
+                        assert!(
+                            matches!(reduced, Error::Io(_)),
+                            "terminal or display-only refusal must not become SlowDown: {kind:?}, typed={typed}, {transport}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_bucket_heal_keeps_lost_metadata_fence_terminal() {
+        let gate = PoolMetaSaveGate::default();
+        gate.write().await.block_writes_after_fence_loss();
+        let error = acquire_bucket_heal_write_guard(Some(&gate))
+            .await
+            .expect_err("a lost metadata fence must refuse bucket heal");
+        assert!(matches!(error, Error::Io(_)), "a lost fence must not become SlowDown");
+        let state = gate.try_write().expect("refusal must release its save guard");
+        let still_blocked = state
+            .ensure_write_safe("after lost-fence bucket heal")
+            .expect_err("bucket heal must not clear the lost fence");
+        assert_eq!(
+            still_blocked.pool_metadata_failure().expect("typed lost fence").kind,
+            crate::error::PoolMetadataFailure::FenceLost
         );
     }
 
