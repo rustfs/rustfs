@@ -523,17 +523,17 @@ fn rejects_source_version_id(err: &SdkError<HeadObjectError>) -> bool {
     is_version_id_format_mismatch(err) && !has_raw_status(err, 403)
 }
 
-/// Whether the target's latest version of `object` is a delete marker. For
-/// targets that mint their own version ids, which cannot be asked about the
-/// source marker id: S3 answers a versionless HEAD on such a key with 404
-/// (405 on some targets) plus `x-amz-delete-marker: true`.
-fn latest_target_version_is_delete_marker<'a>(tgt_client: &'a TargetClient, object: &'a str) -> BoxFuture<'a, bool> {
-    Box::pin(async move {
-        match head_object_for_worker(tgt_client, &tgt_client.bucket, object, None).await {
-            Ok(head) => head.delete_marker == Some(true),
-            Err(e) => raw_header_value(e.as_ref(), "x-amz-delete-marker").as_deref() == Some("true"),
+/// S3 reports a current delete marker with a 404 and an explicit marker header.
+fn latest_head_is_delete_marker(result: &std::result::Result<HeadObjectOutput, HeadObjectSdkError>) -> bool {
+    match result {
+        Ok(head) => head.delete_marker == Some(true),
+        Err(err) => {
+            matches!(
+                classify_delete_marker_head_error(err),
+                DeleteMarkerHeadOutcome::Missing | DeleteMarkerHeadOutcome::Exists
+            ) && raw_header_value(err, "x-amz-delete-marker").as_deref() == Some("true")
         }
-    })
+    }
 }
 
 fn mark_replication_target_offline_if_needed<'a>(
@@ -2287,6 +2287,57 @@ fn spawn_resync_walk_task<S: ReplicationStorage>(
     (rx, walk_failed, walk_task)
 }
 
+#[derive(Debug)]
+enum ResyncVerificationError {
+    Head(HeadObjectSdkError),
+    UnexpectedMarkerState,
+}
+
+fn recorded_marker_version<'a>(roi: &'a ReplicateObjectInfo, arn: &str) -> Option<&'a str> {
+    roi.replication_state
+        .as_ref()?
+        .target_delete_marker_version_ids
+        .get(arn)
+        .map(String::as_str)
+}
+
+fn resync_head_version(roi: &ReplicateObjectInfo, arn: &str) -> Option<String> {
+    if roi.delete_marker
+        && let Some(version) = recorded_marker_version(roi, arn)
+    {
+        return Some(version.to_owned());
+    }
+    roi.version_id.map(|id| id.to_string())
+}
+
+async fn verify_resync_marker_head(
+    result: &std::result::Result<HeadObjectOutput, HeadObjectSdkError>,
+    roi: &ReplicateObjectInfo,
+    target: &TargetClient,
+) -> bool {
+    let recorded = recorded_marker_version(roi, &target.arn).is_some();
+    if !roi.version_purge_status.is_empty() {
+        return matches!(result, Err(err) if classify_delete_marker_head_error(err) == DeleteMarkerHeadOutcome::Missing);
+    }
+    if !recorded && roi.version_id.is_none() {
+        return latest_head_is_delete_marker(result);
+    }
+
+    // A recorded target ID is authoritative. Only an unusable source ID
+    // warrants checking the latest version, which may be a different marker.
+    let recheck_latest = match result {
+        Ok(head) => return head.delete_marker == Some(true),
+        Err(err) => match classify_delete_marker_head_error(err) {
+            DeleteMarkerHeadOutcome::Exists => return true,
+            DeleteMarkerHeadOutcome::Missing => target.version_identity_capability().version_addressing_unreliable(),
+            DeleteMarkerHeadOutcome::Ambiguous => rejects_source_version_id(err),
+        },
+    };
+    !recorded
+        && recheck_latest
+        && latest_head_is_delete_marker(&head_object_for_worker(target, &target.bucket, &roi.name, None).await)
+}
+
 /// Classify the target HEAD verification result for one resynced object,
 /// updating the per-object status counters and returning the accounted size
 /// together with any verification error. `source` is the source version as
@@ -2299,40 +2350,26 @@ fn verify_resync_head_result<'a>(
     source: Option<&'a ObjectInfo>,
     st: &'a mut TargetReplicationResyncStatus,
     target_client: &'a Arc<TargetClient>,
-) -> BoxFuture<'a, (i64, Option<HeadObjectSdkError>)> {
+) -> BoxFuture<'a, (i64, Option<ResyncVerificationError>)> {
     Box::pin(async move {
+        if roi.delete_marker {
+            if verify_resync_marker_head(&head_result, roi, target_client).await {
+                st.replicated_count += 1;
+                return (0, None);
+            }
+            st.failed_count += 1;
+            let error = match head_result {
+                Ok(_) => ResyncVerificationError::UnexpectedMarkerState,
+                Err(err) => ResyncVerificationError::Head(err),
+            };
+            return (0, Some(error));
+        }
+
         match head_result {
             Ok(_) => {
                 st.replicated_count += 1;
                 st.replicated_size += roi.size;
                 (roi.size, None)
-            }
-            Err(err) if roi.delete_marker => {
-                // A marker creation is verified by either absence (404) or
-                // presence (405). A marker-version purge has the opposite goal:
-                // only absence proves completion. All other outcomes remain
-                // failed (backlog#862 / #799 B13).
-                let retryable = if roi.version_purge_status.is_empty() {
-                    match classify_delete_marker_head_error(&err) {
-                        // A target that mints its own version ids never holds the
-                        // source marker id; verify the marker on the latest version.
-                        DeleteMarkerHeadOutcome::Ambiguous => {
-                            let mints_own = rejects_source_version_id(&err)
-                                || target_client.version_identity_capability().version_addressing_unreliable();
-                            !(mints_own && latest_target_version_is_delete_marker(target_client, &roi.name).await)
-                        }
-                        DeleteMarkerHeadOutcome::Exists | DeleteMarkerHeadOutcome::Missing => false,
-                    }
-                } else {
-                    !matches!(classify_delete_marker_head_error(&err), DeleteMarkerHeadOutcome::Missing)
-                };
-                if retryable {
-                    st.failed_count += 1;
-                    (0, Some(err))
-                } else {
-                    st.replicated_count += 1;
-                    (0, None)
-                }
             }
             Err(err) => {
                 // A version-addressed HEAD is not the last word on every target:
@@ -2368,11 +2405,11 @@ fn verify_resync_head_result<'a>(
                     }
                     Some(Ok(None)) | None => {
                         st.failed_count += 1;
-                        (0, Some(err))
+                        (0, Some(ResyncVerificationError::Head(err)))
                     }
                     Some(Err(e2)) => {
                         st.failed_count += 1;
-                        (0, Some(e2))
+                        (0, Some(ResyncVerificationError::Head(e2)))
                     }
                 }
             }
@@ -2434,7 +2471,8 @@ fn resync_worker_replicate_object<'a, S: ReplicationStorage>(
         }
         if roi.delete_marker || !roi.version_purge_status.is_empty() {
             let doi = resync_existing_delete_replication_info(roi, target_arn);
-            replicate_delete(doi, storage.clone()).await;
+            let state = roi.replication_state.get_or_insert_default();
+            replicate_delete_attempt_inner(&doi, storage.clone(), false, None, Some(state)).await;
             return false;
         }
 
@@ -2460,11 +2498,21 @@ fn resync_worker_verify_object<'a, S: ReplicationStorage>(
 
         let reset_id = target_client.reset_id.clone();
 
+        if roi.delete_marker
+            && roi
+                .replication_state
+                .as_ref()
+                .is_some_and(|state| state.target_delete_marker_version_ids_corrupt)
+        {
+            st.failed_count = 1;
+            st.error = Some("inconsistent target delete marker version IDs".to_owned());
+            return st;
+        }
         let head_result = head_object_for_worker(
             target_client.as_ref(),
             &target_client.bucket,
             &roi.name,
-            roi.version_id.map(|v| v.to_string()),
+            resync_head_version(roi, &target_client.arn),
         )
         .await;
         let source = if head_result.is_err() && !roi.delete_marker {
@@ -2500,7 +2548,13 @@ fn resync_worker_verify_object<'a, S: ReplicationStorage>(
                 "Processed resync object"
             );
         }
-        st.error = err.as_ref().and_then(|err| resync_target_error_detail(err.as_ref()));
+        st.error = match err {
+            Some(ResyncVerificationError::Head(err)) => resync_target_error_detail(&err),
+            Some(ResyncVerificationError::UnexpectedMarkerState) => {
+                Some("unexpected target version during delete marker verification".to_owned())
+            }
+            None => None,
+        };
 
         st
     })
@@ -2804,12 +2858,6 @@ pub(crate) fn merge_local_resync_into_persisted(
     changed
 }
 
-pub fn replicate_delete<S: ReplicationStorage>(dobj: DeletedObjectReplicationInfo, storage: Arc<S>) -> BoxFuture<'static, ()> {
-    Box::pin(async move {
-        let _ = replicate_delete_with_outcome(dobj, storage).await;
-    })
-}
-
 /// How one delete replication attempt ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeleteReplicationAttempt {
@@ -2843,7 +2891,7 @@ pub(crate) fn replicate_delete_attempt<S: ReplicationStorage>(
     storage: Arc<S>,
     retry_lock: bool,
 ) -> BoxFuture<'_, DeleteReplicationAttempt> {
-    replicate_delete_attempt_inner(dobj, storage, retry_lock, None)
+    replicate_delete_attempt_inner(dobj, storage, retry_lock, None, None)
 }
 
 pub(crate) fn replicate_delete_retry_attempt<'a, S: ReplicationStorage>(
@@ -2860,7 +2908,7 @@ pub(crate) fn replicate_delete_retry_attempt<'a, S: ReplicationStorage>(
         source,
         history,
     };
-    replicate_delete_attempt_inner(dobj, storage, false, Some(replay))
+    replicate_delete_attempt_inner(dobj, storage, false, Some(replay), None)
 }
 
 struct DeleteReplayContext<'a> {
@@ -2875,6 +2923,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
     storage: Arc<S>,
     mut retry_lock: bool,
     scoped: Option<DeleteReplayContext<'a>>,
+    resync_state: Option<&'a mut ReplicationState>,
 ) -> BoxFuture<'a, DeleteReplicationAttempt> {
     Box::pin(async move {
         async move {
@@ -3251,6 +3300,13 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 &dobj.delete_object.replication_state.clone().unwrap_or_default(),
                 delete_version_id,
             );
+            // The scan snapshot predates this DELETE. Verify the ID the target
+            // just assigned, even when it replaced a previously recorded ID.
+            if let Some(state) = resync_state
+                && let Some(id) = drs.target_delete_marker_version_ids.get(&dobj.target_arn)
+            {
+                state.target_delete_marker_version_ids.insert(dobj.target_arn.clone(), id.clone());
+            }
             let source_status = if scoped.is_some() {
                 if is_version_purge {
                     ReplicationStatusType::from(drs.composite_version_purge_status())
@@ -8608,6 +8664,112 @@ mod tests {
         assert_eq!(seen.len(), 1, "no version-addressed HEAD on a MintsOwn target: {seen:?}");
         assert!(seen[0].starts_with("DELETE "), "{seen:?}");
         assert!(!seen[0].contains("versionId="), "marker creation must remain versionless: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn resync_verification_fails_missing_delete_marker() {
+        for capability in [VersionIdentityCapability::Unknown, VersionIdentityCapability::Adopts] {
+            let (endpoint, server) = spawn_scripted_target_server(1, |_| empty_response("404 Not Found"));
+            let target = test_target_client(endpoint);
+            target.record_version_identity_capability(capability);
+            let roi = delete_marker_roi();
+            let mut st = TargetReplicationResyncStatus::default();
+            let version = roi.version_id.expect("marker version").to_string();
+            let head = head_object_for_worker(&target, &target.bucket, &roi.name, Some(version.clone())).await;
+            let (size, err) = verify_resync_head_result(head, &roi, None, &mut st, &target).await;
+
+            assert!(err.is_some(), "a missing marker must fail resync for {capability:?}");
+            assert_eq!((size, st.replicated_count, st.failed_count), (0, 0, 1));
+            assert!(server.join().expect("target requests")[0].contains(&format!("versionId={version}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn resync_verification_requires_marker_evidence_on_successful_head() {
+        let target = test_target_client("http://127.0.0.1:1".to_string());
+        for (roi, marker, success) in [
+            (delete_marker_roi(), None, false),
+            (delete_marker_roi(), Some(true), true),
+            (marker_purge_roi(VersionPurgeStatusType::Pending), None, false),
+            (marker_purge_roi(VersionPurgeStatusType::Failed), Some(true), false),
+        ] {
+            let head = HeadObjectOutput::builder().set_delete_marker(marker).build();
+            let mut st = TargetReplicationResyncStatus::default();
+            let (size, err) = verify_resync_head_result(Ok(head), &roi, None, &mut st, &target).await;
+            assert_eq!(err.is_none(), success);
+            assert_eq!((size, st.replicated_count, st.failed_count), (0, i64::from(success), i64::from(!success)));
+        }
+    }
+
+    #[tokio::test]
+    async fn resync_verification_checks_latest_after_404_only_on_own_id_targets() {
+        for (latest, success) in [
+            (empty_response("404 Not Found"), false),
+            (empty_response("200 OK"), false),
+            (
+                "HTTP/1.1 404 Not Found\r\nX-Amz-Delete-Marker: true\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned(),
+                true,
+            ),
+        ] {
+            let (endpoint, server) = spawn_scripted_target_server(2, move |line| {
+                if line.contains("versionId=") {
+                    empty_response("404 Not Found")
+                } else {
+                    latest.clone()
+                }
+            });
+            let target = test_target_client(endpoint);
+            target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+            let roi = delete_marker_roi();
+            let mut st = TargetReplicationResyncStatus::default();
+            let head = head_object_for_worker(&target, &target.bucket, &roi.name, roi.version_id.map(|id| id.to_string())).await;
+            let (_, err) = verify_resync_head_result(head, &roi, None, &mut st, &target).await;
+            assert_eq!(err.is_none(), success);
+            assert_eq!((st.replicated_count, st.failed_count), (i64::from(success), i64::from(!success)));
+            assert!(!server.join().expect("target requests")[1].contains("versionId="));
+        }
+    }
+
+    #[tokio::test]
+    async fn resync_verification_uses_recorded_marker_id_for_creation_and_purge() {
+        for (roi, success) in [
+            (delete_marker_roi(), false),
+            (marker_purge_roi(VersionPurgeStatusType::Pending), true),
+        ] {
+            let (endpoint, server) = spawn_scripted_target_server(1, |_| empty_response("404 Not Found"));
+            let target = test_target_client(endpoint);
+            target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+            let mut roi = roi;
+            let mut state = ReplicationState::default();
+            state
+                .target_delete_marker_version_ids
+                .insert(target.arn.clone(), "assigned-marker".to_owned());
+            roi.replication_state = Some(state);
+            let mut st = TargetReplicationResyncStatus::default();
+            let head = head_object_for_worker(&target, &target.bucket, &roi.name, resync_head_version(&roi, &target.arn)).await;
+            let (_, err) = verify_resync_head_result(head, &roi, None, &mut st, &target).await;
+            assert_eq!(err.is_none(), success);
+            assert_eq!((st.replicated_count, st.failed_count), (i64::from(success), i64::from(!success)));
+            assert!(server.join().expect("target requests")[0].contains("versionId=assigned-marker"));
+        }
+    }
+
+    #[tokio::test]
+    async fn resync_verification_requires_marker_header_on_versionless_head() {
+        for (marker, success) in [("", false), ("X-Amz-Delete-Marker: true\r\n", true)] {
+            let (endpoint, server) = spawn_scripted_target_server(1, move |_| {
+                format!("HTTP/1.1 404 Not Found\r\n{marker}Content-Length: 0\r\nConnection: close\r\n\r\n")
+            });
+            let target = test_target_client(endpoint);
+            let roi = ReplicateObjectInfo {
+                version_id: None,
+                ..delete_marker_roi()
+            };
+            let head = head_object_for_worker(&target, &target.bucket, &roi.name, resync_head_version(&roi, &target.arn)).await;
+            assert_eq!(verify_resync_marker_head(&head, &roi, &target).await, success);
+            assert!(!server.join().expect("target requests")[0].contains("versionId="));
+        }
     }
 
     /// A target answers `HEAD ?versionId=<delete marker>` with a bodiless
