@@ -3993,16 +3993,17 @@ where
 fn is_decommission_usage_cache_page(name: &str) -> bool {
     let Some(rest) = name
         .strip_prefix(DATA_USAGE_CACHE_NAME)
+        .map(|rest| rest.strip_prefix(".bkp").unwrap_or(rest))
         .and_then(|rest| rest.strip_prefix(".pages/"))
     else {
         return false;
     };
-    let Some((bundle, hash)) = rest.split_once('/') else {
+    let Some((bundle, leaf)) = rest.split_once('/') else {
         return false;
     };
-    !hash.contains('/')
+    !leaf.contains('/')
         && uuid::Uuid::parse_str(bundle).is_ok_and(|id| !id.is_nil() && id.hyphenated().to_string() == bundle)
-        && is_sha256_checksum(hash)
+        && (is_sha256_checksum(leaf) || leaf == "staging")
 }
 
 fn is_decommission_set_local_scanner_object(bucket: &str, object: &str) -> bool {
@@ -4197,8 +4198,8 @@ fn decommission_prefix_directory_candidate(candidates: &[Option<MetaCacheEntry>]
 
 /// A set-local scanner usage-cache, progress, or paged cache block sampled
 /// below read quorum with zero drive errors (for example while the background
-/// scanner writes or retires a `.usage-cache.bin.pages/<uuid>/<sha256>` bundle
-/// concurrently with decommission listing). Because set-local scanner objects
+/// scanner writes or retires a `.usage-cache.bin[.bkp].pages/<uuid>/<sha256|staging>`
+/// bundle concurrently with decommission listing). Because set-local scanner objects
 /// are excluded from cross-pool migration and rebuilt per set, passing them
 /// through lets the callback skip them cleanly while preserving fail-closed
 /// rejection on any drive error or non-scanner object.
@@ -24047,9 +24048,15 @@ mod tests {
             "buckets/.usage-cache.bin",
             "buckets/.usage-cache.bin.bkp",
             "buckets/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56",
+            "buckets/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/staging",
+            "buckets/.usage-cache.bin.bkp.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56",
+            "buckets/.usage-cache.bin.bkp.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/staging",
             "buckets/photos/.usage-cache.bin",
             "buckets/photos/.usage-cache.bin.bkp",
             "buckets/photos/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56",
+            "buckets/photos/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/staging",
+            "buckets/photos/.usage-cache.bin.bkp.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56",
+            "buckets/photos/.usage-cache.bin.bkp.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/staging",
             "buckets/photos/.usage-progress.json",
         ] {
             assert!(is_decommission_set_local_scanner_object(RUSTFS_META_BUCKET, object), "{object}");
@@ -24057,10 +24064,17 @@ mod tests {
         }
         for object in [
             "buckets/.usage-cache.bin.pages/not-a-uuid/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56",
+            "buckets/.usage-cache.bin.pages/not-a-uuid/staging",
             "buckets/.usage-cache.bin.pages/00000000-0000-0000-0000-000000000000/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56",
+            "buckets/.usage-cache.bin.bkp.pages/00000000-0000-0000-0000-000000000000/staging",
             "buckets/photos/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/not-a-sha256",
+            "buckets/photos/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/staging/extra",
+            "buckets/photos/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/staging.bkp",
+            "buckets/photos/.usage-cache.bin.bkp.bkp.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/staging",
+            "buckets/photos/.usage-cache.bin.bkp.bkp.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56",
             "buckets/photos/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56/extra",
             "buckets/.rustfs.sys/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56",
+            "buckets/.rustfs.sys/.usage-cache.bin.bkp.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/staging",
             "buckets/.usage.v2.json",
             "buckets/.usage.v2.json.bkp",
             "buckets/.usage.observed.json",
@@ -24115,6 +24129,9 @@ mod tests {
             "buckets/.usage-cache.bin.bkp",
             "buckets/photos/.usage-cache.bin",
             "buckets/photos/.usage-cache.bin.bkp",
+            "buckets/photos/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/staging",
+            "buckets/photos/.usage-cache.bin.bkp.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56",
+            "buckets/photos/.usage-cache.bin.bkp.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/staging",
             "buckets/photos/.usage-progress.json",
         ];
         let conflict_object = "buckets/.usage-cache.bin.conflict";
@@ -39180,34 +39197,40 @@ mod pools_tests {
 
     #[test]
     fn test_resolve_decommission_partial_listing_entry_passes_set_local_usage_cache_page_below_quorum() {
-        let object = "buckets/photos/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56";
-        let entry = resolve_decommission_partial_listing_entry(
-            MetaCacheEntries(vec![Some(single_version_object_entry(object)), None, None]),
-            decommission_listing_resolver(),
-            RUSTFS_META_BUCKET,
-            BUCKET_META_PREFIX,
-            0,
-            1,
-            0,
-            OffsetDateTime::now_utc(),
-        )
-        .expect("a set-local paged usage-cache block below quorum with zero disk errors must pass through to be skipped");
+        for object in [
+            "buckets/photos/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56",
+            "buckets/photos/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/staging",
+            "buckets/photos/.usage-cache.bin.bkp.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56",
+            "buckets/photos/.usage-cache.bin.bkp.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/staging",
+        ] {
+            let entry = resolve_decommission_partial_listing_entry(
+                MetaCacheEntries(vec![Some(single_version_object_entry(object)), None, None]),
+                decommission_listing_resolver(),
+                RUSTFS_META_BUCKET,
+                BUCKET_META_PREFIX,
+                0,
+                1,
+                0,
+                OffsetDateTime::now_utc(),
+            )
+            .expect("a set-local paged usage-cache block below quorum with zero disk errors must pass through to be skipped");
 
-        assert_eq!(entry.name, object);
+            assert_eq!(entry.name, object);
 
-        let err = resolve_decommission_partial_listing_entry(
-            MetaCacheEntries(vec![Some(single_version_object_entry(object)), None, None]),
-            decommission_listing_resolver(),
-            RUSTFS_META_BUCKET,
-            BUCKET_META_PREFIX,
-            1,
-            1,
-            0,
-            OffsetDateTime::now_utc(),
-        )
-        .expect_err("a set-local paged usage-cache block beside a disk error must stay fail-closed");
-        assert_eq!(err.object, object);
-        assert_eq!(err.disk_error_count, 1);
+            let err = resolve_decommission_partial_listing_entry(
+                MetaCacheEntries(vec![Some(single_version_object_entry(object)), None, None]),
+                decommission_listing_resolver(),
+                RUSTFS_META_BUCKET,
+                BUCKET_META_PREFIX,
+                1,
+                1,
+                0,
+                OffsetDateTime::now_utc(),
+            )
+            .expect_err("a set-local paged usage-cache block beside a disk error must stay fail-closed");
+            assert_eq!(err.object, object);
+            assert_eq!(err.disk_error_count, 1);
+        }
     }
 
     #[test]
