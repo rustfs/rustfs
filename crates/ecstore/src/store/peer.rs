@@ -18,6 +18,10 @@ use crate::disk::error::{DiskError, Result as DiskResult};
 use crate::disk::{DeleteOptions, Disk, RenameDataGuards, RenameDataResp};
 use crate::runtime::instance::{InstanceContext, NamespaceCommitGuard};
 use crate::runtime::sources as runtime_sources;
+use crate::services::tier::{
+    tier::TIER_MUTATION_PEER_RPC_TIMEOUT,
+    tier_mutation_peer::{TierMutationPeerOutcome, TierMutationPeerResult, handle_tier_mutation_peer_request},
+};
 use rustfs_io_metrics::{
     PUT_STAGE_SET_DISK_RENAME_REMOTE_HANDLER_ADMIT, PUT_STAGE_SET_DISK_RENAME_REMOTE_HANDLER_LOCAL_RENAME,
     PUT_STAGE_SET_DISK_RENAME_REMOTE_HANDLER_LOOKUP, PUT_STAGE_SET_DISK_RENAME_REMOTE_HANDLER_OVERHEAD,
@@ -48,6 +52,33 @@ impl BootstrapLocalTarget {
 
     pub fn is_startup_formats_ready(&self) -> bool {
         self.ctx.is_startup_formats_ready()
+    }
+
+    /// Replay an authenticated Tier Commit on this listener's startup store.
+    /// The store becomes eligible only once its pool metadata and local
+    /// initialization are complete. The usual durable commit proof still applies.
+    ///
+    /// Returns `None` when the storage owner is unavailable within the existing
+    /// peer RPC budget, or the peer handler outcome once the replay is dispatched.
+    pub async fn replay_tier_commit_at_startup(
+        &self,
+        protocol_version: u32,
+        mutation_id: Uuid,
+        canonical_payload: &[u8],
+    ) -> Option<TierMutationPeerResult<TierMutationPeerOutcome>> {
+        let store = tokio::time::timeout(TIER_MUTATION_PEER_RPC_TIMEOUT, self.ctx.wait_for_startup_tier_commit_store())
+            .await
+            .ok()??;
+        Some(
+            handle_tier_mutation_peer_request(
+                store,
+                protocol_version,
+                rustfs_protos::TierMutationRpcPhase::Commit,
+                mutation_id,
+                canonical_payload,
+            )
+            .await,
+        )
     }
 
     /// Wake the standby pool-join loop immediately once `pool.bin` has been committed.

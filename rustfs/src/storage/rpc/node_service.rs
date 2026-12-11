@@ -1078,10 +1078,11 @@ pub(crate) fn make_tier_mutation_control_server_for_context(
 
 impl TierMutationControlRpcService {
     fn resolve_object_store(&self) -> Option<Arc<ECStore>> {
-        if let Some(slot) = self.server_ctx.as_ref()
-            && let Some(store) = slot.installed_object_store()
-        {
-            return Some(store);
+        if let Some(slot) = self.server_ctx.as_ref() {
+            let store = slot.installed_object_store();
+            if store.is_some() || slot.bootstrap_target().is_some() {
+                return store;
+            }
         }
         let context = self
             .server_ctx
@@ -1112,28 +1113,23 @@ impl TierMutationControlRpcService {
                     "unsupported tier mutation peer protocol version: {version}"
                 )));
             }
-            let store = match self.resolve_object_store() {
-                Some(store) => store,
-                None if version == rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION => {
-                    return tier_mutation_control_response(TierMutationControlResponseInput {
-                        version,
-                        phase,
-                        mutation_id,
-                        canonical_payload,
-                        success: false,
-                        state: TIER_MUTATION_PEER_STATE_UNSPECIFIED_WIRE,
-                        applied: false,
-                        error_info: Some("tier mutation object store is not initialized".to_string()),
-                        failure_class: TIER_MUTATION_FAILURE_CLASS_PRE_DISPATCH_REJECTED_WIRE,
-                    });
-                }
-                None => return Err(Status::failed_precondition("tier mutation object store is not initialized")),
+            let outcome = if let Some(store) = self.resolve_object_store() {
+                Some(
+                    tier_mutation_peer::handle_tier_mutation_peer_request(store, version, phase, mutation_id, canonical_payload)
+                        .await,
+                )
+            } else if phase == rustfs_protos::TierMutationRpcPhase::Commit
+                && let Some(target) = self.server_ctx.as_ref().and_then(|slot| slot.bootstrap_target())
+            {
+                target
+                    .replay_tier_commit_at_startup(version, mutation_id, canonical_payload)
+                    .await
+            } else {
+                None
             };
 
-            match tier_mutation_peer::handle_tier_mutation_peer_request(store, version, phase, mutation_id, canonical_payload)
-                .await
-            {
-                Ok(outcome) => tier_mutation_control_response(TierMutationControlResponseInput {
+            match outcome {
+                Some(Ok(outcome)) => tier_mutation_control_response(TierMutationControlResponseInput {
                     version,
                     phase,
                     mutation_id,
@@ -1144,7 +1140,7 @@ impl TierMutationControlRpcService {
                     error_info: None,
                     failure_class: TIER_MUTATION_FAILURE_CLASS_UNSPECIFIED_WIRE,
                 }),
-                Err(err) => tier_mutation_control_response(TierMutationControlResponseInput {
+                Some(Err(err)) => tier_mutation_control_response(TierMutationControlResponseInput {
                     version,
                     phase,
                     mutation_id,
@@ -1159,6 +1155,20 @@ impl TierMutationControlRpcService {
                         TIER_MUTATION_FAILURE_CLASS_UNSPECIFIED_WIRE
                     },
                 }),
+                None if version == rustfs_protos::TIER_MUTATION_RPC_PROTOCOL_VERSION => {
+                    tier_mutation_control_response(TierMutationControlResponseInput {
+                        version,
+                        phase,
+                        mutation_id,
+                        canonical_payload,
+                        success: false,
+                        state: TIER_MUTATION_PEER_STATE_UNSPECIFIED_WIRE,
+                        applied: false,
+                        error_info: Some("tier mutation object store is not initialized".to_string()),
+                        failure_class: TIER_MUTATION_FAILURE_CLASS_PRE_DISPATCH_REJECTED_WIRE,
+                    })
+                }
+                None => Err(Status::failed_precondition("tier mutation object store is not initialized")),
             }
         })
     }

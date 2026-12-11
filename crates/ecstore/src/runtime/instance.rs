@@ -338,6 +338,8 @@ pub struct InstanceContext {
     /// Set once startup disk format discovery/creation and local disk-ID map
     /// prewarming have completed (before entering `pool_join_standby`).
     startup_formats_ready: AtomicBool,
+    /// Storage owner for authenticated Tier Commit replay before AppContext installation.
+    startup_tier_commit_store: tokio::sync::watch::Sender<std::sync::Weak<crate::store::ECStore>>,
     /// Ensures the distributed `BucketMetadataSys` background refresh loop is
     /// spawned at most once (either at `DistErasure` boot or upon live
     /// `Erasure`/`ErasureSD` -> `DistErasure` hot-reload).
@@ -587,6 +589,7 @@ impl InstanceContext {
             active_generation_cancel: std::sync::Mutex::new(None),
             movement_start_gate: Arc::new(Mutex::new(())),
             startup_formats_ready: AtomicBool::new(false),
+            startup_tier_commit_store: tokio::sync::watch::channel(std::sync::Weak::new()).0,
             bucket_metadata_refresh_started: AtomicBool::new(false),
             pool_join_wakeup: Notify::new(),
             multipart_proof_topology: parking_lot::RwLock::new(None),
@@ -1259,6 +1262,16 @@ impl InstanceContext {
     /// Whether startup disk format discovery and disk-ID prewarming have completed.
     pub fn is_startup_formats_ready(&self) -> bool {
         self.startup_formats_ready.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn publish_startup_tier_commit_store(&self, store: &Arc<crate::store::ECStore>) {
+        self.startup_tier_commit_store.send_replace(Arc::downgrade(store));
+    }
+
+    pub(crate) async fn wait_for_startup_tier_commit_store(&self) -> Option<Arc<crate::store::ECStore>> {
+        let mut store = self.startup_tier_commit_store.subscribe();
+        let owner = store.wait_for(|owner| owner.strong_count() != 0).await.ok()?;
+        owner.upgrade()
     }
 
     /// Wake a standby joining node immediately after the elected writer commits `pool.bin`.

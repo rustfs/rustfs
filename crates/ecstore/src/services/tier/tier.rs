@@ -102,7 +102,7 @@ use super::{
 const TIER_CFG_REFRESH: Duration = Duration::from_secs(15 * 60);
 const TIER_OPERATION_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const TIER_REMOTE_VALIDATION_TIMEOUT: Duration = Duration::from_secs(30);
-const TIER_MUTATION_PEER_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const TIER_MUTATION_PEER_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const TIER_MUTATION_PEER_FANOUT_TIMEOUT: Duration = Duration::from_secs(30);
 const TIER_MUTATION_PEER_FANOUT_CONCURRENCY: usize = 4;
 const TIER_DELETION_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
