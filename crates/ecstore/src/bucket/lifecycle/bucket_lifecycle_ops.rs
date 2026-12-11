@@ -179,6 +179,9 @@ const TIER_FREE_VERSION_RECOVERY_MAX_IDLE_INTERVAL: StdDuration = StdDuration::f
 const TIER_FREE_VERSION_RECOVERY_JITTER_PERCENT: u64 = 10;
 const TIER_FREE_VERSION_RECOVERY_LEADER_LOCK: &str = "tier-free-version-recovery/leader.lock";
 const TIER_FREE_VERSION_RECOVERY_LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(1);
+const TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK: &str = "tier-delete-journal-recovery/leader.lock";
+const TRANSITION_TRANSACTION_RECOVERY_LEADER_LOCK: &str = "transition-transaction-recovery/leader.lock";
+const RECOVERY_DISPOSITION_MAINTENANCE_LEADER_LOCK: &str = "recovery-disposition-maintenance/leader.lock";
 const DATE_EXPIRY_EXISTING_OBJECTS_GRACE: StdDuration = StdDuration::from_secs(5);
 const EXPIRY_WORKER_QUEUE_CAPACITY: usize = 1000;
 const DEFAULT_MANUAL_TRANSITION_JOB_RECOVERY_LIMIT: usize = 100;
@@ -2514,45 +2517,34 @@ pub async fn init_background_expiry(api: Arc<ECStore>) {
     let workers = expiry_worker_count(api.ctx.worker_parallelism());
 
     ExpiryState::resize_workers(workers, api.clone()).await;
+    // Every survivor immediately competes for each periodic worker's lease.
+    // A configured first node is not required for discovery or takeover.
+    let _ = spawn_tier_free_version_recovery_once(api.clone(), &TIER_FREE_VERSION_RECOVERY_STARTED);
+    spawn_tier_delete_journal_recovery_once(api.clone());
+    spawn_transition_transaction_recovery_once(api.clone());
+    spawn_recovery_disposition_maintenance_once(api.clone());
     if cluster_total_drives_for_ilm_recovery(&api) >= 256 {
-        // Delay and stagger global `.rustfs.sys/ilm/` sweeps on large clusters so
-        // pool-0 leader metadata and IAM startup complete without competing against
-        // 5 simultaneous 256-set walk_dir scans.
+        // Manual job recovery is a one-time startup action, not a periodic
+        // sweep. Retain its existing wide-cluster stagger independently.
+        let is_pool0_leader = api
+            .pools
+            .first()
+            .is_some_and(|pool| pool.endpoints.endpoints.as_ref().first().is_some_and(|ep| ep.is_local));
+        let initial_delay = if is_pool0_leader {
+            StdDuration::from_secs(140)
+        } else {
+            StdDuration::from_secs(240 + rand::random::<u64>() % 300)
+        };
         let cancel_token = api.ctx.background_cancel_token().unwrap_or_default();
         tokio::spawn(async move {
-            let step_delay = StdDuration::from_secs(5);
             select! {
                 _ = cancel_token.cancelled() => return,
-                _ = tokio::time::sleep(StdDuration::from_secs(120 + rand::random::<u64>() % 60)) => {}
-            }
-            let _ = spawn_tier_free_version_recovery_once(api.clone(), &TIER_FREE_VERSION_RECOVERY_STARTED);
-            select! {
-                _ = cancel_token.cancelled() => return,
-                _ = tokio::time::sleep(step_delay) => {}
-            }
-            spawn_tier_delete_journal_recovery_once(api.clone());
-            select! {
-                _ = cancel_token.cancelled() => return,
-                _ = tokio::time::sleep(step_delay) => {}
-            }
-            spawn_transition_transaction_recovery_once(api.clone());
-            select! {
-                _ = cancel_token.cancelled() => return,
-                _ = tokio::time::sleep(step_delay) => {}
-            }
-            spawn_recovery_disposition_maintenance_once(api.clone());
-            select! {
-                _ = cancel_token.cancelled() => return,
-                _ = tokio::time::sleep(step_delay) => {}
+                _ = tokio::time::sleep(initial_delay) => {}
             }
             spawn_manual_transition_job_recovery_once(api);
         });
         return;
     }
-    let _ = spawn_tier_free_version_recovery_once(api.clone(), &TIER_FREE_VERSION_RECOVERY_STARTED);
-    spawn_tier_delete_journal_recovery_once(api.clone());
-    spawn_transition_transaction_recovery_once(api.clone());
-    spawn_recovery_disposition_maintenance_once(api.clone());
     spawn_manual_transition_job_recovery_once(api);
 }
 
@@ -2561,15 +2553,21 @@ fn spawn_recovery_disposition_maintenance_once(api: Arc<ECStore>) -> Option<Join
     if RECOVERY_DISPOSITION_MAINTENANCE_STARTED.set(()).is_err() {
         return None;
     }
-    Some(tokio::spawn(async move {
-        let maintenance = run_recovery_disposition_maintenance_loop(api, cancel_token);
-        #[cfg(feature = "diagnostic-read-version-caller")]
-        let maintenance = crate::cluster::rpc::runtime_sources::with_read_version_entry(
-            rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::RecoveryDispositionMaintenance,
-            maintenance,
-        );
-        maintenance.await;
-    }))
+    Some(spawn_leased_ilm_recovery(
+        api,
+        cancel_token,
+        RECOVERY_DISPOSITION_MAINTENANCE_LEADER_LOCK.to_owned(),
+        tier_free_version_recovery_leader_retry_delay,
+        |api, cancel_token| async move {
+            let maintenance = run_recovery_disposition_maintenance_loop(api, cancel_token);
+            #[cfg(feature = "diagnostic-read-version-caller")]
+            let maintenance = crate::cluster::rpc::runtime_sources::with_read_version_entry(
+                rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::RecoveryDispositionMaintenance,
+                maintenance,
+            );
+            maintenance.await;
+        },
+    ))
 }
 
 fn spawn_manual_transition_job_recovery_once(api: Arc<ECStore>) -> Option<JoinHandle<()>> {
@@ -3084,26 +3082,72 @@ fn spawn_tier_free_version_recovery_once_with_options(
         return None;
     }
 
-    Some(tokio::spawn(async move {
-        let instance_ctx = api.ctx.clone();
-        let fallback_api = Arc::downgrade(&api);
-        drop(api);
-        let cancel_token = instance_ctx.background_cancel_token().unwrap_or_default();
-        let acquire_ctx = Arc::clone(&instance_ctx);
-        let acquire_fallback = fallback_api.clone();
-        let acquire_lock_name = Arc::<str>::from(leader_lock_name);
-        run_tier_free_version_recovery_coordinator(
-            cancel_token,
+    let cancel_token = api.ctx.background_cancel_token().unwrap_or_default();
+    Some(spawn_leased_ilm_recovery(
+        api,
+        cancel_token,
+        leader_lock_name,
+        retry_delay,
+        |api, leader_cancel| async move {
+            let ctx = api.ctx.clone();
+            let fallback = Arc::downgrade(&api);
+            drop(api);
+            run_tier_free_version_recovery_loop(
+                leader_cancel,
+                ctx.expiry_state(),
+                jitter_tier_free_version_recovery_delay,
+                move |bucket_marker, object_marker, recovery_cancel| {
+                    let ctx = Arc::clone(&ctx);
+                    let fallback = fallback.clone();
+                    async move {
+                        let Some(api) = ctx.live_store().or_else(|| fallback.upgrade()) else {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "tier free-version recovery store dropped",
+                            )
+                            .into());
+                        };
+                        recover_configured_tier_free_versions(api, bucket_marker, object_marker, recovery_cancel).await
+                    }
+                },
+            )
+            .await;
+        },
+    ))
+}
+
+fn spawn_leased_ilm_recovery<F, Fut>(
+    api: Arc<ECStore>,
+    cancel: CancellationToken,
+    leader_lock_name: String,
+    retry_delay: fn() -> StdDuration,
+    recover: F,
+) -> JoinHandle<()>
+where
+    F: Fn(Arc<ECStore>, CancellationToken) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let ctx = api.ctx.clone();
+    let fallback = Arc::downgrade(&api);
+    drop(api);
+    tokio::spawn(async move {
+        let acquire_ctx = Arc::clone(&ctx);
+        let acquire_fallback = fallback.clone();
+        let lock_name = Arc::<str>::from(leader_lock_name);
+        let acquire_name = Arc::clone(&lock_name);
+        run_ilm_recovery_coordinator(
+            cancel,
             retry_delay,
+            &lock_name,
             move || {
                 let ctx = Arc::clone(&acquire_ctx);
                 let fallback = acquire_fallback.clone();
-                let lock_name = Arc::clone(&acquire_lock_name);
+                let name = Arc::clone(&acquire_name);
                 async move {
                     let Some(api) = ctx.live_store().or_else(|| fallback.upgrade()) else {
                         return Ok(None);
                     };
-                    let lock = api.new_ns_lock(RUSTFS_META_BUCKET, &lock_name).await?;
+                    let lock = api.new_ns_lock(RUSTFS_META_BUCKET, &name).await?;
                     match lock.get_write_lock_quiet(TIER_FREE_VERSION_RECOVERY_LOCK_TIMEOUT).await {
                         Ok(guard) => Ok(Some(guard)),
                         Err(LockError::Timeout { .. }) => Ok(None),
@@ -3112,34 +3156,18 @@ fn spawn_tier_free_version_recovery_once_with_options(
                 }
             },
             move |leader_cancel| {
-                let ctx = Arc::clone(&instance_ctx);
-                let fallback = fallback_api.clone();
+                let ctx = Arc::clone(&ctx);
+                let fallback = fallback.clone();
+                let recover = recover.clone();
                 async move {
-                    run_tier_free_version_recovery_loop(
-                        leader_cancel,
-                        ctx.expiry_state(),
-                        jitter_tier_free_version_recovery_delay,
-                        move |bucket_marker, object_marker, recovery_cancel| {
-                            let ctx = Arc::clone(&ctx);
-                            let fallback = fallback.clone();
-                            async move {
-                                let Some(api) = ctx.live_store().or_else(|| fallback.upgrade()) else {
-                                    return Err(std::io::Error::new(
-                                        std::io::ErrorKind::Interrupted,
-                                        "tier free-version recovery store dropped",
-                                    )
-                                    .into());
-                                };
-                                recover_configured_tier_free_versions(api, bucket_marker, object_marker, recovery_cancel).await
-                            }
-                        },
-                    )
-                    .await
+                    if let Some(api) = ctx.live_store().or_else(|| fallback.upgrade()) {
+                        recover(api, leader_cancel).await;
+                    }
                 }
             },
         )
         .await;
-    }))
+    })
 }
 
 async fn recover_configured_tier_free_versions(
@@ -3180,9 +3208,10 @@ fn tier_free_version_recovery_leader_retry_delay() -> StdDuration {
     StdDuration::from_secs(rand::rng().random_range(15..=30))
 }
 
-async fn run_tier_free_version_recovery_coordinator<A, AF, R, RF>(
+async fn run_ilm_recovery_coordinator<A, AF, R, RF>(
     cancel: CancellationToken,
     retry_delay: fn() -> StdDuration,
+    leader_lock_name: &str,
     mut acquire: A,
     mut recover: R,
 ) where
@@ -3208,9 +3237,13 @@ async fn run_tier_free_version_recovery_coordinator<A, AF, R, RF>(
                     event = EVENT_LIFECYCLE_WORKER_STATE,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                    state = "free_version_recovery_leader_acquired",
-                    lock_name = TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
-                    "Tier free-version recovery leader acquired"
+                    state = if leader_lock_name == TIER_FREE_VERSION_RECOVERY_LEADER_LOCK {
+                        "free_version_recovery_leader_acquired"
+                    } else {
+                        "ilm_recovery_leader_acquired"
+                    },
+                    lock_name = leader_lock_name,
+                    "ILM recovery leader acquired"
                 );
                 select! {
                     biased;
@@ -3223,9 +3256,13 @@ async fn run_tier_free_version_recovery_coordinator<A, AF, R, RF>(
                             event = EVENT_LIFECYCLE_WORKER_STATE,
                             component = LOG_COMPONENT_ECSTORE,
                             subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                            state = "free_version_recovery_leader_lost",
-                            lock_name = TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
-                            "Tier free-version recovery leader lost"
+                            state = if leader_lock_name == TIER_FREE_VERSION_RECOVERY_LEADER_LOCK {
+                                "free_version_recovery_leader_lost"
+                            } else {
+                                "ilm_recovery_leader_lost"
+                            },
+                            lock_name = leader_lock_name,
+                            "ILM recovery leader lost"
                         );
                         // Dropping the recovery future would detach its active
                         // walk. Cancel it and poll the same future through cleanup.
@@ -3242,10 +3279,14 @@ async fn run_tier_free_version_recovery_coordinator<A, AF, R, RF>(
                 event = EVENT_LIFECYCLE_WORKER_STATE,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                state = "free_version_recovery_leader_acquire_failed",
-                lock_name = TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
+                state = if leader_lock_name == TIER_FREE_VERSION_RECOVERY_LEADER_LOCK {
+                    "free_version_recovery_leader_acquire_failed"
+                } else {
+                    "ilm_recovery_leader_acquire_failed"
+                },
+                lock_name = leader_lock_name,
                 error = %err,
-                "Tier free-version recovery leader acquisition failed"
+                "ILM recovery leader acquisition failed"
             ),
         }
         select! {
@@ -3495,15 +3536,21 @@ fn spawn_tier_delete_journal_recovery_once(api: Arc<ECStore>) {
     if !api.ctx.mark_tier_delete_journal_recovery_started(api.id) {
         return;
     }
-    tokio::spawn(async move {
-        let recovery = run_tier_delete_journal_recovery_loop(api, cancel_token);
-        #[cfg(feature = "diagnostic-read-version-caller")]
-        let recovery = crate::cluster::rpc::runtime_sources::with_read_version_entry(
-            rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::LifecycleRecovery,
-            recovery,
-        );
-        recovery.await;
-    });
+    spawn_leased_ilm_recovery(
+        api,
+        cancel_token,
+        TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK.to_owned(),
+        tier_free_version_recovery_leader_retry_delay,
+        |api, cancel_token| async move {
+            let recovery = run_tier_delete_journal_recovery_loop(api, cancel_token);
+            #[cfg(feature = "diagnostic-read-version-caller")]
+            let recovery = crate::cluster::rpc::runtime_sources::with_read_version_entry(
+                rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::LifecycleRecovery,
+                recovery,
+            );
+            recovery.await;
+        },
+    );
 }
 
 fn spawn_transition_transaction_recovery_once(api: Arc<ECStore>) {
@@ -3520,15 +3567,21 @@ fn spawn_transition_transaction_recovery_once(api: Arc<ECStore>) {
     if !api.ctx.mark_transition_transaction_recovery_started(api.id) {
         return;
     }
-    tokio::spawn(async move {
-        let recovery = run_transition_transaction_recovery_loop(api, cancel_token);
-        #[cfg(feature = "diagnostic-read-version-caller")]
-        let recovery = crate::cluster::rpc::runtime_sources::with_read_version_entry(
-            rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::LifecycleRecovery,
-            recovery,
-        );
-        recovery.await;
-    });
+    spawn_leased_ilm_recovery(
+        api,
+        cancel_token,
+        TRANSITION_TRANSACTION_RECOVERY_LEADER_LOCK.to_owned(),
+        tier_free_version_recovery_leader_retry_delay,
+        |api, cancel_token| async move {
+            let recovery = run_transition_transaction_recovery_loop(api, cancel_token);
+            #[cfg(feature = "diagnostic-read-version-caller")]
+            let recovery = crate::cluster::rpc::runtime_sources::with_read_version_entry(
+                rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::LifecycleRecovery,
+                recovery,
+            );
+            recovery.await;
+        },
+    );
 }
 
 #[derive(Debug, Clone)]
@@ -6412,7 +6465,7 @@ mod tests {
         merge_stale_multipart_candidate, persist_manual_transition_job_progress_if_owned,
         persist_manual_transition_page_checkpoint, recover_manual_transition_job, recover_manual_transition_jobs,
         resolve_tier_free_version_recovery_enabled, resolve_transition_queue_capacity, resolve_transition_queue_send_timeout,
-        resolve_transition_worker_count, resolve_transition_workers_absolute_max, run_tier_free_version_recovery_coordinator,
+        resolve_transition_worker_count, resolve_transition_workers_absolute_max, run_ilm_recovery_coordinator,
         run_tier_free_version_recovery_loop, select_restore_s3_location, set_lifecycle_observability_observer,
         set_recovered_free_version_enqueue_observer, transitioned_cleanup_tuple, transitioned_object_delete_opts,
         wait_for_tier_free_version_recovery,
@@ -6530,10 +6583,18 @@ mod tests {
         lock: Arc<rustfs_lock::NamespaceLock>,
         owner: String,
     ) -> crate::error::Result<Option<rustfs_lock::NamespaceLockGuard>> {
+        acquire_ilm_recovery_test_lock(lock, owner, super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK).await
+    }
+
+    async fn acquire_ilm_recovery_test_lock(
+        lock: Arc<rustfs_lock::NamespaceLock>,
+        owner: String,
+        lock_name: &'static str,
+    ) -> crate::error::Result<Option<rustfs_lock::NamespaceLockGuard>> {
         // Keep this lease longer than the virtual-time cooldown/idle advances;
         // production uses the namespace wrapper's renewable 30-second lease.
         lock.lock_guard(
-            rustfs_lock::ObjectKey::new(crate::disk::RUSTFS_META_BUCKET, super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK),
+            rustfs_lock::ObjectKey::new(crate::disk::RUSTFS_META_BUCKET, lock_name),
             &owner,
             StdDuration::from_millis(5),
             StdDuration::from_secs(3600),
@@ -6544,6 +6605,154 @@ mod tests {
 
     fn recovery_test_retry_delay() -> StdDuration {
         StdDuration::from_secs(15)
+    }
+
+    fn ilm_worker_test_retry_delay() -> StdDuration {
+        StdDuration::from_millis(10)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn ilm_periodic_workers_hold_namespace_lease_through_cleanup_and_survivor_takeover() {
+        let (_, store) = setup_test_env().await;
+        for worker_lock in [
+            super::TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK,
+            super::TRANSITION_TRANSACTION_RECOVERY_LEADER_LOCK,
+            super::RECOVERY_DISPOSITION_MAINTENANCE_LEADER_LOCK,
+        ] {
+            let lock_name = format!("{worker_lock}/test-{}", Uuid::new_v4());
+            let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (cleanup_tx, mut cleanup_rx) = tokio::sync::mpsc::unbounded_channel();
+            let finish_cleanup = Arc::new(tokio::sync::Notify::new());
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let mut tasks = Vec::new();
+            let mut cancels = Vec::new();
+
+            for node in 0..2 {
+                let cancel = CancellationToken::new();
+                cancels.push(cancel.clone());
+                let started_tx = started_tx.clone();
+                let cleanup_tx = cleanup_tx.clone();
+                let finish_cleanup = Arc::clone(&finish_cleanup);
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                tasks.push(super::spawn_leased_ilm_recovery(
+                    Arc::clone(&store),
+                    cancel,
+                    lock_name.clone(),
+                    ilm_worker_test_retry_delay,
+                    move |_store, leader_cancel| {
+                        let started_tx = started_tx.clone();
+                        let cleanup_tx = cleanup_tx.clone();
+                        let finish_cleanup = Arc::clone(&finish_cleanup);
+                        let active = Arc::clone(&active);
+                        let peak = Arc::clone(&peak);
+                        async move {
+                            let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(count, Ordering::SeqCst);
+                            started_tx.send(node).expect("observe periodic recovery entry");
+                            leader_cancel.cancelled().await;
+                            if node == 0 {
+                                cleanup_tx.send(()).expect("observe cancelled leader cleanup");
+                                finish_cleanup.notified().await;
+                            }
+                            active.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    },
+                ));
+                if node == 0 {
+                    assert_eq!(
+                        tokio::time::timeout(StdDuration::from_secs(5), started_rx.recv())
+                            .await
+                            .expect("first worker acquires"),
+                        Some(0)
+                    );
+                }
+            }
+
+            cancels[0].cancel();
+            tokio::time::timeout(StdDuration::from_secs(5), cleanup_rx.recv())
+                .await
+                .expect("leader observes cancellation")
+                .expect("leader begins cleanup");
+            // Probe the real namespace rather than assuming a quiet observer
+            // means that the competing worker has already tried acquiring it.
+            let probe = store
+                .new_ns_lock(crate::disk::RUSTFS_META_BUCKET, &lock_name)
+                .await
+                .expect("probe namespace");
+            let held_during_cleanup = match probe.get_write_lock_quiet(StdDuration::from_millis(20)).await {
+                Ok(mut guard) => {
+                    guard.release();
+                    false
+                }
+                Err(rustfs_lock::LockError::Timeout { .. }) => true,
+                Err(err) => panic!("unexpected namespace probe error: {err}"),
+            };
+            let active_during_cleanup = active.load(Ordering::SeqCst);
+            finish_cleanup.notify_one();
+            let successor = tokio::time::timeout(StdDuration::from_secs(5), started_rx.recv()).await;
+            cancels[1].cancel();
+            for task in tasks {
+                tokio::time::timeout(StdDuration::from_secs(5), task)
+                    .await
+                    .expect("periodic worker shuts down after cleanup")
+                    .expect("periodic worker does not panic");
+            }
+            assert!(held_during_cleanup, "{worker_lock}: lease released before recovery cleanup finished");
+            assert_eq!(active_during_cleanup, 1, "{worker_lock}: no concurrent recovery during cleanup");
+            assert_eq!(successor.expect("survivor acquires without startup stagger"), Some(1));
+            assert_eq!(peak.load(Ordering::SeqCst), 1, "{worker_lock}: single recovery owner");
+            assert_eq!(active.load(Ordering::SeqCst), 0, "{worker_lock}: all recovery cleanup completed");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn ilm_periodic_workers_use_independent_namespace_leases() {
+        let (_, store) = setup_test_env().await;
+        let round = Uuid::new_v4();
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = Vec::new();
+        let mut cancels = Vec::new();
+        for worker_lock in [
+            super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
+            super::TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK,
+            super::TRANSITION_TRANSACTION_RECOVERY_LEADER_LOCK,
+            super::RECOVERY_DISPOSITION_MAINTENANCE_LEADER_LOCK,
+        ] {
+            let cancel = CancellationToken::new();
+            cancels.push(cancel.clone());
+            let started_tx = started_tx.clone();
+            tasks.push(super::spawn_leased_ilm_recovery(
+                Arc::clone(&store),
+                cancel,
+                format!("{worker_lock}/{round}"),
+                ilm_worker_test_retry_delay,
+                move |_store, leader_cancel| {
+                    let started_tx = started_tx.clone();
+                    async move {
+                        started_tx.send(worker_lock).expect("observe independently leased worker");
+                        leader_cancel.cancelled().await;
+                    }
+                },
+            ));
+        }
+        let mut started = std::collections::HashSet::new();
+        for _ in 0..4 {
+            let worker = tokio::time::timeout(StdDuration::from_secs(5), started_rx.recv())
+                .await
+                .expect("unrelated periodic sweeps must not serialize behind one lease")
+                .expect("periodic recovery starts");
+            assert!(started.insert(worker), "each worker starts exactly once while its lease is held");
+        }
+        for cancel in cancels {
+            cancel.cancel();
+        }
+        for task in tasks {
+            task.await.expect("independently leased worker shuts down");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -6559,9 +6768,10 @@ mod tests {
             let lock = Arc::clone(&lock);
             let pages_tx = pages_tx.clone();
             tasks.push(tokio::spawn(async move {
-                run_tier_free_version_recovery_coordinator(
+                run_ilm_recovery_coordinator(
                     cancel,
                     recovery_test_retry_delay,
+                    super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
                     move || acquire_recovery_test_lock(Arc::clone(&lock), format!("node-{node}")),
                     move |leader_cancel| {
                         let pages_tx = pages_tx.clone();
@@ -6633,9 +6843,10 @@ mod tests {
         let observed_cleanup = Arc::clone(&cleanup_started);
         let release_cleanup = Arc::clone(&finish_cleanup);
         let task = tokio::spawn(async move {
-            run_tier_free_version_recovery_coordinator(
+            run_ilm_recovery_coordinator(
                 loop_cancel,
                 recovery_test_retry_delay,
+                super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
                 move || acquire_recovery_test_lock(Arc::clone(&lock), "old-leader".to_string()),
                 move |leader_cancel| {
                     let page_tx = page_tx.clone();
@@ -6685,9 +6896,10 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let observed_attempts = Arc::clone(&attempts);
         let task = tokio::spawn(async move {
-            run_tier_free_version_recovery_coordinator(
+            run_ilm_recovery_coordinator(
                 loop_cancel,
                 recovery_test_retry_delay,
+                super::TIER_FREE_VERSION_RECOVERY_LEADER_LOCK,
                 move || {
                     observed_attempts.fetch_add(1, Ordering::SeqCst);
                     std::future::ready(Err(rustfs_lock::LockError::InsufficientNodes {
@@ -6709,6 +6921,80 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         cancel.cancel();
         task.await.expect("a follower should respond to shutdown during retry wait");
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn wide_cluster_ilm_recovery_leader_coordinator_elects_single_leader_and_fails_over() {
+        let (lock, _clients) = recovery_test_lock();
+        let active_leaders = Arc::new(AtomicUsize::new(0));
+        let (elected_tx, mut elected_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = Vec::new();
+        let mut cancels = Vec::new();
+        for node in 0..8 {
+            let cancel = CancellationToken::new();
+            cancels.push(cancel.clone());
+            let lock = Arc::clone(&lock);
+            let active_leaders = Arc::clone(&active_leaders);
+            let elected_tx = elected_tx.clone();
+            tasks.push(tokio::spawn(async move {
+                super::run_ilm_recovery_coordinator(
+                    cancel,
+                    recovery_test_retry_delay,
+                    super::TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK,
+                    move || {
+                        acquire_ilm_recovery_test_lock(
+                            Arc::clone(&lock),
+                            format!("ilm-node-{node}"),
+                            super::TIER_DELETE_JOURNAL_RECOVERY_LEADER_LOCK,
+                        )
+                    },
+                    move |leader_cancel| {
+                        let active_leaders = Arc::clone(&active_leaders);
+                        let elected_tx = elected_tx.clone();
+                        async move {
+                            let concurrent = active_leaders.fetch_add(1, Ordering::SeqCst) + 1;
+                            assert_eq!(concurrent, 1, "at most one node may run wide-cluster ILM recovery sweeps");
+                            elected_tx.send(node).expect("leader observer should remain open");
+                            leader_cancel.cancelled().await;
+                            active_leaders.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    },
+                )
+                .await;
+            }));
+        }
+        let first_leader = tokio::time::timeout(StdDuration::from_secs(5), elected_rx.recv())
+            .await
+            .expect("one node should win ILM recovery lease")
+            .expect("elected leader id");
+        // Advance across several follower retry intervals: no second leader may start.
+        for _ in 0..4 {
+            tokio::time::advance(StdDuration::from_secs(20)).await;
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                elected_rx.try_recv().is_err(),
+                "non-leader survivors must remain idle while leader holds the lease"
+            );
+            assert_eq!(active_leaders.load(Ordering::SeqCst), 1);
+        }
+        // Simulate leader stop/failure: a surviving node must seamlessly take over.
+        cancels[first_leader].cancel();
+        let failover_leader = tokio::time::timeout(StdDuration::from_secs(30), elected_rx.recv())
+            .await
+            .expect("a surviving node must take over ILM recovery after leader exits")
+            .expect("failover leader id");
+        assert_ne!(failover_leader, first_leader);
+        assert_eq!(active_leaders.load(Ordering::SeqCst), 1);
+        for cancel in cancels {
+            cancel.cancel();
+        }
+        for task in tasks {
+            task.await.expect("all ILM recovery coordinators should shut down cleanly");
+        }
+        assert_eq!(active_leaders.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
