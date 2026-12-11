@@ -1,0 +1,36 @@
+name: Scoped read regression 3505
+on:
+  push:
+    branches: ["cxymds/validation/read-3505"]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+      - uses: ./.github/actions/setup
+        with:
+          cache-shared-key: read-regression-hosted-3505
+          cache-save-if: 'false'
+          install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked -p rustfs-lock -p rustfs-ecstore --lib --bins -- -D warnings
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+      - uses: ./.github/actions/setup
+        with:
+          cache-shared-key: read-regression-hosted-3505
+          cache-save-if: 'false'
+          install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
+      - run: cargo nextest run --locked -p rustfs-lock --lib --no-tests fail -E 'test(short_write_lease_admits_reads_after_an_owner_stops_renewing) or test(distributed_write_lock_survives_past_ttl_with_heartbeat)'
