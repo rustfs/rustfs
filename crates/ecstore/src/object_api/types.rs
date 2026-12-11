@@ -2924,8 +2924,8 @@ impl ObjectInfo {
             replication_status_internal: self.replication_status_internal.clone(),
             version_purge_status_internal: self.version_purge_status_internal.clone(),
             replicate_decision_str: self.replication_decision.clone(),
-            targets: replication_statuses_map(self.replication_status_internal.clone().unwrap_or_default().as_str()),
-            purge_targets: version_purge_statuses_map(self.version_purge_status_internal.clone().unwrap_or_default().as_str()),
+            targets: replication_statuses_map(self.replication_status_internal.as_deref().unwrap_or_default()),
+            purge_targets: version_purge_statuses_map(self.version_purge_status_internal.as_deref().unwrap_or_default()),
             reset_statuses_map: self
                 .user_defined
                 .iter()

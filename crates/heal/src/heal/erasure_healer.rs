@@ -74,7 +74,7 @@ fn should_skip_new_version(mod_time_unix_nanos: Option<i128>, started_at_secs: u
 
 struct PageConcurrencyGuard {
     in_flight: Arc<AtomicUsize>,
-    set_label: String,
+    gauge: metrics::Gauge,
 }
 
 struct ErasureSetPassCounters<'a> {
@@ -85,25 +85,17 @@ struct ErasureSetPassCounters<'a> {
 }
 
 impl PageConcurrencyGuard {
-    fn new(in_flight: Arc<AtomicUsize>, set_label: String) -> Self {
+    fn new(in_flight: Arc<AtomicUsize>, gauge: metrics::Gauge) -> Self {
         let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-        gauge!(
-            "rustfs_heal_page_concurrency_current",
-            "set" => set_label.clone()
-        )
-        .set(current as f64);
-        Self { in_flight, set_label }
+        gauge.set(current as f64);
+        Self { in_flight, gauge }
     }
 }
 
 impl Drop for PageConcurrencyGuard {
     fn drop(&mut self) {
         let current = self.in_flight.fetch_sub(1, Ordering::SeqCst) - 1;
-        gauge!(
-            "rustfs_heal_page_concurrency_current",
-            "set" => self.set_label.clone()
-        )
-        .set(current as f64);
+        self.gauge.set(current as f64);
     }
 }
 
@@ -473,18 +465,13 @@ impl ErasureSetHealer {
             "Erasure set heal started"
         );
 
-        // 1. generate or get task id
-        let task_id = self.get_or_create_task_id(set_disk_id).await?;
-
-        // 2. initialize or resume resume state
-        let (resume_manager, mut checkpoint_manager) = self.initialize_resume_state(&task_id, set_disk_id, buckets).await?;
-        let replacement_buckets = if self.replacement_task_id.is_some() {
-            let current = resume_manager.prepare_replacement_bucket_pass(self.storage.as_ref()).await?;
-            // Preparation may have durably rewound the companion checkpoint.
-            checkpoint_manager = CheckpointManager::load_from_disk(self.disk.clone(), &task_id).await?;
-            Some(current)
+        let (resume_manager, checkpoint_manager, replacement_buckets) = if let Some(task_id) = &self.replacement_task_id {
+            let (resume, checkpoint, current) = self.initialize_replacement_resume_state(task_id, set_disk_id).await?;
+            (resume, checkpoint, Some(current))
         } else {
-            None
+            let task_id = self.get_or_create_task_id(set_disk_id).await?;
+            let (resume, checkpoint) = self.initialize_ordinary_resume_state(&task_id, set_disk_id, buckets).await?;
+            (resume, checkpoint, None)
         };
         let buckets = replacement_buckets.as_deref().unwrap_or(buckets);
 
@@ -537,21 +524,6 @@ impl ErasureSetHealer {
         if let Some(task) = &self.admin_task {
             return Ok(task.id.clone());
         }
-        if let Some(task_id) = &self.replacement_task_id {
-            let manager = ResumeManager::load_replacement_intent(self.disk.clone(), task_id).await?;
-            let state = manager.get_state().await;
-            if !state.completed
-                && state.set_disk_id == set_disk_id
-                && state.replacement_targets.as_slice() == self.target_endpoints.as_ref()
-                && state.replacement_generation.as_deref() == Some(task_id.as_str())
-            {
-                return Ok(task_id.clone());
-            }
-            return Err(Error::TaskExecutionFailed {
-                message: format!("Replacement resume intent does not match task {task_id}"),
-            });
-        }
-
         // check if there are resumable tasks
         let resumable_tasks = ResumeUtils::get_resumable_tasks(&self.disk).await?;
 
@@ -611,25 +583,48 @@ impl ErasureSetHealer {
         Ok(task_id)
     }
 
-    /// initialize or resume resume state
-    async fn initialize_resume_state(
+    async fn initialize_replacement_resume_state(
+        &self,
+        task_id: &str,
+        set_disk_id: &str,
+    ) -> Result<(ResumeManager, CheckpointManager, Vec<String>)> {
+        let resume = ResumeManager::load_replacement_intent(self.disk.clone(), task_id).await?;
+        let state = resume.get_state().await;
+        if state.completed
+            || state.set_disk_id != set_disk_id
+            || state.replacement_targets.as_slice() != self.target_endpoints.as_ref()
+            || state.replacement_generation.as_deref() != Some(task_id)
+        {
+            return Err(Error::TaskExecutionFailed {
+                message: format!("Replacement resume intent does not match task {task_id}"),
+            });
+        }
+
+        let checkpoint = match CheckpointManager::load_resumable(&self.disk, task_id).await? {
+            Some(checkpoint) => checkpoint,
+            None => CheckpointManager::new(self.disk.clone(), task_id.to_owned()).await?,
+        };
+        self.restore_interrupted_checkpoint_rewind(&resume, &checkpoint, &state)
+            .await?;
+        let current = resume
+            .prepare_replacement_bucket_pass(self.storage.as_ref(), Some(&checkpoint))
+            .await?;
+        Ok((resume, checkpoint, current))
+    }
+
+    async fn initialize_ordinary_resume_state(
         &self,
         task_id: &str,
         set_disk_id: &str,
         buckets: &[String],
     ) -> Result<(ResumeManager, CheckpointManager)> {
-        if self.replacement_task_id.is_none() && CheckpointManager::is_blocked(&self.disk, task_id).await {
+        if CheckpointManager::is_blocked(&self.disk, task_id).await {
             return Err(Error::TaskExecutionFailed {
                 message: format!("Resume task {task_id} has a blocked checkpoint"),
             });
         }
         // check if resume state exists
-        let has_resume_state = if self.replacement_task_id.is_some() {
-            ResumeManager::has_replacement_intent(&self.disk, task_id).await
-        } else {
-            ResumeManager::has_resume_state(&self.disk, task_id).await
-        };
-        if has_resume_state {
+        if ResumeManager::has_resume_state(&self.disk, task_id).await {
             debug!(
                 target: "rustfs::heal::erasure_healer",
                 event = EVENT_HEAL_ERASURE_RESUME_STATE,
@@ -641,11 +636,7 @@ impl ErasureSetHealer {
                 "Erasure set resume state loading"
             );
 
-            let resume_manager = if self.replacement_task_id.is_some() {
-                ResumeManager::load_replacement_intent(self.disk.clone(), task_id).await?
-            } else {
-                ResumeManager::load_from_disk(self.disk.clone(), task_id).await?
-            };
+            let resume_manager = ResumeManager::load_from_disk(self.disk.clone(), task_id).await?;
             let checkpoint_manager = if CheckpointManager::has_checkpoint(&self.disk, task_id).await {
                 CheckpointManager::load_from_disk(self.disk.clone(), task_id).await?
             } else {
@@ -653,39 +644,8 @@ impl ErasureSetHealer {
             };
 
             let state = resume_manager.get_state().await;
-            if state.delete_recovery_rescan_pending
-                && state.completed_buckets.is_empty()
-                && state.resume_cursor.is_none()
-                && state.processed_objects == 0
-                && state.successful_objects == 0
-                && state.failed_objects == 0
-                && state.skipped_objects == 0
-                && state.skipped_new_versions == 0
-                && state.skipped_ilm_expired == 0
-                && state.processed_bytes == 0
-            {
-                // Resume is published before its companion checkpoint reset.
-                // Finish that rewind after a crash before clearing the obligation.
-                checkpoint_manager.reset_after_delete_recovery().await?;
-                resume_manager.set_delete_recovery_rescan_pending(false).await?;
-            }
-            if self.admin_task.is_none()
-                && (state.retry_count > 0 || state.dangling_delete_retry_not_before.is_some())
-                && state.completed_buckets.is_empty()
-                && state.resume_cursor.is_none()
-                && state.processed_objects == 0
-                && state.successful_objects == 0
-                && state.failed_objects == 0
-                && state.skipped_objects == 0
-                && state.skipped_new_versions == 0
-                && state.skipped_ilm_expired == 0
-                && state.processed_bytes == 0
-            {
-                // Retry and grace deferral persist the resume rewind before
-                // resetting the checkpoint. Repair that crash window even when
-                // a grace wait has never spent a failure retry.
-                checkpoint_manager.reset_for_retry().await?;
-            }
+            self.restore_interrupted_checkpoint_rewind(&resume_manager, &checkpoint_manager, &state)
+                .await?;
 
             Ok((resume_manager, checkpoint_manager))
         } else {
@@ -721,6 +681,34 @@ impl ErasureSetHealer {
 
             Ok((resume_manager, checkpoint_manager))
         }
+    }
+
+    async fn restore_interrupted_checkpoint_rewind(
+        &self,
+        resume: &ResumeManager,
+        checkpoint: &CheckpointManager,
+        state: &crate::heal::resume::ResumeState,
+    ) -> Result<()> {
+        let rewound = state.completed_buckets.is_empty()
+            && state.resume_cursor.is_none()
+            && state.processed_objects == 0
+            && state.successful_objects == 0
+            && state.failed_objects == 0
+            && state.skipped_objects == 0
+            && state.skipped_new_versions == 0
+            && state.skipped_ilm_expired == 0
+            && state.processed_bytes == 0;
+        if rewound && state.delete_recovery_rescan_pending {
+            // A crash can leave the resume rewind ahead of the checkpoint.
+            checkpoint.reset_for_full_rescan().await?;
+            resume.set_delete_recovery_rescan_pending(false).await?;
+        } else if rewound
+            && self.admin_task.is_none()
+            && (state.retry_count > 0 || state.dangling_delete_retry_not_before.is_some())
+        {
+            checkpoint.reset_for_retry().await?;
+        }
+        Ok(())
     }
 
     /// execute heal with resume
@@ -1026,7 +1014,7 @@ impl ErasureSetHealer {
             // background worker settled and collected its proof before this
             // retry. Aggregate counters only support a whole-set rewind.
             resume_manager.restart_scan_after_delete_recovery().await?;
-            checkpoint_manager.reset_after_delete_recovery().await?;
+            checkpoint_manager.reset_for_full_rescan().await?;
             resume_manager.set_delete_recovery_rescan_pending(false).await?;
             return Err(Error::transient_skip("Delete recovery settled; ordinary coverage must be rescanned"));
         }
@@ -1528,6 +1516,8 @@ impl ErasureSetHealer {
         // transient cache id that changes between identical pages.
         let mut previous_page_last: Option<(String, Option<String>)> = None;
         let in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_gauge = gauge!("rustfs_heal_page_concurrency_current", "set" => set_disk_id.to_string());
+        let bucket_name: Arc<str> = Arc::from(bucket);
         // Per-bucket sample caps for per-object warn! lines: a flapping rebuild
         // disk can fail/skip hundreds of thousands of versions in one sweep, so
         // only the first few occurrences warn and the rest demote to debug!.
@@ -1726,18 +1716,22 @@ impl ErasureSetHealer {
                     continue;
                 }
 
-                resume_manager
-                    .set_current_item(Some(bucket.to_string()), Some(item.name.clone()))
-                    .await?;
+                // The replacement cursor and outcome ledger persist coverage.
+                // Sample the diagnostic position once per page of admitted work.
+                if self.replacement_task_id.is_none() || page_tasks.is_empty() {
+                    resume_manager
+                        .set_current_item(Some(bucket.to_string()), Some(item.name.clone()))
+                        .await?;
+                }
 
                 let storage = self.storage.clone();
-                let bucket_name = bucket.to_string();
-                let object_name = item.name.clone();
-                let version_id = item.version_id.clone();
+                let bucket_name = bucket_name.clone();
+                let object_name = item.name;
+                let version_id = item.version_id;
                 let dedup_key = key;
                 let cancel_token = self.cancel_token.clone();
                 let in_flight = in_flight.clone();
-                let set_label = set_disk_id.to_string();
+                let in_flight_gauge = in_flight_gauge.clone();
                 let heal_opts = self.heal_opts;
                 let semaphore = semaphore.clone();
                 let target_endpoints = self.target_endpoints.clone();
@@ -1767,7 +1761,7 @@ impl ErasureSetHealer {
                             Err(err) => return (dedup_key, object_name, version_id, (0, Err(err), saw_slow_down), None),
                         };
 
-                        let in_flight_guard = PageConcurrencyGuard::new(in_flight.clone(), set_label.clone());
+                        let in_flight_guard = PageConcurrencyGuard::new(in_flight.clone(), in_flight_gauge.clone());
 
                         if let (Some(identity), Some(task_id)) = (admin_identity.take(), admin_task_id.take()) {
                             let (result, canonical) = admin::heal_object_with_runtime(
@@ -1821,7 +1815,7 @@ impl ErasureSetHealer {
                                     if receipt.disposition == HealObjectDisposition::AuthoritativelyAbsent
                                         && receipt.verified_for(&HealObjectIdentity {
                                             kind: HealObjectKind::Object,
-                                            bucket: bucket_name.clone(),
+                                            bucket: bucket_name.to_string(),
                                             object: object_name.clone(),
                                             version_id: version_id.clone(),
                                             bucket_incarnation_id: incarnation,
@@ -2197,7 +2191,7 @@ mod tests {
         let mut pending_heal = Box::pin({
             let in_flight = in_flight.clone();
             async move {
-                let _guard = PageConcurrencyGuard::new(in_flight, "pool_0_set_0".to_string());
+                let _guard = PageConcurrencyGuard::new(in_flight, metrics::Gauge::noop());
                 std::future::pending::<()>().await;
             }
         });
@@ -3138,7 +3132,7 @@ mod resume_loop_tests {
         .unwrap();
         if !healer.target_endpoints.is_empty() {
             resume
-                .prepare_replacement_bucket_pass(storage.as_ref())
+                .prepare_replacement_bucket_pass(storage.as_ref(), None)
                 .await
                 .expect("replacement fixture identity admission");
         }
@@ -3213,7 +3207,7 @@ mod resume_loop_tests {
         let state = env.resume.get_state().await;
         env.storage.bucket_discovery_incomplete.store(true, Ordering::SeqCst);
         assert!(matches!(
-            env.resume.prepare_replacement_bucket_pass(env.storage.as_ref()).await,
+            env.resume.prepare_replacement_bucket_pass(env.storage.as_ref(), None).await,
             Err(Error::BucketDiscoveryIncomplete)
         ));
         assert_eq!(env.resume.get_state().await, state, "partial discovery must never publish a fresh plan");
@@ -3228,13 +3222,13 @@ mod resume_loop_tests {
         *env.storage.bucket_discovery_error.lock().expect("inject quorum failure") =
             Some(EcstoreError::InsufficientReadQuorum("bucket".to_string(), "inventory".to_string()));
         assert!(matches!(
-            env.resume.prepare_replacement_bucket_pass(env.storage.as_ref()).await,
+            env.resume.prepare_replacement_bucket_pass(env.storage.as_ref(), None).await,
             Err(Error::Storage(EcstoreError::InsufficientReadQuorum(..)))
         ));
         assert_eq!(env.resume.get_state().await, state, "quorum failure is not an empty namespace");
         *env.storage.bucket_discovery_error.lock().expect("restore inventory") = None;
         env.resume
-            .prepare_replacement_bucket_pass(env.storage.as_ref())
+            .prepare_replacement_bucket_pass(env.storage.as_ref(), None)
             .await
             .expect("unchanged complete inventory resumes existing pass");
         assert_eq!(env.resume.get_state().await.resume_cursor.as_deref(), Some("held-cursor"));
@@ -3355,7 +3349,7 @@ mod resume_loop_tests {
         .with_replacement_targets(vec!["replacement-a".to_string()], Some(ResumeUtils::generate_task_id()));
 
         let error = healer
-            .get_or_create_task_id("pool_0_set_0")
+            .heal_erasure_set(&["b".to_owned()], "pool_0_set_0")
             .await
             .expect_err("a second replacement must not reuse the first replacement cursor");
         assert!(
@@ -3994,7 +3988,7 @@ mod resume_loop_tests {
 
         let (_, checkpoint) = env
             .healer
-            .initialize_resume_state(&env.task_id, "pool_0_set_0", &["b".to_string()])
+            .initialize_ordinary_resume_state(&env.task_id, "pool_0_set_0", &["b".to_string()])
             .await
             .expect("resume initialization should repair a stale checkpoint");
         let checkpoint = checkpoint.get_checkpoint().await;
@@ -4328,7 +4322,9 @@ mod resume_loop_tests {
                     .await
                     .is_ok();
                     let started = env.storage.calls().len();
+                    let current_item = env.resume.get_state().await.current_object;
                     gate.add_permits(objects.len());
+                    assert_eq!(current_item.as_deref(), Some("a"), "diagnostic position samples the page once");
                     assert!(two_started, "automatic replacement should start two repairs before either finishes");
                     assert_eq!(started, 2, "configured concurrency must bound in-flight repairs");
                 };
@@ -4757,7 +4753,7 @@ mod resume_loop_tests {
 
         let (resume, checkpoint) = env
             .healer
-            .initialize_resume_state(&env.task_id, "pool_0_set_0", &["b".to_owned()])
+            .initialize_ordinary_resume_state(&env.task_id, "pool_0_set_0", &["b".to_owned()])
             .await
             .expect("restart must finish the interrupted checkpoint rewind");
         assert!(!resume.get_state().await.delete_recovery_rescan_pending);

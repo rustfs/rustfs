@@ -30,6 +30,10 @@ does not collect a referenced authority.
 
 ## Retry budget
 
+Targeted automatic replacement does not inherit the ordinary heal task execution deadline (`RUSTFS_HEAL_TASK_TIMEOUT_SECS`). Long rebuilds can continue under the same generation and retain their checkpoint. Cancellation still takes effect at safe boundaries and storage failures still use the rebuild-attempt budget.
+
+On upgrade, an exhausted rebuild whose recorded failure is exactly `Heal task timeout` can receive one retry. Recovery confirms the original mount identities and generation markers under the target locks, checks for a completion proof, and rewinds the checkpoint before publishing the retry. An absent target must come back with its recorded mount identity. A different mount or a conflicting marker stays blocked for inspection. Keep the fixed version on the recovering node through verification and marker cleanup.
+
 `max_retries` counts rebuild attempts only. A rebuild attempt starts after the
 target is formatted and the generation is `rebuilding`; a failure in that phase
 consumes one attempt, and a pass that ends with failed or skipped versions

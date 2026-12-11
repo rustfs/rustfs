@@ -18,6 +18,7 @@ default = ["core", "s3-select"]
 core = [
     "dep:rustfs-ecstore",
     "dep:rustfs-filemeta",
+    "dep:rustfs-heal",
     "dep:rustfs-kms",
     "dep:rustfs-lifecycle",
     "dep:rustfs-notify",
@@ -45,6 +46,7 @@ quick-xml = { version = "0.42.0", features = ["serialize", "serde-types", "encod
 rustfs-common = { path = "../crates/common" }
 rustfs-concurrency = { path = "../crates/concurrency" }
 rustfs-ecstore = { path = "../crates/ecstore", features = ["fuzzing"], optional = true }
+rustfs-heal = { path = "../crates/heal", features = ["test-util"], optional = true }
 rustfs-heal-contracts = { path = "../crates/heal-contracts" }
 rustfs-filemeta = { path = "../crates/filemeta", optional = true }
 rustfs-kms = { path = "../crates/kms", default-features = false, features = ["fuzzing"], optional = true }
