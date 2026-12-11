@@ -1565,6 +1565,22 @@ impl ReplicationResyncer {
         opts: &ResyncOpts,
         results: impl IntoIterator<Item = TargetReplicationResyncStatus>,
     ) {
+        let mut totals = TargetReplicationResyncStatus::default();
+        let mut last_object = None;
+        for result in results {
+            last_object = Some(result.object);
+            totals.replicated_count += result.replicated_count;
+            totals.replicated_size += result.replicated_size;
+            totals.failed_count += result.failed_count;
+            totals.failed_size += result.failed_size;
+            if totals.error.is_none() && result.failed_count > 0 {
+                totals.error = result.error.filter(|detail| !detail.trim().is_empty());
+            }
+        }
+        let Some(last_object) = last_object else {
+            return;
+        };
+
         let mut status_map = self.status_map.write().await;
         let now = OffsetDateTime::now_utc();
 
@@ -1609,21 +1625,19 @@ impl ReplicationResyncer {
         if state.bucket.is_empty() {
             state.bucket = opts.bucket.clone();
         }
-        for result in results {
-            state.object = result.object;
-            state.replicated_count += result.replicated_count;
-            state.replicated_size += result.replicated_size;
-            state.failed_count += result.failed_count;
-            state.failed_size += result.failed_size;
-            if state.error.is_none() && result.failed_count > 0 {
-                state.error = result.error.as_deref().and_then(sanitize_resync_error_detail).map(|detail| {
-                    if detail == RESYNC_SCAN_INCOMPLETE_ERROR {
-                        "target request failed".to_owned()
-                    } else {
-                        detail
-                    }
-                });
-            }
+        state.object = last_object;
+        state.replicated_count += totals.replicated_count;
+        state.replicated_size += totals.replicated_size;
+        state.failed_count += totals.failed_count;
+        state.failed_size += totals.failed_size;
+        if state.error.is_none()
+            && let Some(detail) = totals.error.as_deref().and_then(sanitize_resync_error_detail)
+        {
+            state.error = Some(if detail == RESYNC_SCAN_INCOMPLETE_ERROR {
+                "target request failed".to_owned()
+            } else {
+                detail
+            });
         }
         state.last_update = Some(now);
         bucket_status.last_update = Some(now);
@@ -2075,6 +2089,7 @@ impl ReplicationResyncer {
                 mut deferred_rx,
             } = state;
 
+            let completion_stamp_suffix = format!("{SUFFIX_REPLICATION_RESET_ARN_PREFIX}{}", opts.arn);
             let dispatch_failed = loop {
                 let Some(res) = rx.recv().await else {
                     break false;
@@ -2117,9 +2132,8 @@ impl ReplicationResyncer {
                         break true;
                     }
                 };
-                roi.existing_obj_resync.targets.retain(|arn, _| arn == &opts.arn);
                 if !roi.existing_obj_resync.must_resync_target(&opts.arn)
-                    && !resync_version_has_completion_stamp(&roi, &object, opts)
+                    && !resync_version_has_completion_stamp(&roi, &object, opts, &completion_stamp_suffix)
                 {
                     continue;
                 }
@@ -2128,6 +2142,7 @@ impl ReplicationResyncer {
                     break false;
                 }
 
+                roi.existing_obj_resync.targets.retain(|arn, _| arn == &opts.arn);
                 let worker_idx = sip_hash(&roi.name, RESYNC_WORKER_COUNT, &DEFAULT_SIP_HASH_KEY);
 
                 if let Err(err) = worker_txs[worker_idx].send(roi).await {
@@ -2385,7 +2400,12 @@ fn resync_source_object_info<'a, S: ReplicationStorage>(
     })
 }
 
-fn resync_version_has_completion_stamp(roi: &ReplicateObjectInfo, object: &ObjectInfo, opts: &ResyncOpts) -> bool {
+fn resync_version_has_completion_stamp(
+    roi: &ReplicateObjectInfo,
+    object: &ObjectInfo,
+    opts: &ResyncOpts,
+    completion_stamp_suffix: &str,
+) -> bool {
     if opts.resync_id.is_empty()
         || !roi.version_purge_status.is_empty()
         || !roi.existing_obj_resync.targets.contains_key(&opts.arn)
@@ -2397,8 +2417,7 @@ fn resync_version_has_completion_stamp(roi: &ReplicateObjectInfo, object: &Objec
         return false;
     }
 
-    let suffix = format!("{SUFFIX_REPLICATION_RESET_ARN_PREFIX}{}", opts.arn);
-    get_consistent_str(&object.user_defined, &suffix)
+    get_consistent_str(&object.user_defined, completion_stamp_suffix)
         .and_then(|stamp| stamp.split_once(';'))
         .is_some_and(|(timestamp, resync_id)| resync_id == opts.resync_id && OffsetDateTime::parse(timestamp, &Rfc3339).is_ok())
 }
@@ -7485,23 +7504,23 @@ mod tests {
                 user_defined: Arc::new(metadata.clone()),
                 ..Default::default()
             };
-            assert!(!resync_version_has_completion_stamp(&roi, &object, &opts));
+            assert!(!resync_version_has_completion_stamp(&roi, &object, &opts, &suffix));
         }
         insert_str(&mut metadata, &suffix, "2026-12-03T00:00:00Z;run".to_string());
         let object = ObjectInfo {
             user_defined: Arc::new(metadata),
             ..Default::default()
         };
-        assert!(resync_version_has_completion_stamp(&roi, &object, &opts));
+        assert!(resync_version_has_completion_stamp(&roi, &object, &opts, &suffix));
         roi.target_statuses
             .insert(opts.arn.clone(), ReplicationStatusType::CompletedLegacy);
-        assert!(resync_version_has_completion_stamp(&roi, &object, &opts));
+        assert!(resync_version_has_completion_stamp(&roi, &object, &opts, &suffix));
 
         roi.target_statuses.insert(opts.arn.clone(), ReplicationStatusType::Failed);
-        assert!(!resync_version_has_completion_stamp(&roi, &object, &opts));
+        assert!(!resync_version_has_completion_stamp(&roi, &object, &opts, &suffix));
         roi.target_statuses.insert(opts.arn.clone(), ReplicationStatusType::Completed);
         roi.existing_obj_resync.targets.clear();
-        assert!(!resync_version_has_completion_stamp(&roi, &object, &opts));
+        assert!(!resync_version_has_completion_stamp(&roi, &object, &opts, &suffix));
     }
 
     #[test]
@@ -8004,12 +8023,9 @@ mod tests {
         };
         roi.existing_obj_resync.targets.entry(opts.arn.clone()).or_default();
         roi.target_statuses.insert(opts.arn.clone(), ReplicationStatusType::Completed);
-        insert_str(
-            Arc::make_mut(&mut object.user_defined),
-            &format!("{SUFFIX_REPLICATION_RESET_ARN_PREFIX}{}", opts.arn),
-            "2026-12-03T00:00:00Z;run".to_string(),
-        );
-        assert!(resync_version_has_completion_stamp(&roi, &object, &opts));
+        let suffix = format!("{SUFFIX_REPLICATION_RESET_ARN_PREFIX}{}", opts.arn);
+        insert_str(Arc::make_mut(&mut object.user_defined), &suffix, "2026-12-03T00:00:00Z;run".to_string());
+        assert!(resync_version_has_completion_stamp(&roi, &object, &opts, &suffix));
         assert!(!roi.existing_obj_resync.must_resync_target(&opts.arn));
 
         let version_id = roi.version_id.expect("test source has a version ID").to_string();
@@ -10366,6 +10382,35 @@ mod tests {
             "a slow consumer must not fail the resync walk"
         );
         assert_eq!(listed, OBJECT_COUNT, "the walk must list the whole bucket");
+    }
+
+    #[tokio::test]
+    async fn resync_progress_folds_results_before_locking_shared_status() {
+        let resyncer = ReplicationResyncer::new().await;
+        let opts = ResyncOpts {
+            bucket: "bucket".into(),
+            arn: "arn:replication::dest".into(),
+            resync_id: "run".into(),
+            ..Default::default()
+        };
+        let results = [" \t ", "AccessDenied", "OtherError"].into_iter().map(|detail| {
+            assert!(resyncer.status_map.try_read().is_ok(), "batch iteration must run without the status lock");
+            TargetReplicationResyncStatus {
+                failed_count: 1,
+                failed_size: 5,
+                error: Some(detail.to_owned()),
+                object: detail.to_owned(),
+                ..Default::default()
+            }
+        });
+
+        resyncer.record_progress(&opts, results).await;
+
+        let statuses = resyncer.status_map.read().await;
+        let target = &statuses[&opts.bucket].targets_map[&opts.arn];
+        assert_eq!((target.failed_count, target.failed_size), (3, 15));
+        assert_eq!(target.error.as_deref(), Some("AccessDenied"));
+        assert_eq!(target.object, "OtherError");
     }
 
     #[tokio::test]
