@@ -728,6 +728,24 @@ impl BPStatement {
             return false;
         }
 
+        // KMS resources are rejected when a bucket policy is validated, but a stored
+        // policy is deserialized without validation. Their suffixes are not S3 patterns
+        // (`*` would match every object), so an Allow carrying one never grants access.
+        // Deny keeps matching, which fails closed.
+        if matches!(self.effect, Effect::Allow)
+            && self
+                .resources
+                .iter()
+                .chain(self.not_resources.iter())
+                .any(|resource| resource.is_kms())
+        {
+            tracing::warn!(
+                sid = %self.sid.0,
+                "ignoring bucket policy Allow statement with KMS resources during evaluation"
+            );
+            return false;
+        }
+
         if !self.principal.is_match(args.account) {
             return false;
         }

@@ -3162,6 +3162,74 @@ mod test {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_stored_bucket_policy_kms_resource_never_grants_s3_access() -> Result<()> {
+        // Stored bucket policies are deserialized without validation. A KMS resource
+        // suffix such as `*` must not be matched as an S3 pattern and turn into a grant.
+        let conditions = HashMap::new();
+        let get_object = |is_owner: bool| BucketPolicyArgs {
+            account: "testuser",
+            groups: &None,
+            action: Action::S3Action(crate::policy::action::S3Action::GetObjectAction),
+            bucket: "bucket",
+            conditions: &conditions,
+            is_owner,
+            object: "a.txt",
+        };
+
+        for kms_arn in [
+            "arn:aws:kms:::*",
+            "arn:aws:kms:us-east-1:123456789012:*",
+            "arn:aws-cn:kms:cn-north-1:123456789012:*",
+            "arn:aws-us-gov:kms:us-gov-west-1:123456789012:*",
+        ] {
+            for scope in [
+                format!(r#""Resource":["{kms_arn}"]"#),
+                format!(r#""Resource":["arn:aws:s3:::other/*","{kms_arn}"]"#),
+            ] {
+                let allow: BucketPolicy = serde_json::from_str(&format!(
+                    r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"*"}},"Action":["s3:GetObject"],{scope}}}]}}"#
+                ))?;
+                assert!(!allow.is_allowed(&get_object(false)).await, "Allow with {scope} must not grant S3 access");
+            }
+
+            // An otherwise valid statement in the same policy keeps working.
+            let mixed: BucketPolicy = serde_json::from_str(&format!(
+                r#"{{"Version":"2012-10-17","Statement":[
+                    {{"Effect":"Allow","Principal":{{"AWS":"*"}},"Action":["s3:PutObject"],"Resource":["{kms_arn}"]}},
+                    {{"Effect":"Allow","Principal":{{"AWS":"*"}},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"]}}
+                ]}}"#
+            ))?;
+            assert!(
+                mixed.is_allowed(&get_object(false)).await,
+                "the S3 statement must keep working alongside an Allow on {kms_arn}"
+            );
+
+            // Deny stays fail-closed, including for the bucket owner.
+            let deny: BucketPolicy = serde_json::from_str(&format!(
+                r#"{{"Version":"2012-10-17","Statement":[
+                    {{"Effect":"Allow","Principal":{{"AWS":"*"}},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"]}},
+                    {{"Effect":"Deny","Principal":{{"AWS":"*"}},"Action":["s3:GetObject"],"Resource":["{kms_arn}"]}}
+                ]}}"#
+            ))?;
+            assert!(!deny.is_allowed(&get_object(false)).await, "Deny on {kms_arn} must keep denying");
+            assert!(!deny.is_allowed(&get_object(true)).await, "Deny on {kms_arn} must keep denying the owner");
+        }
+
+        // Excluding only a KMS key must not become an Allow on every S3 object.
+        for kms_arn in ["arn:aws:kms:::key/app", "arn:aws:kms:us-east-1:123456789012:key/app"] {
+            let allow: BucketPolicy = serde_json::from_str(&format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"*"}},"Action":["s3:GetObject"],"NotResource":["{kms_arn}"]}}]}}"#
+            ))?;
+            assert!(
+                !allow.is_allowed(&get_object(false)).await,
+                "Allow with NotResource {kms_arn} must not grant S3 access"
+            );
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn test_mixed_action_families_are_invalid_even_with_resource() {
         let data = r#"
