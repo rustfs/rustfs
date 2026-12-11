@@ -51,6 +51,9 @@ const EVENT_TOPOLOGY_RELOAD_STAGE: &str = "topology_reload_stage";
 const POOL_META_BOOTSTRAP_PENDING_MARKER: &str = "pool metadata bootstrap pending";
 const NON_WRITER_POOL_META_WAIT_ATTEMPTS: usize = 440;
 const NON_WRITER_POOL_META_WAIT_INTERVAL: Duration = Duration::from_millis(500);
+const POOL_META_LOCK_RETRY_MAX_ATTEMPTS: usize = 6;
+const POOL_META_LOCK_RETRY_BASE_MS: u64 = 150;
+const POOL_META_LOCK_RETRY_MAX_MS: u64 = 1_000;
 const MIN_RECOMMENDED_FREE_INODES: u64 = 1_000;
 
 /// Intended maintenance operation mode for a live topology reload.
@@ -2073,22 +2076,72 @@ impl ECStore {
             }
 
             // Persist or observe the updated durable `pool.bin` across quorum.
-            let mut attempt = 0usize;
+            let mut bootstrap_pending_attempt = 0usize;
+            let mut lock_retry_attempt = 0usize;
             loop {
-                match new_ec.init_pool_metadata_for_startup().await {
+                let init_result = {
+                    // Serialize the elected writer's staged `pool.bin` commit against the
+                    // still-live generation's `pool_meta_save_gate` (matching lock order:
+                    // `movement_start_gate -> start_gate -> pool_meta_save_gate -> ns_lock`),
+                    // releasing the gate immediately after each attempt so backoff and
+                    // `before_cutover` never hold it.
+                    let _live_pool_meta_save_guard = if elected_bootstrap_writer {
+                        Some(tokio::select! {
+                            _ = shutdown_token.cancelled() => {
+                                return Err(Error::other("topology reload cancelled while waiting for pool metadata save gate"));
+                            }
+                            guard = self.pool_meta_save_gate.write() => guard,
+                        })
+                    } else {
+                        None
+                    };
+                    new_ec.init_pool_metadata_for_startup().await
+                };
+                match init_result {
                     Ok(_) => {
                         if elected_bootstrap_writer {
                             pool_meta_persisted_by_writer = true;
                         }
                         break;
                     }
-                    Err(err) if is_pool_meta_bootstrap_pending(&err) && attempt < NON_WRITER_POOL_META_WAIT_ATTEMPTS => {
-                        attempt = attempt.saturating_add(1);
+                    Err(err)
+                        if is_pool_meta_bootstrap_pending(&err)
+                            && bootstrap_pending_attempt < NON_WRITER_POOL_META_WAIT_ATTEMPTS =>
+                    {
+                        bootstrap_pending_attempt = bootstrap_pending_attempt.saturating_add(1);
                         tokio::select! {
                             _ = shutdown_token.cancelled() => {
                                 return Err(Error::other("topology reload cancelled while waiting for pool.bin commit"));
                             }
                             _ = sleep(NON_WRITER_POOL_META_WAIT_INTERVAL) => {}
+                        }
+                    }
+                    Err(err)
+                        if crate::core::pools::is_pool_activation_lock_timeout(&err)
+                            && lock_retry_attempt < POOL_META_LOCK_RETRY_MAX_ATTEMPTS =>
+                    {
+                        lock_retry_attempt = lock_retry_attempt.saturating_add(1);
+                        let backoff_ms = POOL_META_LOCK_RETRY_BASE_MS
+                            .saturating_mul(1_u64 << (lock_retry_attempt - 1).min(4))
+                            .min(POOL_META_LOCK_RETRY_MAX_MS);
+                        let backoff = Duration::from_millis(backoff_ms);
+                        warn!(
+                            event = EVENT_TOPOLOGY_RELOAD_STAGE,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_TOPOLOGY_RELOAD,
+                            stage = "pool_meta_lock_retry",
+                            elected_bootstrap_writer,
+                            attempt = lock_retry_attempt,
+                            max_attempts = POOL_META_LOCK_RETRY_MAX_ATTEMPTS,
+                            retry_delay_ms = backoff_ms,
+                            error = %err,
+                            "Topology reload pool.bin lock timed out; retrying after backoff"
+                        );
+                        tokio::select! {
+                            _ = shutdown_token.cancelled() => {
+                                return Err(Error::other("topology reload cancelled while retrying pool.bin lock"));
+                            }
+                            _ = sleep(backoff) => {}
                         }
                     }
                     Err(err) => return Err(err),
@@ -2625,5 +2678,316 @@ mod tests {
                 diff_drift.errors
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn topology_reload_retries_transient_pool_meta_lock_timeout_and_serializes_live_save_gate() {
+        use crate::core::pools::POOL_META_NAME;
+        use crate::storage_api_contracts::namespace::NamespaceLocking as _;
+
+        crate::runtime::sources::ensure_test_rpc_secret();
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let p0_root = temp.path().join("pool0");
+        let p1_root = temp.path().join("pool1");
+        for idx in 1..=4 {
+            std::fs::create_dir_all(p0_root.join(format!("d{idx}"))).expect("create pool0 disk dir");
+            std::fs::create_dir_all(p1_root.join(format!("d{idx}"))).expect("create pool1 disk dir");
+        }
+
+        let p0_spec = format!("{}/d{{1...4}}", p0_root.display());
+        let p1_spec = format!("{}/d{{1...4}}", p1_root.display());
+        let addr: SocketAddr = "127.0.0.1:9000".parse().expect("valid addr");
+
+        temp_env::async_with_vars(
+            [
+                ("RUSTFS_UNSAFE_BYPASS_DISK_CHECK", Some("true")),
+                (rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1")),
+            ],
+            async {
+                let (initial_eps, _) = EndpointServerPools::from_volumes("127.0.0.1:9000", vec![p0_spec.clone()])
+                    .await
+                    .expect("parse pool0 endpoints");
+                let (target_eps, _) = EndpointServerPools::from_volumes("127.0.0.1:9000", vec![p0_spec, p1_spec])
+                    .await
+                    .expect("parse expanded endpoints");
+
+                let ctx = Arc::new(InstanceContext::new());
+                let lockers: Vec<Arc<dyn rustfs_lock::LockClient>> = (0..4)
+                    .map(|_| {
+                        Arc::new(rustfs_lock::LocalClient::with_manager(Arc::new(rustfs_lock::GlobalLockManager::new())))
+                            as Arc<dyn rustfs_lock::LockClient>
+                    })
+                    .collect();
+                let _scoped_lockers = crate::core::sets::ScopedSetLockers::install(ctx.clone(), lockers);
+
+                ctx.set_endpoints(initial_eps.clone());
+                crate::store::init_local_disks_with_instance_ctx(&ctx, initial_eps.clone())
+                    .await
+                    .expect("init local disks");
+                let shutdown = CancellationToken::new();
+                let store = ECStore::new_with_instance_ctx(addr, initial_eps, shutdown.clone(), ctx.clone())
+                    .await
+                    .expect("build initial single-pool store");
+                ctx.update_erasure_type(SetupType::DistErasure).await;
+
+                let pool_lock = store.pools[0]
+                    .new_ns_lock(RUSTFS_META_BUCKET, POOL_META_NAME)
+                    .await
+                    .expect("create pool.bin namespace lock");
+                let shared_holder = pool_lock
+                    .get_read_lock(Duration::from_secs(5))
+                    .await
+                    .expect("acquire shared pool.bin read lock");
+
+                let observed_save_gate_locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let observed_save_gate_locked_bg = Arc::clone(&observed_save_gate_locked);
+                let store_bg = Arc::clone(&store);
+                let releaser = tokio::spawn(async move {
+                    // Hold longer than pool1 disk/format staging + 1s lock timeout so Attempt 1
+                    // is guaranteed to hit `LockError::Timeout` and exercise reload's retry loop.
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(2_400);
+                    while tokio::time::Instant::now() < deadline {
+                        if store_bg.pool_meta_save_gate.try_read().is_err() {
+                            observed_save_gate_locked_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    drop(shared_holder);
+                });
+
+                let outcome = store
+                    .prepare_and_commit_topology_reload(
+                        addr,
+                        target_eps,
+                        SetupType::DistErasure,
+                        TopologyReloadMode::Expand,
+                        shutdown.clone(),
+                        None,
+                    )
+                    .await
+                    .expect("topology reload must retry transient pool.bin lock timeout");
+                releaser.await.expect("shared holder task must finish");
+
+                assert_eq!(outcome.new_pool_count, 2);
+                assert!(
+                    observed_save_gate_locked.load(std::sync::atomic::Ordering::SeqCst),
+                    "elected writer topology reload must hold live self.pool_meta_save_gate during pool.bin commit"
+                );
+                for pool in &outcome.store.pools {
+                    pool.stop_endpoint_monitor();
+                }
+                for pool in &store.pools {
+                    pool.stop_endpoint_monitor();
+                }
+                shutdown.cancel();
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn topology_reload_cancels_promptly_during_pool_meta_lock_retry_backoff() {
+        use crate::core::pools::POOL_META_NAME;
+        use crate::storage_api_contracts::namespace::NamespaceLocking as _;
+
+        crate::runtime::sources::ensure_test_rpc_secret();
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let p0_root = temp.path().join("pool0");
+        let p1_root = temp.path().join("pool1");
+        for idx in 1..=4 {
+            std::fs::create_dir_all(p0_root.join(format!("d{idx}"))).expect("create pool0 disk dir");
+            std::fs::create_dir_all(p1_root.join(format!("d{idx}"))).expect("create pool1 disk dir");
+        }
+
+        let p0_spec = format!("{}/d{{1...4}}", p0_root.display());
+        let p1_spec = format!("{}/d{{1...4}}", p1_root.display());
+        let addr: SocketAddr = "127.0.0.1:9000".parse().expect("valid addr");
+
+        temp_env::async_with_vars(
+            [
+                ("RUSTFS_UNSAFE_BYPASS_DISK_CHECK", Some("true")),
+                (rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1")),
+            ],
+            async {
+                let (initial_eps, _) = EndpointServerPools::from_volumes("127.0.0.1:9000", vec![p0_spec.clone()])
+                    .await
+                    .expect("parse pool0 endpoints");
+                let (target_eps, _) = EndpointServerPools::from_volumes("127.0.0.1:9000", vec![p0_spec, p1_spec])
+                    .await
+                    .expect("parse expanded endpoints");
+
+                let ctx = Arc::new(InstanceContext::new());
+                let lockers: Vec<Arc<dyn rustfs_lock::LockClient>> = (0..4)
+                    .map(|_| {
+                        Arc::new(rustfs_lock::LocalClient::with_manager(Arc::new(rustfs_lock::GlobalLockManager::new())))
+                            as Arc<dyn rustfs_lock::LockClient>
+                    })
+                    .collect();
+                let _scoped_lockers = crate::core::sets::ScopedSetLockers::install(ctx.clone(), lockers);
+
+                ctx.set_endpoints(initial_eps.clone());
+                crate::store::init_local_disks_with_instance_ctx(&ctx, initial_eps.clone())
+                    .await
+                    .expect("init local disks");
+                let store_shutdown = CancellationToken::new();
+                let store = ECStore::new_with_instance_ctx(addr, initial_eps, store_shutdown.clone(), ctx.clone())
+                    .await
+                    .expect("build initial single-pool store");
+                ctx.update_erasure_type(SetupType::DistErasure).await;
+
+                let pool_lock = store.pools[0]
+                    .new_ns_lock(RUSTFS_META_BUCKET, POOL_META_NAME)
+                    .await
+                    .expect("create pool.bin namespace lock");
+                let _shared_holder = pool_lock
+                    .get_read_lock(Duration::from_secs(5))
+                    .await
+                    .expect("acquire shared pool.bin read lock");
+
+                let reload_shutdown = CancellationToken::new();
+                let cancel_trigger = reload_shutdown.clone();
+                let cancel_task = tokio::spawn(async move {
+                    // Cancel after Attempt 1 times out so backoff cancellation is exercised.
+                    tokio::time::sleep(Duration::from_millis(1_300)).await;
+                    cancel_trigger.cancel();
+                });
+
+                let started = Instant::now();
+                let err = match store
+                    .prepare_and_commit_topology_reload(
+                        addr,
+                        target_eps,
+                        SetupType::DistErasure,
+                        TopologyReloadMode::Expand,
+                        reload_shutdown,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(_) => panic!("cancelled reload must abort instead of burning every retry attempt"),
+                    Err(err) => err,
+                };
+                cancel_task.await.expect("cancel task must finish");
+
+                assert!(err.to_string().contains("cancelled"), "expected cancellation error, got: {err}");
+                assert!(
+                    started.elapsed() < Duration::from_secs(4),
+                    "cancelled reload should abort promptly instead of burning all retries (elapsed={:?})",
+                    started.elapsed()
+                );
+                for pool in &store.pools {
+                    pool.stop_endpoint_monitor();
+                }
+                store_shutdown.cancel();
+            },
+        )
+        .await;
+    }
+
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn topology_reload_decommission_removal_retries_transient_pool_meta_lock_timeout() {
+        use crate::core::pools::POOL_META_NAME;
+        use crate::storage_api_contracts::namespace::NamespaceLocking as _;
+
+        crate::runtime::sources::ensure_test_rpc_secret();
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let p0_root = temp.path().join("pool0");
+        let p1_root = temp.path().join("pool1");
+        for idx in 1..=4 {
+            std::fs::create_dir_all(p0_root.join(format!("d{idx}"))).expect("create pool0 disk dir");
+            std::fs::create_dir_all(p1_root.join(format!("d{idx}"))).expect("create pool1 disk dir");
+        }
+
+        let p0_spec = format!("{}/d{{1...4}}", p0_root.display());
+        let p1_spec = format!("{}/d{{1...4}}", p1_root.display());
+        let addr: SocketAddr = "127.0.0.1:9000".parse().expect("valid addr");
+
+        temp_env::async_with_vars(
+            [
+                ("RUSTFS_UNSAFE_BYPASS_DISK_CHECK", Some("true")),
+                (rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1")),
+            ],
+            async {
+                let (initial_eps, _) = EndpointServerPools::from_volumes("127.0.0.1:9000", vec![p0_spec.clone(), p1_spec])
+                    .await
+                    .expect("parse 2-pool endpoints");
+                let (target_eps, _) = EndpointServerPools::from_volumes("127.0.0.1:9000", vec![p0_spec])
+                    .await
+                    .expect("parse post-removal pool0 endpoints");
+
+                let ctx = Arc::new(InstanceContext::new());
+                let lockers: Vec<Arc<dyn rustfs_lock::LockClient>> = (0..4)
+                    .map(|_| {
+                        Arc::new(rustfs_lock::LocalClient::with_manager(Arc::new(rustfs_lock::GlobalLockManager::new())))
+                            as Arc<dyn rustfs_lock::LockClient>
+                    })
+                    .collect();
+                let _scoped_lockers = crate::core::sets::ScopedSetLockers::install(ctx.clone(), lockers);
+
+                ctx.set_endpoints(initial_eps.clone());
+                crate::store::init_local_disks_with_instance_ctx(&ctx, initial_eps.clone())
+                    .await
+                    .expect("init local disks");
+                let shutdown = CancellationToken::new();
+                let store = ECStore::new_with_instance_ctx(addr, initial_eps, shutdown.clone(), ctx.clone())
+                    .await
+                    .expect("build initial 2-pool store");
+
+                store
+                    .prepare_scanner_pause_backlog_retirement_for_test(1, 1024)
+                    .await
+                    .expect("start decommission for pool 1");
+                store
+                    .complete_scanner_pause_backlog_retirement_for_test(1)
+                    .await
+                    .expect("complete decommission for pool 1");
+                ctx.update_erasure_type(SetupType::DistErasure).await;
+
+                let pool_lock = store.pools[0]
+                    .new_ns_lock(RUSTFS_META_BUCKET, POOL_META_NAME)
+                    .await
+                    .expect("create pool.bin namespace lock");
+                let shared_holder = pool_lock
+                    .get_read_lock(Duration::from_secs(5))
+                    .await
+                    .expect("acquire shared pool.bin read lock");
+
+                let releaser = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(2_400)).await;
+                    drop(shared_holder);
+                });
+
+                let outcome = store
+                    .prepare_and_commit_topology_reload(
+                        addr,
+                        target_eps,
+                        SetupType::DistErasure,
+                        TopologyReloadMode::Decommission,
+                        shutdown.clone(),
+                        None,
+                    )
+                    .await
+                    .expect("decommission pool removal must retry transient pool.bin lock timeout");
+                releaser.await.expect("shared holder task must finish");
+
+                assert_eq!(outcome.previous_pool_count, 2);
+                assert_eq!(outcome.new_pool_count, 1);
+                for pool in &outcome.store.pools {
+                    pool.stop_endpoint_monitor();
+                }
+                for pool in &store.pools {
+                    pool.stop_endpoint_monitor();
+                }
+                shutdown.cancel();
+            },
+        )
+        .await;
     }
 }
