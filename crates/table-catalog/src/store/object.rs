@@ -2556,20 +2556,22 @@ where
     }
 
     pub fn warehouse_index_ready<'a>(&'a self, table_bucket: &'a str) -> BoxFuture<'a, TableCatalogStoreResult<bool>> {
+        self.with_catalog_restore_read_boxed(table_bucket, self.read_warehouse_index_state(table_bucket))
+    }
+
+    // The caller checks the restore epoch around the entire lookup. Keep the index object's read lock here.
+    fn read_warehouse_index_state<'a>(&'a self, table_bucket: &'a str) -> BoxFuture<'a, TableCatalogStoreResult<bool>> {
         Box::pin(async move {
-            self.with_catalog_restore_read(table_bucket, async {
-                let Some((state, _)) = self
-                    .read_entry::<TableWarehouseIndexStateEntry>(
-                        self.catalog_bucket(),
-                        &self.paths.warehouse_index_state_path(table_bucket),
-                    )
-                    .await?
-                else {
-                    return Ok(false);
-                };
-                table_warehouse_index_state_ready(&state, table_bucket)
-            })
-            .await
+            let Some((state, _)) = self
+                .read_entry::<TableWarehouseIndexStateEntry>(
+                    self.catalog_bucket(),
+                    &self.paths.warehouse_index_state_path(table_bucket),
+                )
+                .await?
+            else {
+                return Ok(false);
+            };
+            table_warehouse_index_state_ready(&state, table_bucket)
         })
     }
 
@@ -3169,7 +3171,7 @@ where
             }
             self.with_catalog_restore_read(table_bucket, async {
                 let read_version = self.table_data_plane_read_version(table_bucket).await?;
-                let resource = if self.warehouse_index_ready(table_bucket).await? {
+                let resource = if self.read_warehouse_index_state(table_bucket).await? {
                     self.resolve_table_data_plane_resource_with_scan(table_bucket, object, false)
                         .await
                 } else {
@@ -6242,7 +6244,7 @@ where
         self.with_catalog_restore_read(table_bucket, async {
             let read_version = self.table_data_plane_read_version(table_bucket).await?;
 
-            let resource = if self.warehouse_index_ready(table_bucket).await? {
+            let resource = if self.read_warehouse_index_state(table_bucket).await? {
                 self.resolve_table_data_plane_resource_with_scan(table_bucket, object, true)
                     .await
             } else {
