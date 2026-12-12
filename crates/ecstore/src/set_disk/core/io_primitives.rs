@@ -11331,6 +11331,41 @@ mod tests {
         drop(dirs);
     }
 
+    #[tokio::test]
+    async fn bulk_delete_source_rereads_legacy_errors_instead_of_trusting_text() {
+        use crate::set_disk::core::metadata_read::resolve_delete_sources;
+
+        let bucket = "bulk-delete-legacy-source";
+        let (_dirs, disks) = call_counter_local_disks(bucket, 4).await;
+        install_metadata_fanout_fileinfo(&disks, bucket, "present", None).await;
+        let disk = disks[0].as_ref().expect("first disk");
+        let expected = ["present", "absent"].map(|path| ExpectedBatchReadVersionItem {
+            path: path.into(),
+            version_id: String::new(),
+        });
+        let mut rows = vec![
+            BatchReadVersionResp {
+                index: 1,
+                path: "absent".into(),
+                error: DiskError::DiskNotFound.to_string(),
+                ..Default::default()
+            },
+            BatchReadVersionResp {
+                path: "present".into(),
+                error: DiskError::FileNotFound.to_string(),
+                ..Default::default()
+            },
+        ];
+        resolve_delete_sources(disk, bucket, &ReadOptions::default(), &expected, &mut rows)
+            .await
+            .expect("legacy responses should resolve from disk");
+        let mut results = map_batch_read_version_responses(&expected, rows).into_iter();
+        let info = results.next().expect("present slot").expect("existing file");
+        assert_eq!(info.volume, bucket);
+        assert_eq!(info.name, "present");
+        assert!(matches!(results.next(), Some(Err(DiskError::FileNotFound))));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn metadata_read_version_coalescer_bypasses_local_disks() {
         const DISKS: usize = 4;

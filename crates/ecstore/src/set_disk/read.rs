@@ -1059,7 +1059,7 @@ impl SetDisks {
                 )
                 .await
             } else {
-                Self::read_metadata_observed(
+                Self::read_metadata_inner(
                     &disks,
                     "",
                     bucket,
@@ -1068,8 +1068,10 @@ impl SetDisks {
                     read_data,
                     false,
                     opts.incl_free_versions,
+                    true,
                     allow_early_stop,
                     self.default_parity_count,
+                    crate::set_disk::core::metadata_read::MetadataBatching::for_delete_source(opts),
                 )
                 .await
             }

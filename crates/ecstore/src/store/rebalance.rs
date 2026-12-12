@@ -654,7 +654,24 @@ impl ECStore {
     }
 
     pub(super) async fn get_pool_idx_no_lock(&self, bucket: &str, object: &str, size: i64) -> Result<usize> {
-        let idx = match self.get_pool_idx_existing_no_lock(bucket, object).await {
+        self.get_pool_idx_no_lock_with_budget(bucket, object, size, None).await
+    }
+
+    pub(super) async fn get_pool_idx_no_lock_with_budget(
+        &self,
+        bucket: &str,
+        object: &str,
+        size: i64,
+        bulk_delete_io_budget: Option<Arc<crate::object_api::BulkDeleteIoBudget>>,
+    ) -> Result<usize> {
+        let opts = ObjectOptions {
+            no_lock: true,
+            skip_decommissioned: true,
+            skip_rebalancing: true,
+            bulk_delete_io_budget,
+            ..Default::default()
+        };
+        let idx = match self.get_pool_idx_existing_with_opts(bucket, object, &opts).await {
             Ok(res) => res,
             Err(err) => {
                 if !is_err_object_not_found(&err) {
@@ -671,20 +688,6 @@ impl ECStore {
         };
 
         Ok(idx)
-    }
-
-    async fn get_pool_idx_existing_no_lock(&self, bucket: &str, object: &str) -> Result<usize> {
-        self.get_pool_idx_existing_with_opts(
-            bucket,
-            object,
-            &ObjectOptions {
-                no_lock: true,
-                skip_decommissioned: true,
-                skip_rebalancing: true,
-                ..Default::default()
-            },
-        )
-        .await
     }
 
     pub(super) async fn get_pool_idx_existing_with_opts(

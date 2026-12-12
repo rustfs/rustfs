@@ -6747,7 +6747,18 @@ impl ECStore {
                 .filter(|&idx| matches!(routes[idx], BatchDeleteRoute::PendingMarker))
                 // Bound stream size hint by the unresolved markers.
                 .take(pending_markers)
-                .map(|idx| async move { (idx, self.get_pool_idx_no_lock(bucket, &objects[idx].object_name, 0).await) });
+                .map(|idx| async move {
+                    (
+                        idx,
+                        self.get_pool_idx_no_lock_with_budget(
+                            bucket,
+                            &objects[idx].object_name,
+                            0,
+                            opts.bulk_delete_io_budget.clone(),
+                        )
+                        .await,
+                    )
+                });
             let lookup_results = futures::stream::iter(lookups)
                 .buffer_unordered(BATCH_DELETE_MARKER_LOOKUP_CONCURRENCY)
                 .collect::<Vec<_>>()

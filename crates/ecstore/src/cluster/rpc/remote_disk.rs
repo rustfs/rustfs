@@ -543,7 +543,7 @@ fn batch_metadata_rpc_mode_from_env() -> BatchMetadataRpcMode {
     configured_batch_metadata_rpc_mode().unwrap_or(BatchMetadataRpcMode::Off)
 }
 
-// Only read-only bulk-delete absence probes default to Auto. Respect explicit
+// Only read-only bulk-delete metadata requests default to Auto. Respect explicit
 // operator settings and retain unary fallback for peers without the batch RPC.
 fn delete_probe_rpc_mode_from_env() -> BatchMetadataRpcMode {
     configured_batch_metadata_rpc_mode().unwrap_or(BatchMetadataRpcMode::Auto)

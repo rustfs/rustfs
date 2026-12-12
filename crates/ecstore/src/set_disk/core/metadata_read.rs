@@ -218,14 +218,23 @@ pub(in crate::set_disk) enum MetadataBatching {
     Disabled,
     Get,
     DeleteProbe,
+    DeleteSource,
 }
 
 impl MetadataBatching {
+    pub(in crate::set_disk) fn for_delete_source(opts: &crate::object_api::ObjectOptions) -> Self {
+        if opts.bulk_delete_io_budget.is_some() && opts.no_lock && opts.version_id.is_none() && !opts.suppress_read_repair {
+            Self::DeleteSource
+        } else {
+            Self::Disabled
+        }
+    }
+
     fn enabled(self) -> bool {
         match self {
             Self::Disabled => false,
             Self::Get => read_version_coalescing_enabled(),
-            Self::DeleteProbe => crate::cluster::rpc::remote_disk::delete_probe_batching_enabled(),
+            Self::DeleteProbe | Self::DeleteSource => crate::cluster::rpc::remote_disk::delete_probe_batching_enabled(),
         }
     }
 }
@@ -234,7 +243,7 @@ impl MetadataBatching {
 struct ReadVersionCoalescerKey {
     // Responses echo path and version, but not the bucket. Never mix delete
     // probes for identical paths in different buckets, or with GET requests.
-    probe_volume: Option<String>,
+    delete_lane: Option<(MetadataBatching, String)>,
     disk: usize,
     incl_free_versions: bool,
     read_data: bool,
@@ -244,7 +253,8 @@ struct ReadVersionCoalescerKey {
 impl ReadVersionCoalescerKey {
     fn new(disk: usize, opts: &ReadOptions, batching: MetadataBatching, item: &BatchReadVersionItem) -> Self {
         Self {
-            probe_volume: (batching == MetadataBatching::DeleteProbe).then(|| item.volume.clone()),
+            delete_lane: matches!(batching, MetadataBatching::DeleteProbe | MetadataBatching::DeleteSource)
+                .then(|| (batching, item.volume.clone())),
             disk,
             incl_free_versions: opts.incl_free_versions,
             read_data: opts.read_data,
@@ -336,14 +346,20 @@ pub(super) async fn enqueue_coalesced_read_version(
         let lane = coalescer.lanes.entry(lane_key.clone()).or_default();
         let schedule_delayed_flush = lane.is_empty();
         lane.push(request);
-        if lane.len() >= BATCH_READ_VERSION_MAX_ITEMS {
+        // Keep inline data and per-object metadata bounded on the delete path.
+        let limit = if batching == MetadataBatching::DeleteSource {
+            crate::object_api::BULK_DELETE_SOURCE_READS.min(BATCH_READ_VERSION_MAX_ITEMS)
+        } else {
+            BATCH_READ_VERSION_MAX_ITEMS
+        };
+        if lane.len() >= limit {
             coalescer.lanes.remove(&lane_key)
         } else if schedule_delayed_flush {
             let disk = disk.clone();
             let task_opts = *opts;
             let lane_key = lane_key.clone();
             tokio::spawn(async move {
-                let delay = if lane_key.probe_volume.is_some() {
+                let delay = if lane_key.delete_lane.is_some() {
                     Duration::from_micros(DEFAULT_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS)
                 } else {
                     read_version_coalescing_delay()
@@ -358,7 +374,13 @@ pub(super) async fn enqueue_coalesced_read_version(
     };
 
     if let Some(pending) = pending {
-        flush_read_version_coalescer_pending(lane_key, disk, *opts, pending).await;
+        // A source lookup can finish at quorum and cancel this waiter. Other
+        // objects sharing the full batch must still receive their responses.
+        if batching == MetadataBatching::DeleteSource {
+            tokio::spawn(flush_read_version_coalescer_pending(lane_key, disk, *opts, pending));
+        } else {
+            flush_read_version_coalescer_pending(lane_key, disk, *opts, pending).await;
+        }
     }
 
     let wait_started = batch_read_version_stage_timer();
@@ -412,7 +434,12 @@ async fn flush_read_version_coalescer_pending(
     record_read_version_coalescer_event("attempted_batch", items.len());
     let batch = async {
         let req = BatchReadVersionReq { items, opts };
-        match (&lane_key.probe_volume, disk.as_ref()) {
+        match (&lane_key.delete_lane, disk.as_ref()) {
+            (Some((MetadataBatching::DeleteSource, volume)), Disk::Remote(remote)) => {
+                let mut responses = remote.batch_read_delete_probes(req).await?;
+                resolve_delete_sources(&disk, volume, &opts, &expected_items, &mut responses).await?;
+                Ok(responses)
+            }
             (Some(_), Disk::Remote(remote)) => remote.batch_read_delete_probes(req).await,
             _ => disk.batch_read_version(req).await,
         }
@@ -424,7 +451,7 @@ async fn flush_read_version_coalescer_pending(
         Err(_) => Err(DiskError::Timeout),
     };
     match result {
-        Ok(responses) if lane_key.probe_volume.is_some() && responses.len() != expected_items.len() => {
+        Ok(responses) if lane_key.delete_lane.is_some() && responses.len() != expected_items.len() => {
             for tx in senders {
                 let _ = tx.send(Err(DiskError::FileCorrupt));
             }
@@ -444,6 +471,63 @@ async fn flush_read_version_coalescer_pending(
             }
         }
     }
+}
+
+pub(super) async fn resolve_delete_sources(
+    disk: &DiskStore,
+    volume: &str,
+    opts: &ReadOptions,
+    expected: &[ExpectedBatchReadVersionItem],
+    responses: &mut [BatchReadVersionResp],
+) -> disk::error::Result<()> {
+    validate_delete_sources(volume, expected, responses)?;
+    // beta.11 implements the batch RPC but omits error codes. Only a
+    // fresh unary read can distinguish a miss from a storage error.
+    let mut legacy = Vec::new();
+    for item in responses {
+        if !item.success && item.error_code == 0 {
+            legacy.push(async move {
+                match disk.read_version("", volume, &item.path, &item.version_id, opts).await {
+                    Ok(info) => {
+                        if info.volume != volume || info.name != item.path {
+                            return Err(DiskError::FileCorrupt);
+                        }
+                        item.file_info = info;
+                        item.success = true;
+                        item.error.clear();
+                    }
+                    Err(error) => {
+                        item.error_code = error.to_u32();
+                        item.error = error.to_string();
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    futures::future::try_join_all(legacy).await?;
+    Ok(())
+}
+
+fn validate_delete_sources(
+    volume: &str,
+    expected: &[ExpectedBatchReadVersionItem],
+    responses: &mut [BatchReadVersionResp],
+) -> disk::error::Result<()> {
+    if responses.len() != expected.len() {
+        return Err(DiskError::FileCorrupt);
+    }
+    responses.sort_unstable_by_key(|item| item.index);
+    for (index, (item, request)) in responses.iter().zip(expected).enumerate() {
+        if item.index != index
+            || item.path != request.path
+            || item.version_id != request.version_id
+            || (item.success && (item.error_code != 0 || item.file_info.volume != volume || item.file_info.name != request.path))
+        {
+            return Err(DiskError::FileCorrupt);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn map_batch_read_version_responses(
@@ -912,6 +996,50 @@ impl SetDisks {
             MetadataBatching::Disabled,
         )
         .await
+    }
+
+    // A clean miss needs every drive. Poll all probes together without allocating
+    // a task, quorum accumulator or a FileInfo result slot for each missing shard.
+    pub(in crate::set_disk) async fn probe_all_drives_missing(
+        disks: &[Option<DiskStore>],
+        bucket: &str,
+        object: &str,
+        incl_free_versions: bool,
+    ) -> Option<MetadataFanoutDiagnostics> {
+        let start = Instant::now();
+        let opts = ReadOptions {
+            incl_free_versions,
+            read_data: false,
+            healing: false,
+        };
+        let slowtail = get_metadata_slowtail_fault_request(bucket, object, false);
+        let slowtail = slowtail.as_ref();
+        let probes = disks.iter().enumerate().map(|(index, disk)| async move {
+            let disk = disk.as_ref()?;
+            let started = Instant::now();
+            Self::record_read_version_call(object, index);
+            #[cfg(test)]
+            Self::read_version_fanout_barrier(object, index).await;
+            if let Some(delay) = slowtail.and_then(|fault| fault.delay_for_disk(index)) {
+                Self::record_metadata_slowtail_fault(object, index);
+                tokio::time::sleep(delay).await;
+            }
+            let result =
+                read_version_via_coalescer(disk.clone(), "", bucket, object, "", &opts, MetadataBatching::DeleteProbe).await;
+            matches!(result, Err(DiskError::FileNotFound))
+                .then(|| MetadataFanoutObservation::from_error(&DiskError::FileNotFound, started.elapsed()))
+        });
+        let observations = join_all(probes).await;
+        rustfs_io_metrics::record_get_object_metadata_fanout_lifecycle(
+            metadata_metrics_path(bucket),
+            disks.len(),
+            disks.len(),
+            0,
+        );
+        Some(MetadataFanoutDiagnostics::new(
+            start.elapsed(),
+            observations.into_iter().collect::<Option<_>>()?,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1797,6 +1925,57 @@ mod delete_probe_tests {
     use super::*;
 
     #[test]
+    fn bulk_delete_source_only_coalesces_locked_latest_window_reads() {
+        let mut opts = crate::object_api::ObjectOptions {
+            no_lock: true,
+            ..Default::default()
+        };
+        assert_eq!(MetadataBatching::for_delete_source(&opts), MetadataBatching::Disabled);
+        opts.bulk_delete_io_budget = Some(Arc::default());
+        assert_eq!(MetadataBatching::for_delete_source(&opts), MetadataBatching::DeleteSource);
+        opts.no_lock = false;
+        assert_eq!(MetadataBatching::for_delete_source(&opts), MetadataBatching::Disabled);
+        opts.no_lock = true;
+        opts.version_id = Some("null".into());
+        assert_eq!(MetadataBatching::for_delete_source(&opts), MetadataBatching::Disabled);
+        opts.version_id = None;
+        opts.suppress_read_repair = true;
+        assert_eq!(MetadataBatching::for_delete_source(&opts), MetadataBatching::Disabled);
+    }
+
+    #[test]
+    fn bulk_delete_source_validates_wire_and_file_identities_before_legacy_reread() {
+        let expected = ["a", "b"].map(|name| ExpectedBatchReadVersionItem {
+            path: name.into(),
+            version_id: String::new(),
+        });
+        let legacy = BatchReadVersionResp {
+            index: 1,
+            path: "b".into(),
+            error: DiskError::FileNotFound.to_string(),
+            ..Default::default()
+        };
+        let found = BatchReadVersionResp {
+            path: "a".into(),
+            success: true,
+            file_info: FileInfo {
+                name: "a".into(),
+                volume: "bucket".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut rows = [legacy.clone(), found.clone()];
+        assert!(validate_delete_sources("bucket", &expected, &mut rows).is_ok());
+        assert_eq!(rows[0].path, "a");
+        assert!(validate_delete_sources("other", &expected, &mut rows).is_err());
+        rows[0].file_info.name = "b".into();
+        assert!(validate_delete_sources("bucket", &expected, &mut rows).is_err());
+        assert!(validate_delete_sources("bucket", &expected, &mut [found.clone(), found]).is_err());
+        assert!(validate_delete_sources("bucket", &expected, &mut [legacy]).is_err());
+    }
+
+    #[test]
     fn bulk_delete_probe_isolates_buckets_and_get_requests() {
         let lane = |volume: &str, batching| {
             let item = BatchReadVersionItem {
@@ -1809,6 +1988,9 @@ mod delete_probe_tests {
         };
         assert_ne!(lane("a", MetadataBatching::DeleteProbe), lane("b", MetadataBatching::DeleteProbe));
         assert_ne!(lane("a", MetadataBatching::DeleteProbe), lane("a", MetadataBatching::Get));
+        assert_ne!(lane("a", MetadataBatching::DeleteSource), lane("a", MetadataBatching::DeleteProbe));
+        assert_ne!(lane("a", MetadataBatching::DeleteSource), lane("b", MetadataBatching::DeleteSource));
+        assert_ne!(lane("a", MetadataBatching::DeleteSource), lane("a", MetadataBatching::Get));
         assert_eq!(lane("a", MetadataBatching::Get), lane("b", MetadataBatching::Get));
     }
 

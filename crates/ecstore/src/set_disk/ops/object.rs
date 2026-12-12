@@ -10771,6 +10771,7 @@ fn batch_delete_source_inputs(
         version_suspended,
         object_lock_delete: opts.object_lock_delete.clone(),
         object_lock_config_snapshot: Some(Arc::clone(object_lock_config)),
+        bulk_delete_io_budget: opts.bulk_delete_io_budget.clone(),
         no_lock: true,
         suppress_read_repair: guarded,
         ..Default::default()
@@ -11095,40 +11096,14 @@ impl SetDisks {
         if self.set_drive_count == 0 || disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
             return None;
         }
-        let metadata_read = Self::read_metadata_inner(
-            disks,
-            "",
-            bucket,
-            object,
-            "",
-            false,
-            false,
-            incl_free_versions,
-            true,
-            true,
-            self.default_parity_count,
-            crate::set_disk::core::metadata_read::MetadataBatching::DeleteProbe,
-        );
+        let metadata_read = Self::probe_all_drives_missing(disks, bucket, object, incl_free_versions);
         #[cfg(feature = "diagnostic-read-version-caller")]
-        let metadata_read_result = crate::cluster::rpc::runtime_sources::with_read_version_caller_and_entry_if_absent(
+        let metadata_read = crate::cluster::rpc::runtime_sources::with_read_version_caller_and_entry_if_absent(
             rustfs_io_metrics::internode_metrics::ReadVersionRequestCaller::Object,
             rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::ObjectRead,
             metadata_read,
-        )
-        .await;
-        #[cfg(not(feature = "diagnostic-read-version-caller"))]
-        let metadata_read_result = metadata_read.await;
-
-        let Ok(metadata_read) = metadata_read_result else {
-            return None;
-        };
-        // A partial, ambiguous or legacy response must take the locked path.
-        let all_missing = metadata_read.slots.len() == self.set_drive_count
-            && metadata_read
-                .slots
-                .iter()
-                .all(|slot| matches!(slot.result, Some(Err(DiskError::FileNotFound))));
-        all_missing.then_some(metadata_read.diagnostics)
+        );
+        metadata_read.await
     }
 
     async fn disks_unchanged(&self, probed: &[Option<DiskStore>]) -> bool {
@@ -11234,7 +11209,7 @@ impl SetDisks {
     ) -> BatchDeletePrefetchRead {
         if recovery_prefetch == BatchDeleteRecoveryPrefetch::CleanAbsence {
             let disks = self.get_disks_internal().await;
-            let metadata_read = Self::read_metadata_observed(
+            let metadata_read = Self::read_metadata_inner(
                 &disks,
                 "",
                 bucket,
@@ -11244,7 +11219,9 @@ impl SetDisks {
                 false,
                 check_opts.incl_free_versions,
                 true,
+                true,
                 self.default_parity_count,
+                crate::set_disk::core::metadata_read::MetadataBatching::for_delete_source(check_opts),
             );
             #[cfg(feature = "diagnostic-read-version-caller")]
             let metadata_read_result = crate::cluster::rpc::runtime_sources::with_read_version_caller_and_entry_if_absent(
