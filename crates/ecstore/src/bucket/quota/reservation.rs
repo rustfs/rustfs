@@ -512,6 +512,13 @@ impl QuotaContext {
             if self.reservation_protocol == Some(QUOTA_RESERVATION_PROTOCOL_V2) {
                 return reserve_sharded(self, old_size, new_size).await;
             }
+            // A same-size v1 write cannot change accounted usage. Admission,
+            // the commit marker and settlement would each take the bucket's
+            // single ledger lock for a write that adds no bytes; a
+            // zero-growth overwrite can skip the ledger entirely.
+            if new_size == old_size {
+                return Ok(QuotaReservation::unlimited(self.metadata_guard));
+            }
             let store = self.store.ok_or(StorageError::PartMissingOrCorrupt)?;
             let bucket_incarnation = self.bucket_incarnation.ok_or(StorageError::PartMissingOrCorrupt)?;
             let quota_revision = self.quota_revision.ok_or(StorageError::PartMissingOrCorrupt)?;
@@ -3629,7 +3636,7 @@ mod tests {
         let _full = Arc::clone(slots)
             .try_acquire_many_owned(capacity.try_into().expect("slot count fits"))
             .expect("fill the background budget");
-        let mut reservation = quota_reservation(&job, 0, 0).await.expect("second reservation");
+        let mut reservation = quota_reservation(&job, 0, 1).await.expect("second reservation");
         reservation.mark_commit_started().await.expect("second marker");
         let guard = lock_v1_ledger(&job.store, &object, "quota_ledger_test_hold", get_lock_acquire_timeout())
             .await
@@ -3657,6 +3664,36 @@ mod tests {
             .await
             .expect("shrinking settlement completes inline");
         assert!(read_test_ledger(&job).await.reconcile_required);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v1_same_size_overwrite_skips_the_ledger_lock() {
+        let (_directories, job) = reconciliation_fixture(100).await;
+        job.run().await.expect("bootstrap");
+        let object = ledger_object(&job.bucket);
+        let before = read_test_ledger_synchronized(&job).await;
+        // A same-size overwrite changes no accounted bytes. It must not wait
+        // on the per-bucket ledger lock that admission and settlement use.
+        let guard = lock_v1_ledger(&job.store, &object, "quota_ledger_zero_growth_test", get_lock_acquire_timeout())
+            .await
+            .expect("hold the ledger lock");
+        let reservation = tokio::time::timeout(Duration::from_secs(1), quota_reservation(&job, 25, 25))
+            .await
+            .expect("a same-size overwrite must not wait on the ledger")
+            .expect("same-size admission");
+        assert!(reservation.ledger.is_none(), "no ledger reservation for zero growth");
+        drop(reservation);
+        drop(guard);
+
+        let after = read_test_ledger_synchronized(&job).await;
+        assert_eq!(after.writer_revision, before.writer_revision, "zero growth must not save the ledger");
+        assert_eq!(after.accounted_usage, before.accounted_usage);
+        assert!(after.reservations.is_empty());
+
+        let growing = quota_reservation(&job, 25, 26).await.expect("growing reservation");
+        assert!(growing.ledger.is_some(), "a growing write still uses the ledger");
+        growing.abort().await;
     }
 
     async fn queue_v1_test_admissions(
