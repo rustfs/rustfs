@@ -214,7 +214,27 @@ impl From<&BatchReadVersionItem> for ExpectedBatchReadVersionItem {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(in crate::set_disk) enum MetadataBatching {
+    Disabled,
+    Get,
+    DeleteProbe,
+}
+
+impl MetadataBatching {
+    fn enabled(self) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::Get => read_version_coalescing_enabled(),
+            Self::DeleteProbe => crate::cluster::rpc::remote_disk::delete_probe_batching_enabled(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct ReadVersionCoalescerKey {
+    // Responses echo path and version, but not the bucket. Never mix delete
+    // probes for identical paths in different buckets, or with GET requests.
+    probe_volume: Option<String>,
     disk: usize,
     incl_free_versions: bool,
     read_data: bool,
@@ -222,9 +242,10 @@ struct ReadVersionCoalescerKey {
 }
 
 impl ReadVersionCoalescerKey {
-    fn new(disk: &DiskStore, opts: &ReadOptions) -> Self {
+    fn new(disk: usize, opts: &ReadOptions, batching: MetadataBatching, item: &BatchReadVersionItem) -> Self {
         Self {
-            disk: Arc::as_ptr(disk) as usize,
+            probe_volume: (batching == MetadataBatching::DeleteProbe).then(|| item.volume.clone()),
+            disk,
             incl_free_versions: opts.incl_free_versions,
             read_data: opts.read_data,
             healing: opts.healing,
@@ -268,9 +289,9 @@ async fn read_version_via_coalescer(
     object: &str,
     version_id: &str,
     opts: &ReadOptions,
-    allow_coalescing: bool,
+    batching: MetadataBatching,
 ) -> disk::error::Result<FileInfo> {
-    if !allow_coalescing || !read_version_coalescing_enabled() {
+    if !batching.enabled() {
         #[cfg(feature = "diagnostic-read-version-caller")]
         return crate::cluster::rpc::runtime_sources::with_read_version_request_caller_if_absent(
             rustfs_io_metrics::internode_metrics::ReadVersionRequestCaller::MetadataRead,
@@ -298,20 +319,21 @@ async fn read_version_via_coalescer(
         path: object.to_string(),
         version_id: version_id.to_string(),
     };
-    enqueue_coalesced_read_version(disk, item, opts).await
+    enqueue_coalesced_read_version(disk, item, opts, batching).await
 }
 
 pub(super) async fn enqueue_coalesced_read_version(
     disk: DiskStore,
     item: BatchReadVersionItem,
     opts: &ReadOptions,
+    batching: MetadataBatching,
 ) -> disk::error::Result<FileInfo> {
     let (tx, rx) = oneshot::channel();
-    let lane_key = ReadVersionCoalescerKey::new(&disk, opts);
+    let lane_key = ReadVersionCoalescerKey::new(Arc::as_ptr(&disk) as usize, opts, batching, &item);
     let request = CoalescedReadVersionRequest::new(item, tx);
     let pending = {
         let mut coalescer = read_version_coalescer().lock().await;
-        let lane = coalescer.lanes.entry(lane_key).or_default();
+        let lane = coalescer.lanes.entry(lane_key.clone()).or_default();
         let schedule_delayed_flush = lane.is_empty();
         lane.push(request);
         if lane.len() >= BATCH_READ_VERSION_MAX_ITEMS {
@@ -319,8 +341,14 @@ pub(super) async fn enqueue_coalesced_read_version(
         } else if schedule_delayed_flush {
             let disk = disk.clone();
             let task_opts = *opts;
+            let lane_key = lane_key.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(read_version_coalescing_delay()).await;
+                let delay = if lane_key.probe_volume.is_some() {
+                    Duration::from_micros(DEFAULT_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS)
+                } else {
+                    read_version_coalescing_delay()
+                };
+                tokio::time::sleep(delay).await;
                 flush_read_version_coalescer_lane(lane_key, disk, task_opts).await;
             });
             None
@@ -359,9 +387,6 @@ async fn flush_read_version_coalescer_pending(
         return;
     }
 
-    // Only the #[cfg(test)] counter-recording block below reads this.
-    #[cfg(not(test))]
-    let _ = lane_key;
     #[cfg(test)]
     {
         let mut observed_paths = HashSet::new();
@@ -385,7 +410,13 @@ async fn flush_read_version_coalescer_pending(
 
     let expected_items = items.iter().map(ExpectedBatchReadVersionItem::from).collect::<Vec<_>>();
     record_read_version_coalescer_event("attempted_batch", items.len());
-    let batch = disk.batch_read_version(BatchReadVersionReq { items, opts });
+    let batch = async {
+        let req = BatchReadVersionReq { items, opts };
+        match (&lane_key.probe_volume, disk.as_ref()) {
+            (Some(_), Disk::Remote(remote)) => remote.batch_read_delete_probes(req).await,
+            _ => disk.batch_read_version(req).await,
+        }
+    };
     #[cfg(feature = "diagnostic-read-version-caller")]
     let batch = crate::cluster::rpc::runtime_sources::with_read_version_batch_contexts(contexts, batch);
     let result = match tokio::time::timeout(get_drive_metadata_timeout(), batch).await {
@@ -393,6 +424,11 @@ async fn flush_read_version_coalescer_pending(
         Err(_) => Err(DiskError::Timeout),
     };
     match result {
+        Ok(responses) if lane_key.probe_volume.is_some() && responses.len() != expected_items.len() => {
+            for tx in senders {
+                let _ = tx.send(Err(DiskError::FileCorrupt));
+            }
+        }
         Ok(responses) => {
             let map_started = batch_read_version_stage_timer();
             let results = map_batch_read_version_responses(&expected_items, responses);
@@ -873,7 +909,7 @@ impl SetDisks {
             false,
             true,
             0,
-            false,
+            MetadataBatching::Disabled,
         )
         .await
     }
@@ -903,7 +939,7 @@ impl SetDisks {
             true,
             caller_allows_early_stop,
             default_parity_count,
-            false,
+            MetadataBatching::Disabled,
         )
         .await
     }
@@ -932,7 +968,7 @@ impl SetDisks {
             true,
             caller_allows_early_stop,
             default_parity_count,
-            true,
+            MetadataBatching::Get,
         )
         .await
     }
@@ -955,7 +991,7 @@ impl SetDisks {
         // subset would fail write quorum (backlog#872 regression).
         caller_allows_early_stop: bool,
         default_parity_count: usize,
-        allow_coalescing: bool,
+        batching: MetadataBatching,
     ) -> disk::error::Result<MetadataReadResult> {
         let early_stop_enabled =
             caller_allows_early_stop && observe && (is_get_metadata_early_stop_enabled() || is_version_early_stop_enabled());
@@ -973,7 +1009,7 @@ impl SetDisks {
                 incl_free_versions,
                 non_inline_data_read_early_stop_allowed(read_data, bucket, object),
                 default_parity_count,
-                allow_coalescing,
+                batching,
             )
             .await;
         }
@@ -996,7 +1032,7 @@ impl SetDisks {
             healing,
             incl_free_versions,
             observe,
-            allow_coalescing,
+            batching,
         )
         .await
     }
@@ -1012,7 +1048,7 @@ impl SetDisks {
         healing: bool,
         incl_free_versions: bool,
         observe: bool,
-        allow_coalescing: bool,
+        batching: MetadataBatching,
     ) -> disk::error::Result<MetadataReadResult> {
         let fanout_start = observe.then(Instant::now);
         let mut slots = MetadataReadResult::pending(disks.len());
@@ -1054,8 +1090,7 @@ impl SetDisks {
                             Self::record_metadata_slowtail_fault(&object, disk_index);
                             tokio::time::sleep(delay).await;
                         }
-                        read_version_via_coalescer(disk, &org_bucket, &bucket, &object, &version_id, &task_opts, allow_coalescing)
-                            .await
+                        read_version_via_coalescer(disk, &org_bucket, &bucket, &object, &version_id, &task_opts, batching).await
                     } else {
                         Err(DiskError::DiskNotFound)
                     };
@@ -1222,7 +1257,7 @@ impl SetDisks {
         incl_free_versions: bool,
         allow_non_inline_data_read_early_stop: bool,
         default_parity_count: usize,
-        allow_coalescing: bool,
+        batching: MetadataBatching,
     ) -> disk::error::Result<MetadataReadResult> {
         let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let fanout_start = stage_metrics_enabled.then(Instant::now);
@@ -1295,8 +1330,7 @@ impl SetDisks {
                             .await;
                             tokio::time::sleep(delay).await;
                         }
-                        read_version_via_coalescer(disk, &org_bucket, &bucket, &object, &version_id, &task_opts, allow_coalescing)
-                            .await
+                        read_version_via_coalescer(disk, &org_bucket, &bucket, &object, &version_id, &task_opts, batching).await
                     } else {
                         Err(DiskError::DiskNotFound)
                     };
@@ -1755,6 +1789,71 @@ impl SetDisks {
     #[inline]
     async fn read_version_fanout_barrier(object: &str, disk_index: usize) {
         rename_fanout_barrier::checkpoint(object, disk_index, rename_fanout_barrier::PHASE_READ_VERSION).await;
+    }
+}
+
+#[cfg(test)]
+mod delete_probe_tests {
+    use super::*;
+
+    #[test]
+    fn bulk_delete_probe_isolates_buckets_and_get_requests() {
+        let lane = |volume: &str, batching| {
+            let item = BatchReadVersionItem {
+                org_volume: String::new(),
+                volume: volume.into(),
+                path: "same-key".into(),
+                version_id: String::new(),
+            };
+            ReadVersionCoalescerKey::new(1, &ReadOptions::default(), batching, &item)
+        };
+        assert_ne!(lane("a", MetadataBatching::DeleteProbe), lane("b", MetadataBatching::DeleteProbe));
+        assert_ne!(lane("a", MetadataBatching::DeleteProbe), lane("a", MetadataBatching::Get));
+        assert_eq!(lane("a", MetadataBatching::Get), lane("b", MetadataBatching::Get));
+    }
+
+    #[test]
+    fn bulk_delete_probe_requires_typed_not_found_for_each_matching_key() {
+        let expected = ["a", "b"].map(|name| ExpectedBatchReadVersionItem {
+            path: name.into(),
+            version_id: String::new(),
+        });
+        let missing = |index: usize| BatchReadVersionResp {
+            index,
+            path: expected[index].path.clone(),
+            error: DiskError::FileNotFound.to_string(),
+            error_code: DiskError::FileNotFound.to_u32(),
+            ..Default::default()
+        };
+        let clean = |responses| {
+            map_batch_read_version_responses(&expected, responses)
+                .into_iter()
+                .all(|slot| matches!(slot, Err(DiskError::FileNotFound)))
+        };
+        assert!(clean(vec![missing(1), missing(0)]));
+        assert!(!clean(vec![missing(0)]));
+        assert!(!clean(vec![missing(0), missing(0)]));
+        assert!(!clean(vec![
+            missing(0),
+            BatchReadVersionResp {
+                error_code: 0,
+                ..missing(1)
+            }
+        ]));
+        assert!(!clean(vec![
+            missing(0),
+            BatchReadVersionResp {
+                path: "other".into(),
+                ..missing(1)
+            }
+        ]));
+        assert!(!clean(vec![
+            missing(0),
+            BatchReadVersionResp {
+                success: true,
+                ..missing(1)
+            }
+        ]));
     }
 }
 

@@ -11095,7 +11095,7 @@ impl SetDisks {
         if self.set_drive_count == 0 || disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
             return None;
         }
-        let metadata_read = Self::read_metadata_observed(
+        let metadata_read = Self::read_metadata_inner(
             disks,
             "",
             bucket,
@@ -11105,7 +11105,9 @@ impl SetDisks {
             false,
             incl_free_versions,
             true,
+            true,
             self.default_parity_count,
+            crate::set_disk::core::metadata_read::MetadataBatching::DeleteProbe,
         );
         #[cfg(feature = "diagnostic-read-version-caller")]
         let metadata_read_result = crate::cluster::rpc::runtime_sources::with_read_version_caller_and_entry_if_absent(
@@ -11120,12 +11122,13 @@ impl SetDisks {
         let Ok(metadata_read) = metadata_read_result else {
             return None;
         };
-        let metadata_fanout_complete = metadata_read.is_complete();
-        let (_parts_metadata, errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
-        let all_drives_clean_not_found = metadata_fanout_complete
-            && errs.len() == self.set_drive_count
-            && errs.iter().all(|err| matches!(err, Some(DiskError::FileNotFound)));
-        all_drives_clean_not_found.then_some(metadata_fanout_diagnostics)
+        // A partial, ambiguous or legacy response must take the locked path.
+        let all_missing = metadata_read.slots.len() == self.set_drive_count
+            && metadata_read
+                .slots
+                .iter()
+                .all(|slot| matches!(slot.result, Some(Err(DiskError::FileNotFound))));
+        all_missing.then_some(metadata_read.diagnostics)
     }
 
     async fn disks_unchanged(&self, probed: &[Option<DiskStore>]) -> bool {

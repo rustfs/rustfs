@@ -58,6 +58,7 @@ pub(in crate::set_disk) use super::metadata_quorum::MetadataEarlyStopDecision;
 #[cfg(test)]
 use super::metadata_quorum::MetadataQuorumAccumulator;
 pub(in crate::set_disk) use super::metadata_quorum::metadata_early_stop_candidate_matches;
+use super::metadata_read::MetadataBatching;
 #[cfg(test)]
 use super::metadata_read::MetadataReadResult;
 #[cfg(test)]
@@ -2307,7 +2308,7 @@ impl SetDisks {
             false,
             true,
             0,
-            false,
+            MetadataBatching::Disabled,
         )
         .await?;
         let (metadata, errors, _) = result.into_legacy();
@@ -2340,7 +2341,7 @@ impl SetDisks {
             true,
             caller_allows_early_stop,
             default_parity_count,
-            false,
+            MetadataBatching::Disabled,
         )
         .await
         .map(MetadataReadResult::into_legacy)
@@ -2371,7 +2372,7 @@ impl SetDisks {
             true,
             caller_allows_early_stop,
             default_parity_count,
-            true,
+            MetadataBatching::Get,
         )
         .await
         .map(MetadataReadResult::into_legacy)
@@ -11510,7 +11511,7 @@ mod tests {
                                 with_read_version_diagnostic_context(
                                     contexts[case],
                                     ReadVersionContextBoundary::EarlyStop,
-                                    enqueue_coalesced_read_version(disk.clone(), item, &opts),
+                                    enqueue_coalesced_read_version(disk.clone(), item, &opts, MetadataBatching::Get),
                                 )
                             });
                             let results = futures::future::join_all(reads).await;
