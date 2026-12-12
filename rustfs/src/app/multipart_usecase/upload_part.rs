@@ -617,6 +617,9 @@ impl DefaultMultipartUsecase {
                 }
 
                 let mut headers = HeaderMap::new();
+                if rustfs_sse::stored_bucket_key_enabled(&fi.user_defined) == Some(true) {
+                    headers.insert(rustfs_sse::BUCKET_KEY_HEADER, http::HeaderValue::from_static("true"));
+                }
                 crate::app::object_usecase::inject_additional_checksum_headers(&mut headers, &upload_part_extra_checksum_headers);
                 // Only Managed multipart callers inspect the returned CompletePart; Request callers discard it.
                 let completed_part = CompletePart {

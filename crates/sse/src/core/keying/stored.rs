@@ -18,6 +18,7 @@
 //! advertises and whether a KMS is running now are write policy and runtime state;
 //! neither says how an object written earlier was keyed.
 
+use crate::core::keying::bucket::{BucketEnvelope, unwrap_object_dek};
 use crate::core::keying::context::{build_object_encryption_context, decode_minio_kms_context};
 use crate::core::keying::direct::{read_stored_ssec_nonce, read_wrapped_data_key};
 use crate::core::keying::material::EncryptionKeyKind;
@@ -27,7 +28,8 @@ use crate::core::keying::object::{
     unseal_object_key,
 };
 use crate::core::keying::{StoredDataKey, StoredKeyMode};
-use crate::error::SseError;
+use crate::core::request::SseKmsPrincipal;
+use crate::error::{SseError, sse_kms_unavailable_error};
 use crate::host::SseHost;
 use crate::kms::local::is_local_sse_dek;
 #[cfg(feature = "m-compatible")]
@@ -168,10 +170,10 @@ pub(crate) async fn open_under_stored_data_key(
     key: &str,
     stored: &StoredManagedKey<'_>,
     kms_key_id: &str,
-    bound: bool,
+    principal: Option<&SseKmsPrincipal>,
 ) -> Result<(OpenedObjectKey, String), SseError> {
     let record = read_stored_data_key(host, stored).await?;
-    let data_key = unwrap_stored_data_key(host, bucket, key, stored, &record, kms_key_id, bound).await?;
+    let data_key = unwrap_stored_data_key(host, bucket, key, stored, &record, kms_key_id, principal).await?;
 
     let opened = match record.mode {
         StoredKeyMode::Direct { base_nonce } => OpenedObjectKey {
@@ -212,15 +214,35 @@ async fn unwrap_stored_data_key(
     stored: &StoredManagedKey<'_>,
     record: &StoredDataKey,
     kms_key_id: &str,
-    bound: bool,
+    principal: Option<&SseKmsPrincipal>,
 ) -> Result<[u8; 32], SseError> {
     let kms_context = if matches!(stored.sse_type, SSEType::SseKms) {
         decode_minio_kms_context(stored.metadata)?
     } else {
         None
     };
-    let object_context = build_object_encryption_context(bucket, key, kms_context);
     let wrapped = record.wrapped.as_slice();
+    if let Some(envelope) = BucketEnvelope::parse(wrapped)? {
+        if stored.sse_type != SSEType::SseKms {
+            return Err(SseError::internal("A bucket key envelope requires SSE-KMS"));
+        }
+        let Some(service) = host.encryption_service().await else {
+            return Err(sse_kms_unavailable_error(host.kms_configured_but_unavailable().await));
+        };
+        return unwrap_object_dek(
+            &service,
+            bucket,
+            key,
+            kms_key_id,
+            principal.map(SseKmsPrincipal::account),
+            kms_context.as_ref(),
+            &envelope,
+        )
+        .await;
+    }
+
+    let bound = principal.is_some_and(|principal| principal.maintenance.is_some());
+    let object_context = build_object_encryption_context(bucket, key, kms_context);
     let kms_envelope = is_data_key_envelope(wrapped);
 
     // Persisted wrapping format is the read-side source of truth. The

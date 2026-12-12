@@ -241,6 +241,8 @@ pub(crate) fn record_managed_kms_outcome(
 /// parse, so the audit path cannot double-count the envelope's unknown-field
 /// observability and touches nothing else in the envelope.
 pub(crate) fn envelope_master_key_version(envelope_bytes: &[u8]) -> Option<u32> {
+    let bucket_envelope = crate::core::keying::bucket::BucketEnvelope::parse(envelope_bytes).ok()?;
+    let envelope_bytes = bucket_envelope.map_or(envelope_bytes, |envelope| envelope.wrapped_bucket_key);
     if !is_data_key_envelope(envelope_bytes) {
         return None;
     }

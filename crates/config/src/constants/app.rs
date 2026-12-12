@@ -276,6 +276,12 @@ pub const ENV_RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY: &str = "RUSTFS_KMS_ENFORCE_SSE_
 /// working; the default flips to on in a later release.
 pub const DEFAULT_KMS_ENFORCE_SSE_KEY_POLICY: bool = false;
 
+/// Permit SSE-KMS Bucket Key writes after all readers support the wrapping format.
+pub const ENV_RUSTFS_SSE_KMS_BUCKET_KEYS_ENABLE: &str = "RUSTFS_SSE_KMS_BUCKET_KEYS_ENABLE";
+
+/// Keep new-format writes disabled by default for rolling upgrades.
+pub const DEFAULT_SSE_KMS_BUCKET_KEYS_ENABLE: bool = false;
+
 /// Write-side switch for opening every encrypted multipart part segment with
 /// an authenticated random segment-nonce frame (`0x03`).
 ///

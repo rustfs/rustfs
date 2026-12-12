@@ -294,6 +294,7 @@ async fn sse_kms_write_without_a_key_id_is_refused_like_the_keyed_form() {
                 let error = apply_managed_encryption_material(
                     &HOST,
                     ManagedEncryptionRequest {
+                        bucket_key_enabled: false,
                         bucket: "finance",
                         key: "ledger.csv",
                         server_side_encryption: String::from(AMZ_ENCRYPTION_KMS),
@@ -2553,6 +2554,7 @@ async fn test_managed_encryption_preserves_provider_unavailable_error() {
     let error = match apply_managed_encryption_material(
         &HOST,
         ManagedEncryptionRequest {
+            bucket_key_enabled: false,
             bucket: "bucket",
             key: "object",
             server_side_encryption: String::from(AMZ_ENCRYPTION_AES),
@@ -2783,6 +2785,7 @@ fn read_header_validation_preserves_sse_family_precedence() {
                 let mut headers = HeaderMap::new();
                 headers.insert(http::header::RANGE, http::HeaderValue::from_static("bytes=0-9"));
                 headers.insert("x-amz-server-side-encryption-future", http::HeaderValue::from_static("ignored"));
+                headers.insert(crate::BUCKET_KEY_HEADER, http::HeaderValue::from_static("true"));
                 for index in 0..unrelated {
                     let name: http::HeaderName = format!("x-fixture-{index}").parse().expect("valid fixture name");
                     headers.insert(name, http::HeaderValue::from_static("ignored"));
@@ -3553,6 +3556,7 @@ async fn sse_kms_objects_stored_with_a_bucket_keyed_context_stay_readable() {
     let material = apply_managed_encryption_material_inner(
         &HOST,
         ManagedEncryptionRequest {
+            bucket_key_enabled: false,
             bucket: "finance",
             key: "ledger.csv",
             server_side_encryption: String::from(AMZ_ENCRYPTION_KMS),
