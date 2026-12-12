@@ -2620,7 +2620,9 @@ mod listing_tests {
                     ("negative", r#"InvalidArgument:Some(400):Some("Invalid max keys")"#.to_owned(), 1),
                     ("token", r#"InvalidArgument:Some(400):Some("Invalid continuation token")"#.to_owned(), 1),
                     ("zero", "ok:0:0:false".to_owned(), 1),
-                    ("large", "ok:1000:3:false".to_owned(), 1),
+                    // The protocol path echoes the requested max-keys while the
+                    // storage page stays capped at 1000 entries.
+                    ("large", "ok:1001:3:false".to_owned(), 1),
                 ]
             );
             for credentials in [

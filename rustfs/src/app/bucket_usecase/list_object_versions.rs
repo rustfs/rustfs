@@ -63,7 +63,7 @@ impl DefaultBucketUsecase {
                                 key_marker: params.key_marker.as_deref(),
                                 version_id_marker: params.version_id_marker.as_deref(),
                                 delimiter: params.delimiter.as_deref(),
-                                max_keys: params.max_keys,
+                                max_keys: params.page_size,
                             },
                         )
                         .await?
@@ -75,7 +75,7 @@ impl DefaultBucketUsecase {
                             params.key_marker.clone(),
                             params.version_id_marker.clone(),
                             params.delimiter.clone(),
-                            params.max_keys,
+                            params.page_size,
                         )
                         .await
                         .map_err(ApiError::from)?,
