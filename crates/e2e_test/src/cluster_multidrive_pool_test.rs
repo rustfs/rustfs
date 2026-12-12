@@ -32,9 +32,13 @@
 //! A full lock-plane partition matrix and 5GiB large-object budget remain
 //! tracked separately.
 
+use crate::chaos::{signed_admin_post, start_root_heal_when_control_ready};
 use crate::common::{ClusterTopology, RustFSTestClusterEnvironment};
 use crate::fault_proxy::FaultMode;
 use aws_sdk_s3::Client;
+use rustfs_filemeta::{FileInfo, FileMeta};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::{Instant, timeout};
 
@@ -101,6 +105,180 @@ async fn cluster_four_node_four_drive_single_pool_smoke() -> TestResult {
 
     let payload = vec![0x3Cu8; 1024 * 1024];
     put_get_roundtrip(&cluster, "multidrive-4/object", &payload).await?;
+    Ok(())
+}
+
+const HISTORICAL_BUCKET: &str = "historical-delete-metadata";
+const SPLIT_KEY: &str = "split-live-marker";
+const INLINE_KEY: &str = "inline-legacy-backups";
+
+fn historical_evidence(paths: &[PathBuf]) -> std::io::Result<Vec<Option<Vec<u8>>>> {
+    paths
+        .iter()
+        .map(|path| match fs::read(path) {
+            Ok(data) => Ok(Some(data)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        })
+        .collect()
+}
+
+async fn assert_historical_head_responses(cluster: &RustFSTestClusterEnvironment) -> TestResult {
+    for (node, client) in cluster.create_all_clients()?.into_iter().enumerate() {
+        for (key, expected) in [(SPLIT_KEY, 503), (INLINE_KEY, 404)] {
+            let error = client
+                .head_object()
+                .bucket(HISTORICAL_BUCKET)
+                .key(key)
+                .send()
+                .await
+                .expect_err("historical fixture has no authoritative current object");
+            assert_eq!(
+                error.raw_response().map(|response| response.status().as_u16()),
+                Some(expected),
+                "HEAD for {key} from node {node}: {error:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn assert_historical_heal_result(cluster: &RustFSTestClusterEnvironment, key: &str, expected_detail: &str) -> TestResult {
+    let path = format!("{}/rustfs/admin/v3/heal/{HISTORICAL_BUCKET}/{key}", cluster.nodes[0].url);
+    let options =
+        r#"{"recursive":false,"dryRun":false,"remove":true,"recreate":false,"scanMode":1,"updateParity":false,"nolock":false}"#;
+    let response =
+        start_root_heal_when_control_ready(&format!("{path}?forceStart=true"), options, &cluster.access_key, &cluster.secret_key)
+            .await?;
+    let started: serde_json::Value = serde_json::from_str(&response)?;
+    let token = started["clientToken"]
+        .as_str()
+        .ok_or("keyed heal did not return a task token")?;
+    let status_url = format!("{path}?clientToken={token}");
+    let status = timeout(Duration::from_secs(75), async {
+        loop {
+            let body = signed_admin_post(&status_url, None, &cluster.access_key, &cluster.secret_key).await?;
+            let status: serde_json::Value = serde_json::from_str(&body)?;
+            if matches!(status["summary"].as_str(), Some("finished" | "stopped" | "failed")) {
+                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(status);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await??;
+    assert!(status.to_string().contains(expected_detail), "{key}: unexpected heal result {status}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cluster_historical_delete_metadata_preserves_evidence_across_heal_and_restart() -> TestResult {
+    let mut cluster = RustFSTestClusterEnvironment::with_topology(ClusterTopology::single_pool_multidrive(4, 4)).await?;
+    for (key, value) in [
+        ("RUSTFS_STORAGE_CLASS_STANDARD", "EC:4"),
+        ("RUSTFS_HEAL_ENABLED", "true"),
+        ("RUSTFS_HEAL_AUTO_HEAL_ENABLE", "false"),
+        ("RUSTFS_HEAL_MRF_ENABLE", "false"),
+        ("RUSTFS_SCANNER_ENABLED", "false"),
+    ] {
+        cluster.set_env(key, value);
+    }
+    cluster.start().await?;
+    cluster.create_test_bucket(HISTORICAL_BUCKET).await?;
+    let writer = cluster.create_s3_client(0)?;
+    for (key, payload) in [
+        (SPLIT_KEY, bytes::Bytes::from(vec![0x41; 4 * 1024 * 1024])),
+        (INLINE_KEY, bytes::Bytes::from_static(b"historical inline object")),
+    ] {
+        writer
+            .put_object()
+            .bucket(HISTORICAL_BUCKET)
+            .key(key)
+            .body(payload.into())
+            .send()
+            .await?;
+    }
+    // PUT can finish at write quorum while healthy trailing replicas settle.
+    timeout(Duration::from_secs(30), async {
+        while !cluster.nodes.iter().flat_map(|node| &node.data_dirs).all(|drive| {
+            let bucket = Path::new(drive).join(HISTORICAL_BUCKET);
+            [SPLIT_KEY, INLINE_KEY]
+                .into_iter()
+                .all(|key| bucket.join(key).join("xl.meta").is_file())
+        }) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| "the healthy seed objects did not reach all 16 drives")?;
+    cluster.stop();
+
+    let mut paths = Vec::new();
+    let backup_id = uuid::Uuid::new_v4().to_string();
+    for (slot, drive) in cluster.nodes.iter().flat_map(|node| &node.data_dirs).enumerate() {
+        let bucket = Path::new(drive).join(HISTORICAL_BUCKET);
+        let split_root = bucket.join(SPLIT_KEY);
+        let split_meta = split_root.join("xl.meta");
+        let source =
+            FileMeta::load(&fs::read(&split_meta)?)?.into_fileinfo(HISTORICAL_BUCKET, SPLIT_KEY, "", false, false, true)?;
+        assert_eq!((source.erasure.data_blocks, source.erasure.parity_blocks), (12, 4));
+        assert!(!source.inline_data());
+        let part = split_root
+            .join(source.data_dir.ok_or("external fixture lacks a data directory")?.to_string())
+            .join("part.1");
+        assert!(part.is_file());
+        if slot == 11 {
+            let marker = FileInfo {
+                name: SPLIT_KEY.to_owned(),
+                deleted: true,
+                mark_deleted: true,
+                mod_time: source.mod_time.map(|mtime| mtime + Duration::from_secs(1)),
+                ..Default::default()
+            };
+            let mut meta = FileMeta::new();
+            meta.delete_version(&marker)?;
+            fs::write(&split_meta, meta.marshal_msg()?)?;
+        } else if slot >= 12 {
+            fs::remove_dir_all(split_root)?;
+        }
+        paths.extend([split_meta, part]);
+
+        let inline_root = bucket.join(INLINE_KEY);
+        let inline_meta = inline_root.join("xl.meta");
+        let mut inline =
+            FileMeta::load(&fs::read(&inline_meta)?)?.into_fileinfo(HISTORICAL_BUCKET, INLINE_KEY, "", true, false, true)?;
+        assert_eq!((inline.erasure.data_blocks, inline.erasure.parity_blocks), (12, 4));
+        assert!(inline.inline_data() && inline.data.is_some());
+        let backup_dir = inline_root.join(&backup_id);
+        let backup_meta = backup_dir.join("xl.meta.bkp");
+        if slot >= 8 {
+            inline.metadata.insert("x-amz-object-lock-legal-hold".into(), "ON".into());
+            let mut backup = FileMeta::new();
+            backup.add_version(inline)?;
+            fs::create_dir(backup_dir)?;
+            fs::write(&backup_meta, backup.marshal_msg()?)?;
+        }
+        if slot >= 10 {
+            fs::remove_file(&inline_meta)?;
+        }
+        paths.extend([inline_meta, backup_meta]);
+    }
+    assert_eq!(paths.len(), 16 * 4);
+    let seeded = historical_evidence(&paths)?;
+    let (drive_files, trailing) = seeded.as_chunks::<4>();
+    assert!(trailing.is_empty());
+    assert_eq!(drive_files.iter().filter(|files| files[1].is_some()).count(), 12);
+    assert_eq!(drive_files.iter().filter(|files| files[3].is_some()).count(), 8);
+
+    cluster.start().await?;
+    assert_historical_head_responses(&cluster).await?;
+    assert_historical_heal_result(&cluster, SPLIT_KEY, "Live object metadata and null delete markers disagree").await?;
+    assert_historical_heal_result(&cluster, INLINE_KEY, "ambiguous legacy residue").await?;
+    assert!(historical_evidence(&paths)? == seeded, "heal changed historical object bytes");
+
+    cluster.stop();
+    cluster.start().await?;
+    assert_historical_head_responses(&cluster).await?;
+    assert!(historical_evidence(&paths)? == seeded, "restart changed historical object bytes");
     Ok(())
 }
 
