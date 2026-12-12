@@ -22,7 +22,7 @@
 //! or the `?metadata=true` listing (`listing.rs`).
 //! Upstream: both S3 edges. Downstream: the store, `table_list_isolation`.
 
-use super::list_objects::{listed_etag_owned, listed_last_modified, listed_storage_class_owned};
+use super::list_objects::{listed_checksums, listed_etag_owned, listed_last_modified, listed_storage_class_owned};
 use super::*;
 use crate::app::storage_api::bucket_usecase::contract::list::ListOperations as _;
 use rustfs_gateway_types::OpaqueString;
@@ -36,12 +36,23 @@ impl DefaultBucketUsecase {
     /// # Errors
     ///
     /// `InvalidArgument` for a negative `max-keys`; `NoSuchBucket`; otherwise the store's error.
-    #[instrument(level = "debug", skip(self, envelope, input))]
     pub async fn execute_list_object_versions(
         &self,
         envelope: RequestEnvelope,
         input: gateway_dto::ListObjectVersionsInput,
     ) -> S3Result<gateway_dto::ListObjectVersionsOutput> {
+        self.execute_ordered_list_object_versions(envelope, input)
+            .await
+            .map(|(page, _)| page)
+    }
+
+    /// Returns the split DTO lists and the original positions of their delete markers.
+    #[instrument(level = "debug", skip(self, envelope, input))]
+    pub(crate) async fn execute_ordered_list_object_versions(
+        &self,
+        envelope: RequestEnvelope,
+        input: gateway_dto::ListObjectVersionsInput,
+    ) -> S3Result<(gateway_dto::ListObjectVersionsOutput, Vec<usize>)> {
         let bucket = input.bucket.as_str().to_owned();
         let params = parse_list_object_versions_params(
             input.prefix,
@@ -103,7 +114,7 @@ fn list_object_versions_output(
     bucket: &str,
     params: ListObjectVersionsParams,
     encoding_type: Option<gateway_dto::EncodingType>,
-) -> S3Result<gateway_dto::ListObjectVersionsOutput> {
+) -> S3Result<(gateway_dto::ListObjectVersionsOutput, Vec<usize>)> {
     let (version_count, delete_count) = info.objects.iter().fold((0usize, 0usize), |(v, d), object| {
         if object.name.is_empty() {
             (v, d)
@@ -115,6 +126,7 @@ fn list_object_versions_output(
     });
     let mut versions = Vec::with_capacity(version_count);
     let mut delete_markers = Vec::with_capacity(delete_count);
+    let mut positions = Vec::with_capacity(delete_count);
     for object in info.objects {
         if object.name.is_empty() {
             continue;
@@ -124,6 +136,7 @@ fn list_object_versions_output(
         } else {
             object.get_actual_size_or_physical()
         };
+        let (checksum_algorithm, checksum_type) = listed_checksums(&object)?;
         let ObjectInfo {
             name,
             mod_time,
@@ -138,6 +151,7 @@ fn list_object_versions_output(
         let key = dto_values::stored_object_key_owned(name)?;
         let last_modified = listed_last_modified(mod_time);
         if delete_marker {
+            positions.push(versions.len() + delete_markers.len());
             delete_markers.push(gateway_dto::DeleteMarkerEntry {
                 key,
                 version_id: listed_version_id(version_id),
@@ -153,12 +167,14 @@ fn list_object_versions_output(
                 version_id: listed_version_id(version_id),
                 is_latest,
                 e_tag: listed_etag_owned(etag, &user_defined),
+                checksum_algorithm,
+                checksum_type,
                 storage_class: listed_storage_class_owned(storage_class),
                 ..Default::default()
             });
         }
     }
-    Ok(gateway_dto::ListObjectVersionsOutput {
+    let page = gateway_dto::ListObjectVersionsOutput {
         is_truncated: info.is_truncated,
         max_keys: params.max_keys,
         delimiter: params.delimiter,
@@ -181,7 +197,8 @@ fn list_object_versions_output(
             .filter(|marker| !marker.is_empty())
             .map(OpaqueString::from),
         ..Default::default()
-    })
+    };
+    Ok((page, positions))
 }
 
 #[cfg(test)]
@@ -212,7 +229,9 @@ mod tests {
     }
 
     fn output(info: ListObjectVersionsInfo, params: ListObjectVersionsParams) -> gateway_dto::ListObjectVersionsOutput {
-        list_object_versions_output(info, "bucket-a", params, None).expect("a representable page")
+        list_object_versions_output(info, "bucket-a", params, None)
+            .expect("a representable page")
+            .0
     }
 
     #[test]
@@ -229,6 +248,7 @@ mod tests {
                     is_latest: true,
                     ..entry("logs and more/obj-a")
                 },
+                entry(""),
                 ObjectInfo {
                     delete_marker: true,
                     ..entry("obj-delete-marker")
@@ -239,12 +259,14 @@ mod tests {
                     is_latest: true,
                     ..entry("obj-null-delete-marker")
                 },
-                entry(""),
             ],
             prefixes: vec!["photos and more/".to_owned()],
         };
 
-        let output = output(info, params(Some("marker a"), Some("version-marker-a"), 123));
+        let (output, positions) =
+            list_object_versions_output(info, "bucket-a", params(Some("marker a"), Some("version-marker-a"), 123), None)
+                .expect("a mixed page");
+        assert_eq!(positions, [1, 2]);
 
         assert!(output.is_truncated);
         assert_eq!(output.max_keys, 123);
