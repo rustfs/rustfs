@@ -52,6 +52,7 @@ use std::{
     future::Future,
     io::IoSlice,
     pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -70,19 +71,28 @@ fn parse_plain_md5_hex(etag: &str) -> Option<[u8; 16]> {
 
 struct DegradedPartMd5Writer<'a, W> {
     inner: &'a mut W,
+    exact_quorum: &'a AtomicBool,
+    single_stripe: bool,
     hasher: rustfs_utils::hash::FastMd5,
 }
 
 impl<'a, W> DegradedPartMd5Writer<'a, W> {
-    fn new(inner: &'a mut W) -> Self {
+    fn new(inner: &'a mut W, exact_quorum: &'a AtomicBool, single_stripe: bool) -> Self {
         Self {
             inner,
+            exact_quorum,
+            single_stripe,
             hasher: rustfs_utils::hash::FastMd5::new(),
         }
     }
 
-    fn finish_digest(self) -> [u8; 16] {
-        self.hasher.finalize()
+    #[inline]
+    fn should_hash(&self) -> bool {
+        !self.single_stripe || self.exact_quorum.load(Ordering::Relaxed)
+    }
+
+    fn finish_digest(self) -> Option<[u8; 16]> {
+        self.exact_quorum.load(Ordering::Relaxed).then(|| self.hasher.finalize())
     }
 }
 
@@ -94,6 +104,7 @@ where
         let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &poll
             && *n > 0
+            && self.should_hash()
         {
             self.hasher.update(&buf[..*n]);
         }
@@ -112,6 +123,7 @@ where
         let poll = Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs);
         if let Poll::Ready(Ok(n)) = &poll
             && *n > 0
+            && self.should_hash()
         {
             let mut left = *n;
             for slice in bufs {
@@ -2764,8 +2776,7 @@ impl SetDisks {
                     )
                     .await;
                 if outcome.error.is_none() && outcome.written == part_length {
-                    let actual_digest = rustfs_utils::hash::FastMd5::digest(&staged);
-                    if outcome.exact_quorum && actual_digest != expected_digest {
+                    if outcome.exact_quorum && rustfs_utils::hash::FastMd5::digest(&staged) != expected_digest {
                         outcome.written = 0;
                         outcome.error =
                             Some(std::io::Error::new(std::io::ErrorKind::InvalidData, "inconsistent read source shards"));
@@ -2776,10 +2787,14 @@ impl SetDisks {
                 }
                 outcome
             } else if let Some(expected_digest) = expected_part_md5 {
-                let mut hashing_writer = DegradedPartMd5Writer::new(&mut *writer);
+                let single_stripe = erasure.block_size > 0
+                    && part_offset / erasure.block_size
+                        == part_offset.saturating_add(part_length.saturating_sub(1)) / erasure.block_size;
+                let exact_quorum_signal = AtomicBool::new(false);
+                let mut hashing_writer = DegradedPartMd5Writer::new(&mut *writer, &exact_quorum_signal, single_stripe);
                 let mut outcome = erasure
                     .clone()
-                    .decode_with_stripe_handles_and_reopeners_with_diagnostics(
+                    .decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal(
                         &mut hashing_writer,
                         readers,
                         part_offset,
@@ -2788,10 +2803,11 @@ impl SetDisks {
                         read_costs,
                         deferred_stripe_handles,
                         deferred_reopeners,
+                        &exact_quorum_signal,
                     )
                     .await;
-                let actual_digest = hashing_writer.finish_digest();
-                if outcome.exact_quorum
+                if let Some(actual_digest) = hashing_writer.finish_digest()
+                    && outcome.exact_quorum
                     && outcome.error.is_none()
                     && outcome.written == part_length
                     && actual_digest != expected_digest
@@ -12489,6 +12505,104 @@ mod tests {
             .expect("quorum should still succeed");
         assert_eq!(responses.iter().filter(|item| item.is_some()).count(), 2);
         assert_eq!(errors.iter().filter(|item| item.is_none()).count(), 2);
+    }
+
+    #[tokio::test]
+    async fn degraded_part_md5_writer_skips_single_stripe_surplus_and_preserves_multi_stripe_midstream_degradation() {
+        let erasure = coding::Erasure::new(2, 2, 64);
+        let shard_size = erasure.shard_size();
+
+        let make_readers = |data: &[u8], truncate_after_first_stripe: &[usize], offline: &[usize]| {
+            let mut per_shard = vec![Vec::new(); erasure.total_shard_count()];
+            for (stripe_idx, block) in data.chunks(erasure.block_size).enumerate() {
+                let encoded = erasure.encode_data(block).expect("test stripe should encode");
+                for (shard_idx, shard) in encoded.into_iter().enumerate() {
+                    if stripe_idx == 0 || !truncate_after_first_stripe.contains(&shard_idx) {
+                        per_shard[shard_idx].extend_from_slice(&shard);
+                    }
+                }
+            }
+            per_shard
+                .into_iter()
+                .enumerate()
+                .map(|(idx, bytes)| {
+                    (!offline.contains(&idx))
+                        .then(|| coding::BitrotReader::new(std::io::Cursor::new(bytes), shard_size, HashAlgorithm::None, false))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let single_payload: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(7)).collect();
+        let expected_single = rustfs_utils::hash::FastMd5::digest(&single_payload);
+
+        // 1. Real single-stripe decode with surplus shards (4 > 2): skips MD5 (`finish_digest() == None`).
+        let exact_quorum = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let mut writer = DegradedPartMd5Writer::new(&mut out, &exact_quorum, true);
+        let outcome = erasure
+            .decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal(
+                &mut writer,
+                make_readers(&single_payload, &[], &[]),
+                0,
+                single_payload.len(),
+                single_payload.len(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                &exact_quorum,
+            )
+            .await;
+        assert!(outcome.error.is_none());
+        assert!(!outcome.exact_quorum);
+        assert_eq!(writer.finish_digest(), None);
+        assert_eq!(out, single_payload);
+
+        // 2. Real single-stripe decode at exact quorum (2 == 2): signal fires before emit so full MD5 is computed.
+        let exact_quorum = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let mut writer = DegradedPartMd5Writer::new(&mut out, &exact_quorum, true);
+        let outcome = erasure
+            .decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal(
+                &mut writer,
+                make_readers(&single_payload, &[], &[2, 3]),
+                0,
+                single_payload.len(),
+                single_payload.len(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                &exact_quorum,
+            )
+            .await;
+        assert!(outcome.error.is_none());
+        assert!(outcome.exact_quorum);
+        assert_eq!(writer.finish_digest(), Some(expected_single));
+        assert_eq!(out, single_payload);
+
+        // 3. Real two-stripe decode where stripe 0 has all 4 shards and stripe 1 loses 2 shards mid-stream:
+        // full-part MD5 across both stripes is still computed.
+        let two_stripe_payload: Vec<u8> = (0..128u8).map(|i| i.wrapping_mul(13)).collect();
+        let expected_two_stripe = rustfs_utils::hash::FastMd5::digest(&two_stripe_payload);
+        let exact_quorum = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let mut writer = DegradedPartMd5Writer::new(&mut out, &exact_quorum, false);
+        let outcome = erasure
+            .decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal(
+                &mut writer,
+                make_readers(&two_stripe_payload, &[2, 3], &[]),
+                0,
+                two_stripe_payload.len(),
+                two_stripe_payload.len(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                &exact_quorum,
+            )
+            .await;
+        assert!(outcome.error.is_none());
+        assert!(outcome.exact_quorum);
+        assert_eq!(writer.finish_digest(), Some(expected_two_stripe));
+        assert_eq!(out, two_stripe_payload);
     }
 }
 

@@ -24,6 +24,9 @@ use time::OffsetDateTime;
 pub const RESYNC_META_FORMAT: u16 = 1;
 pub const RESYNC_META_VERSION: u16 = 1;
 
+/// Per-target error for a run that failed before processing the full bucket scan.
+pub const RESYNC_SCAN_INCOMPLETE_ERROR: &str = "Bucket resync scan incomplete";
+
 // A resync snapshot contains small fixed-shape records for configured targets. These
 // limits leave room for thousands of targets while bounding corrupt MessagePack work.
 const RESYNC_FILE_HEADER_LEN: usize = 4;

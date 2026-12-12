@@ -14,10 +14,10 @@
 
 use futures::future::BoxFuture;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -5399,6 +5399,27 @@ type TierDeleteDispatchManifestRecoveryKey = (uuid::Uuid, String);
 struct TierDeleteDispatchManifestRecoveryRegistry {
     keys: HashSet<TierDeleteDispatchManifestRecoveryKey>,
     active_by_store: HashMap<uuid::Uuid, usize>,
+    aborted_by_store: HashMap<uuid::Uuid, VecDeque<(String, Weak<ECStore>)>>,
+}
+
+impl TierDeleteDispatchManifestRecoveryRegistry {
+    fn try_acquire(&mut self, key: &TierDeleteDispatchManifestRecoveryKey) -> bool {
+        if self.keys.contains(key)
+            || self.active_by_store.get(&key.0).copied().unwrap_or_default() >= TIER_DELETE_DISPATCH_MANIFEST_RECOVERY_CONCURRENCY
+        {
+            return false;
+        }
+        self.keys.insert(key.clone());
+        *self.active_by_store.entry(key.0).or_default() += 1;
+        true
+    }
+
+    fn defer_aborted(&mut self, store_id: uuid::Uuid, object_name: String, api: Weak<ECStore>) {
+        let pending = self.aborted_by_store.entry(store_id).or_default();
+        if pending.len() < DEFAULT_TIER_DELETE_JOURNAL_RECOVERY_LIMIT && !pending.iter().any(|(name, _)| name == &object_name) {
+            pending.push_back((object_name, api));
+        }
+    }
 }
 
 static TIER_DELETE_DISPATCH_MANIFEST_RECOVERIES: OnceLock<Mutex<TierDeleteDispatchManifestRecoveryRegistry>> = OnceLock::new();
@@ -5414,15 +5435,27 @@ impl TierDeleteDispatchManifestRecoveryGuard {
             .get_or_init(|| Mutex::new(TierDeleteDispatchManifestRecoveryRegistry::default()))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if recoveries.keys.contains(&key)
-            || recoveries.active_by_store.get(&store_id).copied().unwrap_or_default()
-                >= TIER_DELETE_DISPATCH_MANIFEST_RECOVERY_CONCURRENCY
-        {
+        recoveries.try_acquire(&key).then(|| Self { key })
+    }
+
+    fn try_acquire_or_defer_aborted(api: &Arc<ECStore>, object_name: String) -> Option<Self> {
+        let key = (api.id, object_name.clone());
+        let mut recoveries = TIER_DELETE_DISPATCH_MANIFEST_RECOVERIES
+            .get_or_init(|| Mutex::new(TierDeleteDispatchManifestRecoveryRegistry::default()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if recoveries.try_acquire(&key) {
+            return Some(Self { key });
+        }
+        if recoveries.keys.contains(&key) {
             return None;
         }
-        recoveries.keys.insert(key.clone());
-        *recoveries.active_by_store.entry(store_id).or_default() += 1;
-        Some(Self { key })
+        // A follower has no periodic sweep to consume its local wake. Keep at
+        // most one page of exact names, with no permit/operation-lock waiters;
+        // a completing worker transfers its slot directly to a pending retry.
+        // Overflow remains durable and is discovered by the cluster sweep.
+        recoveries.defer_aborted(api.id, object_name, Arc::downgrade(api));
+        None
     }
 }
 
@@ -5445,7 +5478,53 @@ impl Drop for TierDeleteDispatchManifestRecoveryGuard {
         if remove_store {
             recoveries.active_by_store.remove(&store_id);
         }
+        let next = loop {
+            let Some(pending) = recoveries.aborted_by_store.get_mut(&store_id) else {
+                break None;
+            };
+            let item = pending.pop_front();
+            if pending.is_empty() {
+                recoveries.aborted_by_store.remove(&store_id);
+            }
+            let Some((object_name, api)) = item else {
+                break None;
+            };
+            let Some(api) = api.upgrade() else {
+                continue;
+            };
+            if api.ctx.background_cancel_token().is_some_and(|cancel| cancel.is_cancelled()) {
+                continue;
+            }
+            if tokio::runtime::Handle::try_current().is_err() {
+                recoveries.aborted_by_store.remove(&store_id);
+                break None;
+            }
+            let key = (store_id, object_name.clone());
+            if recoveries.try_acquire(&key) {
+                break Some((api, object_name, Self { key }));
+            }
+        };
+        // Admission and slot transfer are atomic. Never spawn while holding the
+        // registry lock: the new task may finish and drop its guard immediately.
+        drop(recoveries);
+        if let Some((api, object_name, guard)) = next {
+            drop(spawn_tier_delete_dispatch_manifest_recovery(api, object_name, guard));
+        }
     }
+}
+
+fn spawn_tier_delete_dispatch_manifest_recovery(
+    api: Arc<ECStore>,
+    object_name: String,
+    guard: TierDeleteDispatchManifestRecoveryGuard,
+) -> tokio::task::JoinHandle<TierDeleteDispatchManifestScanOutcome> {
+    let cancel_token = api.ctx.background_cancel_token();
+    tokio::spawn(async move {
+        let _guard = guard;
+        // Cancellation fences admission; in-flight mutations drain while their
+        // operation/fleet guards and the bounded registry slot remain owned.
+        recover_tier_delete_dispatch_manifest_object(api, object_name, cancel_token).await
+    })
 }
 
 fn recover_tier_delete_dispatch_manifest_object(
@@ -5571,15 +5650,7 @@ fn schedule_tier_delete_dispatch_manifest_recovery(
             return TierDeleteDispatchManifestScanOutcome::Retained;
         };
         let log_name = object_name.clone();
-        let cancel_token = api.ctx.background_cancel_token();
-        let mut recovery = tokio::spawn(async move {
-            let _guard = guard;
-            // Never drop an in-flight recovery on shutdown: lower config writes
-            // may hand their physical commit to a detached task. The token is a
-            // cooperative admission fence, so already-started mutations drain
-            // under the same bucket/operation/fleet guards and registry permit.
-            recover_tier_delete_dispatch_manifest_object(api, object_name, cancel_token).await
-        });
+        let mut recovery = spawn_tier_delete_dispatch_manifest_recovery(api, object_name, guard);
         match tokio::time::timeout(recovery_timeout, &mut recovery).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(err)) => {
@@ -5614,11 +5685,10 @@ fn schedule_tier_delete_dispatch_manifest_recovery(
 
 fn schedule_aborted_tier_delete_dispatch_cleanup(api: Arc<ECStore>, manifest_name: String) {
     api.ctx.wake_tier_delete_journal_recovery();
-    tokio::spawn(async move {
-        let _ =
-            schedule_tier_delete_dispatch_manifest_recovery(api, manifest_name, TIER_DELETE_DISPATCH_MANIFEST_RECOVERY_TIMEOUT)
-                .await;
-    });
+    let Some(guard) = TierDeleteDispatchManifestRecoveryGuard::try_acquire_or_defer_aborted(&api, manifest_name.clone()) else {
+        return;
+    };
+    drop(spawn_tier_delete_dispatch_manifest_recovery(api, manifest_name, guard));
 }
 
 #[cfg(all(test, feature = "test-util"))]
@@ -5641,6 +5711,17 @@ pub(crate) fn tier_delete_dispatch_manifest_recovery_inflight_for_test(api: &ECS
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .keys
         .contains(&(api.id, manifest_name.to_string()))
+}
+
+#[cfg(all(test, feature = "test-util"))]
+pub(crate) fn tier_delete_dispatch_manifest_pending_count_for_test(api: &ECStore) -> usize {
+    TIER_DELETE_DISPATCH_MANIFEST_RECOVERIES
+        .get_or_init(|| Mutex::new(TierDeleteDispatchManifestRecoveryRegistry::default()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .aborted_by_store
+        .get(&api.id)
+        .map_or(0, VecDeque::len)
 }
 
 #[cfg(all(test, feature = "test-util"))]
@@ -6506,6 +6587,62 @@ mod tests {
             source: None,
             dispatch: None,
         }
+    }
+
+    #[test]
+    fn aborted_dispatch_pending_retries_are_bounded_deduplicated_and_store_scoped() {
+        let mut registry = super::TierDeleteDispatchManifestRecoveryRegistry::default();
+        let store = uuid::Uuid::new_v4();
+        let other = uuid::Uuid::new_v4();
+        for index in 0..super::TIER_DELETE_DISPATCH_MANIFEST_RECOVERY_CONCURRENCY {
+            assert!(registry.try_acquire(&(store, format!("active-{index}"))));
+        }
+        assert!(!registry.try_acquire(&(store, "over-budget".into())));
+        for _ in 0..3 {
+            registry.defer_aborted(store, "pending-0".into(), std::sync::Weak::new());
+        }
+        assert_eq!(registry.aborted_by_store[&store].len(), 1, "duplicate requests must coalesce");
+        for index in 1..100 {
+            registry.defer_aborted(store, format!("pending-{index}"), std::sync::Weak::new());
+        }
+        let pending = &registry.aborted_by_store[&store];
+        assert_eq!(pending.len(), super::DEFAULT_TIER_DELETE_JOURNAL_RECOVERY_LIMIT);
+        assert_eq!(pending.front().expect("the first retry remains queued").0, "pending-0");
+        assert_eq!(
+            pending.back().expect("the page remains bounded").0,
+            format!("pending-{}", super::DEFAULT_TIER_DELETE_JOURNAL_RECOVERY_LIMIT - 1)
+        );
+        registry.defer_aborted(other, "pending-0".into(), std::sync::Weak::new());
+        assert_eq!(registry.aborted_by_store[&other].len(), 1);
+        assert!(registry.try_acquire(&(other, "independent".into())));
+        assert_eq!(
+            registry.active_by_store[&store],
+            super::TIER_DELETE_DISPATCH_MANIFEST_RECOVERY_CONCURRENCY
+        );
+    }
+
+    #[test]
+    fn aborted_dispatch_pending_retry_discards_dropped_store_without_leaking_slots() {
+        let store = uuid::Uuid::new_v4();
+        let guard = super::TierDeleteDispatchManifestRecoveryGuard::try_acquire(store, "active")
+            .expect("the test store must own one slot");
+        assert!(super::TierDeleteDispatchManifestRecoveryGuard::try_acquire(store, "active").is_none());
+        {
+            let mut registry = super::TIER_DELETE_DISPATCH_MANIFEST_RECOVERIES
+                .get_or_init(Default::default)
+                .lock()
+                .expect("test registry should be available");
+            assert_eq!(registry.active_by_store[&store], 1, "a duplicate must not release its owner's slot");
+            registry.defer_aborted(store, "dropped-store".into(), std::sync::Weak::new());
+        }
+        drop(guard);
+        let registry = super::TIER_DELETE_DISPATCH_MANIFEST_RECOVERIES
+            .get_or_init(Default::default)
+            .lock()
+            .expect("test registry should be available");
+        assert!(!registry.keys.iter().any(|(id, _)| *id == store));
+        assert!(!registry.active_by_store.contains_key(&store));
+        assert!(!registry.aborted_by_store.contains_key(&store));
     }
 
     #[test]

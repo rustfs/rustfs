@@ -48,9 +48,9 @@ use rustfs_io_metrics::internode_metrics::{
     INTERNODE_OPERATION_READ_FILE_STREAM, INTERNODE_OPERATION_WALK_DIR, INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
 };
 use rustfs_s3_types::Body;
+use rustfs_utils::crypto::{Sha256Hasher, sha256};
 use serde::de::DeserializeOwned;
 use serde_urlencoded::from_bytes;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -441,7 +441,7 @@ struct AuthenticatedResponseStream<S> {
     mac_template: Option<StreamAuthMacTemplate>,
     seq: u64,
     total_bytes: u64,
-    hasher: Sha256,
+    hasher: Sha256Hasher,
     pending_frames: std::collections::VecDeque<Bytes>,
     done: bool,
 }
@@ -454,7 +454,7 @@ impl<S> AuthenticatedResponseStream<S> {
             mac_template: None,
             seq: 0,
             total_bytes: 0,
-            hasher: Sha256::new(),
+            hasher: Sha256Hasher::new(),
             pending_frames: std::collections::VecDeque::new(),
             done: false,
         }
@@ -540,7 +540,7 @@ where
                 }
                 Poll::Ready(None) => {
                     this.done = true;
-                    let digest: [u8; 32] = this.hasher.clone().finalize().into();
+                    let digest: [u8; 32] = this.hasher.clone().finalize();
                     let version = this.auth.version;
                     let seq = this.seq;
                     let total_bytes = this.total_bytes;
@@ -587,7 +587,7 @@ fn verify_ns_scanner_body_digest(query: &NsScannerQuery, body: &[u8]) -> bool {
     let Some(expected) = query.ns_scanner_body_sha256.as_deref() else {
         return false;
     };
-    let actual = hex_simd::encode_to_string(Sha256::digest(body), hex_simd::AsciiCase::Lower);
+    let actual = hex_simd::encode_to_string(sha256(body), hex_simd::AsciiCase::Lower);
     expected == actual
 }
 
@@ -603,7 +603,7 @@ fn verify_walk_dir_body_digest(query: &WalkDirQuery, body: &[u8]) -> bool {
     let Some(expected) = query.walk_dir_body_sha256.as_deref() else {
         return false;
     };
-    let actual = hex_simd::encode_to_string(Sha256::digest(body), hex_simd::AsciiCase::Lower);
+    let actual = hex_simd::encode_to_string(sha256(body), hex_simd::AsciiCase::Lower);
     expected == actual
 }
 
@@ -2018,7 +2018,7 @@ where
         None => match completion_rx.await {
             Ok(Ok(())) => match stream_auth {
                 Some(auth) => {
-                    let digest: [u8; 32] = Sha256::digest([]).into();
+                    let digest = sha256(&[]);
                     let template =
                         StreamAuthMacTemplate::new(auth.domain, &auth.url, &auth.method, auth.nonce).map_err(DiskError::other)?;
                     let eof = template.encode_eof_frame_for_version(auth.version, 0, 0, &digest);
@@ -2559,7 +2559,7 @@ where
     let mut remaining = expected_size;
     let mut copied = 0_u64;
     let mut trailer = Vec::with_capacity(PUT_FILE_AUTH_TRAILER_LEN);
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::new();
 
     while let Some(bytes) = body.try_next().await.map_err(put_file_body_receive_error)? {
         if let Some(remaining) = remaining.as_mut() {

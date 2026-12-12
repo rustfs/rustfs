@@ -277,6 +277,15 @@ class GateFixtureTests(unittest.TestCase):
 
 
 class PlanContractTests(unittest.TestCase):
+    def test_real_plan_keeps_beta11_without_retired_rc5(self):
+        plan = json.loads(REAL_PLAN.read_text())
+        sources = {source["version"]: source for source in plan["upgrade_sources"]["sources"]}
+        self.assertEqual(set(sources), {"1.0.5", "1.0.1", "1.0.0-beta.11"})
+        self.assertEqual(
+            sources["1.0.0-beta.11"]["artifact_sha256"],
+            "ae77d173c520d523b7fd48fea93e8f8c4ad0c496b16cb47f14660677621424d5",
+        )
+
     def test_real_plan_is_explicit_about_sources_and_rollback(self):
         sys.path.insert(0, str(GATE.parent))
         import release_gate

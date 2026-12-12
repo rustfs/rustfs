@@ -4873,17 +4873,23 @@ impl ECStore {
         opts: &ObjectOptions,
         target_pool_idx: usize,
     ) -> Result<bool> {
-        let equivalent = resolve_data_movement_tiered_resume_result(
-            self.find_data_movement_target_info(bucket, object, target_pool_idx, opts)
-                .await,
-            source,
-            opts.src_pool_idx,
-            target_pool_idx,
-        )?;
+        let target_result = self
+            .find_data_movement_target_info(bucket, object, target_pool_idx, opts)
+            .await;
+        let preexisting_migration_copy = target_result.as_ref().ok().and_then(Option::as_ref).is_some_and(|target| {
+            crate::data_movement::is_owned_data_movement_target(target)
+                || crate::data_movement::is_owned_data_movement_file_info(source)
+        });
+        let equivalent = resolve_data_movement_tiered_resume_result(target_result, source, opts.src_pool_idx, target_pool_idx)?;
         if equivalent && let Some(owner) = DecommissionCapacityOwner::from_options(opts) {
             let expected_data_bytes = usize::try_from(source.size).unwrap_or_default();
-            self.reconcile_decommission_capacity_after_equivalent_target(owner, target_pool_idx, expected_data_bytes)
-                .await?;
+            self.reconcile_decommission_capacity_after_overwrite_resume(
+                owner,
+                target_pool_idx,
+                expected_data_bytes,
+                preexisting_migration_copy,
+            )
+            .await?;
         }
         Ok(equivalent)
     }

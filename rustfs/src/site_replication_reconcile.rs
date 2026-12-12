@@ -65,33 +65,104 @@ pub(crate) fn register_site_replication_retry_drainer(drain: ReconcileHook) {
 ///
 /// Later passes are no-ops once the wiring matches — the bucket pass compares the serialized
 /// targets and rule set before writing — so a healthy deployment reads and writes nothing.
+#[allow(dead_code)]
 pub(crate) fn spawn_site_replication_reconcile_task(ctx: CancellationToken) {
-    if RECONCILER.get().is_none() {
+    spawn_site_replication_reconcile_task_with_immediate(ctx, true);
+}
+
+pub(crate) fn spawn_site_replication_reconcile_task_for_endpoints(
+    ctx: CancellationToken,
+    endpoint_pools: &crate::storage_api::cluster::EndpointServerPools,
+) {
+    spawn_site_replication_reconcile_task_for_endpoints_with_hooks(ctx, endpoint_pools, &RECONCILER, &RETRY_DRAINER);
+}
+
+fn spawn_site_replication_reconcile_task_for_endpoints_with_hooks(
+    ctx: CancellationToken,
+    endpoint_pools: &crate::storage_api::cluster::EndpointServerPools,
+    reconciler: &'static OnceLock<ReconcileHook>,
+    retry_drainer: &'static OnceLock<ReconcileHook>,
+) {
+    let total_drives: usize = endpoint_pools.as_ref().iter().map(|p| p.endpoints.as_ref().len()).sum();
+    let is_pool0_leader = endpoint_pools
+        .as_ref()
+        .first()
+        .is_some_and(|p| p.endpoints.as_ref().first().is_some_and(|e| e.is_local));
+    // Every survivor retains recovery workers; the mutation paths already serialize
+    // their durable updates. A configured first endpoint is not a failover election.
+    // On wide clusters (>=256 drives), keep startup delay <=120s for fast failover
+    // while spacing non-first steady-state retry-drain ticks to avoid 256-node
+    // 30s lock/state polling storms.
+    let startup_delay = if total_drives >= 256 {
+        Some(Duration::from_secs(60 + rand::random::<u64>() % 60))
+    } else {
+        None
+    };
+    let retry_drain_interval = if total_drives >= 256 && !is_pool0_leader {
+        Duration::from_secs(120)
+    } else {
+        RETRY_DRAIN_INTERVAL
+    };
+    spawn_site_replication_reconcile_task_with_schedule(
+        ctx,
+        startup_delay.is_none(),
+        startup_delay,
+        retry_drain_interval,
+        reconciler,
+        retry_drainer,
+    );
+}
+
+fn spawn_site_replication_reconcile_task_with_immediate(ctx: CancellationToken, run_immediately: bool) {
+    spawn_site_replication_reconcile_task_with_schedule(
+        ctx,
+        run_immediately,
+        None,
+        RETRY_DRAIN_INTERVAL,
+        &RECONCILER,
+        &RETRY_DRAINER,
+    );
+}
+
+fn spawn_site_replication_reconcile_task_with_schedule(
+    ctx: CancellationToken,
+    run_immediately: bool,
+    startup_delay: Option<Duration>,
+    retry_drain_interval: Duration,
+    reconciler: &'static OnceLock<ReconcileHook>,
+    retry_drainer: &'static OnceLock<ReconcileHook>,
+) {
+    if reconciler.get().is_none() {
         warn!("site replication reconciler is not registered; periodic reconcile disabled");
         return;
     }
 
-    spawn_reconcile_loop(ctx.clone(), RECONCILE_INTERVAL, &RECONCILER, true);
+    spawn_reconcile_loop(
+        ctx.clone(),
+        RECONCILE_INTERVAL,
+        reconciler,
+        if run_immediately {
+            Duration::ZERO
+        } else {
+            startup_delay.unwrap_or(RECONCILE_INTERVAL)
+        },
+    );
 
-    if RETRY_DRAINER.get().is_none() {
+    if retry_drainer.get().is_none() {
         warn!("site replication retry drainer is not registered; periodic retry drain disabled");
         return;
     }
-    spawn_reconcile_loop(ctx, RETRY_DRAIN_INTERVAL, &RETRY_DRAINER, false);
+    spawn_reconcile_loop(ctx, retry_drain_interval, retry_drainer, startup_delay.unwrap_or(retry_drain_interval));
 }
 
 fn spawn_reconcile_loop(
     ctx: CancellationToken,
     interval: Duration,
     hook: &'static OnceLock<ReconcileHook>,
-    run_immediately: bool,
+    initial_delay: Duration,
 ) {
     tokio::spawn(async move {
-        let first_tick = if run_immediately {
-            Instant::now()
-        } else {
-            Instant::now() + interval
-        };
+        let first_tick = Instant::now() + initial_delay;
         let mut ticker = tokio::time::interval_at(first_tick, interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -114,6 +185,45 @@ fn spawn_reconcile_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn large_cluster_nonfirst_survivor_keeps_recovery_workers() {
+        use crate::storage_api::cluster::{Endpoint, EndpointServerPools, Endpoints, PoolEndpoints};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static HOOK: OnceLock<ReconcileHook> = OnceLock::new();
+        fn record_recovery() -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async {
+                CALLS.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+        let _ = HOOK.set(record_recovery);
+        let endpoints = (0..256)
+            .map(|index| Endpoint::try_from(format!("http://unavailable-peer:9000/d{index}").as_str()).expect("remote endpoint"))
+            .collect::<Vec<_>>();
+        assert!(endpoints.iter().all(|endpoint| !endpoint.is_local));
+        let mut pools = EndpointServerPools::default();
+        pools.0.push(PoolEndpoints {
+            legacy: false,
+            set_count: 16,
+            drives_per_set: 16,
+            endpoints: Endpoints::from(endpoints),
+            cmd_line: String::new(),
+            platform: "test".to_owned(),
+        });
+        let before = CALLS.load(Ordering::SeqCst);
+        let cancel = CancellationToken::new();
+        spawn_site_replication_reconcile_task_for_endpoints_with_hooks(cancel.clone(), &pools, &HOOK, &HOOK);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(120)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            CALLS.load(Ordering::SeqCst) >= before + 2,
+            "both recovery loops must run without the first endpoint"
+        );
+        cancel.cancel();
+    }
 
     #[test]
     fn retry_drain_runs_faster_than_heavy_reconcile() {

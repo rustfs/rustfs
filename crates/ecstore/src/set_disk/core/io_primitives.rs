@@ -3356,6 +3356,13 @@ pub(in crate::set_disk) struct RenameTailCleanup {
     pub(in crate::set_disk) old_data_dir: Uuid,
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::set_disk) struct RenameTailCleanupSummary {
+    pub(in crate::set_disk) old_current_source_all_successful_checked: bool,
+    pub(in crate::set_disk) all_online_local_succeeded: bool,
+    pub(in crate::set_disk) all_slots_converged: bool,
+}
+
 pub(in crate::set_disk) struct RenameTailOutcome {
     pub(in crate::set_disk) convergence: RenameConvergence,
     pub(in crate::set_disk) cleanup: Vec<RenameTailCleanup>,
@@ -4798,7 +4805,7 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
     Guards: Send + 'static,
     Finalize: FnOnce() -> FinalizeFuture + Send,
     FinalizeFuture: Future<Output = ()> + Send,
-    Cleanup: FnOnce(Guards, (String, String), Vec<RenameTailCleanup>, bool, bool) -> CleanupFuture + Send,
+    Cleanup: FnOnce(Guards, (String, String), Vec<RenameTailCleanup>, RenameTailCleanupSummary) -> CleanupFuture + Send,
     CleanupFuture: Future<Output = ()> + Send,
     Cleanup: 'static,
     CleanupFuture: 'static,
@@ -4883,17 +4890,16 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
             );
             drop(guards);
         } else if rename_tail_cleanup_defer_enabled() {
+            let summary = RenameTailCleanupSummary {
+                old_current_source_all_successful_checked,
+                all_online_local_succeeded,
+                all_slots_converged: !needs_heal,
+            };
             let targets = tail_cleanup.len();
             let job = RenameTailCleanupJob {
                 enqueued_at: Instant::now(),
                 targets,
-                future: Box::pin(cleanup(
-                    guards,
-                    location,
-                    tail_cleanup,
-                    old_current_source_all_successful_checked,
-                    all_online_local_succeeded,
-                )),
+                future: Box::pin(cleanup(guards, location, tail_cleanup, summary)),
             };
             if let Err(job) = rename_tail_cleanup_queue().try_enqueue(job).await {
                 rustfs_io_metrics::record_put_object_stage_duration_from(
@@ -4913,19 +4919,17 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
                 );
             }
         } else {
+            let summary = RenameTailCleanupSummary {
+                old_current_source_all_successful_checked,
+                all_online_local_succeeded,
+                all_slots_converged: !needs_heal,
+            };
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP_SUBMIT,
                 cleanup_submit_started,
             );
             let cleanup_started = rustfs_io_metrics::put_stage_timer();
-            cleanup(
-                guards,
-                location,
-                tail_cleanup,
-                old_current_source_all_successful_checked,
-                all_online_local_succeeded,
-            )
-            .await;
+            cleanup(guards, location, tail_cleanup, summary).await;
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP,
                 cleanup_started,
@@ -5245,6 +5249,7 @@ impl SetDisks {
     ) -> bool {
         !multipart
             && !incarnation_bound
+            && !file_info.deleted
             && scanner_lease.is_none()
             && !rustfs_utils::http::metadata_compat::contains_key_str(
                 &file_info.metadata,
@@ -9896,7 +9901,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn rename_fanout_plan_batches_only_multi_slot_ordinary_peers() {
-        temp_env::async_with_vars([("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", Some("true"))], async {
+        temp_env::async_with_vars([("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", None::<&str>)], async {
             let mut disks = Vec::new();
             for endpoint in [
                 "http://127.0.0.1:19000/disk1",
@@ -9923,6 +9928,17 @@ mod tests {
             assert_eq!(plan.batch_slot_mask, 0b0111);
             assert_eq!(plan.batch_groups.len(), 1);
             assert_eq!(plan.batch_groups[0].slots, vec![0, 1, 2]);
+
+            let delete_markers = vec![
+                FileInfo {
+                    deleted: true,
+                    ..FileInfo::default()
+                };
+                disks.len()
+            ];
+            let marker_plan = SetDisks::plan_rename_fanout(&disks, &delete_markers, None, "src", "dst", "object");
+            assert_eq!(marker_plan.batch_slot_mask, 0);
+            assert!(marker_plan.batch_groups.is_empty(), "delete markers must use unary rename");
 
             let singleton_peers = [disks[0].clone(), None, None, disks[3].clone()];
             let unary = SetDisks::plan_rename_fanout(&singleton_peers, &file_infos, None, "src", "dst", "object");
@@ -14227,7 +14243,7 @@ mod tests {
             move || async move {
                 *finalize_captured.lock().expect("finalize recorder should not poison") = true;
             },
-            move |(), _, _, _, _| async move {
+            move |(), _, _, _| async move {
                 *cleanup_captured.lock().expect("cleanup recorder should not poison") = true;
             },
             |request| async move {

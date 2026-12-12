@@ -15,7 +15,7 @@
 use crate::disk::error::{Error, Result};
 use path_absolutize::Absolutize;
 use rustfs_utils::{is_local_host, is_socket_addr};
-use std::{fmt::Display, path::Path};
+use std::{borrow::Cow, fmt::Display, path::Path};
 use tracing::debug;
 use url::{ParseError, Url};
 
@@ -59,10 +59,16 @@ pub struct Endpoint {
 
 impl Display for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.display_name())
+    }
+}
+
+impl Endpoint {
+    pub(crate) fn display_name(&self) -> Cow<'_, str> {
         if self.url.scheme() == "file" {
-            write!(f, "{}", self.get_file_path())
+            Cow::Owned(self.get_file_path())
         } else {
-            write!(f, "{}", self.url)
+            Cow::Borrowed(self.url.as_str())
         }
     }
 }

@@ -451,9 +451,9 @@ async fn expired_retention_replication_stops_automatic_redrive_after_restart() -
     }
     assert_eq!(count(expired_multipart, FakeTargetOperation::UploadPart), 0);
 
+    // Keep the bucket name fixed to exercise an endpoint-only change under the same ARN.
     let replacement = FakeS3Target::start().await?;
-    let replacement_bucket = "accepts-expired-retention";
-    replacement.create_bucket_with_object_lock(replacement_bucket);
+    replacement.create_bucket_with_object_lock(target_bucket);
     let response = send_set_replication_target_update_request(
         &source,
         bucket,
@@ -462,7 +462,7 @@ async fn expired_retention_replication_stops_automatic_redrive_after_restart() -
             "arn": arn,
             "endpoint": replacement.address(),
             "credentials": { "accessKey": FAKE_ACCESS_KEY, "secretKey": FAKE_SECRET_KEY },
-            "targetbucket": replacement_bucket,
+            "targetbucket": target_bucket,
             "secure": false,
             "type": "replication"
         }),
@@ -471,7 +471,7 @@ async fn expired_retention_replication_stops_automatic_redrive_after_restart() -
     assert_eq!(response.status(), http::StatusCode::OK);
     assert_eq!(response.json::<String>().await?, arn);
     for (key, op) in writes {
-        wait_for_replication_status_and_single_version(&client, bucket, &replacement, replacement_bucket, key).await?;
+        wait_for_replication_status_and_single_version(&client, bucket, &replacement, target_bucket, key).await?;
         assert_eq!(replacement.count_requests(op, key), 1, "{key}");
         assert_eq!(count(key, op), 2, "{key}");
     }

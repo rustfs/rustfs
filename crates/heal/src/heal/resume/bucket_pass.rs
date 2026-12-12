@@ -58,7 +58,11 @@ impl ResumeManager {
             .ok_or(Error::ReplacementNamespaceChanged)
     }
 
-    pub(crate) async fn prepare_replacement_bucket_pass(&self, storage: &dyn HealStorageAPI) -> Result<Vec<String>> {
+    pub(crate) async fn prepare_replacement_bucket_pass(
+        &self,
+        storage: &dyn HealStorageAPI,
+        checkpoint: Option<&CheckpointManager>,
+    ) -> Result<Vec<String>> {
         let previous = self.get_state().await;
         let current = namespace_snapshot(storage, &previous).await?;
         // Recorded identities that are gone or replaced. Only a durable deletion
@@ -105,18 +109,27 @@ impl ResumeManager {
                 }
             }
         }
-        if self.get_state().await.replacement_bucket_pass_reset_pending {
-            let checkpoint = if CheckpointManager::has_checkpoint(&self.disk, &previous.task_id).await {
-                CheckpointManager::load_from_disk(self.disk.clone(), &previous.task_id).await?
+        let (buckets, reset_pending) = {
+            let state = self.state.read().await;
+            (state.replacement_bucket_pass_buckets(), state.replacement_bucket_pass_reset_pending)
+        };
+        if reset_pending {
+            let loaded;
+            let checkpoint = if let Some(checkpoint) = checkpoint {
+                checkpoint
             } else {
-                CheckpointManager::new(self.disk.clone(), previous.task_id.clone()).await?
+                loaded = match CheckpointManager::load_resumable(&self.disk, &previous.task_id).await? {
+                    Some(checkpoint) => checkpoint,
+                    None => CheckpointManager::new(self.disk.clone(), previous.task_id.clone()).await?,
+                };
+                &loaded
             };
-            // Unlike the throttled retry writer this is durable before clearing the intent.
-            checkpoint.reset_after_delete_recovery().await?;
+            // Persist the rewind before clearing the intent.
+            checkpoint.reset_for_full_rescan().await?;
             self.state.write().await.replacement_bucket_pass_reset_pending = false;
             self.save_state_strict().await?;
         }
-        Ok(self.get_state().await.replacement_bucket_pass_buckets())
+        Ok(buckets)
     }
 
     /// Bind a fresh pass to `current`, publishing the checkpoint rewind first.
@@ -222,7 +235,7 @@ mod tests {
         legacy_checkpoint.complete_page(0, 99).await.expect("persist legacy cursor");
         assert_eq!(
             manager
-                .prepare_replacement_bucket_pass(&storage)
+                .prepare_replacement_bucket_pass(&storage, None)
                 .await
                 .expect("admit original pass"),
             [bucket]
@@ -285,7 +298,7 @@ mod tests {
             .expect("simulate missing retirement evidence");
         assert!(
             matches!(
-                resumed.prepare_replacement_bucket_pass(&storage).await,
+                resumed.prepare_replacement_bucket_pass(&storage, None).await,
                 Err(Error::ReplacementNamespaceChanged)
             ),
             "physical absence alone cannot retire an admitted identity"
@@ -294,7 +307,7 @@ mod tests {
             .await
             .expect("inject unreadable proof");
         assert!(
-            matches!(resumed.prepare_replacement_bucket_pass(&storage).await, Err(Error::Storage(_))),
+            matches!(resumed.prepare_replacement_bucket_pass(&storage, None).await, Err(Error::Storage(_))),
             "a corrupt proof cannot be treated as an absent bucket"
         );
         assert_eq!(resumed.get_state().await.resume_cursor.as_deref(), Some("old-generation-cursor"));
@@ -303,7 +316,7 @@ mod tests {
             .expect("restore proof");
         assert!(
             resumed
-                .prepare_replacement_bucket_pass(&storage)
+                .prepare_replacement_bucket_pass(&storage, None)
                 .await
                 .expect("retirement proves deleted plan item")
                 .is_empty()
@@ -319,7 +332,7 @@ mod tests {
             .expect("restart after retirement");
         assert!(
             returned
-                .prepare_replacement_bucket_pass(&storage)
+                .prepare_replacement_bucket_pass(&storage, None)
                 .await
                 .expect("retired stale volume is not a new bucket")
                 .is_empty()
@@ -344,7 +357,7 @@ mod tests {
         .expect("new generation payload");
         assert_eq!(
             resumed
-                .prepare_replacement_bucket_pass(&storage)
+                .prepare_replacement_bucket_pass(&storage, None)
                 .await
                 .expect("new generation gets independent pass"),
             [bucket]
@@ -434,10 +447,15 @@ mod tests {
         let interrupted = ResumeManager::load_replacement_intent(disk.clone(), &task_id)
             .await
             .expect("restart interrupted pass");
-        interrupted
-            .prepare_replacement_bucket_pass(&storage)
+        let active_checkpoint = CheckpointManager::load_from_disk(disk.clone(), &task_id)
             .await
-            .expect("finish interrupted checkpoint rewind");
+            .expect("load the checkpoint at the start of resumed work");
+        interrupted
+            .prepare_replacement_bucket_pass(&storage, Some(&active_checkpoint))
+            .await
+            .expect("finish interrupted checkpoint rewind on the active handle");
+        assert_eq!(active_checkpoint.resume_position().await, (0, 0));
+        assert!(!active_checkpoint.is_object_settled("stale-before-reset").await);
         let repaired_checkpoint = CheckpointManager::load_from_disk(disk.clone(), &task_id)
             .await
             .expect("repaired checkpoint")
@@ -484,7 +502,7 @@ mod tests {
         .expect("persist generation");
         assert_eq!(
             manager
-                .prepare_replacement_bucket_pass(&storage)
+                .prepare_replacement_bucket_pass(&storage, None)
                 .await
                 .expect("admit the recorded pass"),
             [recorded]
@@ -515,7 +533,7 @@ mod tests {
             .expect("a bucket created mid-pass does not fail verification");
         assert_eq!(
             manager
-                .prepare_replacement_bucket_pass(&storage)
+                .prepare_replacement_bucket_pass(&storage, None)
                 .await
                 .expect("additions extend the pass"),
             [recorded, created],
@@ -551,7 +569,7 @@ mod tests {
             .expect("restart the pass");
         assert_eq!(
             restarted
-                .prepare_replacement_bucket_pass(&storage)
+                .prepare_replacement_bucket_pass(&storage, None)
                 .await
                 .expect("an unchanged namespace keeps the pass"),
             [recorded, created]

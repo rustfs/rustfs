@@ -88,6 +88,7 @@ struct DstHealStorage {
     healed_objects: Mutex<Vec<(String, u64)>>,
     runtime: HealRuntime,
     dangling_grace_deadline: Mutex<Option<u64>>,
+    replacement_resume_pause: Option<Notify>,
     replacement_resume_calls: Mutex<Vec<u64>>,
 }
 
@@ -98,6 +99,7 @@ impl DstHealStorage {
             healed_objects: Mutex::new(Vec::new()),
             runtime,
             dangling_grace_deadline: Mutex::new(None),
+            replacement_resume_pause: None,
             replacement_resume_calls: Mutex::new(Vec::new()),
         }
     }
@@ -240,6 +242,9 @@ impl HealStorageAPI for DstHealStorage {
     ) -> Result<ReplacementResumeDisk> {
         let now_secs = self.runtime.now_unix_secs();
         self.replacement_resume_calls.lock().expect("calls lock").push(now_secs);
+        if let Some(pause) = &self.replacement_resume_pause {
+            pause.notified().await;
+        }
         let deadline = *self.dangling_grace_deadline.lock().expect("grace lock");
         if let Some(retry_not_before) = deadline
             && now_secs < retry_not_before
@@ -729,6 +734,67 @@ async fn virtual_clock_ntp_jumps_preserve_monotonic_timeout_safety() {
         "30s virtual timeout test must finish without wall-clock sleep (took {:?})",
         wall_start.elapsed()
     );
+}
+
+#[tokio::test]
+async fn automatic_replacement_crosses_inherited_deadline_by_default_but_honors_explicit_controls() {
+    let explicit_timeout = Duration::from_secs(7);
+    for timeout in [None, Some(explicit_timeout)] {
+        let clock = SimClock::with_epoch_ms(BASE_EPOCH_MS);
+        let runtime = node_runtime(&clock, "replacement", 2026);
+        let mut storage = DstHealStorage::new(runtime.clone());
+        storage.replacement_resume_pause = Some(Notify::new());
+        let storage = Arc::new(storage);
+        let config = dst_heal_config(1, 8);
+        let inherited_timeout = config.task_timeout;
+        let manager = Arc::new(HealManager::new_for_dst(storage.clone(), Some(config), None, runtime.clone()));
+        manager.start().await.expect("manager start");
+
+        let mut request = HealRequest::new_with_runtime(
+            HealType::ErasureSet {
+                buckets: vec!["bucket-a".to_owned()],
+                set_disk_id: "pool_0_set_0".to_owned(),
+            },
+            HealOptions {
+                pool_index: Some(0),
+                set_index: Some(0),
+                timeout,
+                ..HealOptions::default()
+            },
+            HealPriority::Normal,
+            &runtime,
+        );
+        request.source = HealRequestSource::AutoHeal;
+        request.heal_endpoints = vec!["http://dst-node0/disk0".to_owned()];
+        let receipt = manager
+            .submit_heal_request_with_receipt(request)
+            .await
+            .expect("admit automatic replacement");
+        assert_eq!(receipt.result, HealAdmissionResult::Accepted);
+        settle_tasks().await;
+        assert_eq!(
+            storage.replacement_resume_calls().len(),
+            1,
+            "replacement reached the paused survivor read"
+        );
+
+        let status = || manager.get_task_status(&receipt.task_id);
+        let second = Duration::from_secs(1);
+        let deadline = timeout.unwrap_or(inherited_timeout);
+        advance_virtual(&clock, deadline.saturating_sub(second), deadline).await;
+        assert_eq!(status().await.expect("status before deadline"), HealTaskStatus::Running);
+        advance_virtual(&clock, second * 2, second).await;
+        if timeout.is_some() {
+            assert_eq!(status().await.expect("status after explicit deadline"), HealTaskStatus::Timeout);
+        } else {
+            assert_eq!(status().await.expect("status after old inherited deadline"), HealTaskStatus::Running);
+            manager.cancel_task(&receipt.task_id).await.expect("cancel replacement");
+            settle_tasks().await;
+            assert_eq!(status().await.expect("status after cancellation"), HealTaskStatus::Cancelled);
+        }
+        assert_eq!(storage.replacement_resume_calls().len(), 1, "same attempt throughout");
+        manager.stop().await.expect("manager stop");
+    }
 }
 
 #[tokio::test]

@@ -49,6 +49,11 @@ impl HealManager {
         if duration < Duration::from_secs(10) {
             duration = Duration::from_secs(10);
         }
+        let total_drives = storage.total_cluster_drives();
+        let large_cluster = total_drives >= 256;
+        if large_cluster {
+            duration = duration.max(Duration::from_secs(60));
+        }
         info!(
             target: "rustfs::heal::manager",
             event = EVENT_HEAL_AUTO_SCAN_STATE,
@@ -60,6 +65,17 @@ impl HealManager {
         );
 
         self.workers.spawn_fixed(1, move |_parent| async move {
+            if large_cluster {
+                // Defer and stagger the first large-cluster auto-scan pass so
+                // hundreds of nodes do not flood remote disks with replacement-intent
+                // RPCs simultaneously during cold boot.
+                let jitter_ms = (uuid::Uuid::new_v4().as_u128() as u64) % (duration.as_millis() as u64);
+                let initial_delay = Duration::from_secs(30) + Duration::from_millis(jitter_ms);
+                tokio::select! {
+                    _ = cancel_token.cancelled() => return,
+                    _ = runtime.sleep(initial_delay) => {}
+                }
+            }
             let mut interval = runtime.interval(duration);
 
             loop {

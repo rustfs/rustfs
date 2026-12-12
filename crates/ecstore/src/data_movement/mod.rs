@@ -533,22 +533,35 @@ pub(crate) fn data_movement_target_precondition() -> HTTPPreconditions {
     }
 }
 
-pub(crate) fn is_owned_data_movement_target(target: &ObjectInfo) -> bool {
+fn is_owned_data_movement_metadata(user_defined: &HashMap<String, String>, user_tags: &str) -> bool {
     let rustfs_marker = rustfs_utils::http::internal_key_rustfs(SUFFIX_DATA_MOVED);
     let minio_marker = format!("{}{SUFFIX_DATA_MOVED}", rustfs_utils::http::MINIO_INTERNAL_PREFIX);
-    if rustfs_utils::http::get_consistent_str(&target.user_defined, SUFFIX_DATA_MOVED) != Some("true")
-        || target.user_defined.get(&rustfs_marker).map(String::as_str) != Some("true")
-        || target.user_defined.get(&minio_marker).map(String::as_str) != Some("true")
+    if rustfs_utils::http::get_consistent_str(user_defined, SUFFIX_DATA_MOVED) != Some("true")
+        || user_defined.get(&rustfs_marker).map(String::as_str) != Some("true")
+        || user_defined.get(&minio_marker).map(String::as_str) != Some("true")
     {
         return false;
     }
 
-    let tags_proof = format!("v1:{}", target.user_tags);
+    let tags_proof = format!("v1:{user_tags}");
     let rustfs_tags_proof = rustfs_utils::http::internal_key_rustfs(SUFFIX_DATA_MOVED_TAGS);
     let minio_tags_proof = format!("{}{SUFFIX_DATA_MOVED_TAGS}", rustfs_utils::http::MINIO_INTERNAL_PREFIX);
-    rustfs_utils::http::get_consistent_str(&target.user_defined, SUFFIX_DATA_MOVED_TAGS) == Some(tags_proof.as_str())
-        && target.user_defined.get(&rustfs_tags_proof).map(String::as_str) == Some(tags_proof.as_str())
-        && target.user_defined.get(&minio_tags_proof).map(String::as_str) == Some(tags_proof.as_str())
+    rustfs_utils::http::get_consistent_str(user_defined, SUFFIX_DATA_MOVED_TAGS) == Some(tags_proof.as_str())
+        && user_defined.get(&rustfs_tags_proof).map(String::as_str) == Some(tags_proof.as_str())
+        && user_defined.get(&minio_tags_proof).map(String::as_str) == Some(tags_proof.as_str())
+}
+
+pub(crate) fn is_owned_data_movement_target(target: &ObjectInfo) -> bool {
+    is_owned_data_movement_metadata(&target.user_defined, target.user_tags.as_str())
+}
+
+pub(crate) fn is_owned_data_movement_file_info(file_info: &rustfs_filemeta::FileInfo) -> bool {
+    let user_tags = file_info
+        .metadata
+        .get(AMZ_OBJECT_TAGGING)
+        .map(String::as_str)
+        .unwrap_or_default();
+    is_owned_data_movement_metadata(&file_info.metadata, user_tags)
 }
 
 pub(crate) fn can_replace_stale_data_movement_target(target: &ObjectInfo, opts: &ObjectOptions) -> bool {
@@ -1333,12 +1346,30 @@ pub(crate) fn is_equivalent_data_movement_metadata(
     {
         return false;
     }
-    let source_logical_rev_marker = data_movement_logical_body_revision_marker_presence(source);
-    let target_logical_rev_marker = data_movement_logical_body_revision_marker_presence(target);
-    if !is_compatible_data_movement_marker_presence(source_logical_rev_marker, target_logical_rev_marker) {
+    let Some(source_has_logical_rev_marker) = data_movement_logical_body_revision_marker_presence(source) else {
+        return false;
+    };
+    let Some(target_has_logical_rev_marker) = data_movement_logical_body_revision_marker_presence(target) else {
+        return false;
+    };
+    // An interrupted/deferred rebalance can leave the original unmoved client
+    // copy on the target pool (no logical-body-revision marker because its own
+    // `data_dir` IS the logical body revision) alongside the moved copy on the
+    // source pool (which carries `data-moved` + `logical-body-revision-v1`).
+    // Allow reverse-direction reconciliation only when the target is an unmoved
+    // copy whose `logical_body_revision()` (`data_dir`) matches the source's
+    // stamped revision identically; a migrated copy that dropped the marker
+    // still fails closed.
+    let logical_rev_matches_preexisting_origin = source_has_logical_rev_marker
+        && !target_has_logical_rev_marker
+        && !is_owned_data_movement_target(target)
+        && is_owned_data_movement_target(source);
+    if !logical_rev_matches_preexisting_origin
+        && !is_compatible_data_movement_marker_presence(Some(source_has_logical_rev_marker), Some(target_has_logical_rev_marker))
+    {
         return false;
     }
-    if (source_logical_rev_marker == Some(true) || target_logical_rev_marker == Some(true))
+    if (source_has_logical_rev_marker || target_has_logical_rev_marker)
         && source.logical_body_revision() != target.logical_body_revision()
     {
         return false;
@@ -1349,7 +1380,7 @@ pub(crate) fn is_equivalent_data_movement_metadata(
         && target.data_dir.is_some_and(|dir| !dir.is_nil())
         && (source.shard_integrity_write_mode() == crate::object_api::ShardIntegrityWriteMode::Protected
             || target.shard_integrity_write_mode() == crate::object_api::ShardIntegrityWriteMode::Protected)
-        && is_owned_data_movement_target(target);
+        && (is_owned_data_movement_target(target) || is_owned_data_movement_target(source));
     if independent_shard_proofs && !(has_valid_migrated_shard_proofs(source) && has_valid_migrated_shard_proofs(target)) {
         return false;
     }
@@ -2020,7 +2051,7 @@ pub(crate) async fn reconcile_existing_decommission_copy(
         return Err(Error::ErasureWriteQuorum);
     }
     store
-        .reconcile_decommission_capacity_for_preexisting_target(owner, target_pool_idx, &target)
+        .reconcile_decommission_capacity_for_preexisting_target(owner, target_pool_idx, source, &target)
         .await?;
     Ok(Some(target))
 }
@@ -2151,8 +2182,16 @@ async fn should_treat_data_movement_overwrite_as_complete(
         let expected_data_bytes = capacity
             .expected_data_bytes
             .ok_or_else(|| Error::other("equivalent data-movement target cannot reconcile unknown committed data size"))?;
+        let preexisting_or_superseded = copy == DataMovementCopy::Superseded
+            || is_owned_data_movement_target(&target)
+            || is_owned_data_movement_target(object_info);
         store
-            .reconcile_decommission_capacity_after_equivalent_target(owner, target_pool_idx, expected_data_bytes)
+            .reconcile_decommission_capacity_after_overwrite_resume(
+                owner,
+                target_pool_idx,
+                expected_data_bytes,
+                preexisting_or_superseded,
+            )
             .await?;
     }
     Ok(Some(copy))
@@ -5747,6 +5786,42 @@ mod tests {
         assert!(is_equivalent_data_movement_object(&hop1, &hop2));
         assert!(is_equivalent_data_movement_object(&source, &hop2));
 
+        // Reverse-direction reconciliation: when an interrupted/deferred rebalance
+        // leaves both the original unmoved client copy (data_dir = d1, no marker)
+        // on pool 0 and the moved copy (data_dir = d2, data-moved = true,
+        // logical-body-revision-v1 = d1) on pool 1, decommissioning pool 1 back to
+        // pool 0 must recognize the preexisting original copy as equivalent.
+        let mut owned_hop1_meta = data_movement_user_defined(&source);
+        rustfs_utils::http::insert_str(&mut owned_hop1_meta, SUFFIX_DATA_MOVED, "true".to_string());
+        rustfs_utils::http::insert_str(&mut owned_hop1_meta, SUFFIX_DATA_MOVED_TAGS, "v1:".to_string());
+        let owned_hop1 = ObjectInfo {
+            data_dir: Some(d2),
+            user_defined: Arc::new(owned_hop1_meta),
+            ..source.clone()
+        };
+        assert!(is_equivalent_data_movement_object(&owned_hop1, &source));
+
+        // A migrated target that dropped the logical-body-revision marker must
+        // still fail closed even if its data_dir collides with the original id.
+        let mut migrated_dropped_marker_meta = HashMap::new();
+        rustfs_utils::http::insert_str(&mut migrated_dropped_marker_meta, SUFFIX_DATA_MOVED, "true".to_string());
+        rustfs_utils::http::insert_str(&mut migrated_dropped_marker_meta, SUFFIX_DATA_MOVED_TAGS, "v1:".to_string());
+        let migrated_dropped_marker = ObjectInfo {
+            data_dir: Some(d1),
+            user_defined: Arc::new(migrated_dropped_marker_meta),
+            ..source.clone()
+        };
+        assert!(!is_equivalent_data_movement_object(&owned_hop1, &migrated_dropped_marker));
+
+        // An unmoved target whose data_dir does not match the moved source's
+        // logical body revision must fail closed.
+        let different_origin = ObjectInfo {
+            data_dir: Some(d3),
+            user_defined: Arc::new(HashMap::new()),
+            ..source.clone()
+        };
+        assert!(!is_equivalent_data_movement_object(&owned_hop1, &different_origin));
+
         // Dropping the marker after the object has already been migrated must fail equivalence.
         let dropped_marker = ObjectInfo {
             data_dir: Some(d3),
@@ -5754,6 +5829,7 @@ mod tests {
             ..hop1.clone()
         };
         assert!(!is_equivalent_data_movement_object(&hop1, &dropped_marker));
+        assert!(!is_equivalent_data_movement_object(&hop1, &source));
 
         // Mismatched or malformed logical body revision markers must fail equivalence.
         let mut wrong_meta = data_movement_user_defined(&source);

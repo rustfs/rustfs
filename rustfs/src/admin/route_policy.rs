@@ -710,6 +710,7 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(HttpMethod::Put, "/rustfs/admin/v3/module-switches", CONFIG_UPDATE, RouteRiskLevel::High),
+    admin(HttpMethod::Put, "/rustfs/admin/v3/storage-units", CONFIG_UPDATE, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v3/version-check", SERVER_INFO, RouteRiskLevel::Sensitive),
     admin(
         HttpMethod::Get,
@@ -1975,6 +1976,11 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     ),
     deferred(HttpMethod::Get, "/rustfs/admin/v3/account/mfa", DeferredRoutePolicyReason::CredentialOnly),
     deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v3/storage-units",
+        DeferredRoutePolicyReason::CredentialOnly,
+    ),
+    deferred(
         HttpMethod::Post,
         "/rustfs/admin/v3/account/mfa/enroll",
         DeferredRoutePolicyReason::ContextualAuthorization,
@@ -2673,6 +2679,16 @@ mod tests {
     fn route_policy_requires_config_update_for_scanner_usage_reset() {
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/scanner/usage-state/reset", CONFIG_UPDATE);
         assert_not_action(HttpMethod::Post, "/rustfs/admin/v3/scanner/usage-state/reset", SERVER_INFO);
+    }
+
+    #[test]
+    fn storage_units_read_is_credential_only_and_write_requires_config_update() {
+        assert_deferred(
+            HttpMethod::Get,
+            "/rustfs/admin/v3/storage-units",
+            DeferredRoutePolicyReason::CredentialOnly,
+        );
+        assert_action(HttpMethod::Put, "/rustfs/admin/v3/storage-units", CONFIG_UPDATE);
     }
 
     #[test]

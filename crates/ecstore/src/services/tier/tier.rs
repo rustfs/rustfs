@@ -655,6 +655,13 @@ impl TierMutationRecoverySnapshot {
     fn is_quiescent(&self) -> bool {
         self.allowance.mutation_ids.is_empty() && self.intents.iter().all(RecoveredTierMutationIntent::is_peer_only_terminal)
     }
+
+    /// True when neither prefix contains any intent record and no mutation blocks
+    /// are active, so reconciliation/recovery steps are guaranteed no-ops.
+    /// A final intent rescan is still required to detect another coordinator's prepare.
+    fn is_empty_without_recovery_work(&self) -> bool {
+        self.coordinator_intents.is_empty() && self.intents.is_empty() && self.allowance.mutation_ids.is_empty()
+    }
 }
 
 struct PreparedTierDriver {
@@ -5201,10 +5208,12 @@ impl TierConfigMgr {
                     continue;
                 }
 
-                Self::reconcile_terminal_dual_prefix_mutation_intents(api.clone(), &mut snapshot).await?;
-                Self::recover_prepared_coordinator_mutation_intents(api.clone(), &mut snapshot.coordinator_intents).await?;
-                if config_lock.is_some() {
-                    Self::recover_expired_peer_only_prepares(api.clone(), &snapshot).await?;
+                if config_lock.is_some() || !snapshot.is_empty_without_recovery_work() {
+                    Self::reconcile_terminal_dual_prefix_mutation_intents(api.clone(), &mut snapshot).await?;
+                    Self::recover_prepared_coordinator_mutation_intents(api.clone(), &mut snapshot.coordinator_intents).await?;
+                    if config_lock.is_some() {
+                        Self::recover_expired_peer_only_prepares(api.clone(), &snapshot).await?;
+                    }
                 }
 
                 snapshot = Self::load_and_reconcile_mutation_recovery_snapshot(handle, api.clone(), true).await?;

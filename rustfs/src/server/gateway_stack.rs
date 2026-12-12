@@ -79,8 +79,6 @@ use rustfs_gateway_adapter::{
     RootSource, establish_keystone_identity, host_request_id, keystone_header_token_claim, rustfs_host_resolver,
 };
 use rustfs_iam::error::Error as IamError;
-use rustfs_iam::store::object::ObjectStore;
-use rustfs_iam::sys::IamSys;
 use rustfs_policy::auth::UserIdentity;
 use rustfs_trusted_proxies::ClientInfo;
 use std::future::Future;
@@ -905,25 +903,25 @@ pub(super) struct ServerIam {
 }
 
 impl ServerIam {
-    fn ready(&self) -> Option<Arc<IamSys<ObjectStore>>> {
+    fn ready_context(&self) -> Option<Arc<crate::runtime_sources::AppContext>> {
         self.server_ctx
-            .app_context()
+            .installed_app_context()
             .filter(|context| context.iam().is_ready())
-            .map(|context| context.iam().handle())
     }
 }
 
 impl IamKeyLookup for ServerIam {
     fn is_ready(&self) -> bool {
-        self.ready().is_some()
+        self.ready_context().is_some()
     }
 
     fn check_key<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<(Option<UserIdentity>, bool), IamError>> {
         Box::pin(async move {
-            let Some(iam) = self.ready() else {
+            let Some(context) = self.ready_context() else {
                 return Err(IamError::IamSysNotInitialized);
             };
-            iam.check_key(access_key).await
+            let iam = context.iam().handle();
+            rustfs_iam::sys::with_scoped_root_credentials(context.action_credentials().get(), iam.check_key(access_key)).await
         })
     }
 }

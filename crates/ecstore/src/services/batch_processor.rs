@@ -496,7 +496,9 @@ impl GlobalBatchProcessors {
         Self {
             read_processor: AsyncBatchProcessor::new_with_operation(16, BATCH_PROCESSOR_OPERATION_READ),
             write_processor: AsyncBatchProcessor::new_with_operation(8, BATCH_PROCESSOR_OPERATION_WRITE),
-            metadata_processor: AsyncBatchProcessor::new_with_operation(12, BATCH_PROCESSOR_OPERATION_METADATA),
+            // Allow 64 concurrent lightweight disk_info probes so wide 256-set / 4,096-drive
+            // listings and scans do not serialize behind a 12-permit process-wide bottleneck.
+            metadata_processor: AsyncBatchProcessor::new_with_operation(64, BATCH_PROCESSOR_OPERATION_METADATA),
         }
     }
 
