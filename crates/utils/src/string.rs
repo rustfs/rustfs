@@ -593,18 +593,26 @@ pub fn parse_ellipses_range(pattern: &str) -> Result<Vec<String>> {
         return Err(Error::other("Invalid argument:range is too large"));
     }
 
+    // Zero-pad to the width of the end bound only when the start bound is
+    // written with a leading zero (`{01...16}`, `{0a...0f}`). Hexadecimal
+    // ranges follow the same rule as decimal ones, so `{f...1a}` expands to
+    // `f`, `10`, ..., `1a` just as `{8...12}` expands to `8`, ..., `12`.
+    let width = if ellipses_range[0].starts_with('0') && ellipses_range[0].len() > 1 {
+        ellipses_range[1].len()
+    } else {
+        0
+    };
+
     let mut ret: Vec<String> = Vec::with_capacity(range_size);
     for i in start..=end {
         if is_hex_range {
             if is_upper_hex_range {
-                ret.push(format!("{i:0width$X}", width = ellipses_range[1].len()));
+                ret.push(format!("{i:0width$X}"));
             } else {
-                ret.push(format!("{i:0width$x}", width = ellipses_range[1].len()));
+                ret.push(format!("{i:0width$x}"));
             }
-        } else if ellipses_range[0].starts_with('0') && ellipses_range[0].len() > 1 {
-            ret.push(format!("{:0width$}", i, width = ellipses_range[1].len()));
         } else {
-            ret.push(format!("{i}"));
+            ret.push(format!("{i:0width$}"));
         }
     }
 
@@ -1089,6 +1097,44 @@ mod tests {
                 pattern: "{0A...0F}",
                 success: true,
                 want: vec![vec!["0A"], vec!["0B"], vec!["0C"], vec!["0D"], vec!["0E"], vec!["0F"]],
+            },
+            TestCase {
+                num: 24,
+                pattern: "{f...1a}",
+                success: true,
+                want: vec![
+                    vec!["f"],
+                    vec!["10"],
+                    vec!["11"],
+                    vec!["12"],
+                    vec!["13"],
+                    vec!["14"],
+                    vec!["15"],
+                    vec!["16"],
+                    vec!["17"],
+                    vec!["18"],
+                    vec!["19"],
+                    vec!["1a"],
+                ],
+            },
+            TestCase {
+                num: 25,
+                pattern: "{F...1A}",
+                success: true,
+                want: vec![
+                    vec!["F"],
+                    vec!["10"],
+                    vec!["11"],
+                    vec!["12"],
+                    vec!["13"],
+                    vec!["14"],
+                    vec!["15"],
+                    vec!["16"],
+                    vec!["17"],
+                    vec!["18"],
+                    vec!["19"],
+                    vec!["1A"],
+                ],
             },
         ];
 
