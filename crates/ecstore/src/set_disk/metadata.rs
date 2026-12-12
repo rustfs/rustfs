@@ -41,11 +41,11 @@ pub(super) struct MetadataQuorum {
 }
 
 impl MetadataQuorum {
-    pub(super) fn require_read_quorum(&self, read_quorum: usize) -> disk::error::Result<()> {
+    pub(super) fn require_quorum(&self, required: usize, quorum_error: DiskError) -> disk::error::Result<()> {
         // The initial vote established successful replies as the winner.
-        // Applying the layout's stricter threshold needs only their count.
-        if self.successful_replies < read_quorum {
-            return Err(DiskError::ErasureReadQuorum);
+        // Applying the operation's threshold needs only their count.
+        if self.successful_replies < required {
+            return Err(quorum_error);
         }
         Ok(())
     }
@@ -3310,13 +3310,51 @@ mod tests {
             panic!("five live votes should select the zero-parity layout");
         };
         assert_eq!((quorum.read_quorum, quorum.write_quorum), (8, 8));
-        assert_eq!(quorum.require_read_quorum(8), Err(DiskError::ErasureReadQuorum));
+        assert_eq!(quorum.require_quorum(8, DiskError::ErasureReadQuorum), Err(DiskError::ErasureReadQuorum));
 
         errs.fill(None);
         let Ok(quorum) = SetDisks::evaluate_object_quorum(&parts, &errs, 2) else {
             panic!("eight live votes should select the zero-parity layout");
         };
-        assert_eq!(quorum.require_read_quorum(8), Ok(()));
+        assert_eq!(quorum.require_quorum(8, DiskError::ErasureReadQuorum), Ok(()));
+    }
+
+    #[test]
+    fn metadata_reply_count_preserves_majority_write_quorum() {
+        let parts: Vec<_> = (1..=8)
+            .map(|index| {
+                let mut info = FileInfo::new("bucket/object", 4, 4);
+                info.size = 1024;
+                info.erasure.index = index;
+                info
+            })
+            .collect();
+        // A half-set tie can read, but writes need one additional reply.
+        let mut errs = [
+            None,
+            None,
+            None,
+            None,
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+        ];
+        let Ok(quorum) = SetDisks::evaluate_object_quorum(&parts, &errs, 4) else {
+            panic!("four live votes should select the EC 4+4 layout");
+        };
+        assert_eq!((quorum.read_quorum, quorum.write_quorum), (4, 5));
+        assert_eq!(quorum.require_quorum(4, DiskError::ErasureReadQuorum), Ok(()));
+        assert_eq!(
+            quorum.require_quorum(5, DiskError::ErasureWriteQuorum),
+            Err(DiskError::ErasureWriteQuorum)
+        );
+
+        errs[4] = None;
+        let Ok(quorum) = SetDisks::evaluate_object_quorum(&parts, &errs, 4) else {
+            panic!("five live votes should select the EC 4+4 layout");
+        };
+        assert_eq!(quorum.require_quorum(5, DiskError::ErasureWriteQuorum), Ok(()));
     }
 
     /// Too few healthy replies remains a genuine quorum condition where a

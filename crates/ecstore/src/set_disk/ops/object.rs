@@ -58,8 +58,8 @@ use super::super::{
     issue3031_diag_enabled, join_all, known_put_object_storage_size, part_checksum_algorithm, path_join_buf, put_restore_opts,
     record_compression_total_memory, record_get_codec_streaming_gate_decision, record_get_direct_memory_decision,
     record_get_object_pipeline_failure, record_get_object_pipeline_failure_for_path, record_get_object_reader_path_observation,
-    record_get_stage_duration_if_enabled, record_lock_acquire, redelivers_replica_delete_marker_create, reduce_read_quorum_errs,
-    reduce_write_quorum_errs, release_materialized_read_lock, replication_write_may_pass_worm_gate_with_inbound_metadata,
+    record_get_stage_duration_if_enabled, record_lock_acquire, redelivers_replica_delete_marker_create, reduce_write_quorum_errs,
+    release_materialized_read_lock, replication_write_may_pass_worm_gate_with_inbound_metadata,
     republishes_data_movement_delete_marker, require_restore_operation_id, resolve_delete_version_state,
     resolve_tiered_decommission_write_quorum_result, resolve_write_layout, restore_commit_operation_id_from_metadata,
     restore_operation_id_from_metadata, send_event, set_disk_delete_creates_delete_marker,
@@ -11776,10 +11776,11 @@ impl SetDisks {
                 }
                 if !errs.is_empty()
                     && errs.iter().all(Option::is_none)
-                    && let Ok((read_quorum, write_quorum)) =
-                        Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count)
-                    && let (Ok(read_quorum), Ok(write_quorum)) = (usize::try_from(read_quorum), usize::try_from(write_quorum))
-                    && reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, read_quorum).is_none()
+                    && let Ok(quorum) = Self::evaluate_object_quorum(&parts_metadata, &errs, self.default_parity_count)
+                        .map_err(|failure| failure.into_logged_error(&parts_metadata, &errs))
+                    && let (Ok(read_quorum), Ok(write_quorum)) =
+                        (usize::try_from(quorum.read_quorum), usize::try_from(quorum.write_quorum))
+                    && quorum.require_quorum(read_quorum, DiskError::ErasureReadQuorum).is_ok()
                     && let Ok((_, mut fi)) =
                         Self::select_fileinfo_for_read(bucket, &disks, &parts_metadata, &errs, "", read_quorum, write_quorum)
                 {
