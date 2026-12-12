@@ -3383,7 +3383,7 @@ impl SetDisks {
             .await?;
         if let Some(completed) = completed {
             return self
-                .acknowledge_completed_multipart(&disks, bucket, object, upload_id, completed, opts)
+                .acknowledge_completed_multipart(&disks, (bucket, object), upload_id, completed, uploaded_parts, opts)
                 .await
                 .map(Some);
         }
@@ -3401,7 +3401,7 @@ impl SetDisks {
             matching_minority |= historical_minority;
             if let Some(completed) = completed {
                 return self
-                    .acknowledge_completed_multipart(&disks, bucket, object, upload_id, completed, opts)
+                    .acknowledge_completed_multipart(&disks, (bucket, object), upload_id, completed, uploaded_parts, opts)
                     .await
                     .map(Some);
             }
@@ -3435,27 +3435,29 @@ impl SetDisks {
     async fn acknowledge_completed_multipart(
         &self,
         disks: &[Option<DiskStore>],
-        bucket: &str,
-        object: &str,
+        (bucket, object): (&str, &str),
         upload_id: &str,
         completed: FileInfo,
+        uploaded_parts: &[CompletePart],
         opts: &ObjectOptions,
     ) -> Result<ObjectInfo> {
         Self::validate_completed_multipart_publication(bucket, object, upload_id, &completed)?;
         if opts.restore_copyback {
             require_multipart_restore_target(opts, completed.version_id)?;
         }
+        let info = ObjectInfo::from_file_info(&completed, bucket, object, opts.versioned || opts.version_suspended);
+        if let Some(expected) = opts.expected_multipart_object_size
+            && info.get_actual_size()? != expected
+        {
+            return Err(Error::MultipartCompletionMismatch("x-amz-mp-object-size"));
+        }
+        check_replayed_checksums(&info, uploaded_parts, opts)?;
+        // Legacy objects predate native source capabilities. They still need
+        // the same physical write-quorum proof, but have no rights to revoke.
         if let Some(publication) = publication_identity(&completed)? {
             confirm_target(disks, &publication, &self.multipart_proof_verification_context()).await?;
         }
-        // Legacy objects predate native source capabilities. They still need
-        // the same physical write-quorum proof, but have no rights to revoke.
-        Ok(mark_multipart_completion_replayed(ObjectInfo::from_file_info(
-            &completed,
-            bucket,
-            object,
-            opts.versioned || opts.version_suspended,
-        )))
+        Ok(mark_multipart_completion_replayed(info))
     }
 
     fn completed_multipart_physical_groups(
@@ -5361,6 +5363,13 @@ impl SetDisks {
         if !transformed_object && data_movement_actual_size.is_some_and(|actual_size| actual_size < object_actual_size) {
             return Err(Error::PartMissingOrCorrupt);
         }
+        // Check the locked manifest, before quota accounting or publication. Unselected parts do not count.
+        if opts
+            .expected_multipart_object_size
+            .is_some_and(|expected| expected != object_actual_size)
+        {
+            return Err(Error::MultipartCompletionMismatch("x-amz-mp-object-size"));
+        }
         // Zero-length parts leave the CRC accumulator uninitialized. Materialize
         // the empty digest before checking a client value or writing the record.
         if checksum_type.full_object_requested() && checksum.raw.is_empty() && !checksum_combined.is_empty() {
@@ -6471,6 +6480,63 @@ fn initial_multipart_source_observations(selected: &FileInfo, observations: &[Fi
             && source.erasure.distribution == geometry.distribution
             && geometry.distribution.get(slot) == Some(&source.erasure.index)
     })
+}
+
+/// Check the selected publication, never the current head or a minority replica.
+/// Part digests are packed by manifest position, not by the original part number.
+fn check_replayed_checksums(info: &ObjectInfo, parts: &[CompletePart], opts: &ObjectOptions) -> Result<()> {
+    let Some(record) = info.checksum.as_deref() else {
+        return Ok(());
+    };
+    let (mut sums, multipart) = info.decrypt_checksums(0, &http::HeaderMap::new())?;
+    if !multipart {
+        return Ok(());
+    }
+    let kind = sums.remove(rustfs_utils::http::AMZ_CHECKSUM_TYPE);
+    let kind = kind.as_deref().unwrap_or("COMPOSITE");
+    if opts
+        .expected_multipart_checksum_type
+        .as_deref()
+        .is_some_and(|requested| requested != kind)
+    {
+        return Err(Error::MultipartCompletionMismatch("x-amz-checksum-type"));
+    }
+    if let Some(want) = opts.want_checksum.as_ref().filter(|sum| !sum.encoded.is_empty()) {
+        let algorithm = want.checksum_type.to_string();
+        let stored = sums
+            .get(&algorithm)
+            .and_then(|value| rustfs_rio::Checksum::new_with_type(want.checksum_type.base(), value));
+        let suffixed = want.checksum_type.is(rustfs_rio::ChecksumType::MULTIPART)
+            && !want.checksum_type.is(rustfs_rio::ChecksumType::INCLUDES_MULTIPART);
+        if !stored.is_some_and(|actual| {
+            actual.raw == want.raw
+                && !(suffixed && kind == "FULL_OBJECT")
+                && (want.want_parts == 0 || want.want_parts == actual.want_parts)
+        }) {
+            return Err(Error::other(rustfs_rio::ChecksumMismatch {
+                want: want.encoded.clone(),
+                got: sums.get(&algorithm).cloned().unwrap_or_default(),
+            }));
+        }
+    }
+    let mut decoded = None;
+    for algorithm in sums.keys() {
+        let checksum_type = rustfs_rio::ChecksumType::from_string(algorithm);
+        for (index, part) in parts.iter().enumerate() {
+            let Some(Some(claim)) = complete_part_checksum(part, checksum_type) else {
+                continue;
+            };
+            let stored = decoded.get_or_insert_with(|| rustfs_rio::read_part_checksums(record));
+            if stored.get(index).and_then(|values| values.get(algorithm)) != Some(&claim) {
+                return Err(Error::InvalidPart(
+                    part.part_num,
+                    "stored part checksum".to_owned(),
+                    "different checksum".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn mark_multipart_completion_replayed(mut info: ObjectInfo) -> ObjectInfo {
