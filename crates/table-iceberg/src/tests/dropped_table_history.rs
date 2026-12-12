@@ -84,7 +84,7 @@ async fn drop_reclaims_only_its_commit_history_after_confirming_table_removal() 
 }
 
 async fn seed_maintenance_history(store: &ObjectTableCatalogStore<TestCatalogObjectBackend>, bucket: &str, table_ids: &[String]) {
-    let fixture = ConditionalMaintenanceFixture::new(TableCatalogBackingMode::ObjectBacked, 0).await;
+    let fixture = ConditionalMaintenanceFixture::new(0).await;
     let mut report = fixture.run("worker", 0, fixture.now).await.unwrap();
     assert_eq!(report.job.status, TableMetadataMaintenanceJobStatus::Successful);
     let ns = Namespace::parse("sales").unwrap();
@@ -250,7 +250,7 @@ async fn cleanup_rejects_misfiled_history_and_unfinished_maintenance_before_dele
     assert_matches!(finish_bucket_cleanup(&store, bucket).await, Err(TableCatalogStoreError::Invalid(_)));
     backend.delete_object(CATALOG_META_BUCKET, &wrong).await.unwrap();
 
-    let fixture = ConditionalMaintenanceFixture::new(TableCatalogBackingMode::ObjectBacked, 0).await;
+    let fixture = ConditionalMaintenanceFixture::new(0).await;
     let mut report = fixture.queued.clone();
     let ns = Namespace::parse(&report.job.namespace).unwrap();
     let name = IdentifierSegment::parse(&report.job.table).unwrap();

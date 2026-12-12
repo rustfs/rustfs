@@ -195,7 +195,7 @@ async fn seed_history_report(fixture: &ConditionalMaintenanceFixture, index: usi
 
 #[tokio::test]
 async fn scheduler_history_accepts_4096_objects_and_rejects_the_next_without_a_partial_report() {
-    let fixture = ConditionalMaintenanceFixture::new(TableCatalogBackingMode::ObjectBacked, 0).await;
+    let fixture = ConditionalMaintenanceFixture::new(0).await;
     for index in 1..4096 {
         seed_history_report(&fixture, index).await;
     }
@@ -224,7 +224,7 @@ async fn scheduler_history_accepts_4096_objects_and_rejects_the_next_without_a_p
 
 #[tokio::test]
 async fn scheduler_history_rejects_a_listed_report_that_disappears_before_read() {
-    let fixture = ConditionalMaintenanceFixture::new(TableCatalogBackingMode::ObjectBacked, 0).await;
+    let fixture = ConditionalMaintenanceFixture::new(0).await;
     let object = seed_history_report(&fixture, 1).await;
     let pause = fixture.backend.pause_before_next_read(CATALOG_META_BUCKET, &object).await;
     let backend = fixture.backend.clone();
@@ -263,7 +263,7 @@ async fn scheduler_history_rejects_invalid_listing_pages_without_persistent_chan
         "repeated-cursor",
         "duplicate-object",
     ] {
-        let fixture = ConditionalMaintenanceFixture::new(TableCatalogBackingMode::ObjectBacked, 0).await;
+        let fixture = ConditionalMaintenanceFixture::new(0).await;
         let paths = TableCatalogObjectPaths::default();
         let namespace = Namespace::parse("sales").unwrap();
         let table = IdentifierSegment::parse("orders").unwrap();

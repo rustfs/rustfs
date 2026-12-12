@@ -9,11 +9,8 @@ use rustfs_s3_types::s3_error;
 pub(crate) fn catalog_config_response(warehouse: Option<&str>) -> S3Result<CatalogConfigResponse> {
     let usecase = crate::app::admin_usecase::DefaultAdminUsecase::from_global();
     let backing_mode = crate::table_catalog::TableCatalogBackingMode::from_env().map_err(catalog_store_error)?;
-    let mut overrides =
+    let overrides =
         BTreeMap::from([(NAMESPACE_SEPARATOR_PROPERTY.to_string(), REST_NAMESPACE_SEPARATOR_URL_ENCODED.to_string())]);
-    if backing_mode != crate::table_catalog::TableCatalogBackingMode::ObjectBacked {
-        overrides.insert(CATALOG_BACKING_CONFIG_KEY.to_string(), backing_mode.as_str().to_string());
-    }
     let mut defaults = BTreeMap::from([
         (WAREHOUSE_PROPERTY.to_string(), DEFAULT_WAREHOUSE_ID.to_string()),
         (CATALOG_ENDPOINT_PREFIX_CONFIG_KEY.to_string(), TABLE_CATALOG_PREFIX.to_string()),
@@ -21,10 +18,7 @@ pub(crate) fn catalog_config_response(warehouse: Option<&str>) -> S3Result<Catal
             CATALOG_COMPAT_ENDPOINT_PREFIX_CONFIG_KEY.to_string(),
             TABLE_CATALOG_COMPAT_PREFIX.to_string(),
         ),
-        (
-            CATALOG_BACKING_CONFIG_KEY.to_string(),
-            crate::table_catalog::TABLE_CATALOG_BACKING_OBJECT.to_string(),
-        ),
+        (CATALOG_BACKING_CONFIG_KEY.to_string(), backing_mode.as_str().to_string()),
     ]);
     if let Some(warehouse) = warehouse {
         defaults.insert(PREFIX_PROPERTY.to_string(), warehouse.to_string());
