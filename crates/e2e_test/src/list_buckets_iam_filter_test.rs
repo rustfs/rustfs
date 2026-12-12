@@ -74,6 +74,25 @@ async fn create_service_account(
     Ok((access_key, secret_key))
 }
 
+async fn assert_list_buckets_denial(log_path: &str, start: usize, account: &str, reason: &str) -> std::io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = tokio::fs::read_to_string(log_path).await?;
+        let mut events = log[start..].lines().filter(|line| {
+            ["s3_authorization_denied", "ListAllMyBucketsAction", account, "DEBUG"]
+                .iter()
+                .all(|field| line.contains(field))
+        });
+        if let Some(event) = events.next() {
+            assert!(event.contains(reason), "expected {reason} for {account}, got {event}");
+            assert!(events.next().is_none(), "duplicate ListBuckets denial for {account}");
+            return Ok(());
+        }
+        assert!(Instant::now() < deadline, "missing ListBuckets denial for {account}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn list_buckets_filters_with_iam_bucket_resources() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     init_logging();
@@ -196,43 +215,25 @@ async fn list_buckets_filters_with_iam_bucket_resources() -> Result<(), Box<dyn 
         .send()
         .await?;
 
+    let log_path = env.capture_log_path.as_deref().expect("server log path should be configured");
+    let start = tokio::fs::metadata(log_path).await?.len() as usize;
     assert_eq!(
         bucket_names(benchmark_client.list_buckets().send().await?.buckets()),
         vec!["benchmark-artifacts", "benchmark-location-only", "benchmark-test1"]
     );
-    let log_path = env.capture_log_path.as_deref().expect("server log path should be configured");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let audit_log = loop {
-        let audit_log = tokio::fs::read_to_string(log_path).await?;
-        if [
-            "iam_implicit_deny",
-            "s3_authorization_denied",
-            "ListAllMyBucketsAction",
-            "benchmark",
-            "DEBUG",
-        ]
-        .iter()
-        .all(|field| audit_log.contains(field))
-            || Instant::now() >= deadline
-        {
-            break audit_log;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    assert_eq!(audit_log.matches("iam_implicit_deny").count(), 1, "{audit_log}");
-    for field in ["s3_authorization_denied", "ListAllMyBucketsAction", "benchmark", "DEBUG"] {
-        assert!(audit_log.contains(field), "missing {field} in {audit_log}");
-    }
+    assert_list_buckets_denial(log_path, start, access_key, "iam_implicit_deny").await?;
 
     let denied_access_key = "no-bucket-access";
     let denied_secret_key = "no-bucket-access-secret-1234567890";
     create_user(&env, denied_access_key, denied_secret_key).await?;
+    let start = tokio::fs::metadata(log_path).await?.len() as usize;
     let denied = user_client(&env, denied_access_key, denied_secret_key, None)
         .list_buckets()
         .send()
         .await
         .expect_err("a user without IAM bucket permissions must be denied");
     assert_eq!(denied.as_service_error().and_then(ProvideErrorMetadata::code), Some("AccessDenied"));
+    assert_list_buckets_denial(log_path, start, denied_access_key, "iam_implicit_deny").await?;
 
     let put_only_policy_name = "put-only-no-bucket-discovery";
     let put_only_policy = serde_json::json!({
@@ -260,12 +261,14 @@ async fn list_buckets_filters_with_iam_bucket_resources() -> Result<(), Box<dyn 
         Some(String::new()),
     )
     .await?;
+    let start = tokio::fs::metadata(log_path).await?.len() as usize;
     let denied = user_client(&env, denied_access_key, denied_secret_key, None)
         .list_buckets()
         .send()
         .await
         .expect_err("an unrelated IAM action must not reveal bucket names");
     assert_eq!(denied.as_service_error().and_then(ProvideErrorMetadata::code), Some("AccessDenied"));
+    assert_list_buckets_denial(log_path, start, denied_access_key, "iam_implicit_deny").await?;
 
     let list_all_policy_name = "list-all-buckets";
     let list_all_policy = serde_json::json!({
@@ -309,6 +312,62 @@ async fn list_buckets_filters_with_iam_bucket_resources() -> Result<(), Box<dyn 
             "testuser1-artifacts"
         ]
     );
+
+    let explicit_deny_access_key = "list-buckets-explicit-deny";
+    let explicit_deny_secret_key = "list-buckets-explicit-deny-secret-1234567890";
+    create_user(&env, explicit_deny_access_key, explicit_deny_secret_key).await?;
+    let explicit_deny_policy_name = "deny-list-all-buckets";
+    let explicit_deny_policy = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Deny",
+                "Action": ["s3:ListAllMyBuckets"],
+                "Resource": ["arn:aws:s3:::*"]
+            },
+            {
+                "Effect": "Allow",
+                "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+                "Resource": ["arn:aws:s3:::*"]
+            }
+        ]
+    })
+    .to_string();
+    admin_ok(
+        &env,
+        http::Method::PUT,
+        &format!("/rustfs/admin/v3/add-canned-policy?name={explicit_deny_policy_name}"),
+        Some(explicit_deny_policy),
+    )
+    .await?;
+    admin_ok(
+        &env,
+        http::Method::PUT,
+        &format!(
+            "/rustfs/admin/v3/set-user-or-group-policy?policyName={explicit_deny_policy_name}&userOrGroup={explicit_deny_access_key}&isGroup=false"
+        ),
+        Some(String::new()),
+    )
+    .await?;
+    let explicit_deny_client = user_client(&env, explicit_deny_access_key, explicit_deny_secret_key, None);
+    let start = tokio::fs::metadata(log_path).await?.len() as usize;
+    let explicitly_denied = explicit_deny_client
+        .list_buckets()
+        .send()
+        .await
+        .expect_err("an explicit ListAllMyBuckets deny must not fall back to per-bucket visibility");
+    assert_eq!(
+        explicitly_denied.as_service_error().and_then(ProvideErrorMetadata::code),
+        Some("AccessDenied")
+    );
+    // The deny is scoped to the account-level list; bucket-level access still works.
+    explicit_deny_client
+        .list_objects_v2()
+        .bucket("benchmark-artifacts")
+        .send()
+        .await?;
+
+    assert_list_buckets_denial(log_path, start, explicit_deny_access_key, "iam_explicit_deny").await?;
 
     let group_user = "benchmark-group-user";
     let group_secret = "benchmark-group-secret-1234567890";

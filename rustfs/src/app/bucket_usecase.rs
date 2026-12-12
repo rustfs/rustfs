@@ -30,8 +30,8 @@ use super::storage_api::bucket_usecase::StorageObjectInfo as ObjectInfo;
 #[cfg(test)]
 use super::storage_api::bucket_usecase::access::ReqInfo;
 use super::storage_api::bucket_usecase::access::{
-    authorize_request, bucket_config_mutation_incarnation, log_list_buckets_iam_implicit_deny,
-    prepare_list_buckets_iam_authorization, prepare_odm_read_generation, req_info_ref,
+    authorize_request, bucket_config_mutation_incarnation, log_list_buckets_iam_explicit_deny,
+    log_list_buckets_iam_implicit_deny, prepare_list_buckets_iam_authorization, prepare_odm_read_generation, req_info_ref,
 };
 #[cfg(test)]
 use super::storage_api::bucket_usecase::bucket::target::BucketTarget;
@@ -1084,6 +1084,14 @@ impl DefaultBucketUsecase {
             let deployment_region = list_buckets_deployment_region(self.global_region());
             validate_list_buckets_region(pagination.bucket_region.as_deref(), &deployment_region)?;
             let iam_authorization = prepare_list_buckets_iam_authorization(&envelope).await?;
+            if iam_authorization.denies_all_without_policy_evaluation() {
+                log_list_buckets_iam_implicit_deny(&envelope)?;
+                return Err(ApiError::access_denied().into());
+            }
+            if iam_authorization.is_list_all_my_buckets_explicitly_denied().await {
+                log_list_buckets_iam_explicit_deny(&envelope)?;
+                return Err(ApiError::access_denied().into());
+            }
             let bucket_infos = if iam_authorization.is_allowed("", S3Action::ListAllMyBucketsAction).await {
                 store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?
             } else {
