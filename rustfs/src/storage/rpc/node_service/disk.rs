@@ -322,7 +322,7 @@ fn encode_delete_versions_errors(disk_errors: Vec<Option<DiskError>>) -> (Vec<St
             Some(error) => {
                 let code = match &error {
                     DiskError::Io(source) if source.kind() == std::io::ErrorKind::NotFound => DiskError::FileNotFound.to_u32(),
-                    _ => error.to_u32(),
+                    _ => error.peer_wire_code(),
                 };
                 let error_info = error.to_string();
                 errors.push(error_info.clone());
@@ -2681,7 +2681,10 @@ impl NodeService {
                 DeleteRecoveryRpcOperation::ApplyVersions { versions, opts } => {
                     let errors = disk.delete_versions_recoverable(&request.volume, versions, opts).await;
                     Ok(DeleteRecoveryRpcReply::AppliedVersions(
-                        errors.into_iter().map(|error| error.map(|error| error.to_u32())).collect(),
+                        errors
+                            .into_iter()
+                            .map(|error| error.map(|error| error.peer_wire_code()))
+                            .collect(),
                     ))
                 }
                 DeleteRecoveryRpcOperation::DiscoverBounded { object, max_entries } => disk

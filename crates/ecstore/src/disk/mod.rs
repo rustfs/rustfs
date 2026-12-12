@@ -2725,7 +2725,7 @@ where
                     success: false,
                     file_info: FileInfo::default(),
                     error: err.to_string(),
-                    error_code: err.to_u32(),
+                    error_code: err.peer_wire_code(),
                 },
             }
         })

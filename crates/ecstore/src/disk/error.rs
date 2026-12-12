@@ -137,6 +137,7 @@ pub enum DiskError {
     #[error("file is corrupted")]
     FileCorrupt,
 
+    /// A coordinator-local diagnosis after combining replies from an erasure set.
     #[error("Live object metadata and null delete markers disagree")]
     MetadataGenerationSplit,
 
@@ -679,7 +680,7 @@ impl From<rustfs_protos::proto_gen::node_service::Error> for DiskError {
 impl From<DiskError> for rustfs_protos::proto_gen::node_service::Error {
     fn from(e: DiskError) -> Self {
         rustfs_protos::proto_gen::node_service::Error {
-            code: e.to_u32(),
+            code: e.peer_wire_code(),
             error_info: e.to_string(),
         }
     }
@@ -853,6 +854,16 @@ impl DiskError {
             DiskError::GuardedDeleteUnsupported => 0x2D,
             DiskError::DeleteRecoveryWorkLimit => 0x2E,
             DiskError::MetadataGenerationSplit => 0x2F,
+        }
+    }
+
+    /// Encode a disk reply for a peer. The metadata split identifier is local
+    /// to the coordinator. The legacy corruption code causes older peers to
+    /// reject the reply if this error reaches a generic encoder.
+    pub fn peer_wire_code(&self) -> u32 {
+        match self {
+            Self::MetadataGenerationSplit => Self::FileCorrupt.to_u32(),
+            _ => self.to_u32(),
         }
     }
 
@@ -1689,7 +1700,6 @@ mod tests {
             (DiskError::ConditionalDeleteConflict, 0x2C),
             (DiskError::GuardedDeleteUnsupported, 0x2D),
             (DiskError::DeleteRecoveryWorkLimit, 0x2E),
-            (DiskError::MetadataGenerationSplit, 0x2F),
         ] {
             assert_eq!(error.to_u32(), code);
             assert_eq!(DiskError::from_u32(code), Some(error.clone()));
@@ -1698,6 +1708,18 @@ mod tests {
             let io_error: std::io::Error = error.clone().into();
             assert_eq!(DiskError::from(io_error), error);
         }
+    }
+
+    #[test]
+    fn metadata_generation_split_uses_legacy_peer_failure_code() {
+        let split = DiskError::MetadataGenerationSplit;
+        assert_eq!(split.to_u32(), 0x2F);
+        assert_eq!(split.peer_wire_code(), 0x1B);
+        let encoded: rustfs_protos::proto_gen::node_service::Error = split.into();
+        assert_eq!(encoded.code, 0x1B);
+        let legacy = DiskError::from(encoded);
+        assert_eq!(legacy, DiskError::FileCorrupt);
+        assert!(!DiskError::is_err_object_not_found(&legacy));
     }
 
     #[test]
