@@ -13,7 +13,10 @@ use crate::table_catalog::test_support::{
     manifest_list_avro_bytes as test_manifest_list_avro_bytes, manifest_list_avro_entries as test_manifest_list_avro_entries,
     table_metadata_json as test_table_metadata_json,
 };
-use crate::table_catalog::{IcebergCatalogBackupExt, IcebergCatalogCommit, TableCatalogObjectBackend, TableCatalogStore};
+use crate::table_catalog::{
+    ConfiguredTableCatalogStore, IcebergCatalogBackupExt, IcebergCatalogCommit, TableCatalogBackingMode,
+    TableCatalogObjectBackend, TableCatalogStore,
+};
 use datafusion::{
     arrow::{
         array::Int32Array,
@@ -268,260 +271,242 @@ async fn commit_backend_borrowed_put_preserves_owner_authorization_and_precondit
 }
 
 #[tokio::test]
-async fn staged_create_is_invisible_until_assert_create_commit_across_backings() {
-    for mode in [crate::table_catalog::TableCatalogBackingMode::ObjectBacked] {
-        let metadata_backend = TestTableCatalogObjectBackend::content_addressed();
-        let store = crate::table_catalog::ConfiguredTableCatalogStore::new_for_test(metadata_backend.clone(), mode);
-        let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
-        ensure_table_bucket_entry(&store, "warehouse", true)
-            .await
-            .expect("table bucket entry should be seeded");
-        create_namespace_response(
-            &store,
-            "warehouse",
-            CreateNamespaceRequest {
-                namespace: vec!["analytics".to_string()],
-                properties: BTreeMap::new(),
-            },
-            true,
-        )
+async fn staged_create_is_invisible_until_assert_create_commit() {
+    let metadata_backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = ConfiguredTableCatalogStore::new_for_test(metadata_backend.clone(), TableCatalogBackingMode::ObjectBacked);
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
+    ensure_table_bucket_entry(&store, "warehouse", true)
         .await
-        .expect("namespace should be created");
-        let commit_backend = TableCommitObjectBackend::trusted(metadata_backend.clone());
+        .expect("table bucket entry should be seeded");
+    create_namespace_response(
+        &store,
+        "warehouse",
+        CreateNamespaceRequest {
+            namespace: vec!["analytics".to_string()],
+            properties: BTreeMap::new(),
+        },
+        true,
+    )
+    .await
+    .expect("namespace should be created");
+    let commit_backend = TableCommitObjectBackend::trusted(metadata_backend.clone());
 
-        let staged =
-            create_table_response(&store, &commit_backend, "warehouse", &namespace, staged_events_create_request(), true)
-                .await
-                .expect("stage-create should return initialized metadata");
-
-        assert_eq!(staged.metadata_location, None, "{mode:?}");
-        let staged_json = serde_json::to_value(&staged).expect("staged response should serialize");
-        assert!(staged_json["metadata-location"].is_null(), "{mode:?}");
-        assert!(
-            store
-                .load_table("warehouse", "analytics", "events")
-                .await
-                .expect("table lookup should succeed")
-                .is_none(),
-            "{mode:?}"
-        );
-        let metadata_prefix = ".rustfs-table/warehouses/default/namespaces/analytics/tables/events/metadata/";
-        assert!(
-            metadata_backend
-                .list_objects("warehouse", metadata_prefix)
-                .await
-                .expect("metadata listing should succeed")
-                .is_empty(),
-            "{mode:?}"
-        );
-
-        let committed = commit_table_response(
-            &store,
-            &commit_backend,
-            "warehouse",
-            &namespace,
-            "events",
-            staged_create_commit_request(&staged.metadata, []),
-        )
+    let staged = create_table_response(&store, &commit_backend, "warehouse", &namespace, staged_events_create_request(), true)
         .await
-        .expect("assert-create commit should publish the table");
+        .expect("stage-create should return initialized metadata");
 
-        assert_eq!(committed.generation, 1, "{mode:?}");
-        assert_eq!(committed.metadata["table-uuid"], staged.metadata["table-uuid"], "{mode:?}");
-        assert_eq!(committed.metadata["metadata-log"], serde_json::json!([]), "{mode:?}");
-        let entry = store
+    assert_eq!(staged.metadata_location, None);
+    let staged_json = serde_json::to_value(&staged).expect("staged response should serialize");
+    assert!(staged_json["metadata-location"].is_null());
+    assert!(
+        store
             .load_table("warehouse", "analytics", "events")
             .await
             .expect("table lookup should succeed")
-            .expect("committed table should be visible");
-        assert_eq!(entry.table_uuid, staged.metadata["table-uuid"].as_str().unwrap(), "{mode:?}");
-        assert_eq!(
-            committed.metadata_location,
-            table_metadata_location_for_client("warehouse", &entry.metadata_location),
-            "{mode:?}"
-        );
-        assert!(
-            metadata_backend
-                .object_exists("warehouse", &entry.metadata_location)
-                .await
-                .expect("metadata lookup should succeed"),
-            "{mode:?}"
-        );
-    }
+            .is_none()
+    );
+    let metadata_prefix = ".rustfs-table/warehouses/default/namespaces/analytics/tables/events/metadata/";
+    assert!(
+        metadata_backend
+            .list_objects("warehouse", metadata_prefix)
+            .await
+            .expect("metadata listing should succeed")
+            .is_empty()
+    );
+
+    let committed = commit_table_response(
+        &store,
+        &commit_backend,
+        "warehouse",
+        &namespace,
+        "events",
+        staged_create_commit_request(&staged.metadata, []),
+    )
+    .await
+    .expect("assert-create commit should publish the table");
+
+    assert_eq!(committed.generation, 1);
+    assert_eq!(committed.metadata["table-uuid"], staged.metadata["table-uuid"]);
+    assert_eq!(committed.metadata["metadata-log"], serde_json::json!([]));
+    let entry = store
+        .load_table("warehouse", "analytics", "events")
+        .await
+        .expect("table lookup should succeed")
+        .expect("committed table should be visible");
+    assert_eq!(entry.table_uuid, staged.metadata["table-uuid"].as_str().unwrap());
+    assert_eq!(
+        committed.metadata_location,
+        table_metadata_location_for_client("warehouse", &entry.metadata_location)
+    );
+    assert!(
+        metadata_backend
+            .object_exists("warehouse", &entry.metadata_location)
+            .await
+            .expect("metadata lookup should succeed")
+    );
 }
 
 #[tokio::test]
 async fn staged_create_rejects_an_active_table_warehouse_location() {
-    for mode in [crate::table_catalog::TableCatalogBackingMode::ObjectBacked] {
-        let catalog_backend = TestTableCatalogObjectBackend::content_addressed();
-        let metadata_backend = TestTableCatalogObjectBackend::content_addressed();
-        let store = crate::table_catalog::ConfiguredTableCatalogStore::new_for_test(catalog_backend, mode);
-        let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
-        ensure_table_bucket_entry(&store, "warehouse", true)
-            .await
-            .expect("table bucket entry should be seeded");
-        create_namespace_response(
-            &store,
-            "warehouse",
-            CreateNamespaceRequest {
-                namespace: vec!["analytics".to_string()],
-                properties: BTreeMap::new(),
-            },
-            true,
-        )
+    let catalog_backend = TestTableCatalogObjectBackend::content_addressed();
+    let metadata_backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = ConfiguredTableCatalogStore::new_for_test(catalog_backend, TableCatalogBackingMode::ObjectBacked);
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
+    ensure_table_bucket_entry(&store, "warehouse", true)
         .await
-        .expect("namespace should be created");
-        let commit_backend = TableCommitObjectBackend::trusted(metadata_backend);
-        let active_request = serde_json::from_value::<CreateTableRequest>(serde_json::json!({
-            "name": "active_events",
-            "location": "s3://warehouse/shared/events",
-            "schema": {"type": "struct", "fields": []}
-        }))
-        .expect("active create request should parse");
-        create_table_response(&store, &commit_backend, "warehouse", &namespace, active_request, true)
-            .await
-            .expect("active table should be created");
-        let staged_request = serde_json::from_value::<CreateTableRequest>(serde_json::json!({
-            "name": "staged_events",
-            "location": "s3://warehouse/shared/events/child",
-            "schema": {"type": "struct", "fields": []},
-            "stage-create": true
-        }))
-        .expect("staged create request should parse");
+        .expect("table bucket entry should be seeded");
+    create_namespace_response(
+        &store,
+        "warehouse",
+        CreateNamespaceRequest {
+            namespace: vec!["analytics".to_string()],
+            properties: BTreeMap::new(),
+        },
+        true,
+    )
+    .await
+    .expect("namespace should be created");
+    let commit_backend = TableCommitObjectBackend::trusted(metadata_backend);
+    let active_request = serde_json::from_value::<CreateTableRequest>(serde_json::json!({
+        "name": "active_events",
+        "location": "s3://warehouse/shared/events",
+        "schema": {"type": "struct", "fields": []}
+    }))
+    .expect("active create request should parse");
+    create_table_response(&store, &commit_backend, "warehouse", &namespace, active_request, true)
+        .await
+        .expect("active table should be created");
+    let staged_request = serde_json::from_value::<CreateTableRequest>(serde_json::json!({
+        "name": "staged_events",
+        "location": "s3://warehouse/shared/events/child",
+        "schema": {"type": "struct", "fields": []},
+        "stage-create": true
+    }))
+    .expect("staged create request should parse");
 
-        let error = create_table_response(&store, &commit_backend, "warehouse", &namespace, staged_request, true)
-            .await
-            .expect_err("stage-create must reject a location owned by an active table");
+    let error = create_table_response(&store, &commit_backend, "warehouse", &namespace, staged_request, true)
+        .await
+        .expect_err("stage-create must reject a location owned by an active table");
 
-        assert_eq!(error.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_ALREADY_EXISTS.into()), "{mode:?}");
-        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT), "{mode:?}");
-        assert!(
-            store
-                .load_table("warehouse", "analytics", "staged_events")
-                .await
-                .expect("table lookup should succeed")
-                .is_none(),
-            "{mode:?}"
-        );
-    }
+    assert_eq!(error.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_ALREADY_EXISTS.into()));
+    assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+    assert!(
+        store
+            .load_table("warehouse", "analytics", "staged_events")
+            .await
+            .expect("table lookup should succeed")
+            .is_none()
+    );
 }
 
 #[tokio::test]
 async fn concurrent_staged_create_commits_publish_exactly_one_table() {
-    for mode in [crate::table_catalog::TableCatalogBackingMode::ObjectBacked] {
-        let catalog_backend = TestTableCatalogObjectBackend::content_addressed();
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let metadata_backend = TestTableCatalogObjectBackend {
-            put_object_barrier: Some(Arc::clone(&barrier)),
-            ..TestTableCatalogObjectBackend::content_addressed()
-        };
-        let store = Arc::new(crate::table_catalog::ConfiguredTableCatalogStore::new_for_test(catalog_backend, mode));
-        let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
-        ensure_table_bucket_entry(store.as_ref(), "warehouse", true)
-            .await
-            .expect("table bucket entry should be seeded");
-        create_namespace_response(
-            store.as_ref(),
+    let catalog_backend = TestTableCatalogObjectBackend::content_addressed();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let metadata_backend = TestTableCatalogObjectBackend {
+        put_object_barrier: Some(Arc::clone(&barrier)),
+        ..TestTableCatalogObjectBackend::content_addressed()
+    };
+    let store = Arc::new(ConfiguredTableCatalogStore::new_for_test(
+        catalog_backend,
+        TableCatalogBackingMode::ObjectBacked,
+    ));
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
+    ensure_table_bucket_entry(store.as_ref(), "warehouse", true)
+        .await
+        .expect("table bucket entry should be seeded");
+    create_namespace_response(
+        store.as_ref(),
+        "warehouse",
+        CreateNamespaceRequest {
+            namespace: vec!["analytics".to_string()],
+            properties: BTreeMap::new(),
+        },
+        true,
+    )
+    .await
+    .expect("namespace should be created");
+    let staged = create_table_response(
+        store.as_ref(),
+        &TableCommitObjectBackend::trusted(metadata_backend.clone()),
+        "warehouse",
+        &namespace,
+        staged_events_create_request(),
+        true,
+    )
+    .await
+    .expect("stage-create should succeed");
+    let first_store = Arc::clone(&store);
+    let first_namespace = namespace.clone();
+    let first_backend = TableCommitObjectBackend::trusted(metadata_backend.clone());
+    let first_request = staged_create_commit_request(&staged.metadata, []);
+    let first = tokio::spawn(async move {
+        commit_table_response(
+            first_store.as_ref(),
+            &first_backend,
             "warehouse",
-            CreateNamespaceRequest {
-                namespace: vec!["analytics".to_string()],
-                properties: BTreeMap::new(),
-            },
-            true,
+            &first_namespace,
+            "events",
+            first_request,
         )
         .await
-        .expect("namespace should be created");
-        let staged = create_table_response(
-            store.as_ref(),
-            &TableCommitObjectBackend::trusted(metadata_backend.clone()),
+    });
+    tokio::time::timeout(StdDuration::from_secs(2), async {
+        while metadata_backend.state.lock().await.objects.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first metadata write should reach the publication pause");
+    metadata_backend.lock_attempts.lock().await.clear();
+    let second_store = Arc::clone(&store);
+    let second_namespace = namespace.clone();
+    let second_backend = TableCommitObjectBackend::trusted(metadata_backend.clone());
+    let second_request = staged_create_commit_request(&staged.metadata, []);
+    let second = tokio::spawn(async move {
+        commit_table_response(
+            second_store.as_ref(),
+            &second_backend,
             "warehouse",
-            &namespace,
-            staged_events_create_request(),
-            true,
+            &second_namespace,
+            "events",
+            second_request,
         )
         .await
-        .expect("stage-create should succeed");
-        let first_store = Arc::clone(&store);
-        let first_namespace = namespace.clone();
-        let first_backend = TableCommitObjectBackend::trusted(metadata_backend.clone());
-        let first_request = staged_create_commit_request(&staged.metadata, []);
-        let first = tokio::spawn(async move {
-            commit_table_response(
-                first_store.as_ref(),
-                &first_backend,
-                "warehouse",
-                &first_namespace,
-                "events",
-                first_request,
-            )
-            .await
-        });
-        tokio::time::timeout(StdDuration::from_secs(2), async {
-            while metadata_backend.state.lock().await.objects.is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
+    });
+    metadata_backend.wait_for_lock_attempts(1).await;
+    assert!(!second.is_finished(), "second create must wait after observing the table as absent");
+
+    barrier.wait().await;
+    let _winner = tokio::time::timeout(StdDuration::from_secs(2), first)
         .await
-        .expect("first metadata write should reach the publication pause");
-        metadata_backend.lock_attempts.lock().await.clear();
-        let second_store = Arc::clone(&store);
-        let second_namespace = namespace.clone();
-        let second_backend = TableCommitObjectBackend::trusted(metadata_backend.clone());
-        let second_request = staged_create_commit_request(&staged.metadata, []);
-        let second = tokio::spawn(async move {
-            commit_table_response(
-                second_store.as_ref(),
-                &second_backend,
-                "warehouse",
-                &second_namespace,
-                "events",
-                second_request,
-            )
-            .await
-        });
-        metadata_backend.wait_for_lock_attempts(1).await;
-        assert!(
-            !second.is_finished(),
-            "second create must wait after observing the table as absent: {mode:?}"
-        );
-
-        barrier.wait().await;
-        let _winner = tokio::time::timeout(StdDuration::from_secs(2), first)
-            .await
-            .expect("first assert-create commit should complete")
-            .expect("first assert-create task should join")
-            .expect("first assert-create commit should win");
-        tokio::time::timeout(StdDuration::from_secs(2), async {
-            while metadata_backend.state.lock().await.objects.len() < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
+        .expect("first assert-create commit should complete")
+        .expect("first assert-create task should join")
+        .expect("first assert-create commit should win");
+    tokio::time::timeout(StdDuration::from_secs(2), async {
+        while metadata_backend.state.lock().await.objects.len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second metadata write should reach the publication pause");
+    barrier.wait().await;
+    let loser = tokio::time::timeout(StdDuration::from_secs(2), second)
         .await
-        .expect("second metadata write should reach the publication pause");
-        barrier.wait().await;
-        let loser = tokio::time::timeout(StdDuration::from_secs(2), second)
+        .expect("second assert-create commit should complete")
+        .expect("second assert-create task should join")
+        .expect_err("second assert-create commit must lose at atomic registration");
+
+    assert_eq!(loser.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_ALREADY_EXISTS.into()));
+    assert_eq!(loser.status_code(), Some(StatusCode::CONFLICT));
+    assert_eq!(
+        store
+            .list_tables("warehouse", "analytics")
             .await
-            .expect("second assert-create commit should complete")
-            .expect("second assert-create task should join")
-            .expect_err("second assert-create commit must lose at atomic registration");
-
-        assert_eq!(loser.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_ALREADY_EXISTS.into()), "{mode:?}");
-        assert_eq!(loser.status_code(), Some(StatusCode::CONFLICT), "{mode:?}");
-        assert_eq!(
-            store
-                .list_tables("warehouse", "analytics")
-                .await
-                .expect("table listing should succeed")
-                .len(),
-            1,
-            "{mode:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn renamed_and_recreated_tables_with_the_same_commit_id_use_disjoint_metadata_files() {
-    assert_renamed_and_recreated_table_commits(crate::table_catalog::TableCatalogBackingMode::ObjectBacked, "curated").await;
+            .expect("table listing should succeed")
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -591,365 +576,354 @@ async fn concurrent_identical_commits_reuse_table_scoped_metadata_winner() {
 }
 
 #[tokio::test]
-async fn commit_publication_replays_historical_standard_commit_across_backings() {
-    for mode in [crate::table_catalog::TableCatalogBackingMode::ObjectBacked] {
-        let metadata_backend = TestTableCatalogObjectBackend::content_addressed();
-        let store = crate::table_catalog::ConfiguredTableCatalogStore::new_for_test(metadata_backend.clone(), mode);
-        let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
-        create_standard_events_table(&store, &metadata_backend, &namespace).await;
-        let first_request = serde_json::json!({
-            "commit-id": "commit-a",
-            "idempotency-key": "request-a",
-            "writer": "test-client",
+async fn commit_publication_replays_historical_standard_commit() {
+    let metadata_backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = ConfiguredTableCatalogStore::new_for_test(metadata_backend.clone(), TableCatalogBackingMode::ObjectBacked);
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
+    create_standard_events_table(&store, &metadata_backend, &namespace).await;
+    let first_request = serde_json::json!({
+        "commit-id": "commit-a",
+        "idempotency-key": "request-a",
+        "writer": "test-client",
+        "requirements": [],
+        "updates": [{
+            "action": "set-properties",
+            "updates": {"owner": "first"}
+        }]
+    });
+    let first = standard_commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&metadata_backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(first_request.clone()).expect("first commit request should parse"),
+    )
+    .await
+    .expect("first commit should update the table");
+
+    let current = store
+        .load_table("warehouse", "analytics", "events")
+        .await
+        .expect("first committed table lookup should succeed")
+        .expect("first committed table should exist");
+    let mut historical = store
+        .get_commit_by_id("warehouse", &current.table_id, "commit-a")
+        .await
+        .expect("historical commit lookup should succeed")
+        .expect("historical commit should exist");
+    historical.requirements = vec![metadata_digest_requirement(&first.metadata).expect("metadata digest should build")];
+    let paths = crate::table_catalog::TableCatalogObjectPaths::default();
+    let commit_path = paths.commit_log_entry_path("warehouse", &current.table_id, "commit-a");
+    let idempotency_path = paths.commit_idempotency_entry_path("warehouse", &current.table_id, "request-a");
+    let historical = serde_json::to_value(historical).expect("historical commit should serialize");
+    for path in [commit_path, idempotency_path] {
+        metadata_backend
+            .put_json(crate::app::storage_api::test::RUSTFS_META_BUCKET, &path, historical.clone())
+            .await;
+    }
+
+    let store = ConfiguredTableCatalogStore::new_for_test(metadata_backend.clone(), TableCatalogBackingMode::ObjectBacked);
+    let second = standard_commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&metadata_backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "commit-id": "commit-b",
+            "idempotency-key": "request-b",
             "requirements": [],
             "updates": [{
                 "action": "set-properties",
-                "updates": {"owner": "first"}
+                "updates": {"owner": "current"}
             }]
-        });
-        let first = standard_commit_table_response(
-            &store,
-            &trusted_table_commit_backend(&metadata_backend),
-            "warehouse",
-            &namespace,
-            "events",
-            serde_json::from_value(first_request.clone()).expect("first commit request should parse"),
-        )
+        }))
+        .expect("second commit request should parse"),
+    )
+    .await
+    .expect("second commit should advance the table");
+    let current = store
+        .load_table("warehouse", "analytics", "events")
         .await
-        .expect("first commit should update the table");
+        .expect("current table lookup should succeed")
+        .expect("current table should exist");
 
-        if mode == crate::table_catalog::TableCatalogBackingMode::ObjectBacked {
-            let current = store
-                .load_table("warehouse", "analytics", "events")
-                .await
-                .expect("first committed table lookup should succeed")
-                .expect("first committed table should exist");
-            let mut historical = store
-                .get_commit_by_id("warehouse", &current.table_id, "commit-a")
-                .await
-                .expect("historical commit lookup should succeed")
-                .expect("historical commit should exist");
-            historical.requirements = vec![metadata_digest_requirement(&first.metadata).expect("metadata digest should build")];
-            let paths = crate::table_catalog::TableCatalogObjectPaths::default();
-            let commit_path = paths.commit_log_entry_path("warehouse", &current.table_id, "commit-a");
-            let idempotency_path = paths.commit_idempotency_entry_path("warehouse", &current.table_id, "request-a");
-            let historical = serde_json::to_value(historical).expect("historical commit should serialize");
-            for path in [commit_path, idempotency_path] {
-                metadata_backend
-                    .put_json(crate::app::storage_api::test::RUSTFS_META_BUCKET, &path, historical.clone())
-                    .await;
-            }
-        }
+    let replay = standard_commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&metadata_backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(first_request.clone()).expect("first commit retry should parse"),
+    )
+    .await
+    .expect("an exact old commit retry should succeed");
 
-        let store = crate::table_catalog::ConfiguredTableCatalogStore::new_for_test(metadata_backend.clone(), mode);
-        let second = standard_commit_table_response(
-            &store,
-            &trusted_table_commit_backend(&metadata_backend),
-            "warehouse",
-            &namespace,
-            "events",
-            serde_json::from_value(serde_json::json!({
-                "commit-id": "commit-b",
-                "idempotency-key": "request-b",
-                "requirements": [],
-                "updates": [{
-                    "action": "set-properties",
-                    "updates": {"owner": "current"}
-                }]
-            }))
-            .expect("second commit request should parse"),
-        )
+    assert_eq!(replay.commit_id, "commit-a");
+    assert_eq!(replay.metadata_location, second.metadata_location);
+    assert_eq!(replay.version_token, second.version_token);
+    assert_eq!(replay.generation, second.generation);
+    assert_eq!(replay.metadata["properties"]["owner"], "current");
+    let unchanged = store
+        .load_table("warehouse", "analytics", "events")
         .await
-        .expect("second commit should advance the table");
-        let current = store
-            .load_table("warehouse", "analytics", "events")
-            .await
-            .expect("current table lookup should succeed")
-            .expect("current table should exist");
+        .expect("table lookup after replay should succeed")
+        .expect("table should remain present");
+    assert_eq!(unchanged.metadata_location, current.metadata_location);
+    assert_eq!(unchanged.version_token, current.version_token);
 
-        let replay = standard_commit_table_response(
-            &store,
-            &trusted_table_commit_backend(&metadata_backend),
-            "warehouse",
-            &namespace,
-            "events",
-            serde_json::from_value(first_request.clone()).expect("first commit retry should parse"),
-        )
-        .await
-        .expect("an exact old commit retry should succeed");
-
-        assert_eq!(replay.commit_id, "commit-a", "{mode:?}");
-        assert_eq!(replay.metadata_location, second.metadata_location, "{mode:?}");
-        assert_eq!(replay.version_token, second.version_token, "{mode:?}");
-        assert_eq!(replay.generation, second.generation, "{mode:?}");
-        assert_eq!(replay.metadata["properties"]["owner"], "current", "{mode:?}");
-        let unchanged = store
-            .load_table("warehouse", "analytics", "events")
-            .await
-            .expect("table lookup after replay should succeed")
-            .expect("table should remain present");
-        assert_eq!(unchanged.metadata_location, current.metadata_location, "{mode:?}");
-        assert_eq!(unchanged.version_token, current.version_token, "{mode:?}");
-
-        let mut mutated_request = first_request;
-        mutated_request["updates"][0]["updates"]["owner"] = serde_json::Value::String("mutated".to_string());
-        let error = standard_commit_table_response(
-            &store,
-            &trusted_table_commit_backend(&metadata_backend),
-            "warehouse",
-            &namespace,
-            "events",
-            serde_json::from_value(mutated_request).expect("mutated retry should parse"),
-        )
-        .await
-        .expect_err("mutating updates under a persisted idempotency key must conflict");
-        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT), "{mode:?}");
-    }
+    let mut mutated_request = first_request;
+    mutated_request["updates"][0]["updates"]["owner"] = serde_json::Value::String("mutated".to_string());
+    let error = standard_commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&metadata_backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(mutated_request).expect("mutated retry should parse"),
+    )
+    .await
+    .expect_err("mutating updates under a persisted idempotency key must conflict");
+    assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
 }
 
 #[tokio::test]
-async fn renamed_table_vending_preserves_identity_and_isolates_recreated_metadata_across_backings() {
-    for mode in [crate::table_catalog::TableCatalogBackingMode::ObjectBacked] {
-        for destination in ["analytics", "curated"] {
-            let backend = TestTableCatalogObjectBackend::content_addressed();
-            let store = crate::table_catalog::ConfiguredTableCatalogStore::new_for_test(backend.clone(), mode);
-            let source = crate::table_catalog::Namespace::parse("analytics").expect("source namespace");
-            let destination_namespace = crate::table_catalog::Namespace::parse(destination).expect("destination namespace");
-            create_standard_events_table(&store, &backend, &source).await;
-            if destination != "analytics" {
-                create_namespace_response(
-                    &store,
-                    "warehouse",
-                    CreateNamespaceRequest {
-                        namespace: vec![destination.to_string()],
-                        properties: BTreeMap::new(),
-                    },
-                    true,
-                )
-                .await
-                .expect("destination namespace should be created");
-            }
-            let before = store
-                .load_table("warehouse", "analytics", "events")
-                .await
-                .expect("lookup")
-                .expect("table");
-            store
-                .rename_table("warehouse", "analytics", "events", destination, "renamed_events")
-                .await
-                .expect("rename should succeed");
-            let renamed = store
-                .load_table("warehouse", destination, "renamed_events")
-                .await
-                .expect("lookup")
-                .expect("table");
-            assert_eq!(renamed.table_id, before.table_id);
-            assert_eq!(renamed.table_uuid, before.table_uuid);
-            assert_eq!(renamed.warehouse_location, before.warehouse_location);
-            assert_eq!(renamed.metadata_location, before.metadata_location);
-            assert_eq!(renamed.version_token, before.version_token);
-            assert_eq!(renamed.generation, before.generation);
-            let issuer = RecordingTableCredentialIssuer::default();
-            let delegated = load_table_response_with_credentials(
+async fn renamed_table_vending_preserves_identity_and_isolates_recreated_metadata() {
+    for destination in ["analytics", "curated"] {
+        let backend = TestTableCatalogObjectBackend::content_addressed();
+        let store = ConfiguredTableCatalogStore::new_for_test(backend.clone(), TableCatalogBackingMode::ObjectBacked);
+        let source = crate::table_catalog::Namespace::parse("analytics").expect("source namespace");
+        let destination_namespace = crate::table_catalog::Namespace::parse(destination).expect("destination namespace");
+        create_standard_events_table(&store, &backend, &source).await;
+        if destination != "analytics" {
+            create_namespace_response(
                 &store,
-                &backend,
                 "warehouse",
-                &destination_namespace,
-                "renamed_events",
-                &issuer,
-                None,
-            )
-            .await
-            .expect("renamed table should vend credentials for its retained metadata");
-            let credentials =
-                load_credentials_response(&store, &backend, "warehouse", &destination_namespace, "renamed_events", &issuer, None)
-                    .await
-                    .expect("credentials endpoint should accept the retained metadata");
-            assert_eq!(
-                serde_json::to_value(&credentials.storage_credentials).expect("credential JSON"),
-                serde_json::to_value(&delegated.storage_credentials).expect("delegated JSON")
-            );
-            assert_eq!(delegated.metadata["table-uuid"], before.table_uuid);
-            assert_eq!(delegated.storage_credentials.len(), 2);
-            assert_eq!(delegated.storage_credentials[0].prefix, format!("{}/", before.warehouse_location));
-            assert_eq!(
-                delegated.storage_credentials[1].prefix,
-                table_metadata_location_for_client("warehouse", &before.metadata_location)
-            );
-            let missing = load_table_response_with_credentials(&store, &backend, "warehouse", &source, "events", &issuer, None)
-                .await
-                .expect_err("old identifier must not remain loadable");
-            assert_eq!(missing.status_code(), Some(StatusCode::NOT_FOUND));
-            let request: CreateTableRequest = serde_json::from_value(serde_json::json!({
-                "name": "events", "schema": {"type": "struct", "schema-id": 0, "fields": []}
-            }))
-            .expect("recreate request");
-            create_table_response(
-                &store,
-                &TableCommitObjectBackend::trusted(backend.clone()),
-                "warehouse",
-                &source,
-                request,
+                CreateNamespaceRequest {
+                    namespace: vec![destination.to_string()],
+                    properties: BTreeMap::new(),
+                },
                 true,
             )
             .await
-            .expect("old identifier should be reusable");
-            let recreated = store
-                .load_table("warehouse", "analytics", "events")
-                .await
-                .expect("lookup")
-                .expect("table");
-            assert_ne!(recreated.table_id, renamed.table_id);
-            assert_ne!(recreated.table_uuid, renamed.table_uuid);
-            assert_ne!(recreated.metadata_location, renamed.metadata_location);
-            assert_ne!(recreated.warehouse_location, renamed.warehouse_location);
-            let metadata_object =
-                table_metadata_location_for_catalog("warehouse", &renamed.metadata_location).expect("metadata key");
-            let prefix = renamed
-                .warehouse_location
-                .strip_prefix("s3://warehouse/")
-                .expect("warehouse prefix");
-            let policy =
-                table_credential_session_policy(&renamed, &format!("{prefix}/"), &metadata_object).expect("session policy");
-            let conditions = HashMap::new();
-            let claims = HashMap::new();
-            for (object, allowed) in [
-                (metadata_object.clone(), true),
-                (format!("{metadata_object}.neighbor"), false),
-                (
-                    table_metadata_location_for_catalog("warehouse", &recreated.metadata_location).expect("recreated key"),
-                    false,
-                ),
-            ] {
-                assert_eq!(
-                    policy
-                        .is_allowed(&rustfs_policy::policy::Args {
-                            account: "temporary-access-key",
-                            groups: &None,
-                            action: Action::S3Action(rustfs_policy::policy::action::S3Action::GetObjectAction),
-                            bucket: "warehouse",
-                            conditions: &conditions,
-                            is_owner: false,
-                            object: &object,
-                            claims: &claims,
-                            deny_only: false,
-                        })
-                        .await,
-                    allowed,
-                    "{mode:?} {destination} {object}"
-                );
-            }
-            let reloaded = crate::table_catalog::ConfiguredTableCatalogStore::new_for_test(backend.clone(), mode);
-            for (namespace, name, expected) in [
-                (&destination_namespace, "renamed_events", &renamed),
-                (&source, "events", &recreated),
-            ] {
-                let response =
-                    load_table_response_with_credentials(&reloaded, &backend, "warehouse", namespace, name, &issuer, None)
-                        .await
-                        .expect("fresh store should vend for the correct persisted identity");
-                assert_eq!(response.metadata["table-uuid"], expected.table_uuid);
-                assert_eq!(response.storage_credentials[0].prefix, format!("{}/", expected.warehouse_location));
-                assert_eq!(
-                    response.storage_credentials[1].prefix,
-                    table_metadata_location_for_client("warehouse", &expected.metadata_location)
-                );
-                let credentials = load_credentials_response(&reloaded, &backend, "warehouse", namespace, name, &issuer, None)
-                    .await
-                    .expect("fresh store credentials endpoint should bind the persisted identity");
-                assert_eq!(
-                    serde_json::to_value(&credentials.storage_credentials).expect("credential JSON"),
-                    serde_json::to_value(&response.storage_credentials).expect("delegated JSON")
-                );
-            }
+            .expect("destination namespace should be created");
         }
-    }
-}
-
-#[tokio::test]
-async fn credential_vending_rejects_corrupt_or_foreign_metadata_before_issuance_across_backings() {
-    for mode in [crate::table_catalog::TableCatalogBackingMode::ObjectBacked] {
-        let backend = TestTableCatalogObjectBackend::content_addressed();
-        let store = crate::table_catalog::ConfiguredTableCatalogStore::new_for_test(backend.clone(), mode);
-        let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace");
-        let created = create_standard_events_table(&store, &backend, &namespace).await;
         let before = store
             .load_table("warehouse", "analytics", "events")
             .await
             .expect("lookup")
             .expect("table");
+        store
+            .rename_table("warehouse", "analytics", "events", destination, "renamed_events")
+            .await
+            .expect("rename should succeed");
+        let renamed = store
+            .load_table("warehouse", destination, "renamed_events")
+            .await
+            .expect("lookup")
+            .expect("table");
+        assert_eq!(renamed.table_id, before.table_id);
+        assert_eq!(renamed.table_uuid, before.table_uuid);
+        assert_eq!(renamed.warehouse_location, before.warehouse_location);
+        assert_eq!(renamed.metadata_location, before.metadata_location);
+        assert_eq!(renamed.version_token, before.version_token);
+        assert_eq!(renamed.generation, before.generation);
         let issuer = RecordingTableCredentialIssuer::default();
-        let mut foreign_uuid = created.metadata.clone();
-        foreign_uuid["table-uuid"] = serde_json::Value::from("foreign-table-uuid");
-        let mut foreign_warehouse = created.metadata.clone();
-        foreign_warehouse["location"] = serde_json::Value::from("s3://warehouse/tables/another-table");
-        let mut cross_bucket = created.metadata.clone();
-        cross_bucket["location"] = serde_json::Value::from("s3://other/tables/another-table");
-        let mut missing_uuid = created.metadata.clone();
-        missing_uuid.as_object_mut().expect("metadata object").remove("table-uuid");
-        let mut unsupported_format = created.metadata.clone();
-        unsupported_format["format-version"] = serde_json::Value::from(99);
-        for metadata in [
-            foreign_uuid,
-            foreign_warehouse,
-            cross_bucket,
-            missing_uuid,
-            unsupported_format,
-            serde_json::Value::Null,
-        ] {
-            backend.put_json("warehouse", &before.metadata_location, metadata).await;
-            let credentials_error = load_credentials_response(&store, &backend, "warehouse", &namespace, "events", &issuer, None)
+        let delegated = load_table_response_with_credentials(
+            &store,
+            &backend,
+            "warehouse",
+            &destination_namespace,
+            "renamed_events",
+            &issuer,
+            None,
+        )
+        .await
+        .expect("renamed table should vend credentials for its retained metadata");
+        let credentials =
+            load_credentials_response(&store, &backend, "warehouse", &destination_namespace, "renamed_events", &issuer, None)
                 .await
-                .expect_err("invalid persisted metadata must not produce credentials");
-            let delegated_error =
-                load_table_response_with_credentials(&store, &backend, "warehouse", &namespace, "events", &issuer, None)
-                    .await
-                    .expect_err("delegated load must fail closed");
-            for error in [credentials_error, delegated_error] {
-                assert_eq!(error.status_code(), Some(StatusCode::INTERNAL_SERVER_ERROR));
-                assert_eq!(error.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_REST.into()));
-                assert_eq!(error.message(), Some("persisted table metadata is invalid"));
-            }
-            assert_eq!(issuer.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-            let after = store
-                .load_table("warehouse", "analytics", "events")
-                .await
-                .expect("lookup")
-                .expect("table");
-            assert_eq!(after.table_uuid, before.table_uuid);
-            assert_eq!(after.metadata_location, before.metadata_location);
-            assert_eq!(after.version_token, before.version_token);
-            assert_eq!(after.generation, before.generation);
-        }
-        let disabled =
-            load_credentials_response(&store, &backend, "warehouse", &namespace, "events", &DisabledTableCredentialIssuer, None)
-                .await
-                .expect("disabled vending should not read or validate metadata");
-        assert!(disabled.storage_credentials.is_empty());
-        backend
-            .put_json("warehouse", &before.metadata_location, created.metadata)
-            .await;
-        backend.fail_next_read("warehouse", &before.metadata_location).await;
-        let read_error = load_credentials_response(&store, &backend, "warehouse", &namespace, "events", &issuer, None)
+                .expect("credentials endpoint should accept the retained metadata");
+        assert_eq!(
+            serde_json::to_value(&credentials.storage_credentials).expect("credential JSON"),
+            serde_json::to_value(&delegated.storage_credentials).expect("delegated JSON")
+        );
+        assert_eq!(delegated.metadata["table-uuid"], before.table_uuid);
+        assert_eq!(delegated.storage_credentials.len(), 2);
+        assert_eq!(delegated.storage_credentials[0].prefix, format!("{}/", before.warehouse_location));
+        assert_eq!(
+            delegated.storage_credentials[1].prefix,
+            table_metadata_location_for_client("warehouse", &before.metadata_location)
+        );
+        let missing = load_table_response_with_credentials(&store, &backend, "warehouse", &source, "events", &issuer, None)
             .await
-            .expect_err("metadata read failure must prevent issuance");
-        assert_eq!(read_error.status_code(), Some(StatusCode::INTERNAL_SERVER_ERROR));
-        assert_eq!(read_error.message(), Some("persisted table metadata is invalid"));
-        backend
-            .delete_object("warehouse", &before.metadata_location)
-            .await
-            .expect("remove metadata fixture");
-        let missing_metadata = load_credentials_response(&store, &backend, "warehouse", &namespace, "events", &issuer, None)
-            .await
-            .expect_err("missing metadata must prevent issuance");
-        assert_eq!(missing_metadata.status_code(), Some(StatusCode::INTERNAL_SERVER_ERROR));
-        assert_eq!(issuer.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let missing =
-            load_credentials_response(&store, &backend, "warehouse", &namespace, "missing", &DisabledTableCredentialIssuer, None)
-                .await
-                .expect_err("disabled vending must still reject missing tables");
+            .expect_err("old identifier must not remain loadable");
         assert_eq!(missing.status_code(), Some(StatusCode::NOT_FOUND));
+        let request: CreateTableRequest = serde_json::from_value(serde_json::json!({
+            "name": "events", "schema": {"type": "struct", "schema-id": 0, "fields": []}
+        }))
+        .expect("recreate request");
+        create_table_response(
+            &store,
+            &TableCommitObjectBackend::trusted(backend.clone()),
+            "warehouse",
+            &source,
+            request,
+            true,
+        )
+        .await
+        .expect("old identifier should be reusable");
+        let recreated = store
+            .load_table("warehouse", "analytics", "events")
+            .await
+            .expect("lookup")
+            .expect("table");
+        assert_ne!(recreated.table_id, renamed.table_id);
+        assert_ne!(recreated.table_uuid, renamed.table_uuid);
+        assert_ne!(recreated.metadata_location, renamed.metadata_location);
+        assert_ne!(recreated.warehouse_location, renamed.warehouse_location);
+        let metadata_object = table_metadata_location_for_catalog("warehouse", &renamed.metadata_location).expect("metadata key");
+        let prefix = renamed
+            .warehouse_location
+            .strip_prefix("s3://warehouse/")
+            .expect("warehouse prefix");
+        let policy = table_credential_session_policy(&renamed, &format!("{prefix}/"), &metadata_object).expect("session policy");
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        for (object, allowed) in [
+            (metadata_object.clone(), true),
+            (format!("{metadata_object}.neighbor"), false),
+            (
+                table_metadata_location_for_catalog("warehouse", &recreated.metadata_location).expect("recreated key"),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                policy
+                    .is_allowed(&rustfs_policy::policy::Args {
+                        account: "temporary-access-key",
+                        groups: &None,
+                        action: Action::S3Action(rustfs_policy::policy::action::S3Action::GetObjectAction),
+                        bucket: "warehouse",
+                        conditions: &conditions,
+                        is_owner: false,
+                        object: &object,
+                        claims: &claims,
+                        deny_only: false,
+                    })
+                    .await,
+                allowed,
+                "{destination} {object}"
+            );
+        }
+        let reloaded = ConfiguredTableCatalogStore::new_for_test(backend.clone(), TableCatalogBackingMode::ObjectBacked);
+        for (namespace, name, expected) in [
+            (&destination_namespace, "renamed_events", &renamed),
+            (&source, "events", &recreated),
+        ] {
+            let response = load_table_response_with_credentials(&reloaded, &backend, "warehouse", namespace, name, &issuer, None)
+                .await
+                .expect("fresh store should vend for the correct persisted identity");
+            assert_eq!(response.metadata["table-uuid"], expected.table_uuid);
+            assert_eq!(response.storage_credentials[0].prefix, format!("{}/", expected.warehouse_location));
+            assert_eq!(
+                response.storage_credentials[1].prefix,
+                table_metadata_location_for_client("warehouse", &expected.metadata_location)
+            );
+            let credentials = load_credentials_response(&reloaded, &backend, "warehouse", namespace, name, &issuer, None)
+                .await
+                .expect("fresh store credentials endpoint should bind the persisted identity");
+            assert_eq!(
+                serde_json::to_value(&credentials.storage_credentials).expect("credential JSON"),
+                serde_json::to_value(&response.storage_credentials).expect("delegated JSON")
+            );
+        }
     }
+}
+
+#[tokio::test]
+async fn credential_vending_rejects_corrupt_or_foreign_metadata_before_issuance() {
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = ConfiguredTableCatalogStore::new_for_test(backend.clone(), TableCatalogBackingMode::ObjectBacked);
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace");
+    let created = create_standard_events_table(&store, &backend, &namespace).await;
+    let before = store
+        .load_table("warehouse", "analytics", "events")
+        .await
+        .expect("lookup")
+        .expect("table");
+    let issuer = RecordingTableCredentialIssuer::default();
+    let mut foreign_uuid = created.metadata.clone();
+    foreign_uuid["table-uuid"] = serde_json::Value::from("foreign-table-uuid");
+    let mut foreign_warehouse = created.metadata.clone();
+    foreign_warehouse["location"] = serde_json::Value::from("s3://warehouse/tables/another-table");
+    let mut cross_bucket = created.metadata.clone();
+    cross_bucket["location"] = serde_json::Value::from("s3://other/tables/another-table");
+    let mut missing_uuid = created.metadata.clone();
+    missing_uuid.as_object_mut().expect("metadata object").remove("table-uuid");
+    let mut unsupported_format = created.metadata.clone();
+    unsupported_format["format-version"] = serde_json::Value::from(99);
+    for metadata in [
+        foreign_uuid,
+        foreign_warehouse,
+        cross_bucket,
+        missing_uuid,
+        unsupported_format,
+        serde_json::Value::Null,
+    ] {
+        backend.put_json("warehouse", &before.metadata_location, metadata).await;
+        let credentials_error = load_credentials_response(&store, &backend, "warehouse", &namespace, "events", &issuer, None)
+            .await
+            .expect_err("invalid persisted metadata must not produce credentials");
+        let delegated_error =
+            load_table_response_with_credentials(&store, &backend, "warehouse", &namespace, "events", &issuer, None)
+                .await
+                .expect_err("delegated load must fail closed");
+        for error in [credentials_error, delegated_error] {
+            assert_eq!(error.status_code(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+            assert_eq!(error.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_REST.into()));
+            assert_eq!(error.message(), Some("persisted table metadata is invalid"));
+        }
+        assert_eq!(issuer.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let after = store
+            .load_table("warehouse", "analytics", "events")
+            .await
+            .expect("lookup")
+            .expect("table");
+        assert_eq!(after.table_uuid, before.table_uuid);
+        assert_eq!(after.metadata_location, before.metadata_location);
+        assert_eq!(after.version_token, before.version_token);
+        assert_eq!(after.generation, before.generation);
+    }
+    let disabled =
+        load_credentials_response(&store, &backend, "warehouse", &namespace, "events", &DisabledTableCredentialIssuer, None)
+            .await
+            .expect("disabled vending should not read or validate metadata");
+    assert!(disabled.storage_credentials.is_empty());
+    backend
+        .put_json("warehouse", &before.metadata_location, created.metadata)
+        .await;
+    backend.fail_next_read("warehouse", &before.metadata_location).await;
+    let read_error = load_credentials_response(&store, &backend, "warehouse", &namespace, "events", &issuer, None)
+        .await
+        .expect_err("metadata read failure must prevent issuance");
+    assert_eq!(read_error.status_code(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+    assert_eq!(read_error.message(), Some("persisted table metadata is invalid"));
+    backend
+        .delete_object("warehouse", &before.metadata_location)
+        .await
+        .expect("remove metadata fixture");
+    let missing_metadata = load_credentials_response(&store, &backend, "warehouse", &namespace, "events", &issuer, None)
+        .await
+        .expect_err("missing metadata must prevent issuance");
+    assert_eq!(missing_metadata.status_code(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+    assert_eq!(issuer.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let missing =
+        load_credentials_response(&store, &backend, "warehouse", &namespace, "missing", &DisabledTableCredentialIssuer, None)
+            .await
+            .expect_err("disabled vending must still reject missing tables");
+    assert_eq!(missing.status_code(), Some(StatusCode::NOT_FOUND));
 }
 
 #[tokio::test]
@@ -1054,6 +1028,14 @@ async fn disable_table_bucket_preserves_objects_and_can_be_reenabled() {
 fn catalog_config_response_lists_standard_rest_endpoints() {
     let response = temp_env::with_var_unset(crate::table_catalog::ENV_TABLE_CATALOG_BACKING, || catalog_config_response(None))
         .expect("catalog config should build");
+    let explicit = temp_env::with_var(
+        crate::table_catalog::ENV_TABLE_CATALOG_BACKING,
+        Some(crate::table_catalog::TABLE_CATALOG_BACKING_OBJECT),
+        || catalog_config_response(None),
+    )
+    .expect("explicit object backing should build the catalog config");
+    assert_eq!(explicit, response);
+    assert!(!response.overrides.contains_key(CATALOG_BACKING_CONFIG_KEY));
 
     assert_eq!(response.defaults.get(WAREHOUSE_PROPERTY).map(String::as_str), Some(DEFAULT_WAREHOUSE_ID));
     assert_eq!(
@@ -1093,6 +1075,16 @@ fn catalog_config_response_lists_standard_rest_endpoints() {
     assert_eq!(response.admin_discovery.extensions_catalog, "/rustfs/admin/v4/extensions/catalog");
     assert_eq!(response.endpoints.as_slice(), TABLE_CATALOG_ENDPOINTS);
     assert!(response.endpoints.iter().all(|endpoint| endpoint.contains("/v1/{prefix}/")));
+}
+
+#[test]
+#[serial_test::serial]
+fn catalog_config_response_rejects_retired_backing() {
+    let error = temp_env::with_var(crate::table_catalog::ENV_TABLE_CATALOG_BACKING, Some("durable-strong"), || {
+        catalog_config_response(None)
+    })
+    .expect_err("retired backing should be rejected");
+    assert_eq!(error.status_code(), Some(StatusCode::BAD_REQUEST));
 }
 
 #[test]
@@ -4335,17 +4327,17 @@ fn table_metadata_file_name_scoping_is_bounded_and_identity_sensitive() {
 
 #[tokio::test]
 async fn object_catalog_cross_namespace_rename_accepts_isolated_standard_commits() {
-    assert_renamed_and_recreated_table_commits(crate::table_catalog::TableCatalogBackingMode::ObjectBacked, "curated").await;
+    assert_renamed_and_recreated_table_commits("curated").await;
 }
 
 #[tokio::test]
 async fn object_catalog_same_namespace_rename_accepts_isolated_standard_commits() {
-    assert_renamed_and_recreated_table_commits(crate::table_catalog::TableCatalogBackingMode::ObjectBacked, "analytics").await;
+    assert_renamed_and_recreated_table_commits("analytics").await;
 }
 
-async fn assert_renamed_and_recreated_table_commits(mode: crate::table_catalog::TableCatalogBackingMode, destination: &str) {
+async fn assert_renamed_and_recreated_table_commits(destination: &str) {
     let metadata_backend = TestTableCatalogObjectBackend::content_addressed();
-    let store = crate::table_catalog::ConfiguredTableCatalogStore::new_for_test(metadata_backend.clone(), mode);
+    let store = ConfiguredTableCatalogStore::new_for_test(metadata_backend.clone(), TableCatalogBackingMode::ObjectBacked);
     let source_namespace = crate::table_catalog::Namespace::parse("analytics").expect("source namespace should parse");
     let destination_namespace = crate::table_catalog::Namespace::parse(destination).expect("destination namespace should parse");
     create_standard_events_table(&store, &metadata_backend, &source_namespace).await;
@@ -4632,7 +4624,7 @@ async fn assert_renamed_and_recreated_table_commits(mode: crate::table_catalog::
                 .expect("metadata lookup should succeed")
         );
     }
-    let restarted = crate::table_catalog::ConfiguredTableCatalogStore::new_for_test(metadata_backend, mode);
+    let restarted = ConfiguredTableCatalogStore::new_for_test(metadata_backend, TableCatalogBackingMode::ObjectBacked);
     assert_eq!(
         restarted.load_table("warehouse", destination, "events_v2").await.unwrap(),
         Some(committed)

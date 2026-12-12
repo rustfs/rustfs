@@ -257,10 +257,6 @@ mod tests {
 
     type TestStore = ConfiguredTableCatalogStore<TestCatalogObjectBackend>;
 
-    fn backings() -> [TableCatalogBackingMode; 1] {
-        [TableCatalogBackingMode::ObjectBacked]
-    }
-
     fn enabled_config() -> TableMaintenanceConfig {
         TableMaintenanceConfig {
             background_enabled: true,
@@ -360,451 +356,426 @@ mod tests {
 
     #[tokio::test]
     async fn periodic_queue_is_idempotent_and_never_runs_delete_worker() {
-        for backing in backings() {
-            let backend = TestCatalogObjectBackend::default();
-            let store = TestStore::new_for_test(backend.clone(), backing);
-            let table = seed_table(&store, &backend, "analytics", "sales", "orders", Some(enabled_config())).await;
-            let namespace = Namespace::parse(&table.namespace).expect("fixture namespace");
-            let name = IdentifierSegment::parse(&table.table).expect("fixture table");
-            let orphan = default_table_metadata_file_path(&namespace, &name, "00000.metadata.json");
+        let backend = TestCatalogObjectBackend::default();
+        let store = TestStore::new_for_test(backend.clone(), TableCatalogBackingMode::ObjectBacked);
+        let table = seed_table(&store, &backend, "analytics", "sales", "orders", Some(enabled_config())).await;
+        let namespace = Namespace::parse(&table.namespace).expect("fixture namespace");
+        let name = IdentifierSegment::parse(&table.table).expect("fixture table");
+        let orphan = default_table_metadata_file_path(&namespace, &name, "00000.metadata.json");
+        backend
+            .seed_object(&table.table_bucket, &orphan, br#"{"metadata-log":[]}"#.to_vec())
+            .await;
+        let mut scheduler =
+            PeriodicMaintenanceScheduler::new(store.clone(), vec![table.table_bucket.clone()], StdDuration::from_secs(300));
+
+        run_pass(&mut scheduler).await.expect("first periodic pass queues work");
+        let queued = current(&store, &table).await.expect("queued job");
+        assert_eq!(queued.job.status, TableMetadataMaintenanceJobStatus::Queued);
+        assert_eq!(queued.job.operation, TableMetadataMaintenanceOperation::Delete);
+        assert!(queued.job.worker_id.is_none());
+        assert_eq!(queued.job.attempt, 0);
+        assert!(
             backend
-                .seed_object(&table.table_bucket, &orphan, br#"{"metadata-log":[]}"#.to_vec())
-                .await;
-            let mut scheduler =
-                PeriodicMaintenanceScheduler::new(store.clone(), vec![table.table_bucket.clone()], StdDuration::from_secs(300));
+                .read_object(&table.table_bucket, &orphan)
+                .await
+                .expect("read orphan")
+                .is_some()
+        );
+        assert!(backend.state.lock().await.delete_attempts.is_empty());
+        assert_eq!(
+            store
+                .load_table(&table.table_bucket, &table.namespace, &table.table)
+                .await
+                .expect("read unchanged table"),
+            Some(table.clone())
+        );
 
-            run_pass(&mut scheduler).await.expect("first periodic pass queues work");
-            let queued = current(&store, &table).await.expect("queued job");
-            assert_eq!(queued.job.status, TableMetadataMaintenanceJobStatus::Queued);
-            assert_eq!(queued.job.operation, TableMetadataMaintenanceOperation::Delete);
-            assert!(queued.job.worker_id.is_none());
-            assert_eq!(queued.job.attempt, 0);
-            assert!(
-                backend
-                    .read_object(&table.table_bucket, &orphan)
-                    .await
-                    .expect("read orphan")
-                    .is_some()
-            );
-            assert!(backend.state.lock().await.delete_attempts.is_empty());
-            assert_eq!(
-                store
-                    .load_table(&table.table_bucket, &table.namespace, &table.table)
-                    .await
-                    .expect("read unchanged table"),
-                Some(table.clone())
-            );
-
-            let versions = object_versions(&backend).await;
-            run_pass(&mut scheduler).await.expect("repeated pass skips queued work");
-            assert_eq!(
-                object_versions(&backend).await,
-                versions,
-                "queue-only repetition must not rewrite history or aliases"
-            );
-        }
+        let versions = object_versions(&backend).await;
+        run_pass(&mut scheduler).await.expect("repeated pass skips queued work");
+        assert_eq!(
+            object_versions(&backend).await,
+            versions,
+            "queue-only repetition must not rewrite history or aliases"
+        );
     }
 
     #[tokio::test]
     async fn periodic_queue_respects_disabled_paused_and_inherited_configuration() {
-        for backing in backings() {
-            let backend = TestCatalogObjectBackend::default();
-            let store = TestStore::new_for_test(backend.clone(), backing);
-            let disabled = seed_table(&store, &backend, "disabled", "sales", "orders", None).await;
-            let paused = seed_table(
-                &store,
-                &backend,
-                "paused",
-                "sales",
-                "orders",
-                Some(TableMaintenanceConfig {
-                    worker_paused: true,
-                    ..enabled_config()
-                }),
+        let backend = TestCatalogObjectBackend::default();
+        let store = TestStore::new_for_test(backend.clone(), TableCatalogBackingMode::ObjectBacked);
+        let disabled = seed_table(&store, &backend, "disabled", "sales", "orders", None).await;
+        let paused = seed_table(
+            &store,
+            &backend,
+            "paused",
+            "sales",
+            "orders",
+            Some(TableMaintenanceConfig {
+                worker_paused: true,
+                ..enabled_config()
+            }),
+        )
+        .await;
+        let inherited = seed_table(&store, &backend, "inherited", "sales", "orders", None).await;
+        backend
+            .seed_object(
+                CATALOG_META_BUCKET,
+                &TableCatalogObjectPaths::default().table_bucket_maintenance_config_path("inherited"),
+                serde_json::to_vec(&enabled_config()).expect("serialize bucket defaults"),
             )
             .await;
-            let inherited = seed_table(&store, &backend, "inherited", "sales", "orders", None).await;
-            backend
-                .seed_object(
-                    CATALOG_META_BUCKET,
-                    &TableCatalogObjectPaths::default().table_bucket_maintenance_config_path("inherited"),
-                    serde_json::to_vec(&enabled_config()).expect("serialize bucket defaults"),
-                )
-                .await;
-            let mut scheduler = PeriodicMaintenanceScheduler::new(
-                store.clone(),
-                vec!["disabled".to_string(), "paused".to_string(), "inherited".to_string()],
-                StdDuration::from_secs(300),
-            );
-            run_pass(&mut scheduler).await.expect("configuration-aware pass");
-            assert!(
-                current(&store, &disabled).await.is_none(),
-                "disabled tables must not gain control history"
-            );
-            assert!(current(&store, &paused).await.is_none(), "paused tables must not gain control history");
-            let queued = current(&store, &inherited)
-                .await
-                .expect("bucket defaults must enable admission");
-            assert_eq!(queued.job.config_source, TableMaintenanceConfigSource::TableBucketDefault);
-            assert_eq!(queued.job.status, TableMetadataMaintenanceJobStatus::Queued);
-        }
+        let mut scheduler = PeriodicMaintenanceScheduler::new(
+            store.clone(),
+            vec!["disabled".to_string(), "paused".to_string(), "inherited".to_string()],
+            StdDuration::from_secs(300),
+        );
+        run_pass(&mut scheduler).await.expect("configuration-aware pass");
+        assert!(
+            current(&store, &disabled).await.is_none(),
+            "disabled tables must not gain control history"
+        );
+        assert!(current(&store, &paused).await.is_none(), "paused tables must not gain control history");
+        let queued = current(&store, &inherited)
+            .await
+            .expect("bucket defaults must enable admission");
+        assert_eq!(queued.job.config_source, TableMaintenanceConfigSource::TableBucketDefault);
+        assert_eq!(queued.job.status, TableMetadataMaintenanceJobStatus::Queued);
     }
 
     #[tokio::test]
     async fn periodic_queue_never_recovers_failed_expired_or_quarantined_jobs() {
-        for backing in backings() {
-            for status in [
-                TableMetadataMaintenanceJobStatus::Failed,
-                TableMetadataMaintenanceJobStatus::Queued,
-                TableMetadataMaintenanceJobStatus::Running,
-                TableMetadataMaintenanceJobStatus::Successful,
-            ] {
-                let backend = TestCatalogObjectBackend::default();
-                let store = TestStore::new_for_test(backend.clone(), backing);
-                let table = seed_table(&store, &backend, "analytics", "sales", "orders", Some(enabled_config())).await;
-                let mut report = store
-                    .run_table_maintenance_scheduler_once("analytics", "sales", "orders", "fixture".to_string())
-                    .await
-                    .expect("seed real queued report")
-                    .report;
-                report.job.status = status.clone();
-                report.job.attempt = 4;
-                report.job.max_retry_attempts = 3;
-                report.job.scheduled_at = Some(maintenance_timestamp(OffsetDateTime::UNIX_EPOCH));
-                report.job.heartbeat_at = report.job.scheduled_at.clone();
-                report.job.finished_at = report.job.scheduled_at.clone();
-                report.job.next_retry_after = None;
-                if status == TableMetadataMaintenanceJobStatus::Successful {
-                    report.job.quarantine_enabled = true;
-                    report.job.quarantined_object_count = 1;
-                    report.job.quarantine_retention_seconds = 3600;
-                }
-                seed_report(&backend, &table, &report).await;
-                let versions = object_versions(&backend).await;
-                let mut scheduler =
-                    PeriodicMaintenanceScheduler::new(store.clone(), vec!["analytics".to_string()], StdDuration::from_secs(300));
-                run_pass(&mut scheduler)
-                    .await
-                    .expect("manual recovery boundary is a normal skip");
-                assert_eq!(
-                    object_versions(&backend).await,
-                    versions,
-                    "periodic passes must preserve failed budgets, expired leases and quarantine"
-                );
+        for status in [
+            TableMetadataMaintenanceJobStatus::Failed,
+            TableMetadataMaintenanceJobStatus::Queued,
+            TableMetadataMaintenanceJobStatus::Running,
+            TableMetadataMaintenanceJobStatus::Successful,
+        ] {
+            let backend = TestCatalogObjectBackend::default();
+            let store = TestStore::new_for_test(backend.clone(), TableCatalogBackingMode::ObjectBacked);
+            let table = seed_table(&store, &backend, "analytics", "sales", "orders", Some(enabled_config())).await;
+            let mut report = store
+                .run_table_maintenance_scheduler_once("analytics", "sales", "orders", "fixture".to_string())
+                .await
+                .expect("seed real queued report")
+                .report;
+            report.job.status = status.clone();
+            report.job.attempt = 4;
+            report.job.max_retry_attempts = 3;
+            report.job.scheduled_at = Some(maintenance_timestamp(OffsetDateTime::UNIX_EPOCH));
+            report.job.heartbeat_at = report.job.scheduled_at.clone();
+            report.job.finished_at = report.job.scheduled_at.clone();
+            report.job.next_retry_after = None;
+            if status == TableMetadataMaintenanceJobStatus::Successful {
+                report.job.quarantine_enabled = true;
+                report.job.quarantined_object_count = 1;
+                report.job.quarantine_retention_seconds = 3600;
             }
+            seed_report(&backend, &table, &report).await;
+            let versions = object_versions(&backend).await;
+            let mut scheduler =
+                PeriodicMaintenanceScheduler::new(store.clone(), vec!["analytics".to_string()], StdDuration::from_secs(300));
+            run_pass(&mut scheduler)
+                .await
+                .expect("manual recovery boundary is a normal skip");
+            assert_eq!(
+                object_versions(&backend).await,
+                versions,
+                "periodic passes must preserve failed budgets, expired leases and quarantine"
+            );
         }
     }
 
     #[tokio::test]
     async fn periodic_queue_success_cooldown_requires_valid_persisted_timestamp() {
-        for backing in backings() {
-            let backend = TestCatalogObjectBackend::default();
-            let store = TestStore::new_for_test(backend.clone(), backing);
-            let table = seed_table(&store, &backend, "analytics", "sales", "orders", Some(enabled_config())).await;
-            let mut report = store
-                .run_table_maintenance_scheduler_once("analytics", "sales", "orders", "fixture".to_string())
-                .await
-                .expect("seed real report")
-                .report;
-            report.job.status = TableMetadataMaintenanceJobStatus::Successful;
-            report.job.finished_at = Some(maintenance_timestamp(OffsetDateTime::now_utc()));
+        let backend = TestCatalogObjectBackend::default();
+        let store = TestStore::new_for_test(backend.clone(), TableCatalogBackingMode::ObjectBacked);
+        let table = seed_table(&store, &backend, "analytics", "sales", "orders", Some(enabled_config())).await;
+        let mut report = store
+            .run_table_maintenance_scheduler_once("analytics", "sales", "orders", "fixture".to_string())
+            .await
+            .expect("seed real report")
+            .report;
+        report.job.status = TableMetadataMaintenanceJobStatus::Successful;
+        report.job.finished_at = Some(maintenance_timestamp(OffsetDateTime::now_utc()));
+        seed_report(&backend, &table, &report).await;
+        let mut scheduler =
+            PeriodicMaintenanceScheduler::new(store.clone(), vec!["analytics".to_string()], StdDuration::from_secs(300));
+        let versions = object_versions(&backend).await;
+        run_pass(&mut scheduler).await.expect("recent success is cooling down");
+        assert_eq!(object_versions(&backend).await, versions);
+        for timestamp in [None, Some("not-a-timestamp".to_string())] {
+            report.job.finished_at = timestamp;
             seed_report(&backend, &table, &report).await;
-            let mut scheduler =
-                PeriodicMaintenanceScheduler::new(store.clone(), vec!["analytics".to_string()], StdDuration::from_secs(300));
             let versions = object_versions(&backend).await;
-            run_pass(&mut scheduler).await.expect("recent success is cooling down");
-            assert_eq!(object_versions(&backend).await, versions);
-            for timestamp in [None, Some("not-a-timestamp".to_string())] {
-                report.job.finished_at = timestamp;
-                seed_report(&backend, &table, &report).await;
-                let versions = object_versions(&backend).await;
-                assert!(matches!(run_pass(&mut scheduler).await, Err(TableCatalogStoreError::Invalid(_))));
-                assert_eq!(object_versions(&backend).await, versions, "invalid cooldown must fail without a new job");
-            }
-            report.job.finished_at = Some(maintenance_timestamp(OffsetDateTime::UNIX_EPOCH));
-            seed_report(&backend, &table, &report).await;
-            run_pass(&mut scheduler).await.expect("expired cooldown permits a new job");
-            let queued = current(&store, &table).await.expect("next queue");
-            assert_eq!(queued.job.status, TableMetadataMaintenanceJobStatus::Queued);
-            assert_ne!(queued.job.job_id, report.job.job_id);
+            assert!(matches!(run_pass(&mut scheduler).await, Err(TableCatalogStoreError::Invalid(_))));
+            assert_eq!(object_versions(&backend).await, versions, "invalid cooldown must fail without a new job");
         }
+        report.job.finished_at = Some(maintenance_timestamp(OffsetDateTime::UNIX_EPOCH));
+        seed_report(&backend, &table, &report).await;
+        run_pass(&mut scheduler).await.expect("expired cooldown permits a new job");
+        let queued = current(&store, &table).await.expect("next queue");
+        assert_eq!(queued.job.status, TableMetadataMaintenanceJobStatus::Queued);
+        assert_ne!(queued.job.job_id, report.job.job_id);
     }
 
     #[tokio::test]
     async fn periodic_queue_pages_and_round_robins_buckets_across_passes() {
-        for backing in backings() {
-            let backend = TestCatalogObjectBackend::default();
-            let store = TestStore::new_for_test(backend.clone(), backing);
-            let buckets = ["first", "second", "third"];
-            let mut tables = Vec::new();
-            for bucket in buckets {
-                for index in 0..5 {
-                    tables.push(
-                        seed_table(
-                            &store,
-                            &backend,
-                            bucket,
-                            if index < 2 { "sales" } else { "support" },
-                            &format!("table{index}"),
-                            Some(enabled_config()),
-                        )
-                        .await,
-                    );
-                }
-            }
-            let mut scheduler = PeriodicMaintenanceScheduler::new(
-                store.clone(),
-                buckets.iter().map(|bucket| (*bucket).to_string()).collect(),
-                StdDuration::from_secs(300),
-            );
-            run_pass(&mut scheduler).await.expect("first bounded fair pass");
-            let mut per_bucket = BTreeMap::new();
-            for table in &tables {
-                if current(&store, table).await.is_some() {
-                    *per_bucket.entry(table.table_bucket.clone()).or_insert(0_usize) += 1;
-                }
-            }
-            assert_eq!(per_bucket.values().sum::<usize>(), PERIODIC_MAINTENANCE_TABLES_PER_PASS);
-            assert_eq!(per_bucket.len(), buckets.len(), "one bucket must not consume every admission");
-            assert!(per_bucket.values().all(|count| *count <= 3));
-            run_pass(&mut scheduler).await.expect("resume all retained cursors");
-            for table in &tables {
-                assert_eq!(
-                    current(&store, table)
-                        .await
-                        .expect("every table reached through retained cursors")
-                        .job
-                        .status,
-                    TableMetadataMaintenanceJobStatus::Queued
+        let backend = TestCatalogObjectBackend::default();
+        let store = TestStore::new_for_test(backend.clone(), TableCatalogBackingMode::ObjectBacked);
+        let buckets = ["first", "second", "third"];
+        let mut tables = Vec::new();
+        for bucket in buckets {
+            for index in 0..5 {
+                tables.push(
+                    seed_table(
+                        &store,
+                        &backend,
+                        bucket,
+                        if index < 2 { "sales" } else { "support" },
+                        &format!("table{index}"),
+                        Some(enabled_config()),
+                    )
+                    .await,
                 );
             }
+        }
+        let mut scheduler = PeriodicMaintenanceScheduler::new(
+            store.clone(),
+            buckets.iter().map(|bucket| (*bucket).to_string()).collect(),
+            StdDuration::from_secs(300),
+        );
+        run_pass(&mut scheduler).await.expect("first bounded fair pass");
+        let mut per_bucket = BTreeMap::new();
+        for table in &tables {
+            if current(&store, table).await.is_some() {
+                *per_bucket.entry(table.table_bucket.clone()).or_insert(0_usize) += 1;
+            }
+        }
+        assert_eq!(per_bucket.values().sum::<usize>(), PERIODIC_MAINTENANCE_TABLES_PER_PASS);
+        assert_eq!(per_bucket.len(), buckets.len(), "one bucket must not consume every admission");
+        assert!(per_bucket.values().all(|count| *count <= 3));
+        run_pass(&mut scheduler).await.expect("resume all retained cursors");
+        for table in &tables {
+            assert_eq!(
+                current(&store, table)
+                    .await
+                    .expect("every table reached through retained cursors")
+                    .job
+                    .status,
+                TableMetadataMaintenanceJobStatus::Queued
+            );
         }
     }
 
     #[tokio::test]
     async fn periodic_queue_cancelled_or_expired_pass_does_not_start_discovery() {
-        for backing in backings() {
-            let backend = TestCatalogObjectBackend::default();
-            let store = TestStore::new_for_test(backend.clone(), backing);
-            seed_table(&store, &backend, "analytics", "sales", "orders", Some(enabled_config())).await;
-            let mut scheduler =
-                PeriodicMaintenanceScheduler::new(store, vec!["analytics".to_string()], StdDuration::from_secs(300));
-            backend.reset_call_counts().await;
-            let cancelled = CancellationToken::new();
-            cancelled.cancel();
-            scheduler
-                .run_pass(&cancelled, Instant::now() + StdDuration::from_secs(60))
-                .await
-                .expect("cancelled pass");
-            scheduler
-                .run_pass(&CancellationToken::new(), Instant::now())
-                .await
-                .expect("expired pass");
-            assert_eq!(backend.read_call_count().await, 0);
-            assert_eq!(backend.list_call_count().await, 0);
-        }
+        let backend = TestCatalogObjectBackend::default();
+        let store = TestStore::new_for_test(backend.clone(), TableCatalogBackingMode::ObjectBacked);
+        seed_table(&store, &backend, "analytics", "sales", "orders", Some(enabled_config())).await;
+        let mut scheduler = PeriodicMaintenanceScheduler::new(store, vec!["analytics".to_string()], StdDuration::from_secs(300));
+        backend.reset_call_counts().await;
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        scheduler
+            .run_pass(&cancelled, Instant::now() + StdDuration::from_secs(60))
+            .await
+            .expect("cancelled pass");
+        scheduler
+            .run_pass(&CancellationToken::new(), Instant::now())
+            .await
+            .expect("expired pass");
+        assert_eq!(backend.read_call_count().await, 0);
+        assert_eq!(backend.list_call_count().await, 0);
     }
 
     #[tokio::test(start_paused = true)]
     async fn periodic_queue_retains_inflight_publication_after_cancellation_and_deadline() {
-        for backing in backings() {
-            let backend = TestCatalogObjectBackend::default();
-            let store = TestStore::new_for_test(backend.clone(), backing);
-            let first = seed_table(&store, &backend, "analytics", "sales", "a", Some(enabled_config())).await;
-            let second = seed_table(&store, &backend, "analytics", "sales", "b", Some(enabled_config())).await;
-            let namespace = Namespace::parse(&first.namespace).expect("fixture namespace");
-            let name = IdentifierSegment::parse(&first.table).expect("fixture table");
-            let path = TableCatalogObjectPaths::default().table_maintenance_current_job_path(
-                "analytics",
-                &namespace,
-                &name,
-                &first.table_id,
-            );
-            let pause = backend.pause_next_put(CATALOG_META_BUCKET, &path).await;
-            let mut scheduler =
-                PeriodicMaintenanceScheduler::new(store.clone(), vec!["analytics".to_string()], StdDuration::from_secs(300));
-            let cancellation = CancellationToken::new();
-            let runner_cancellation = cancellation.clone();
-            let deadline = Instant::now() + StdDuration::from_secs(30);
-            let task = tokio::spawn(async move { scheduler.run_pass(&runner_cancellation, deadline).await });
-            tokio::time::timeout(StdDuration::from_secs(5), pause.wait_started())
-                .await
-                .expect("queue reaches publication pause");
-            cancellation.cancel();
-            tokio::time::advance(StdDuration::from_secs(31)).await;
-            assert!(
-                !task.is_finished(),
-                "cancellation must retain the mutating future until its write returns"
-            );
-            pause.release();
-            task.await.expect("runner task").expect("in-flight queue completes");
-            assert_eq!(
-                current(&store, &first).await.expect("complete first publication").job.status,
-                TableMetadataMaintenanceJobStatus::Queued
-            );
-            assert!(
-                current(&store, &second).await.is_none(),
-                "no operation starts after cancellation or admission deadline"
-            );
-        }
+        let backend = TestCatalogObjectBackend::default();
+        let store = TestStore::new_for_test(backend.clone(), TableCatalogBackingMode::ObjectBacked);
+        let first = seed_table(&store, &backend, "analytics", "sales", "a", Some(enabled_config())).await;
+        let second = seed_table(&store, &backend, "analytics", "sales", "b", Some(enabled_config())).await;
+        let namespace = Namespace::parse(&first.namespace).expect("fixture namespace");
+        let name = IdentifierSegment::parse(&first.table).expect("fixture table");
+        let path = TableCatalogObjectPaths::default().table_maintenance_current_job_path(
+            "analytics",
+            &namespace,
+            &name,
+            &first.table_id,
+        );
+        let pause = backend.pause_next_put(CATALOG_META_BUCKET, &path).await;
+        let mut scheduler =
+            PeriodicMaintenanceScheduler::new(store.clone(), vec!["analytics".to_string()], StdDuration::from_secs(300));
+        let cancellation = CancellationToken::new();
+        let runner_cancellation = cancellation.clone();
+        let deadline = Instant::now() + StdDuration::from_secs(30);
+        let task = tokio::spawn(async move { scheduler.run_pass(&runner_cancellation, deadline).await });
+        tokio::time::timeout(StdDuration::from_secs(5), pause.wait_started())
+            .await
+            .expect("queue reaches publication pause");
+        cancellation.cancel();
+        tokio::time::advance(StdDuration::from_secs(31)).await;
+        assert!(
+            !task.is_finished(),
+            "cancellation must retain the mutating future until its write returns"
+        );
+        pause.release();
+        task.await.expect("runner task").expect("in-flight queue completes");
+        assert_eq!(
+            current(&store, &first).await.expect("complete first publication").job.status,
+            TableMetadataMaintenanceJobStatus::Queued
+        );
+        assert!(
+            current(&store, &second).await.is_none(),
+            "no operation starts after cancellation or admission deadline"
+        );
     }
 
     #[tokio::test]
     async fn periodic_queue_atomic_guard_rejects_a_claim_changed_during_planning() {
-        for backing in backings() {
-            let backend = TestCatalogObjectBackend::default();
-            let store = TestStore::new_for_test(backend.clone(), backing);
-            let table = seed_table(&store, &backend, "analytics", "sales", "orders", Some(enabled_config())).await;
-            let pause = backend.pause_next_read(&table.table_bucket, &table.metadata_location).await;
-            let claimant = store.clone();
-            let observed = table.clone();
-            let task = tokio::spawn(async move {
-                claimant
-                    .queue_periodic_table_maintenance(&observed, "first".to_string(), None)
-                    .await
-            });
-            tokio::time::timeout(StdDuration::from_secs(5), pause.wait_started())
+        let backend = TestCatalogObjectBackend::default();
+        let store = TestStore::new_for_test(backend.clone(), TableCatalogBackingMode::ObjectBacked);
+        let table = seed_table(&store, &backend, "analytics", "sales", "orders", Some(enabled_config())).await;
+        let pause = backend.pause_next_read(&table.table_bucket, &table.metadata_location).await;
+        let claimant = store.clone();
+        let observed = table.clone();
+        let task = tokio::spawn(async move {
+            claimant
+                .queue_periodic_table_maintenance(&observed, "first".to_string(), None)
                 .await
-                .expect("first claimant starts unlocked planning");
-            let winner = store
-                .queue_periodic_table_maintenance(&table, "second".to_string(), None)
+        });
+        tokio::time::timeout(StdDuration::from_secs(5), pause.wait_started())
+            .await
+            .expect("first claimant starts unlocked planning");
+        let winner = store
+            .queue_periodic_table_maintenance(&table, "second".to_string(), None)
+            .await
+            .expect("second claimant wins while first is planning");
+        let versions = object_versions(&backend).await;
+        pause.release();
+        assert!(matches!(
+            task.await.expect("first claimant task"),
+            Err(TableCatalogStoreError::Conflict(_))
+        ));
+        assert_eq!(
+            current(&store, &table).await.expect("winning current job").job.job_id,
+            winner.report.job.job_id
+        );
+        assert_eq!(object_versions(&backend).await, versions, "a stale claim must not publish any sidecar");
+        assert_eq!(
+            store
+                .load_table(&table.table_bucket, &table.namespace, &table.table)
                 .await
-                .expect("second claimant wins while first is planning");
-            let versions = object_versions(&backend).await;
-            pause.release();
-            assert!(matches!(
-                task.await.expect("first claimant task"),
-                Err(TableCatalogStoreError::Conflict(_))
-            ));
-            assert_eq!(
-                current(&store, &table).await.expect("winning current job").job.job_id,
-                winner.report.job.job_id
-            );
-            assert_eq!(object_versions(&backend).await, versions, "a stale claim must not publish any sidecar");
-            assert_eq!(
-                store
-                    .load_table(&table.table_bucket, &table.namespace, &table.table)
-                    .await
-                    .expect("read table"),
-                Some(table)
-            );
-        }
+                .expect("read table"),
+            Some(table)
+        );
     }
 
     #[tokio::test]
     async fn periodic_queue_atomic_guard_rejects_changed_identity_config_and_partial_aliases() {
-        for backing in backings() {
-            let backend = TestCatalogObjectBackend::default();
-            let store = TestStore::new_for_test(backend.clone(), backing);
-            let table = seed_table(&store, &backend, "analytics", "sales", "orders", Some(enabled_config())).await;
-            let mut old_identity = table.clone();
-            old_identity.table_id = uuid::Uuid::new_v4().to_string();
-            let versions = object_versions(&backend).await;
-            assert!(matches!(
-                store
-                    .queue_periodic_table_maintenance(&old_identity, "periodic".to_string(), None)
-                    .await,
-                Err(TableCatalogStoreError::Conflict(_))
-            ));
-            assert_eq!(object_versions(&backend).await, versions);
-
-            for config in [
-                TableMaintenanceConfig::default(),
-                TableMaintenanceConfig {
-                    worker_paused: true,
-                    ..enabled_config()
-                },
-            ] {
-                store
-                    .put_table_maintenance_config("analytics", "sales", "orders", config)
-                    .await
-                    .expect("change config after selection");
-                let versions = object_versions(&backend).await;
-                assert!(matches!(
-                    store
-                        .queue_periodic_table_maintenance(&table, "periodic".to_string(), None)
-                        .await,
-                    Err(TableCatalogStoreError::Conflict(_))
-                ));
-                assert_eq!(
-                    object_versions(&backend).await,
-                    versions,
-                    "changed config must not cause Disabled or Paused control writes"
-                );
-            }
+        let backend = TestCatalogObjectBackend::default();
+        let store = TestStore::new_for_test(backend.clone(), TableCatalogBackingMode::ObjectBacked);
+        let table = seed_table(&store, &backend, "analytics", "sales", "orders", Some(enabled_config())).await;
+        let mut old_identity = table.clone();
+        old_identity.table_id = uuid::Uuid::new_v4().to_string();
+        let versions = object_versions(&backend).await;
+        assert!(matches!(
             store
-                .put_table_maintenance_config("analytics", "sales", "orders", enabled_config())
+                .queue_periodic_table_maintenance(&old_identity, "periodic".to_string(), None)
+                .await,
+            Err(TableCatalogStoreError::Conflict(_))
+        ));
+        assert_eq!(object_versions(&backend).await, versions);
+
+        for config in [
+            TableMaintenanceConfig::default(),
+            TableMaintenanceConfig {
+                worker_paused: true,
+                ..enabled_config()
+            },
+        ] {
+            store
+                .put_table_maintenance_config("analytics", "sales", "orders", config)
                 .await
-                .expect("restore fixture config");
-            let mut report = store
-                .run_table_maintenance_scheduler_once("analytics", "sales", "orders", "fixture".to_string())
-                .await
-                .expect("seed full report")
-                .report;
-            report.job.status = TableMetadataMaintenanceJobStatus::Successful;
-            report.job.finished_at = Some(maintenance_timestamp(OffsetDateTime::UNIX_EPOCH));
-            seed_report(&backend, &table, &report).await;
-            let expected = table_maintenance_scheduler_job_summary(&report);
-            report.job.status = TableMetadataMaintenanceJobStatus::Failed;
-            let namespace = Namespace::parse(&table.namespace).expect("fixture namespace");
-            let name = IdentifierSegment::parse(&table.table).expect("fixture table");
-            let latest = TableCatalogObjectPaths::default().table_maintenance_latest_job_path(
-                "analytics",
-                &namespace,
-                &name,
-                &table.table_id,
-            );
-            backend
-                .seed_object(
-                    CATALOG_META_BUCKET,
-                    &latest,
-                    serde_json::to_vec(&report).expect("serialize partial publication"),
-                )
-                .await;
+                .expect("change config after selection");
             let versions = object_versions(&backend).await;
             assert!(matches!(
                 store
-                    .queue_periodic_table_maintenance(&table, "periodic".to_string(), Some(&expected))
+                    .queue_periodic_table_maintenance(&table, "periodic".to_string(), None)
                     .await,
                 Err(TableCatalogStoreError::Conflict(_))
             ));
             assert_eq!(
                 object_versions(&backend).await,
                 versions,
-                "partial report publication requires explicit recovery"
+                "changed config must not cause Disabled or Paused control writes"
             );
         }
+        store
+            .put_table_maintenance_config("analytics", "sales", "orders", enabled_config())
+            .await
+            .expect("restore fixture config");
+        let mut report = store
+            .run_table_maintenance_scheduler_once("analytics", "sales", "orders", "fixture".to_string())
+            .await
+            .expect("seed full report")
+            .report;
+        report.job.status = TableMetadataMaintenanceJobStatus::Successful;
+        report.job.finished_at = Some(maintenance_timestamp(OffsetDateTime::UNIX_EPOCH));
+        seed_report(&backend, &table, &report).await;
+        let expected = table_maintenance_scheduler_job_summary(&report);
+        report.job.status = TableMetadataMaintenanceJobStatus::Failed;
+        let namespace = Namespace::parse(&table.namespace).expect("fixture namespace");
+        let name = IdentifierSegment::parse(&table.table).expect("fixture table");
+        let latest =
+            TableCatalogObjectPaths::default().table_maintenance_latest_job_path("analytics", &namespace, &name, &table.table_id);
+        backend
+            .seed_object(
+                CATALOG_META_BUCKET,
+                &latest,
+                serde_json::to_vec(&report).expect("serialize partial publication"),
+            )
+            .await;
+        let versions = object_versions(&backend).await;
+        assert!(matches!(
+            store
+                .queue_periodic_table_maintenance(&table, "periodic".to_string(), Some(&expected))
+                .await,
+            Err(TableCatalogStoreError::Conflict(_))
+        ));
+        assert_eq!(
+            object_versions(&backend).await,
+            versions,
+            "partial report publication requires explicit recovery"
+        );
     }
 
     #[tokio::test]
     async fn periodic_queue_empty_discovery_is_bounded_and_inactive_buckets_are_skipped() {
-        for backing in backings() {
-            let backend = TestCatalogObjectBackend::default();
-            let store = TestStore::new_for_test(backend.clone(), backing);
-            store
-                .put_table_bucket(test_bucket_entry("empty"))
-                .await
-                .expect("empty active bucket");
-            let mut inactive = test_bucket_entry("inactive");
-            inactive.state = TableCatalogEntryState::Deleted;
-            store.put_table_bucket(inactive).await.expect("inactive fixture bucket");
-            backend.reset_call_counts().await;
-            let versions = object_versions(&backend).await;
-            let mut scheduler = PeriodicMaintenanceScheduler::new(
-                store,
-                vec!["empty".to_string(), "inactive".to_string(), "missing".to_string()],
-                StdDuration::from_secs(300),
-            );
-            run_pass(&mut scheduler)
-                .await
-                .expect("bounded discovery with no eligible tables");
-            assert_eq!(object_versions(&backend).await, versions);
-            assert!(
-                backend.list_call_count().await <= PERIODIC_MAINTENANCE_DISCOVERY_STEPS_PER_PASS,
-                "empty discovery must stop at the pass budget"
-            );
-            assert_eq!(scheduler.next_bucket, PERIODIC_MAINTENANCE_DISCOVERY_STEPS_PER_PASS % 3);
-        }
+        let backend = TestCatalogObjectBackend::default();
+        let store = TestStore::new_for_test(backend.clone(), TableCatalogBackingMode::ObjectBacked);
+        store
+            .put_table_bucket(test_bucket_entry("empty"))
+            .await
+            .expect("empty active bucket");
+        let mut inactive = test_bucket_entry("inactive");
+        inactive.state = TableCatalogEntryState::Deleted;
+        store.put_table_bucket(inactive).await.expect("inactive fixture bucket");
+        backend.reset_call_counts().await;
+        let versions = object_versions(&backend).await;
+        let mut scheduler = PeriodicMaintenanceScheduler::new(
+            store,
+            vec!["empty".to_string(), "inactive".to_string(), "missing".to_string()],
+            StdDuration::from_secs(300),
+        );
+        run_pass(&mut scheduler)
+            .await
+            .expect("bounded discovery with no eligible tables");
+        assert_eq!(object_versions(&backend).await, versions);
+        assert!(
+            backend.list_call_count().await <= PERIODIC_MAINTENANCE_DISCOVERY_STEPS_PER_PASS,
+            "empty discovery must stop at the pass budget"
+        );
+        assert_eq!(scheduler.next_bucket, PERIODIC_MAINTENANCE_DISCOVERY_STEPS_PER_PASS % 3);
     }
 
     #[tokio::test]
