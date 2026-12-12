@@ -17,7 +17,9 @@ use std::sync::Mutex as StdMutex;
 
 type Samples = StdArc<StdMutex<Vec<(String, f64)>>>;
 
+#[derive(Default)]
 struct FlushMetricsRecorder {
+    scoped_bytes: StdArc<std::sync::atomic::AtomicU64>,
     samples: Samples,
 }
 
@@ -51,7 +53,10 @@ impl metrics::Recorder for FlushMetricsRecorder {
     fn describe_gauge(&self, _: metrics::KeyName, _: Option<metrics::Unit>, _: metrics::SharedString) {}
     fn describe_histogram(&self, _: metrics::KeyName, _: Option<metrics::Unit>, _: metrics::SharedString) {}
 
-    fn register_counter(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        if key_with_labels(key) == "rustfs_heal_mrf_journal_write_bytes_total|path=scoped" {
+            return metrics::Counter::from_arc(self.scoped_bytes.clone());
+        }
         metrics::Counter::noop()
     }
 
@@ -110,9 +115,7 @@ async fn flush_records_component_phase_and_duration_metrics() {
     runtime
         .admit_partial_write(partial_intent("metrics-object"), Some(Uuid::new_v4()))
         .expect("admit a durable responsibility");
-    let recorder = FlushMetricsRecorder {
-        samples: StdArc::default(),
-    };
+    let recorder = FlushMetricsRecorder::default();
     let mut flush = Box::pin(runtime.flush());
     let persisted = futures::future::poll_fn(|cx| metrics::with_local_recorder(&recorder, || flush.as_mut().poll(cx))).await;
     assert!(persisted, "the fixture disk set must persist the checkpoint");
@@ -121,6 +124,7 @@ async fn flush_records_component_phase_and_duration_metrics() {
         ("rustfs_heal_mrf_flush_seconds", "path=checkpoint"),
         ("rustfs_heal_mrf_flush_seconds", "result=persisted"),
         ("rustfs_heal_mrf_flush_phase_seconds", "phase=snapshot"),
+        ("rustfs_heal_mrf_flush_phase_seconds", "phase=lifecycle"),
         ("rustfs_heal_mrf_flush_phase_seconds", "phase=checkpoint"),
         ("rustfs_heal_mrf_flush_phase_seconds", "phase=journal"),
         ("rustfs_heal_mrf_flush_component_bytes", "component=authoritative"),
@@ -145,4 +149,29 @@ async fn flush_records_component_phase_and_duration_metrics() {
         samples.iter().all(|(_, value)| value.is_finite() && *value >= 0.0),
         "flushes must record finite, non-negative observations"
     );
+}
+
+#[tokio::test]
+async fn journal_bytes_count_only_confirmed_writes_during_cooldown() {
+    let root = tempfile::TempDir::new().expect("create test root");
+    let disks = test_local_mrf_disks(&root, 4).await;
+    update_straggler_cooldowns(&[], &disks[..1]);
+    let data = bytes::Bytes::from_static(b"journal payload");
+    let recorder = FlushMetricsRecorder::default();
+    let mut write = Box::pin(write_journal_to_disks(&disks, MRF_SCOPED_JOURNAL_PATH, &data));
+    let persisted = futures::future::poll_fn(|cx| metrics::with_local_recorder(&recorder, || write.as_mut().poll(cx))).await;
+    assert!(persisted);
+    assert_eq!(
+        recorder.scoped_bytes.load(std::sync::atomic::Ordering::Relaxed),
+        3 * u64::try_from(data.len()).expect("small test payload")
+    );
+    assert!(disks[0].read_all(RUSTFS_META_BUCKET, MRF_SCOPED_JOURNAL_PATH).await.is_err());
+    for disk in &disks[1..] {
+        assert_eq!(
+            disk.read_all(RUSTFS_META_BUCKET, MRF_SCOPED_JOURNAL_PATH)
+                .await
+                .expect("persisted replica"),
+            data
+        );
+    }
 }

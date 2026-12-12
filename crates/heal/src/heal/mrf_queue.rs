@@ -1259,7 +1259,10 @@ async fn read_mrf_lifecycle_checkpoint(
 /// disk accepted it, so a total write failure keeps the runtime dirty and
 /// the next tick retries the persist.
 async fn write_journal(path: &str, data: &bytes::Bytes) -> bool {
-    let disks = journal_disks().await;
+    write_journal_to_disks(&journal_disks().await, path, data).await
+}
+
+async fn write_journal_to_disks(disks: &[DiskStore], path: &str, data: &bytes::Bytes) -> bool {
     gauge!("rustfs_heal_mrf_journal_disks").set(metric_f64(disks.len()));
     let path_label = if path == MRF_SCOPED_JOURNAL_PATH {
         "scoped"
@@ -1268,12 +1271,8 @@ async fn write_journal(path: &str, data: &bytes::Bytes) -> bool {
     } else {
         "other"
     };
-    let logical_bytes = u64::try_from(data.len())
-        .unwrap_or(u64::MAX)
-        .saturating_mul(u64::try_from(disks.len()).unwrap_or(u64::MAX));
-    counter!("rustfs_heal_mrf_journal_write_bytes_total", "path" => path_label).increment(logical_bytes);
     let results = journal_disk_io_bounded(
-        &disks,
+        disks,
         |disk| {
             let payload = data.clone();
             async move { disk.write_all(super::RUSTFS_META_BUCKET, path, payload).await }
@@ -1281,14 +1280,16 @@ async fn write_journal(path: &str, data: &bytes::Bytes) -> bool {
         Result::is_ok,
     )
     .await;
-    let mut any_persisted = false;
+    let mut persisted = 0_u64;
     for result in results {
         match result {
-            Ok(()) => any_persisted = true,
+            Ok(()) => persisted += 1,
             Err(err) => warn_mrf_journal_write(&err),
         }
     }
-    any_persisted
+    let logical_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX).saturating_mul(persisted);
+    counter!("rustfs_heal_mrf_journal_write_bytes_total", "path" => path_label).increment(logical_bytes);
+    persisted > 0
 }
 
 async fn delete_journal(path: &str) -> bool {
@@ -1967,13 +1968,17 @@ impl MrfRuntime {
         let lifecycle_checkpoint = if lifecycle.is_empty() {
             None
         } else {
-            let Some(checkpoint) = encode_mrf_lifecycle_checkpoint(
+            let lifecycle_started = Instant::now();
+            let checkpoint = encode_mrf_lifecycle_checkpoint(
                 self.lifecycle_format_version,
                 self.checkpoint_owner,
                 self.next_checkpoint_sequence,
                 lifecycle,
                 lifecycle_byte_limit,
-            ) else {
+            );
+            histogram!("rustfs_heal_mrf_flush_phase_seconds", "phase" => "lifecycle")
+                .record(lifecycle_started.elapsed().as_secs_f64());
+            let Some(checkpoint) = checkpoint else {
                 histogram!(
                     "rustfs_heal_mrf_flush_seconds",
                     "path" => "checkpoint",
