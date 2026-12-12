@@ -111,6 +111,7 @@ pub enum StorageErrorCode {
     GuardedDeleteUnsupported,
     DeleteRecoveryLegacyAmbiguous,
     DeleteRecoveryWorkLimit,
+    MetadataGenerationSplit,
 }
 
 impl StorageErrorCode {
@@ -204,6 +205,7 @@ impl StorageErrorCode {
             Self::GuardedDeleteUnsupported => 0x58,
             Self::DeleteRecoveryLegacyAmbiguous => 0x59,
             Self::DeleteRecoveryWorkLimit => 0x5A,
+            Self::MetadataGenerationSplit => 0x5B,
         }
     }
 
@@ -297,6 +299,7 @@ impl StorageErrorCode {
             0x58 => Some(Self::GuardedDeleteUnsupported),
             0x59 => Some(Self::DeleteRecoveryLegacyAmbiguous),
             0x5A => Some(Self::DeleteRecoveryWorkLimit),
+            0x5B => Some(Self::MetadataGenerationSplit),
             _ => None,
         }
     }
@@ -398,6 +401,7 @@ mod tests {
         (StorageErrorCode::GuardedDeleteUnsupported, 0x58),
         (StorageErrorCode::DeleteRecoveryLegacyAmbiguous, 0x59),
         (StorageErrorCode::DeleteRecoveryWorkLimit, 0x5A),
+        (StorageErrorCode::MetadataGenerationSplit, 0x5B),
     ];
 
     #[test]

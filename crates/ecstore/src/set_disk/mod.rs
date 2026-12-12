@@ -1241,6 +1241,18 @@ pub(crate) use ops::hermetic_set_disks_isolated;
 pub(crate) use ops::multipart::NewMultipartUploadCommitObservation;
 #[cfg(feature = "fuzzing")]
 pub use ops::multipart::multipart_object_checksum_record;
+
+/// Resolve a synthetic metadata fanout with the production set quorum reducer.
+///
+/// The caller supplies one error slot per metadata record.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_object_quorum_from_meta(
+    metadata: &[FileInfo],
+    errors: &[Option<DiskError>],
+    default_parity: usize,
+) -> disk::error::Result<(i32, i32)> {
+    SetDisks::object_quorum_from_meta(metadata, errors, default_parity)
+}
 #[cfg(any(test, feature = "test-util"))]
 pub use ops::multipart::{MultipartCommitBarrier, MultipartCommitPause};
 #[cfg(feature = "test-util")]

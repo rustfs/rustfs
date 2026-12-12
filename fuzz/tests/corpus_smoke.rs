@@ -61,6 +61,11 @@ fn smoke_fuzz_delete_log_record() {
 }
 
 #[test]
+fn smoke_fuzz_delete_metadata_quorum() {
+    replay_checked_in_corpus("fuzz_delete_metadata_quorum", rustfs_fuzz::fuzz_delete_metadata_quorum);
+}
+
+#[test]
 fn smoke_fuzz_extract_quota() {
     replay_checked_in_corpus("fuzz_extract_quota", rustfs_fuzz::fuzz_extract_quota);
 }
