@@ -91,10 +91,10 @@ impl Served for dto::ListObjectVersions {
     }
 
     async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let output = DefaultBucketUsecase::with_context(context)
-            .execute_list_object_versions(envelope, request.into_input())
+        let (output, positions) = DefaultBucketUsecase::with_context(context)
+            .execute_ordered_list_object_versions(envelope, request.into_input())
             .await?;
-        Ok(Resp::new(output))
+        Ok(Resp::new(output).with_delete_marker_positions(positions))
     }
 }
 
