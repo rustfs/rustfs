@@ -1246,7 +1246,8 @@ impl SetDisks {
             // straggler grace, cancellation and per-drive panic isolation.
             use futures::FutureExt as _;
             if batching == MetadataBatching::DeleteSource {
-                let pending = Box::pin(std::panic::AssertUnwindSafe(read).catch_unwind());
+                // Erase the nested RPC future before downstream streams check Send.
+                let pending = std::panic::AssertUnwindSafe(read).catch_unwind().boxed();
                 async move { pending.await.map_err(|_| ()) }.left_future()
             } else {
                 AbortOnDropJoinHandle(tokio::spawn(read))
