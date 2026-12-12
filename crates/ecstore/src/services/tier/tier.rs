@@ -2111,24 +2111,56 @@ async fn abort_tier_mutation_peers(intent: &TierMutationIntent, peers: Vec<Arc<d
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TierCommitMode {
+    Live,
+    Replay,
+}
+
 async fn commit_tier_mutation_peers(
     mutation_id: uuid::Uuid,
     peers: Vec<Arc<dyn TierMutationPeer>>,
     committed_config_etag: &str,
+    mode: TierCommitMode,
 ) -> io::Result<()> {
     let payload = Bytes::copy_from_slice(committed_config_etag.as_bytes());
     let peers = peers.into_iter().map(|peer| (peer.peer_label(), peer)).collect::<Vec<_>>();
     let fanout_deadline = tier_mutation_peer_fanout_deadline(None);
-    let (started, mut outcomes) = run_bounded_tier_mutation_peer_calls(&peers, fanout_deadline, |index, peer| {
+    let call = |budget: Duration| {
         let payload = payload.clone();
-        async move {
-            let deadline = Instant::now() + TIER_MUTATION_PEER_RPC_TIMEOUT;
-            let result = timeout_at(deadline, peer.commit_tier_mutation(mutation_id, payload)).await;
-            (index, result)
+        move |index, peer: Arc<dyn TierMutationPeer>| {
+            let payload = payload.clone();
+            async move {
+                let result = timeout_at(Instant::now() + budget, peer.commit_tier_mutation(mutation_id, payload)).await;
+                (index, result)
+            }
+            .boxed()
         }
-        .boxed()
-    })
-    .await;
+    };
+    // Starting peers can spend the entire RPC budget waiting for their store.
+    // Give every wave a turn, then replay only local timeouts with the same
+    // mutation ID and ETag. Never extend the deadline or retry a peer rejection.
+    let waves = peers.len().div_ceil(TIER_MUTATION_PEER_FANOUT_CONCURRENCY);
+    let share_budget = mode == TierCommitMode::Replay && waves > 1;
+    let budget = if share_budget {
+        TIER_MUTATION_PEER_FANOUT_TIMEOUT / u32::try_from(waves + 1).unwrap_or(u32::MAX)
+    } else {
+        TIER_MUTATION_PEER_RPC_TIMEOUT
+    };
+    let (started, mut outcomes) = run_bounded_tier_mutation_peer_calls(&peers, fanout_deadline, call(budget)).await;
+    if share_budget {
+        let timed_out = outcomes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, outcome)| matches!(outcome, Some(Err(_))).then_some(i))
+            .collect::<Vec<_>>();
+        let retry = timed_out.iter().map(|&index| peers[index].clone()).collect::<Vec<_>>();
+        let (_, retried) =
+            run_bounded_tier_mutation_peer_calls(&retry, fanout_deadline, call(TIER_MUTATION_PEER_RPC_TIMEOUT)).await;
+        for (index, outcome) in timed_out.into_iter().zip(retried) {
+            outcomes[index] = outcome;
+        }
+    }
     let mut failures = Vec::new();
     for (index, (label, _)) in peers.iter().enumerate() {
         match outcomes[index].take() {
@@ -5084,9 +5116,14 @@ impl TierConfigMgr {
                     if let Some(intent) = committed_coordinator_intent.as_ref()
                         && !prepared_peers.is_empty()
                     {
-                        commit_tier_mutation_peers(intent.mutation_id, prepared_peers, &committed_config_etag)
-                            .await
-                            .map_err(|err| TierConfigUpdateError::Publish(tier_mutation_fanout_admin_error("commit", err)))?;
+                        commit_tier_mutation_peers(
+                            intent.mutation_id,
+                            prepared_peers,
+                            &committed_config_etag,
+                            TierCommitMode::Live,
+                        )
+                        .await
+                        .map_err(|err| TierConfigUpdateError::Publish(tier_mutation_fanout_admin_error("commit", err)))?;
                     }
                     Self::publish_candidate_after_drain(
                         &handle,
@@ -5891,7 +5928,7 @@ impl TierConfigMgr {
                 .committed_config_etag
                 .as_deref()
                 .ok_or_else(|| io::Error::other("committed tier mutation intent is missing committed config etag"))?;
-            commit_tier_mutation_peers(intent.mutation_id, peers.clone(), committed_config_etag).await?;
+            commit_tier_mutation_peers(intent.mutation_id, peers.clone(), committed_config_etag, TierCommitMode::Replay).await?;
         }
         Ok(())
     }
