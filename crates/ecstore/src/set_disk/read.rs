@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::metadata::MetadataQuorumFailure;
+use super::metadata::{MetadataQuorum, MetadataQuorumFailure};
 use super::{
     Arc, Bytes, DiskError, DiskOption, DiskStore, Endpoint, ErasureCache, Error, FileInfo, GetCodecStreamingFallbackReason,
     GetObjectFileInfo, GetObjectMetadataCacheCapability, GetObjectMetadataCacheEntry, GetObjectMetadataCacheGeneration,
@@ -1296,7 +1296,7 @@ impl SetDisks {
                 None
             }
         };
-        let (read_quorum, write_quorum) = match quorum.map_err(|failure| {
+        let quorum = match quorum.map_err(|failure| {
             let err = failure.into_logged_error(&parts_metadata, &errs);
             check_local_absence(dangling_not_found(&err).unwrap_or(err))
         }) {
@@ -1330,11 +1330,11 @@ impl SetDisks {
                 return Err(e);
             }
         };
-        let read_quorum =
-            usize::try_from(read_quorum).map_err(|_| to_object_err(DiskError::ErasureReadQuorum.into(), vec![bucket, object]))?;
-        let write_quorum = usize::try_from(write_quorum)
+        let read_quorum = usize::try_from(quorum.read_quorum)
+            .map_err(|_| to_object_err(DiskError::ErasureReadQuorum.into(), vec![bucket, object]))?;
+        let write_quorum = usize::try_from(quorum.write_quorum)
             .map_err(|_| to_object_err(DiskError::ErasureWriteQuorum.into(), vec![bucket, object]))?;
-        if let Some(err) = reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, read_quorum) {
+        if let Err(err) = quorum.require_read_quorum(read_quorum) {
             if let Some(not_found) = dangling_not_found(&err) {
                 rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, "not_found");
                 record_get_stage_duration_if_enabled(
@@ -1520,7 +1520,7 @@ impl SetDisks {
     }
 
     fn metadata_needs_quorum_rescue(
-        quorum: &std::result::Result<(i32, i32), MetadataQuorumFailure>,
+        quorum: &std::result::Result<MetadataQuorum, MetadataQuorumFailure>,
         errs: &[Option<DiskError>],
     ) -> bool {
         let Err(failure) = quorum else {
@@ -4098,15 +4098,15 @@ impl SetDisks {
         let (mut parts_metadata, errs, diagnostics) = metadata_read.into_legacy();
         diagnostics.record(metrics_path);
 
-        let (read_quorum, write_quorum) = SetDisks::object_quorum_from_meta(&parts_metadata, &errs, expected.parity_blocks)
-            .map_err(|err| to_object_err(err.into(), vec![bucket, object]))?;
-        let read_quorum =
-            usize::try_from(read_quorum).map_err(|_| to_object_err(DiskError::ErasureReadQuorum.into(), vec![bucket, object]))?;
-        let write_quorum = usize::try_from(write_quorum)
+        let quorum = SetDisks::evaluate_object_quorum(&parts_metadata, &errs, expected.parity_blocks)
+            .map_err(|failure| to_object_err(failure.into_logged_error(&parts_metadata, &errs).into(), vec![bucket, object]))?;
+        let read_quorum = usize::try_from(quorum.read_quorum)
+            .map_err(|_| to_object_err(DiskError::ErasureReadQuorum.into(), vec![bucket, object]))?;
+        let write_quorum = usize::try_from(quorum.write_quorum)
             .map_err(|_| to_object_err(DiskError::ErasureWriteQuorum.into(), vec![bucket, object]))?;
-        if let Some(err) = reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, read_quorum) {
-            return Err(to_object_err(err.into(), vec![bucket, object]));
-        }
+        quorum
+            .require_read_quorum(read_quorum)
+            .map_err(|err| to_object_err(err.into(), vec![bucket, object]))?;
 
         let (mut online_disks, full_fi) =
             SetDisks::select_fileinfo_for_read(bucket, fallback_disks, &parts_metadata, &errs, "", read_quorum, write_quorum)?;
