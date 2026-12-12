@@ -57,4 +57,7 @@ WRONLY = "WRONLY"
 nin = "nin"
 
 [files]
-extend-exclude = []
+extend-exclude = [
+    "crates/table-iceberg/src/tests/fixtures/delete-compaction/**/*.avro",
+    "crates/table-iceberg/src/tests/fixtures/delete-compaction/**/*.parquet",
+]

@@ -221,7 +221,11 @@ UNSUPPORTED_INVENTORY: list[dict[str, str]] = [
         "capability": "compaction-rewrite",
         "status": "controlled-run-once-supported",
         "roadmap_area": "snapshot-maintenance",
-        "expected_behavior": "metadata maintenance can plan binpack candidates and commit a safe partition-local and sort-order-preserving Parquet rewrite through the catalog; manifests with position or equality delete files produce machine-readable row-level planning and fail closed before rewrite; automatic compaction execution, delete-file rewrite, and row-level compaction execution are not claimed",
+        "expected_behavior": (
+            "metadata maintenance groups small Parquet data files within a partition. "
+            "Explicit compaction on supported unsorted v2 files applies position and equality deletes, "
+            "retains shared delete files, and publishes a replacement snapshot"
+        ),
     },
     {
         "capability": "row-level-delete-update-merge",

@@ -41,6 +41,12 @@ pub struct ManifestDataFileReference {
 #[derive(Debug, Clone)]
 pub struct ManifestDataFileMetadata(BTreeMap<String, apache_avro::types::Value>);
 
+impl ManifestDataFileMetadata {
+    pub(crate) fn get(&self, name: &str) -> Option<&apache_avro::types::Value> {
+        self.0.get(name).map(avro_non_union_value)
+    }
+}
+
 impl PartialEq for ManifestDataFileMetadata {
     fn eq(&self, other: &Self) -> bool {
         self.0.len() == other.0.len()
@@ -50,7 +56,7 @@ impl PartialEq for ManifestDataFileMetadata {
     }
 }
 
-fn manifest_metadata_value_eq(left: &apache_avro::types::Value, right: &apache_avro::types::Value) -> bool {
+pub(crate) fn manifest_metadata_value_eq(left: &apache_avro::types::Value, right: &apache_avro::types::Value) -> bool {
     use apache_avro::types::Value;
     match (avro_non_union_value(left), avro_non_union_value(right)) {
         (Value::Record(left), Value::Record(right)) => {
@@ -625,7 +631,7 @@ fn read_avro_bytes<'a>(data: &'a [u8], offset: &mut usize) -> TableCatalogStoreR
     Ok(value)
 }
 
-fn avro_record_field<'a>(value: &'a apache_avro::types::Value, name: &str) -> Option<&'a apache_avro::types::Value> {
+pub(crate) fn avro_record_field<'a>(value: &'a apache_avro::types::Value, name: &str) -> Option<&'a apache_avro::types::Value> {
     let value = avro_non_union_value(value);
     let apache_avro::types::Value::Record(fields) = value else {
         return None;
