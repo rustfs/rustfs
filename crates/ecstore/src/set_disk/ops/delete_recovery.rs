@@ -427,6 +427,62 @@ async fn inspect(
     .await
 }
 
+fn checked_empty_probes(
+    objects: &[(&str, bool)],
+    limit: u32,
+    rows: Vec<(String, u32, bool)>,
+    budget: &crate::object_api::DeleteRecoveryWorkBudget,
+) -> Result<Vec<bool>> {
+    if rows.len() != objects.len()
+        || rows
+            .iter()
+            .zip(objects)
+            .any(|((name, visited, _), (key, _))| name != key || *visited > limit)
+    {
+        return Err(DiskError::FileCorrupt);
+    }
+    Ok(rows
+        .into_iter()
+        .zip(objects)
+        .map(|((_, visited, empty), (_, repeated))| {
+            budget.charge(visited);
+            empty && (!repeated || visited == 0)
+        })
+        .collect())
+}
+
+async fn probe_empty_on_drive(
+    disk: &DiskStore,
+    bucket: &str,
+    objects: &[(&str, bool)],
+    work_budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+) -> Result<Vec<bool>> {
+    if objects.len() > 1
+        && let Some(budget) = work_budget
+        && let crate::disk::Disk::Remote(remote) = disk.as_ref()
+        && crate::cluster::rpc::remote_disk::delete_probe_batching_enabled()
+    {
+        // All keys in this wave are admitted together. Charge every returned
+        // observation separately, including the minimum cost for an empty key.
+        let limit = budget.admit(crate::disk::DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES)?;
+        let requests = objects.iter().map(|(key, _)| ((*key).to_owned(), limit)).collect();
+        if let Some(rows) = remote.probe_empty_delete_batch(bucket, requests).await? {
+            return checked_empty_probes(objects, limit, rows, budget);
+        }
+    }
+    // A legacy peer may not know the batched operation. Never downgrade a
+    // bounded request to the cursor-based discovery protocol.
+    let probes = objects.iter().copied().map(|(object, repeated)| async move {
+        let page = match work_budget {
+            Some(budget) => discover_bounded_with_visited(disk, bucket, object, budget).await,
+            None if repeated => Err(DiskError::DeleteRecoveryWorkLimit),
+            None => discover(disk, bucket, Some(object)).await.map(|ids| (ids, 0)),
+        };
+        matches!(page, Ok((ids, visited)) if ids.is_empty() && (!repeated || visited == 0))
+    });
+    Ok(join_all(probes).await)
+}
+
 async fn discover_bounded_with_visited(
     disk: &DiskStore,
     bucket: &str,
@@ -1443,31 +1499,31 @@ impl SetDisks {
         self.recover_delete_key(bucket, object, context).await
     }
 
-    /// Fast-path check used while holding the key's write and transaction locks:
-    /// returns `true` only when every drive in the set is online and reports zero
-    /// pending delete recovery transactions for `bucket/object`.
-    pub(in crate::set_disk) async fn has_no_pending_delete_recovery_transactions_for_prelock(
-        &self,
+    /// A missing key may skip transaction locking only after every original
+    /// drive reports a complete empty inventory under the caller's write fence.
+    pub(in crate::set_disk) async fn probe_prelock_empty_transactions(
+        disks: &[Option<DiskStore>],
         bucket: &str,
-        object: &str,
-        work_budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
-        require_zero_visited: bool,
-    ) -> bool {
-        let disks = self.disk_inventory().await;
-        if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
-            return false;
+        objects: &[(&str, bool)],
+        budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+    ) -> Vec<bool> {
+        if disks.is_empty() || disks.iter().any(Option::is_none) || objects.is_empty() {
+            return vec![false; objects.len()];
         }
-        let pages = join_all(disks.iter().flatten().map(|disk| async {
-            match work_budget {
-                Some(budget) => discover_bounded_with_visited(disk, bucket, object, budget).await,
-                None if require_zero_visited => Err(DiskError::DeleteRecoveryWorkLimit),
-                None => discover(disk, bucket, Some(object)).await.map(|ids| (ids, 0)),
-            }
-        }))
+        let pages = join_all(
+            disks
+                .iter()
+                .flatten()
+                .map(|disk| probe_empty_on_drive(disk, bucket, objects, budget)),
+        )
         .await;
-        pages
-            .into_iter()
-            .all(|page| matches!(page, Ok((ids, visited)) if ids.is_empty() && (!require_zero_visited || visited == 0)))
+        (0..objects.len())
+            .map(|index| {
+                pages
+                    .iter()
+                    .all(|page| page.as_ref().is_ok_and(|rows| rows.get(index) == Some(&true)))
+            })
+            .collect()
     }
 
     pub(in crate::set_disk) async fn has_no_pending_delete_recovery_transactions(
@@ -2251,6 +2307,43 @@ fn unavailable(error: &DiskError) -> bool {
 mod tests {
     use super::*;
     use crate::bucket::metadata_sys::{self, init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+
+    #[test]
+    fn bulk_delete_empty_probes_require_matching_complete_rows_and_charge_per_key() {
+        let keys = [("first", false), ("duplicate", true), ("pending", false), ("miss", true)];
+        let budget = crate::object_api::DeleteRecoveryWorkBudget::new(16);
+        let rows = vec![
+            ("first".into(), 3, true),
+            ("duplicate".into(), 2, true),
+            ("pending".into(), 1, false),
+            ("miss".into(), 0, true),
+        ];
+        let mut reordered = rows.clone();
+        reordered.swap(0, 1);
+        for malformed in [reordered, rows[..3].to_vec(), vec![rows[0].clone(); 4]] {
+            assert!(matches!(checked_empty_probes(&keys, 3, malformed, &budget), Err(DiskError::FileCorrupt)));
+        }
+        assert!(matches!(
+            checked_empty_probes(&keys, 2, rows.clone(), &budget),
+            Err(DiskError::FileCorrupt)
+        ));
+        assert_eq!(
+            checked_empty_probes(&keys, 3, rows, &budget).expect("ordered replies"),
+            [true, false, false, true]
+        );
+        assert_eq!(budget.remaining(), 9);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn bulk_delete_empty_probes_refuse_extra_rows_or_excess_work(count in 0usize..20, visited in 0u32..32) {
+            let keys = [("key", false)];
+            let budget = crate::object_api::DeleteRecoveryWorkBudget::new(64);
+            let rows = vec![("key".to_owned(),visited,true); count];
+            let result = checked_empty_probes(&keys, 16, rows, &budget);
+            proptest::prop_assert_eq!(result.is_ok(), count == 1 && visited <= 16);
+        }
+    }
 
     #[test]
     fn recovery_availability_classifies_local_and_remote_disk_failures() {

@@ -2158,6 +2158,29 @@ impl RemoteDisk {
         Ok((results, any_work_limit_exceeded))
     }
 
+    /// None means this peer only understands the single-key bounded protocol.
+    pub(crate) async fn probe_empty_delete_batch(
+        &self,
+        volume: &str,
+        objects: Vec<(String, u32)>,
+    ) -> Result<Option<Vec<(String, u32, bool)>>> {
+        match self
+            .recover_delete_transaction(volume, DeleteRecoveryRpcOperation::ProbeEmptyBoundedBatch { objects })
+            .await
+        {
+            Ok(DeleteRecoveryRpcReply::ProbedEmptyBoundedBatch(rows)) => Ok(Some(rows)),
+            Ok(_) => Err(Error::FileCorrupt),
+            Err(Error::UnsupportedDisk | Error::MethodNotAllowed) => Ok(None),
+            Err(Error::Io(source))
+                if crate::cluster::rpc::client::embedded_tonic_status(&source)
+                    .is_some_and(|status| matches!(status.code(), Code::Unimplemented | Code::InvalidArgument)) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn recover_delete_transaction(
         &self,
         volume: &str,
@@ -7122,6 +7145,12 @@ mod tests {
         });
         *peer.peer.bounded_discovery.lock().expect("bounded fixture") = Some(Arc::clone(&fixture));
         let remote = remote_disk_for_addr(&peer.addr).await;
+        // This peer implements only the original single-key bounded variant.
+        let unsupported = remote
+            .probe_empty_delete_batch("bucket", vec![("prefix".into(), 8), ("missing".into(), 8)])
+            .await
+            .expect("legacy peer should select bounded single-key fallback");
+        assert!(unsupported.is_none());
         let task = tokio::spawn(async move { remote.discover_delete_transactions_bounded("bucket", "prefix", 8).await });
         tokio::time::timeout(Duration::from_secs(5), fixture.response_gate.entered.notified())
             .await

@@ -2540,6 +2540,15 @@ impl NodeService {
             {
                 return Err(Status::invalid_argument("recoverable batch delete exceeds 1000 object/version requests"));
             }
+            DeleteRecoveryRpcOperation::ProbeEmptyBoundedBatch { objects }
+                if objects.is_empty()
+                    || objects.len() > DeleteRecoveryRpcOperation::MAX_EMPTY_PROBES
+                    || objects.iter().any(|(key, limit)| {
+                        key.is_empty() || key.starts_with('/') || !(1..=DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES).contains(limit)
+                    }) =>
+            {
+                return Err(Status::invalid_argument("invalid bounded delete probe batch"));
+            }
             DeleteRecoveryRpcOperation::DiscoverBounded { max_entries, .. }
                 if *max_entries == 0 || *max_entries > DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES =>
             {
@@ -2636,6 +2645,19 @@ impl NodeService {
                     let errors = disk.delete_versions_recoverable(&request.volume, versions, opts).await;
                     Ok(DeleteRecoveryRpcReply::AppliedVersions(
                         errors.into_iter().map(|error| error.map(|error| error.to_u32())).collect(),
+                    ))
+                }
+                DeleteRecoveryRpcOperation::ProbeEmptyBoundedBatch { objects } => {
+                    let volume = &request.volume;
+                    let disk = &disk;
+                    let probes = objects.into_iter().map(|(object, limit)| async move {
+                        match disk.discover_delete_transactions_bounded(volume, &object, limit).await {
+                            Ok(page) => (object, page.visited, page.complete && page.transactions.is_empty()),
+                            Err(_) => (object, 0, false),
+                        }
+                    });
+                    Ok(DeleteRecoveryRpcReply::ProbedEmptyBoundedBatch(
+                        futures_util::future::join_all(probes).await,
                     ))
                 }
                 DeleteRecoveryRpcOperation::DiscoverBounded { object, max_entries } => disk

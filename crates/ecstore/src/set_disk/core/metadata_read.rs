@@ -268,7 +268,14 @@ struct ReadVersionCoalescer {
     lanes: HashMap<ReadVersionCoalescerKey, Vec<CoalescedReadVersionRequest>>,
 }
 
-fn read_version_coalescer() -> &'static Mutex<ReadVersionCoalescer> {
+fn read_version_coalescer(key: &ReadVersionCoalescerKey) -> &'static Mutex<ReadVersionCoalescer> {
+    // A distributed marker lookup can enqueue thousands of drive reads.
+    // Keep unrelated drives and GET requests out of the same FIFO queue.
+    if key.delete_lane.is_some() {
+        static DELETE: OnceLock<[Mutex<ReadVersionCoalescer>; 64]> = OnceLock::new();
+        let shards = DELETE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
+        return &shards[(key.disk >> 6) % shards.len()];
+    }
     static COALESCER: OnceLock<Mutex<ReadVersionCoalescer>> = OnceLock::new();
     COALESCER.get_or_init(|| Mutex::new(ReadVersionCoalescer::default()))
 }
@@ -342,7 +349,7 @@ pub(super) async fn enqueue_coalesced_read_version(
     let lane_key = ReadVersionCoalescerKey::new(Arc::as_ptr(&disk) as usize, opts, batching, &item);
     let request = CoalescedReadVersionRequest::new(item, tx);
     let pending = {
-        let mut coalescer = read_version_coalescer().lock().await;
+        let mut coalescer = read_version_coalescer(&lane_key).lock().await;
         let lane = coalescer.lanes.entry(lane_key.clone()).or_default();
         let schedule_delayed_flush = lane.is_empty();
         lane.push(request);
@@ -393,7 +400,7 @@ pub(super) async fn enqueue_coalesced_read_version(
 
 async fn flush_read_version_coalescer_lane(lane_key: ReadVersionCoalescerKey, disk: DiskStore, opts: ReadOptions) {
     let pending = {
-        let mut coalescer = read_version_coalescer().lock().await;
+        let mut coalescer = read_version_coalescer(&lane_key).lock().await;
         coalescer.lanes.remove(&lane_key).unwrap_or_default()
     };
     flush_read_version_coalescer_pending(lane_key, disk, opts, pending).await;
@@ -1207,7 +1214,7 @@ impl SetDisks {
             #[cfg(feature = "diagnostic-read-version-caller")]
             #[allow(clippy::redundant_locals)]
             let diagnostic_context = diagnostic_context;
-            AbortOnDropJoinHandle(tokio::spawn(crate::cluster::rpc::with_captured_request_id(async move {
+            let read = crate::cluster::rpc::with_captured_request_id(async move {
                 let read = async move {
                     let response_start = observe.then(Instant::now);
                     let result = if let Some(disk) = disk {
@@ -1234,7 +1241,18 @@ impl SetDisks {
                 .await;
                 #[cfg(not(feature = "diagnostic-read-version-caller"))]
                 read.await
-            })))
+            });
+            // Poll bulk source reads in the existing fan-out. Keep the same
+            // straggler grace, cancellation and per-drive panic isolation.
+            use futures::FutureExt as _;
+            if batching == MetadataBatching::DeleteSource {
+                let pending = Box::pin(std::panic::AssertUnwindSafe(read).catch_unwind());
+                async move { pending.await.map_err(|_| ()) }.left_future()
+            } else {
+                AbortOnDropJoinHandle(tokio::spawn(read))
+                    .map(|result| result.map_err(|_| ()))
+                    .right_future()
+            }
         });
 
         // Non-healing distributed metadata reads (e.g. bucket metadata /

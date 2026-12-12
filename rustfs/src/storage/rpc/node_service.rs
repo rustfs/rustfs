@@ -8289,6 +8289,49 @@ mod tests {
         disk.write_all(volume, &record, Bytes::from_static(b"unresolved recovery record"))
             .await
             .expect("write evidence");
+        let make_probe = |objects| {
+            let mut request = Request::new(RecoverDeleteTransactionRequest {
+                disk: configured.endpoint().to_string(),
+                volume: volume.to_owned(),
+                protocol_version: 1,
+                operation: rmp_serde::to_vec_named(&DeleteRecoveryRpcOperation::ProbeEmptyBoundedBatch { objects })
+                    .expect("encode empty probes")
+                    .into(),
+            });
+            let body =
+                rustfs_protos::canonical_recover_delete_transaction_request_body(request.get_ref()).expect("canonical request");
+            set_tonic_canonical_body_digest(&mut request, &body).expect("probe digest");
+            mark_v2_authenticated(&mut request);
+            request
+        };
+        for invalid in [
+            vec![],
+            vec![("other".into(), 1); DeleteRecoveryRpcOperation::MAX_EMPTY_PROBES + 1],
+            vec![("other".into(), 0)],
+            vec![("other".into(), u32::MAX)],
+            vec![("/object".into(), 1)],
+        ] {
+            let err = service
+                .recover_delete_transaction(make_probe(invalid))
+                .await
+                .expect_err("invalid probe batch");
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+        let reply = service
+            .recover_delete_transaction(make_probe(vec![("object".into(), 8), ("other".into(), 8)]))
+            .await
+            .expect("bounded probes")
+            .into_inner();
+        assert!(reply.success);
+        let DeleteRecoveryRpcReply::ProbedEmptyBoundedBatch(rows) =
+            rustfs_protos::decode_delete_recovery_payload(&reply.result).expect("decode probes")
+        else {
+            panic!("unexpected probe reply")
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "object");
+        assert!(!rows[0].2, "unresolved evidence must prevent an absence proof");
+        assert_eq!(rows[1], ("other".into(), 0, true));
         for (object, expected) in [("object", true), ("other", false)] {
             let mut request = Request::new(RecoverDeleteTransactionRequest {
                 disk: configured.endpoint().to_string(),
