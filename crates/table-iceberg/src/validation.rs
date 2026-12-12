@@ -2788,36 +2788,6 @@ struct SnapshotGraphManifestLocation {
     sequence_number: Option<i64>,
     min_sequence_number: Option<i64>,
     added_snapshot_id: Option<i64>,
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
-    added_files_count: Option<u64>,
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
-    existing_files_count: Option<u64>,
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
-    deleted_files_count: Option<u64>,
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
-    added_rows_count: Option<u64>,
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
-    existing_rows_count: Option<u64>,
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
-    deleted_rows_count: Option<u64>,
     from_manifest_list: bool,
 }
 
@@ -3427,12 +3397,6 @@ where
                         sequence_number: reference.sequence_number,
                         min_sequence_number: reference.min_sequence_number,
                         added_snapshot_id: reference.added_snapshot_id,
-                        added_files_count: reference.added_files_count,
-                        existing_files_count: reference.existing_files_count,
-                        deleted_files_count: reference.deleted_files_count,
-                        added_rows_count: reference.added_rows_count,
-                        existing_rows_count: reference.existing_rows_count,
-                        deleted_rows_count: reference.deleted_rows_count,
                         from_manifest_list: true,
                     })
                     .collect(),
@@ -3460,12 +3424,6 @@ where
                             sequence_number: Some(snapshot_sequence_number),
                             min_sequence_number: None,
                             added_snapshot_id: None,
-                            added_files_count: None,
-                            existing_files_count: None,
-                            deleted_files_count: None,
-                            added_rows_count: None,
-                            existing_rows_count: None,
-                            deleted_rows_count: None,
                             from_manifest_list: false,
                         })
                         .ok_or_else(|| TableCatalogStoreError::Invalid("snapshot manifest location must be a string".to_string()))

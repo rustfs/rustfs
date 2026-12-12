@@ -478,10 +478,6 @@ impl<B: TableCatalogObjectBackend> TableCatalogObjectBackend for RealCatalogBack
         self.inner.object_exists(bucket, object).await
     }
 
-    async fn object_exists_unlocked(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<bool> {
-        self.inner.object_exists_unlocked(bucket, object).await
-    }
-
     async fn put_object(
         &self,
         bucket: &str,

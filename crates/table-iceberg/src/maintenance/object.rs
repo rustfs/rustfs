@@ -112,6 +112,7 @@ pub trait IcebergTableMaintenanceExt<B: TableCatalogObjectBackend> {
         retain_recent_metadata_files: usize,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
 
+    #[cfg(test)]
     fn delete_table_metadata_maintenance_candidates<'a>(
         &'a self,
         table_bucket: &'a str,
@@ -120,6 +121,7 @@ pub trait IcebergTableMaintenanceExt<B: TableCatalogObjectBackend> {
         retain_recent_metadata_files: usize,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
 
+    #[cfg(test)]
     fn run_table_metadata_maintenance<'a>(
         &'a self,
         table_bucket: &'a str,
@@ -169,6 +171,7 @@ pub trait IcebergTableMaintenanceExt<B: TableCatalogObjectBackend> {
         preserve_candidates: bool,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
 
+    #[cfg(any(test, feature = "test-support"))]
     fn delete_table_metadata_maintenance_report<'a>(
         &'a self,
         table_bucket: &'a str,
@@ -850,6 +853,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
         })
     }
 
+    #[cfg(test)]
     fn delete_table_metadata_maintenance_candidates<'a>(
         &'a self,
         table_bucket: &'a str,
@@ -866,6 +870,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
         })
     }
 
+    #[cfg(test)]
     fn run_table_metadata_maintenance<'a>(
         &'a self,
         table_bucket: &'a str,
@@ -1176,6 +1181,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTable
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn delete_table_metadata_maintenance_report<'a>(
         &'a self,
         table_bucket: &'a str,

@@ -138,12 +138,6 @@ pub struct ManifestListReference {
     pub sequence_number: Option<i64>,
     pub min_sequence_number: Option<i64>,
     pub added_snapshot_id: Option<i64>,
-    pub added_files_count: Option<u64>,
-    pub existing_files_count: Option<u64>,
-    pub deleted_files_count: Option<u64>,
-    pub added_rows_count: Option<u64>,
-    pub existing_rows_count: Option<u64>,
-    pub deleted_rows_count: Option<u64>,
 }
 
 pub struct DecodedManifestList {
@@ -157,10 +151,7 @@ pub struct DecodedManifest {
     pub partition_spec_id: Option<i32>,
 }
 
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
+#[cfg(test)]
 pub fn manifest_paths_from_manifest_list_avro(data: &[u8]) -> TableCatalogStoreResult<Vec<String>> {
     Ok(manifest_list_references_from_manifest_list_avro(data)?
         .into_iter()
@@ -168,10 +159,7 @@ pub fn manifest_paths_from_manifest_list_avro(data: &[u8]) -> TableCatalogStoreR
         .collect())
 }
 
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
+#[cfg(test)]
 pub fn manifest_list_references_from_manifest_list_avro(data: &[u8]) -> TableCatalogStoreResult<Vec<ManifestListReference>> {
     Ok(decode_manifest_list_avro(data)?.references)
 }
@@ -219,6 +207,12 @@ pub fn decode_manifest_list_avro(data: &[u8]) -> TableCatalogStoreResult<Decoded
         let manifest_path = avro_record_field(&value, "manifest_path")
             .and_then(avro_string_value)
             .ok_or_else(|| TableCatalogStoreError::Invalid("manifest list entry missing manifest_path".to_string()))?;
+        let _ = avro_nullable_non_negative_i32(&value, "added_files_count", "manifest list")?;
+        let _ = avro_nullable_non_negative_i32(&value, "existing_files_count", "manifest list")?;
+        let _ = avro_nullable_non_negative_i32(&value, "deleted_files_count", "manifest list")?;
+        let _ = avro_nullable_non_negative_i64(&value, "added_rows_count", "manifest list")?;
+        let _ = avro_nullable_non_negative_i64(&value, "existing_rows_count", "manifest list")?;
+        let _ = avro_nullable_non_negative_i64(&value, "deleted_rows_count", "manifest list")?;
         manifest_paths.push(ManifestListReference {
             manifest_path: manifest_path.to_string(),
             format_version,
@@ -230,12 +224,6 @@ pub fn decode_manifest_list_avro(data: &[u8]) -> TableCatalogStoreResult<Decoded
             sequence_number: avro_record_field(&value, "sequence_number").and_then(avro_i64_value),
             min_sequence_number: avro_record_field(&value, "min_sequence_number").and_then(avro_i64_value),
             added_snapshot_id: avro_record_field(&value, "added_snapshot_id").and_then(avro_i64_value),
-            added_files_count: avro_nullable_non_negative_i32(&value, "added_files_count", "manifest list")?,
-            existing_files_count: avro_nullable_non_negative_i32(&value, "existing_files_count", "manifest list")?,
-            deleted_files_count: avro_nullable_non_negative_i32(&value, "deleted_files_count", "manifest list")?,
-            added_rows_count: avro_nullable_non_negative_i64(&value, "added_rows_count", "manifest list")?,
-            existing_rows_count: avro_nullable_non_negative_i64(&value, "existing_rows_count", "manifest list")?,
-            deleted_rows_count: avro_nullable_non_negative_i64(&value, "deleted_rows_count", "manifest list")?,
         });
     }
     Ok(DecodedManifestList {
@@ -252,10 +240,7 @@ pub fn decode_manifest_list_avro_async(data: Vec<u8>) -> BoxFuture<'static, Tabl
     })
 }
 
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
+#[cfg(test)]
 pub fn file_references_from_manifest_avro(
     data: &[u8],
 ) -> TableCatalogStoreResult<Vec<(String, TableMetadataMaintenanceObjectKind)>> {
@@ -265,10 +250,7 @@ pub fn file_references_from_manifest_avro(
         .collect())
 }
 
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn data_file_references_from_manifest_avro(data: &[u8]) -> TableCatalogStoreResult<Vec<ManifestDataFileReference>> {
     Ok(decode_manifest_avro(data)?.references)
 }
@@ -872,21 +854,26 @@ mod tests {
 
     #[test]
     fn rejects_negative_nullable_manifest_list_counts() {
-        let value = apache_avro::types::Value::Record(vec![
-            ("added_files_count".to_string(), apache_avro::types::Value::Int(-1)),
-            ("added_rows_count".to_string(), apache_avro::types::Value::Long(-1)),
-        ]);
-
-        assert_matches!(
-        avro_nullable_non_negative_i32(&value, "added_files_count", "manifest list")
-                        .expect_err("negative file counts must be rejected"),
-        TableCatalogStoreError::Invalid(message) if message == "manifest list field added_files_count must be a non-negative int"
-        );
-        assert_matches!(
-        avro_nullable_non_negative_i64(&value, "added_rows_count", "manifest list")
-                        .expect_err("negative row counts must be rejected"),
-        TableCatalogStoreError::Invalid(message) if message == "manifest list field added_rows_count must be a non-negative long"
-        );
+        for (field, count_type) in [
+            ("added_files_count", "int"),
+            ("existing_files_count", "int"),
+            ("deleted_files_count", "int"),
+            ("added_rows_count", "long"),
+            ("existing_rows_count", "long"),
+            ("deleted_rows_count", "long"),
+        ] {
+            let schema = serde_json::json!({
+                "type": "record", "name": "manifest_file",
+                "fields": [
+                    {"name": "manifest_path", "type": "string"},
+                    {"name": field, "type": ["null", count_type]}
+                ]
+            });
+            // Avro encodes the one-byte path "m", union branch 1, and the signed count -1.
+            let data = schema_container(&schema, &[2, b'm', 2, 1]);
+            let expected = format!("manifest list field {field} must be a non-negative {count_type}");
+            assert_matches!(decode_manifest_list_avro(&data).err(), Some(TableCatalogStoreError::Invalid(message)) if message == expected);
+        }
     }
 
     #[test]
