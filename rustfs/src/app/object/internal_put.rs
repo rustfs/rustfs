@@ -312,6 +312,7 @@ impl DefaultObjectUsecase {
             sse: PutObjectSseInput {
                 server_side_encryption: None,
                 ssekms_key_id: None,
+                bucket_key_enabled: None,
                 sse_customer_algorithm: None,
                 sse_customer_key: None,
                 sse_customer_key_md5: None,

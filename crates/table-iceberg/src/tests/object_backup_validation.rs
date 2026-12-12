@@ -342,6 +342,45 @@ async fn completed_restore_reads_validate_sealed_control_versions_without_loadin
 }
 
 #[tokio::test]
+async fn warehouse_lookups_check_the_restore_barrier_once_before_and_after_access() {
+    let (backend, backup) = isolated_restore_fixture().await;
+    let store = ObjectTableCatalogStore::new(backend.clone());
+    let bucket = "analytics";
+    let object = "tables/table-id/metadata/snap-1.avro";
+    store
+        .restore_object_catalog_backup_with_id(bucket, &backup.backup_id, None, false, Some("warehouse-read-budget"))
+        .await
+        .expect("publish a completed restore");
+    store
+        .backfill_table_warehouse_index(bucket)
+        .await
+        .expect("initialize the index");
+    let barrier = store.paths.catalog_restore_state_path(bucket);
+    let index_state = store.paths.warehouse_index_state_path(bucket);
+    let before = maintenance_test_object_versions(&backend).await;
+
+    let check_reads = async |lookup: &str| {
+        let mut state = backend.state.lock().await;
+        assert_eq!(restore_path_read_count(&state.read_attempts, &index_state), 1, "{lookup}");
+        assert_eq!(restore_path_read_count(&state.read_attempts, &barrier), 2, "{lookup}");
+        state.read_attempts.clear();
+    };
+    backend.state.lock().await.read_attempts.clear();
+    assert!(store.warehouse_index_ready(bucket).await.expect("read readiness"));
+    check_reads("standalone").await;
+
+    for (lookup, resolve) in [
+        ("authorization", store.resolve_table_data_plane_resource_for_authorization(bucket, object)),
+        ("data-plane", table_data_plane_resource_for_object(&store, bucket, object)),
+    ] {
+        let resource = resolve.await.expect("resolve warehouse object").expect("registered table");
+        assert_eq!(resource.table_id, "table-id");
+        check_reads(lookup).await;
+    }
+    assert_eq!(maintenance_test_object_versions(&backend).await, before);
+}
+
+#[tokio::test]
 async fn completed_restore_rejects_missing_or_replaced_sealed_controls_without_writing() {
     for control in ["intent", "artifact"] {
         for missing in [false, true] {
@@ -931,6 +970,7 @@ fn assert_restore_unavailable<T>(result: TableCatalogStoreResult<T>, operation: 
 
 async fn assert_pending_restore_rejects_catalog_access(backend: &TestCatalogObjectBackend) {
     let restarted = ObjectTableCatalogStore::new(backend.clone());
+    assert_restore_unavailable(restarted.warehouse_index_ready("analytics").await, "warehouse index readiness");
     assert_restore_unavailable(restarted.get_table_bucket("analytics").await, "bucket load");
     assert_restore_unavailable(restarted.get_namespace("analytics", "sales").await, "namespace load");
     assert_restore_unavailable(restarted.list_namespaces("analytics").await, "namespace list");
@@ -1261,7 +1301,7 @@ async fn restore_catalog_finalization_failure_is_recoverable_after_all_target_wr
 
 #[tokio::test]
 async fn namespace_table_and_view_reads_cannot_cross_a_restore_with_identical_bucket_bytes() {
-    for resource in ["namespace", "table", "view", "authorization"] {
+    for resource in ["namespace", "table", "view", "authorization", "warehouse"] {
         let (backend, _, _) = backup_fixture_with_backend(TestCatalogObjectBackend::content_addressed()).await;
         let paths = TableCatalogObjectPaths::default();
         let namespace = Namespace::parse("sales").expect("namespace");
@@ -1309,6 +1349,7 @@ async fn namespace_table_and_view_reads_cannot_cross_a_restore_with_identical_bu
         let read_path = match resource {
             "namespace" => paths.namespace_entry_path("analytics", &namespace),
             "table" | "authorization" => paths.table_entry_path("analytics", &namespace, &table),
+            "warehouse" => paths.warehouse_index_state_path("analytics"),
             "view" => paths.view_entry_path("analytics", &namespace, &view),
             _ => unreachable!(),
         };
@@ -1322,6 +1363,9 @@ async fn namespace_table_and_view_reads_cannot_cross_a_restore_with_identical_bu
                 "view" => reader.load_view("analytics", "sales", "recent_orders").await.map(|_| ()),
                 "authorization" => reader
                     .resolve_table_data_plane_resource_for_authorization("analytics", "tables/table-id/data/part.parquet")
+                    .await
+                    .map(|_| ()),
+                "warehouse" => table_data_plane_resource_for_object(&reader, "analytics", "tables/table-id/data/part.parquet")
                     .await
                     .map(|_| ()),
                 _ => unreachable!(),
@@ -1483,6 +1527,37 @@ async fn restore_barrier_write_failure_cannot_publish_targets_before_retry() {
             .expect("read completed restore")
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn catalog_control_batches_recheck_legacy_intent_after_the_read() {
+    let (backend, _, _) = backup_fixture().await;
+    let paths = TableCatalogObjectPaths::default();
+    let controls = vec![
+        paths.legacy_backing_migration_global_fence_path(),
+        paths.legacy_catalog_snapshot_path(),
+        paths.legacy_backing_migration_fence_path("analytics"),
+        paths.legacy_catalog_restore_intent_path("analytics"),
+    ];
+    let table = paths.table_entry_path("analytics", &Namespace::parse("sales").expect("namespace"), &"orders");
+    backend.state.lock().await.absence_batches = Some(Vec::new());
+    let pause = backend.pause_next_read(CATALOG_META_BUCKET, &table).await;
+    let store = ObjectTableCatalogStore::new(backend.clone());
+    let reader = tokio::spawn(async move { store.load_table("analytics", "sales", "orders").await });
+    tokio::time::timeout(TABLE_CATALOG_TEST_TIMEOUT, pause.wait_started())
+        .await
+        .expect("table read started");
+    backend
+        .seed_object(CATALOG_META_BUCKET, &controls[3], b"restore".to_vec())
+        .await;
+    pause.release();
+    let result = tokio::time::timeout(TABLE_CATALOG_TEST_TIMEOUT, reader)
+        .await
+        .expect("read resumed")
+        .expect("reader joined");
+    assert!(matches!(result, Err(TableCatalogStoreError::Unavailable(_))));
+    let state = backend.state.lock().await;
+    assert_eq!(state.absence_batches.as_deref(), Some([controls.clone(), controls].as_slice()));
 }
 
 #[tokio::test]

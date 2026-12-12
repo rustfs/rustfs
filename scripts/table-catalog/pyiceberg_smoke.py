@@ -960,6 +960,9 @@ def catalog_properties(args: argparse.Namespace, storage_credential: StorageCred
     }
     if storage_credential is not None:
         properties.update(storage_credential.config)
+    if args.profile in RUSTFS_PROFILES:
+        properties["client.access-key-id"] = args.access_key
+        properties["client.secret-access-key"] = args.secret_key
     if args.insecure:
         properties["s3.verify-ssl"] = "false"
     return properties
@@ -1096,10 +1099,10 @@ def write_live_evidence(args: argparse.Namespace, result: SmokeResult) -> None:
     output_path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def install_rustfs_rest_sigv4_adapter(catalog: Any, args: argparse.Namespace, deps: RuntimeDeps, session: Any = None) -> None:
+def install_explicit_payload_hash_adapter(catalog: Any, args: argparse.Namespace, deps: RuntimeDeps) -> None:
     from requests.adapters import HTTPAdapter
 
-    class RustfsSigV4Adapter(HTTPAdapter):
+    class ExplicitPayloadHashAdapter(HTTPAdapter):
         def add_headers(self, request: Any, **kwargs: Any) -> None:
             body = request.body or b""
             if isinstance(body, str):
@@ -1118,28 +1121,15 @@ def install_rustfs_rest_sigv4_adapter(catalog: Any, args: argparse.Namespace, de
             sign_rest_request(args, deps, aws_request)
             request.headers.update(aws_request.headers)
 
-    (session if session is not None else catalog._session).mount(catalog.uri, RustfsSigV4Adapter())
+    catalog._session.mount(catalog.uri, ExplicitPayloadHashAdapter())
 
 
 def load_rest_catalog(args: argparse.Namespace, deps: RuntimeDeps, storage_credential: StorageCredential | None = None) -> Any:
     properties = catalog_properties(args, storage_credential)
+    catalog = deps.load_catalog(args.catalog_name, **properties)
     if args.profile not in RUSTFS_PROFILES:
-        catalog = deps.load_catalog(args.catalog_name, **properties)
-        install_rustfs_rest_sigv4_adapter(catalog, args, deps)
-        return catalog
-
-    from pyiceberg.catalog import _ENV_CONFIG
-    from pyiceberg.catalog.rest import RestCatalog
-    from pyiceberg.utils.config import merge_config
-
-    properties = merge_config(_ENV_CONFIG.get_catalog_config(args.catalog_name) or {}, properties)
-
-    class RustfsRestCatalog(RestCatalog):
-        def _init_sigv4(self, session: Any) -> None:
-            # RestCatalog fetches /config before constructing its persistent session.
-            install_rustfs_rest_sigv4_adapter(self, args, deps, session=session)
-
-    return RustfsRestCatalog(args.catalog_name, **properties)
+        install_explicit_payload_hash_adapter(catalog, args, deps)
+    return catalog
 
 
 def table_identifier(args: argparse.Namespace) -> tuple[str, str]:

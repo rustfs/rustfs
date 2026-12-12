@@ -13,15 +13,16 @@
 // limitations under the License.
 
 use super::{
-    Bytes, DATA_MOVEMENT_MULTIPART_PREFIX, DiskError, DiskStore, FileInfo, HashMap, HashSet, OBJECT_OP_IGNORED_ERRS, ObjProps,
-    OffsetDateTime, SLASH_SEPARATOR, SetDisks, Sha256, TRANSITION_COMPLETE, Uuid, debug, disk, error,
-    file_info_is_valid_for_metadata, hex, reduce_read_quorum_errs, warn,
+    Bytes, DATA_MOVEMENT_MULTIPART_PREFIX, DiskError, DiskStore, FileInfo, HashMap, HashSet, LOG_COMPONENT_ECSTORE,
+    LOG_SUBSYSTEM_SET_DISK, OBJECT_OP_IGNORED_ERRS, ObjProps, OffsetDateTime, SLASH_SEPARATOR, SetDisks, Sha256,
+    TRANSITION_COMPLETE, Uuid, debug, disk, error, file_info_is_valid_for_metadata, hex, warn,
 };
 use crate::disk::DiskAPI;
 #[cfg(test)]
 use crate::disk::DiskOption;
 #[cfg(test)]
 use crate::disk::endpoint::Endpoint;
+use crate::disk::error_reduce::read_quorum_successes;
 #[cfg(test)]
 use crate::disk::new_disk;
 use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
@@ -31,6 +32,101 @@ use sha2::Digest;
 use smallvec::SmallVec;
 
 const MAX_INCOMPLETE_OVERWRITE_ROLLBACK_STEPS: usize = 4;
+const EVENT_METADATA_QUORUM: &str = "metadata_quorum";
+
+pub(super) struct MetadataQuorum {
+    pub(super) read_quorum: i32,
+    pub(super) write_quorum: i32,
+    successful_replies: usize,
+}
+
+impl MetadataQuorum {
+    pub(super) fn require_quorum(&self, required: usize, quorum_error: DiskError) -> disk::error::Result<()> {
+        // The initial vote established successful replies as the winner.
+        // Applying the operation's threshold needs only their count.
+        if self.successful_replies < required {
+            return Err(quorum_error);
+        }
+        Ok(())
+    }
+}
+
+pub(super) enum MetadataQuorumFailure {
+    Absent(DiskError),
+    DiskReplies(DiskError),
+    Parity {
+        error: DiskError,
+        healthy_replies: usize,
+        expected_data_quorum: usize,
+    },
+}
+
+impl MetadataQuorumFailure {
+    /// Report the final decision after any read-side peer recovery.
+    pub(super) fn into_logged_error(self, parts_metadata: &[FileInfo], errs: &[Option<DiskError>]) -> DiskError {
+        match self {
+            Self::Absent(error) => error,
+            Self::DiskReplies(error) => {
+                let (bucket, object, version_id) = SetDisks::quorum_metadata_identity(parts_metadata);
+                debug!(
+                    bucket,
+                    object,
+                    version_id = ?version_id,
+                    error = ?error,
+                    ?errs,
+                    "object_quorum_from_meta: read quorum failed"
+                );
+                error
+            }
+            Self::Parity {
+                error,
+                healthy_replies,
+                expected_data_quorum,
+            } => {
+                let (bucket, object, version_id) = SetDisks::quorum_metadata_identity(parts_metadata);
+                match &error {
+                    DiskError::MetadataGenerationSplit => error!(
+                        event = EVENT_METADATA_QUORUM,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_SET_DISK,
+                        result = "metadata_generation_split",
+                        bucket,
+                        object,
+                        healthy_replies,
+                        "Live object metadata and null delete markers disagree"
+                    ),
+                    DiskError::FileCorrupt => error!(
+                        bucket,
+                        object,
+                        version_id = ?version_id,
+                        healthy_replies,
+                        ?errs,
+                        "object_quorum_from_meta: irreconcilable parity across healthy replies (corrupt metadata)"
+                    ),
+                    _ if healthy_replies < expected_data_quorum => debug!(
+                        bucket,
+                        object,
+                        version_id = ?version_id,
+                        healthy_replies,
+                        expected_data_quorum,
+                        ?errs,
+                        "object_quorum_from_meta: sub-quorum metadata replies (parity_blocks < 0)"
+                    ),
+                    _ => warn!(
+                        bucket,
+                        object,
+                        version_id = ?version_id,
+                        healthy_replies,
+                        expected_data_quorum,
+                        ?errs,
+                        "object_quorum_from_meta: parity_blocks < 0"
+                    ),
+                }
+                error
+            }
+        }
+    }
+}
 
 pub(super) struct IncompleteOverwriteSlotRollback {
     pub(super) slot_index: usize,
@@ -614,6 +710,37 @@ impl SetDisks {
         parities
     }
 
+    // The parity vote treats canonical markers as half-set layouts. Classify
+    // that mismatch only when all other evidence is a clean miss or a valid
+    // live null-version layout with one common parity.
+    fn has_null_generation_split(parts: &[FileInfo], errs: &[Option<DiskError>], parities: &[i32]) -> bool {
+        let mut marker_parity = None;
+        let mut live_parity = None;
+        for ((info, err), &parity) in parts.iter().zip(errs).zip(parities) {
+            match err {
+                Some(DiskError::FileNotFound | DiskError::FileVersionNotFound) => continue,
+                Some(_) => return false,
+                None => {}
+            }
+            if parity < 0 || info.version_id.is_some_and(|id| !id.is_nil()) {
+                return false;
+            }
+            if info.is_canonical_delete_marker() {
+                marker_parity = Some(parity);
+            } else if info.deleted
+                || info.size <= 0
+                || !info.transition_status.is_empty()
+                || info.erasure.data_blocks.checked_add(info.erasure.parity_blocks) != Some(parts.len())
+                || live_parity.is_some_and(|previous| previous != parity)
+            {
+                return false;
+            } else {
+                live_parity = Some(parity);
+            }
+        }
+        matches!((live_parity, marker_parity), (Some(live), Some(marker)) if live != marker)
+    }
+
     /// Identity carried by the first usable metadata reply. Quorum failures
     /// log it so a 503 can be correlated with the object that caused it.
     fn quorum_metadata_identity(parts_metadata: &[FileInfo]) -> (&str, &str, Option<Uuid>) {
@@ -631,14 +758,25 @@ impl SetDisks {
         errs: &[Option<DiskError>],
         default_parity_count: usize,
     ) -> disk::error::Result<(i32, i32)> {
+        Self::evaluate_object_quorum(parts_metadata, errs, default_parity_count)
+            .map(|quorum| (quorum.read_quorum, quorum.write_quorum))
+            .map_err(|failure| failure.into_logged_error(parts_metadata, errs))
+    }
+
+    pub(super) fn evaluate_object_quorum(
+        parts_metadata: &[FileInfo],
+        errs: &[Option<DiskError>],
+        default_parity_count: usize,
+    ) -> std::result::Result<MetadataQuorum, MetadataQuorumFailure> {
         if Self::all_not_found_metadata(errs) {
             // Preserve explicit-version absence from the disk replies before
             // the object/API error boundary assigns the S3 error code.
-            return Err(if errs.iter().any(|err| matches!(err, Some(DiskError::FileVersionNotFound))) {
+            let error = if errs.iter().any(|err| matches!(err, Some(DiskError::FileVersionNotFound))) {
                 DiskError::FileVersionNotFound
             } else {
                 DiskError::FileNotFound
-            });
+            };
+            return Err(MetadataQuorumFailure::Absent(error));
         }
 
         let expected_rquorum = if default_parity_count == 0 {
@@ -647,22 +785,15 @@ impl SetDisks {
             parts_metadata.len() / 2
         };
 
-        let (bucket, object, version_id) = Self::quorum_metadata_identity(parts_metadata);
-
-        if let Some(err) = reduce_read_quorum_errs(errs, OBJECT_OP_IGNORED_ERRS, expected_rquorum) {
-            debug!(
-                bucket,
-                object,
-                version_id = ?version_id,
-                error = ?err,
-                ?errs,
-                "object_quorum_from_meta: read quorum failed"
-            );
-            return Err(err);
-        }
+        let successful_replies =
+            read_quorum_successes(errs, OBJECT_OP_IGNORED_ERRS, expected_rquorum).map_err(MetadataQuorumFailure::DiskReplies)?;
 
         if default_parity_count == 0 {
-            return Ok((parts_metadata.len() as i32, parts_metadata.len() as i32));
+            return Ok(MetadataQuorum {
+                read_quorum: parts_metadata.len() as i32,
+                write_quorum: parts_metadata.len() as i32,
+                successful_replies,
+            });
         }
 
         let parities = Self::list_object_parities(parts_metadata, errs);
@@ -673,45 +804,25 @@ impl SetDisks {
             // A consistent layout can require more replies than the initial
             // half-set probe. Reaching that probe alone is not corruption;
             // only invalid or conflicting healthy replies establish that.
-            let healthy_replies = errs.iter().filter(|err| err.is_none()).count();
+            let healthy_replies = successful_replies;
             let consistent_parity = parities
                 .iter()
                 .find(|&&parity| parity >= 0)
                 .filter(|&&parity| parities.iter().filter(|&&candidate| candidate == parity).count() == healthy_replies);
-            if healthy_replies >= expected_rquorum && consistent_parity.is_none() {
-                error!(
-                    bucket,
-                    object,
-                    version_id = ?version_id,
-                    healthy_replies,
-                    ?errs,
-                    "object_quorum_from_meta: irreconcilable parity across healthy replies (corrupt metadata)"
-                );
-                return Err(DiskError::FileCorrupt);
-            }
-            let expected_data_quorum = parts_metadata.len().saturating_sub(default_parity_count);
-            if healthy_replies < expected_data_quorum {
-                debug!(
-                    bucket,
-                    object,
-                    version_id = ?version_id,
-                    healthy_replies,
-                    expected_data_quorum,
-                    ?errs,
-                    "object_quorum_from_meta: sub-quorum metadata replies (parity_blocks < 0)"
-                );
+            let error = if healthy_replies >= expected_rquorum && consistent_parity.is_none() {
+                if Self::has_null_generation_split(parts_metadata, errs, &parities) {
+                    DiskError::MetadataGenerationSplit
+                } else {
+                    DiskError::FileCorrupt
+                }
             } else {
-                warn!(
-                    bucket,
-                    object,
-                    version_id = ?version_id,
-                    healthy_replies,
-                    expected_data_quorum,
-                    ?errs,
-                    "object_quorum_from_meta: parity_blocks < 0"
-                );
-            }
-            return Err(DiskError::ErasureReadQuorum);
+                DiskError::ErasureReadQuorum
+            };
+            return Err(MetadataQuorumFailure::Parity {
+                error,
+                healthy_replies,
+                expected_data_quorum: parts_metadata.len().saturating_sub(default_parity_count),
+            });
         }
 
         let data_blocks = parts_metadata.len() as i32 - parity_blocks;
@@ -721,7 +832,11 @@ impl SetDisks {
             data_blocks
         };
 
-        Ok((data_blocks, write_quorum))
+        Ok(MetadataQuorum {
+            read_quorum: data_blocks,
+            write_quorum,
+            successful_replies,
+        })
     }
 
     #[tracing::instrument(level = "debug", skip(disks, parts_metadata))]
@@ -3169,6 +3284,77 @@ mod tests {
                 DiskError::FileCorrupt
             );
         }
+    }
+
+    #[test]
+    fn parity_selection_cannot_lower_the_full_read_reply_threshold() {
+        let parts: Vec<_> = (1..=8)
+            .map(|index| {
+                let mut info = FileInfo::new("bucket/object", 8, 0);
+                info.size = 1024;
+                info.erasure.index = index;
+                info
+            })
+            .collect();
+        let mut errs = [
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+        ];
+        let Ok(quorum) = SetDisks::evaluate_object_quorum(&parts, &errs, 2) else {
+            panic!("five live votes should select the zero-parity layout");
+        };
+        assert_eq!((quorum.read_quorum, quorum.write_quorum), (8, 8));
+        assert_eq!(quorum.require_quorum(8, DiskError::ErasureReadQuorum), Err(DiskError::ErasureReadQuorum));
+
+        errs.fill(None);
+        let Ok(quorum) = SetDisks::evaluate_object_quorum(&parts, &errs, 2) else {
+            panic!("eight live votes should select the zero-parity layout");
+        };
+        assert_eq!(quorum.require_quorum(8, DiskError::ErasureReadQuorum), Ok(()));
+    }
+
+    #[test]
+    fn metadata_reply_count_preserves_majority_write_quorum() {
+        let parts: Vec<_> = (1..=8)
+            .map(|index| {
+                let mut info = FileInfo::new("bucket/object", 4, 4);
+                info.size = 1024;
+                info.erasure.index = index;
+                info
+            })
+            .collect();
+        // A half-set tie can read, but writes need one additional reply.
+        let mut errs = [
+            None,
+            None,
+            None,
+            None,
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+        ];
+        let Ok(quorum) = SetDisks::evaluate_object_quorum(&parts, &errs, 4) else {
+            panic!("four live votes should select the EC 4+4 layout");
+        };
+        assert_eq!((quorum.read_quorum, quorum.write_quorum), (4, 5));
+        assert_eq!(quorum.require_quorum(4, DiskError::ErasureReadQuorum), Ok(()));
+        assert_eq!(
+            quorum.require_quorum(5, DiskError::ErasureWriteQuorum),
+            Err(DiskError::ErasureWriteQuorum)
+        );
+
+        errs[4] = None;
+        let Ok(quorum) = SetDisks::evaluate_object_quorum(&parts, &errs, 4) else {
+            panic!("five live votes should select the EC 4+4 layout");
+        };
+        assert_eq!(quorum.require_quorum(5, DiskError::ErasureWriteQuorum), Ok(()));
     }
 
     /// Too few healthy replies remains a genuine quorum condition where a

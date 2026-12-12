@@ -142,11 +142,11 @@ pub(crate) use super::s3_support::{
     validate_object_key,
 };
 pub(crate) use super::sse::{
-    DecryptionRequest, EncryptionRequest, ObjectDekRewrapOutcome, PrepareEncryptionRequest, SseKmsPrincipal,
-    authorize_sse_kms_multipart_write, authorize_sse_kms_object_read, classify_sse_read_response,
-    extract_server_side_encryption_from_headers, project_sse_read_response_headers, rewrap_object_encryption_metadata,
-    sse_decryption, sse_encryption, sse_prepare_encryption, strip_managed_encryption_metadata, validate_sse_headers_for_read,
-    validate_sse_headers_for_write, validate_ssec_for_read,
+    BucketKeyRewrapCache, DecryptionRequest, EncryptionRequest, ObjectDekRewrapOutcome, PrepareEncryptionRequest,
+    SseKmsPrincipal, authorize_sse_kms_multipart_write, authorize_sse_kms_object_read, bind_select_bucket_key_reader,
+    classify_sse_read_response, extract_server_side_encryption_from_headers, project_sse_read_response_headers,
+    rewrap_object_encryption_metadata, sse_decryption, sse_encryption, sse_prepare_encryption, strip_managed_encryption_metadata,
+    validate_sse_headers_for_read, validate_sse_headers_for_write, validate_ssec_for_read,
 };
 
 pub(crate) mod access_consumer {
@@ -175,8 +175,8 @@ pub(crate) mod access_consumer {
         authorize_bucket_config_mutation, authorize_bucket_request, authorize_bucket_tag_deletion, authorize_object_request,
     };
     pub(crate) use super::super::authorization::{
-        authorize_missing_object_disclosure, authorize_request, authorize_request_core, log_list_buckets_iam_implicit_deny,
-        prepare_list_buckets_iam_authorization,
+        authorize_missing_object_disclosure, authorize_request, authorize_request_core, log_list_buckets_iam_explicit_deny,
+        log_list_buckets_iam_implicit_deny, prepare_list_buckets_iam_authorization,
     };
     pub(crate) use super::super::authorization::{
         authorize_replication_only_put_headers, authorize_staged_multipart_part, authorize_write_etag_condition,
@@ -771,11 +771,11 @@ pub(crate) mod ecstore_object {
         EC_BLOCK_SIZE_HINT_REASON_HEADER, EC_BLOCK_SIZE_HINT_STATUS_HEADER, EC_BLOCK_SIZE_RESPONSE_HEADER,
         EcBlockSizeHintOutcome, EncryptionResolutionError, EncryptionResolutionErrorKind, GetObjectBodyCacheHook,
         GetObjectBodyCacheHookLookup, GetObjectReadCondition, GetObjectReadMetadata, ObjectEncryptionResolver,
-        ObjectMutationHook, PrepareSelectObjectSnapshotError, ReadEncryptionMaterial, ReadEncryptionMode, ReadEncryptionRequest,
-        ReplicaTagRepairCondition, SelectObjectSnapshot, WriteCommitGuard, WriteCompletion, get_object_body_cache_plaintext_len,
-        lookup_get_object_body_cache_hook, register_get_object_body_cache_hook, register_object_mutation_hook,
-        resolve_ec_block_size_hint, unregister_get_object_body_cache_hook, unregister_object_mutation_hook,
-        with_get_object_read_condition,
+        ObjectMutationHook, PrepareSelectObjectSnapshotError, PreparedGetObjectReader, ReadEncryptionMaterial,
+        ReadEncryptionMode, ReadEncryptionRequest, ReplicaTagRepairCondition, SelectObjectSnapshot, WriteCommitGuard,
+        WriteCompletion, get_object_body_cache_plaintext_len, lookup_get_object_body_cache_hook,
+        register_get_object_body_cache_hook, register_object_mutation_hook, resolve_ec_block_size_hint,
+        unregister_get_object_body_cache_hook, unregister_object_mutation_hook, with_get_object_read_condition,
     };
     #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
     pub(crate) use rustfs_ecstore::api::object::{GetObjectSink, GetObjectSinkSegments, GetObjectSinkWriter};

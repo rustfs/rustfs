@@ -503,6 +503,9 @@ pub fn project_sse_read_response_headers(
                 .ok_or_else(invalid_sse_response_metadata)?;
             response_headers.insert(X_AMZ_SERVER_SIDE_ENCRYPTION, HeaderValue::from_static(AMZ_ENCRYPTION_KMS));
             insert_sse_response_header(&mut response_headers, X_AMZ_SERVER_SIDE_ENCRYPTION_AWS_KMS_KEY_ID, key_id)?;
+            if crate::stored_bucket_key_enabled(metadata.as_ref()) == Some(true) {
+                response_headers.insert(crate::BUCKET_KEY_HEADER, HeaderValue::from_static("true"));
+            }
 
             if let Some(context) = managed_encryption_context(metadata.as_ref(), recode_minio_kms_context) {
                 serde_json::from_str::<HashMap<String, String>>(&context).map_err(|_| invalid_sse_response_metadata())?;

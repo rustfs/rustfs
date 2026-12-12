@@ -188,6 +188,8 @@ pub enum StorageError {
     FileAccessDenied,
     #[error("File is corrupted")]
     FileCorrupt,
+    #[error("Live object metadata and null delete markers disagree")]
+    MetadataGenerationSplit,
     #[error("Not a regular file")]
     IsNotRegular,
 
@@ -498,6 +500,7 @@ impl From<DiskError> for StorageError {
             DiskError::VolumeAccessDenied => StorageError::VolumeAccessDenied,
             DiskError::FileAccessDenied => StorageError::FileAccessDenied,
             DiskError::FileCorrupt => StorageError::FileCorrupt,
+            DiskError::MetadataGenerationSplit => StorageError::MetadataGenerationSplit,
             DiskError::BitrotHashAlgoInvalid => StorageError::BitrotHashAlgoInvalid,
             DiskError::CrossDeviceLink => StorageError::CrossDeviceLink,
             DiskError::LessData => StorageError::LessData,
@@ -539,6 +542,7 @@ impl StorageError {
             StorageError::FileNotFound => DiskError::FileNotFound,
             StorageError::FileVersionNotFound => DiskError::FileVersionNotFound,
             StorageError::FileCorrupt => DiskError::FileCorrupt,
+            StorageError::MetadataGenerationSplit => DiskError::MetadataGenerationSplit,
             StorageError::MethodNotAllowed => DiskError::MethodNotAllowed,
             StorageError::StorageFull => DiskError::DiskFull,
             StorageError::SlowDown => DiskError::TooManyOpenFiles,
@@ -706,6 +710,7 @@ impl Clone for StorageError {
             StorageError::FileNameTooLong => StorageError::FileNameTooLong,
             StorageError::FileAccessDenied => StorageError::FileAccessDenied,
             StorageError::FileCorrupt => StorageError::FileCorrupt,
+            StorageError::MetadataGenerationSplit => StorageError::MetadataGenerationSplit,
             StorageError::IsNotRegular => StorageError::IsNotRegular,
             StorageError::VolumeNotEmpty => StorageError::VolumeNotEmpty,
             StorageError::VolumeAccessDenied => StorageError::VolumeAccessDenied,
@@ -869,6 +874,7 @@ impl StorageError {
             StorageError::FileNameTooLong => StorageErrorCode::FileNameTooLong,
             StorageError::FileAccessDenied => StorageErrorCode::FileAccessDenied,
             StorageError::FileCorrupt => StorageErrorCode::FileCorrupt,
+            StorageError::MetadataGenerationSplit => StorageErrorCode::MetadataGenerationSplit,
             StorageError::IsNotRegular => StorageErrorCode::IsNotRegular,
             StorageError::VolumeNotEmpty => StorageErrorCode::VolumeNotEmpty,
             StorageError::VolumeAccessDenied => StorageErrorCode::VolumeAccessDenied,
@@ -979,6 +985,7 @@ impl StorageError {
             StorageErrorCode::FileNameTooLong => Some(StorageError::FileNameTooLong),
             StorageErrorCode::FileAccessDenied => Some(StorageError::FileAccessDenied),
             StorageErrorCode::FileCorrupt => Some(StorageError::FileCorrupt),
+            StorageErrorCode::MetadataGenerationSplit => Some(StorageError::MetadataGenerationSplit),
             StorageErrorCode::IsNotRegular => Some(StorageError::IsNotRegular),
             StorageErrorCode::VolumeNotEmpty => Some(StorageError::VolumeNotEmpty),
             StorageErrorCode::VolumeAccessDenied => Some(StorageError::VolumeAccessDenied),

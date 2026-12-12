@@ -427,7 +427,7 @@ impl ApiError {
                 CONTENT_SHA256_MISMATCH_MESSAGE.to_string()
             }
             S3ErrorCode::BadDigest => "The Content-Md5 you specified did not match what we received.".to_string(),
-            S3ErrorCode::EntityTooSmall => "Your proposed upload is smaller than the minimum allowed object size.".to_string(),
+            S3ErrorCode::EntityTooSmall => "Your proposed upload is smaller than the minimum allowed size".to_string(),
             S3ErrorCode::EntityTooLarge => "Your proposed upload exceeds the maximum allowed object size.".to_string(),
             S3ErrorCode::InternalError => "We encountered an internal error, please try again.".to_string(),
             S3ErrorCode::InvalidAccessKeyId => "The Access Key Id you provided does not exist in our records.".to_string(),
@@ -871,6 +871,7 @@ fn classify_503_source_chain(source: &(dyn std::error::Error + 'static)) -> Opti
                 }
                 StorageError::UnsupportedDisk => Some("unsupported_participant_disk"),
                 StorageError::DeleteRecoveryWorkLimit => Some("delete_recovery_work_limit"),
+                StorageError::MetadataGenerationSplit => Some("metadata_generation_split"),
                 StorageError::SlowDown => Some("storage_slowdown"),
                 _ => None,
             };
@@ -1184,7 +1185,9 @@ impl ApiError {
             // Write-safe default: a read-quorum failure on PUT/multipart/LIST
             // must not look like a GET "resource is unreadable" throttle. GET
             // object reads opt into `SlowDownRead` via `map_get_object_reader_error`.
-            StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(_, _) => S3ErrorCode::ServiceUnavailable,
+            StorageError::ErasureReadQuorum
+            | StorageError::InsufficientReadQuorum(_, _)
+            | StorageError::MetadataGenerationSplit => S3ErrorCode::ServiceUnavailable,
             StorageError::ErasureWriteQuorum | StorageError::InsufficientWriteQuorum(_, _) => S3ErrorCode::ServiceUnavailable,
             StorageError::NamespaceLockQuorumUnavailable { .. } => S3ErrorCode::ServiceUnavailable,
             StorageError::QuotaExceeded { .. } => S3ErrorCode::InvalidRequest,
@@ -1221,7 +1224,7 @@ impl ApiError {
             _ => S3ErrorCode::InternalError,
         };
 
-        let message = if matches!(err, StorageError::QuotaExceeded { .. }) {
+        let message = if matches!(err, StorageError::QuotaExceeded { .. } | StorageError::MetadataGenerationSplit) {
             err.to_string()
         } else if matches!(err, StorageError::UnsupportedDisk) {
             UNSUPPORTED_PARTICIPANT_MESSAGE.to_string()
@@ -2909,6 +2912,7 @@ mod tests {
             (StorageError::UnsupportedDisk, S3ErrorCode::ServiceUnavailable),
             (StorageError::SlowDown, S3ErrorCode::SlowDown),
             (StorageError::DeleteRecoveryWorkLimit, S3ErrorCode::SlowDown),
+            (StorageError::MetadataGenerationSplit, S3ErrorCode::ServiceUnavailable),
             (StorageError::FaultyDisk, S3ErrorCode::ServiceUnavailable),
             (StorageError::FaultyRemoteDisk, S3ErrorCode::ServiceUnavailable),
             (StorageError::DiskNotFound, S3ErrorCode::ServiceUnavailable),

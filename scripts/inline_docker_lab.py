@@ -255,6 +255,8 @@ class DockerLab:
                 "RUSTFS_DURABILITY_MODE": "strict",
                 "RUSTFS_INTERNODE_RPC_MSGPACK_ONLY": msgpack_only,
                 "RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED": msgpack_only,
+                # Pin inline-data behavior explicitly in both modes.
+                "RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY": msgpack_only,
             })
         spec["services"]["node1"]["ports"] = [{"target": 9000, "published": str(self.config["port"]),
                                                  "host_ip": "127.0.0.1", "protocol": "tcp"}]
@@ -364,7 +366,8 @@ class DockerLab:
                 raise ValueError(f"unexpected running image for {node}")
             actual_env = dict(item.split("=", 1) for item in info["Config"]["Env"])
             for key in ("RUSTFS_ERASURE_SHARD_BYTES", "RUSTFS_STORAGE_CLASS_INLINE_BLOCK", "RUSTFS_DURABILITY_MODE",
-                        "RUSTFS_INTERNODE_RPC_MSGPACK_ONLY", "RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED"):
+                        "RUSTFS_INTERNODE_RPC_MSGPACK_ONLY", "RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED",
+                        "RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY"):
                 if actual_env.get(key) != spec["services"][node]["environment"][key]:
                     raise ValueError(f"unexpected running {key} for {node}")
             actual_hashes.append(self.docker("exec", identifier, "sha256sum", "/usr/local/bin/rustfs").split()[0])

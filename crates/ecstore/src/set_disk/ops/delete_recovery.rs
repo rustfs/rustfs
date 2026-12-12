@@ -2469,7 +2469,10 @@ mod tests {
     include!("delete_recovery/scoped_tests.rs");
 
     use super::*;
-    use crate::bucket::metadata_sys::{self, init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+    use crate::bucket::metadata_sys::{
+        self, init_bucket_metadata_sys,
+        test_support::{isolated_store_over_temp_disks, isolated_store_over_temp_disks_with_count},
+    };
 
     #[test]
     fn recovery_availability_classifies_local_and_remote_disk_failures() {
@@ -2559,7 +2562,14 @@ mod tests {
     }
 
     async fn fixture(bucket: &str) -> (Vec<tempfile::TempDir>, Arc<ECStore>, Vec<DiskStore>) {
-        let (dirs, store) = isolated_store_over_temp_disks().await;
+        fixture_with_drive_count(bucket, 4).await
+    }
+
+    async fn fixture_with_drive_count(
+        bucket: &str,
+        drive_count: usize,
+    ) -> (Vec<tempfile::TempDir>, Arc<ECStore>, Vec<DiskStore>) {
+        let (dirs, store) = isolated_store_over_temp_disks_with_count(drive_count).await;
         // Manual recovery assertions need sole ownership of the seeded journals.
         store.background_cancel_token().expect("fixture background token").cancel();
         tokio::task::yield_now().await;
@@ -3439,6 +3449,183 @@ mod tests {
             }
         }
         files
+    }
+
+    #[tokio::test]
+    async fn historical_delete_metadata_split_preserves_external_shards() {
+        let bucket = "historical-delete-metadata-split";
+        let object = "object";
+        let (dirs, store, disks) = fixture_with_drive_count(bucket, 16).await;
+        store.pools[0].disk_set[0].set_test_storage_class_config(
+            crate::config::storageclass::lookup_config_for_pools_without_env(&rustfs_config::server_config::KVS::new(), &[16])
+                .expect("EC 12+4 fixture configuration"),
+        );
+        put(&store, bucket, &vec![0x41; 4 * 1024 * 1024], false).await;
+        let source = disks[0]
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("read the external object metadata");
+        assert_eq!((source.erasure.data_blocks, source.erasure.parity_blocks), (12, 4));
+        assert!(!source.inline_data());
+        let data_dir = source.data_dir.expect("the external object has a data directory").to_string();
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("bucket incarnation");
+        let mut marker = FileInfo {
+            name: object.to_owned(),
+            deleted: true,
+            mark_deleted: true,
+            mod_time: Some(source.mod_time.expect("object modification time") + time::Duration::seconds(1)),
+            ..Default::default()
+        };
+        marker.set_delete_marker_incarnation(incarnation);
+        let mut marker_meta = rustfs_filemeta::FileMeta::new();
+        marker_meta
+            .delete_version(&marker)
+            .expect("create a canonical null delete marker");
+
+        let roots: Vec<_> = dirs.iter().map(|dir| dir.path().join(bucket).join(object)).collect();
+        std::fs::write(
+            roots[11].join(STORAGE_FORMAT_FILE),
+            marker_meta.marshal_msg().expect("encode the marker metadata"),
+        )
+        .expect("replace one metadata replica while retaining its external shard");
+        for root in &roots[12..] {
+            std::fs::remove_dir_all(root).expect("remove a replica of the historical object");
+        }
+        let before: Vec<_> = roots.iter().map(|root| root.is_dir().then(|| snapshot(root))).collect();
+        assert!(before[..12].iter().all(|root| {
+            root.as_ref()
+                .is_some_and(|files| files.contains_key(&std::path::Path::new(&data_dir).join("part.1")))
+        }));
+        assert!(before[12..].iter().all(Option::is_none));
+        assert!(
+            disks[11]
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("read the divergent metadata replica")
+                .is_canonical_delete_marker()
+        );
+        store.pools[0].disk_set[0]
+            .invalidate_get_object_metadata_cache(bucket, object)
+            .await;
+
+        let head = store.get_object_info(bucket, object, &ObjectOptions::default()).await;
+        assert!(matches!(head, Err(StorageError::MetadataGenerationSplit)), "{head:?}");
+        let delete = store.delete_object(bucket, object, ObjectOptions::default()).await;
+        assert!(matches!(delete, Err(StorageError::MetadataGenerationSplit)), "{delete:?}");
+        let heal = store
+            .heal_object_at_incarnation(
+                bucket,
+                object,
+                "",
+                incarnation,
+                &HealOpts {
+                    remove: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("locked heal reports the split as an object result");
+        assert!(matches!(heal.error, Some(StorageError::MetadataGenerationSplit)), "{heal:?}");
+        assert!(heal.absence.is_none());
+        let after: Vec<_> = roots.iter().map(|root| root.is_dir().then(|| snapshot(root))).collect();
+        assert_eq!(after, before, "DELETE and heal must retain every shard and its metadata");
+    }
+
+    #[tokio::test]
+    async fn historical_delete_metadata_subquorum_preserves_protected_inline_backups() {
+        let bucket = "historical-delete-inline-backup";
+        let object = "object";
+        let (dirs, store, disks) = fixture_with_drive_count(bucket, 16).await;
+        store.pools[0].disk_set[0].set_test_storage_class_config(
+            crate::config::storageclass::lookup_config_for_pools_without_env(&rustfs_config::server_config::KVS::new(), &[16])
+                .expect("EC 12+4 fixture configuration"),
+        );
+        put(&store, bucket, b"historical inline object", false).await;
+        let roots: Vec<_> = dirs.iter().map(|dir| dir.path().join(bucket).join(object)).collect();
+        let backup_id = Uuid::new_v4().to_string();
+        for (index, (root, disk)) in roots.iter().zip(&disks).enumerate().skip(8) {
+            let mut source = disk
+                .read_version(
+                    "",
+                    bucket,
+                    object,
+                    "",
+                    &ReadOptions {
+                        read_data: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("read current inline metadata before seeding its rollback backup");
+            assert_eq!((source.erasure.data_blocks, source.erasure.parity_blocks), (12, 4));
+            assert!(source.inline_data());
+            assert!(source.data.is_some(), "backup must retain the inline payload");
+            source.metadata.insert("x-amz-object-lock-legal-hold".into(), "ON".into());
+            let mut backup = rustfs_filemeta::FileMeta::new();
+            backup.add_version(source).expect("create protected rollback metadata");
+            let backup_dir = root.join(&backup_id);
+            std::fs::create_dir(&backup_dir).expect("create legacy backup directory");
+            std::fs::write(
+                backup_dir.join(crate::disk::STORAGE_FORMAT_FILE_BACKUP),
+                backup.marshal_msg().expect("encode protected rollback metadata"),
+            )
+            .expect("seed legacy rollback evidence");
+            if index >= 10 {
+                std::fs::remove_file(root.join(STORAGE_FORMAT_FILE)).expect("remove this replica's current metadata");
+            }
+        }
+        let before: Vec<_> = roots.iter().map(|root| snapshot(root)).collect();
+        store.pools[0].disk_set[0]
+            .invalidate_get_object_metadata_cache(bucket, object)
+            .await;
+
+        let head = store.get_object_info(bucket, object, &ObjectOptions::default()).await;
+        assert!(matches!(head, Err(StorageError::ObjectNotFound(_, _))), "{head:?}");
+        let delete = store.delete_object(bucket, object, ObjectOptions::default()).await;
+        assert!(matches!(delete, Err(StorageError::InsufficientReadQuorum(_, _))), "{delete:?}");
+        let (_, bulk_errors) = store
+            .delete_objects(
+                bucket,
+                vec![crate::storage_api_contracts::object::ObjectToDelete {
+                    object_name: object.to_owned(),
+                    ..Default::default()
+                }],
+                ObjectOptions::default(),
+            )
+            .await;
+        assert!(
+            matches!(bulk_errors.as_slice(), [Some(StorageError::InsufficientReadQuorum(_, _))]),
+            "{bulk_errors:?}"
+        );
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("bucket incarnation");
+        let heal = store
+            .heal_object_at_incarnation(
+                bucket,
+                object,
+                "",
+                incarnation,
+                &HealOpts {
+                    remove: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(heal, Err(StorageError::DeleteRecoveryLegacyAmbiguous))
+                || matches!(&heal, Ok(report) if matches!(report.error, Some(StorageError::DeleteRecoveryLegacyAmbiguous)) && report.absence.is_none()),
+            "{heal:?}"
+        );
+        let after: Vec<_> = roots.iter().map(|root| snapshot(root)).collect();
+        assert_eq!(
+            after, before,
+            "single DELETE, bulk DELETE and heal must retain protected rollback backups"
+        );
     }
 
     #[tokio::test]

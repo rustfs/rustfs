@@ -14,12 +14,13 @@
 
 //! Re-wrap a stored data key onto its master key's current version.
 
+use crate::core::keying::bucket::{BucketEnvelope, bucket_context};
 use crate::core::keying::context::{build_object_encryption_context, decode_minio_kms_context};
-use crate::error::SseError;
+use crate::error::{SseError, kms_operation_error};
 use crate::host::SseHost;
 use crate::kms::provider::kms_sse_dek_provider;
 use base64_simd::STANDARD as BASE64_STANDARD;
-use rustfs_kms::is_data_key_envelope;
+use rustfs_kms::{BucketKeyRewrapCache, is_data_key_envelope};
 use rustfs_utils::http::headers::AMZ_ENCRYPTION_KMS;
 use rustfs_utils::http::object_encryption_keys::{
     INTERNAL_ENCRYPTION_KEY_HEADER, MINIO_INTERNAL_ENCRYPTION_KMS_DATA_KEY_HEADER,
@@ -66,6 +67,31 @@ pub async fn rewrap_object_encryption_metadata(
     key: &str,
     metadata: &HashMap<String, String>,
 ) -> Result<ObjectDekRewrapOutcome, SseError> {
+    rewrap_metadata(host, bucket, key, metadata, None).await
+}
+
+/// Rewrap an object as part of a bulk sweep, reusing the result for identical
+/// Bucket Key envelopes in the same context without sharing object DEKs.
+///
+/// # Errors
+/// Returns the same errors as [`rewrap_object_encryption_metadata`].
+pub async fn rewrap_object_encryption_metadata_with_cache(
+    host: &dyn SseHost,
+    bucket: &str,
+    key: &str,
+    metadata: &HashMap<String, String>,
+    cache: &mut BucketKeyRewrapCache,
+) -> Result<ObjectDekRewrapOutcome, SseError> {
+    rewrap_metadata(host, bucket, key, metadata, Some(cache)).await
+}
+
+async fn rewrap_metadata(
+    host: &dyn SseHost,
+    bucket: &str,
+    key: &str,
+    metadata: &HashMap<String, String>,
+    cache: Option<&mut BucketKeyRewrapCache>,
+) -> Result<ObjectDekRewrapOutcome, SseError> {
     if !contains_managed_encryption_metadata(metadata) {
         return Ok(ObjectDekRewrapOutcome::NotApplicable);
     }
@@ -86,7 +112,8 @@ pub async fn rewrap_object_encryption_metadata(
         .map_err(|e| SseError::internal(format!("Failed to decode encrypted key: {e}")))?;
     // Only RustFS envelopes are rewrappable here; MinIO's builtin-KMS
     // ciphertext is opaque bytes owned by a different root of trust.
-    if !is_data_key_envelope(&encrypted_data_key) {
+    let bucket_envelope = BucketEnvelope::parse(&encrypted_data_key)?;
+    if bucket_envelope.is_none() && !is_data_key_envelope(&encrypted_data_key) {
         return Ok(ObjectDekRewrapOutcome::NotApplicable);
     }
 
@@ -95,11 +122,36 @@ pub async fn rewrap_object_encryption_metadata(
     } else {
         None
     };
-    let object_context = build_object_encryption_context(bucket, key, kms_context);
-
-    // The same provider selection as the managed decrypt path.
-    let provider = kms_sse_dek_provider(host).await?;
-    let response = provider.rewrap_sse_dek(&encrypted_data_key, &object_context).await?;
+    let response = if let Some(envelope) = &bucket_envelope {
+        if encryption_type != SSEType::SseKms {
+            return Err(SseError::internal("A bucket key envelope requires SSE-KMS"));
+        }
+        let context = bucket_context(bucket, kms_context.as_ref())?;
+        match cache {
+            Some(cache) => {
+                let service = host
+                    .encryption_service()
+                    .await
+                    .ok_or_else(|| SseError::internal("KMS is unavailable for bucket key rewrap"))?;
+                service
+                    .rewrap_bucket_key(envelope.wrapped_bucket_key, &context, cache)
+                    .await
+                    .map_err(kms_operation_error)?
+            }
+            None => {
+                kms_sse_dek_provider(host)
+                    .await?
+                    .rewrap_sse_dek(envelope.wrapped_bucket_key, &context)
+                    .await?
+            }
+        }
+    } else {
+        let object_context = build_object_encryption_context(bucket, key, kms_context);
+        kms_sse_dek_provider(host)
+            .await?
+            .rewrap_sse_dek(&encrypted_data_key, &object_context)
+            .await?
+    };
     if !response.rewrapped {
         return Ok(ObjectDekRewrapOutcome::AlreadyCurrent);
     }
@@ -117,7 +169,11 @@ pub async fn rewrap_object_encryption_metadata(
         MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER,
         MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER,
     ];
-    let new_envelope_b64 = BASE64_STANDARD.encode_to_string(&response.ciphertext);
+    let ciphertext = match bucket_envelope {
+        Some(envelope) => envelope.with_wrapped_key(&response.ciphertext)?,
+        None => response.ciphertext,
+    };
+    let new_envelope_b64 = BASE64_STANDARD.encode_to_string(&ciphertext);
     let mut overrides = HashMap::new();
     for (stored_name, stored_value) in metadata {
         let is_envelope_slot = REWRAP_ENVELOPE_HEADERS

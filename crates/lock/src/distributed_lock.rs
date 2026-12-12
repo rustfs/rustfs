@@ -73,7 +73,10 @@ const LOCK_ACQUIRE_SPARE_HEDGES: usize = 1;
 const CANONICAL_COORD_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(1500);
 const CANONICAL_COORD_ONLINE_PROBE_DELAY: Duration = Duration::from_millis(350);
 const CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(80);
-const CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT_MAX: Duration = Duration::from_millis(1000);
+// Match `LOCK_PEER_WRITER_RETRY_TIMEOUT` so a canonical writer can keep
+// `writers_waiting > 0` on followers long enough to outlast >1s shared readers
+// that bypass the canonical coordinator (`start_offset = coord_idx + 1`).
+const CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT_MAX: Duration = LOCK_PEER_WRITER_RETRY_TIMEOUT;
 const CANONICAL_FOLLOWER_DELIVERY_SLACK: Duration = Duration::from_millis(40);
 const CANONICAL_BATCH_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(250);
 const CANONICAL_BATCH_LARGE_KEY_THRESHOLD: usize = 128;
@@ -1669,6 +1672,7 @@ pub struct DistributedLock {
     namespace: Arc<str>,
     /// Quorum size for exclusive/write operations
     quorum: usize,
+    pub(crate) default_write_lease_ttl: Duration,
     /// Serialize single-key exclusive acquisitions through a deterministic key coordinator
     /// before follower fanout so multi-node hot-key writers queue in FIFO order instead of
     /// split-voting across peers.
@@ -1780,6 +1784,7 @@ impl DistributedLock {
             clients,
             namespace,
             quorum: q,
+            default_write_lease_ttl: crate::fast_lock::DEFAULT_LOCK_TIMEOUT,
             canonical_coordinator: false,
             order_object_writes: false,
             runtime,
@@ -2061,7 +2066,7 @@ impl DistributedLock {
             .runtime
             .new_lock_request(resource.clone(), LockType::Exclusive, owner)
             .with_acquire_timeout(timeout)
-            .with_ttl(crate::fast_lock::DEFAULT_LOCK_TIMEOUT);
+            .with_ttl(self.default_write_lease_ttl);
         if votes.is_empty() {
             return self
                 .acquire_guard_for_domain(&request, true)
@@ -3627,7 +3632,8 @@ impl DistributedLock {
 
             // Phase 2: Fast parallel fanout to remaining healthy followers.
             // Escalate follower wait across consecutive Phase-2 contentions:
-            // 80ms -> 160ms -> 320ms -> 640ms, capped at 1000ms and `remaining`.
+            // 80ms -> 160ms -> 320ms -> 640ms -> 1280ms, capped at 2000ms
+            // (`LOCK_PEER_WRITER_RETRY_TIMEOUT`) and `remaining`.
             let now = self.runtime.now_instant();
             if now >= deadline || now >= coord_valid_until {
                 drop(round);
@@ -3649,7 +3655,7 @@ impl DistributedLock {
                 CANONICAL_FOLLOWER_DELIVERY_SLACK
             };
             let scaled_follower_wait = base_follower_timeout
-                .saturating_mul(1u32.checked_shl(phase2_contentions.min(4)).unwrap_or(16))
+                .saturating_mul(1u32.checked_shl(phase2_contentions.min(5)).unwrap_or(32))
                 .min(CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT_MAX);
             let follower_wait = remaining.min(scaled_follower_wait);
             follower_req.acquire_timeout = follower_wait;
@@ -7845,6 +7851,67 @@ mod tests {
             0,
             "shared read lock should probe (coord_idx + 1) % peer_count first and leave coord_idx last"
         );
+        drop(guard);
+        let _ = crate::wait_for_pending_lock_releases(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canonical_exclusive_writer_outlasts_overlapping_shared_readers_exceeding_1s() {
+        let resource = ObjectKey::new(".rustfs.sys", "pool.bin");
+        let clients: Vec<Arc<dyn LockClient>> = (0..4)
+            .map(|_| Arc::new(crate::LocalClient::with_manager(Arc::new(crate::GlobalLockManager::new()))) as Arc<dyn LockClient>)
+            .collect();
+        let lock = Arc::new(DistributedLock::new("pool-0".to_string(), clients, 3).with_canonical_coordinator(true));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let first_held = Arc::new(tokio::sync::Notify::new());
+        let mut readers = Vec::new();
+        for worker in 0..3usize {
+            let lock = Arc::clone(&lock);
+            let resource = resource.clone();
+            let stop = Arc::clone(&stop);
+            let first_held = Arc::clone(&first_held);
+            readers.push(tokio::spawn(async move {
+                let owner = format!("reader-{worker}:9000");
+                let mut signaled = false;
+                // Stagger workers so consecutive 1150ms shared holds overlap continuously
+                // across followers while bypassing the canonical coordinator.
+                tokio::time::sleep(Duration::from_millis((worker as u64) * 350)).await;
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok(Some(guard)) = lock
+                        .rlock_guard(resource.clone(), &owner, Duration::from_secs(2), Duration::from_secs(30))
+                        .await
+                    {
+                        if !signaled {
+                            signaled = true;
+                            first_held.notify_one();
+                        }
+                        tokio::time::sleep(Duration::from_millis(1_150)).await;
+                        drop(guard);
+                    }
+                }
+            }));
+        }
+
+        first_held.notified().await;
+        let started = tokio::time::Instant::now();
+        let writer_result = lock
+            .lock_guard(resource, "fr-b21-p0-n01:9000", Duration::from_secs(5), Duration::from_secs(30))
+            .await;
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            let _ = reader.await;
+        }
+
+        let guard = writer_result
+            .expect("canonical exclusive writer should not hit hard error")
+            .expect("canonical exclusive writer must outlast overlapping >1s shared readers within 5s");
+        assert!(
+            elapsed >= Duration::from_millis(1_150),
+            "writer should have waited across at least one full >1s shared hold (elapsed={elapsed:?})"
+        );
+        assert!(guard.entries.len() >= 3);
         drop(guard);
         let _ = crate::wait_for_pending_lock_releases(Duration::from_secs(1)).await;
     }

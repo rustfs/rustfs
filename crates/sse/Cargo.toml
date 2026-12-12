@@ -64,6 +64,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 # The fake AWS KMS endpoint the backend-selection tests talk to.
 axum = { workspace = true }
+proptest = { workspace = true }
 temp-env = { workspace = true, features = ["async_closure"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

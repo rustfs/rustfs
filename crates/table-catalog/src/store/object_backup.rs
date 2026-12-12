@@ -633,7 +633,21 @@ where
         table_bucket: &'a str,
     ) -> BoxFuture<'a, TableCatalogStoreResult<Option<String>>> {
         Box::pin(async move {
-            self.reject_legacy_catalog_control_state(table_bucket).await?;
+            // Keep the restore epoch as a separate, ordered observation on each
+            // side of the read. A directory marker needs the original body checks.
+            let controls = [
+                self.paths.legacy_backing_migration_global_fence_path(),
+                self.paths.legacy_catalog_snapshot_path(),
+                self.paths.legacy_backing_migration_fence_path(table_bucket),
+                self.paths.legacy_catalog_restore_intent_path(table_bucket),
+            ];
+            if !self
+                .backend
+                .try_confirm_objects_absent(self.catalog_bucket(), &controls.each_ref().map(String::as_str))
+                .await
+            {
+                self.reject_legacy_catalog_control_state(table_bucket).await?;
+            }
             match self.read_object_catalog_restore_state(table_bucket).await? {
                 None => Ok(None),
                 Some((state, etag)) if state.state == ObjectCatalogRestoreStateKind::Completed => {

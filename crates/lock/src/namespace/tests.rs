@@ -1760,6 +1760,33 @@ async fn distributed_write_lock_survives_past_ttl_with_heartbeat() {
     assert!(acquired_after_release, "after owner-a releases, owner-b must eventually acquire");
 }
 
+#[tokio::test]
+async fn short_write_lease_admits_reads_after_an_owner_stops_renewing() {
+    let peers = (0..4)
+        .map(|_| Arc::new(FlakyReleaseClient::new(Arc::new(GlobalLockManager::new()), usize::MAX)) as Arc<dyn LockClient>)
+        .collect();
+    let ttl = Duration::from_secs(3);
+    let lock = NamespaceLock::with_clients("object-lease".to_string(), peers).with_distributed_write_lease_ttl(ttl);
+    let key = create_test_object_key("bucket", "retained");
+    let before_write = tokio::time::Instant::now();
+    let writer = lock
+        .get_write_lock(key.clone(), "stopped-owner", Duration::from_secs(5))
+        .await
+        .expect("write quorum must acquire the configured lease");
+    drop(writer);
+    // Every release to a voter fails in this fixture. The read can proceed
+    // only once the votes expire without any owner renewal.
+    let reader = lock
+        .get_read_lock(key, "surviving-node", Duration::from_secs(5))
+        .await
+        .expect("shared quorum must be available within the read budget");
+    assert!(
+        before_write.elapsed() >= ttl,
+        "the reader must wait for lease expiry before taking a quorum"
+    );
+    drop(reader);
+}
+
 // C2 -- a crashed owner (leaving orphan entries that are never refreshed again) has its
 // lock eventually reclaimed; no permanent deadlock (#698 scavenger). Must stay green.
 #[tokio::test]

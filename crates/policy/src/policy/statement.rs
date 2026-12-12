@@ -23,6 +23,10 @@ use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+const LOG_COMPONENT_POLICY: &str = "policy";
+const LOG_SUBSYSTEM_BUCKET_POLICY: &str = "bucket_policy";
+const EVENT_BUCKET_POLICY_KMS_RESOURCE_IGNORED: &str = "bucket_policy_kms_resource_ignored";
+
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Statement {
@@ -724,6 +728,29 @@ impl BPStatement {
             tracing::warn!(
                 sid = %self.sid.0,
                 "ignoring bucket policy statement with KMS actions during evaluation"
+            );
+            return false;
+        }
+
+        // KMS resources are rejected when a bucket policy is validated, but a stored
+        // policy is deserialized without validation. Their suffixes are not S3 patterns
+        // (`*` would match every object), so an Allow carrying one never grants access.
+        // Deny keeps matching, which fails closed.
+        if matches!(self.effect, Effect::Allow)
+            && self
+                .resources
+                .iter()
+                .chain(self.not_resources.iter())
+                .any(|resource| resource.is_kms())
+        {
+            tracing::warn!(
+                event = EVENT_BUCKET_POLICY_KMS_RESOURCE_IGNORED,
+                component = LOG_COMPONENT_POLICY,
+                subsystem = LOG_SUBSYSTEM_BUCKET_POLICY,
+                result = "statement_ignored",
+                effect = "allow",
+                sid = %self.sid.0,
+                "bucket policy Allow with KMS resource ignored"
             );
             return false;
         }

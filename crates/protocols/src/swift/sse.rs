@@ -62,6 +62,7 @@ impl SseHost for SwiftSseHost {
     async fn bucket_encryption(&self, bucket: &str) -> Result<Option<BucketEncryption>, SseError> {
         match get_swift_bucket_sse_config(bucket).await {
             Ok(Some(config)) => Ok(Some(BucketEncryption {
+                bucket_key_enabled: false,
                 default_rule: config
                     .rules
                     .first()
@@ -348,6 +349,7 @@ mod tests {
 
     fn kms_default_bucket_encryption(key_id: &str) -> BucketEncryption {
         BucketEncryption {
+            bucket_key_enabled: false,
             default_rule: Some(BucketDefaultEncryption {
                 sse_algorithm: "aws:kms".to_string(),
                 kms_master_key_id: Some(key_id.to_string()),

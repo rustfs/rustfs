@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::metadata::{MetadataQuorum, MetadataQuorumFailure};
 use super::{
     Arc, Bytes, DiskError, DiskOption, DiskStore, Endpoint, ErasureCache, Error, FileInfo, GetCodecStreamingFallbackReason,
     GetObjectFileInfo, GetObjectMetadataCacheCapability, GetObjectMetadataCacheEntry, GetObjectMetadataCacheGeneration,
@@ -52,6 +53,7 @@ use std::{
     future::Future,
     io::IoSlice,
     pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -70,19 +72,28 @@ fn parse_plain_md5_hex(etag: &str) -> Option<[u8; 16]> {
 
 struct DegradedPartMd5Writer<'a, W> {
     inner: &'a mut W,
+    exact_quorum: &'a AtomicBool,
+    single_stripe: bool,
     hasher: rustfs_utils::hash::FastMd5,
 }
 
 impl<'a, W> DegradedPartMd5Writer<'a, W> {
-    fn new(inner: &'a mut W) -> Self {
+    fn new(inner: &'a mut W, exact_quorum: &'a AtomicBool, single_stripe: bool) -> Self {
         Self {
             inner,
+            exact_quorum,
+            single_stripe,
             hasher: rustfs_utils::hash::FastMd5::new(),
         }
     }
 
-    fn finish_digest(self) -> [u8; 16] {
-        self.hasher.finalize()
+    #[inline]
+    fn should_hash(&self) -> bool {
+        !self.single_stripe || self.exact_quorum.load(Ordering::Relaxed)
+    }
+
+    fn finish_digest(self) -> Option<[u8; 16]> {
+        self.exact_quorum.load(Ordering::Relaxed).then(|| self.hasher.finalize())
     }
 }
 
@@ -94,6 +105,7 @@ where
         let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &poll
             && *n > 0
+            && self.should_hash()
         {
             self.hasher.update(&buf[..*n]);
         }
@@ -112,6 +124,7 @@ where
         let poll = Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs);
         if let Poll::Ready(Ok(n)) = &poll
             && *n > 0
+            && self.should_hash()
         {
             let mut left = *n;
             for slice in bufs {
@@ -1262,32 +1275,30 @@ impl SetDisks {
         let condition_stopped = metadata_read.condition_stopped;
         let verified_inline_body = metadata_read.verified_inline_body.take();
         let (mut parts_metadata, mut errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
-        // If metadata reduction would actually fail with `ErasureReadQuorum` (503) —
-        // NOT when a healthy quorum already proved `FileNotFound` / 404 — and one or more
-        // remote disks were speculatively bypassed (`Offline`/`Returning` or host-timeout
-        // `PeerHealthState::is_degraded`), run one bounded on-demand recovery probe and
-        // retry only those bypassed slots before returning 503.
-        if Self::metadata_would_fail_read_quorum(&parts_metadata, &errs, self.default_parity_count) {
-            self.rescue_bypassed_metadata_quorum_slots(
-                &disks,
-                &mut parts_metadata,
-                &mut errs,
-                bucket,
-                object,
-                vid,
-                opts,
-                read_data,
-            )
-            .await;
+        metadata_fanout_diagnostics.record(metadata_metrics_path);
+        let mut metadata_resolve_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
+        let mut quorum = Self::evaluate_object_quorum(&parts_metadata, &errs, self.default_parity_count);
+        if Self::metadata_needs_quorum_rescue(&quorum, &errs) {
+            let replies_updated = self
+                .rescue_bypassed_metadata_quorum_slots(
+                    &disks,
+                    &mut parts_metadata,
+                    &mut errs,
+                    bucket,
+                    object,
+                    vid,
+                    opts,
+                    read_data,
+                )
+                .await;
+            // Peer I/O belongs to recovery rather than metadata resolution.
+            metadata_resolve_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
+            if replies_updated {
+                quorum = Self::evaluate_object_quorum(&parts_metadata, &errs, self.default_parity_count);
+            }
         }
         let check_local_absence = |error| check_absence(error, metadata_fanout_complete.then_some(errs.as_slice()));
-        metadata_fanout_diagnostics.record(metadata_metrics_path);
-        // warn!("get_object_fileinfo parts_metadata {:?}", &parts_metadata);
-        // warn!("get_object_fileinfo {}/{} errs {:?}", bucket, object, &errs);
 
-        let _min_disks = self.set_drive_count - self.default_parity_count;
-
-        let metadata_resolve_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
         // Like MinIO, check for a dangling object after either metadata quorum
         // reduction fails; only a read-quorum failure is reclassified.
         let dangling_not_found = |err: &DiskError| {
@@ -1297,9 +1308,10 @@ impl SetDisks {
                 None
             }
         };
-        let (read_quorum, write_quorum) = match Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count)
-            .map_err(|err| check_local_absence(dangling_not_found(&err).unwrap_or(err)))
-        {
+        let quorum = match quorum.map_err(|failure| {
+            let err = failure.into_logged_error(&parts_metadata, &errs);
+            check_local_absence(dangling_not_found(&err).unwrap_or(err))
+        }) {
             Ok(v) => v,
             Err(raw_err) => {
                 if raw_err == DiskError::ErasureReadQuorum
@@ -1330,11 +1342,11 @@ impl SetDisks {
                 return Err(e);
             }
         };
-        let read_quorum =
-            usize::try_from(read_quorum).map_err(|_| to_object_err(DiskError::ErasureReadQuorum.into(), vec![bucket, object]))?;
-        let write_quorum = usize::try_from(write_quorum)
+        let read_quorum = usize::try_from(quorum.read_quorum)
+            .map_err(|_| to_object_err(DiskError::ErasureReadQuorum.into(), vec![bucket, object]))?;
+        let write_quorum = usize::try_from(quorum.write_quorum)
             .map_err(|_| to_object_err(DiskError::ErasureWriteQuorum.into(), vec![bucket, object]))?;
-        if let Some(err) = reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, read_quorum) {
+        if let Err(err) = quorum.require_quorum(read_quorum, DiskError::ErasureReadQuorum) {
             if let Some(not_found) = dangling_not_found(&err) {
                 rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, "not_found");
                 record_get_stage_duration_if_enabled(
@@ -1515,34 +1527,25 @@ impl SetDisks {
         Ok(snapshot)
     }
 
-    /// Whether `object_quorum_from_meta` would fail with `DiskError::ErasureReadQuorum`
-    /// rather than succeeding or returning a definite non-quorum outcome (such as
-    /// `FileNotFound` / `FileVersionNotFound` / `VolumeNotFound` when healthy drives
-    /// already established absence quorum).
-    fn metadata_would_fail_read_quorum(
-        parts_metadata: &[FileInfo],
+    fn is_metadata_quorum_rescue_error(err: &DiskError) -> bool {
+        matches!(err, DiskError::Timeout | DiskError::FaultyDisk | DiskError::FaultyRemoteDisk)
+    }
+
+    fn metadata_needs_quorum_rescue(
+        quorum: &std::result::Result<MetadataQuorum, MetadataQuorumFailure>,
         errs: &[Option<DiskError>],
-        default_parity_count: usize,
     ) -> bool {
-        if parts_metadata.len() <= 1 || Self::all_not_found_metadata(errs) {
+        let Err(failure) = quorum else {
             return false;
-        }
-        let expected_rquorum = if default_parity_count == 0 {
-            parts_metadata.len()
-        } else {
-            parts_metadata.len() / 2
         };
-        match reduce_read_quorum_errs(errs, OBJECT_OP_IGNORED_ERRS, expected_rquorum) {
-            Some(DiskError::ErasureReadQuorum | DiskError::Timeout | DiskError::FaultyDisk | DiskError::FaultyRemoteDisk) => true,
-            Some(_) => false,
-            None => {
-                if default_parity_count == 0 {
-                    return false;
-                }
-                let parities = Self::list_object_parities(parts_metadata, errs);
-                Self::common_parity(&parities, default_parity_count as i32) < 0
+        let can_rescue = match failure {
+            MetadataQuorumFailure::Absent(_) => false,
+            MetadataQuorumFailure::DiskReplies(err) => {
+                matches!(err, DiskError::ErasureReadQuorum) || Self::is_metadata_quorum_rescue_error(err)
             }
-        }
+            MetadataQuorumFailure::Parity { .. } => true,
+        };
+        can_rescue && errs.len() > 1 && errs.iter().flatten().any(Self::is_metadata_quorum_rescue_error)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1561,7 +1564,7 @@ impl SetDisks {
             .iter()
             .enumerate()
             .filter_map(|(idx, err)| {
-                if !matches!(err, Some(DiskError::Timeout | DiskError::FaultyDisk | DiskError::FaultyRemoteDisk)) {
+                if !err.as_ref().is_some_and(Self::is_metadata_quorum_rescue_error) {
                     return None;
                 }
                 let disk = disks.get(idx).and_then(Option::as_ref)?;
@@ -2764,8 +2767,7 @@ impl SetDisks {
                     )
                     .await;
                 if outcome.error.is_none() && outcome.written == part_length {
-                    let actual_digest = rustfs_utils::hash::FastMd5::digest(&staged);
-                    if outcome.exact_quorum && actual_digest != expected_digest {
+                    if outcome.exact_quorum && rustfs_utils::hash::FastMd5::digest(&staged) != expected_digest {
                         outcome.written = 0;
                         outcome.error =
                             Some(std::io::Error::new(std::io::ErrorKind::InvalidData, "inconsistent read source shards"));
@@ -2776,10 +2778,14 @@ impl SetDisks {
                 }
                 outcome
             } else if let Some(expected_digest) = expected_part_md5 {
-                let mut hashing_writer = DegradedPartMd5Writer::new(&mut *writer);
+                let single_stripe = erasure.block_size > 0
+                    && part_offset / erasure.block_size
+                        == part_offset.saturating_add(part_length.saturating_sub(1)) / erasure.block_size;
+                let exact_quorum_signal = AtomicBool::new(false);
+                let mut hashing_writer = DegradedPartMd5Writer::new(&mut *writer, &exact_quorum_signal, single_stripe);
                 let mut outcome = erasure
                     .clone()
-                    .decode_with_stripe_handles_and_reopeners_with_diagnostics(
+                    .decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal(
                         &mut hashing_writer,
                         readers,
                         part_offset,
@@ -2788,10 +2794,11 @@ impl SetDisks {
                         read_costs,
                         deferred_stripe_handles,
                         deferred_reopeners,
+                        &exact_quorum_signal,
                     )
                     .await;
-                let actual_digest = hashing_writer.finish_digest();
-                if outcome.exact_quorum
+                if let Some(actual_digest) = hashing_writer.finish_digest()
+                    && outcome.exact_quorum
                     && outcome.error.is_none()
                     && outcome.written == part_length
                     && actual_digest != expected_digest
@@ -4107,15 +4114,15 @@ impl SetDisks {
         let (mut parts_metadata, errs, diagnostics) = metadata_read.into_legacy();
         diagnostics.record(metrics_path);
 
-        let (read_quorum, write_quorum) = SetDisks::object_quorum_from_meta(&parts_metadata, &errs, expected.parity_blocks)
-            .map_err(|err| to_object_err(err.into(), vec![bucket, object]))?;
-        let read_quorum =
-            usize::try_from(read_quorum).map_err(|_| to_object_err(DiskError::ErasureReadQuorum.into(), vec![bucket, object]))?;
-        let write_quorum = usize::try_from(write_quorum)
+        let quorum = SetDisks::evaluate_object_quorum(&parts_metadata, &errs, expected.parity_blocks)
+            .map_err(|failure| to_object_err(failure.into_logged_error(&parts_metadata, &errs).into(), vec![bucket, object]))?;
+        let read_quorum = usize::try_from(quorum.read_quorum)
+            .map_err(|_| to_object_err(DiskError::ErasureReadQuorum.into(), vec![bucket, object]))?;
+        let write_quorum = usize::try_from(quorum.write_quorum)
             .map_err(|_| to_object_err(DiskError::ErasureWriteQuorum.into(), vec![bucket, object]))?;
-        if let Some(err) = reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, read_quorum) {
-            return Err(to_object_err(err.into(), vec![bucket, object]));
-        }
+        quorum
+            .require_quorum(read_quorum, DiskError::ErasureReadQuorum)
+            .map_err(|err| to_object_err(err.into(), vec![bucket, object]))?;
 
         let (mut online_disks, full_fi) =
             SetDisks::select_fileinfo_for_read(bucket, fallback_disks, &parts_metadata, &errs, "", read_quorum, write_quorum)?;
@@ -12490,6 +12497,104 @@ mod tests {
         assert_eq!(responses.iter().filter(|item| item.is_some()).count(), 2);
         assert_eq!(errors.iter().filter(|item| item.is_none()).count(), 2);
     }
+
+    #[tokio::test]
+    async fn degraded_part_md5_writer_skips_single_stripe_surplus_and_preserves_multi_stripe_midstream_degradation() {
+        let erasure = coding::Erasure::new(2, 2, 64);
+        let shard_size = erasure.shard_size();
+
+        let make_readers = |data: &[u8], truncate_after_first_stripe: &[usize], offline: &[usize]| {
+            let mut per_shard = vec![Vec::new(); erasure.total_shard_count()];
+            for (stripe_idx, block) in data.chunks(erasure.block_size).enumerate() {
+                let encoded = erasure.encode_data(block).expect("test stripe should encode");
+                for (shard_idx, shard) in encoded.into_iter().enumerate() {
+                    if stripe_idx == 0 || !truncate_after_first_stripe.contains(&shard_idx) {
+                        per_shard[shard_idx].extend_from_slice(&shard);
+                    }
+                }
+            }
+            per_shard
+                .into_iter()
+                .enumerate()
+                .map(|(idx, bytes)| {
+                    (!offline.contains(&idx))
+                        .then(|| coding::BitrotReader::new(std::io::Cursor::new(bytes), shard_size, HashAlgorithm::None, false))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let single_payload: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(7)).collect();
+        let expected_single = rustfs_utils::hash::FastMd5::digest(&single_payload);
+
+        // 1. Real single-stripe decode with surplus shards (4 > 2): skips MD5 (`finish_digest() == None`).
+        let exact_quorum = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let mut writer = DegradedPartMd5Writer::new(&mut out, &exact_quorum, true);
+        let outcome = erasure
+            .decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal(
+                &mut writer,
+                make_readers(&single_payload, &[], &[]),
+                0,
+                single_payload.len(),
+                single_payload.len(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                &exact_quorum,
+            )
+            .await;
+        assert!(outcome.error.is_none());
+        assert!(!outcome.exact_quorum);
+        assert_eq!(writer.finish_digest(), None);
+        assert_eq!(out, single_payload);
+
+        // 2. Real single-stripe decode at exact quorum (2 == 2): signal fires before emit so full MD5 is computed.
+        let exact_quorum = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let mut writer = DegradedPartMd5Writer::new(&mut out, &exact_quorum, true);
+        let outcome = erasure
+            .decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal(
+                &mut writer,
+                make_readers(&single_payload, &[], &[2, 3]),
+                0,
+                single_payload.len(),
+                single_payload.len(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                &exact_quorum,
+            )
+            .await;
+        assert!(outcome.error.is_none());
+        assert!(outcome.exact_quorum);
+        assert_eq!(writer.finish_digest(), Some(expected_single));
+        assert_eq!(out, single_payload);
+
+        // 3. Real two-stripe decode where stripe 0 has all 4 shards and stripe 1 loses 2 shards mid-stream:
+        // full-part MD5 across both stripes is still computed.
+        let two_stripe_payload: Vec<u8> = (0..128u8).map(|i| i.wrapping_mul(13)).collect();
+        let expected_two_stripe = rustfs_utils::hash::FastMd5::digest(&two_stripe_payload);
+        let exact_quorum = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let mut writer = DegradedPartMd5Writer::new(&mut out, &exact_quorum, false);
+        let outcome = erasure
+            .decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal(
+                &mut writer,
+                make_readers(&two_stripe_payload, &[2, 3], &[]),
+                0,
+                two_stripe_payload.len(),
+                two_stripe_payload.len(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                &exact_quorum,
+            )
+            .await;
+        assert!(outcome.error.is_none());
+        assert!(outcome.exact_quorum);
+        assert_eq!(writer.finish_digest(), Some(expected_two_stripe));
+        assert_eq!(out, two_stripe_payload);
+    }
 }
 
 #[cfg(test)]
@@ -13496,6 +13601,10 @@ mod dangling_read_tests {
 
     #[test]
     fn metadata_quorum_rescue_gate_skips_404_and_healthy_quorums_across_topologies() {
+        let needs_rescue = |parts: &[FileInfo], errs: &[Option<DiskError>], parity| {
+            let quorum = SetDisks::evaluate_object_quorum(parts, errs, parity);
+            SetDisks::metadata_needs_quorum_rescue(&quorum, errs)
+        };
         // 1. 4x4 (16 drives, EC:4): 1 node down (4 FaultyDisk) + 12 FileNotFound => definite 404, MUST NOT probe.
         let parts_4x4 = vec![FileInfo::default(); 16];
         let mut errs_4x4_404 = vec![Some(DiskError::FileNotFound); 16];
@@ -13503,7 +13612,7 @@ mod dangling_read_tests {
             *slot = Some(DiskError::FaultyDisk);
         }
         assert!(
-            !SetDisks::metadata_would_fail_read_quorum(&parts_4x4, &errs_4x4_404, 4),
+            !needs_rescue(&parts_4x4, &errs_4x4_404, 4),
             "4x4 single-node-down 404 must not trigger on-demand recovery probe"
         );
 
@@ -13520,7 +13629,7 @@ mod dangling_read_tests {
             Some(DiskError::FaultyDisk),
         ];
         assert!(
-            !SetDisks::metadata_would_fail_read_quorum(&parts_4x2, &errs_4x2_404, 4),
+            !needs_rescue(&parts_4x2, &errs_4x2_404, 4),
             "4x2 404 with absence quorum must not trigger on-demand recovery probe"
         );
 
@@ -13538,7 +13647,7 @@ mod dangling_read_tests {
             Some(DiskError::FileNotFound),
         ];
         assert!(
-            !SetDisks::metadata_would_fail_read_quorum(&parts_3x3_empty, &errs_3x3_404, 3),
+            !needs_rescue(&parts_3x3_empty, &errs_3x3_404, 3),
             "3x3 single-node-down 404 must not trigger on-demand recovery probe"
         );
 
@@ -13569,7 +13678,7 @@ mod dangling_read_tests {
             }
         }
         assert!(
-            !SetDisks::metadata_would_fail_read_quorum(&parts_3x3_ok, &errs_3x3_ok, 3),
+            !needs_rescue(&parts_3x3_ok, &errs_3x3_ok, 3),
             "3x3 healthy read quorum (6/9) must not trigger on-demand recovery probe"
         );
 
@@ -13579,8 +13688,33 @@ mod dangling_read_tests {
         parts_3x3_9887[0] = FileInfo::default();
         errs_3x3_9887[0] = Some(DiskError::FileNotFound);
         assert!(
-            SetDisks::metadata_would_fail_read_quorum(&parts_3x3_9887, &errs_3x3_9887, 3),
+            needs_rescue(&parts_3x3_9887, &errs_3x3_9887, 3),
             "3x3 EC:3 sub-quorum (5 healthy + 1 FileNotFound + 3 Timeout) must trigger quorum rescue"
+        );
+
+        let errs_3x3_corrupt = [
+            None,
+            None,
+            None,
+            Some(DiskError::FileCorrupt),
+            Some(DiskError::FileCorrupt),
+            Some(DiskError::FileCorrupt),
+            Some(DiskError::FileCorrupt),
+            Some(DiskError::FileCorrupt),
+            Some(DiskError::Timeout),
+        ];
+        assert!(
+            !needs_rescue(&parts_3x3_9887, &errs_3x3_corrupt, 3),
+            "a definitive disk reply must not start a probe"
+        );
+
+        let errs_3x3_missing: Vec<_> = errs_3x3_9887
+            .into_iter()
+            .map(|err| err.map(|_| DiskError::FileNotFound))
+            .collect();
+        assert!(
+            !needs_rescue(&parts_3x3_9887, &errs_3x3_missing, 3),
+            "sub-quorum metadata with only clean misses has no peer to probe"
         );
 
         // 6. Sub-half-quorum ErasureReadQuorum (3 healthy + 1 FileNotFound + 5 FaultyDisk) => MUST rescue.
@@ -13600,7 +13734,7 @@ mod dangling_read_tests {
             Some(DiskError::FaultyDisk),
         ];
         assert!(
-            SetDisks::metadata_would_fail_read_quorum(&parts_sub, &errs_sub, 3),
+            needs_rescue(&parts_sub, &errs_sub, 3),
             "sub-half-quorum ErasureReadQuorum with bypassed disks must trigger quorum rescue"
         );
 
@@ -13618,7 +13752,7 @@ mod dangling_read_tests {
             Some(DiskError::Timeout),
         ];
         assert!(
-            SetDisks::metadata_would_fail_read_quorum(&parts_sub, &errs_sub_timeout, 3),
+            needs_rescue(&parts_sub, &errs_sub_timeout, 3),
             "sub-half-quorum Timeout majority with bypassed disks must trigger quorum rescue"
         );
     }

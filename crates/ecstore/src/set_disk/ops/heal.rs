@@ -3012,6 +3012,13 @@ impl SetDisks {
                     }
                 }
             }
+            Err(err @ DiskError::MetadataGenerationSplit) => {
+                let mut result = self
+                    .default_heal_result(FileInfo::default(), &errs, bucket, object, version_id)
+                    .await;
+                result.detail = err.to_string();
+                Ok((result, Some(err)))
+            }
             Err(err) => {
                 // All replicas explicitly missing was handled before the
                 // quorum check. A partial read cannot prove object absence.

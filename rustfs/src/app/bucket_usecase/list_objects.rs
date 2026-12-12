@@ -224,7 +224,7 @@ impl DefaultBucketUsecase {
                         prefix: &params.prefix,
                         continuation_token: params.decoded_continuation_token.as_deref(),
                         delimiter: params.delimiter.as_deref(),
-                        max_keys: params.max_keys,
+                        max_keys: params.page_size,
                         start_after: params.start_after_for_query.as_deref(),
                         incl_deleted,
                         opaque_cursor_supported: request.list_through,
@@ -238,7 +238,7 @@ impl DefaultBucketUsecase {
             }
 
             Ok(match (source_state, merged_token.as_ref()) {
-                (None, Some(token)) if params.max_keys == 0 => {
+                (None, Some(token)) if params.page_size == 0 => {
                     // No source was consulted, so retain every unconsumed side and the original wire
                     // format without spending its progress budget.
                     let is_truncated = !token.local_done || !token.source_done;
@@ -279,7 +279,7 @@ impl DefaultBucketUsecase {
                                 &params.prefix,
                                 continuation_token,
                                 params.delimiter.clone(),
-                                params.max_keys,
+                                params.page_size,
                                 request.fetch_owner,
                                 start_after,
                                 incl_deleted,

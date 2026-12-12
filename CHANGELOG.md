@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Existing volumes created by older root-running container images must be writable by the non-root runtime identity before upgrading. The default container UID/GID is `10001:10001`; stop the affected instances, verify host mount paths, and for ordinary bind mounts run `sudo chown -R 10001:10001 /actual/data /actual/logs` on each RustFS data/log mount. Account for ACLs, NFS, Kubernetes, and rootless UID mappings. Image-build ownership changes do not migrate mounted data. See the Docker Quick Start in [README.md](README.md).
 - Local disk initialization now checks file creation, writing, and deletion in the data root and fixed internal metadata directories. Unwritable disks are rejected using existing startup/quorum rules, with filesystem errors and Unix runtime/owner IDs logged for permission failures, instead of admitting those disks and discovering the mismatch on a later write. Existing object trees are not scanned and volume ownership is never changed automatically.
+- Operators can set `RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY=true` to omit the redundant JSON copy of inline object data in `RenameData` when a peer proves it can read the binary field. Enable this only when each internode HTTP/2 connection stays on one RustFS process. The default keeps both encodings. See [the rollout guide](docs/operations/internode-msgpack-json-convergence-runbook.md#inline-data-renames).
 
 ### Security
 

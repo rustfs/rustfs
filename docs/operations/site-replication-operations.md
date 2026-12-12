@@ -15,6 +15,12 @@ An `enabled: true` response only says that a site has more than one configured
 peer. It does not prove that every peer is reachable or caught up. Always read
 `pendingOperation`, `retryStats`, `PeerErrors`, and `Metrics` as well.
 
+## Delete marker permissions during upgrades
+
+Before upgrading a replication destination, check the effective IAM policy of the replication principal on each destination prefix. Creating a delete marker with a source version header requires both `s3:DeleteObject` and `s3:ReplicateDelete`. A policy that grants only `s3:DeleteObjectVersion` and `s3:ReplicateDelete` will receive `AccessDenied` for marker creation. Grant `s3:DeleteObject` on the intended prefix if the replica should follow source deletions.
+
+A marker hides the current object while preserving earlier versions. Denying `s3:DeleteObjectVersion` still prevents permanent deletion of a specified version. To block replicated deletes altogether, deny `s3:ReplicateDelete` for that principal. During a rolling upgrade, older destinations can still require `s3:DeleteObjectVersion` for marker delivery. Check failed replication after the upgrade and resync affected versions. Downgrading restores the older permission check and keeps markers already written.
+
 ## Routine checks
 
 Run these commands from an admin workstation with one alias per site:

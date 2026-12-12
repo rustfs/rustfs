@@ -107,10 +107,6 @@ pub fn table_warehouse_index_entry(entry: &TableEntry) -> TableCatalogStoreResul
     })
 }
 
-pub fn table_warehouse_data_dir_path(entry: &TableEntry) -> TableCatalogStoreResult<String> {
-    Ok(format!("{}{}", table_warehouse_object_prefix(entry)?, DATA_DIR))
-}
-
 pub fn table_object_s3_location(table_bucket: &str, object_key: &str) -> String {
     format!("s3://{table_bucket}/{object_key}")
 }

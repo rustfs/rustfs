@@ -156,6 +156,7 @@ impl Drop for DialSlot {
 
 static INTERNODE_RPC_MSGPACK_ONLY_CACHE: AtomicU8 = AtomicU8::new(INTERNODE_RPC_MSGPACK_ONLY_CACHE_UNSET);
 static INTERNODE_RPC_MSGPACK_PEER_CAPABILITY_CACHE: AtomicU8 = AtomicU8::new(INTERNODE_RPC_MSGPACK_ONLY_CACHE_UNSET);
+static INTERNODE_RPC_INLINE_DATA_BINARY_CACHE: AtomicU8 = AtomicU8::new(INTERNODE_RPC_MSGPACK_ONLY_CACHE_UNSET);
 
 fn enforce_tls_generation_cache_bound(generation_cache: &mut HashMap<String, u64>, generation: u64, addr: &str) {
     if generation_cache.len() < TLS_GENERATION_CACHE_MAX_SIZE || generation_cache.contains_key(addr) {
@@ -3778,10 +3779,34 @@ pub fn internode_rpc_msgpack_peer_capability_enabled() -> bool {
     enabled
 }
 
+/// Whether a `RenameData` request with inline object data may omit JSON for a peer with a current
+/// capability proof, independently of the msgpack-only flags (default off).
+pub fn internode_rpc_inline_data_binary_enabled() -> bool {
+    match INTERNODE_RPC_INLINE_DATA_BINARY_CACHE.load(Ordering::Acquire) {
+        INTERNODE_RPC_MSGPACK_ONLY_CACHE_FALSE => return false,
+        INTERNODE_RPC_MSGPACK_ONLY_CACHE_TRUE => return true,
+        _ => {}
+    }
+    let enabled = rustfs_utils::get_env_bool(
+        rustfs_config::ENV_INTERNODE_RPC_INLINE_DATA_BINARY,
+        rustfs_config::DEFAULT_INTERNODE_RPC_INLINE_DATA_BINARY,
+    );
+    INTERNODE_RPC_INLINE_DATA_BINARY_CACHE.store(
+        if enabled {
+            INTERNODE_RPC_MSGPACK_ONLY_CACHE_TRUE
+        } else {
+            INTERNODE_RPC_MSGPACK_ONLY_CACHE_FALSE
+        },
+        Ordering::Release,
+    );
+    enabled
+}
+
 #[doc(hidden)]
 pub fn reset_internode_rpc_msgpack_only_cache() {
     INTERNODE_RPC_MSGPACK_ONLY_CACHE.store(INTERNODE_RPC_MSGPACK_ONLY_CACHE_UNSET, Ordering::Release);
     INTERNODE_RPC_MSGPACK_PEER_CAPABILITY_CACHE.store(INTERNODE_RPC_MSGPACK_ONLY_CACHE_UNSET, Ordering::Release);
+    INTERNODE_RPC_INLINE_DATA_BINARY_CACHE.store(INTERNODE_RPC_MSGPACK_ONLY_CACHE_UNSET, Ordering::Release);
 }
 
 /// Consecutive-failure threshold after which an internode peer is marked offline (grpc-optimization

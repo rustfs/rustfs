@@ -2661,6 +2661,10 @@ impl NodeService {
                     .has_delete_transaction_evidence(&request.volume, &object)
                     .await
                     .map(|present| DeleteRecoveryRpcReply::Evidence { present }),
+                DeleteRecoveryRpcOperation::InspectBucketEmpty => disk
+                    .is_bucket_directory_empty(&request.volume)
+                    .await
+                    .map(|empty| DeleteRecoveryRpcReply::BucketEmpty { empty }),
                 DeleteRecoveryRpcOperation::InspectOrphanDataDir { path } => disk
                     .is_plain_orphan_data_dir(&request.volume, &path)
                     .await
@@ -3896,6 +3900,38 @@ mod tests {
                 };
                 assert!(error.to_string().contains("decode FileInfo msgpack failed"), "unexpected error: {error}");
             },
+        );
+    }
+
+    #[test]
+    fn rename_data_inline_object_data_decodes_from_every_sender_encoding() {
+        let mut file_info = FileInfo {
+            volume: "bucket".to_string(),
+            name: "object".to_string(),
+            size: 256 * 1024,
+            ..Default::default()
+        };
+        let inline: Vec<u8> = (0..128 * 1024).map(|index| (index % 251) as u8).collect();
+        file_info.data = Some(inline.clone().into());
+        let json = file_info.to_json_string_fast().expect("legacy FileInfo JSON should encode");
+        let binary = encode_file_info_msgpack(&file_info).expect("FileInfo msgpack should encode");
+
+        // Previous senders dual-write; JSON-only senders predate `file_info_bin`; current senders
+        // leave JSON empty for a peer that proved it decodes the binary field first.
+        for (sender, binary, json, from_msgpack) in [
+            ("dual-write", binary.as_slice(), json.as_str(), true),
+            ("json-only", &[][..], json.as_str(), false),
+            ("binary-only", binary.as_slice(), "", true),
+        ] {
+            let decoded = decode_rename_data_request_file_info(binary, json)
+                .unwrap_or_else(|err| panic!("{sender} request should decode: {err}"));
+            assert_eq!(decoded.from_msgpack, from_msgpack, "{sender}");
+            assert_eq!(decoded.value.data.as_deref(), Some(inline.as_slice()), "{sender} inline data");
+            assert_eq!(decoded.value, file_info, "{sender}");
+        }
+        assert!(
+            decode_rename_data_request_file_info(&[], "").is_err(),
+            "a request without either encoding must fail closed"
         );
     }
 

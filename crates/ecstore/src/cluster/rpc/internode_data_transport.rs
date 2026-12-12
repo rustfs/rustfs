@@ -47,6 +47,8 @@ use rustfs_config::{
 use rustfs_rio::{
     ChunkReader, ChunkReaderBox, HttpChunkReader, HttpReader, HttpWriter, HttpWriterMemoryReservation, HttpWriterMemoryReserver,
 };
+use rustfs_utils::crypto::{Sha256Hasher, sha256};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
@@ -440,7 +442,7 @@ struct AuthenticatedStreamReader<R> {
     mac_template: Option<StreamAuthMacTemplate>,
     seq: u64,
     total_bytes: u64,
-    hasher: Sha256,
+    hasher: Sha256Hasher,
     read_chunk_reserve: usize,
     raw_buf: BytesMut,
     decoded: Bytes,
@@ -492,7 +494,7 @@ impl<R> AuthenticatedStreamReader<R> {
             mac_template: None,
             seq: 0,
             total_bytes: 0,
-            hasher: Sha256::new(),
+            hasher: Sha256Hasher::new(),
             read_chunk_reserve,
             raw_buf: BytesMut::with_capacity(read_chunk_reserve),
             decoded: Bytes::new(),
@@ -591,7 +593,7 @@ impl<R> AuthenticatedStreamReader<R> {
                 let frame: [u8; STREAM_RESPONSE_EOF_FRAME_LEN] = avail[..STREAM_RESPONSE_EOF_FRAME_LEN]
                     .try_into()
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid stream EOF frame"))?;
-                let digest: [u8; 32] = self.hasher.clone().finalize().into();
+                let digest: [u8; 32] = self.hasher.clone().finalize();
                 if let Err(err) = self
                     .mac_template
                     .as_ref()
@@ -1604,7 +1606,7 @@ pub(super) struct PutFileAuthWriter<W> {
     endpoint: String,
     server_epoch: Uuid,
     server_epoch_rejected: bool,
-    hasher: Sha256,
+    hasher: Sha256Hasher,
     trailer: Option<Vec<u8>>,
     trailer_offset: usize,
 }
@@ -1618,7 +1620,7 @@ impl<W> PutFileAuthWriter<W> {
             endpoint,
             server_epoch,
             server_epoch_rejected: false,
-            hasher: Sha256::new(),
+            hasher: Sha256Hasher::new(),
             trailer: None,
             trailer_offset: 0,
         }
@@ -1730,7 +1732,7 @@ where
 }
 
 fn build_authenticated_walk_dir_url(request: &WalkDirStreamRequest, auth_nonce: Uuid) -> String {
-    let body_sha256 = hex_simd::encode_to_string(Sha256::digest(&request.body), hex_simd::AsciiCase::Lower);
+    let body_sha256 = hex_simd::encode_to_string(sha256(&request.body), hex_simd::AsciiCase::Lower);
     format!(
         "{}{}?disk={}&{}={}&{}={}&{}={}&{}={}",
         request.endpoint,
@@ -1765,7 +1767,7 @@ fn ns_scanner_capability_legacy_proof_is_valid(challenge: Uuid, response: &NsSca
 }
 
 fn build_ns_scanner_url(request: &NsScannerStreamRequest) -> String {
-    let body_sha256 = hex_simd::encode_to_string(Sha256::digest(&request.body), hex_simd::AsciiCase::Lower);
+    let body_sha256 = hex_simd::encode_to_string(sha256(&request.body), hex_simd::AsciiCase::Lower);
     format!(
         "{}{}?disk={}&{}={}&{}={}&{}={}&{}={}&{}={}&{}={}&{}={}",
         request.endpoint,

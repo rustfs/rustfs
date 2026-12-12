@@ -147,6 +147,22 @@ where
 }
 
 impl SetDisks {
+    pub(crate) async fn ensure_no_bucket_files(&self, bucket: &str) -> Result<()> {
+        let disks = self.disk_inventory().await;
+        if disks.is_empty() {
+            return Err(Error::ErasureReadQuorum);
+        }
+        futures::future::try_join_all(disks.into_iter().map(|disk| async move {
+            let disk = disk.ok_or(DiskError::DiskNotFound)?;
+            if !disk.is_bucket_directory_empty(bucket).await? {
+                return Err(Error::BucketNotEmpty(bucket.to_owned()));
+            }
+            Ok(())
+        }))
+        .await?;
+        Ok(())
+    }
+
     /// Require proof from every configured disk before retiring a bucket
     /// generation whose visible volume was removed outside the storage API.
     pub(crate) async fn ensure_bucket_volume_absent_on_every_disk(&self, bucket: &str) -> Result<()> {

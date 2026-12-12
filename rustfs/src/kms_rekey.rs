@@ -32,7 +32,9 @@
 use crate::storage_api::kms::contract::bucket::{BucketOperations, BucketOptions};
 use crate::storage_api::kms::contract::list::ListOperations;
 use crate::storage_api::kms::contract::object::ObjectOperations;
-use crate::storage_api::kms::{ECStore, ObjectDekRewrapOutcome, StorageObjectOptions, rewrap_object_encryption_metadata};
+use crate::storage_api::kms::{
+    BucketKeyRewrapCache, ECStore, ObjectDekRewrapOutcome, StorageObjectOptions, rewrap_object_encryption_metadata,
+};
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -245,6 +247,7 @@ async fn sweep_bucket(store: &Arc<ECStore>, job: &Arc<RekeyJob>, bucket: &str, p
             .await
     });
 
+    let mut bucket_keys = BucketKeyRewrapCache::default();
     while let Some(entry) = rx.recv().await {
         if job.cancel.is_cancelled() {
             break;
@@ -271,7 +274,7 @@ async fn sweep_bucket(store: &Arc<ECStore>, job: &Arc<RekeyJob>, bucket: &str, p
         job.scanned.fetch_add(1, Ordering::Relaxed);
 
         let object = object_info.name.clone();
-        match rewrap_object_encryption_metadata(bucket, &object, object_info.user_defined.as_ref()).await {
+        match rewrap_object_encryption_metadata(bucket, &object, object_info.user_defined.as_ref(), &mut bucket_keys).await {
             Ok(ObjectDekRewrapOutcome::NotApplicable) => {
                 job.not_applicable.fetch_add(1, Ordering::Relaxed);
             }

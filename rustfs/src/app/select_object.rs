@@ -6,8 +6,8 @@ use super::storage_api::select_object::sse::{
     SseKmsPrincipal, SseKmsPrincipalExt, authorize_sse_kms_object_read, project_sse_read_response_headers,
 };
 use super::storage_api::select_object::{
-    StoragePrepareSelectObjectSnapshotError, StorageSelectObjectSnapshot, get_validated_store, validate_sse_headers_for_read,
-    validate_ssec_for_read,
+    StoragePrepareSelectObjectSnapshotError, StorageSelectObjectSnapshot, bind_select_bucket_key_reader, get_validated_store,
+    validate_sse_headers_for_read, validate_ssec_for_read,
 };
 use crate::app::runtime_sources::current_s3select_db;
 use crate::app::{Answered, RequestEnvelope};
@@ -890,7 +890,7 @@ async fn prepare_select_object_snapshot(
         input.sse_customer_algorithm.as_ref(),
         input.sse_customer_key_md5.as_ref(),
     )?;
-    Ok((snapshot, response_headers))
+    Ok((bind_select_bucket_key_reader(snapshot, read_principal), response_headers))
 }
 
 fn map_prepare_snapshot_error(err: StoragePrepareSelectObjectSnapshotError) -> S3Error {

@@ -187,6 +187,17 @@ fn normalize_trimmed_version_id(
     }
 }
 
+/// A replica may supply the identity of a new marker in the source header.
+/// A query version, null slot or recursive delete retains version-delete authorization.
+pub(crate) fn replica_delete_marker_create(query_version: Option<&str>, headers: &HeaderMap) -> bool {
+    query_version.is_none()
+        && get_header(headers, SUFFIX_SOURCE_DELETEMARKER).as_deref() == Some("true")
+        && get_header(headers, SUFFIX_SOURCE_VERSION_ID)
+            .and_then(|id| Uuid::parse_str(id.trim()).ok())
+            .is_some_and(|id| !id.is_nil())
+        && matches!(rustfs_utils::http::force_delete_header(headers), Ok(None | Some(false)))
+}
+
 /// Like [`del_opts`], but derives versioning state from an already-fetched
 /// configuration so batch callers (DeleteObjects) resolve the bucket's
 /// versioning once per request instead of once per key.
@@ -206,7 +217,7 @@ pub fn del_opts_with_versioning(
     } else {
         None
     };
-    let version_from_source_header = source_header_version.is_some();
+    let creates_marker = replication_request_authorized && replica_delete_marker_create(vid.as_deref(), headers);
     let vid = source_header_version.or(vid);
     let synthetic_version_id = is_dir_object(object) && vid.is_none();
 
@@ -245,10 +256,7 @@ pub fn del_opts_with_versioning(
         && get_header(headers, SUFFIX_SOURCE_DELETEMARKER)
             .map(|v| v.as_ref() == "true")
             .unwrap_or_default();
-    // A marker named only by the source-version header is a creation: a
-    // version purge addresses the version in the `versionId` query. With the
-    // query present the delete-marker header does not tell the two apart.
-    opts.replica_delete_marker_create = opts.delete_marker && version_from_source_header;
+    opts.replica_delete_marker_create = creates_marker;
 
     fill_conditional_writes_opts_from_header(headers, &mut opts)?;
 
@@ -1432,6 +1440,10 @@ mod tests {
         let purge = derive(Some(marker), &purge, true);
         assert!(!purge.delete_marker);
         assert!(!purge.replica_delete_marker_create);
+
+        let mut force = creation.clone();
+        insert_header(&mut force, SUFFIX_FORCE_DELETE, "true");
+        assert!(!derive(None, &force, true).replica_delete_marker_create);
 
         // The headers grant nothing without replication authorization.
         assert!(!derive(None, &creation, false).replica_delete_marker_create);

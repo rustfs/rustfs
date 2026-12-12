@@ -346,6 +346,15 @@ impl NamespaceLock {
         }
     }
 
+    /// Set the renewable write lease for this distributed namespace handle.
+    /// Read locks and explicit lease requests use their own lifetimes.
+    pub fn with_distributed_write_lease_ttl(mut self, ttl: Duration) -> Self {
+        if let Self::Distributed(lock) = &mut self {
+            lock.default_write_lease_ttl = ttl;
+        }
+        self
+    }
+
     /// Attach a deterministic simulation clock to a distributed namespace lock.
     #[cfg(feature = "dst")]
     pub fn with_dst_clock(self, clock: crate::sys::DstLockClock) -> Self {
@@ -478,7 +487,7 @@ impl NamespaceLock {
         let timeout_resource = resource.clone();
         let acquired = match self {
             Self::Distributed(lock) => lock
-                .lock_guard_with_contended_hint(resource, owner, timeout, ttl, contended_hint)
+                .lock_guard_with_contended_hint(resource, owner, timeout, lock.default_write_lease_ttl, contended_hint)
                 .await
                 .map(|opt| opt.map(NamespaceLockGuard::Standard)),
             Self::Local(lock) => lock
@@ -503,7 +512,10 @@ impl NamespaceLock {
         let ttl = crate::fast_lock::DEFAULT_LOCK_TIMEOUT;
         let timeout_resource = resource.clone();
         match self {
-            Self::Distributed(lock) => match lock.lock_guard_quiet(resource, owner, timeout, ttl).await {
+            Self::Distributed(lock) => match lock
+                .lock_guard_quiet(resource, owner, timeout, lock.default_write_lease_ttl)
+                .await
+            {
                 Ok(Some(guard)) => Ok(NamespaceLockGuard::Standard(guard)),
                 Ok(None) => Err(crate::error::LockError::timeout(timeout_resource.to_string(), timeout)),
                 Err(e) => Err(e),
@@ -568,7 +580,7 @@ impl NamespaceLock {
         let ttl = crate::fast_lock::DEFAULT_LOCK_TIMEOUT;
         match self {
             Self::Distributed(lock) => lock
-                .acquire_guard_batch(resources, owner, timeout, ttl)
+                .acquire_guard_batch(resources, owner, timeout, lock.default_write_lease_ttl)
                 .await
                 .into_iter()
                 .map(|result| result.map(NamespaceLockGuard::Standard))

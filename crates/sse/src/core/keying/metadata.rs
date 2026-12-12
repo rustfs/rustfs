@@ -14,6 +14,7 @@
 
 //! Encryption metadata as it is stored with the object.
 
+use crate::core::keying::bucket::BucketEnvelope;
 use crate::core::keying::context::encode_minio_kms_context;
 use crate::core::keying::direct::{record_customer_key_nonce, record_wrapped_data_key};
 use crate::core::keying::material::{EncryptionKeyKind, EncryptionMaterial};
@@ -32,6 +33,19 @@ use rustfs_utils::http::object_encryption_keys::{
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
+
+/// S3 Bucket Key request and response header.
+pub const BUCKET_KEY_HEADER: &str = "x-amz-server-side-encryption-bucket-key-enabled";
+
+/// Report whether this object was written using an SSE-KMS Bucket Key.
+/// The marker describes the stored object, not the current bucket default.
+pub fn stored_bucket_key_enabled(metadata: &HashMap<String, String>) -> Option<bool> {
+    (metadata.get(BUCKET_KEY_HEADER).is_some_and(|value| value == "true")
+        && metadata
+            .get("x-amz-server-side-encryption")
+            .is_some_and(|value| value == "aws:kms"))
+    .then_some(true)
+}
 
 /// Two spellings of one encryption metadata key carry different values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +78,7 @@ pub fn normalize_encryption_metadata_case(
     const CANONICAL_KEYS: &[&str] = &[
         "x-amz-server-side-encryption",
         "x-amz-server-side-encryption-aws-kms-key-id",
+        BUCKET_KEY_HEADER,
         "x-amz-server-side-encryption-customer-algorithm",
         "x-amz-server-side-encryption-customer-key-md5",
         SSEC_ORIGINAL_SIZE_HEADER,
@@ -165,6 +180,9 @@ pub fn encryption_material_to_metadata(material: &EncryptionMaterial) -> Result<
                 .as_deref()
                 .ok_or_else(|| SseError::internal("managed SSE materials must carry an encrypted data key"))?;
             record_managed_scheme(&mut metadata, material);
+            if material.sse_type == SSEType::SseKms && BucketEnvelope::parse(wrapped_data_key)?.is_some() {
+                metadata.insert(BUCKET_KEY_HEADER.to_owned(), "true".to_owned());
+            }
             if material.sse_type == SSEType::SseS3 {
                 rustfs_utils::http::metadata_compat::insert_str(
                     &mut metadata,
@@ -244,9 +262,10 @@ pub fn strip_managed_encryption_metadata(metadata: &mut HashMap<String, String>)
         return;
     }
 
-    const KEYS: [&str; 21] = [
+    const KEYS: &[&str] = &[
         "x-amz-server-side-encryption",
         "x-amz-server-side-encryption-aws-kms-key-id",
+        BUCKET_KEY_HEADER,
         "x-amz-server-side-encryption-customer-algorithm",
         "x-amz-server-side-encryption-customer-key-md5",
         SSEC_ORIGINAL_SIZE_HEADER,

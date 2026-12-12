@@ -1877,11 +1877,18 @@ fn empty_tree_io_error(err: rustix::io::Errno) -> std::io::Error {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmptyDirectoryAction {
+    Inspect,
+    Remove,
+}
+
 #[cfg(unix)]
-fn remove_empty_directory_tree_unix_at(
+fn visit_empty_directory_tree_unix_at(
     root_parent: impl std::os::fd::AsFd,
     root_name: &std::ffi::CStr,
     root: &Path,
+    action: EmptyDirectoryAction,
     mut before_descend: impl FnMut(&Path) -> std::io::Result<()>,
     mut before_remove: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
@@ -1892,7 +1899,13 @@ fn remove_empty_directory_tree_unix_at(
     use std::os::unix::ffi::OsStrExt;
 
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let root_fd = openat(&root_parent, root_name, flags, Mode::empty()).map_err(empty_tree_io_error)?;
+    let root_fd = match openat(&root_parent, root_name, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        // A healthy disk may have missed the original quorum creation. The
+        // pinned parent proves that this volume alone is absent on the disk.
+        Err(Errno::NOENT) if action == EmptyDirectoryAction::Inspect => return Ok(()),
+        Err(err) => return Err(empty_tree_io_error(err)),
+    };
     // Each frame owns one directory iterator/FD, so memory and descriptors are
     // bounded by path depth rather than by the number of empty remnants.
     let mut stack = vec![EmptyDirectoryFrame {
@@ -1925,7 +1938,7 @@ fn remove_empty_directory_tree_unix_at(
                 // A concurrent cleanup may remove an empty child after readdir
                 // returns it. Resume the parent instead of treating the whole
                 // bucket as missing and leaving its root behind.
-                Err(Errno::NOENT) => {
+                Err(Errno::NOENT) if action == EmptyDirectoryAction::Remove => {
                     stack.push(frame);
                     continue;
                 }
@@ -1950,6 +1963,9 @@ fn remove_empty_directory_tree_unix_at(
         if current.st_dev != expected.st_dev || current.st_ino != expected.st_ino {
             return Err(std::io::Error::from(ErrorKind::DirectoryNotEmpty));
         }
+        if action == EmptyDirectoryAction::Inspect {
+            continue;
+        }
         match unlinkat(parent, frame.name_in_parent.as_c_str(), AtFlags::REMOVEDIR).map_err(empty_tree_io_error) {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -1961,8 +1977,9 @@ fn remove_empty_directory_tree_unix_at(
 }
 
 #[cfg(unix)]
-fn remove_empty_directory_tree_unix_with(
+fn visit_empty_directory_tree_unix_with(
     root: &Path,
+    action: EmptyDirectoryAction,
     before_descend: impl FnMut(&Path) -> std::io::Result<()>,
     before_remove: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
@@ -1979,19 +1996,20 @@ fn remove_empty_directory_tree_unix_with(
         .as_bytes();
     let root_name = std::ffi::CString::new(root_name).map_err(|_| std::io::Error::from(ErrorKind::DirectoryNotEmpty))?;
     let root_parent = open(root_parent_path, flags, Mode::empty()).map_err(empty_tree_io_error)?;
-    remove_empty_directory_tree_unix_at(&root_parent, root_name.as_c_str(), root, before_descend, before_remove)
+    visit_empty_directory_tree_unix_at(&root_parent, root_name.as_c_str(), root, action, before_descend, before_remove)
 }
 
 #[cfg(target_os = "linux")]
-async fn remove_empty_directory_tree_under_mount_lease(
+async fn visit_empty_directory_tree_under_mount_lease(
     mount_lease: &std::fs::File,
     volume: &str,
     root: PathBuf,
+    action: EmptyDirectoryAction,
 ) -> std::io::Result<()> {
     let root_parent = mount_lease.try_clone()?;
     let root_name = std::ffi::CString::new(volume.as_bytes()).map_err(|_| std::io::Error::from(ErrorKind::DirectoryNotEmpty))?;
     tokio::task::spawn_blocking(move || {
-        remove_empty_directory_tree_unix_at(&root_parent, root_name.as_c_str(), &root, |_| Ok(()), |_| Ok(()))
+        visit_empty_directory_tree_unix_at(&root_parent, root_name.as_c_str(), &root, action, |_| Ok(()), |_| Ok(()))
     })
     .await?
 }
@@ -2003,13 +2021,13 @@ async fn remove_empty_directory_tree_with(
     before_descend: impl FnMut(&Path) -> std::io::Result<()>,
     before_remove: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    remove_empty_directory_tree_unix_with(root, before_descend, before_remove)
+    visit_empty_directory_tree_unix_with(root, EmptyDirectoryAction::Remove, before_descend, before_remove)
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-async fn remove_empty_directory_tree(root: &Path) -> std::io::Result<()> {
+async fn visit_empty_directory_tree(root: &Path, action: EmptyDirectoryAction) -> std::io::Result<()> {
     let root = root.to_path_buf();
-    tokio::task::spawn_blocking(move || remove_empty_directory_tree_unix_with(&root, |_| Ok(()), |_| Ok(()))).await?
+    tokio::task::spawn_blocking(move || visit_empty_directory_tree_unix_with(&root, action, |_| Ok(()), |_| Ok(()))).await?
 }
 
 #[cfg(windows)]
@@ -2098,12 +2116,25 @@ struct WindowsEmptyDirectoryFrame {
 }
 
 #[cfg(windows)]
-async fn remove_empty_directory_tree_with(
+async fn visit_empty_directory_tree_with(
     root: &Path,
+    action: EmptyDirectoryAction,
     mut before_descend: impl FnMut(&Path) -> std::io::Result<()>,
     mut before_remove: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let root_directory = lock_windows_empty_directory(root, None).await?;
+    let root_directory = match lock_windows_empty_directory(root, None).await {
+        Ok(directory) => directory,
+        Err(err) if action == EmptyDirectoryAction::Inspect && err.kind() == ErrorKind::NotFound => {
+            let parent = root.parent().ok_or(err)?;
+            let _parent = lock_windows_empty_directory(parent, None).await?;
+            match lock_windows_empty_directory(root, None).await {
+                Ok(directory) => directory,
+                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        }
+        Err(err) => return Err(err),
+    };
     let canonical_root = fs::canonicalize(root).await?;
     let root_entries = fs::read_dir(root).await?;
 
@@ -2122,7 +2153,7 @@ async fn remove_empty_directory_tree_with(
                 before_descend(&child)?;
                 let child_directory = match lock_windows_empty_directory(&child, Some(&canonical_root)).await {
                     Ok(directory) => directory,
-                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                    Err(err) if action == EmptyDirectoryAction::Remove && err.kind() == ErrorKind::NotFound => {
                         stack.push(frame);
                         continue;
                     }
@@ -2130,7 +2161,7 @@ async fn remove_empty_directory_tree_with(
                 };
                 let child_entries = match fs::read_dir(&child).await {
                     Ok(entries) => entries,
-                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                    Err(err) if action == EmptyDirectoryAction::Remove && err.kind() == ErrorKind::NotFound => {
                         stack.push(frame);
                         continue;
                     }
@@ -2149,6 +2180,9 @@ async fn remove_empty_directory_tree_with(
             Ok(None) => {
                 before_remove(&frame.path)?;
                 drop(frame.entries);
+                if action == EmptyDirectoryAction::Inspect {
+                    continue;
+                }
                 match remove_windows_empty_directory(frame.directory).await {
                     Ok(()) => {}
                     Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -2158,7 +2192,7 @@ async fn remove_empty_directory_tree_with(
                     Err(err) => return Err(err),
                 }
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) if action == EmptyDirectoryAction::Remove && err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
     }
@@ -2166,14 +2200,31 @@ async fn remove_empty_directory_tree_with(
     Ok(())
 }
 
+#[cfg(all(test, windows))]
+async fn remove_empty_directory_tree_with(
+    root: &Path,
+    before_descend: impl FnMut(&Path) -> std::io::Result<()>,
+    before_remove: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    visit_empty_directory_tree_with(root, EmptyDirectoryAction::Remove, before_descend, before_remove).await
+}
+
 #[cfg(windows)]
-async fn remove_empty_directory_tree(root: &Path) -> std::io::Result<()> {
-    remove_empty_directory_tree_with(root, |_| Ok(()), |_| Ok(())).await
+async fn visit_empty_directory_tree(root: &Path, action: EmptyDirectoryAction) -> std::io::Result<()> {
+    visit_empty_directory_tree_with(root, action, |_| Ok(()), |_| Ok(())).await
 }
 
 #[cfg(all(not(unix), not(windows)))]
-async fn remove_empty_directory_tree(root: &Path) -> std::io::Result<()> {
-    fs::remove_dir(root).await
+async fn visit_empty_directory_tree(root: &Path, action: EmptyDirectoryAction) -> std::io::Result<()> {
+    match action {
+        EmptyDirectoryAction::Inspect => {
+            if !fs::symlink_metadata(root).await?.is_dir() || fs::read_dir(root).await?.next_entry().await?.is_some() {
+                return Err(std::io::Error::from(ErrorKind::DirectoryNotEmpty));
+            }
+            Ok(())
+        }
+        EmptyDirectoryAction::Remove => fs::remove_dir(root).await,
+    }
 }
 
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
@@ -10960,6 +11011,20 @@ impl LocalDisk {
             SnapshotPendingDelete::OwnedMultipart(proof) => {
                 self.reclaim_owned_multipart_data_dir(proof.clone(), None, claim).await
             }
+        }
+    }
+
+    pub(crate) async fn is_bucket_directory_empty(&self, volume: &str) -> Result<bool> {
+        let path = self.io_get_bucket_path(volume)?;
+        #[cfg(target_os = "linux")]
+        let inspection =
+            visit_empty_directory_tree_under_mount_lease(&self.mount_lease, volume, path, EmptyDirectoryAction::Inspect);
+        #[cfg(not(target_os = "linux"))]
+        let inspection = visit_empty_directory_tree(&path, EmptyDirectoryAction::Inspect);
+        match inspection.await {
+            Ok(()) => Ok(true),
+            Err(err) if is_dir_not_empty_error(&err) => Ok(false),
+            Err(err) => Err(classify_delete_volume_error(err)),
         }
     }
 
@@ -19939,11 +20004,17 @@ impl DiskAPI for LocalDisk {
             } else {
                 #[cfg(target_os = "linux")]
                 {
-                    remove_empty_directory_tree_under_mount_lease(&mount_lease, &physical_volume, physical_path.clone()).await
+                    visit_empty_directory_tree_under_mount_lease(
+                        &mount_lease,
+                        &physical_volume,
+                        physical_path.clone(),
+                        EmptyDirectoryAction::Remove,
+                    )
+                    .await
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    remove_empty_directory_tree(&physical_path).await
+                    visit_empty_directory_tree(&physical_path, EmptyDirectoryAction::Remove).await
                 }
             };
             if result.is_ok() {

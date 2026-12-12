@@ -103,20 +103,11 @@ pub const RESERVED_CATALOG_OBJECT_MESSAGE: &str = "Object key is reserved for th
 pub const TABLE_BUCKET_CATALOG_TYPE: &str = "iceberg-rest";
 pub const TABLE_BUCKET_CONFIG_VERSION: u16 = 1;
 pub const DEFAULT_WAREHOUSE_ID: &str = "default";
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
+#[cfg(any(test, feature = "test-support"))]
 pub const TABLE_NAMESPACE_MARKER_VERSION: u16 = 1;
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
+#[cfg(any(test, feature = "test-support"))]
 pub const TABLE_RESOURCE_MARKER_VERSION: u16 = 1;
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
+#[cfg(any(test, feature = "test-support"))]
 pub const TABLE_METADATA_POINTER_VERSION: u16 = 1;
 pub const TABLE_CATALOG_ENTRY_VERSION: u16 = 1;
 pub const TABLE_RENAME_INTENT_VERSION: u16 = 1;
@@ -141,25 +132,13 @@ const WAREHOUSE_ROOT: &str = "warehouses";
 const NAMESPACE_ROOT: &str = "namespaces";
 const TABLE_ROOT: &str = "tables";
 const VIEW_ROOT: &str = "views";
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
+#[cfg(any(test, feature = "test-support"))]
 const NAMESPACE_MARKER_FILE: &str = "namespace.json";
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
+#[cfg(any(test, feature = "test-support"))]
 const TABLE_MARKER_FILE: &str = "table.json";
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
+#[cfg(any(test, feature = "test-support"))]
 const CURRENT_POINTER_FILE: &str = "current.json";
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
+#[cfg(any(test, feature = "test-support"))]
 const LIFECYCLE_FILE: &str = "lifecycle.json";
 pub const METADATA_DIR: &str = "metadata";
 pub const DATA_DIR: &str = "data";

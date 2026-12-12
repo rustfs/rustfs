@@ -96,6 +96,11 @@ pub(crate) const BUCKET_DELETE_XLMETA_DIAGNOSTIC_MAX_BYTES: u64 = 1024 * 1024;
 pub(crate) const BUCKET_DELETE_DIAGNOSTIC_MAX_ENTRIES: usize = 4_096;
 pub(crate) const BUCKET_DELETE_DIAGNOSTIC_MAX_ELAPSED: Duration = Duration::from_millis(100);
 
+#[cfg(test)]
+tokio::task_local! {
+    static EXPIRE_FIRST_BUCKET_DELETE_SCAN: std::cell::Cell<bool>;
+}
+
 #[derive(Debug)]
 pub(crate) struct BucketDeleteDiagnosticBudget {
     deadline: Option<tokio::time::Instant>,
@@ -127,6 +132,13 @@ impl BucketDeleteDiagnosticBudget {
     }
 
     fn deadline(&mut self) -> tokio::time::Instant {
+        #[cfg(test)]
+        if EXPIRE_FIRST_BUCKET_DELETE_SCAN
+            .try_with(|used| !used.replace(true))
+            .unwrap_or(false)
+        {
+            self.max_elapsed = Duration::ZERO;
+        }
         let max_elapsed = self.max_elapsed;
         *self.deadline.get_or_insert_with(|| tokio::time::Instant::now() + max_elapsed)
     }
@@ -1725,6 +1737,10 @@ impl crate::storage_api_contracts::object::ObjectOperations for ECStore {
 
     async fn get_object_info(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         self.handle_get_object_info(bucket, object, opts).await
+    }
+
+    async fn try_confirm_objects_absent(&self, bucket: &str, objects: &[&str]) -> bool {
+        self.try_confirm_metadata_absent(bucket, objects).await
     }
 
     async fn get_object_info_for_delete(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {

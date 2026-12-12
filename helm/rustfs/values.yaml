@@ -269,6 +269,21 @@ extraEnv: []
 extraVolumes: []
 extraVolumeMounts: []
 
+# Extra containers (sidecars) added to each RustFS pod, after the rustfs container,
+# in both standalone (Deployment) and distributed (StatefulSet) modes. To expose a
+# sidecar port, add it to service.extraPorts and point an ingress path at it with
+# servicePort. Example: an oauth2-proxy in front of the console.
+extraContainers: []
+# extraContainers:
+#   - name: oauth2-proxy
+#     image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6
+#     args:
+#       - --http-address=0.0.0.0:4180
+#       - --upstream=http://127.0.0.1:9001/
+#     ports:
+#       - name: oauth2-proxy
+#         containerPort: 4180
+
 # This section builds out the service account more information can be found here: https://kubernetes.io/docs/concepts/security/service-accounts/
 serviceAccount:
   # Specifies whether a service account should be created
@@ -331,6 +346,13 @@ service:
   console:
     port: 9001
     nodePort: 32001
+  # Extra ports added to the main Service, e.g. for a sidecar from extraContainers.
+  # An ingress path selects one by name with servicePort.
+  extraPorts: []
+  # extraPorts:
+  #   - name: oauth2-proxy
+  #     port: 4180
+  #     targetPort: oauth2-proxy
 
 # This block is for setting up the ingress for more information can be found here: https://kubernetes.io/docs/concepts/services-networking/ingress/
 ingress:

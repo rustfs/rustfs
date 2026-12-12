@@ -470,12 +470,12 @@ impl<B: TableCatalogObjectBackend> TableCatalogObjectBackend for RealCatalogBack
         .await
     }
 
-    async fn object_exists(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<bool> {
-        self.inner.object_exists(bucket, object).await
+    async fn try_confirm_objects_absent(&self, bucket: &str, objects: &[&str]) -> bool {
+        self.inner.try_confirm_objects_absent(bucket, objects).await
     }
 
-    async fn object_exists_unlocked(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<bool> {
-        self.inner.object_exists_unlocked(bucket, object).await
+    async fn object_exists(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<bool> {
+        self.inner.object_exists(bucket, object).await
     }
 
     async fn put_object(

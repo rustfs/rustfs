@@ -94,7 +94,7 @@ pub(super) trait ReplicationProbeOperations {
     /// the SSE-C evidence survived. Cleanup of the created version is the
     /// caller's job (the outcome carries its version id).
     async fn ssec_passthrough_probe(&mut self) -> Result<ReplicationSsecProbeOutcome, S3ClientError>;
-    async fn create_delete_marker(&mut self, version_id: Option<&str>) -> Result<Option<String>, S3ClientError>;
+    async fn create_delete_marker(&mut self, marker_version_id: &str) -> Result<Option<String>, S3ClientError>;
     async fn delete_version(&mut self, version_id: Option<&str>) -> Result<(), S3ClientError>;
     async fn cleanup(&mut self, known_version_ids: [Option<&str>; 4]) -> Result<(), String>;
 }
@@ -120,12 +120,12 @@ impl ReplicationProbeOperations for RemoteReplicationProbeOperations<'_> {
         ssec_passthrough_probe_object(self.client, self.bucket, self.key, self.time).await
     }
 
-    async fn create_delete_marker(&mut self, version_id: Option<&str>) -> Result<Option<String>, S3ClientError> {
+    async fn create_delete_marker(&mut self, marker_version_id: &str) -> Result<Option<String>, S3ClientError> {
         delete_replication_probe_object(
             self.client,
             self.bucket,
             self.key,
-            version_id,
+            Some(marker_version_id),
             build_replication_probe_remove_options(self.time, true),
         )
         .await
@@ -178,11 +178,8 @@ pub(super) fn execute_replication_probe<'a>(
                 result.phases.put = ReplicationCheckPhaseStatus::passed();
                 // P1-19 version-identity contract: a target that mints its own
                 // version ids never answers to the source id. Judge it from the
-                // probe PUT's own response. The mutation phases below still run
-                // on such a target: they address the id the target assigned —
-                // the same ledger the replication worker records per object
-                // (rustfs/backlog#2340) — so they report whether version-
-                // addressed deletes can converge there at all.
+                // probe PUT's own response. The version-delete phase uses the
+                // returned ID even when the target assigns its own versions.
                 match version_fidelity_error("PutObject", &outcome) {
                     None => result.phases.version_fidelity = ReplicationCheckPhaseStatus::passed(),
                     Some(error) => {
@@ -258,13 +255,11 @@ pub(super) fn execute_replication_probe<'a>(
             }
         }
 
-        // DeleteMarker / VersionDelete address `probe_version_id`, the id the
-        // target actually assigned, so they run on a drifting target too. What
-        // they cannot prove there is the source-id addressing VersionFidelity
-        // already failed; what they do prove is that the ledger-addressed purge
-        // path the worker uses on such a target works against this endpoint.
+        // A marker is a new version. Only the subsequent purge addresses the
+        // data version returned by the target.
         if result.phases.put.status == "OK" && probe_version_id.is_some() {
-            match operations.create_delete_marker(probe_version_id.as_deref()).await {
+            let marker_version_id = Uuid::new_v4().to_string();
+            match operations.create_delete_marker(&marker_version_id).await {
                 Ok(version_id) => {
                     delete_marker_version_id = version_id;
                     result.phases.delete_marker = ReplicationCheckPhaseStatus::passed();
@@ -705,11 +700,8 @@ fn delete_replication_probe_object<'a>(
             insert_header(&mut headers, SUFFIX_SOURCE_VERSION_ID, version_id);
         }
 
-        // Same wire shape as live delete replication: a marker creation carries
-        // no `versionId` (the target mints the marker), a version delete does. A
-        // generic S3 target handed the version id on the marker step would
-        // permanently delete the probe version instead, and the VersionDelete
-        // phase would then find nothing (seen on Wasabi).
+        // A marker carries its source ID only in the header. A version purge
+        // addresses the target version in the query, as in live replication.
         let api_version_id = resolve_delete_api_version_id(version_id.map(ToOwned::to_owned), &options);
         target_client
             .client

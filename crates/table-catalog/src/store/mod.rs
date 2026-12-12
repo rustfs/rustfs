@@ -260,10 +260,6 @@ pub trait TableCatalogStore: Send + Sync {
         ))
     }
 
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
     async fn list_namespaces_page(
         &self,
         table_bucket: &str,
@@ -293,16 +289,10 @@ pub trait TableCatalogStore: Send + Sync {
 
     async fn drop_namespace(&self, table_bucket: &str, namespace: &str) -> TableCatalogStoreResult<()>;
 
-    #[allow(
-        dead_code,
-        reason = "declared trait method: implementors provide it but no caller dispatches through the trait yet (backlog#1823)"
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     async fn create_table(&self, entry: TableEntry) -> TableCatalogStoreResult<()>;
 
-    #[allow(
-        dead_code,
-        reason = "declared trait method: implementors provide it but no caller dispatches through the trait yet (backlog#1823)"
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     async fn register_table(&self, entry: TableEntry) -> TableCatalogStoreResult<()>;
 
     async fn register_table_with_publication(
@@ -842,10 +832,7 @@ pub struct TableCatalogLockGuard {
 }
 
 impl TableCatalogLockGuard {
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn stable(guard: impl Send + 'static) -> Self {
         Self {
             _guard: Box::new(guard),
@@ -1104,15 +1091,12 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
             }))
     }
 
-    async fn object_exists(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<bool>;
-
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
-    async fn object_exists_unlocked(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<bool> {
-        self.object_exists(bucket, object).await
+    /// A negative answer is inconclusive, so callers must still check each object.
+    async fn try_confirm_objects_absent(&self, _bucket: &str, _objects: &[&str]) -> bool {
+        false
     }
+
+    async fn object_exists(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<bool>;
 
     async fn put_object(
         &self,
@@ -1981,12 +1965,14 @@ where
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     async fn create_table(&self, entry: TableEntry) -> TableCatalogStoreResult<()> {
         match self {
             Self::ObjectBacked(store) => store.create_table(entry).await,
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     async fn register_table(&self, entry: TableEntry) -> TableCatalogStoreResult<()> {
         match self {
             Self::ObjectBacked(store) => store.register_table(entry).await,
@@ -2310,10 +2296,6 @@ where
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
     pub fn get_external_catalog_bridge<'a>(
         &'a self,
         table_bucket: &'a str,
@@ -2325,10 +2307,6 @@ where
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
     pub fn put_external_catalog_bridge(
         &self,
         entry: ExternalCatalogBridgeEntry,
@@ -2606,27 +2584,12 @@ where
         }
     }
 
-    async fn object_exists(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<bool> {
-        match self.store.get_object_info(bucket, object, &ObjectOptions::default()).await {
-            Ok(_) => Ok(true),
-            Err(err) if is_missing_storage_error(&err) => Ok(false),
-            Err(err) => Err(storage_error_to_catalog("check catalog object", err)),
-        }
+    async fn try_confirm_objects_absent(&self, bucket: &str, objects: &[&str]) -> bool {
+        self.store.try_confirm_objects_absent(bucket, objects).await
     }
 
-    async fn object_exists_unlocked(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<bool> {
-        match self
-            .store
-            .get_object_info(
-                bucket,
-                object,
-                &ObjectOptions {
-                    no_lock: true,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
+    async fn object_exists(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<bool> {
+        match self.store.get_object_info(bucket, object, &ObjectOptions::default()).await {
             Ok(_) => Ok(true),
             Err(err) if is_missing_storage_error(&err) => Ok(false),
             Err(err) => Err(storage_error_to_catalog("check catalog object", err)),

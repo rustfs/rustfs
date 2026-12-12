@@ -184,6 +184,7 @@ pub struct TestCatalogWorkerContext {
 pub struct TestCatalogObjectState {
     pub bucket_handles: BTreeMap<String, BucketHandle>,
     pub observed_worker_contexts: Option<Vec<TestCatalogWorkerContext>>,
+    pub absence_batches: Option<Vec<Vec<String>>>,
     pub objects: BTreeMap<(String, String), TestCatalogObjectRecord>,
     pub etagless_objects: BTreeSet<(String, String)>,
     pub fail_read_attempts: BTreeMap<(String, String), BTreeSet<usize>>,
@@ -926,6 +927,17 @@ impl TableCatalogObjectBackend for TestCatalogObjectBackend {
     ) -> TableCatalogStoreResult<Option<TableCatalogObjectMetadata>> {
         // Match the ECStore stat path while publication already holds the object lock.
         self.object_metadata(bucket, object).await
+    }
+
+    async fn try_confirm_objects_absent(&self, bucket: &str, objects: &[&str]) -> bool {
+        let mut state = self.state.lock().await;
+        let Some(batches) = state.absence_batches.as_mut() else {
+            return false;
+        };
+        batches.push(objects.iter().map(|key| (*key).to_owned()).collect());
+        objects
+            .iter()
+            .all(|key| !state.objects.contains_key(&(bucket.to_owned(), (*key).to_owned())))
     }
 
     async fn object_exists(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<bool> {

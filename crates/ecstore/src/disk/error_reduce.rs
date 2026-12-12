@@ -50,13 +50,33 @@ pub fn reduce_write_quorum_errs(errors: &[Option<Error>], ignored_errs: &[Error]
     reduce_quorum_errs(errors, ignored_errs, quorun, Error::ErasureWriteQuorum)
 }
 
-pub fn reduce_read_quorum_errs(errors: &[Option<Error>], ignored_errs: &[Error], quorun: usize) -> Option<Error> {
-    reduce_quorum_errs(errors, ignored_errs, quorun, Error::ErasureReadQuorum)
+pub fn reduce_read_quorum_errs(errors: &[Option<Error>], ignored_errs: &[Error], quorum: usize) -> Option<Error> {
+    read_quorum_successes(errors, ignored_errs, quorum).err()
 }
 
-pub fn reduce_quorum_errs(errors: &[Option<Error>], ignored_errs: &[Error], quorun: usize, quorun_err: Error) -> Option<Error> {
-    let (max_count, err) = reduce_errs_ref(errors, ignored_errs);
-    if max_count >= quorun { err.cloned() } else { Some(quorun_err) }
+/// Count successful replies when they win the vote and meet the threshold.
+pub(crate) fn read_quorum_successes(errors: &[Option<Error>], ignored_errs: &[Error], quorum: usize) -> Result<usize, Error> {
+    reduce_quorum_successes(errors, ignored_errs, quorum, Error::ErasureReadQuorum)
+}
+
+pub fn reduce_quorum_errs(errors: &[Option<Error>], ignored_errs: &[Error], quorum: usize, quorum_err: Error) -> Option<Error> {
+    reduce_quorum_successes(errors, ignored_errs, quorum, quorum_err).err()
+}
+
+fn reduce_quorum_successes(
+    errors: &[Option<Error>],
+    ignored_errs: &[Error],
+    quorum: usize,
+    quorum_err: Error,
+) -> Result<usize, Error> {
+    let (count, error) = reduce_errs_ref(errors, ignored_errs);
+    if count < quorum {
+        return Err(quorum_err);
+    }
+    match error {
+        Some(error) => Err(error.clone()),
+        None => Ok(count),
+    }
 }
 
 pub fn reduce_errs(errors: &[Option<Error>], ignored_errs: &[Error]) -> (usize, Option<Error>) {

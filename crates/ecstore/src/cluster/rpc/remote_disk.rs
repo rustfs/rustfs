@@ -13,9 +13,10 @@
 // limitations under the License.
 
 use crate::cluster::rpc::client::{
-    AuthenticatedChannel, MsgpackSendPolicy, TonicInterceptor, embedded_tonic_status, gen_tonic_signature_interceptor,
-    is_network_like_disk_error, node_service_delete_recovery_client, node_service_time_out_client,
-    node_service_time_out_client_for_class, node_service_time_out_client_for_class_with_msgpack_policy,
+    AuthenticatedChannel, MsgpackPayload, MsgpackSendPolicy, TonicInterceptor, embedded_tonic_status,
+    gen_tonic_signature_interceptor, is_network_like_disk_error, node_service_delete_recovery_client,
+    node_service_time_out_client, node_service_time_out_client_for_class,
+    node_service_time_out_client_for_class_with_msgpack_policy,
 };
 use crate::cluster::rpc::http_auth::{current_rpc_background_request, with_rpc_background_request};
 use crate::cluster::rpc::internode_data_transport::{
@@ -542,13 +543,31 @@ fn parse_batch_metadata_rpc_mode(raw: &str) -> BatchMetadataRpcMode {
     }
 }
 
-fn batch_metadata_rpc_mode_from_env() -> BatchMetadataRpcMode {
+fn configured_batch_metadata_rpc_mode() -> Option<BatchMetadataRpcMode> {
     rustfs_utils::get_env_opt_str(ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE)
         .or_else(|| rustfs_utils::get_env_opt_str(ENV_RUSTFS_METADATA_BATCH_READ))
         .or_else(|| rustfs_utils::get_env_opt_str(LEGACY_ENV_RUSTFS_BATCH_METADATA_RPC))
         .as_deref()
         .map(parse_batch_metadata_rpc_mode)
-        .unwrap_or(BatchMetadataRpcMode::Off)
+}
+
+fn batch_metadata_rpc_mode_from_env() -> BatchMetadataRpcMode {
+    configured_batch_metadata_rpc_mode().unwrap_or(BatchMetadataRpcMode::Off)
+}
+
+// An explicit batch needs no GET aggregation window. Honor the operator's
+// existing override and negotiate with older peers when it is unset.
+fn absence_batch_mode_from_env() -> BatchMetadataRpcMode {
+    configured_batch_metadata_rpc_mode().unwrap_or(BatchMetadataRpcMode::Auto)
+}
+
+fn absence_batch_mode() -> BatchMetadataRpcMode {
+    static MODE: std::sync::LazyLock<BatchMetadataRpcMode> = std::sync::LazyLock::new(absence_batch_mode_from_env);
+    *MODE
+}
+
+pub(crate) fn absence_batch_enabled() -> bool {
+    absence_batch_mode().should_attempt()
 }
 
 fn batch_metadata_rpc_mode() -> BatchMetadataRpcMode {
@@ -2336,6 +2355,16 @@ impl RemoteDisk {
         .await
     }
 
+    pub(crate) async fn is_bucket_directory_empty(&self, volume: &str) -> Result<bool> {
+        match self
+            .recover_delete_transaction(volume, DeleteRecoveryRpcOperation::InspectBucketEmpty)
+            .await?
+        {
+            DeleteRecoveryRpcReply::BucketEmpty { empty } => Ok(empty),
+            _ => Err(DiskError::FileCorrupt),
+        }
+    }
+
     pub(crate) async fn is_plain_orphan_data_dir(&self, volume: &str, path: &str) -> Result<bool> {
         match self
             .recover_delete_transaction(volume, DeleteRecoveryRpcOperation::InspectOrphanDataDir { path: path.to_owned() })
@@ -2760,7 +2789,7 @@ impl RemoteDisk {
         let bulk_body_admission = peer_bulk_body_admission(&addr, bulk_body_concurrency_limit()?);
         let bulk_body_wait_timeout = bulk_body_wait_timeout();
         let rename_admission =
-            peer_rename_admission(&addr, rustfs_utils::get_env_bool(ENV_RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH, false));
+            peer_rename_admission(&addr, rustfs_utils::get_env_bool(ENV_RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH, true));
         let peer_health = peer_health_for_addr(&addr);
 
         let disk = Self {
@@ -4269,7 +4298,7 @@ impl RemoteDisk {
         .await
     }
 
-    async fn get_client_with_msgpack_policy(&self) -> Result<(NodeRpcClient, MsgpackSendPolicy)> {
+    async fn get_client_with_msgpack_policy(&self, payload: MsgpackPayload) -> Result<(NodeRpcClient, MsgpackSendPolicy)> {
         if let Some(err) = self.offline_bypass_error() {
             return Err(err);
         }
@@ -4277,6 +4306,7 @@ impl RemoteDisk {
             &self.addr,
             TonicInterceptor::Signature(gen_tonic_signature_interceptor()),
             ChannelClass::Control,
+            payload,
         )
         .await
         .map_err(|err| Error::RemoteClientUnavailable(err.to_string()))
@@ -4367,6 +4397,7 @@ impl RemoteDisk {
             &self.addr,
             TonicInterceptor::Signature(gen_tonic_signature_interceptor()),
             ChannelClass::Bulk,
+            MsgpackPayload::Metadata,
         )
         .await
         .map_err(|err| Error::RemoteClientUnavailable(err.to_string()))
@@ -4792,6 +4823,45 @@ fn validate_decoded_file_info(file_info: &FileInfo) -> Result<()> {
     file_info.validate_for_metadata_read().map_err(Into::into)
 }
 
+/// Inline object data lets a proven peer receive the rename once; an absent or empty buffer is
+/// metadata and keeps the operator-gated policy.
+fn rename_data_msgpack_payload(fi: &FileInfo) -> MsgpackPayload {
+    if fi.data.as_ref().is_some_and(|data| !data.is_empty()) {
+        MsgpackPayload::InlineObjectData
+    } else {
+        MsgpackPayload::Metadata
+    }
+}
+
+/// Bind a `RenameData` request to the canonical body of the encoding it carries, using the digest
+/// scheme of the RPC that publishes it: quota-fenced renames add the topology envelope, while
+/// pool-metadata CAS, multipart, scanner-lease and incarnation-bound renames require the digest
+/// and ordinary renames keep the rolling-upgrade digest.
+fn bind_rename_data_request_body(
+    request: &mut Request<RenameDataRequest>,
+    multipart_rename: bool,
+    pool_meta_cas: bool,
+    quota_fenced: bool,
+) -> Result<()> {
+    if quota_fenced && !pool_meta_cas {
+        let canonical_body = rustfs_protos::canonical_rename_data_request_body(request.get_ref());
+        return attach_quota_mutation_body_digest(request, canonical_body);
+    }
+    let sha256 = crate::cluster::rpc::hash_canonical_body(|sink| {
+        rustfs_protos::write_canonical_rename_data_request_body(request.get_ref(), sink)
+    });
+    let body = request.get_ref();
+    if pool_meta_cas {
+        let sha256 = sha256.map_err(|_| Error::other("pool metadata CAS body length cannot be represented"))?;
+        crate::cluster::rpc::set_tonic_canonical_body_sha256(request, sha256).map_err(Error::other)
+    } else if multipart_rename || !body.scanner_publication_lease_token.is_empty() || !body.bucket_incarnation_id.is_empty() {
+        let sha256 = sha256.map_err(|_| Error::other("rename_data request length cannot be represented"))?;
+        crate::cluster::rpc::set_tonic_canonical_body_sha256(request, sha256).map_err(Error::other)
+    } else {
+        attach_mutation_body_sha256(request, sha256, "rename_data request length cannot be represented")
+    }
+}
+
 // Dropping preparation is safe only before the mutation enters the transport.
 async fn before_rename_dispatch<T>(mut deadline: Option<RenameDispatchDeadline>, prepare: impl Future<Output = T>) -> Option<T> {
     let Some(deadline) = deadline.as_mut() else {
@@ -5011,7 +5081,7 @@ impl RemoteDisk {
                 let collect_prepare_timing = prepare_started.is_some();
                 let prepared = before_rename_dispatch(dispatch_deadline, async {
                     let get_client_started = collect_prepare_timing.then(Instant::now);
-                    let client = self.get_client_with_msgpack_policy().await;
+                    let client = self.get_client_with_msgpack_policy(rename_data_msgpack_payload(fi)).await;
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_GET_CLIENT,
                         get_client_started,
@@ -5102,28 +5172,7 @@ impl RemoteDisk {
                     });
                     let canonical_body_digest_started = collect_prepare_timing.then(Instant::now);
                     policy.guard_request(&mut request);
-                    if quota_fenced && !pool_meta_cas {
-                        let canonical_body = rustfs_protos::canonical_rename_data_request_body(request.get_ref());
-                        attach_quota_mutation_body_digest(&mut request, canonical_body)?;
-                    } else {
-                        let sha256 = crate::cluster::rpc::hash_canonical_body(|sink| {
-                            rustfs_protos::write_canonical_rename_data_request_body(request.get_ref(), sink)
-                        });
-                        if pool_meta_cas {
-                            let sha256 =
-                                sha256.map_err(|_| Error::other("pool metadata CAS body length cannot be represented"))?;
-                            crate::cluster::rpc::set_tonic_canonical_body_sha256(&mut request, sha256).map_err(Error::other)?;
-                        } else if multipart_rename || scanner_publication_lease_token.is_some() || incarnation_bound {
-                            let sha256 = sha256.map_err(|_| Error::other("rename_data request length cannot be represented"))?;
-                            crate::cluster::rpc::set_tonic_canonical_body_sha256(&mut request, sha256).map_err(Error::other)?;
-                        } else {
-                            attach_mutation_body_sha256(
-                                &mut request,
-                                sha256,
-                                "rename_data request length cannot be represented",
-                            )?;
-                        }
-                    }
+                    bind_rename_data_request_body(&mut request, multipart_rename, pool_meta_cas, quota_fenced)?;
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_CANONICAL_BODY_DIGEST,
                         canonical_body_digest_started,
@@ -5158,9 +5207,18 @@ impl RemoteDisk {
                             retried_dual_write = true;
                         }
                         Err(status) if (multipart_rename || pool_meta_cas) && status.code() == Code::Unimplemented => {
+                            rename_admission_guard.release_without_quarantine();
                             return Err(DiskError::UnsupportedDisk);
                         }
-                        Err(status) => return Err(status.into()),
+                        Err(status) => {
+                            if matches!(
+                                status.code(),
+                                Code::Unimplemented | Code::InvalidArgument | Code::PermissionDenied | Code::Unauthenticated
+                            ) {
+                                rename_admission_guard.release_without_quarantine();
+                            }
+                            return Err(status.into());
+                        }
                     }
                 };
                 rename_admission_guard.complete();
@@ -5303,6 +5361,10 @@ impl RemoteDisk {
             get_max_timeout_duration(),
         )
         .await
+    }
+
+    pub(crate) async fn batch_read_version_for_absence(&self, req: BatchReadVersionReq) -> Result<Vec<BatchReadVersionResp>> {
+        self.batch_read_version_with_mode(req, absence_batch_mode()).await
     }
 
     async fn batch_read_version_with_mode(
@@ -6162,7 +6224,7 @@ impl DiskAPI for RemoteDisk {
             "write_metadata",
             move || async move {
                 let disk = self.disk_ref().await;
-                let (mut client, mut policy) = self.get_client_with_msgpack_policy().await?;
+                let (mut client, mut policy) = self.get_client_with_msgpack_policy(MsgpackPayload::Metadata).await?;
                 let mut retried_dual_write = false;
                 let response = loop {
                     let file_info = compat_json(&fi, &policy)?;
@@ -6256,7 +6318,7 @@ impl DiskAPI for RemoteDisk {
             "update_metadata",
             move || async move {
                 let disk = self.disk_ref().await;
-                let (mut client, mut policy) = self.get_client_with_msgpack_policy().await?;
+                let (mut client, mut policy) = self.get_client_with_msgpack_policy(MsgpackPayload::Metadata).await?;
                 let mut retried_dual_write = false;
                 let response = loop {
                     let file_info = compat_json(&fi, &policy)?;
@@ -6330,7 +6392,7 @@ impl DiskAPI for RemoteDisk {
             || async {
                 let mut uuid_buffer = Uuid::encode_buffer();
                 let disk = self.disk_ref_with_buffer(&mut uuid_buffer).await;
-                let (mut client, mut policy) = self.get_client_with_msgpack_policy().await?;
+                let (mut client, mut policy) = self.get_client_with_msgpack_policy(MsgpackPayload::Metadata).await?;
                 let mut retried_dual_write = false;
                 let response = loop {
                     let opts_str = if policy.omit_eligible_json() {
@@ -9023,11 +9085,7 @@ mod tests {
             let (body, _) = tail
                 .split_once("\n    }")
                 .unwrap_or_else(|| panic!("missing end of {function}"));
-            assert_eq!(
-                body.matches("with_msgpack_policy().await").count(),
-                1,
-                "{function} must capture one RPC policy"
-            );
+            assert_eq!(body.matches("_with_msgpack_policy(").count(), 1, "{function} must capture one RPC policy");
             assert!(
                 body.contains("policy.guard_request(&mut request)"),
                 "{function} must bind the generation guard"
@@ -9040,6 +9098,124 @@ mod tests {
                 body.contains("let mut retried_dual_write = false;"),
                 "{function} must bound retry to one attempt"
             );
+        }
+    }
+
+    #[test]
+    fn rename_data_payload_is_inline_only_for_non_empty_data() {
+        let mut file_info = sample_rename_data_file_info();
+        assert_eq!(rename_data_msgpack_payload(&file_info), MsgpackPayload::Metadata);
+        file_info.data = Some(Bytes::new());
+        assert_eq!(
+            rename_data_msgpack_payload(&file_info),
+            MsgpackPayload::Metadata,
+            "an empty inline buffer is metadata"
+        );
+        file_info.data = Some(Bytes::from_static(b"x"));
+        assert_eq!(rename_data_msgpack_payload(&file_info), MsgpackPayload::InlineObjectData);
+    }
+
+    #[test]
+    fn every_rename_data_rpc_binds_the_binary_only_inline_body() {
+        use crate::cluster::rpc::http_auth::{RPC_CONTENT_SHA256_HEADER, RollingMutationBodyDigest};
+        use sha2::{Digest as _, Sha256};
+
+        runtime_sources::ensure_test_rpc_secret();
+        crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+        let topology = crate::services::notification_sys::configured_fleet_topology_fingerprint()
+            .expect("quota renames need the configured fleet topology");
+        let inline: Bytes = (0..64 * 1024).map(|index| (index % 251) as u8).collect::<Vec<_>>().into();
+        let incarnation = Bytes::copy_from_slice(Uuid::new_v4().as_bytes());
+
+        // (RPC, source volume, metadata marker, incarnation, quota envelope, rolling digest)
+        for (rpc, src_volume, marker, bucket_incarnation_id, quota, rolling) in [
+            ("RenameData", "tmp", None, Bytes::new(), false, true),
+            ("RenameDataAtIncarnation", "tmp", None, incarnation, false, false),
+            (
+                "RenameDataWithQuotaFence",
+                "tmp",
+                Some(crate::disk::QUOTA_MUTATION_FENCE_METADATA_SUFFIX),
+                Bytes::new(),
+                true,
+                false,
+            ),
+            (
+                "RenameDataWithPoolMetaCas",
+                "tmp",
+                Some(crate::disk::POOL_META_NATIVE_CAS_METADATA_SUFFIX),
+                Bytes::new(),
+                false,
+                false,
+            ),
+            (
+                "RenameMultipartData",
+                crate::disk::RUSTFS_META_MULTIPART_BUCKET,
+                None,
+                Bytes::new(),
+                false,
+                false,
+            ),
+        ] {
+            let mut file_info = sample_rename_data_file_info();
+            file_info.data = Some(inline.clone());
+            if let Some(marker) = marker {
+                rustfs_utils::http::metadata_compat::insert_str(&mut file_info.metadata, marker, Uuid::new_v4().to_string());
+            }
+            assert_eq!(rename_data_msgpack_payload(&file_info), MsgpackPayload::InlineObjectData, "{rpc}");
+            // Same flags as `rename_data_observed`.
+            let multipart_rename = src_volume == crate::disk::RUSTFS_META_MULTIPART_BUCKET;
+            let pool_meta_cas = rustfs_utils::http::metadata_compat::contains_key_str(
+                &file_info.metadata,
+                crate::disk::POOL_META_NATIVE_CAS_METADATA_SUFFIX,
+            );
+            let quota_fenced = rustfs_utils::http::metadata_compat::contains_key_str(
+                &file_info.metadata,
+                crate::disk::QUOTA_MUTATION_FENCE_METADATA_SUFFIX,
+            );
+            let file_info_bin = Bytes::from(encode_file_info_msgpack(&file_info).expect("FileInfo msgpack"));
+            let bound = |omit_json: bool| {
+                let mut request = Request::new(RenameDataRequest {
+                    bucket_incarnation_id: bucket_incarnation_id.clone(),
+                    disk: "http://peer:9000/data".to_string(),
+                    src_volume: src_volume.to_string(),
+                    src_path: "upload".to_string(),
+                    file_info: compat_json(&file_info, &MsgpackSendPolicy::for_test(omit_json)).expect("compat JSON"),
+                    dst_volume: "bucket".to_string(),
+                    dst_path: "object".to_string(),
+                    file_info_bin: file_info_bin.clone(),
+                    scanner_publication_lease_token: Bytes::new(),
+                });
+                bind_rename_data_request_body(&mut request, multipart_rename, pool_meta_cas, quota_fenced)
+                    .unwrap_or_else(|err| panic!("{rpc} body must bind: {err}"));
+                let canonical = rustfs_protos::canonical_rename_data_request_body(request.get_ref()).expect("canonical body");
+                let canonical = if quota {
+                    rustfs_protos::canonical_quota_mutation_request_body(&topology, &canonical).expect("quota envelope")
+                } else {
+                    canonical
+                };
+                let digest = request
+                    .metadata()
+                    .get(RPC_CONTENT_SHA256_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_else(|| panic!("{rpc} must carry a body digest"))
+                    .to_owned();
+                assert_eq!(
+                    digest,
+                    hex_simd::encode_to_string(Sha256::digest(&canonical), hex_simd::AsciiCase::Lower),
+                    "{rpc}"
+                );
+                assert_eq!(request.extensions().get::<RollingMutationBodyDigest>().is_some(), rolling, "{rpc}");
+                (request.into_inner(), digest)
+            };
+
+            let (binary_only, binary_digest) = bound(true);
+            let (dual_write, dual_digest) = bound(false);
+            assert!(binary_only.file_info.is_empty(), "{rpc} must omit JSON for a proven peer");
+            assert!(!dual_write.file_info.is_empty(), "{rpc} keeps JSON otherwise");
+            assert_ne!(binary_digest, dual_digest, "{rpc}: the digest covers the encoding actually sent");
+            let decoded: FileInfo =
+                decode_msgpack_or_json(&binary_only.file_info_bin, &binary_only.file_info, "FileInfo").expect("binary FileInfo");
+            assert_eq!(decoded.data.as_deref(), Some(&inline[..]), "{rpc} carries the inline data once");
         }
     }
 
@@ -10686,6 +10862,27 @@ mod tests {
         assert_eq!(BATCH_READ_VERSION_GATE_OFF_UNARY, "off_unary");
         assert_eq!(BATCH_READ_VERSION_GATE_FALLBACK_UNIMPLEMENTED, "fallback_unimplemented");
         assert_eq!(BATCH_READ_VERSION_GATE_UNSUPPORTED_NO_FALLBACK, "unsupported_no_fallback");
+    }
+
+    #[test]
+    fn catalog_control_batch_negotiates_by_default_and_honors_explicit_off() {
+        for (value, expected) in [
+            (None, BatchMetadataRpcMode::Auto),
+            (Some("off"), BatchMetadataRpcMode::Off),
+            (Some("invalid"), BatchMetadataRpcMode::Off),
+        ] {
+            temp_env::with_vars(
+                [
+                    (ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE, value),
+                    (ENV_RUSTFS_METADATA_BATCH_READ, None),
+                    (LEGACY_ENV_RUSTFS_BATCH_METADATA_RPC, None),
+                ],
+                || {
+                    assert_eq!(absence_batch_mode_from_env(), expected);
+                    assert_eq!(batch_metadata_rpc_mode_from_env(), BatchMetadataRpcMode::Off);
+                },
+            );
+        }
     }
 
     #[test]

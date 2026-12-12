@@ -81,5 +81,8 @@ spec:
       {{- if eq $serviceType "NodePort" }}
       nodePort: {{ .Values.service.console.nodePort }}
       {{- end }}
+    {{- with .Values.service.extraPorts }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
   selector:
     {{- include "rustfs.selectorLabels" . | nindent 4 }}

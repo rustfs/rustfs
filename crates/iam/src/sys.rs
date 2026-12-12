@@ -380,6 +380,11 @@ impl PreparedIamAuth {
         }
     }
 
+    /// These decisions deny every action without evaluating a policy statement.
+    pub fn denies_all_without_policy_evaluation(&self) -> bool {
+        matches!(self.mode, PreparedIamMode::Deny | PreparedIamMode::TerminalDeny)
+    }
+
     /// Opaque providers decide exact queries through their existing authorization call.
     pub fn uses_policy_plugin(&self) -> bool {
         matches!(self.mode, PreparedIamMode::Opa)
