@@ -457,8 +457,11 @@ async fn resolve_resource_tokens(
 
 impl Resource {
     pub const S3_PREFIX: &'static str = "arn:aws:s3:::";
-    /// KMS ARNs use the same empty-account form as [`Self::S3_PREFIX`]; the suffix is
-    /// `key/<key_id>` (wildcards allowed in the id), `alias/<name>`, or a bare `*`.
+    /// Canonical prefix used when serializing KMS ARNs (the empty-region, empty-account
+    /// form matching [`Self::S3_PREFIX`]). [`Resource::try_from`] also accepts standard
+    /// six-part AWS KMS ARNs (`arn:<partition>:kms:<region>:<account>:<resource>` for
+    /// partitions `aws`, `aws-cn`, and `aws-us-gov`) and normalizes them to this suffix
+    /// (`key/<key_id>`, `alias/<name>`, or `*`), matching RustFS's flat KMS key namespace.
     pub const KMS_PREFIX: &'static str = "arn:aws:kms:::";
     /// Resource-type segment for key ids; request-side KMS resource strings are
     /// `key/<key_id>` so they line up with these patterns.
@@ -563,6 +566,49 @@ impl Resource {
     }
 }
 
+fn kms_region_is_valid(region: &str) -> bool {
+    region.is_empty()
+        || (!region.starts_with('-')
+            && !region.ends_with('-')
+            && !region.contains("--")
+            && region
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'*' | b'?')))
+}
+
+fn kms_account_is_valid(account: &str) -> bool {
+    account.is_empty()
+        || account
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'*' | b'?'))
+}
+
+/// Parses a KMS ARN (`arn:<partition>:kms:<region>:<account>:<resource>`) and
+/// returns its resource suffix (`*`, `key/<id>`, or `alias/<name>`).
+///
+/// Returns `None` when `value` is not a KMS ARN in a supported AWS partition
+/// (`aws`, `aws-cn`, `aws-us-gov`). Returns `Some(Err(_))` when the ARN targets
+/// `kms` in a supported partition but has a malformed structure, region, or
+/// account segment.
+fn parse_kms_arn_suffix(value: &str) -> Option<Result<&str>> {
+    let rest = value.strip_prefix("arn:")?;
+    let (partition, rest) = rest.split_once(':')?;
+    if !matches!(partition, "aws" | "aws-cn" | "aws-us-gov") {
+        return None;
+    }
+    let rest = rest.strip_prefix("kms:")?;
+    let Some((region, rest)) = rest.split_once(':') else {
+        return Some(Err(IamError::InvalidResource("kms".into(), value.into()).into()));
+    };
+    let Some((account, suffix)) = rest.split_once(':') else {
+        return Some(Err(IamError::InvalidResource("kms".into(), value.into()).into()));
+    };
+    if !kms_region_is_valid(region) || !kms_account_is_valid(account) {
+        return Some(Err(IamError::InvalidResource("kms".into(), value.into()).into()));
+    }
+    Some(Ok(suffix))
+}
+
 impl TryFrom<&str> for Resource {
     type Error = Error;
     fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
@@ -570,7 +616,7 @@ impl TryFrom<&str> for Resource {
             Resource::All
         } else if let Some(suffix) = value.strip_prefix(Self::S3_PREFIX) {
             Resource::S3(suffix.into())
-        } else if let Some(suffix) = value.strip_prefix(Self::KMS_PREFIX) {
+        } else if let Some(suffix) = parse_kms_arn_suffix(value).transpose()? {
             Resource::Kms(suffix.into())
         } else if value.starts_with(S3_VECTORS_PREFIX) {
             Resource::S3Vectors(value.into())
@@ -912,24 +958,70 @@ mod tests {
     #[test_case("arn:aws:kms:::mykey" => false; "missing resource type segment rejected")]
     #[test_case("arn:aws:kms:::key/a/b" => false; "separator in key id rejected")]
     #[test_case("arn:aws:kms:::key/a\\b" => false; "backslash in key id rejected")]
-    #[test_case("arn:aws:kms:us-east-1:123456789012:key/mykey" => false; "region and account form rejected")]
+    #[test_case("arn:aws:kms:us-east-1:123456789012:key/mykey" => true; "standard aws key arn parses")]
+    #[test_case("arn:aws:kms:us-east-1:123456789012:key/*" => true; "standard aws key wildcard arn parses")]
+    #[test_case("arn:aws:kms:us-east-1:123456789012:alias/myalias" => true; "standard aws alias arn parses")]
+    #[test_case("arn:aws:kms:us-east-1:123456789012:alias/aws/s3" => true; "standard aws nested alias arn parses")]
+    #[test_case("arn:aws:kms:us-east-1:123456789012:*" => true; "standard aws bare star arn parses")]
+    #[test_case("arn:aws:kms:us-east-1:123456789012:key/${aws:username}" => true; "standard aws key arn with policy variable parses")]
+    #[test_case("arn:aws:kms:*:*:key/*" => true; "wildcard region and account parses")]
+    #[test_case("arn:aws:kms:us-*:123456*:key/app-*" => true; "partial wildcard region and account parses")]
+    #[test_case("arn:aws:kms:us-east-?:12345678901?:key/mykey" => true; "single char wildcard region and account parses")]
+    #[test_case("arn:aws:kms::123456789012:key/mykey" => true; "empty region with account parses")]
+    #[test_case("arn:aws:kms:us-east-1::key/mykey" => true; "region with empty account parses")]
+    #[test_case("arn:aws-cn:kms:cn-north-1:123456789012:key/*" => true; "aws-cn partition parses")]
+    #[test_case("arn:aws-cn:kms:::key/mykey" => true; "aws-cn shorthand parses")]
+    #[test_case("arn:aws-us-gov:kms:us-gov-west-1:123456789012:key/*" => true; "aws-us-gov partition parses")]
+    #[test_case("arn:aws-us-gov:kms:::alias/myalias" => true; "aws-us-gov shorthand parses")]
+    #[test_case("arn:aws-iso:kms:us-iso-east-1:123456789012:key/*" => false; "unsupported partition rejected")]
+    #[test_case("arn:custom:kms:us-east-1:123456789012:key/*" => false; "unknown partition rejected")]
+    #[test_case("arn:*:kms:us-east-1:123456789012:key/*" => false; "wildcard partition rejected")]
+    #[test_case("arn::kms:us-east-1:123456789012:key/*" => false; "empty partition rejected")]
+    #[test_case("arn:aws:kms:us-east-1:key/mykey" => false; "missing account segment rejected")]
+    #[test_case("arn:aws:kms:key/mykey" => false; "missing region and account segments rejected")]
+    #[test_case("arn:aws:kms:us-east-1:123456789012:extra:key/mykey" => false; "extra segment before resource rejected")]
+    #[test_case("arn:aws:kms:US-EAST-1:123456789012:key/mykey" => false; "uppercase region rejected")]
+    #[test_case("arn:aws:kms:us_east_1:123456789012:key/mykey" => false; "underscore in region rejected")]
+    #[test_case("arn:aws:kms:-us-east-1:123456789012:key/mykey" => false; "leading hyphen in region rejected")]
+    #[test_case("arn:aws:kms:us-east-1-:123456789012:key/mykey" => false; "trailing hyphen in region rejected")]
+    #[test_case("arn:aws:kms:us--east-1:123456789012:key/mykey" => false; "consecutive hyphens in region rejected")]
+    #[test_case("arn:aws:kms:us/east:123456789012:key/mykey" => false; "slash in region rejected")]
+    #[test_case("arn:aws:kms:us-east-1:notanaccount:key/mykey" => false; "alphabetic account rejected")]
+    #[test_case("arn:aws:kms:us-east-1:123-456:key/mykey" => false; "hyphen in account rejected")]
+    #[test_case("arn:aws:kms:us-east-1:123/456:key/mykey" => false; "slash in account rejected")]
+    #[test_case("arn:aws:kms:us-east-1:${aws:PrincipalAccount}:key/mykey" => false; "variable in account rejected")]
+    #[test_case("arn:aws:kms:us-east-1:123456789012:" => false; "standard arn empty suffix rejected")]
+    #[test_case("arn:aws:kms:us-east-1:123456789012:key/" => false; "standard arn empty key id rejected")]
+    #[test_case("arn:aws:kms:us-east-1:123456789012:alias/" => false; "standard arn empty alias rejected")]
+    #[test_case("arn:aws:kms:us-east-1:123456789012:mykey" => false; "standard arn missing resource type rejected")]
+    #[test_case("arn:aws:kms:us-east-1:123456789012:key/a/b" => false; "standard arn separator in key id rejected")]
+    #[test_case("arn:aws:kms:us-east-1:123456789012:key/a\\b" => false; "standard arn backslash in key id rejected")]
     fn test_kms_resource_parse(resource: &str) -> bool {
         Resource::try_from(resource).is_ok()
     }
 
     #[test]
     fn test_kms_resource_serialization_round_trip() {
-        for raw in [
-            "arn:aws:kms:::key/mykey",
-            "arn:aws:kms:::key/*",
-            "arn:aws:kms:::alias/myalias",
-            "arn:aws:kms:::*",
+        for (raw, canonical) in [
+            ("arn:aws:kms:::key/mykey", "arn:aws:kms:::key/mykey"),
+            ("arn:aws:kms:::key/*", "arn:aws:kms:::key/*"),
+            ("arn:aws:kms:::alias/myalias", "arn:aws:kms:::alias/myalias"),
+            ("arn:aws:kms:::*", "arn:aws:kms:::*"),
+            ("arn:aws:kms:us-east-1:123456789012:key/mykey", "arn:aws:kms:::key/mykey"),
+            ("arn:aws:kms:us-east-1:123456789012:key/*", "arn:aws:kms:::key/*"),
+            ("arn:aws:kms:*:*:key/*", "arn:aws:kms:::key/*"),
+            ("arn:aws-cn:kms:cn-north-1:123456789012:alias/myalias", "arn:aws:kms:::alias/myalias"),
+            ("arn:aws-us-gov:kms:us-gov-west-1:123456789012:*", "arn:aws:kms:::*"),
         ] {
             let resource = Resource::try_from(raw).expect("KMS resource should parse");
             assert!(resource.is_kms());
 
             let json = serde_json::to_string(&resource).expect("KMS resource should serialize");
-            assert_eq!(json, format!("\"{raw}\""), "serialization must write back the full ARN");
+            assert_eq!(
+                json,
+                format!("\"{canonical}\""),
+                "serialization must emit the canonical KMS ARN for {raw}"
+            );
 
             let round_trip: Resource = serde_json::from_str(&json).expect("serialized KMS resource should deserialize");
             assert_eq!(round_trip, resource);
@@ -940,9 +1032,11 @@ mod tests {
     fn test_kms_resource_set_serialization_round_trip() {
         use crate::policy::resource::ResourceSet;
 
-        let set: ResourceSet =
-            serde_json::from_str(r#"["arn:aws:kms:::key/app-*","arn:aws:kms:::alias/myalias"]"#).expect("set should parse");
-        assert_eq!(set.len(), 2);
+        let set: ResourceSet = serde_json::from_str(
+            r#"["arn:aws:kms:::key/app-*","arn:aws:kms:us-east-1:123456789012:key/app-*","arn:aws-cn:kms:cn-north-1:123456789012:alias/myalias"]"#,
+        )
+        .expect("set should parse");
+        assert_eq!(set.len(), 2, "equivalent shorthand and standard KMS ARNs should deduplicate");
 
         let json = serde_json::to_string(&set).expect("set should serialize");
         assert_eq!(json, r#"["arn:aws:kms:::key/app-*","arn:aws:kms:::alias/myalias"]"#);
