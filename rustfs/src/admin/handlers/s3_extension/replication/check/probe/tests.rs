@@ -80,9 +80,9 @@ impl ReplicationProbeOperations for ScriptedReplicationProbe {
         }
     }
 
-    async fn create_delete_marker(&mut self, version_id: Option<&str>) -> Result<Option<String>, S3ClientError> {
+    async fn create_delete_marker(&mut self, marker_version_id: &str) -> Result<Option<String>, S3ClientError> {
         self.calls.push("delete-marker");
-        self.mutation_ids.push(version_id.map(ToOwned::to_owned));
+        self.mutation_ids.push(Some(marker_version_id.to_owned()));
         match self.delete_marker_error {
             Some(code) => Err(scripted_probe_error(code)),
             None => Ok(Some("marker-version".to_string())),
@@ -113,9 +113,8 @@ impl ReplicationProbeOperations for ScriptedReplicationProbe {
 
 /// P1-19: a target that mints its own version ids must fail the
 /// VersionFidelity phase with the machine-readable mismatch code. The
-/// mutation phases still run, addressing the id the target assigned
-/// (the ledger the worker records per object, rustfs/backlog#2340), and
-/// cleanup uses that id too — the source-derived id would never match.
+/// marker has its own source ID. Purging and cleanup use the IDs returned
+/// by the target.
 #[tokio::test]
 async fn replication_probe_flags_version_minting_target_and_probes_mutations_by_assigned_id() {
     let mut result = replication_check_target("arn:a", "OK", None);
@@ -133,14 +132,11 @@ async fn replication_probe_flags_version_minting_target_and_probes_mutations_by_
     assert_eq!(result.phases.version_fidelity.code, Some(REPLICATION_CHECK_CODE_VERSION_MISMATCH));
     assert_eq!(result.phases.delete_marker.status, "OK");
     assert_eq!(result.phases.version_delete.status, "OK");
-    assert_eq!(
-        operations.mutation_ids,
-        [
-            Some("target-minted-version".to_string()),
-            Some("target-minted-version".to_string())
-        ],
-        "both mutation phases must address the id the target assigned"
-    );
+    assert_eq!(operations.mutation_ids.len(), 2);
+    let marker = operations.mutation_ids[0].as_deref().expect("marker source ID");
+    assert!(!Uuid::parse_str(marker).expect("marker UUID").is_nil());
+    assert_ne!(Some(marker), operations.mutation_ids[1].as_deref());
+    assert_eq!(operations.mutation_ids[1].as_deref(), Some("target-minted-version"));
     assert_eq!(result.phases.ssec_passthrough.status, "SKIPPED");
     assert_eq!(result.phases.cleanup.status, "OK");
     assert_eq!(

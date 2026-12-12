@@ -14329,6 +14329,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
 
         let (mark_delete, mut delete_marker) = resolve_delete_version_state(&opts, &goi, version_found);
+        // A header-addressed creation only authorizes a new marker or an
+        // idempotent re-publication. Check the resolved write under the same
+        // locks that protect the version lookup and commit.
+        if opts.replica_delete_marker_create && (!delete_marker || (version_found && !mark_delete)) {
+            return Err(StorageError::PrefixAccessDenied(bucket.to_owned(), object.to_owned()));
+        }
         let delete_marker_purge = explicit_delete_removed_marker(&opts, &goi, version_found)
             .then_some(delete_marker_purge_candidate)
             .flatten();
@@ -35759,6 +35765,51 @@ mod replica_delete_marker_redelivery_tests {
         match set.get_object_info(bucket, key, &current).await {
             Ok(info) => info.delete_marker,
             Err(err) => is_err_object_not_found(&err),
+        }
+    }
+
+    #[tokio::test]
+    async fn replica_marker_creation_rejects_a_data_version_under_the_write_lock() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "replica-marker-collision";
+        let key = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let now = OffsetDateTime::now_utc();
+        let data = put_data_version(&set, bucket, key, now).await;
+        let before = versions_on_every_disk(&disks, bucket, key).await;
+        let error = set
+            .delete_object(bucket, key, replica_marker_create_options(data, now))
+            .await
+            .expect_err("cannot delete data with a marker creation");
+        assert!(matches!(error, StorageError::PrefixAccessDenied(_, _)), "{error:?}");
+        assert_eq!(versions_on_every_disk(&disks, bucket, key).await, before);
+        assert!(!current_is_hidden(&set, bucket, key).await);
+    }
+
+    #[tokio::test]
+    async fn replica_marker_creation_preserves_data_with_a_drive_offline() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "replica-marker-degraded";
+        let key = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let now = OffsetDateTime::now_utc();
+        let data = put_data_version(&set, bucket, key, now - time::Duration::seconds(1)).await;
+        let marker = Uuid::new_v4();
+        disks[0].force_offline_for_test();
+
+        let created = set
+            .delete_object(bucket, key, replica_marker_create_options(marker, now))
+            .await
+            .expect("deliver a marker with write quorum");
+        assert!(created.delete_marker);
+        assert_eq!(created.version_id, Some(marker));
+        assert!(current_is_hidden(&set, bucket, key).await);
+        for versions in versions_on_every_disk(&disks[1..], bucket, key).await {
+            assert_eq!(versions, vec![(Some(marker), VersionType::Delete), (Some(data), VersionType::Object)]);
         }
     }
 
