@@ -23,6 +23,10 @@ use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+const LOG_COMPONENT_POLICY: &str = "policy";
+const LOG_SUBSYSTEM_BUCKET_POLICY: &str = "bucket_policy";
+const EVENT_BUCKET_POLICY_KMS_RESOURCE_IGNORED: &str = "bucket_policy_kms_resource_ignored";
+
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Statement {
@@ -740,8 +744,13 @@ impl BPStatement {
                 .any(|resource| resource.is_kms())
         {
             tracing::warn!(
+                event = EVENT_BUCKET_POLICY_KMS_RESOURCE_IGNORED,
+                component = LOG_COMPONENT_POLICY,
+                subsystem = LOG_SUBSYSTEM_BUCKET_POLICY,
+                result = "statement_ignored",
+                effect = "allow",
                 sid = %self.sid.0,
-                "ignoring bucket policy Allow statement with KMS resources during evaluation"
+                "bucket policy Allow with KMS resource ignored"
             );
             return false;
         }
