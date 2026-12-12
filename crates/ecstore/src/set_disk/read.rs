@@ -1346,7 +1346,7 @@ impl SetDisks {
             .map_err(|_| to_object_err(DiskError::ErasureReadQuorum.into(), vec![bucket, object]))?;
         let write_quorum = usize::try_from(quorum.write_quorum)
             .map_err(|_| to_object_err(DiskError::ErasureWriteQuorum.into(), vec![bucket, object]))?;
-        if let Err(err) = quorum.require_read_quorum(read_quorum) {
+        if let Err(err) = quorum.require_quorum(read_quorum, DiskError::ErasureReadQuorum) {
             if let Some(not_found) = dangling_not_found(&err) {
                 rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, "not_found");
                 record_get_stage_duration_if_enabled(
@@ -4121,7 +4121,7 @@ impl SetDisks {
         let write_quorum = usize::try_from(quorum.write_quorum)
             .map_err(|_| to_object_err(DiskError::ErasureWriteQuorum.into(), vec![bucket, object]))?;
         quorum
-            .require_read_quorum(read_quorum)
+            .require_quorum(read_quorum, DiskError::ErasureReadQuorum)
             .map_err(|err| to_object_err(err.into(), vec![bucket, object]))?;
 
         let (mut online_disks, full_fi) =

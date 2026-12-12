@@ -3365,53 +3365,48 @@ impl SetDisks {
             }
         };
 
-        let (read_quorum, write_quorum) =
-            Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count).map_err(map_error)?;
+        let metadata_quorum = Self::evaluate_object_quorum(&parts_metadata, &errs, self.default_parity_count)
+            .map_err(|failure| map_error(failure.into_logged_error(&parts_metadata, &errs)))?;
 
-        if read_quorum < 0 {
+        if metadata_quorum.read_quorum < 0 {
             error!("check_upload_id_exists: read_quorum < 0, errs={:?}", errs);
             return Err(Error::ErasureReadQuorum);
         }
 
-        if write_quorum < 0 {
+        if metadata_quorum.write_quorum < 0 {
             return Err(Error::ErasureWriteQuorum);
         }
 
-        let mut quorum = read_quorum as usize;
-        let meta_write_quorum = write_quorum as usize;
-        if !matches!(quorum_mode, MultipartMetadataQuorum::Read | MultipartMetadataQuorum::BindingRead) {
-            quorum = meta_write_quorum;
+        let meta_write_quorum = metadata_quorum.write_quorum as usize;
+        let read_mode = matches!(quorum_mode, MultipartMetadataQuorum::Read | MultipartMetadataQuorum::BindingRead);
+        let (quorum, quorum_error) = if read_mode {
+            (metadata_quorum.read_quorum as usize, DiskError::ErasureReadQuorum)
+        } else {
+            (meta_write_quorum, DiskError::ErasureWriteQuorum)
+        };
 
-            if let Some(err) = reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, quorum) {
-                if quorum_mode != MultipartMetadataQuorum::Cleanup
-                    && meta_write_quorum < default_write_quorum
-                    && Self::has_multipart_aborted_marker(&disks, upload_id_path, meta_write_quorum).await
-                {
-                    return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
-                }
-                if quorum_mode == MultipartMetadataQuorum::Write {
-                    log_multipart_write_quorum_failure(
-                        MultipartWriteQuorumContext {
-                            stage: MULTIPART_WRITE_QUORUM_UPLOAD_METADATA,
-                            bucket,
-                            object,
-                            upload_id,
-                            part_number: None,
-                        },
-                        &errs,
-                        quorum,
-                        &err,
-                    );
-                } else {
-                    record_multipart_write_quorum_failure(MULTIPART_WRITE_QUORUM_UPLOAD_METADATA, &errs, quorum);
-                }
-                return Err(map_error(err));
-            }
-        } else if let Some(err) = reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, quorum) {
-            if meta_write_quorum < default_write_quorum
+        if let Err(err) = metadata_quorum.require_quorum(quorum, quorum_error) {
+            if quorum_mode != MultipartMetadataQuorum::Cleanup
+                && meta_write_quorum < default_write_quorum
                 && Self::has_multipart_aborted_marker(&disks, upload_id_path, meta_write_quorum).await
             {
                 return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+            }
+            if quorum_mode == MultipartMetadataQuorum::Write {
+                log_multipart_write_quorum_failure(
+                    MultipartWriteQuorumContext {
+                        stage: MULTIPART_WRITE_QUORUM_UPLOAD_METADATA,
+                        bucket,
+                        object,
+                        upload_id,
+                        part_number: None,
+                    },
+                    &errs,
+                    quorum,
+                    &err,
+                );
+            } else if !read_mode {
+                record_multipart_write_quorum_failure(MULTIPART_WRITE_QUORUM_UPLOAD_METADATA, &errs, quorum);
             }
             return Err(map_error(err));
         }
@@ -3644,11 +3639,12 @@ impl SetDisks {
                         continue;
                     }
                 }
-                let (read_quorum, _) = Self::object_quorum_from_meta(&metadata, &errors, self.default_parity_count)?;
-                let read_quorum = usize::try_from(read_quorum).map_err(|_| DiskError::ErasureReadQuorum)?;
-                if let Some(error) = reduce_read_quorum_errs(&errors, OBJECT_OP_IGNORED_ERRS, read_quorum) {
-                    return Err(to_object_err(error.into(), vec![bucket, &upload_path]));
-                }
+                let quorum = Self::evaluate_object_quorum(&metadata, &errors, self.default_parity_count)
+                    .map_err(|failure| failure.into_logged_error(&metadata, &errors))?;
+                let read_quorum = usize::try_from(quorum.read_quorum).map_err(|_| DiskError::ErasureReadQuorum)?;
+                quorum
+                    .require_quorum(read_quorum, DiskError::ErasureReadQuorum)
+                    .map_err(|error| to_object_err(error.into(), vec![bucket, &upload_path]))?;
                 let (_, modified, etag) = Self::list_online_disks(&disks, &metadata, &errors, read_quorum);
                 let file = Self::pick_valid_fileinfo(&metadata, modified, etag, read_quorum)?;
                 let (Some(owner_bucket), Some(owner_object)) = (
@@ -4075,18 +4071,21 @@ impl SetDisks {
                     let decoded: disk::error::Result<Option<(FileInfo, String)>> = (|| {
                         // Upload `xl.meta` is replicated zero-size metadata whose listing
                         // read quorum is `multipart_metadata_read_quorum` (`ceil(N / 2)`
-                        // when parity > 0). Validate parity consistency across healthy
-                        // replies via `object_quorum_from_meta`, but do not fail a
-                        // healthy mid-create/abort/complete candidate whose live copies
-                        // sit between `metadata_read_quorum` and `data_blocks` (e.g.
-                        // `8..=14` heads on a 16-drive `EC:1` set).
-                        match Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count) {
-                            Ok(_) | Err(DiskError::ErasureReadQuorum) => {}
-                            Err(err) => return Err(err),
-                        }
+                        // when parity > 0). The layout check can return read-quorum
+                        // failure for a candidate that still meets the listing threshold
+                        // (e.g. `8..=14` heads on a 16-drive `EC:1` set).
                         let read_quorum = metadata_read_quorum;
-                        if let Some(err) = reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, read_quorum) {
-                            return Err(err);
+                        match Self::evaluate_object_quorum(&parts_metadata, &errs, self.default_parity_count) {
+                            Ok(quorum) => quorum.require_quorum(read_quorum, DiskError::ErasureReadQuorum)?,
+                            Err(failure) => {
+                                let err = failure.into_logged_error(&parts_metadata, &errs);
+                                if !matches!(err, DiskError::ErasureReadQuorum) {
+                                    return Err(err);
+                                }
+                                if let Some(err) = reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, read_quorum) {
+                                    return Err(err);
+                                }
+                            }
                         }
                         let (_, mod_time, etag) = Self::list_online_disks(disks, &parts_metadata, &errs, read_quorum);
                         let file_info = Self::pick_valid_fileinfo(&parts_metadata, mod_time, etag, read_quorum)?;
