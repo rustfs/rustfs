@@ -190,16 +190,9 @@ fn read_parts(
         .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid part-number-marker"))?;
     let params = parse_list_parts_params(part_number_marker, max_parts)?;
     let mut parts = Vec::new();
-    let mut marker = params.part_number_marker;
-    let mut start_at = 0;
-
-    if let Some(value) = marker {
-        if let Some(index) = info.parts.iter().position(|part| part.number == value) {
-            start_at = index + 1;
-        } else {
-            marker = None;
-        }
-    }
+    // A marker is an exclusive lower bound, even between nonconsecutive parts.
+    let marker = params.part_number_marker.filter(|&value| value != 0);
+    let start_at = marker.map_or(0, |value| info.parts.partition_point(|part| part.number <= value));
 
     let max_parts = i32::try_from(params.max_parts)
         .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "max-parts value is out of range"))?;

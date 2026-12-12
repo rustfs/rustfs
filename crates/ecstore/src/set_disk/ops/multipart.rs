@@ -4168,11 +4168,14 @@ impl SetDisks {
                         object,
                         upload_id: runtime_sources::deployment_upload_id(raw_upload_id),
                         initiated,
-                        user_defined: file_info
-                            .metadata
-                            .remove_entry(metadata_keys::STORAGE_CLASS)
-                            .into_iter()
-                            .collect(),
+                        user_defined: [
+                            metadata_keys::STORAGE_CLASS,
+                            rustfs_rio::RUSTFS_MULTIPART_CHECKSUM,
+                            rustfs_rio::RUSTFS_MULTIPART_CHECKSUM_TYPE,
+                        ]
+                        .into_iter()
+                        .filter_map(|key| file_info.metadata.remove_entry(key))
+                        .collect(),
                     }))
                 }
             })

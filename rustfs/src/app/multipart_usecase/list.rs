@@ -251,7 +251,7 @@ fn list_multipart_uploads_output(
             id: owner.id.clone(),
             display_name: owner.display_name.clone(),
         };
-        for upload in result.uploads {
+        for mut upload in result.uploads {
             let key = rustfs_gateway_types::ObjectKey::new(upload.object).map_err(|rejection| {
                 rustfs_s3_types::S3Error::with_message(
                     rustfs_s3_types::S3ErrorCode::InternalError,
@@ -262,19 +262,28 @@ fn list_multipart_uploads_output(
                 key: Some(key),
                 upload_id: Some(upload.upload_id),
                 initiated: upload.initiated.map(dto_values::timestamp),
+                checksum_algorithm: upload
+                    .user_defined
+                    .remove(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM)
+                    .filter(|value| !value.is_empty())
+                    .map(gateway_dto::ChecksumAlgorithm::custom),
+                checksum_type: upload
+                    .user_defined
+                    .remove(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM_TYPE)
+                    .filter(|value| !value.is_empty())
+                    .map(gateway_dto::ChecksumType::custom),
                 storage_class: Some(gateway_dto::StorageClass::custom(
                     effective_class(upload.user_defined.get(AMZ_STORAGE_CLASS).map(String::as_str), None).to_owned(),
                 )),
                 owner: Some(owner.clone()),
                 initiator: Some(initiator.clone()),
-                ..Default::default()
             });
         }
     }
     Ok(gateway_dto::ListMultipartUploadsOutput {
         bucket: dto_values::stored_bucket_name(bucket)?,
         prefix: Some(prefix),
-        delimiter: result.delimiter,
+        delimiter: result.delimiter.filter(|value| !value.is_empty()),
         key_marker: result.key_marker,
         upload_id_marker: result.upload_id_marker,
         next_key_marker: result.next_key_marker,
@@ -379,6 +388,8 @@ mod tests {
         assert!(output.is_truncated);
         assert_eq!(output.encoding_type.as_ref().map(|encoding| encoding.as_str()), Some("url"));
         let upload = &output.uploads[0];
+        assert!(upload.checksum_algorithm.is_none());
+        assert!(upload.checksum_type.is_none());
         assert_eq!(upload.key.as_ref().map(rustfs_gateway_types::ObjectKey::as_str), Some(raw));
         assert_eq!(upload.upload_id.as_deref(), Some("upload+id%"));
         assert_eq!(upload.initiated, Some(dto_values::timestamp(time::OffsetDateTime::UNIX_EPOCH)));
@@ -392,6 +403,16 @@ mod tests {
         );
         let prefixes: Vec<_> = output.common_prefixes.iter().map(|prefix| prefix.prefix.as_str()).collect();
         assert_eq!(prefixes, ["prefix-a/", raw]);
+    }
+
+    #[test]
+    fn an_empty_upload_delimiter_is_omitted() {
+        let info = ListMultipartsInfo {
+            delimiter: Some(String::new()),
+            ..Default::default()
+        };
+        let output = list_multipart_uploads_output("bucket-a", String::new(), info, None).expect("a flat page");
+        assert_eq!(output.delimiter, None);
     }
 
     #[test]

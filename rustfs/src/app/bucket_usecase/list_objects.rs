@@ -413,6 +413,7 @@ fn page_entries(
         // Compressed legacy objects may retain an unknown (-1) logical-size sentinel; never
         // expose that internal value.
         let size = object.get_actual_size_or_physical();
+        let (checksum_algorithm, checksum_type) = listed_checksums(&object)?;
         let ObjectInfo {
             name,
             mod_time,
@@ -426,6 +427,8 @@ fn page_entries(
             last_modified: listed_last_modified(mod_time),
             size,
             e_tag: listed_etag_owned(etag, &user_defined),
+            checksum_algorithm,
+            checksum_type,
             storage_class: listed_storage_class_owned(storage_class),
             owner: fetch_owner.then(dto_values::owner),
             ..Default::default()
@@ -436,6 +439,29 @@ fn page_entries(
         .map(|prefix| gateway_dto::CommonPrefix { prefix })
         .collect();
     Ok((contents, common_prefixes))
+}
+
+/// Describe only checksums readable from this version's listing metadata. No object reads.
+pub(super) fn listed_checksums(
+    object: &ObjectInfo,
+) -> S3Result<(Vec<gateway_dto::ChecksumAlgorithm>, Option<gateway_dto::ChecksumType>)> {
+    use gateway_dto::{ChecksumAlgorithm, ChecksumType};
+    if object.delete_marker || object.checksum.is_none() {
+        return Ok((Vec::new(), None));
+    }
+    let (mut checksums, multipart) = object.decrypt_checksums(0, &http::HeaderMap::new()).map_err(ApiError::from)?;
+    let stored_type = checksums.remove(rustfs_utils::http::AMZ_CHECKSUM_TYPE);
+    if checksums.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let mut algorithms: Vec<_> = checksums.into_keys().map(ChecksumAlgorithm::custom).collect();
+    algorithms.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+    let kind = stored_type.map(ChecksumType::custom).unwrap_or(if multipart {
+        ChecksumType::COMPOSITE
+    } else {
+        ChecksumType::FULL_OBJECT
+    });
+    Ok((algorithms, Some(kind)))
 }
 
 /// The entity tag a listing shows: none for an object whose tag is an encryption fingerprint.

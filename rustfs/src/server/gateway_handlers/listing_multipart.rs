@@ -122,10 +122,10 @@ impl Served for dto::ListObjectVersions {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
-            let output = DefaultBucketUsecase::with_context(context)
-                .execute_list_object_versions(envelope, request.into_input())
+            let (output, positions) = DefaultBucketUsecase::with_context(context)
+                .execute_ordered_list_object_versions(envelope, request.into_input())
                 .await?;
-            Ok(Resp::new(output))
+            Ok(Resp::new(output).with_delete_marker_positions(positions))
         })
     }
 }
