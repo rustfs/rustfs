@@ -1216,6 +1216,7 @@ impl ApiError {
             StorageError::InvalidPart(_, _, _) => S3ErrorCode::InvalidPart,
             StorageError::EntityTooSmall(_, _, _) => S3ErrorCode::EntityTooSmall,
             StorageError::EntityTooLarge(_, _) => S3ErrorCode::EntityTooLarge,
+            StorageError::MultipartCompletionMismatch(_) => S3ErrorCode::InvalidRequest,
             StorageError::PreconditionFailed => S3ErrorCode::PreconditionFailed,
             StorageError::ConditionalDeleteConflict => S3ErrorCode::OperationAborted,
             StorageError::GuardedDeleteUnsupported => S3ErrorCode::NotImplemented,

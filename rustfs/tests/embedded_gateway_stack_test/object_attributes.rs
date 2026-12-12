@@ -379,6 +379,7 @@ async fn attributes_wire(server: RustFSServer) {
         ("parts-terminal", Some("1"), Some("1")),
         ("parts-empty", Some("3"), Some("1")),
         ("parts-missing-marker", Some("2"), Some("1")),
+        ("parts-after-last", Some("4"), Some("1")),
         ("parts-zero-marker", Some("0"), Some("1000")),
         ("parts-bad-marker-first", Some("-1"), Some("0")),
         ("parts-zero-max", None, Some("0")),
@@ -393,7 +394,9 @@ async fn attributes_wire(server: RustFSServer) {
         let observed = observe(&server, &format!("/{BUCKET}/multipart?attributes"), &headers, None).await;
         let (parts, echoed_marker, next, truncated): (&[&str], Option<&str>, Option<&str>, &str) = match label {
             "parts-default" | "parts-zero-marker" => (&["1", "3"], None, Some("3"), "false"),
-            "parts-first" | "parts-missing-marker" => (&["1"], None, Some("1"), "true"),
+            "parts-first" => (&["1"], None, Some("1"), "true"),
+            "parts-missing-marker" => (&["3"], Some("2"), Some("3"), "false"),
+            "parts-after-last" => (&[], Some("4"), None, "false"),
             "parts-terminal" => (&["3"], Some("1"), Some("3"), "false"),
             "parts-empty" => (&[], Some("3"), None, "false"),
             _ => {

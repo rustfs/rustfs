@@ -242,6 +242,8 @@ pub enum StorageError {
     EntityTooSmall(usize, i64, i64),
     #[error("multipart upload size {0} exceeds the configured limit {1}")]
     EntityTooLarge(u64, u64),
+    #[error("The completed object does not match the requested {0}.")]
+    MultipartCompletionMismatch(&'static str),
 
     // ── Erasure / Quorum ─────────────────────────────────────────────
     #[error("erasure read quorum")]
@@ -788,6 +790,7 @@ impl Clone for StorageError {
             StorageError::InvalidPart(a, b, c) => StorageError::InvalidPart(*a, b.clone(), c.clone()),
             StorageError::EntityTooSmall(a, b, c) => StorageError::EntityTooSmall(*a, *b, *c),
             StorageError::EntityTooLarge(a, b) => StorageError::EntityTooLarge(*a, *b),
+            StorageError::MultipartCompletionMismatch(field) => StorageError::MultipartCompletionMismatch(field),
             StorageError::DoneForNow => StorageError::DoneForNow,
             StorageError::DecommissionAlreadyRunning => StorageError::DecommissionAlreadyRunning,
             StorageError::DecommissionCapacity(message) => StorageError::DecommissionCapacity(message.clone()),
@@ -903,7 +906,9 @@ impl StorageError {
             StorageError::DiskAccessDenied => StorageErrorCode::DiskAccessDenied,
             StorageError::Unexpected => StorageErrorCode::Unexpected,
             StorageError::NotImplemented => StorageErrorCode::NotImplemented,
-            StorageError::InvalidArgument(_, _, _) => StorageErrorCode::InvalidArgument,
+            StorageError::InvalidArgument(_, _, _) | StorageError::MultipartCompletionMismatch(_) => {
+                StorageErrorCode::InvalidArgument
+            }
             StorageError::MethodNotAllowed => StorageErrorCode::MethodNotAllowed,
             StorageError::BucketNotFound(_) => StorageErrorCode::BucketNotFound,
             StorageError::BucketNotEmpty(_) | StorageError::BucketNotEmptyWithDetails { .. } => StorageErrorCode::BucketNotEmpty,
