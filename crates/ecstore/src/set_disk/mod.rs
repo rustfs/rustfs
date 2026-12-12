@@ -1459,10 +1459,38 @@ impl GetObjectFileInfo {
         }
     }
 
+    fn cached_object_info(&self, bucket: &str, object: &str, versioned: bool) -> Option<ObjectInfo> {
+        if versioned {
+            return None;
+        }
+        let entry = match (&self.owned, &self.shared) {
+            (
+                Some(OwnedGetObjectFileInfo {
+                    payload: OwnedGetObjectFileInfoPayload::Published(entry),
+                    ..
+                }),
+                None,
+            ) => entry,
+            (None, Some(entry)) => entry,
+            _ => return None,
+        };
+        let (cached_object, cached_info) = entry.cached_object_info.as_deref()?;
+        (cached_info.bucket == bucket && cached_object == object).then(|| cached_info.clone())
+    }
+
     fn into_object_info(self, bucket: &str, object: &str, versioned: bool) -> ObjectInfo {
         match self.into_payload().0 {
             OwnedGetObjectFileInfoPayload::Direct { fi, .. } => ObjectInfo::from_owned_file_info(fi, bucket, object, versioned),
-            OwnedGetObjectFileInfoPayload::Published(entry) => ObjectInfo::from_file_info(&entry.fi, bucket, object, versioned),
+            OwnedGetObjectFileInfoPayload::Published(entry) => {
+                if !versioned
+                    && let Some((cached_object, cached_info)) = entry.cached_object_info.as_deref()
+                    && cached_info.bucket == bucket
+                    && cached_object == object
+                {
+                    return cached_info.clone();
+                }
+                ObjectInfo::from_file_info(&entry.fi, bucket, object, versioned)
+            }
         }
     }
 
@@ -1573,6 +1601,17 @@ fn build_get_object_info(fi: &FileInfo, bucket: &str, object: &str, versioned: b
         conversions.fetch_add(1, Ordering::Relaxed);
     });
     ObjectInfo::from_file_info(fi, bucket, object, versioned)
+}
+
+fn build_get_object_info_from_snapshot(snapshot: &GetObjectFileInfo, bucket: &str, object: &str, versioned: bool) -> ObjectInfo {
+    if let Some(cached) = snapshot.cached_object_info(bucket, object, versioned) {
+        #[cfg(test)]
+        let _ = GET_OBJECT_INFO_CONVERSIONS.try_with(|conversions| {
+            conversions.fetch_add(1, Ordering::Relaxed);
+        });
+        return cached;
+    }
+    build_get_object_info(snapshot.fi(), bucket, object, versioned)
 }
 
 fn take_prepared_get_object_metadata() -> Option<PreparedGetObjectMetadata> {
@@ -1905,6 +1944,7 @@ mod prepared_get_object_metadata_tests {
             fi,
             online_disks: vec![None],
             shuffled_non_inline: None,
+            cached_object_info: None,
             read_quorum: 0,
             verified_inline_body: None,
             distributed_fence_proof: None,
@@ -3292,7 +3332,8 @@ impl SetDisks {
         let snapshot = self
             .get_object_fileinfo_for_object_read(bucket, object, opts, true, false)
             .await?;
-        let object_info = build_get_object_info(snapshot.fi(), bucket, object, opts.versioned || opts.version_suspended);
+        let object_info =
+            build_get_object_info_from_snapshot(&snapshot, bucket, object, opts.versioned || opts.version_suspended);
         Ok(PreparedGetObjectMetadata {
             snapshot,
             object_info: Some(object_info),
@@ -3311,7 +3352,8 @@ impl SetDisks {
         let snapshot = self
             .get_object_fileinfo_for_get_object_reader(bucket, object, opts, true, allow_early_stop)
             .await?;
-        let object_info = build_get_object_info(snapshot.fi(), bucket, object, opts.versioned || opts.version_suspended);
+        let object_info =
+            build_get_object_info_from_snapshot(&snapshot, bucket, object, opts.versioned || opts.version_suspended);
         Ok(PreparedGetObjectMetadata {
             snapshot,
             object_info: Some(object_info),
@@ -5557,6 +5599,8 @@ struct GetObjectMetadataCacheEntry {
     parts_metadata: Vec<FileInfo>,
     online_disks: Vec<Option<DiskStore>>,
     shuffled_non_inline: Option<ShuffledNonInlineMetadata>,
+    // Precomputed for `versioned = false` under the exact `(bucket, object)` key published.
+    cached_object_info: Option<Arc<(String, ObjectInfo)>>,
     read_quorum: usize,
     capability: GetObjectMetadataCacheCapability,
     verified_inline_body: Option<Bytes>,
@@ -5651,7 +5695,7 @@ impl SetDisks {
         version_id: Option<&str>,
         source_bucket_incarnation_id: Option<Uuid>,
     ) -> std::result::Result<MrfDurableAdmissionReceipt, MrfDurableAdmissionError> {
-        if !mrf_delivery_enabled() {
+        if crate::bucket::utils::is_meta_bucketname(bucket) || !mrf_delivery_enabled() {
             return Err(MrfDurableAdmissionError::Disabled);
         }
         let version = version_id
@@ -5718,6 +5762,9 @@ impl SetDisks {
         version_id: Option<&str>,
         source_bucket_incarnation_id: Option<Uuid>,
     ) -> bool {
+        if crate::bucket::utils::is_meta_bucketname(bucket) {
+            return false;
+        }
         Self::await_partial_write_admission(
             self.enqueue_partial_write(bucket, object, version_id, source_bucket_incarnation_id),
             bucket,
@@ -7855,6 +7902,34 @@ fn republishes_data_movement_delete_marker(opts: &ObjectOptions, goi: &ObjectInf
         && opts.version_id.as_deref().and_then(|id| Uuid::parse_str(id).ok()) == Some(goi.version_id.unwrap_or_else(Uuid::nil))
 }
 
+/// Whether an authorized replication DELETE re-delivers the creation of a
+/// delete marker this set already holds.
+///
+/// The source's S3 client re-sends a marker-creation DELETE when its response
+/// is lost after the target committed it. Resolved like a replica marker
+/// purge, the retry removes the marker it just created: the same request
+/// alternately creates and removes it, and the key stays readable here after
+/// it was deleted on the source.
+///
+/// Limited to `replica_delete_marker_create`, the one request shape that is
+/// only ever a creation. A null marker and a marker that is being purged
+/// locally keep their existing handling.
+fn redelivers_replica_delete_marker_create(opts: &ObjectOptions, goi: &ObjectInfo, version_found: bool) -> bool {
+    opts.replica_delete_marker_create
+        && opts.delete_marker
+        && !opts.data_movement
+        && version_found
+        && goi.delete_marker
+        && opts.delete_marker_replication_status() == ReplicationStatusType::Replica
+        && opts.version_purge_status().is_empty()
+        && goi.version_purge_status.is_empty()
+        && opts
+            .version_id
+            .as_deref()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .is_some_and(|id| !id.is_nil() && goi.version_id == Some(id))
+}
+
 /// Whether a plain client delete addressed to an explicit version removed an
 /// existing delete marker, so the response must carry delete-marker semantics
 /// (`x-amz-delete-marker: true` / `DeleteMarker` in `DeleteObjects` entries).
@@ -7880,6 +7955,12 @@ fn explicit_delete_removed_marker(opts: &ObjectOptions, goi: &ObjectInfo, versio
 
 fn resolve_delete_version_state(opts: &ObjectOptions, goi: &ObjectInfo, version_found: bool) -> (bool, bool) {
     if republishes_data_movement_delete_marker(opts, goi, version_found) {
+        return (true, true);
+    }
+    // Republish in place: the marker and its other replication metadata stay,
+    // and a drive that missed a first delivery that reached quorum receives
+    // the marker.
+    if redelivers_replica_delete_marker_create(opts, goi, version_found) {
         return (true, true);
     }
     let mut mark_delete = goi.version_id.is_some() || ((opts.versioned || opts.version_suspended) && opts.version_id.is_none());

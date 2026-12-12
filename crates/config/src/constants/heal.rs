@@ -189,8 +189,7 @@ pub const ENV_HEAL_MRF_ENABLE: &str = "RUSTFS_HEAL_MRF_ENABLE";
 /// Environment variable for the MRF in-memory queue capacity (intent count).
 pub const ENV_HEAL_MRF_QUEUE_SIZE: &str = "RUSTFS_HEAL_MRF_QUEUE_SIZE";
 
-/// Environment variable for the MRF journal byte budget. The journal is
-/// compacted once its on-disk size crosses this bound.
+/// Maximum authoritative snapshot payload size in bytes.
 pub const ENV_HEAL_MRF_JOURNAL_MAX_BYTES: &str = "RUSTFS_HEAL_MRF_JOURNAL_MAX_BYTES";
 
 /// Environment variable for the MRF journal replay batch size (intents per
@@ -207,7 +206,13 @@ pub const DEFAULT_MRF_LIFECYCLE_V2_ENABLE: bool = false;
 /// Default MRF queue capacity (matches MinIO's 100k MRF list ceiling).
 pub const DEFAULT_HEAL_MRF_QUEUE_SIZE: usize = 100_000;
 
-/// Default MRF journal byte budget (8 MiB), mirroring the channel payload cap.
+/// Heap budget for MRF intent and responsibility accounting.
+pub const ENV_HEAL_MRF_QUEUE_MAX_BYTES: &str = "RUSTFS_HEAL_MRF_QUEUE_MAX_BYTES";
+
+/// Default resident budget, including indexes and retained responsibilities.
+pub const DEFAULT_HEAL_MRF_QUEUE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Default authoritative MRF snapshot payload limit (8 MiB).
 pub const DEFAULT_HEAL_MRF_JOURNAL_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Default MRF replay batch size.

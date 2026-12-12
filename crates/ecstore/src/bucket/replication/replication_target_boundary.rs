@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 pub(crate) use crate::bucket::bucket_target_sys::BucketTargetError;
 use crate::bucket::bucket_target_sys::BucketTargetSys;
+use crate::bucket::remote_s3_client::RemoteS3EndpointSpec;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use aws_sdk_s3::types::{ObjectLockLegalHoldStatus, ObjectLockRetentionMode};
 use http::HeaderMap;
@@ -32,6 +33,7 @@ use rustfs_utils::http::{
     is_internal_key, is_minio_header, is_object_encryption_marker, is_replication_stripped_encryption_key, is_rustfs_header,
     ssec_replication_transport_header,
 };
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -40,9 +42,7 @@ pub(crate) use crate::bucket::bucket_target_sys::{
     RemotePutObjectResponse, RemoveObjectOptions, ReplicaCandidates, ReplicaEvidence, ReplicaIdentity, ReplicaLocation,
     ReplicaTagRepairError, S3ClientError, TargetClient, resolve_read_api_version_id,
 };
-#[cfg(test)]
-pub(crate) use crate::bucket::target::BucketTarget;
-pub(crate) use crate::bucket::target::BucketTargets;
+pub(crate) use crate::bucket::target::{BucketTarget, BucketTargets};
 pub use rustfs_replication::SsecPassthroughCapability;
 pub use rustfs_replication::{ObjectLockIntegrity, object_lock_put_integrity};
 pub(crate) use rustfs_replication::{
@@ -54,6 +54,7 @@ use super::replication_config_store::ReplicationConfigStore;
 use super::replication_error_boundary::{Error, Result};
 use super::replication_filemeta_boundary::metadata_keys;
 use super::replication_filemeta_boundary::{ReplicationAction, ReplicationStatusType, ReplicationType};
+use super::replication_resync_boundary::DeleteRetryTarget;
 use super::replication_storage_boundary::ObjectInfo;
 use super::replication_tagging_boundary::ReplicationTagFilter;
 
@@ -163,6 +164,41 @@ pub(crate) fn replication_source_etag_is_comparable(user_defined: &HashMap<Strin
 /// customer-algorithm header and let the crate-owned policy decide.
 pub(crate) fn ssec_passthrough_evidence_present(head: &HeadObjectOutput) -> bool {
     rustfs_replication::ssec_passthrough_evidence_present(head.sse_customer_algorithm.as_deref())
+}
+
+/// Bind the configured destination to the same endpoint representation as its live client.
+pub(crate) fn configured_delete_retry_target(target: &BucketTarget) -> DeleteRetryTarget {
+    DeleteRetryTarget {
+        fingerprint: destination_fingerprint(
+            &RemoteS3EndpointSpec::from(target).endpoint_url(),
+            &target.target_bucket,
+            target.deployment_id.trim(),
+            target.secure,
+        ),
+        adopts_source_version: !target.deployment_id.trim().is_empty(),
+    }
+}
+
+pub(crate) fn delete_retry_target_matches(recorded: &DeleteRetryTarget, target: &TargetClient) -> bool {
+    recorded.fingerprint == replication_destination_fingerprint(target)
+}
+
+pub(crate) fn replication_destination_fingerprint(target: &TargetClient) -> [u8; 32] {
+    *target
+        .capabilities
+        .destination_fingerprint
+        .get_or_init(|| destination_fingerprint(&target.endpoint, &target.bucket, &target.site_peer_deployment_id, target.secure))
+}
+
+fn destination_fingerprint(endpoint: &str, bucket: &str, deployment: &str, secure: bool) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update([u8::from(secure)]);
+    for part in [endpoint, bucket, deployment] {
+        digest.update(part.as_bytes());
+        // Endpoints, S3 names, and deployment IDs cannot contain NUL.
+        digest.update([0]);
+    }
+    digest.finalize().into()
 }
 
 pub(crate) struct ReplicationTargetStore;
@@ -668,6 +704,115 @@ mod tests {
                 "{mutated:?} must not read as the SSE key"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn mrf_retention_rejection_only_blocks_the_original_destination() {
+        use super::super::replication_filemeta_boundary::{MrfOpKind, MrfReplicateEntry};
+        use super::super::replication_pool::admitted_mrf_replicate_object;
+        use super::super::replication_resync_boundary::{decode_mrf_file, encode_mrf_file};
+        use crate::bucket::target::Credentials;
+        use rustfs_utils::http::{
+            AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER, SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX, insert_str,
+        };
+
+        let bucket = format!("retention-journal-{}", Uuid::new_v4());
+        let arn = "arn:minio:replication::test:retention-target";
+        let target = BucketTarget {
+            arn: arn.to_owned(),
+            endpoint: "retention-original.invalid:9000".to_owned(),
+            target_bucket: "original-destination".to_owned(),
+            region: "us-east-1".to_owned(),
+            credentials: Some(Credentials {
+                access_key: "access".to_owned(),
+                secret_key: "secret".to_owned(),
+                session_token: None,
+                expiration: None,
+            }),
+            ..Default::default()
+        };
+        let targets = BucketTargetSys::get();
+        targets
+            .update_all_targets(
+                &bucket,
+                Some(&BucketTargets {
+                    targets: vec![target.clone()],
+                }),
+            )
+            .await;
+        let original_client = targets
+            .get_remote_target_client_by_arn(&bucket, arn)
+            .await
+            .expect("published original client");
+        let fingerprint = replication_destination_fingerprint(&original_client);
+        let deadline = "2001-01-01T00:00:00Z";
+        let mut metadata = HashMap::from([(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.to_owned(), deadline.to_owned())]);
+        insert_str(
+            &mut metadata,
+            &format!("{SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX}{arn}"),
+            format!("{}|{deadline}", rustfs_utils::crypto::hex(fingerprint)),
+        );
+        let object = ObjectInfo {
+            bucket: bucket.clone(),
+            name: "retained-object".to_owned(),
+            version_id: Some(Uuid::new_v4()),
+            user_defined: Arc::new(metadata),
+            replication_status_internal: Some(format!("{arn}=FAILED;")),
+            ..Default::default()
+        };
+        let entries = [MrfOpKind::Object, MrfOpKind::Metadata].map(|op| MrfReplicateEntry {
+            op,
+            bucket: bucket.clone(),
+            object: object.name.clone(),
+            version_id: object.version_id,
+            target_arns: vec![arn.to_owned()],
+            ..Default::default()
+        });
+        let journal = encode_mrf_file(&entries).expect("encode journal entries");
+        let entries = decode_mrf_file(&journal).expect("read the stored journal entries");
+        for entry in &entries {
+            let replay = admitted_mrf_replicate_object(object.clone(), entry, entry.op.replication_type()).await;
+            assert!(replay.admitted_target_arns().is_empty(), "the original destination rejected {entry:?}");
+        }
+
+        let mut rotated = target;
+        rotated.credentials.as_mut().expect("test credentials").secret_key = "rotated".to_owned();
+        let moved_bucket = BucketTarget {
+            target_bucket: "replacement-destination".to_owned(),
+            ..rotated.clone()
+        };
+        let moved_endpoint = BucketTarget {
+            endpoint: "retention-replacement.invalid:9000".to_owned(),
+            ..rotated.clone()
+        };
+        for (description, target, expected) in [
+            ("credential rotation", rotated.clone(), Vec::new()),
+            ("bucket change", moved_bucket, vec![arn.to_owned()]),
+            ("original bucket restored", rotated, Vec::new()),
+            ("endpoint change", moved_endpoint, vec![arn.to_owned()]),
+        ] {
+            let endpoint = format!("http://{}", target.endpoint);
+            let target_bucket = target.target_bucket.clone();
+            targets
+                .update_all_targets(&bucket, Some(&BucketTargets { targets: vec![target] }))
+                .await;
+            let published = targets
+                .get_remote_target_client_by_arn(&bucket, arn)
+                .await
+                .unwrap_or_else(|| panic!("{description}: publish the target under the same ARN"));
+            assert_eq!(published.endpoint, endpoint, "{description}");
+            assert_eq!(published.bucket, target_bucket, "{description}");
+            assert_eq!(
+                published.credentials.as_ref().map(|creds| creds.secret_key.as_str()),
+                Some("rotated"),
+                "{description}"
+            );
+            for entry in &entries {
+                let replay = admitted_mrf_replicate_object(object.clone(), entry, entry.op.replication_type()).await;
+                assert_eq!(replay.admitted_target_arns(), expected, "{description}: {:?}", entry.op);
+            }
+        }
+        targets.update_all_targets(&bucket, None).await;
     }
 
     /// Serialize an object-level checksum record the way

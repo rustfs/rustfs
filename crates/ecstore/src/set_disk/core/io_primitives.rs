@@ -3356,6 +3356,13 @@ pub(in crate::set_disk) struct RenameTailCleanup {
     pub(in crate::set_disk) old_data_dir: Uuid,
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::set_disk) struct RenameTailCleanupSummary {
+    pub(in crate::set_disk) old_current_source_all_successful_checked: bool,
+    pub(in crate::set_disk) all_online_local_succeeded: bool,
+    pub(in crate::set_disk) all_slots_converged: bool,
+}
+
 pub(in crate::set_disk) struct RenameTailOutcome {
     pub(in crate::set_disk) convergence: RenameConvergence,
     pub(in crate::set_disk) cleanup: Vec<RenameTailCleanup>,
@@ -4798,7 +4805,7 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
     Guards: Send + 'static,
     Finalize: FnOnce() -> FinalizeFuture + Send,
     FinalizeFuture: Future<Output = ()> + Send,
-    Cleanup: FnOnce(Guards, (String, String), Vec<RenameTailCleanup>, bool, bool) -> CleanupFuture + Send,
+    Cleanup: FnOnce(Guards, (String, String), Vec<RenameTailCleanup>, RenameTailCleanupSummary) -> CleanupFuture + Send,
     CleanupFuture: Future<Output = ()> + Send,
     Cleanup: 'static,
     CleanupFuture: 'static,
@@ -4883,17 +4890,16 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
             );
             drop(guards);
         } else if rename_tail_cleanup_defer_enabled() {
+            let summary = RenameTailCleanupSummary {
+                old_current_source_all_successful_checked,
+                all_online_local_succeeded,
+                all_slots_converged: !needs_heal,
+            };
             let targets = tail_cleanup.len();
             let job = RenameTailCleanupJob {
                 enqueued_at: Instant::now(),
                 targets,
-                future: Box::pin(cleanup(
-                    guards,
-                    location,
-                    tail_cleanup,
-                    old_current_source_all_successful_checked,
-                    all_online_local_succeeded,
-                )),
+                future: Box::pin(cleanup(guards, location, tail_cleanup, summary)),
             };
             if let Err(job) = rename_tail_cleanup_queue().try_enqueue(job).await {
                 rustfs_io_metrics::record_put_object_stage_duration_from(
@@ -4913,19 +4919,17 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
                 );
             }
         } else {
+            let summary = RenameTailCleanupSummary {
+                old_current_source_all_successful_checked,
+                all_online_local_succeeded,
+                all_slots_converged: !needs_heal,
+            };
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP_SUBMIT,
                 cleanup_submit_started,
             );
             let cleanup_started = rustfs_io_metrics::put_stage_timer();
-            cleanup(
-                guards,
-                location,
-                tail_cleanup,
-                old_current_source_all_successful_checked,
-                all_online_local_succeeded,
-            )
-            .await;
+            cleanup(guards, location, tail_cleanup, summary).await;
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP,
                 cleanup_started,
@@ -5245,6 +5249,7 @@ impl SetDisks {
     ) -> bool {
         !multipart
             && !incarnation_bound
+            && !file_info.deleted
             && scanner_lease.is_none()
             && !rustfs_utils::http::metadata_compat::contains_key_str(
                 &file_info.metadata,
@@ -7208,7 +7213,10 @@ impl SetDisks {
                         err: Some(DiskError::DiskNotFound),
                     };
                 };
-                let (transaction_meta, err) = match disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &transaction_meta_path).await {
+                let (transaction_meta, err) = match disk
+                    .read_all_control_metadata(RUSTFS_META_MULTIPART_BUCKET, &transaction_meta_path)
+                    .await
+                {
                     Ok(meta) => (Some(meta), None),
                     Err(DiskError::FileNotFound) => (None, None),
                     Err(err) => (None, Some(err)),
@@ -7252,7 +7260,10 @@ impl SetDisks {
                     observation.err = Some(DiskError::DiskNotFound);
                     return;
                 };
-                match disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &rollback_path).await {
+                match disk
+                    .read_all_control_metadata(RUSTFS_META_MULTIPART_BUCKET, &rollback_path)
+                    .await
+                {
                     Ok(_) => observation.rollback = true,
                     Err(DiskError::FileNotFound) => {}
                     Err(err) => {
@@ -7260,7 +7271,10 @@ impl SetDisks {
                         return;
                     }
                 }
-                if let Ok(meta) = disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &current_meta_path).await {
+                if let Ok(meta) = disk
+                    .read_all_control_metadata(RUSTFS_META_MULTIPART_BUCKET, &current_meta_path)
+                    .await
+                {
                     observation.current_meta = Some(meta);
                 }
             }
@@ -7329,11 +7343,17 @@ impl SetDisks {
                         } else if current_quorum.as_ref() == Some(&transaction_meta) {
                             PartTransactionAction::Commit
                         } else if let Some(current_quorum) = current_quorum {
-                            match disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &old_meta_path).await {
+                            match disk
+                                .read_all_control_metadata(RUSTFS_META_MULTIPART_BUCKET, &old_meta_path)
+                                .await
+                            {
                                 Ok(old_meta) if old_meta == current_quorum => PartTransactionAction::Rollback,
                                 Ok(_) => PartTransactionAction::Commit,
                                 Err(DiskError::FileNotFound) => {
-                                    match disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &old_meta_absent_path).await {
+                                    match disk
+                                        .read_all_control_metadata(RUSTFS_META_MULTIPART_BUCKET, &old_meta_absent_path)
+                                        .await
+                                    {
                                         Ok(_) => PartTransactionAction::Commit,
                                         Err(_) => return Err(DiskError::FileCorrupt),
                                     }
@@ -7527,20 +7547,14 @@ impl SetDisks {
                     let path = format!("{directory}/{}", integrity.file_name());
                     // Older peers may return Ok from PreparePart without moving
                     // the index. They must not enter the protected write quorum.
-                    let result = async {
-                        let mut reader = disk
-                            .read_file_stream(&dst_bucket, &path, 0, rustfs_filemeta::shard_integrity::INDEX_HEADER_SIZE)
-                            .await?;
-                        let mut header = [0; rustfs_filemeta::shard_integrity::INDEX_HEADER_SIZE];
-                        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut header)
-                            .await
-                            .map_err(DiskError::from)?;
-                        if header != integrity.index_header() {
-                            return Err(DiskError::FileCorrupt);
-                        }
-                        Ok(())
-                    }
-                    .await;
+                    let result = match disk
+                        .read_part_integrity_header(&dst_bucket, &path, rustfs_filemeta::shard_integrity::INDEX_HEADER_SIZE)
+                        .await
+                    {
+                        Ok(header) if header.as_slice() == integrity.index_header().as_slice() => Ok(()),
+                        Ok(_) => Err(DiskError::FileCorrupt),
+                        Err(err) => Err(err),
+                    };
                     return Some(result);
                 }
                 Some(Ok(()))
@@ -7585,16 +7599,7 @@ impl SetDisks {
         let rename_started = rustfs_io_metrics::put_stage_timer();
         let results = join_all(futures).await;
         rustfs_io_metrics::record_put_object_stage_duration_from("rename_part_rename", rename_started);
-        for result in results {
-            match result? {
-                Ok(_) => {
-                    errs.push(None);
-                }
-                Err(e) => {
-                    errs.push(Some(e));
-                }
-            }
-        }
+        collect_rename_part_join_results(results, &mut errs);
 
         if issue3031_diag_enabled() {
             let success_count = errs.iter().filter(|err| err.is_none()).count();
@@ -7641,10 +7646,14 @@ impl SetDisks {
             return Err(err);
         }
 
+        // When every disk in the set completed both prepare_part_transaction and
+        // rename_part, no disk can hold an excluded/unsettled transaction, so
+        // settle directly on all disks (falling back to recover_part_transaction
+        // if any settlement fails).
         let all_prepared_succeeded = errs
             .iter()
             .zip(prepared_disks.iter())
-            .all(|(err, disk)| err.is_none() && disk.as_ref().is_some_and(|d| d.is_local()));
+            .all(|(err, disk)| err.is_none() && disk.is_some());
         let settle_started = rustfs_io_metrics::put_stage_timer();
         let committed = if all_prepared_succeeded {
             let settles = prepared_disks.iter().map(|disk| {
@@ -7659,16 +7668,14 @@ impl SetDisks {
                 }
             });
             let settle_results = join_all(settles).await;
-            if settle_results.iter().filter(|res| res.is_ok()).count() >= write_quorum
-                && settle_results
-                    .iter()
-                    .zip(prepared_disks.iter())
-                    .all(|(res, disk)| disk.is_none() || res.is_ok())
-            {
-                true
-            } else {
-                self.recover_part_transaction(&dst_object, write_quorum).await?
-            }
+            resolve_direct_part_settle(
+                &settle_results,
+                &prepared_disks,
+                write_quorum,
+                || self.recover_part_transaction(&dst_object, write_quorum),
+                || self.has_committed_part_meta_quorum(&dst_object, &meta, write_quorum),
+            )
+            .await?
         } else {
             self.recover_part_transaction(&dst_object, write_quorum).await?
         };
@@ -7695,6 +7702,46 @@ impl SetDisks {
         } else {
             Ok(Self::eval_disks(&prepared_disks, &errs))
         }
+    }
+
+    async fn has_committed_part_meta_quorum(
+        &self,
+        dst_object: &str,
+        expected_meta: &Bytes,
+        write_quorum: usize,
+    ) -> disk::error::Result<bool> {
+        let disks = self.get_disks_internal().await;
+        let current_meta_path = format!("{dst_object}.meta");
+        let reads = disks.iter().map(|disk| {
+            let disk = disk.clone();
+            let current_meta_path = current_meta_path.clone();
+            async move {
+                let Some(disk) = disk else {
+                    return Err(DiskError::DiskNotFound);
+                };
+                disk.read_all_control_metadata(RUSTFS_META_MULTIPART_BUCKET, &current_meta_path)
+                    .await
+            }
+        });
+        let results = join_all(reads).await;
+        let mut errs = Vec::with_capacity(results.len());
+        let mut matching = 0usize;
+        for result in results {
+            match result {
+                Ok(meta) => {
+                    errs.push(None);
+                    if meta == *expected_meta {
+                        matching = matching.saturating_add(1);
+                    }
+                }
+                Err(DiskError::FileNotFound) => errs.push(None),
+                Err(err) => errs.push(Some(err)),
+            }
+        }
+        if let Some(err) = reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, write_quorum) {
+            return Err(err);
+        }
+        Ok(matching >= write_quorum)
     }
 
     pub(in crate::set_disk) fn eval_disks(disks: &[Option<DiskStore>], errs: &[Option<DiskError>]) -> Vec<Option<DiskStore>> {
@@ -9854,7 +9901,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn rename_fanout_plan_batches_only_multi_slot_ordinary_peers() {
-        temp_env::async_with_vars([("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", Some("true"))], async {
+        temp_env::async_with_vars([("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", None::<&str>)], async {
             let mut disks = Vec::new();
             for endpoint in [
                 "http://127.0.0.1:19000/disk1",
@@ -9881,6 +9928,17 @@ mod tests {
             assert_eq!(plan.batch_slot_mask, 0b0111);
             assert_eq!(plan.batch_groups.len(), 1);
             assert_eq!(plan.batch_groups[0].slots, vec![0, 1, 2]);
+
+            let delete_markers = vec![
+                FileInfo {
+                    deleted: true,
+                    ..FileInfo::default()
+                };
+                disks.len()
+            ];
+            let marker_plan = SetDisks::plan_rename_fanout(&disks, &delete_markers, None, "src", "dst", "object");
+            assert_eq!(marker_plan.batch_slot_mask, 0);
+            assert!(marker_plan.batch_groups.is_empty(), "delete markers must use unary rename");
 
             let singleton_peers = [disks[0].clone(), None, None, disks[3].clone()];
             let unary = SetDisks::plan_rename_fanout(&singleton_peers, &file_infos, None, "src", "dst", "object");
@@ -14185,7 +14243,7 @@ mod tests {
             move || async move {
                 *finalize_captured.lock().expect("finalize recorder should not poison") = true;
             },
-            move |(), _, _, _, _| async move {
+            move |(), _, _, _| async move {
                 *cleanup_captured.lock().expect("cleanup recorder should not poison") = true;
             },
             |request| async move {
@@ -18695,6 +18753,148 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn collect_rename_part_join_results_records_panic_without_bypassing_recovery() {
+        let ok_handle = tokio::spawn(async { Ok(()) });
+        let err_handle = tokio::spawn(async { Err(DiskError::Timeout) });
+        let panic_handle = tokio::spawn(async {
+            if true {
+                panic!("injected rename_part task panic");
+            }
+            Ok(())
+        });
+        let results = join_all([ok_handle, err_handle, panic_handle]).await;
+        let mut errs = Vec::with_capacity(results.len());
+        collect_rename_part_join_results(results, &mut errs);
+        assert_eq!(errs.len(), 3);
+        assert!(errs[0].is_none());
+        assert!(matches!(errs[1], Some(DiskError::Timeout)));
+        assert!(
+            errs[2].is_some(),
+            "panicked rename_part task must become a slot error, not abort recovery"
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_read_all_control_metadata_reads_file_and_propagates_not_found() {
+        let (_dirs, disks, _set) = crate::set_disk::hermetic_set_disks_isolated(4).await;
+        let disk = &disks[0];
+        let volume = "txn-control-meta";
+        disk.make_volume(volume).await.expect("create volume");
+        let payload = Bytes::from_static(b"txn-meta-bytes");
+        disk.write_all(volume, "txn/new.meta", payload.clone())
+            .await
+            .expect("write control metadata");
+        let got = disk
+            .read_all_control_metadata(volume, "txn/new.meta")
+            .await
+            .expect("read control metadata");
+        assert_eq!(got, payload);
+        assert!(matches!(
+            disk.read_all_control_metadata(volume, "txn/missing.meta").await,
+            Err(DiskError::FileNotFound)
+        ));
+    }
+    #[tokio::test]
+    async fn direct_part_settle_preserves_commit_when_straggler_fails_or_reply_drops() {
+        let disks = vec![Some(()); 4];
+
+        // Case 1: Quorum (3/4) already settled (deleting new.meta), 1 straggler timed out.
+        // Best-effort recover returns Ok(false) because new.meta is gone on settled peers,
+        // or Err(Timeout) if another peer briefly blips; the commit must stay `true`.
+        let quorum_settled = vec![Ok(()), Ok(()), Ok(()), Err(DiskError::Timeout)];
+        let recover_called = std::sync::atomic::AtomicBool::new(false);
+        let committed = resolve_direct_part_settle(
+            &quorum_settled,
+            &disks,
+            3,
+            || {
+                recover_called.store(true, std::sync::atomic::Ordering::Release);
+                async { Ok(false) }
+            },
+            || async { unreachable!("quorum settle must not need fallback meta probe") },
+        )
+        .await
+        .expect("quorum-settled commit must succeed");
+        assert!(committed);
+        assert!(recover_called.load(std::sync::atomic::Ordering::Acquire));
+
+        let committed_on_recover_err = resolve_direct_part_settle(
+            &quorum_settled,
+            &disks,
+            3,
+            || async { Err(DiskError::ErasureWriteQuorum) },
+            || async { unreachable!("quorum settle must not fail when best-effort recover errs") },
+        )
+        .await
+        .expect("quorum-settled commit must ignore best-effort tidy error");
+        assert!(committed_on_recover_err);
+
+        // Case 2: Only 2/4 replies arrived, 2 replies dropped after peers already deleted new.meta,
+        // so recover returns Ok(false) while current_meta == meta holds on write_quorum disks.
+        let reply_dropped = vec![Ok(()), Ok(()), Err(DiskError::Timeout), Err(DiskError::Timeout)];
+        let committed = resolve_direct_part_settle(&reply_dropped, &disks, 3, || async { Ok(false) }, || async { Ok(true) })
+            .await
+            .expect("reply-dropped commit verified by meta quorum must succeed");
+        assert!(committed);
+
+        // Case 3: Sub-quorum settle and meta quorum does NOT match -> not committed.
+        let uncommitted = resolve_direct_part_settle(&reply_dropped, &disks, 3, || async { Ok(false) }, || async { Ok(false) })
+            .await
+            .expect("uncommitted check returns Ok(false)");
+        assert!(!uncommitted);
+    }
+}
+
+async fn resolve_direct_part_settle<T, RecoverF, RecoverFut, VerifyF, VerifyFut>(
+    settle_results: &[disk::error::Result<()>],
+    prepared_disks: &[Option<T>],
+    write_quorum: usize,
+    recover: RecoverF,
+    verify_meta_quorum: VerifyF,
+) -> disk::error::Result<bool>
+where
+    RecoverF: FnOnce() -> RecoverFut,
+    RecoverFut: std::future::Future<Output = disk::error::Result<bool>>,
+    VerifyF: FnOnce() -> VerifyFut,
+    VerifyFut: std::future::Future<Output = disk::error::Result<bool>>,
+{
+    let settle_ok_count = settle_results.iter().filter(|res| res.is_ok()).count();
+    let all_settled = settle_results
+        .iter()
+        .zip(prepared_disks.iter())
+        .all(|(res, disk)| disk.is_none() || res.is_ok());
+    if settle_ok_count >= write_quorum {
+        if !all_settled {
+            // A write quorum has already durably published and settled this part
+            // (deleting `new.meta` on settled peers). Run recovery best-effort to
+            // tidy any straggler still holding `new.meta`, without failing the
+            // already-committed write if settled peers make Step 1A return Ok(false).
+            let _ = recover().await;
+        }
+        return Ok(true);
+    }
+    if recover().await? {
+        return Ok(true);
+    }
+    // Every disk already published `part.N.meta == meta` during `rename_part` and
+    // rollback was never invoked. `recover()` returning `Ok(false)` can happen if
+    // reply-dropped peers also deleted `new.meta`; verify committed meta quorum.
+    verify_meta_quorum().await
+}
+
+fn collect_rename_part_join_results(
+    results: Vec<std::result::Result<disk::error::Result<()>, tokio::task::JoinError>>,
+    errs: &mut Vec<Option<DiskError>>,
+) {
+    for result in results {
+        match result {
+            Ok(Ok(())) => errs.push(None),
+            Ok(Err(e)) => errs.push(Some(e)),
+            Err(join_err) => errs.push(Some(DiskError::from(join_err))),
         }
     }
 }

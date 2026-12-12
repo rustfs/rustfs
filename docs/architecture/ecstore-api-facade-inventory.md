@@ -38,6 +38,7 @@ External `rustfs_ecstore::api` imports stay in these local boundary files:
 | `crates/notify/src/storage_api.rs` | Config, runtime, storage; no broad `config` or `global` module imports. |
 | `crates/protocols/src/swift/storage_api.rs` | Bucket metadata, bucket metadata system, error, runtime, storage. |
 | `crates/s3select-api/src/storage_api.rs` | Error, runtime, set disk, storage. |
+| `crates/table-catalog/src/storage_api.rs` | Bucket metadata, bucket metadata system, bucket utils, disk, error, object write guards, set disk, storage. |
 | `crates/e2e_test/src/storage_api.rs` | E2E harness bridge for bucket targets, disk walking, and RPC helpers; no grouped RPC passthroughs. |
 | `crates/ecstore/tests/storage_api.rs`, `crates/heal/tests/storage_api.rs`, `crates/scanner/tests/storage_api/mod.rs`, `fuzz/fuzz_targets/*_storage_api.rs` | Test and fuzz bridges: direct aliases or local wrappers; fuzz harnesses wrap bucket utility entrypoints instead of grouped passthroughs. |
 | `crates/test-utils/src/ecstore_test_compat.rs`, `crates/iam/tests/ecstore_test_compat/mod.rs`, `crates/protocols/tests/ecstore_test_compat/mod.rs` | Test-only compatibility harnesses that import the facade directly for fixture setup. |
@@ -71,7 +72,4 @@ Lifecycle, replication, and `SetDisks` split blockers, extracted contracts, and 
 
 ### On-Demand Migration
 
-`rustfs/src/on_demand_migration/storage_api.rs` owns the service's storage facade
-imports: opaque bucket configuration, shared remote S3 client construction,
-namespace locking, object options and metadata-object persistence. ODM types
-are owned by the application and are no longer exported through ECStore.
+`rustfs/src/on_demand_migration.rs` implements the storage and outbound-client ports of `crates/on-demand-migration` over `rustfs/src/storage/storage_api.rs` (`crate::storage_api::on_demand_migration`): opaque bucket configuration, shared remote S3 client construction, namespace locking, object options and metadata-object persistence. ODM types live in `crates/on-demand-migration`, which does not depend on ECStore.

@@ -61,8 +61,8 @@ use crate::{
             recover_test_tier_delete_journal_pass_with_budget, recover_tier_delete_dispatch_manifests,
             recover_tier_delete_journal_entries, test_tier_delete_dispatch_manifest_checkpoint,
             test_tier_delete_dispatch_manifest_state, tier_delete_dispatch_manifest_operation_lock_held_for_test,
-            tier_delete_dispatch_manifest_recovery_count_for_test, tier_delete_dispatch_manifest_recovery_inflight_for_test,
-            tier_delete_journal_object_name,
+            tier_delete_dispatch_manifest_pending_count_for_test, tier_delete_dispatch_manifest_recovery_count_for_test,
+            tier_delete_dispatch_manifest_recovery_inflight_for_test, tier_delete_journal_object_name,
         },
         tier_free_version_recovery::recover_tier_free_versions,
         tier_sweeper::{Jentry, TierDeleteJournalState, TierDeleteSourceIdentity, transitioned_delete_journal_entry_for_source},
@@ -6390,15 +6390,23 @@ async fn audited_replica_multi_pool_repairs_preserve_exact_version() {
 
 #[tokio::test]
 #[serial_test::serial(storage_class_env)]
-async fn multipart_listing_skips_active_rebalance_source_pool() {
+async fn multipart_listing_keeps_user_uploads_visible_during_rebalance() {
     let temp_dir = tempfile::tempdir().expect("create multipart writer-fencing store dir");
     let (_ctx, store, shutdown) =
         without_storage_class_env(build_isolated_test_store(temp_dir.path(), "writer-fencing-multipart", &[4, 4])).await;
     crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
 
     let bucket = format!("writer-fencing-multipart-{}", uuid::Uuid::new_v4());
+    let object = "shared-key.bin";
+    let created = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("fixed bucket creation time");
     store
-        .make_bucket(&bucket, &MakeBucketOptions::default())
+        .make_bucket(
+            &bucket,
+            &MakeBucketOptions {
+                created_at: Some(created),
+                ..Default::default()
+            },
+        )
         .await
         .expect("create multipart writer fencing bucket");
 
@@ -6413,35 +6421,259 @@ async fn multipart_listing_skips_active_rebalance_source_pool() {
     };
     upload_opts.add_bucket_lifecycle_lock_guard(&lifecycle_guard);
     let source_upload = store.pools[0]
-        .new_multipart_upload(&bucket, "source-only.bin", &upload_opts)
+        .new_multipart_upload(
+            &bucket,
+            object,
+            &ObjectOptions {
+                mod_time: Some(created + time::Duration::seconds(1)),
+                ..Default::default()
+            },
+        )
         .await
-        .expect("create source upload");
+        .expect("stage a legacy upload from the current bucket lifetime");
+    store.pools[0]
+        .new_multipart_upload(
+            &bucket,
+            object,
+            &ObjectOptions {
+                mod_time: Some(created - time::Duration::seconds(1)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("stage a legacy upload from a previous bucket lifetime");
     let target_upload = store.pools[1]
-        .new_multipart_upload(&bucket, "target-visible.bin", &upload_opts)
+        .new_multipart_upload(&bucket, object, &upload_opts)
         .await
         .expect("create target upload");
+    upload_opts.data_movement = true;
+    insert_str(
+        &mut upload_opts.user_defined,
+        rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD,
+        "internal copy".to_string(),
+    );
+    store.pools[1]
+        .new_multipart_upload(&bucket, object, &upload_opts)
+        .await
+        .expect("stage an internal copy in the Rebalance destination");
+    drop(lifecycle_guard);
 
     *store.rebalance_meta.write().await = Some(active_rebalance_meta_for_pool(store.pools.len(), 0));
     assert!(store.is_pool_rebalancing(0).await, "pool 0 must be marked as an active rebalance source");
 
-    let listed = store
-        .list_multipart_uploads(&bucket, "", None, None, None, 100)
+    let first = store
+        .list_multipart_uploads(&bucket, "", None, None, None, 1)
         .await
-        .expect("list multipart uploads");
-    let listed_uploads: Vec<(&str, &str)> = listed
+        .expect("first page of multipart uploads");
+    assert!(first.is_truncated);
+    assert_eq!(first.next_key_marker.as_deref(), Some(object));
+    let second = store
+        .list_multipart_uploads(&bucket, "", first.next_key_marker, first.next_upload_id_marker, None, 1)
+        .await
+        .expect("second page of multipart uploads");
+    assert!(!second.is_truncated);
+    let mut listed_uploads: Vec<&str> = first
         .uploads
         .iter()
-        .map(|upload| (upload.object.as_str(), upload.upload_id.as_str()))
+        .chain(&second.uploads)
+        .map(|upload| upload.upload_id.as_str())
         .collect();
+    listed_uploads.sort_unstable();
+    let mut expected = [source_upload.upload_id.as_str(), target_upload.upload_id.as_str()];
+    expected.sort_unstable();
+    assert_eq!(listed_uploads, expected, "list only current user uploads across both pools");
 
+    shutdown.cancel();
+}
+
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
+async fn existing_multipart_uploads_remain_readable_and_fenced_during_rebalance() {
+    use crate::storage_api_contracts::multipart::{CompletePart, MultipartAbortAuthorization, MultipartOwner, PartInfo};
+
+    struct RejectAbort;
+
+    impl MultipartAbortAuthorization for RejectAbort {
+        type Error = StorageError;
+
+        fn authorize(&self, owner: Option<&MultipartOwner>) -> Result<()> {
+            let owner = owner.expect("Abort authorization must observe the upload's actual owner");
+            Err(StorageError::InvalidUploadID(owner.bucket.clone(), owner.object.clone(), String::new()))
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("create multipart rebalance test disks");
+    let (ctx, store, shutdown) =
+        without_storage_class_env(build_isolated_test_store(temp.path(), "multipart-rebalance-existing", &[4, 4])).await;
+    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let bucket = "multipart-rebalance-existing";
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("make multipart test bucket");
+    crate::bucket::metadata_sys::update_in(
+        &ctx,
+        bucket,
+        crate::bucket::metadata::BUCKET_VERSIONING_CONFIG,
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+    )
+    .await
+    .expect("enable versioning");
+
+    let opts = ObjectOptions {
+        versioned: true,
+        ..Default::default()
+    };
+    let payload = b"multipart content staged in the rebalancing pool";
+    let mut staged = HashMap::new();
+    for key in ["aborting", "completing", "replaying"] {
+        let upload = store.pools[0]
+            .new_multipart_upload(bucket, key, &opts)
+            .await
+            .expect("create a source upload without an incarnation stamp");
+        let mut reader = PutObjReader::from_vec(payload.to_vec());
+        let part = store.pools[0]
+            .put_object_part(bucket, key, &upload.upload_id, 1, &mut reader, &opts)
+            .await
+            .expect("stage the original part");
+        staged.insert(key, (upload.upload_id, part));
+    }
+
+    let (replay_id, replay_part) = &staged["replaying"];
+    let complete_part = |part: &PartInfo| CompletePart {
+        part_num: part.part_num,
+        etag: part.etag.clone(),
+        ..Default::default()
+    };
+    let completed = Box::pin(store.clone().complete_multipart_upload(
+        bucket,
+        "replaying",
+        replay_id,
+        vec![complete_part(replay_part)],
+        &opts,
+    ))
+    .await
+    .expect("commit the replay fixture before Rebalance");
+    let replay_version = completed.version_id.expect("completion published a version");
+
+    *store.rebalance_meta.write().await = Some(active_rebalance_meta_for_pool(store.pools.len(), 0));
+    let (complete_id, original_part) = &staged["completing"];
+    let (abort_id, _) = &staged["aborting"];
+    let read = |key, id| store.list_object_parts(bucket, key, id, None, 100, &opts);
+    let parts = read("completing", complete_id)
+        .await
+        .expect("read parts on the active source");
+    assert_eq!(parts.parts.len(), 1);
+    assert_eq!(parts.parts[0].part_num, 1);
+    assert_eq!(parts.parts[0].size, original_part.size);
+    assert_eq!(parts.parts[0].etag, original_part.etag);
+    let (_, owner) = store
+        .lookup_multipart_part_binding(bucket, "completing", complete_id, &opts)
+        .await
+        .expect("observe authorized part binding on the active source");
+    assert!(owner.is_some());
     assert!(
-        !listed_uploads.contains(&("source-only.bin", source_upload.upload_id.as_str())),
-        "active source pool upload must be hidden from multipart listing"
+        store
+            .lookup_multipart_completion_binding(bucket, "completing", complete_id, &opts)
+            .await
+            .expect("observe completion binding on the active source")
+            .is_some()
     );
-    assert!(
-        listed_uploads.contains(&("target-visible.bin", target_upload.upload_id.as_str())),
-        "non-rebalancing pool upload must remain visible"
-    );
+
+    let mut replacement = PutObjReader::from_vec(b"replacement part must be rejected".to_vec());
+    assert!(matches!(
+        store
+            .put_object_part(bucket, "completing", complete_id, 1, &mut replacement, &opts)
+            .await,
+        Err(StorageError::SlowDown)
+    ));
+    assert!(matches!(
+        Box::pin(store.clone().complete_multipart_upload(
+            bucket,
+            "completing",
+            complete_id,
+            vec![complete_part(original_part)],
+            &opts
+        ))
+        .await,
+        Err(StorageError::SlowDown)
+    ));
+    assert!(matches!(
+        store.abort_multipart_upload(bucket, "aborting", abort_id, &opts).await,
+        Err(StorageError::SlowDown)
+    ));
+    let denied = ObjectOptions {
+        multipart_abort_authorization: Some(Arc::new(RejectAbort)),
+        ..opts.clone()
+    };
+    assert!(matches!(
+        store.abort_multipart_upload(bucket, "aborting", abort_id, &denied).await,
+        Err(StorageError::InvalidUploadID(..))
+    ));
+    let parts = read("completing", complete_id)
+        .await
+        .expect("rejected mutations leave the original part");
+    assert_eq!(parts.parts.len(), 1);
+    assert_eq!(parts.parts[0].etag, original_part.etag);
+    let abort_parts = read("aborting", abort_id)
+        .await
+        .expect("rejected Abort leaves the upload intact");
+    assert_eq!(abort_parts.parts.len(), 1);
+    assert_eq!(abort_parts.parts[0].etag, staged["aborting"].1.etag);
+
+    let replayed = Box::pin(store.clone().complete_multipart_upload(
+        bucket,
+        "replaying",
+        replay_id,
+        vec![complete_part(replay_part)],
+        &opts,
+    ))
+    .await
+    .expect("replay a completion that already committed on the Rebalance source");
+    assert!(replayed.multipart_completion_replayed);
+    assert_eq!(replayed.version_id, Some(replay_version));
+    let replay_versions = store
+        .clone()
+        .inner_list_object_versions(bucket, "replaying", None, None, None, 100)
+        .await
+        .expect("list versions after completion replay");
+    assert_eq!(replay_versions.objects.len(), 1);
+
+    let target_upload = store
+        .new_multipart_upload(bucket, "aborting", &opts)
+        .await
+        .expect("new upload can use the other pool");
+    store.pools[1]
+        .get_multipart_info(bucket, "aborting", &target_upload.upload_id, &opts)
+        .await
+        .expect("new upload must use a pool that is not rebalancing");
+    store
+        .abort_multipart_upload(bucket, "aborting", &target_upload.upload_id, &opts)
+        .await
+        .expect("Abort remains available for uploads in the writable pool");
+
+    *store.rebalance_meta.write().await = None;
+    Box::pin(store.clone().complete_multipart_upload(
+        bucket,
+        "completing",
+        complete_id,
+        vec![complete_part(original_part)],
+        &opts,
+    ))
+    .await
+    .expect("complete the same upload after Rebalance ends");
+    let mut reader = store
+        .get_object_reader(bucket, "completing", None, HeaderMap::new(), &opts)
+        .await
+        .expect("read the completed object");
+    let mut body = Vec::new();
+    reader.stream.read_to_end(&mut body).await.expect("read the entire object");
+    assert_eq!(body, payload);
+    store
+        .abort_multipart_upload(bucket, "aborting", abort_id, &opts)
+        .await
+        .expect("abort the same upload after Rebalance ends");
+    assert!(matches!(read("aborting", abort_id).await, Err(StorageError::InvalidUploadID(..))));
 
     shutdown.cancel();
 }
@@ -14533,6 +14765,171 @@ async fn aborted_dispatch_retry_defers_residual_scan_to_recovery() {
 #[cfg(feature = "test-util")]
 #[tokio::test]
 #[serial_test::serial(storage_class_env)]
+async fn aborted_dispatch_follower_retry_drains_when_manifest_worker_slot_is_released() {
+    const WORKER_LIMIT: usize = 4;
+
+    let temp_dir = tempfile::tempdir().expect("create follower aborted retry store dir");
+    let mut follower_ctx = crate::runtime::instance::InstanceContext::new();
+    follower_ctx.suppress_tier_delete_journal_recovery_for_test();
+    let (ctx, store, shutdown) = without_storage_class_env(build_isolated_test_store_with_layout(
+        temp_dir.path(),
+        "follower-aborted-dispatch-retry",
+        &[(1, 4)],
+        CancellationToken::new(),
+        Some(Arc::new(follower_ctx)),
+    ))
+    .await;
+    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let tier_name = "FOLLOWER-ABORTED-DISPATCH-RETRY";
+    let backend = register_mock_tier(&ctx.tier_config_mgr(), tier_name).await;
+    let identity = TierConfigMgr::acquire_operation_lease(&ctx.tier_config_mgr(), tier_name)
+        .await
+        .expect("follower retry tier lease should resolve")
+        .backend_identity();
+
+    // An idle elected node has a different notification cell. This follower
+    // must make progress without a cluster sweep consuming its local wake.
+    let idle_leader_ctx = crate::runtime::instance::InstanceContext::new();
+    let leader_wakeup = idle_leader_ctx.wait_for_tier_delete_journal_recovery();
+    tokio::pin!(leader_wakeup);
+    assert!(futures::poll!(leader_wakeup.as_mut()).is_pending());
+
+    let mut busy_manifests = Vec::with_capacity(WORKER_LIMIT);
+    for index in 0..WORKER_LIMIT {
+        let bucket = format!("follower-busy-dispatch-{index}");
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("busy follower bucket should be created");
+        let incarnation = store
+            .bucket_incarnation_id(&bucket)
+            .await
+            .expect("busy follower bucket incarnation should resolve");
+        let (manifest_name, _) =
+            install_aborting_dispatch_fixture(store.clone(), &bucket, incarnation, "busy/", tier_name, identity, 1).await;
+        busy_manifests.push(manifest_name);
+    }
+
+    let bucket = "follower-pending-aborted-dispatch";
+    let prefix = "pending/";
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("pending follower bucket should be created");
+    let incarnation = store
+        .bucket_incarnation_id(bucket)
+        .await
+        .expect("pending follower bucket incarnation should resolve");
+    let entry = synthetic_v6_dispatch_entry(bucket, "pending/one.bin", tier_name, identity, &uuid::Uuid::new_v4().to_string());
+    let (pending_manifest, entries) = install_test_tier_delete_dispatch_fixture(
+        store.clone(),
+        bucket,
+        incarnation,
+        prefix,
+        vec![(entry, Some(TierDeleteJournalState::Prepared))],
+        TierDeleteDispatchManifestState::Aborted,
+    )
+    .await
+    .expect("pending Aborted follower fixture should persist");
+
+    let delete_hook = TierDeleteDispatchRollbackTestHook::install_pause_all_deletes();
+    let admitted = futures::stream::iter(busy_manifests.into_iter().map(|manifest_name| {
+        let store = store.clone();
+        async move {
+            recover_test_tier_delete_dispatch_manifest_with_page_budget(store, &manifest_name, Duration::from_millis(10)).await
+        }
+    }))
+    .buffer_unordered(WORKER_LIMIT)
+    .collect::<Vec<_>>()
+    .await;
+    tokio::time::timeout(Duration::from_secs(30), delete_hook.wait_until_delete_pause_count(WORKER_LIMIT))
+        .await
+        .expect("four real manifest workers must occupy the follower slots");
+    assert_eq!(admitted.len(), WORKER_LIMIT, "all four real manifest admissions must execute");
+    assert!(admitted.into_iter().all(|detached| detached));
+    assert_eq!(tier_delete_dispatch_manifest_recovery_count_for_test(&store), WORKER_LIMIT);
+    assert_eq!(delete_hook.max_in_flight(), WORKER_LIMIT);
+
+    let lifecycle_guard = store
+        .acquire_bucket_lifecycle_write_lock(bucket)
+        .await
+        .expect("pending follower retry should acquire its bucket fence");
+    let mut fence_opts = ObjectOptions::default();
+    fence_opts.add_bucket_lifecycle_lock_guard(&lifecycle_guard);
+    let bucket_fence = fence_opts
+        .bucket_lifecycle_lock_fence
+        .clone()
+        .expect("capture pending follower bucket fence");
+    let fleet_proof = acquire_tier_delete_journal_fleet_proof().expect("pending follower retry should have a fleet proof");
+    let read_hook = TierDeleteDispatchMemberReadTestHook::install_pause(TierDeleteDispatchMemberReadTestStage::Validation);
+    let error =
+        match prepare_tier_delete_dispatch(store.clone(), bucket, incarnation, prefix, entries, fleet_proof, &bucket_fence).await
+        {
+            Ok(_) => panic!("an Aborted follower retry must defer residual cleanup"),
+            Err(err) => err,
+        };
+    assert!(
+        error.to_string().contains("bounded recovery cleanup"),
+        "unexpected follower retry error: {error}"
+    );
+    assert_eq!(
+        read_hook.entry_count(),
+        0,
+        "the request must not scan journals under its bucket write fence"
+    );
+    assert_eq!(backend.remove_count().await, 0, "the request must not call the remote tier");
+    assert_eq!(tier_delete_dispatch_manifest_recovery_count_for_test(&store), WORKER_LIMIT);
+    let pending_before_release = tier_delete_dispatch_manifest_pending_count_for_test(&store);
+    assert!(!tier_delete_dispatch_manifest_recovery_inflight_for_test(&store, &pending_manifest));
+    assert!(
+        futures::poll!(leader_wakeup.as_mut()).is_pending(),
+        "a follower wake must not signal another context"
+    );
+    let follower_wakeup = ctx.wait_for_tier_delete_journal_recovery();
+    tokio::pin!(follower_wakeup);
+    assert!(
+        futures::poll!(follower_wakeup.as_mut()).is_ready(),
+        "the production request must issue its local wake"
+    );
+    drop(read_hook);
+    drop(lifecycle_guard);
+
+    // The queued name must be handed a released worker slot. Do not manually
+    // recover it or run a periodic scan, whose idle tick can be 300 seconds.
+    delete_hook.release_all_deletes();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let active = tier_delete_dispatch_manifest_recovery_count_for_test(&store);
+            assert!(active <= WORKER_LIMIT, "slot handoff must retain the physical-worker bound");
+            let pending_gone = matches!(com::read_config(store.clone(), &pending_manifest).await, Err(Error::ConfigNotFound));
+            if pending_gone && active == 0 && tier_delete_dispatch_manifest_pending_count_for_test(&store) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the follower's queued Aborted manifest must converge without a periodic sweep");
+    assert_eq!(pending_before_release, 1, "the saturated producer must retain one targeted retry");
+    assert!(
+        delete_hook.max_in_flight() <= WORKER_LIMIT,
+        "native delete concurrency must remain bounded"
+    );
+    assert_eq!(
+        delete_hook.delete_entry_count(),
+        WORKER_LIMIT + 1,
+        "all five exact journal deletions must run"
+    );
+    assert_eq!(tier_delete_journal_count(store.clone()).await, 0);
+    assert_eq!(tier_delete_dispatch_manifest_count(store).await, 0);
+    assert_eq!(backend.remove_count().await, 0, "aborted recovery must never delete a remote object");
+    assert!(futures::poll!(leader_wakeup.as_mut()).is_pending());
+    shutdown.cancel();
+}
+
+#[cfg(feature = "test-util")]
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
 async fn dispatch_manifest_page_timeout_detaches_one_deduplicated_worker_until_convergence() {
     let temp_dir = tempfile::tempdir().expect("create detached rollback store dir");
     // The test's own passes must be the only ones to process the seeded manifest:
@@ -21323,7 +21720,9 @@ async fn bulk_delete_releases_completed_keys_while_an_unrelated_disk_transaction
     let held_path = disk.join("z-held");
     let done_meta = disk.join("a-done/xl.meta");
     assert!(done_meta.is_file() && held_path.join("xl.meta").is_file());
-    let held = crate::disk::os::acquire_metadata_mutation_lease(&held_path, None).await;
+    let held = crate::disk::os::acquire_metadata_mutation_lease(&held_path, None)
+        .await
+        .expect("metadata lease");
     let keys: Vec<_> = std::iter::once("a-done".to_owned())
         .chain((0..32).map(|i| format!("middle-{i:02}")))
         .chain(std::iter::once("z-held".to_owned()))
@@ -26527,7 +26926,7 @@ async fn dispatched_tier_delete_recovery_requires_namespace_locking() {
 #[cfg(feature = "test-util")]
 #[tokio::test]
 #[serial_test::serial(storage_class_env)]
-async fn lifecycle_delete_all_requires_namespace_locking_before_mutation() {
+async fn lifecycle_expiry_requires_namespace_locking_before_mutation() {
     temp_env::async_with_vars([("RUSTFS_LOCK_ENABLED", Some("false"))], async {
         let temp_dir = tempfile::tempdir().expect("create lock-disabled delete-all store dir");
         let (ctx, store, _shutdown) =
@@ -26566,6 +26965,20 @@ async fn lifecycle_delete_all_requires_namespace_locking_before_mutation() {
             ..Default::default()
         };
         delete_opts.ensure_lifecycle_delete_all_journal();
+
+        let expiry_opts = ObjectOptions {
+            hourly_expiry_target: Some(Arc::new(crate::object_api::HourlyExpiryTarget::from(&original))),
+            ..Default::default()
+        };
+        let expiry_error = store
+            .delete_object_with_tier_delete_journal(bucket, object, expiry_opts)
+            .await
+            .expect_err("current-version expiry must reject disabled namespace locking");
+        assert!(
+            expiry_error
+                .to_string()
+                .contains("current-version lifecycle expiry requires namespace locking")
+        );
 
         let err = store
             .delete_object_with_tier_delete_journal(bucket, object, delete_opts)
@@ -30619,4 +31032,79 @@ async fn transition_response_loss_persists_unknown_outcome_for_provider_recovery
         .await
         .expect("recovery must preserve the local source object");
     assert_eq!(source_after.size, i64::try_from(payload.len()).expect("payload length should fit i64"));
+}
+
+/// Every listed object of `bucket`, paging `max_keys` at a time.
+async fn list_all_objects(store: &Arc<crate::store::ECStore>, bucket: &str, max_keys: i32) -> Vec<ObjectInfo> {
+    let mut objects = Vec::new();
+    let mut token = None;
+    loop {
+        let page = Box::pin(
+            store
+                .clone()
+                .inner_list_objects_v2(bucket, "", token, None, max_keys, false, None, false),
+        )
+        .await
+        .expect("list page");
+        objects.extend(page.objects);
+        if !page.is_truncated {
+            return objects;
+        }
+        token = page.next_continuation_token;
+    }
+}
+
+#[tokio::test]
+async fn erasure_listing_shows_an_overwrite_with_its_new_etag_size_and_time_on_the_next_page() {
+    let (_dirs, store) = crate::bucket::metadata_sys::test_support::isolated_store_over_temp_disks().await;
+    store.background_cancel_token().expect("background token").cancel();
+    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let bucket = "erasure-overwrite-listing";
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create bucket");
+    let put = |key: String, size: usize| {
+        let store = store.clone();
+        async move {
+            store
+                .put_object(
+                    bucket,
+                    &key,
+                    &mut PutObjReader::from_vec(vec![b'a'; size]),
+                    &ObjectOptions {
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("put object")
+        }
+    };
+    for i in 0..30 {
+        put(format!("k-{i:02}"), 100).await;
+    }
+    // Quiet past the racy window, so the next listing caches every object on every drive.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let summary = |objects: &[ObjectInfo]| -> Vec<(String, Option<String>, i64, Option<OffsetDateTime>)> {
+        objects
+            .iter()
+            .map(|info| (info.name.clone(), info.etag.clone(), info.size, info.mod_time))
+            .collect()
+    };
+    let first = list_all_objects(&store, bucket, 1000).await;
+    assert_eq!(first.len(), 30);
+    assert_eq!(summary(&list_all_objects(&store, bucket, 1000).await), summary(&first));
+    assert_eq!(summary(&list_all_objects(&store, bucket, 7).await), summary(&first), "pages of 7");
+
+    // An acknowledged overwrite shows in the very next listing, on every page size.
+    let overwritten = put("k-07".to_string(), 300).await;
+    for max_keys in [1000, 7] {
+        let listed = list_all_objects(&store, bucket, max_keys).await;
+        let k07 = listed.iter().find(|info| info.name == "k-07").expect("k-07 listed");
+        assert_eq!(k07.etag, overwritten.etag, "new ETag with max_keys {max_keys}");
+        assert_eq!(k07.size, 300, "new size with max_keys {max_keys}");
+        assert_eq!(k07.mod_time, overwritten.mod_time, "new LastModified with max_keys {max_keys}");
+        assert_eq!(listed.len(), 30);
+    }
 }

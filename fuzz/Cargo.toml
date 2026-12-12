@@ -18,10 +18,12 @@ default = ["core", "s3-select"]
 core = [
     "dep:rustfs-ecstore",
     "dep:rustfs-filemeta",
+    "dep:rustfs-heal",
     "dep:rustfs-kms",
     "dep:rustfs-lifecycle",
     "dep:rustfs-notify",
     "dep:rustfs-policy",
+    "rustfs-replication",
     "dep:rustfs-rio",
     "dep:rustfs-security-governance",
     "dep:rustfs-signer",
@@ -44,12 +46,14 @@ quick-xml = { version = "0.42.0", features = ["serialize", "serde-types", "encod
 rustfs-common = { path = "../crates/common" }
 rustfs-concurrency = { path = "../crates/concurrency" }
 rustfs-ecstore = { path = "../crates/ecstore", features = ["fuzzing"], optional = true }
+rustfs-heal = { path = "../crates/heal", features = ["test-util"], optional = true }
 rustfs-heal-contracts = { path = "../crates/heal-contracts" }
 rustfs-filemeta = { path = "../crates/filemeta", optional = true }
 rustfs-kms = { path = "../crates/kms", default-features = false, features = ["fuzzing"], optional = true }
 rustfs-lifecycle = { path = "../crates/lifecycle", optional = true }
 rustfs-notify = { path = "../crates/notify", optional = true }
 rustfs-policy = { path = "../crates/policy", optional = true }
+rustfs-replication = { path = "../crates/replication", optional = true }
 rustfs-rio = { path = "../crates/rio", optional = true }
 rustfs-s3select-api = { path = "../crates/s3select-api", default-features = false, optional = true }
 rustfs-s3select-query = { path = "../crates/s3select-query", default-features = false, optional = true }
@@ -204,6 +208,14 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_delete_log_record"
+path = "fuzz_targets/fuzz_delete_log_record.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_filemeta_decode"
 path = "fuzz_targets/fuzz_filemeta_decode.rs"
 required-features = ["core"]
@@ -254,6 +266,14 @@ bench = false
 [[bin]]
 name = "fuzz_compression_stream"
 path = "fuzz_targets/fuzz_compression_stream.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_delete_legacy_ambiguous"
+path = "fuzz_targets/fuzz_delete_legacy_ambiguous.rs"
 required-features = ["core"]
 test = false
 doc = false
@@ -336,6 +356,22 @@ bench = false
 name = "fuzz_extract_quota"
 path = "fuzz_targets/fuzz_extract_quota.rs"
 required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "replication_expired_retention"
+path = "fuzz_targets/replication_expired_retention.rs"
+required-features = ["rustfs-replication"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bucket_resync_status"
+path = "fuzz_targets/bucket_resync_status.rs"
+required-features = ["rustfs-replication"]
 test = false
 doc = false
 bench = false

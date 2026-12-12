@@ -167,7 +167,7 @@ async fn assert_unreadable_lifecycle_is_retained(corrupt: fn(&mut Value)) {
     let storage: Arc<dyn HealStorageAPI> = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
     let manager = Arc::new(HealManager::new_without_root_recovery_for_test(storage, None));
     let mut queue = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
-    let replay = replay_into(&manager, &mut queue, &mut None).await;
+    let replay = replay_into(&manager, &mut queue, &mut None, config.journal_max_bytes).await;
     assert!(replay.retain_journal_for_replay);
     assert!(replay.partial_writes.is_empty(), "do not synthesize source-less active responsibilities");
     let mut runtime = MrfRuntime {
@@ -257,4 +257,197 @@ async fn assert_unreadable_lifecycle_is_retained(corrupt: fn(&mut Value)) {
         before,
         "startup, admission, periodic flush and shutdown must preserve every file"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn issue_9629_replayed_system_metadata_responsibilities_are_retired_on_startup() {
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .prefix("rustfs_mrf_issue_9629_sys_retire")
+        .build()
+        .await;
+    let config = MrfConsumerConfig::default();
+    let owner = Uuid::new_v4();
+
+    // Case 1: Pre-upgrade checkpoint containing only `.rustfs.sys` scanner state responsibilities.
+    let mut bloom = intent(RUSTFS_META_BUCKET, "buckets/.bloomcycle.bin", 0);
+    bloom.kind = MrfKind::PartialWrite;
+    let mut usage = intent(RUSTFS_META_BUCKET, "buckets/.usage.v2.json", 0);
+    usage.kind = MrfKind::PartialWrite;
+    let mut payload = encoded_payload(&bloom);
+    payload.extend_from_slice(&encoded_payload(&usage));
+    let lifecycle = lifecycle_frame(&json!({
+        "format_version": MRF_LIFECYCLE_FORMAT_VERSION,
+        "checkpoint_owner": owner,
+        "checkpoint_sequence": 1,
+        "records": [
+            {
+                "intent_digest": intent_digest(&bloom).expect("bloom digest"),
+                "responsibility_id": Uuid::new_v4(),
+                "source_bucket_incarnation_id": null,
+                "last_operator_acceptance": null,
+                "state": {"state": "active"}
+            },
+            {
+                "intent_digest": intent_digest(&usage).expect("usage digest"),
+                "responsibility_id": Uuid::new_v4(),
+                "source_bucket_incarnation_id": null,
+                "last_operator_acceptance": null,
+                "state": {"state": "active"}
+            }
+        ]
+    }));
+    snapshot::publish_committed_snapshot_with_companion(
+        &journal_disks().await,
+        owner,
+        1,
+        &payload,
+        config.journal_max_bytes,
+        Some((&MRF_LIFECYCLE_PATHS, &lifecycle, config.journal_max_bytes)),
+    )
+    .await
+    .expect("commit pre-upgrade system-object MRF checkpoint");
+
+    let storage: Arc<dyn HealStorageAPI> = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
+    let manager = Arc::new(HealManager::new_without_root_recovery_for_test(storage, None));
+    let mut queue = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
+    let replay = replay_into(&manager, &mut queue, &mut None, config.journal_max_bytes).await;
+    assert!(
+        replay.partial_writes.is_empty(),
+        "system-metadata partial writes must be retired on replay, got {:?}",
+        replay.partial_writes.len()
+    );
+    assert!(!replay.retain_journal_for_replay, "retired system records must not pin replay journal");
+    assert!(
+        !replay.journal_on_disk,
+        "checkpoint containing only retired system records must be cleaned from disk"
+    );
+    assert!(
+        durable_files(&env.disk_paths).iter().all(Option::is_none),
+        "stale system-object-only MRF checkpoint files must be deleted on startup"
+    );
+
+    // Case 2: Mixed checkpoint with both `.rustfs.sys` and a user bucket object retains only the user bucket.
+    let mut user_obj = intent("user-bucket", "important.bin", 0);
+    user_obj.kind = MrfKind::PartialWrite;
+    let user_incarnation = Uuid::new_v4();
+    let mut mixed_payload = encoded_payload(&bloom);
+    mixed_payload.extend_from_slice(&encoded_payload(&user_obj));
+    let mixed_lifecycle = lifecycle_frame(&json!({
+        "format_version": MRF_LIFECYCLE_FORMAT_VERSION,
+        "checkpoint_owner": owner,
+        "checkpoint_sequence": 2,
+        "records": [
+            {
+                "intent_digest": intent_digest(&bloom).expect("bloom digest"),
+                "responsibility_id": Uuid::new_v4(),
+                "source_bucket_incarnation_id": null,
+                "last_operator_acceptance": null,
+                "state": {"state": "active"}
+            },
+            {
+                "intent_digest": intent_digest(&user_obj).expect("user digest"),
+                "responsibility_id": Uuid::new_v4(),
+                "source_bucket_incarnation_id": user_incarnation,
+                "last_operator_acceptance": null,
+                "state": {"state": "active"}
+            }
+        ]
+    }));
+    snapshot::publish_committed_snapshot_with_companion(
+        &journal_disks().await,
+        owner,
+        2,
+        &mixed_payload,
+        config.journal_max_bytes,
+        Some((&MRF_LIFECYCLE_PATHS, &mixed_lifecycle, config.journal_max_bytes)),
+    )
+    .await
+    .expect("commit mixed checkpoint");
+
+    let mut queue2 = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
+    let replay2 = replay_into(&manager, &mut queue2, &mut None, config.journal_max_bytes).await;
+    assert_eq!(replay2.partial_writes.len(), 1, "only user-bucket partial write should remain");
+    assert_eq!(replay2.partial_writes[0].0.bucket.as_ref(), "user-bucket");
+    assert_eq!(replay2.partial_writes[0].0.object.as_ref(), "important.bin");
+    assert!(!replay2.retain_journal_for_replay);
+
+    // Case 3: Migrating `.minio.sys` durable entries and non-durable `.rustfs.sys`
+    // read-repair intents are also retired on replay without pinning the journal.
+    let mut minio_sys = intent(".minio.sys", "buckets/.usage.json", 0);
+    minio_sys.kind = MrfKind::PartialWrite;
+    let mut sys_corrupt = intent(RUSTFS_META_BUCKET, "buckets/.bloomcycle.bin", 0);
+    sys_corrupt.kind = MrfKind::MetadataCorruption;
+    let mut payload3 = encoded_payload(&minio_sys);
+    payload3.extend_from_slice(&encoded_payload(&sys_corrupt));
+    let lifecycle3 = lifecycle_frame(&json!({
+        "format_version": MRF_LIFECYCLE_FORMAT_VERSION,
+        "checkpoint_owner": owner,
+        "checkpoint_sequence": 3,
+        "records": [{
+            "intent_digest": intent_digest(&minio_sys).expect("minio sys digest"),
+            "responsibility_id": Uuid::new_v4(),
+            "source_bucket_incarnation_id": null,
+            "last_operator_acceptance": null,
+            "state": {"state": "active"}
+        }]
+    }));
+    snapshot::publish_committed_snapshot_with_companion(
+        &journal_disks().await,
+        owner,
+        3,
+        &payload3,
+        config.journal_max_bytes,
+        Some((&MRF_LIFECYCLE_PATHS, &lifecycle3, config.journal_max_bytes)),
+    )
+    .await
+    .expect("commit migrating/non-durable system checkpoint");
+
+    let mut queue3 = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
+    let replay3 = replay_into(&manager, &mut queue3, &mut None, config.journal_max_bytes).await;
+    assert!(replay3.partial_writes.is_empty());
+    assert_eq!(queue3.depth(), 0);
+    assert!(!replay3.retain_journal_for_replay);
+    assert!(!replay3.journal_on_disk);
+    assert!(durable_files(&env.disk_paths).iter().all(Option::is_none));
+}
+
+#[test]
+fn issue_9629_runtime_admission_rejects_system_metadata_buckets() {
+    let config = MrfConsumerConfig::default();
+    let mut runtime = MrfRuntime {
+        partial_writes: PartialWrites::default(),
+        queue: MrfQueue::new(config.queue_capacity, config.journal_max_bytes),
+        config,
+        checkpoint_owner: Uuid::new_v4(),
+        next_checkpoint_sequence: 1,
+        lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
+        new_since_flush: 0,
+        dirty: false,
+        journal_on_disk: false,
+        retain_replay_journal: false,
+        replay_readable: true,
+        durable_replay_anchors: Vec::new(),
+        replay_cleanup: None,
+        runtime_checkpoint: None,
+        backoff_until: None,
+    };
+
+    for meta_bucket in [RUSTFS_META_BUCKET, ".minio.sys"] {
+        let mut pw = intent(meta_bucket, "buckets/.bloomcycle.bin", 0);
+        pw.kind = MrfKind::PartialWrite;
+        assert!(matches!(
+            runtime.admit_partial_write(pw.clone(), None),
+            Err(MrfDurableAdmissionError::InvalidIdentity)
+        ));
+        runtime.admit_best_effort(pw);
+
+        let mut rr = intent(meta_bucket, "buckets/.usage.v2.json", 0);
+        rr.kind = MrfKind::MetadataCorruption;
+        runtime.admit_best_effort(rr);
+    }
+
+    assert_eq!(runtime.partial_writes.depth(), 0);
+    assert_eq!(runtime.queue.depth(), 0);
+    assert!(!runtime.dirty);
 }

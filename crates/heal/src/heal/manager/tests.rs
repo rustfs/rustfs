@@ -113,6 +113,7 @@ async fn process_manager_queue_once(manager: &HealManager) {
             cancel_token: &manager.cancel_token,
             workload_provider: &manager.workload_provider,
             disposition_cache: &manager.disposition_cache,
+            runtime: &manager.runtime,
         })
         .await;
 }
@@ -1931,7 +1932,7 @@ async fn heal_quorum_cooldown_dispatches_healthy_work_and_resumes_failed_set() {
     process_manager_queue_once(&manager).await;
     tokio::time::timeout(Duration::from_secs(1), async {
         while !manager
-            .read_quorum_cooling_sets(tokio::time::Instant::now())
+            .read_quorum_cooling_sets(manager.runtime().now_instant())
             .contains(&(0, 0))
         {
             tokio::time::sleep(Duration::from_millis(1)).await;

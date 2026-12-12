@@ -232,24 +232,25 @@ where
     }
 
     fn call(&mut self, req: HttpRequest<ReqBody>) -> Self::Future {
+        let path = req.uri().path();
+        if !readiness_gate_blocks_path(path, &self.readiness) || crate::server::hybrid::is_grpc_request(&req) {
+            let inner_fut = self.inner.call(req);
+            return Box::pin(async move {
+                let (parts, body) = inner_fut.await?.into_parts();
+                Ok(Response::from_parts(parts, body.map_err(Into::into).boxed_unsync()))
+            });
+        }
+        debug!("ReadinessGateService: Received request for path: {}", path);
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         let readiness = self.readiness.clone();
         Box::pin(async move {
-            let path = req.uri().path();
-            debug!("ReadinessGateService: Received request for path: {}", path);
-            // Control services must reach the authenticated gRPC router while
-            // their storage owners are still initializing.
-            if readiness_gate_blocks_path(path, &readiness) && !crate::server::hybrid::is_grpc_request(&req) {
-                readiness.wait_until_ready_or_disarmed().await;
-                let stage = readiness.current_stage();
-                if !matches!(stage, rustfs_common::SystemStage::FullReady) {
-                    return Ok(service_not_ready_response(stage));
-                }
+            readiness.wait_until_ready_or_disarmed().await;
+            let stage = readiness.current_stage();
+            if !matches!(stage, rustfs_common::SystemStage::FullReady) {
+                return Ok(service_not_ready_response(stage));
             }
             let resp = inner.call(req).await?;
-            // System is ready, forward to the actual S3/RPC handlers
-            // Transparently converts any response body into a BoxBody, and then Trace/Cors/Compression continues to work
             let (parts, body) = resp.into_parts();
             let body: BoxBody = body.map_err(Into::into).boxed_unsync();
             Ok(Response::from_parts(parts, body))

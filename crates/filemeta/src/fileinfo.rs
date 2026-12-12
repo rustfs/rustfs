@@ -232,6 +232,22 @@ fn checked_calc_shard_size(block_size: usize, data_shards: usize) -> Option<usiz
 }
 
 impl ErasureInfo {
+    /// Minimum number of shards required to reconstruct an object.
+    #[inline]
+    pub const fn read_quorum(&self) -> usize {
+        self.data_blocks
+    }
+
+    /// Minimum number of shards required to commit an erasure-coded write.
+    #[inline]
+    pub const fn write_quorum(&self) -> usize {
+        if self.data_blocks == self.parity_blocks {
+            self.data_blocks + 1
+        } else {
+            self.data_blocks
+        }
+    }
+
     fn checksum_for_part(&self, part_number: usize) -> Option<&ChecksumInfo> {
         self.checksums.iter().find(|sum| sum.part_number == part_number)
     }
@@ -1341,11 +1357,7 @@ impl FileInfo {
             return quorum;
         }
 
-        if self.erasure.data_blocks == self.erasure.parity_blocks {
-            return self.erasure.data_blocks + 1;
-        }
-
-        self.erasure.data_blocks
+        self.erasure.write_quorum()
     }
 
     pub fn marshal_msg(&self) -> Result<Vec<u8>> {
@@ -3373,5 +3385,177 @@ mod tests {
             let actual = fi.to_json_string_fast().expect("fast json");
             assert_eq!(actual, expected, "fast FileInfo JSON must match serde_json byte-for-byte");
         }
+    }
+
+    #[test]
+    fn erasure_quorum_shard_size_and_distribution_invariants() {
+        for data_blocks in 1..=MAX_ERASURE_SHARDS {
+            for parity_blocks in 0..=data_blocks {
+                if data_blocks + parity_blocks <= MAX_ERASURE_SHARDS {
+                    super::fileinfo_verification::assert_erasure_quorum_intersection(data_blocks, parity_blocks);
+                    let mut fi = FileInfo::default();
+                    fi.erasure.data_blocks = data_blocks;
+                    fi.erasure.parity_blocks = parity_blocks;
+                    assert_eq!(fi.write_quorum(0), fi.erasure.write_quorum());
+                }
+            }
+        }
+
+        for (block_size, data_shards) in [
+            (0, 0),
+            (1, 0),
+            (usize::MAX, 1),
+            (usize::MAX - 1, 1),
+            (0, 1),
+            (1, 1),
+            (1024 * 1024, 4),
+            (10 * 1024 * 1024, 12),
+        ] {
+            super::fileinfo_verification::assert_checked_shard_size_invariants(block_size, data_shards);
+        }
+
+        super::fileinfo_verification::assert_validated_layout_shard_file_size_monotonic(4, 1024 * 1024, 0, 10 * 1024 * 1024);
+        super::fileinfo_verification::assert_validated_layout_shard_file_size_monotonic(
+            12,
+            10 * 1024 * 1024,
+            10 * 1024 * 1024 - 1,
+            10 * 1024 * 1024 + 1,
+        );
+
+        let dist_cases: &[(&[usize], usize)] = &[
+            (&[], 0),
+            (&[1], 1),
+            (&[2, 1], 2),
+            (&[4, 2, 1, 3], 4),
+            (&[0, 1, 2, 3], 4),
+            (&[1, 1, 2, 3], 4),
+            (&[1, 2, 3, 5], 4),
+        ];
+        for &(dist, n) in dist_cases {
+            super::fileinfo_verification::assert_is_valid_distribution_permutation(dist, n);
+        }
+    }
+}
+
+#[cfg(any(test, kani))]
+mod fileinfo_verification {
+    use super::*;
+
+    pub(super) fn assert_erasure_quorum_intersection(data_blocks: usize, parity_blocks: usize) {
+        let total_drives = data_blocks + parity_blocks;
+        let erasure = ErasureInfo {
+            data_blocks,
+            parity_blocks,
+            ..Default::default()
+        };
+        let read_quorum = erasure.read_quorum();
+        let write_quorum = erasure.write_quorum();
+
+        assert!((1..=total_drives).contains(&read_quorum));
+        assert!((1..=total_drives).contains(&write_quorum));
+        assert!(read_quorum + write_quorum > total_drives);
+        assert!(write_quorum + write_quorum > total_drives);
+    }
+
+    pub(super) fn assert_checked_shard_size_invariants(block_size: usize, data_shards: usize) {
+        let result = checked_calc_shard_size(block_size, data_shards);
+        if data_shards == 0 {
+            assert!(result.is_none());
+            return;
+        }
+        if let Some(shard_size) = result {
+            assert_eq!(shard_size % 2, 0);
+            if let Some(capacity) = shard_size.checked_mul(data_shards) {
+                assert!(capacity >= block_size);
+            }
+        }
+    }
+
+    pub(super) fn assert_validated_layout_shard_file_size_monotonic(
+        data_blocks: usize,
+        block_size: usize,
+        len1: usize,
+        len2: usize,
+    ) {
+        let Some(shard_size) = checked_calc_shard_size(block_size, data_blocks) else {
+            panic!("valid erasure dimensions must yield a shard size");
+        };
+        assert!(shard_size > 0 && shard_size % 2 == 0);
+        assert!(shard_size.saturating_mul(data_blocks) >= block_size);
+
+        let layout = ValidatedErasureLayout {
+            data_blocks,
+            block_size,
+            shard_size,
+        };
+        assert_eq!(layout.shard_file_size(0), Some(0));
+
+        let Some(s1) = layout.shard_file_size(len1) else {
+            panic!("bounded object length len1 must not overflow shard_file_size");
+        };
+        let Some(s2) = layout.shard_file_size(len2) else {
+            panic!("bounded object length len2 must not overflow shard_file_size");
+        };
+        assert!(s1 >= 0 && s2 >= s1);
+    }
+
+    pub(super) fn assert_is_valid_distribution_permutation(dist: &[usize], n: usize) {
+        if is_valid_distribution(dist, n) {
+            assert!((1..=MAX_ERASURE_SHARDS).contains(&n));
+            assert_eq!(dist.len(), n);
+            let mut i = 0;
+            while i < n {
+                assert!((1..=n).contains(&dist[i]));
+                let mut j = i + 1;
+                while j < n {
+                    assert_ne!(dist[i], dist[j]);
+                    j += 1;
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{MAX_ERASURE_SHARDS, fileinfo_verification};
+
+    #[kani::proof]
+    fn verify_erasure_quorum_intersection_and_bounds() {
+        let data_blocks: usize = kani::any();
+        let parity_blocks: usize = kani::any();
+        kani::assume(data_blocks >= 1);
+        kani::assume(parity_blocks <= data_blocks);
+        kani::assume(data_blocks + parity_blocks <= MAX_ERASURE_SHARDS);
+        fileinfo_verification::assert_erasure_quorum_intersection(data_blocks, parity_blocks);
+    }
+
+    #[kani::proof]
+    fn verify_checked_shard_size_no_panic_and_alignment() {
+        let block_size: usize = kani::any();
+        let data_shards: usize = kani::any();
+        fileinfo_verification::assert_checked_shard_size_invariants(block_size, data_shards);
+    }
+
+    #[kani::proof]
+    fn verify_validated_layout_shard_file_size_monotonic() {
+        let data_blocks: usize = kani::any();
+        let block_size: usize = kani::any();
+        let len1: usize = kani::any();
+        let len2: usize = kani::any();
+        kani::assume(data_blocks >= 1 && data_blocks <= MAX_ERASURE_SHARDS);
+        kani::assume(block_size >= 1 && block_size <= (64 << 20));
+        kani::assume(len1 <= len2 && len2 <= (1usize << 40));
+        fileinfo_verification::assert_validated_layout_shard_file_size_monotonic(data_blocks, block_size, len1, len2);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_is_valid_distribution_guarantees_permutation() {
+        let dist: [usize; 8] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= dist.len());
+        fileinfo_verification::assert_is_valid_distribution_permutation(&dist[..n], n);
     }
 }

@@ -123,7 +123,7 @@ impl HealTask {
             None
         };
 
-        let mut is_auto_replacement = matches!(self.source, HealRequestSource::AutoHeal) && !self.heal_endpoints.is_empty();
+        let mut is_auto_replacement = self.heal_type.is_automatic_replacement(self.source, &self.heal_endpoints);
         if is_auto_replacement
             && crate::heal::replacement_readiness::directory_backed_replacement_fallback_enabled()
             && self
@@ -272,7 +272,7 @@ impl HealTask {
             buckets = if state.completed {
                 state.replacement_buckets
             } else {
-                self.await_with_control(manager.prepare_replacement_bucket_pass(self.storage.as_ref()))
+                self.await_with_control(manager.prepare_replacement_bucket_pass(self.storage.as_ref(), None))
                     .await?
             };
             Some((disk, manager, identities))
@@ -602,6 +602,7 @@ impl HealTask {
         .with_replacement_execution(replacement_execution)
         .with_work_parent(parent.cloned())
         .with_mainline_pacer(self.mainline_pacer.clone())
+        .with_runtime(self.runtime.clone())
         .with_admin_task((self.source == HealRequestSource::Admin).then(|| self.clone()));
 
         {

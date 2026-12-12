@@ -87,7 +87,59 @@ pub fn to_access_error(io_err: std::io::Error, per_err: DiskError) -> std::io::E
     }
 }
 
+/// Returns `true` when an OS I/O error indicates a timeout rather than a missing or blank disk.
+pub(crate) fn is_timeout_io_error(io_err: &std::io::Error) -> bool {
+    if io_err.kind() == std::io::ErrorKind::TimedOut {
+        return true;
+    }
+    #[cfg(unix)]
+    if io_err.raw_os_error() == Some(libc::ETIMEDOUT) {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when an OS I/O error indicates a hardware, mount, or transport fault
+/// (for example `EIO`, `ENOTCONN`, `ESTALE`, `ENODEV`, `ENXIO`, `EROFS`) that must NOT
+/// be misclassified as an unformatted/blank drive.
+pub(crate) fn is_hardware_or_mount_io_error(io_err: &std::io::Error) -> bool {
+    if matches!(
+        io_err.kind(),
+        std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ReadOnlyFilesystem
+            | std::io::ErrorKind::StaleNetworkFileHandle
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = io_err.raw_os_error() {
+        return matches!(
+            code,
+            libc::EIO
+                | libc::ENOTCONN
+                | libc::ESTALE
+                | libc::ENODEV
+                | libc::ENXIO
+                | libc::EROFS
+                | libc::EHOSTDOWN
+                | libc::EHOSTUNREACH
+                | libc::ENETDOWN
+                | libc::ENETUNREACH
+        );
+    }
+    false
+}
+
 pub fn to_unformatted_disk_error(io_err: std::io::Error) -> std::io::Error {
+    if is_timeout_io_error(&io_err) {
+        return DiskError::Timeout.into();
+    }
+    if is_hardware_or_mount_io_error(&io_err) {
+        return DiskError::FaultyDisk.into();
+    }
     match io_err.kind() {
         std::io::ErrorKind::NotFound => DiskError::UnformattedDisk.into(),
         std::io::ErrorKind::PermissionDenied => DiskError::DiskAccessDenied.into(),
@@ -100,6 +152,9 @@ pub fn to_unformatted_disk_error(io_err: std::io::Error) -> std::io::Error {
                 DiskError::VolumeNotFound => DiskError::UnformattedDisk.into(),
                 DiskError::FileAccessDenied => DiskError::DiskAccessDenied.into(),
                 DiskError::DiskAccessDenied => DiskError::DiskAccessDenied.into(),
+                DiskError::FaultyDisk | DiskError::FaultyRemoteDisk | DiskError::Timeout | DiskError::DiskOngoingReq => {
+                    err.into()
+                }
                 _ => DiskError::UnformattedDisk.into(),
             },
             Err(_err) => DiskError::UnformattedDisk.into(),
@@ -376,6 +431,60 @@ mod tests {
         let io_error = create_io_error_with_disk_error(DiskError::DiskFull);
         let result = to_unformatted_disk_error(io_error);
         assert!(contains_disk_error(result, DiskError::UnformattedDisk));
+    }
+
+    #[test]
+    fn test_to_unformatted_disk_error_preserves_hardware_and_timeout_faults() {
+        let result = to_unformatted_disk_error(create_io_error(ErrorKind::TimedOut));
+        assert!(contains_disk_error(result, DiskError::Timeout));
+
+        for kind in [
+            ErrorKind::NotConnected,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+            ErrorKind::ReadOnlyFilesystem,
+            ErrorKind::StaleNetworkFileHandle,
+        ] {
+            let result = to_unformatted_disk_error(create_io_error(kind));
+            assert!(
+                contains_disk_error(result, DiskError::FaultyDisk),
+                "expected ErrorKind::{kind:?} to map to FaultyDisk rather than UnformattedDisk"
+            );
+        }
+
+        for disk_err in [
+            DiskError::FaultyDisk,
+            DiskError::FaultyRemoteDisk,
+            DiskError::Timeout,
+            DiskError::DiskOngoingReq,
+        ] {
+            let result = to_unformatted_disk_error(create_io_error_with_disk_error(disk_err.clone()));
+            assert!(
+                contains_disk_error(result, disk_err.clone()),
+                "expected wrapped DiskError::{disk_err:?} to be preserved rather than collapsed to UnformattedDisk"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            for errno in [
+                libc::EIO,
+                libc::ENOTCONN,
+                libc::ESTALE,
+                libc::ENODEV,
+                libc::ENXIO,
+                libc::EROFS,
+            ] {
+                let result = to_unformatted_disk_error(IoError::from_raw_os_error(errno));
+                assert!(
+                    contains_disk_error(result, DiskError::FaultyDisk),
+                    "expected errno {errno} to map to FaultyDisk rather than UnformattedDisk"
+                );
+            }
+            let result = to_unformatted_disk_error(IoError::from_raw_os_error(libc::ETIMEDOUT));
+            assert!(contains_disk_error(result, DiskError::Timeout));
+        }
     }
 
     #[test]

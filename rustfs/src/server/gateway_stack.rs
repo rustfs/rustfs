@@ -79,8 +79,6 @@ use rustfs_gateway_adapter::{
     RootSource, establish_keystone_identity, host_request_id, keystone_header_token_claim, rustfs_host_resolver,
 };
 use rustfs_iam::error::Error as IamError;
-use rustfs_iam::store::object::ObjectStore;
-use rustfs_iam::sys::IamSys;
 use rustfs_policy::auth::UserIdentity;
 use rustfs_trusted_proxies::ClientInfo;
 use std::future::Future;
@@ -733,8 +731,16 @@ struct EarlyAuthHandoffState {
     access_key: Option<String>,
     session_token: Option<String>,
     req_info: Option<crate::storage_api::server::http::access::ReqInfo>,
-    headers: Option<http::HeaderMap>,
+    envelope_parts: Option<EarlyEnvelopeParts>,
     authorized_read: Option<AuthorizedReadProof>,
+}
+
+#[derive(Default)]
+pub(in crate::server) struct EarlyEnvelopeParts {
+    pub(in crate::server) headers: Option<http::HeaderMap>,
+    pub(in crate::server) request_context: Option<RequestContext>,
+    pub(in crate::server) region: Option<String>,
+    pub(in crate::server) service: Option<String>,
 }
 
 pub(in crate::server) struct AuthorizedReadProof {
@@ -758,7 +764,7 @@ impl EarlyAuthHandoff {
         access_key: Option<String>,
         session_token: Option<String>,
         req_info: crate::storage_api::server::http::access::ReqInfo,
-        headers: Option<http::HeaderMap>,
+        envelope_parts: EarlyEnvelopeParts,
         authorized_read: Option<AuthorizedReadProof>,
     ) {
         *self.slot.lock() = Some(EarlyAuthHandoffState {
@@ -766,18 +772,22 @@ impl EarlyAuthHandoff {
             access_key,
             session_token,
             req_info: Some(req_info),
-            headers,
+            envelope_parts: Some(envelope_parts),
             authorized_read,
         });
     }
 
-    pub(in crate::server) fn take_headers(&self, server_ctx_ptr: usize) -> Option<http::HeaderMap> {
+    pub(in crate::server) fn take_envelope_parts(
+        &self,
+        server_ctx_ptr: usize,
+        access_key: Option<&str>,
+    ) -> Option<EarlyEnvelopeParts> {
         let mut guard = self.slot.lock();
         let state = guard.as_mut()?;
-        if state.server_ctx_ptr != server_ctx_ptr {
+        if state.server_ctx_ptr != server_ctx_ptr || state.access_key.as_deref() != access_key {
             return None;
         }
-        state.headers.take()
+        state.envelope_parts.take()
     }
 
     pub(in crate::server) fn take_caller(
@@ -842,21 +852,25 @@ pub(super) fn control_plane_root(
     })
 }
 
-/// The root credentials of one server as they are now, read strictly from this server's installed
-/// `AppContext` (never falling back to process-global credentials or token-signing keys). `None`
-/// while this server context is uninstalled, lacks root credentials, or cannot verify a signature,
-/// which the adapters answer as unavailable.
+/// The root credentials of one server as they are now, read from this server's installed
+/// `AppContext` via [`ActionCredentialInterface::get_shared`] (which prefers context-published
+/// credentials and falls back to ambient process credentials only when the context has not
+/// published its own). `None` while this server context is uninstalled, lacks root credentials, or
+/// cannot verify a signature, which the adapters answer as unavailable.
 pub(super) fn live_root(server_ctx: Arc<ServerContextSlot>) -> impl Fn() -> Option<Arc<RootCredentials>> + Send + Sync + 'static {
-    let cached: parking_lot::RwLock<Option<(String, String, Arc<RootCredentials>)>> = parking_lot::RwLock::new(None);
+    struct CachedRoot {
+        source: Arc<rustfs_credentials::Credentials>,
+        credentials: Arc<RootCredentials>,
+    }
+    let cached: arc_swap::ArcSwapOption<CachedRoot> = arc_swap::ArcSwapOption::empty();
     move || {
-        let root = server_ctx.installed_app_context()?.action_credentials().get()?;
-        {
-            let guard = cached.read();
-            if let Some((ak, sk, creds)) = guard.as_ref()
-                && crate::auth::constant_time_eq(ak, &root.access_key)
-                && crate::auth::constant_time_eq(sk, &root.secret_key)
-            {
-                return Some(Arc::clone(creds));
+        let root = server_ctx.installed_app_context()?.action_credentials_ref().get_shared()?;
+        if let Some(entry) = cached.load().as_ref() {
+            let matches_current = Arc::ptr_eq(&entry.source, &root)
+                || (crate::auth::constant_time_eq(&entry.source.access_key, &root.access_key)
+                    && crate::auth::constant_time_eq(&entry.source.secret_key, &root.secret_key));
+            if matches_current {
+                return Some(Arc::clone(&entry.credentials));
             }
         }
         // Match `check_claims_from_token_with_context`: STS session tokens are signed with this
@@ -864,7 +878,10 @@ pub(super) fn live_root(server_ctx: Arc<ServerContextSlot>) -> impl Fn() -> Opti
         let built = RootCredentials::new(&root.access_key, &root.secret_key, &root.secret_key)
             .ok()
             .map(Arc::new)?;
-        *cached.write() = Some((root.access_key, root.secret_key, Arc::clone(&built)));
+        cached.store(Some(Arc::new(CachedRoot {
+            source: root,
+            credentials: Arc::clone(&built),
+        })));
         Some(built)
     }
 }
@@ -886,25 +903,25 @@ pub(super) struct ServerIam {
 }
 
 impl ServerIam {
-    fn ready(&self) -> Option<Arc<IamSys<ObjectStore>>> {
+    fn ready_context(&self) -> Option<Arc<crate::runtime_sources::AppContext>> {
         self.server_ctx
-            .app_context()
+            .installed_app_context()
             .filter(|context| context.iam().is_ready())
-            .map(|context| context.iam().handle())
     }
 }
 
 impl IamKeyLookup for ServerIam {
     fn is_ready(&self) -> bool {
-        self.ready().is_some()
+        self.ready_context().is_some()
     }
 
     fn check_key<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<(Option<UserIdentity>, bool), IamError>> {
         Box::pin(async move {
-            let Some(iam) = self.ready() else {
+            let Some(context) = self.ready_context() else {
                 return Err(IamError::IamSysNotInitialized);
             };
-            iam.check_key(access_key).await
+            let iam = context.iam().handle();
+            rustfs_iam::sys::with_scoped_root_credentials(context.action_credentials().get(), iam.check_key(access_key)).await
         })
     }
 }

@@ -541,6 +541,11 @@ async fn collect_cluster_storage_snapshot(store: &ObsStore) -> Option<ClusterSto
     })
 }
 
+fn is_cluster_metrics_reporter(store: &ObsStore) -> bool {
+    let nodes = store.endpoints().get_nodes();
+    nodes.len() <= 1 || nodes.first().is_some_and(|node| node.is_local)
+}
+
 /// Share one usage projection while storage capacity and usage settle independently.
 pub(crate) async fn collect_cluster_storage_and_usage(
     publish_usage: impl FnOnce(Option<ClusterUsageObservation>),
@@ -549,6 +554,13 @@ pub(crate) async fn collect_cluster_storage_and_usage(
         publish_usage(None);
         return None;
     };
+    // Emit cluster-wide drive/erasure-set/storage metrics only from the deterministic
+    // first cluster node so N-node clusters (e.g. 256x16 = 4,096 drives) do not multiply
+    // storage_info RPCs and OTLP series cardinality by N (13.6M -> 53k series).
+    if !is_cluster_metrics_reporter(&store) {
+        publish_usage(None);
+        return None;
+    }
     let collect_usage = async {
         let mut usage = match obs_load_data_usage_from_backend(store.clone()).await {
             Ok(usage) => Some(ClusterUsageObservation::new(store.clone(), usage)),
@@ -1836,6 +1848,10 @@ pub(crate) async fn collect_scanner_runtime_metric_stats() -> Option<ScannerRunt
             partial_cycles_runtime: metrics.partial_cycles_runtime,
             partial_cycles_objects: metrics.partial_cycles_objects,
             partial_cycles_directories: metrics.partial_cycles_directories,
+            partial_cycles_cache_cycle_ahead: metrics.partial_cycles_cache_cycle_ahead,
+            partial_cycles_activity_unverified: metrics.partial_cycles_activity_unverified,
+            partial_cycles_incomplete_coverage: metrics.partial_cycles_incomplete_coverage,
+            partial_cycles_cancelled: metrics.partial_cycles_cancelled,
             dirty_usage_pending_buckets: usage_freshness.dirty_pending_buckets,
             dirty_usage_last_mark_unix_seconds: usage_freshness.last_dirty_mark_unix_secs,
             dirty_usage_last_clear_unix_seconds: usage_freshness.last_dirty_clear_unix_secs,

@@ -517,6 +517,18 @@ pub struct BucketUsageInfo {
     pub replication_info: HashMap<String, BucketTargetUsageInfo>,
 }
 
+/// Coverage and freshness of capacity reported by the live admin endpoint.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityObservationStatus {
+    Live,
+    Cached,
+    Partial,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 /// DataUsageInfo represents data usage stats of the underlying storage
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DataUsageInfo {
@@ -526,6 +538,12 @@ pub struct DataUsageInfo {
     pub total_used_capacity: u64,
     /// Total free capacity
     pub total_free_capacity: u64,
+    /// Coverage and freshness of the provisioned usable total.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_capacity_status: Option<CapacityObservationStatus>,
+    /// Coverage and freshness of the measurements behind used and free capacity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_free_capacity_status: Option<CapacityObservationStatus>,
 
     /// LastUpdate is the timestamp of when the data usage info was last updated
     pub last_update: Option<SystemTime>,
@@ -719,6 +737,8 @@ pub struct DataUsageSnapshotSetState {
     pub complete: bool,
     #[serde(default)]
     pub tombstone: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observation_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segment_invalidation_proof: Option<DataUsageSegmentInvalidationProof>,
 }
@@ -2392,6 +2412,7 @@ impl DataUsageInfo {
             if state.scan_plan_digest.is_none()
                 || plan_digest.is_some_and(|digest| Some(digest) != state.scan_plan_digest)
                 || state.scanner_cycle.is_some() != state.scanner_epoch.is_some()
+                || (state.observation_only && (state.complete || state.tombstone || state.scanner_cycle.is_none()))
                 || previous.is_some_and(|(pool, set)| (pool, set) >= (state.pool_index, state.set_index))
             {
                 return false;
@@ -3708,6 +3729,7 @@ mod tests {
             scan_plan_digest: Some([1; 32]),
             complete: false,
             tombstone: false,
+            observation_only: false,
             segment_invalidation_proof: None,
         }];
         assert!(observed_data_usage_is_newer(&partial, &authoritative));
@@ -3755,6 +3777,7 @@ mod tests {
                     scan_plan_digest: Some([1; 32]),
                     complete: true,
                     tombstone: false,
+                    observation_only: false,
                     segment_invalidation_proof: None,
                 },
                 DataUsageSnapshotSetState {
@@ -3765,6 +3788,7 @@ mod tests {
                     scan_plan_digest: Some([2; 32]),
                     complete: false,
                     tombstone: false,
+                    observation_only: false,
                     segment_invalidation_proof: None,
                 },
             ],
@@ -3799,6 +3823,7 @@ mod tests {
             scan_plan_digest: Some([7; 32]),
             complete: true,
             tombstone: false,
+            observation_only: false,
             segment_invalidation_proof: Some(proof.clone()),
         };
         let encoded = rmp_serde::to_vec_named(&state).expect("set state should encode with additive proof");
@@ -3809,6 +3834,58 @@ mod tests {
 
         let decoded: DataUsageSnapshotSetState = rmp_serde::from_slice(&encoded).expect("new readers should restore proof");
         assert_eq!(decoded.segment_invalidation_proof, Some(proof));
+    }
+
+    #[test]
+    fn set_state_observation_only_is_additive_and_validated() {
+        let mut state = DataUsageSnapshotSetState {
+            pool_index: 0,
+            set_index: 0,
+            scanner_cycle: Some(9),
+            scanner_epoch: Some(4),
+            scan_plan_digest: Some([7; 32]),
+            complete: false,
+            tombstone: false,
+            observation_only: false,
+            segment_invalidation_proof: None,
+        };
+        let false_json = serde_json::to_string(&state).expect("encode default observation_only");
+        assert!(
+            !false_json.contains("observation_only"),
+            "false observation_only must be omitted to keep wire encoding unchanged"
+        );
+        let decoded_false: DataUsageSnapshotSetState = serde_json::from_str(&false_json).expect("decode legacy JSON");
+        assert!(!decoded_false.observation_only);
+
+        state.observation_only = true;
+        let true_json = serde_json::to_string(&state).expect("encode observation_only=true");
+        assert!(true_json.contains("\"observation_only\":true"));
+        let decoded_true: DataUsageSnapshotSetState = serde_json::from_str(&true_json).expect("decode observation_only=true");
+        assert!(decoded_true.observation_only);
+
+        let mut partial = DataUsageInfo {
+            last_update: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(2)),
+            scanner_cycle: Some(9),
+            scanner_epoch: Some(4),
+            buckets_count: 0,
+            usage_snapshot_converged: Some(false),
+            usage_snapshot_partial: true,
+            usage_snapshot_set_states: vec![state],
+            ..Default::default()
+        };
+        assert!(partial.is_valid_partial_snapshot());
+
+        partial.usage_snapshot_set_states[0].complete = true;
+        assert!(!partial.is_valid_partial_snapshot());
+
+        partial.usage_snapshot_set_states[0].complete = false;
+        partial.usage_snapshot_set_states[0].tombstone = true;
+        assert!(!partial.is_valid_partial_snapshot());
+
+        partial.usage_snapshot_set_states[0].tombstone = false;
+        partial.usage_snapshot_set_states[0].scanner_cycle = None;
+        partial.usage_snapshot_set_states[0].scanner_epoch = None;
+        assert!(!partial.is_valid_partial_snapshot());
     }
 
     #[test]

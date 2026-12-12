@@ -4323,7 +4323,8 @@ mod tests {
         // 60 -> 90 crosses the high-water mark without any refused write.
         put_test_object(&job, "b", 30, &plain).await.expect("b");
         drain_reconciliation_scheduler(&job).await;
-        let accounted = read_test_ledger(&job).await.accounted_usage;
+        // The published PUT can still be settling its reservation under the ledger lock.
+        let accounted = read_test_ledger_synchronized(&job).await.accounted_usage;
         // 40 bytes are live; the triggering PUT may also count as growth since the seed.
         assert!((40..=70).contains(&accounted), "stale balance 90 was not reclaimed: {accounted}");
         put_test_object(&job, "c", 25, &plain)
@@ -4355,7 +4356,7 @@ mod tests {
             .expect("91 -> 92 fits");
         drain_reconciliation_scheduler(&job).await;
         assert_eq!(
-            read_test_ledger(&job).await.accounted_usage,
+            read_test_ledger_synchronized(&job).await.accounted_usage,
             92,
             "an admission that starts above 90% does not schedule a recount"
         );

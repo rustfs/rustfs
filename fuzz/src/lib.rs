@@ -20,6 +20,8 @@ mod core;
 mod http1_etag;
 pub use http1_etag::fuzz_http1_etag;
 #[cfg(feature = "core")]
+mod delete_legacy_ambiguous;
+#[cfg(feature = "core")]
 mod extract_quota;
 #[cfg(feature = "core")]
 mod filemeta_version_history;
@@ -42,6 +44,8 @@ pub use core::{
     fuzz_kms_envelope, fuzz_s3_sigv4_and_xml, validate_xml_envelope_bounds,
 };
 #[cfg(feature = "core")]
+pub use delete_legacy_ambiguous::fuzz_delete_legacy_ambiguous;
+#[cfg(feature = "core")]
 pub use extract_quota::fuzz_extract_quota;
 #[cfg(feature = "core")]
 pub use filemeta_version_history::fuzz_filemeta_version_history;
@@ -51,6 +55,8 @@ pub use fleet_capability_protocol::fuzz_fleet_capability_protocol;
 pub use lifecycle_version_selection::fuzz_lifecycle_version_selection;
 #[cfg(feature = "core")]
 pub use list_objects_v1_marker::fuzz_list_objects_v1_marker;
+#[cfg(feature = "core")]
+pub use rustfs_ecstore::fuzz_exports::fuzz_delete_log_record;
 #[cfg(feature = "s3-select")]
 pub use s3_select::{fuzz_s3_select_sql, verify_s3_select_dos_guards};
 #[cfg(feature = "core")]

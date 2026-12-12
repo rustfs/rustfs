@@ -51,6 +51,7 @@ use crate::disk::{
     error::{DiskError, is_terminal_read_error, terminal_read_error_to_io},
     local::ScanGuard,
 };
+use crate::layout::format::FormatV3;
 use crate::set_disk::DEFAULT_READ_BUFFER_SIZE;
 use bytes::Bytes;
 use futures::lock::Mutex;
@@ -73,8 +74,8 @@ use rustfs_protos::proto_gen::node_service::{
     DeleteVersionsResponse, DeleteVolumeRequest, DiskInfoRequest, Error as NodeRpcError, GuardedDeleteVersionsRequest,
     ListDirRequest, ListVolumesRequest, MakeVolumeRequest, MakeVolumesRequest,
     PoolMetaNativeRecoveryRequest as PoolMetaNativeRecoveryRpcRequest, PreparePartTransactionRequest, ReadAllRequest,
-    ReadMetadataRequest, ReadMultipleRequest, ReadMultipleResponse, ReadPartsRequest, ReadVersionRequest, ReadXlRequest,
-    RecoverDeleteTransactionRequest, RecoverMultipartSourceRequest as RecoverMultipartSourceRpcRequest,
+    ReadAllResponse, ReadMetadataRequest, ReadMultipleRequest, ReadMultipleResponse, ReadPartsRequest, ReadVersionRequest,
+    ReadXlRequest, RecoverDeleteTransactionRequest, RecoverMultipartSourceRequest as RecoverMultipartSourceRpcRequest,
     RecoverMultipartSourceResponse as RecoverMultipartSourceRpcResponse, RenameDataBatchItem, RenameDataBatchRequest,
     RenameDataBatchResult, RenameDataRequest, RenameFileRequest, SettlePartTransactionRequest, SnapshotLeaseReleaseRequest,
     SnapshotLeaseRenewRequest, SnapshotLeaseRequest, SnapshotLeaseResponse, StatVolumeRequest, UpdateMetadataRequest,
@@ -1503,6 +1504,12 @@ fn peer_bulk_body_admission(addr: &str, limit: usize) -> Option<Arc<Semaphore>> 
     Some(semaphore)
 }
 
+// The monitor owns both health views without retaining the RemoteDisk handle.
+struct HealthMonitorState {
+    disk: Arc<DiskHealthTracker>,
+    peer: Arc<PeerHealthState>,
+}
+
 struct RecoveryMonitorLease {
     active: Arc<AtomicBool>,
 }
@@ -1679,6 +1686,27 @@ struct PeerTimeoutInner {
     degraded_until: Option<tokio::time::Instant>,
     last_probe_allowed: Option<tokio::time::Instant>,
     last_restarted_boot_epoch: Option<Uuid>,
+    quorum_probe_in_flight: std::collections::HashSet<String>,
+    quorum_probe_failed_until: std::collections::HashMap<String, tokio::time::Instant>,
+    degraded_token: CancellationToken,
+    last_tcp_probe_ok: Option<tokio::time::Instant>,
+}
+
+struct QuorumProbeFlightGuard<'a> {
+    peer_health: &'a PeerHealthState,
+    endpoint: String,
+    progress_before: u64,
+    succeeded: bool,
+}
+
+impl Drop for QuorumProbeFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.peer_health.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.quorum_probe_in_flight.remove(&self.endpoint);
+        if self.succeeded {
+            inner.quorum_probe_failed_until.remove(&self.endpoint);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1702,6 +1730,12 @@ impl Default for PeerHealthState {
 }
 
 impl PeerHealthState {
+    fn reset_degraded_token_locked(inner: &mut PeerTimeoutInner) {
+        if inner.degraded_token.is_cancelled() {
+            inner.degraded_token = CancellationToken::new();
+        }
+    }
+
     #[inline]
     pub(crate) fn dispatch_progress(&self) -> u64 {
         self.progress_atomic.load(Ordering::Acquire)
@@ -1715,6 +1749,18 @@ impl PeerHealthState {
         self.recovery_probe_tx.subscribe()
     }
 
+    pub(crate) fn has_recent_tcp_probe_ok(&self, window: Duration) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .last_tcp_probe_ok
+            .is_some_and(|at| tokio::time::Instant::now().saturating_duration_since(at) < window)
+    }
+
+    pub(crate) fn record_tcp_probe_ok(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.last_tcp_probe_ok = Some(tokio::time::Instant::now());
+    }
+
     pub(crate) fn record_authenticated_restart(&self, new_epoch: Uuid) {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1724,7 +1770,9 @@ impl PeerHealthState {
             inner.timed_out_endpoints.clear();
             inner.degraded_until = None;
             inner.last_probe_allowed = None;
+            inner.quorum_probe_failed_until.clear();
             self.degraded_flag.store(false, Ordering::Release);
+            Self::reset_degraded_token_locked(&mut inner);
         }
         self.notify_recovery_probe();
     }
@@ -1748,7 +1796,53 @@ impl PeerHealthState {
         inner.timed_out_endpoints.clear();
         inner.degraded_until = None;
         inner.last_probe_allowed = None;
+        inner.quorum_probe_failed_until.clear();
         self.degraded_flag.store(false, Ordering::Release);
+        Self::reset_degraded_token_locked(&mut inner);
+    }
+
+    /// Admit at most one in-flight on-demand quorum recovery probe per endpoint,
+    /// and suppress repeated probes against an endpoint whose recovery probe recently
+    /// failed (`QUORUM_RECOVERY_PROBE_FAIL_COOLDOWN`). Keyed per endpoint so one
+    /// faulty/unmounted disk never suppresses probes on healthy sibling disks on the
+    /// same peer, while preventing probe storms and 1s tail pileups under concurrent
+    /// requests when a disk or peer is black-holed.
+    fn try_begin_quorum_recovery_probe(&self, endpoint: &str) -> Option<QuorumProbeFlightGuard<'_>> {
+        let now = tokio::time::Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.quorum_probe_failed_until.retain(|_, until| now < *until);
+        if inner.quorum_probe_failed_until.contains_key(endpoint) {
+            return None;
+        }
+        if inner.quorum_probe_in_flight.contains(endpoint) {
+            return None;
+        }
+        let endpoint = endpoint.to_owned();
+        let progress_before = inner.progress;
+        inner.quorum_probe_in_flight.insert(endpoint.clone());
+        Some(QuorumProbeFlightGuard {
+            peer_health: self,
+            endpoint,
+            progress_before,
+            succeeded: false,
+        })
+    }
+
+    /// Arm the per-endpoint failed-probe cooldown only if the peer has made zero
+    /// RPC progress since `progress_before`, verified inside the per-peer mutex so
+    /// a stale timed-out probe cannot re-arm cooldown after `record_success()` or
+    /// `record_authenticated_restart()` cleared it.
+    fn record_quorum_recovery_probe_failure(&self, endpoint: &str, progress_before: u64) -> bool {
+        let now = tokio::time::Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.progress != progress_before {
+            return false;
+        }
+        inner.quorum_probe_failed_until.retain(|_, until| now < *until);
+        inner
+            .quorum_probe_failed_until
+            .insert(endpoint.to_owned(), now + QUORUM_RECOVERY_PROBE_FAIL_COOLDOWN);
+        true
     }
 
     /// Record a timed-out endpoint only if this peer has made zero RPC progress since
@@ -1785,6 +1879,7 @@ impl PeerHealthState {
             inner.degraded_until = Some(now + HOST_TIMEOUT_DEGRADATION_TTL);
             inner.last_probe_allowed.get_or_insert(now);
             degraded_flag.store(true, Ordering::Release);
+            inner.degraded_token.cancel();
         }
     }
 
@@ -1794,7 +1889,24 @@ impl PeerHealthState {
         inner.timed_out_endpoints.clear();
         inner.degraded_until = None;
         inner.last_probe_allowed = None;
+        inner.quorum_probe_failed_until.clear();
         self.degraded_flag.store(false, Ordering::Release);
+        Self::reset_degraded_token_locked(&mut inner);
+    }
+
+    /// Returns a cancellation token that is cancelled as soon as this peer host
+    /// enters timeout-based degradation (and already cancelled if currently degraded).
+    /// After recovery or TTL expiration, subsequent calls receive a fresh token.
+    pub(crate) fn degraded_token(&self) -> CancellationToken {
+        let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(until) = inner.degraded_until
+            && tokio::time::Instant::now() >= until
+        {
+            inner.degraded_until = None;
+            self.degraded_flag.store(false, Ordering::Release);
+            Self::reset_degraded_token_locked(&mut inner);
+        }
+        inner.degraded_token.clone()
     }
 
     pub(crate) fn is_degraded(&self) -> bool {
@@ -1808,10 +1920,12 @@ impl PeerHealthState {
             Some(_) => {
                 inner.degraded_until = None;
                 self.degraded_flag.store(false, Ordering::Release);
+                Self::reset_degraded_token_locked(&mut inner);
                 false
             }
             None => {
                 self.degraded_flag.store(false, Ordering::Release);
+                Self::reset_degraded_token_locked(&mut inner);
                 false
             }
         }
@@ -1825,11 +1939,13 @@ impl PeerHealthState {
         let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(until) = inner.degraded_until else {
             self.degraded_flag.store(false, Ordering::Release);
+            Self::reset_degraded_token_locked(&mut inner);
             return false;
         };
         if now >= until {
             inner.degraded_until = None;
             self.degraded_flag.store(false, Ordering::Release);
+            Self::reset_degraded_token_locked(&mut inner);
             inner
                 .timed_out_endpoints
                 .retain(|_, ts| now.saturating_duration_since(*ts) <= HOST_TIMEOUT_CORRELATION_WINDOW);
@@ -1846,10 +1962,140 @@ impl PeerHealthState {
     }
 }
 
+/// Wraps a remote streaming [`FileWriter`] so pending writes, flushes, or HTTP/2
+/// shutdowns abort promptly once the peer host enters multi-disk timeout degradation
+/// (e.g. network partition / blackhole) or the target disk becomes faulty.
+///
+/// Healthy slow disks and single-disk I/O faults do not trigger host-level degradation
+/// (`HOST_TIMEOUT_MIN_DISTINCT_DISKS = 2`), so multipart uploads preserve their full
+/// per-disk slow-disk tolerance while avoiding 30s hangs against partitioned hosts or
+/// individually faulted drives (including `Nx1` topologies).
+struct PeerHealthAwareWriter {
+    inner: Option<FileWriter>,
+    health: Arc<DiskHealthTracker>,
+    faulty_wait: StdMutex<Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
+    degraded_wait: StdMutex<Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
+    aborted_kind: Option<io::ErrorKind>,
+}
+
+impl PeerHealthAwareWriter {
+    fn new(
+        inner: FileWriter,
+        health: Arc<DiskHealthTracker>,
+        faulty_token: CancellationToken,
+        degraded_token: CancellationToken,
+    ) -> Self {
+        Self {
+            inner: Some(inner),
+            health,
+            faulty_wait: StdMutex::new(Box::pin(faulty_token.cancelled_owned())),
+            degraded_wait: StdMutex::new(Box::pin(degraded_token.cancelled_owned())),
+            aborted_kind: None,
+        }
+    }
+
+    fn aborted_error(kind: io::ErrorKind) -> io::Error {
+        match kind {
+            io::ErrorKind::BrokenPipe => io::Error::new(io::ErrorKind::BrokenPipe, DiskError::FaultyDisk),
+            _ => io::Error::new(io::ErrorKind::TimedOut, DiskError::Timeout),
+        }
+    }
+
+    fn poll_abort_if_unhealthy(&mut self, cx: &mut Context<'_>) -> Option<io::Error> {
+        if let Some(kind) = self.aborted_kind {
+            return Some(Self::aborted_error(kind));
+        }
+        if self.health.is_faulty() {
+            self.inner = None;
+            self.aborted_kind = Some(io::ErrorKind::BrokenPipe);
+            return Some(Self::aborted_error(io::ErrorKind::BrokenPipe));
+        }
+        let faulty_wait = self.faulty_wait.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if faulty_wait.as_mut().poll(cx).is_ready() {
+            self.inner = None;
+            self.aborted_kind = Some(io::ErrorKind::BrokenPipe);
+            return Some(Self::aborted_error(io::ErrorKind::BrokenPipe));
+        }
+        let wait = self.degraded_wait.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if wait.as_mut().poll(cx).is_ready() {
+            self.inner = None;
+            self.aborted_kind = Some(io::ErrorKind::TimedOut);
+            return Some(Self::aborted_error(io::ErrorKind::TimedOut));
+        }
+        None
+    }
+}
+
+impl AsyncWrite for PeerHealthAwareWriter {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Ready(Err(Self::aborted_error(this.aborted_kind.unwrap_or(io::ErrorKind::TimedOut))));
+        };
+        match Pin::new(inner).poll_write(cx, buf) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => match this.poll_abort_if_unhealthy(cx) {
+                Some(err) => Poll::Ready(Err(err)),
+                None => Poll::Pending,
+            },
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Ready(Err(Self::aborted_error(this.aborted_kind.unwrap_or(io::ErrorKind::TimedOut))));
+        };
+        match Pin::new(inner).poll_flush(cx) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => match this.poll_abort_if_unhealthy(cx) {
+                Some(err) => Poll::Ready(Err(err)),
+                None => Poll::Pending,
+            },
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Ready(Err(Self::aborted_error(this.aborted_kind.unwrap_or(io::ErrorKind::TimedOut))));
+        };
+        match Pin::new(inner).poll_shutdown(cx) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => match this.poll_abort_if_unhealthy(cx) {
+                Some(err) => Poll::Ready(Err(err)),
+                None => Poll::Pending,
+            },
+        }
+    }
+
+    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[std::io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Ready(Err(Self::aborted_error(this.aborted_kind.unwrap_or(io::ErrorKind::TimedOut))));
+        };
+        match Pin::new(inner).poll_write_vectored(cx, bufs) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => match this.poll_abort_if_unhealthy(cx) {
+                Some(err) => Poll::Ready(Err(err)),
+                None => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.as_ref().is_some_and(|writer| writer.is_write_vectored())
+    }
+}
+
 const HOST_TIMEOUT_CORRELATION_WINDOW: Duration = Duration::from_secs(15);
-const HOST_TIMEOUT_DEGRADATION_TTL: Duration = Duration::from_secs(5);
+// Keep degradation TTL > HOST_TIMEOUT_REPROBE_INTERVAL (2s) + a 5s unary probe timeout
+// so a sustained partition never hits a mid-partition gap where `is_degraded()` clears
+// before the periodic re-probe times out and extends `degraded_until`.
+const HOST_TIMEOUT_DEGRADATION_TTL: Duration = Duration::from_secs(10);
 const HOST_TIMEOUT_REPROBE_INTERVAL: Duration = Duration::from_secs(2);
 const HOST_TIMEOUT_MIN_DISTINCT_DISKS: usize = 2;
+const QUORUM_RECOVERY_PROBE_FAIL_COOLDOWN: Duration = Duration::from_secs(2);
 
 type PeerHealthRegistry = StdMutex<HashMap<String, Weak<PeerHealthState>>>;
 
@@ -2475,19 +2721,46 @@ impl RemoteDisk {
         )
     }
 
+    /// Read the format through the authenticated control channel without creating a drive handle.
+    pub(crate) async fn probe_reconnect_format(endpoint: &Endpoint) -> Result<Option<FormatV3>> {
+        let addr = endpoint.grid_host();
+        if Self::defer_background_recovery_probe(&addr) {
+            return Ok(None);
+        }
+        let reply = timeout(get_drive_active_check_timeout(), async {
+            let mut client = node_service_time_out_client(&addr, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
+                .await
+                .map_err(|err| DiskError::RemoteClientUnavailable(err.to_string()))
+                .inspect_err(|_| crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error())?;
+            read_all_reply(
+                &mut client,
+                endpoint.to_string(),
+                crate::disk::RUSTFS_META_BUCKET,
+                crate::disk::FORMAT_CONFIG_FILE,
+            )
+            .await
+        })
+        .await
+        .map_err(|_| DiskError::Timeout)??;
+        rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&addr);
+        if !reply.success {
+            return Err(match DiskError::from(reply.error.unwrap_or_default()) {
+                DiskError::FileNotFound | DiskError::DiskNotFound => DiskError::UnformattedDisk,
+                err => err,
+            });
+        }
+        Ok(Some(FormatV3::try_from(reply.data.as_ref())?))
+    }
+
     pub(crate) async fn new(ep: &Endpoint, opt: &DiskOption, data_transport: Arc<dyn InternodeDataTransport>) -> Result<Self> {
-        let addr = if let Some(port) = ep.url.port() {
-            format!("{}://{}:{}", ep.url.scheme(), ep.url.host_str().expect("operation should succeed"), port)
-        } else {
-            format!("{}://{}", ep.url.scheme(), ep.url.host_str().expect("operation should succeed"))
-        };
+        let addr = ep.grid_host();
 
         let env_health_check =
             rustfs_utils::get_env_bool(ENV_RUSTFS_DRIVE_ACTIVE_MONITORING, DEFAULT_RUSTFS_DRIVE_ACTIVE_MONITORING);
         let bulk_body_admission = peer_bulk_body_admission(&addr, bulk_body_concurrency_limit()?);
         let bulk_body_wait_timeout = bulk_body_wait_timeout();
         let rename_admission =
-            peer_rename_admission(&addr, rustfs_utils::get_env_bool(ENV_RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH, false));
+            peer_rename_admission(&addr, rustfs_utils::get_env_bool(ENV_RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH, true));
         let peer_health = peer_health_for_addr(&addr);
 
         let disk = Self {
@@ -2575,6 +2848,14 @@ impl RemoteDisk {
     }
 
     async fn open_write_with_retry(&self, request: WriteStreamRequest) -> Result<FileWriter> {
+        let faulty_token = self.health.faulty_token();
+        if faulty_token.is_cancelled() {
+            return Err(DiskError::FaultyDisk);
+        }
+        let degraded_token = self.peer_health.degraded_token();
+        if degraded_token.is_cancelled() {
+            return Err(DiskError::Timeout);
+        }
         #[cfg(feature = "internode-transport")]
         if self.external_streams {
             let writer = self.data_transport.open_write(request).await?;
@@ -2584,7 +2865,13 @@ impl RemoteDisk {
         let mut attempt = 1;
         let mut last_retry_classification = None;
         loop {
-            match self.data_transport.open_write(request.clone()).await {
+            let open_res = tokio::select! {
+                biased;
+                _ = faulty_token.cancelled() => return Err(DiskError::FaultyDisk),
+                _ = degraded_token.cancelled() => return Err(DiskError::Timeout),
+                res = self.data_transport.open_write(request.clone()) => res,
+            };
+            match open_res {
                 Ok(writer) => {
                     self.record_peer_reply();
                     if attempt > 1
@@ -2592,7 +2879,12 @@ impl RemoteDisk {
                     {
                         crate::cluster::rpc::runtime_sources::record_remote_disk_open_write_retry_success(classification);
                     }
-                    return Ok(writer);
+                    return Ok(Box::new(PeerHealthAwareWriter::new(
+                        writer,
+                        Arc::clone(&self.health),
+                        faulty_token,
+                        degraded_token,
+                    )));
                 }
                 Err(err) if attempt < REMOTE_DISK_OPEN_WRITE_MAX_ATTEMPTS && Self::is_retryable_open_write_error(&err) => {
                     if let Some(classification) = err.internode_http_error_kind() {
@@ -2609,7 +2901,12 @@ impl RemoteDisk {
                         attempt,
                         "retrying remote open_write after retryable transport error"
                     );
-                    tokio::time::sleep(REMOTE_DISK_OPEN_WRITE_RETRY_BACKOFF).await;
+                    tokio::select! {
+                        biased;
+                        _ = faulty_token.cancelled() => return Err(DiskError::FaultyDisk),
+                        _ = degraded_token.cancelled() => return Err(DiskError::Timeout),
+                        _ = tokio::time::sleep(REMOTE_DISK_OPEN_WRITE_RETRY_BACKOFF) => {}
+                    }
                     attempt += 1;
                 }
                 Err(err) => return Err(err),
@@ -2878,7 +3175,10 @@ impl RemoteDisk {
         if !self.health_check || self.health_monitor_started.swap(true, Ordering::AcqRel) {
             return;
         }
-        let health = Arc::clone(&self.health);
+        let health = HealthMonitorState {
+            disk: Arc::clone(&self.health),
+            peer: Arc::clone(&self.peer_health),
+        };
         let cancel_token = self.cancel_token.clone();
         let addr = self.addr.clone();
         let endpoint = self.endpoint.clone();
@@ -2910,11 +3210,15 @@ impl RemoteDisk {
         addr: String,
         endpoint: Endpoint,
         handle_id: Uuid,
-        health: Arc<DiskHealthTracker>,
+        health: HealthMonitorState,
         cancel_token: CancellationToken,
         recovery_monitor_active: Arc<AtomicBool>,
         #[cfg(test)] recovery_test_state: RecoveryMonitorTestState,
     ) {
+        let HealthMonitorState {
+            disk: health,
+            peer: peer_health,
+        } = health;
         let mut interval = time::interval(get_drive_active_check_interval());
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut initial_probe = true;
@@ -2948,7 +3252,15 @@ impl RemoteDisk {
             }
 
             let completed_before = health.completed_ops();
-            if Self::perform_connectivity_check(&addr).await.is_ok() {
+            let probe_ok = if peer_health.has_recent_tcp_probe_ok(SKIP_IF_SUCCESS_BEFORE) {
+                true
+            } else if Self::perform_connectivity_check(&addr).await.is_ok() {
+                peer_health.record_tcp_probe_ok();
+                true
+            } else {
+                false
+            };
+            if probe_ok {
                 // TCP reachability can throttle connectivity probes. A DiskInfo
                 // reply owns the recovery decision and the drive's I/O timestamp.
                 next_tcp_probe = time::Instant::now() + SKIP_IF_SUCCESS_BEFORE;
@@ -2983,6 +3295,15 @@ impl RemoteDisk {
                 recovery_test_state.clone(),
             );
         }
+    }
+
+    // Format discovery and installed-drive recovery share the peer's offline
+    // probe window. An online peer still requires independent drive validation.
+    fn defer_background_recovery_probe(addr: &str) -> bool {
+        rustfs_io_metrics::internode_metrics::cluster_peer_should_bypass(
+            addr,
+            get_drive_returning_probe_interval().max(Duration::from_secs(1)),
+        )
     }
 
     /// Monitor remote disk recovery and mark as healthy when recovered
@@ -3041,8 +3362,15 @@ impl RemoteDisk {
                 }
             }
 
+            if Self::defer_background_recovery_probe(&addr) {
+                continue;
+            }
             let completed_before = health.completed_ops();
-            let result = Self::perform_recovery_probe(&addr, &endpoint, &peer_health).await;
+            let result = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return,
+                result = Self::perform_recovery_probe(&addr, &endpoint, &peer_health) => result,
+            };
             last_probe_completed = Some(time::Instant::now());
             if result.is_ok() {
                 clear_host_slow_read(&addr);
@@ -3161,14 +3489,23 @@ impl RemoteDisk {
         if !was_faulty && !was_degraded {
             return false;
         }
+        let endpoint_key = self.endpoint.to_string();
+        let Some(mut flight_guard) = self.peer_health.try_begin_quorum_recovery_probe(&endpoint_key) else {
+            return false;
+        };
+        let progress_before = flight_guard.progress_before;
         let Ok(Ok(())) = timeout(
             Duration::from_millis(1000),
             Self::perform_recovery_probe(&self.addr, &self.endpoint, &self.peer_health),
         )
         .await
         else {
+            self.peer_health
+                .record_quorum_recovery_probe_failure(&endpoint_key, progress_before);
             return false;
         };
+        flight_guard.succeeded = true;
+        drop(flight_guard);
         clear_host_slow_read(&self.addr);
         rustfs_io_metrics::internode_metrics::record_peer_reachable(&self.addr);
         if was_faulty {
@@ -3798,6 +4135,71 @@ impl RemoteDisk {
             .map_err(|err| Error::RemoteClientUnavailable(err.to_string()))
     }
 
+    /// Read a small control/transaction metadata file through the control channel
+    /// using the metadata timeout and full `RemoteDisk` timeout/grey-failure accounting,
+    /// avoiding bulk-channel queuing and 30s bulk timeouts on small multipart metadata probes.
+    pub(crate) async fn read_all_control_metadata(&self, volume: &str, path: &str) -> Result<Bytes> {
+        trace!(
+            event = EVENT_REMOTE_DISK_RPC,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+            endpoint = %self.endpoint,
+            volume,
+            path,
+            op = "read_all_control_metadata",
+            state = "started",
+            "Remote disk RPC started"
+        );
+        self.execute_read_with_retry(
+            "read_all_control_metadata",
+            || async {
+                let disk = self.disk_ref().await;
+                let mut client = self.get_client().await.inspect_err(|_| {
+                    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
+                })?;
+                let response = read_all_reply(&mut client, disk, volume, path).await?;
+                if !response.success {
+                    return Err(self.rejected_peer_read(response.error));
+                }
+                Ok(response.data)
+            },
+            get_drive_metadata_timeout(),
+        )
+        .await
+    }
+
+    /// Read a small prefix (such as a shard-integrity index header) using the
+    /// metadata timeout and full `RemoteDisk` timeout/grey-failure accounting
+    /// (including `PeerHealthState` fast-fail).
+    pub(crate) async fn read_part_integrity_header(&self, volume: &str, path: &str, length: usize) -> Result<Vec<u8>> {
+        trace!(
+            event = EVENT_REMOTE_DISK_RPC,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+            endpoint = %self.endpoint,
+            volume,
+            path,
+            op = "read_part_integrity_header",
+            state = "started",
+            "Remote disk RPC started"
+        );
+        self.execute_with_timeout_for_op(
+            "read_part_integrity_header",
+            || async {
+                let mut reader = self
+                    .open_file_range(self.data_transport.clone(), volume, path, 0, length)
+                    .await?;
+                let mut header = vec![0u8; length];
+                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut header)
+                    .await
+                    .map_err(DiskError::from)?;
+                Ok(header)
+            },
+            get_drive_metadata_timeout(),
+        )
+        .await
+    }
+
     pub(crate) async fn verify_staged_part(&self, directory: &str, fi: &FileInfo, encoded_size: usize) -> Result<CheckPartsResp> {
         // The reply arrives after the complete disk scan. A fixed control-RPC
         // deadline would reject healthy large shards even while reads progress.
@@ -3980,6 +4382,25 @@ impl RemoteDisk {
             None => Cow::Owned(self.endpoint.to_string()),
         }
     }
+}
+
+async fn read_all_reply(client: &mut NodeRpcClient, disk: String, volume: &str, path: &str) -> Result<ReadAllResponse> {
+    let request = Request::new(ReadAllRequest {
+        disk,
+        volume: volume.to_string(),
+        path: path.to_string(),
+    });
+    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_request();
+    let reply = measure_client_rpc(INTERNODE_OPERATION_GRPC_READ_ALL, client.read_all(request))
+        .await
+        .inspect_err(|_| crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error())?
+        .into_inner();
+    if reply.success {
+        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_recv_bytes(reply.data.len());
+    } else {
+        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
+    }
+    Ok(reply)
 }
 
 /// Initial capacity hint (bytes) for msgpack encode buffers, sized to cover a typical single-
@@ -4737,9 +5158,18 @@ impl RemoteDisk {
                             retried_dual_write = true;
                         }
                         Err(status) if (multipart_rename || pool_meta_cas) && status.code() == Code::Unimplemented => {
+                            rename_admission_guard.release_without_quarantine();
                             return Err(DiskError::UnsupportedDisk);
                         }
-                        Err(status) => return Err(status.into()),
+                        Err(status) => {
+                            if matches!(
+                                status.code(),
+                                Code::Unimplemented | Code::InvalidArgument | Code::PermissionDenied | Code::Unauthenticated
+                            ) {
+                                rename_admission_guard.release_without_quarantine();
+                            }
+                            return Err(status.into());
+                        }
                     }
                 };
                 rename_admission_guard.complete();
@@ -6395,6 +6825,9 @@ impl DiskAPI for RemoteDisk {
         if self.health.is_faulty() {
             return Err(DiskError::FaultyDisk);
         }
+        if self.peer_health.is_degraded() {
+            return Err(DiskError::Timeout);
+        }
         let disk = self.disk_ref().await;
         self.open_write_with_retry(WriteStreamRequest {
             endpoint: self.endpoint.grid_host(),
@@ -6419,6 +6852,9 @@ impl DiskAPI for RemoteDisk {
 
         if self.health.is_faulty() {
             return Err(DiskError::FaultyDisk);
+        }
+        if self.peer_health.is_degraded() {
+            return Err(DiskError::Timeout);
         }
         let disk = self.disk_ref().await;
         self.open_write_with_retry(WriteStreamRequest {
@@ -6473,7 +6909,8 @@ impl DiskAPI for RemoteDisk {
             "Remote disk RPC started"
         );
 
-        self.execute_with_timeout(
+        self.execute_with_timeout_for_op(
+            "rename_part",
             || async {
                 let mut client = self.get_client().await?;
                 let mut request = Request::new(RenamePartRequest {
@@ -6495,7 +6932,7 @@ impl DiskAPI for RemoteDisk {
 
                 Ok(())
             },
-            get_max_timeout_duration(),
+            get_drive_metadata_timeout(),
         )
         .await
     }
@@ -6509,7 +6946,21 @@ impl DiskAPI for RemoteDisk {
         dst_path: &str,
         meta: Bytes,
     ) -> Result<()> {
-        self.execute_with_timeout(
+        trace!(
+            event = EVENT_REMOTE_DISK_RPC,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+            endpoint = %self.endpoint,
+            src_volume,
+            src_path,
+            dst_volume,
+            dst_path,
+            op = "prepare_part_transaction",
+            state = "started",
+            "Remote disk RPC started"
+        );
+        self.execute_with_timeout_for_op(
+            "prepare_part_transaction",
             || async {
                 let mut client = self.get_client().await?;
                 let mut request = Request::new(PreparePartTransactionRequest {
@@ -6529,7 +6980,7 @@ impl DiskAPI for RemoteDisk {
                 }
                 Ok(())
             },
-            get_max_timeout_duration(),
+            get_drive_metadata_timeout(),
         )
         .await
     }
@@ -6773,7 +7224,19 @@ impl DiskAPI for RemoteDisk {
     }
 
     async fn settle_part_transaction(&self, volume: &str, path: &str, action: PartTransactionAction) -> Result<()> {
-        self.execute_with_timeout(
+        trace!(
+            event = EVENT_REMOTE_DISK_RPC,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+            endpoint = %self.endpoint,
+            volume,
+            path,
+            op = "settle_part_transaction",
+            state = "started",
+            "Remote disk RPC started"
+        );
+        self.execute_with_timeout_for_op(
+            "settle_part_transaction",
             || async {
                 let mut client = self.get_client().await?;
                 let mut request = Request::new(SettlePartTransactionRequest {
@@ -6791,7 +7254,7 @@ impl DiskAPI for RemoteDisk {
                 }
                 Ok(())
             },
-            get_max_timeout_duration(),
+            get_drive_metadata_timeout(),
         )
         .await
     }
@@ -7107,27 +7570,10 @@ impl DiskAPI for RemoteDisk {
                 let mut client = self.get_bulk_client().await.inspect_err(|_| {
                     crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
                 })?;
-                let request = Request::new(ReadAllRequest {
-                    disk,
-                    volume: volume.to_string(),
-                    path: path.to_string(),
-                });
-
-                crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_request();
-                let response = match measure_client_rpc(INTERNODE_OPERATION_GRPC_READ_ALL, client.read_all(request)).await {
-                    Ok(response) => response.into_inner(),
-                    Err(err) => {
-                        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
-                        return Err(err.into());
-                    }
-                };
-
+                let response = read_all_reply(&mut client, disk, volume, path).await?;
                 if !response.success {
-                    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
                     return Err(self.rejected_peer_read(response.error));
                 }
-
-                crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_recv_bytes(response.data.len());
                 Ok(response.data)
             },
             get_max_timeout_duration(),
@@ -12682,8 +13128,19 @@ mod tests {
                 set.disks.write().await[0] = Some(Arc::clone(&disk));
 
                 peer.peer.fail_format_reads.store(true, Ordering::Release);
-                set.connect_disks().await;
+                let recorder = metrics_util::debugging::DebuggingRecorder::new();
+                let mut reconnect = std::pin::pin!(set.connect_disks());
+                std::future::poll_fn(|cx| metrics::with_local_recorder(&recorder, || reconnect.as_mut().poll(cx))).await;
                 peer.peer.fail_format_reads.store(false, Ordering::Release);
+                assert!(
+                    recorder
+                        .snapshotter()
+                        .snapshot()
+                        .into_vec()
+                        .iter()
+                        .all(|(key, ..)| { key.key().name() != "rustfs_drive_runtime_state" }),
+                    "a failed format probe cannot publish a throwaway drive's health state"
+                );
                 let cancelled_after_failure = remote.cancel_token.is_cancelled();
                 assert!(peer.peer.read_all_calls() > 0, "reconnect must attempt the failing format RPC");
                 assert!(
@@ -12710,6 +13167,38 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    #[serial(remote_disk_recovery_probe)]
+    async fn endpoint_reconnect_shares_offline_probe_window_and_reads_returning_slot() {
+        use rustfs_io_metrics::internode_metrics::{cluster_peer_should_bypass, record_peer_reachable, record_peer_unreachable};
+
+        runtime_sources::ensure_test_rpc_secret();
+        let mut reference = crate::layout::format::FormatV3::new(1, 1);
+        reference.erasure.this = reference.erasure.sets[0][0];
+        let peer = TestGrpcPeer::spawn(Bytes::from(reference.to_json().expect("format should serialize")), Bytes::new())
+            .await
+            .expect("authenticated regression peer is required");
+        let set = missing_read_set(&peer, reference).await;
+
+        record_peer_unreachable(&peer.addr, 1);
+        assert!(
+            !cluster_peer_should_bypass(&peer.addr, Duration::from_secs(1)),
+            "the first request owns the shared offline probe window"
+        );
+        set.connect_disks().await;
+        assert_eq!(peer.peer.read_all_calls(), 0, "the reconnect sweep must share that peer probe window");
+        assert!(set.disks.read().await[0].is_none(), "a skipped probe must leave the slot absent");
+
+        record_peer_reachable(&peer.addr);
+        set.connect_disks().await;
+        assert_eq!(peer.peer.read_all_calls(), 1, "returning peer must still validate its drive format");
+        let replacement = set.disks.read().await[0]
+            .clone()
+            .expect("validated remote drive must be installed");
+        replacement.close().await.expect("stop replacement monitoring");
+        peer.stop().await;
     }
 
     #[tokio::test]
@@ -13817,6 +14306,254 @@ mod tests {
         assert_eq!(transport.calls().len(), 1, "append_file should not retry non-retryable errors");
     }
 
+    #[derive(Debug)]
+    struct PendingShutdownTestWriter {
+        shutdown_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for PendingShutdownTestWriter {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    impl AsyncWrite for PendingShutdownTestWriter {
+        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if let Some(gate) = self.shutdown_gate.as_mut() {
+                match Pin::new(gate).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(_) => {
+                        self.shutdown_gate = None;
+                    }
+                }
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_peer_health_degraded_token_cancels_on_degradation_and_resets_on_recovery() {
+        let peer_health = PeerHealthState::default();
+        let initial_token = peer_health.degraded_token();
+        assert!(!initial_token.is_cancelled());
+
+        // A single disk timeout must not cancel the host-level degradation token.
+        peer_health.record_unconditional_timeout("http://peer-token-test:9000/data/disk0");
+        assert!(!initial_token.is_cancelled());
+
+        // A second distinct disk timeout degrades the host and cancels existing waiters.
+        peer_health.record_unconditional_timeout("http://peer-token-test:9000/data/disk1");
+        assert!(initial_token.is_cancelled());
+        assert!(peer_health.degraded_token().is_cancelled());
+
+        // A subsequent successful RPC clears degradation and issues a fresh uncancelled token.
+        peer_health.record_success();
+        let recovered_token = peer_health.degraded_token();
+        assert!(!recovered_token.is_cancelled());
+        assert!(initial_token.is_cancelled(), "previously cancelled waiters stay cancelled");
+    }
+
+    #[tokio::test]
+    async fn test_peer_health_aware_writer_aborts_pending_shutdown_on_host_degradation() {
+        let peer_health = Arc::new(PeerHealthState::default());
+        let disk_health = Arc::new(DiskHealthTracker::new());
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let inner: FileWriter = Box::new(PendingShutdownTestWriter {
+            shutdown_gate: Some(rx),
+            dropped: Arc::clone(&dropped),
+        });
+        let mut writer =
+            PeerHealthAwareWriter::new(inner, Arc::clone(&disk_health), disk_health.faulty_token(), peer_health.degraded_token());
+        writer
+            .write_all(b"part-payload")
+            .await
+            .expect("buffered write should succeed");
+
+        let peer_health_bg = Arc::clone(&peer_health);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            peer_health_bg.record_unconditional_timeout("http://peer-writer-abort:9000/data/disk0");
+            peer_health_bg.record_unconditional_timeout("http://peer-writer-abort:9000/data/disk1");
+        });
+
+        let err = tokio::time::timeout(Duration::from_secs(2), writer.shutdown())
+            .await
+            .expect("shutdown should abort promptly on peer degradation")
+            .expect_err("shutdown should return TimedOut when peer degrades");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            matches!(DiskError::from(err), DiskError::Timeout),
+            "degraded-peer write abort must downcast to typed DiskError::Timeout for 503 quorum reduction"
+        );
+        assert!(dropped.load(Ordering::Acquire), "underlying stream writer should be dropped on abort");
+
+        // Subsequent polls after abort must continue returning TimedOut rather than hanging.
+        let follow_up = writer.shutdown().await.expect_err("follow-up shutdown should remain failed");
+        assert_eq!(follow_up.kind(), io::ErrorKind::TimedOut);
+        assert!(matches!(DiskError::from(follow_up), DiskError::Timeout));
+    }
+
+    #[tokio::test]
+    async fn test_peer_health_aware_writer_wakes_and_aborts_on_single_disk_faulty_transition() {
+        let peer_health = Arc::new(PeerHealthState::default());
+        let disk_health = Arc::new(DiskHealthTracker::new());
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let inner: FileWriter = Box::new(PendingShutdownTestWriter {
+            shutdown_gate: Some(rx),
+            dropped: Arc::clone(&dropped),
+        });
+        let mut writer =
+            PeerHealthAwareWriter::new(inner, Arc::clone(&disk_health), disk_health.faulty_token(), peer_health.degraded_token());
+        writer
+            .write_all(b"single-disk-payload")
+            .await
+            .expect("buffered write should succeed");
+
+        let disk_health_bg = Arc::clone(&disk_health);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            disk_health_bg.set_faulty();
+        });
+
+        let err = tokio::time::timeout(Duration::from_secs(2), writer.shutdown())
+            .await
+            .expect("shutdown should wake and abort promptly when DiskHealthTracker marks drive faulty")
+            .expect_err("shutdown should return BrokenPipe when drive faults");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(
+            matches!(DiskError::from(err), DiskError::FaultyDisk),
+            "faulty-disk write abort must downcast to typed DiskError::FaultyDisk"
+        );
+        assert!(dropped.load(Ordering::Acquire), "underlying stream writer should be dropped on abort");
+
+        // Verify quorum reduction classifies majority FaultyDisk aborts as ErasureWriteQuorum
+        // (HTTP 503 storage_write_quorum) rather than raw DiskError::Io (HTTP 500).
+        let quorum_errs = vec![
+            None,
+            None,
+            Some(DiskError::from(PeerHealthAwareWriter::aborted_error(io::ErrorKind::BrokenPipe))),
+            Some(DiskError::from(PeerHealthAwareWriter::aborted_error(io::ErrorKind::BrokenPipe))),
+            Some(DiskError::from(PeerHealthAwareWriter::aborted_error(io::ErrorKind::BrokenPipe))),
+            Some(DiskError::from(PeerHealthAwareWriter::aborted_error(io::ErrorKind::BrokenPipe))),
+        ];
+        assert_eq!(
+            crate::disk::error_reduce::reduce_write_quorum_errs(
+                &quorum_errs,
+                crate::disk::error_reduce::OBJECT_OP_IGNORED_ERRS,
+                4,
+            ),
+            Some(DiskError::ErasureWriteQuorum)
+        );
+        // And verify majority HostDegraded aborts reduce to typed DiskError::Timeout (HTTP 503 storage_timeout).
+        let timeout_errs = vec![
+            None,
+            None,
+            Some(DiskError::from(PeerHealthAwareWriter::aborted_error(io::ErrorKind::TimedOut))),
+            Some(DiskError::from(PeerHealthAwareWriter::aborted_error(io::ErrorKind::TimedOut))),
+            Some(DiskError::from(PeerHealthAwareWriter::aborted_error(io::ErrorKind::TimedOut))),
+            Some(DiskError::from(PeerHealthAwareWriter::aborted_error(io::ErrorKind::TimedOut))),
+        ];
+        assert_eq!(
+            crate::disk::error_reduce::reduce_write_quorum_errs(
+                &timeout_errs,
+                crate::disk::error_reduce::OBJECT_OP_IGNORED_ERRS,
+                4,
+            ),
+            Some(DiskError::Timeout)
+        );
+
+        // Once the drive recovers, DiskHealthTracker issues a fresh uncancelled faulty_token.
+        disk_health.set_ok();
+        assert!(!disk_health.faulty_token().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn test_peer_health_aware_writer_allows_slow_healthy_shutdown_to_complete() {
+        let peer_health = Arc::new(PeerHealthState::default());
+        let disk_health = Arc::new(DiskHealthTracker::new());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let inner: FileWriter = Box::new(PendingShutdownTestWriter {
+            shutdown_gate: Some(rx),
+            dropped: Arc::clone(&dropped),
+        });
+        let mut writer =
+            PeerHealthAwareWriter::new(inner, Arc::clone(&disk_health), disk_health.faulty_token(), peer_health.degraded_token());
+        writer.write_all(b"slow-healthy-part").await.expect("write should succeed");
+
+        // A single slow/timed-out sibling disk does not degrade the host; shutdown completes.
+        peer_health.record_unconditional_timeout("http://peer-writer-slow:9000/data/disk0");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = tx.send(());
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), writer.shutdown())
+            .await
+            .expect("healthy slow shutdown should complete")
+            .expect("healthy slow shutdown should succeed");
+        assert!(!dropped.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn test_remote_disk_create_and_append_file_fast_fail_when_peer_degraded() {
+        let transport = RecordingInternodeDataTransport::default();
+        let endpoint = Endpoint {
+            url: url::Url::parse("http://peer-degraded-create-test:9000/data/rustfs0").expect("valid test url"),
+            is_local: false,
+            pool_idx: 0,
+            set_idx: 0,
+            disk_idx: 0,
+        };
+        let disk_option = DiskOption {
+            cleanup: false,
+            health_check: false,
+        };
+        let remote_disk = RemoteDisk::new(&endpoint, &disk_option, Arc::new(transport.clone()))
+            .await
+            .expect("remote disk should initialize");
+
+        record_host_disk_timeout(
+            "http://peer-degraded-create-test:9000",
+            "http://peer-degraded-create-test:9000/data/rustfs0",
+        );
+        record_host_disk_timeout(
+            "http://peer-degraded-create-test:9000",
+            "http://peer-degraded-create-test:9000/data/rustfs1",
+        );
+
+        let create_err = match remote_disk.create_file("orig-bucket", "bucket", "object/part.1", 4096).await {
+            Ok(_) => panic!("create_file should fast-fail when peer host is degraded"),
+            Err(err) => err,
+        };
+        assert!(matches!(create_err, DiskError::Timeout), "expected Timeout, got {create_err:?}");
+
+        let append_err = match remote_disk.append_file("bucket", "object/part.2").await {
+            Ok(_) => panic!("append_file should fast-fail when peer host is degraded"),
+            Err(err) => err,
+        };
+        assert!(matches!(append_err, DiskError::Timeout), "expected Timeout, got {append_err:?}");
+        assert!(transport.calls().is_empty(), "degraded peer should skip opening transport streams");
+
+        clear_host_timeout_degradation("http://peer-degraded-create-test:9000");
+        remote_disk
+            .create_file("orig-bucket", "bucket", "object/part.3", 4096)
+            .await
+            .expect("create_file should succeed once peer recovers");
+        assert_eq!(transport.calls().len(), 1);
+    }
+
     #[tokio::test]
     #[serial(internode_metrics)]
     async fn test_remote_disk_read_file_stream_retries_once_on_retryable_open_read_error() {
@@ -14815,6 +15552,67 @@ mod tests {
             remote_disk.cancel_token.cancel();
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn part_txn_control_metadata_fast_fails_on_faulty_disk_and_degraded_host() {
+        let remote_disk = new_remote_disk_with_transport(Arc::new(RecordingInternodeDataTransport::default())).await;
+
+        remote_disk.peer_health.record_unconditional_timeout("disk-a");
+        remote_disk.peer_health.record_unconditional_timeout("disk-b");
+        assert!(matches!(
+            remote_disk
+                .read_all_control_metadata(".rustfs.sys/multipart", "u/part.1.meta")
+                .await,
+            Err(DiskError::Timeout)
+        ));
+        assert!(matches!(
+            remote_disk
+                .prepare_part_transaction(".rustfs.sys/tmp", "t/part.1", ".rustfs.sys/multipart", "u/part.1", Bytes::new())
+                .await,
+            Err(DiskError::Timeout)
+        ));
+        assert!(matches!(
+            remote_disk
+                .rename_part(".rustfs.sys/tmp", "t/part.1", ".rustfs.sys/multipart", "u/part.1", Bytes::new())
+                .await,
+            Err(DiskError::Timeout)
+        ));
+        assert!(matches!(
+            remote_disk
+                .settle_part_transaction(".rustfs.sys/multipart", "u/part.1", PartTransactionAction::Commit)
+                .await,
+            Err(DiskError::Timeout)
+        ));
+        assert!(matches!(
+            remote_disk
+                .read_part_integrity_header(".rustfs.sys/multipart", "u/part.1.idx", 32)
+                .await,
+            Err(DiskError::Timeout)
+        ));
+
+        remote_disk.peer_health.clear_degradation();
+        remote_disk.health.set_faulty();
+        assert!(matches!(
+            remote_disk
+                .read_all_control_metadata(".rustfs.sys/multipart", "u/part.1.meta")
+                .await,
+            Err(DiskError::FaultyDisk)
+        ));
+        assert!(matches!(
+            remote_disk
+                .settle_part_transaction(".rustfs.sys/multipart", "u/part.1", PartTransactionAction::Rollback)
+                .await,
+            Err(DiskError::FaultyDisk)
+        ));
+        assert!(matches!(
+            remote_disk
+                .read_part_integrity_header(".rustfs.sys/multipart", "u/part.1.idx", 32)
+                .await,
+            Err(DiskError::FaultyDisk)
+        ));
+
+        remote_disk.cancel_token.cancel();
     }
 
     #[tokio::test(start_paused = true)]
@@ -17422,8 +18220,8 @@ mod tests {
 
         let before_write = disk.host_completed_ops();
         record_host_disk_timeout(&addr, &format!("{addr}/disk0"));
-        record_host_disk_timeout(&addr, &format!("{addr}/disk1"));
-        assert!(is_host_timeout_degraded(&addr));
+        // One stale timeout leaves the write admissible. Two would intentionally fast-fail.
+        assert!(!is_host_timeout_degraded(&addr));
 
         let _writer = disk
             .create_file("bucket", "bucket", "object/part.1", 16)
@@ -17433,9 +18231,10 @@ mod tests {
             disk.host_completed_ops() > before_write,
             "successful HTTP data-plane open_write must advance host progress"
         );
+        record_host_disk_timeout(&addr, &format!("{addr}/disk1"));
         assert!(
             !is_host_timeout_degraded(&addr),
-            "successful HTTP data-plane open_write must clear stale host timeout degradation"
+            "successful HTTP data-plane open_write must clear the earlier disk timeout"
         );
 
         let before_read = disk.host_completed_ops();
@@ -17491,5 +18290,80 @@ mod tests {
         rustfs_protos::evict_failed_connection(&addr).await;
         clear_host_timeout_degradation(&addr);
         peer.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quorum_recovery_probe_deduplicates_in_flight_and_applies_failure_cooldown() {
+        let peer_health = PeerHealthState::default();
+        let ep0 = "http://127.0.0.1:59831/data0";
+        let ep1 = "http://127.0.0.1:59831/data1";
+
+        // 1. Concurrent probe on the same endpoint is deduplicated while another is in flight,
+        // while a sibling endpoint on the same peer can still probe concurrently.
+        let guard0 = peer_health
+            .try_begin_quorum_recovery_probe(ep0)
+            .expect("first probe on ep0 must be admitted");
+        let ep0_progress = guard0.progress_before;
+        assert!(
+            peer_health.try_begin_quorum_recovery_probe(ep0).is_none(),
+            "duplicate concurrent probe on the same endpoint must be suppressed"
+        );
+        let guard1 = peer_health
+            .try_begin_quorum_recovery_probe(ep1)
+            .expect("sibling endpoint probe must be admitted concurrently when peer is not in failure cooldown");
+        drop(guard0);
+        drop(guard1);
+
+        // 2. A failed recovery probe puts ONLY that endpoint in cooldown for
+        // QUORUM_RECOVERY_PROBE_FAIL_COOLDOWN; healthy sibling endpoints on the same peer
+        // remain probeable.
+        assert!(peer_health.record_quorum_recovery_probe_failure(ep0, ep0_progress));
+        assert!(
+            peer_health.try_begin_quorum_recovery_probe(ep0).is_none(),
+            "failed probe must suppress repeat probes on ep0 during cooldown"
+        );
+        let sibling_guard = peer_health
+            .try_begin_quorum_recovery_probe(ep1)
+            .expect("single-disk probe failure on ep0 must not suppress sibling endpoint ep1");
+        drop(sibling_guard);
+
+        // 3. Cooldown expires cleanly after QUORUM_RECOVERY_PROBE_FAIL_COOLDOWN.
+        tokio::time::advance(QUORUM_RECOVERY_PROBE_FAIL_COOLDOWN + Duration::from_millis(10)).await;
+        let mut recovered = peer_health
+            .try_begin_quorum_recovery_probe(ep0)
+            .expect("probe must be admitted again after cooldown expires");
+        recovered.succeeded = true;
+        drop(recovered);
+
+        // 4. Stale timed-out probe whose progress_before predates record_success() must NOT
+        // re-arm cooldown after recovery cleared it.
+        let stale_guard = peer_health
+            .try_begin_quorum_recovery_probe(ep0)
+            .expect("admit probe before concurrent success");
+        let stale_progress = stale_guard.progress_before;
+        peer_health.record_success();
+        drop(stale_guard);
+        assert!(
+            !peer_health.record_quorum_recovery_probe_failure(ep0, stale_progress),
+            "stale timed-out probe after record_success() must be ignored"
+        );
+        assert!(
+            peer_health.try_begin_quorum_recovery_probe(ep0).is_some(),
+            "stale timed-out probe must not re-arm cooldown after record_success()"
+        );
+
+        // 5. Any normal peer success clears an active per-endpoint failure cooldown immediately.
+        let active_guard = peer_health
+            .try_begin_quorum_recovery_probe(ep0)
+            .expect("admit probe for active failure test");
+        let active_progress = active_guard.progress_before;
+        drop(active_guard);
+        assert!(peer_health.record_quorum_recovery_probe_failure(ep0, active_progress));
+        assert!(peer_health.try_begin_quorum_recovery_probe(ep0).is_none());
+        peer_health.record_success();
+        assert!(
+            peer_health.try_begin_quorum_recovery_probe(ep0).is_some(),
+            "normal RPC progress must clear quorum recovery probe failure cooldown immediately"
+        );
     }
 }

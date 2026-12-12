@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{borrow::Borrow, collections::HashMap, fmt, sync::Arc};
 
-use super::replication_filemeta_boundary::metadata_keys;
 use crate::bucket::metadata::BucketMetadata;
 use rustfs_gateway_types::dto::Status;
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
@@ -296,17 +295,19 @@ impl ReplicationConfig {
         )
     }
 
+    /// Evaluates existing-object resync using the object and its current admission decision.
     pub async fn resync(
         &self,
-        oi: ObjectInfo,
-        dsc: ReplicateDecision,
+        oi: impl Borrow<ObjectInfo>,
+        dsc: impl Borrow<ReplicateDecision>,
         status: &HashMap<String, ReplicationStatusType>,
     ) -> ResyncDecision {
         if self.is_empty() {
             return ResyncDecision::default();
         }
 
-        let mut dsc = dsc;
+        let oi = oi.borrow();
+        let dsc = dsc.borrow();
 
         if heal_uses_delete_replication_path(oi.delete_marker, &oi.version_purge_status) {
             if !dsc.targets_map.is_empty() {
@@ -334,30 +335,29 @@ impl ReplicationConfig {
                 return ResyncDecision::default();
             }
 
+            let mut dsc = ReplicateDecision::default();
             for (arn, replicate) in targets {
                 dsc.set(ReplicateTargetDecision::new(arn, replicate, false));
             }
 
-            return self.resync_internal(oi, dsc, status);
+            return self.resync_internal(oi, &dsc, status);
         }
-
-        let mut user_defined = (*oi.user_defined).clone();
-        user_defined.remove(metadata_keys::REPLICATION_STATUS);
 
         let dsc = must_replicate(
             oi.bucket.as_str(),
             &oi.name,
-            MustReplicateOptions::new(&user_defined, (*oi.user_tags).clone(), ReplicationType::ExistingObject, false),
+            MustReplicateOptions::new(&oi.user_defined, (*oi.user_tags).clone(), ReplicationType::ExistingObject, false)
+                .without_replication_status_header(),
         )
         .await;
 
-        self.resync_internal(oi, dsc, status)
+        self.resync_internal(oi, &dsc, status)
     }
 
     fn resync_internal(
         &self,
-        oi: ObjectInfo,
-        dsc: ReplicateDecision,
+        oi: &ObjectInfo,
+        dsc: &ReplicateDecision,
         status: &HashMap<String, ReplicationStatusType>,
     ) -> ResyncDecision {
         let Some(remotes) = self.remotes.as_ref() else {

@@ -156,12 +156,24 @@ pub(super) fn skipped(identity: Option<HealObjectIdentity>, reason: &str) -> Opt
     })
 }
 
+#[cfg(test)]
 pub(super) async fn heal_object(
     storage: &dyn HealStorageAPI,
     options: &HealOpts,
     identity: HealObjectIdentity,
     task_id: &str,
     cancel: &tokio_util::sync::CancellationToken,
+) -> ((u64, Result<bool>), Option<ObjectRecord>) {
+    heal_object_with_runtime(storage, options, identity, task_id, cancel, &crate::sys::HealRuntime::default()).await
+}
+
+pub(super) async fn heal_object_with_runtime(
+    storage: &dyn HealStorageAPI,
+    options: &HealOpts,
+    identity: HealObjectIdentity,
+    task_id: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+    runtime: &crate::sys::HealRuntime,
 ) -> ((u64, Result<bool>), Option<ObjectRecord>) {
     let mut failures = 0;
     loop {
@@ -206,7 +218,7 @@ pub(super) async fn heal_object(
             failures += 1;
             tokio::select! {
                 _ = cancel.cancelled() => return ((size, Err(Error::TaskCancelled)), None),
-                _ = tokio::time::sleep(HealTask::bucket_object_retry_delay(task_id, failures)) => {}
+                _ = crate::sys::HealClock::sleep(runtime, HealTask::bucket_object_retry_delay(task_id, failures)) => {}
             }
             continue;
         }

@@ -36,6 +36,9 @@ pub(super) async fn physical_source(disk: &Arc<Disk>) -> Result<String, super::S
     let generation = match disk.get_disk_id().await {
         Ok(Some(id)) if !id.is_nil() => id.to_string(),
         Ok(None) | Err(super::DiskError::UnformattedDisk) => {
+            if crate::is_virtual_or_non_local_disk(disk) {
+                return Ok(format!("virtual|{endpoint}"));
+            }
             let path = disk.path();
             let stamp = DirectoryStamp::at(path.to_str().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?).await?;
             // Bucket creation and scanner startup can change the volume root's
@@ -249,7 +252,7 @@ struct Listing {
     reader: Option<DirectoryStream>,
     pending: Option<native_io::DirEntry>,
     delivery: Option<(native_io::DirEntry, bool)>,
-    classified: Option<Option<std::fs::FileType>>,
+    classified: Option<Option<native_io::EntryFileType>>,
     markers: [Option<native_io::DirEntry>; 2],
     abandoned: Option<super::DataUsageHashMap>,
     work: DirectoryWork,
@@ -366,6 +369,42 @@ pub(super) struct ScannerDirectory {
 }
 
 impl ScannerDirectory {
+    pub(super) async fn open_for_disk(
+        disk: &Arc<Disk>,
+        path: &str,
+        directory_name: &str,
+        scope: Option<DirectoryScope>,
+        budget: Arc<ScannerCycleBudget>,
+        saved: Option<Saved>,
+    ) -> io::Result<Self> {
+        if crate::is_virtual_or_non_local_disk(disk) {
+            let reader = DirectoryStream::open_virtual(disk, path, directory_name).await?;
+            let listing = Box::new(Listing {
+                reader: Some(reader),
+                pending: None,
+                delivery: None,
+                classified: None,
+                markers: [None, None],
+                abandoned: None,
+                work: DirectoryWork::default(),
+                failed: false,
+            });
+            return Ok(Self {
+                path: Arc::from(Path::new(path)),
+                scope: None,
+                directory_name: Arc::from(directory_name),
+                budget,
+                listing: Some(listing),
+                marker: 0,
+                enumeration_only: false,
+                resumed: false,
+                directory_replaced: false,
+                batch_entries: 0,
+            });
+        }
+        Self::open(path, directory_name, scope, budget, saved).await
+    }
+
     pub(super) async fn open(
         path: &str,
         directory_name: &str,

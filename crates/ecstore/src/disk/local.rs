@@ -20,7 +20,14 @@ mod read_path_tests;
 use self::commit::lock_rename_commit_directories;
 
 mod commit;
+mod delete_log;
+#[cfg(all(unix, any(test, feature = "test-util")))]
+pub use delete_log::committed_paths_for_test;
+#[cfg(feature = "fuzzing")]
+pub(crate) use delete_log::fuzz_decode as fuzz_decode_delete_log;
 pub(super) mod delete_recovery;
+#[cfg(all(test, unix))]
+pub(crate) use delete_log::force_enable_for_test as force_delete_log_for_test;
 pub(crate) use delete_recovery::DiscoverySession;
 mod delete_reserve;
 #[cfg(all(unix, test))]
@@ -65,7 +72,8 @@ use crate::disk::RUSTFS_META_MULTIPART_BUCKET;
 use crate::disk::disk_store::{get_drive_walkdir_stall_timeout, get_object_disk_read_timeout};
 use crate::disk::io_admission::ResourceIoUnit;
 use crate::disk::io_admission::{
-    DiskIoPermit, current_resource_unit, spawn_blocking_with_disk_io_permit, spawn_blocking_with_resource_ownership,
+    DiskIoClass, DiskIoPermit, current_disk_io_context, current_resource_unit, spawn_blocking_with_disk_io_permit,
+    spawn_blocking_with_resource_ownership,
 };
 use crate::disk::{
     BUCKET_META_PREFIX, CHECK_PART_FILE_CORRUPT, CHECK_PART_FILE_NOT_FOUND, CHECK_PART_SUCCESS, CHECK_PART_UNKNOWN,
@@ -77,12 +85,12 @@ use crate::disk::{
     SnapshotLeaseToken, UpdateMetadataOpts, VolumeInfo, WalkDirOptions, acquire_context_disk_io_permit, conv_part_err_to_int,
     endpoint::Endpoint,
     error::{DiskError, Error, FileAccessDeniedWithContext, Result},
-    error_conv::{to_access_error, to_file_error, to_unformatted_disk_error, to_volume_error},
-    format::FormatV3,
-    fs::{
-        O_APPEND, O_CREATE, O_RDONLY, O_TRUNC, O_WRONLY, access, cached_access, invalidate_bucket_cache, lstat, lstat_std,
-        remove_all_std, remove_std, rename,
+    error_conv::{
+        is_hardware_or_mount_io_error, is_timeout_io_error, to_access_error, to_file_error, to_unformatted_disk_error,
+        to_volume_error,
     },
+    format::FormatV3,
+    fs::{O_RDONLY, access, cached_access, invalidate_bucket_cache, lstat, lstat_std, remove_all_std, remove_std, rename},
     is_quota_mutation_fence_path, os,
     os::{check_path_length, is_dir_not_empty_error, is_empty_dir, is_root_disk, rename_all_ignore_missing_source},
     quota_mutation_fence_path,
@@ -311,6 +319,47 @@ struct ListingMetadataBatch {
     volume_dir: PathBuf,
     rx: tokio::sync::mpsc::UnboundedReceiver<ListingMetadataItem>,
     remaining: usize,
+}
+
+/// Batches a walk keeps reading beyond the one it consumes, each on its own
+/// blocking thread. One batch reads its objects one after the other while the
+/// walk waits for each of them, so a single listing is bound to one core.
+const LISTING_READ_AHEAD_BATCHES: usize = 3;
+
+/// Objects per batch while a walk reads ahead: a 1,000-key page is spread over
+/// all the batches in flight, which together read no further ahead than one
+/// batch of [`WALK_DIR_BATCH_SIZE`] does.
+#[cfg(not(test))]
+const LISTING_READ_AHEAD_BATCH_SIZE: usize = 64;
+#[cfg(test)]
+const LISTING_READ_AHEAD_BATCH_SIZE: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// Batches this thread's walks started ahead of the one they consumed.
+    static LISTING_READ_AHEAD_STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Most batches read ahead that this thread's walks held at once, over the
+    /// directory being read and every directory suspended above it.
+    static LISTING_READ_AHEAD_MOST_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The right of one walk on a disk to read ahead, released on drop. Only one
+/// walk per disk reads ahead at a time: concurrent listings already keep every
+/// core busy, and extra threads would only add handoffs.
+struct ListingReadAhead<'a>(&'a AtomicBool);
+
+impl<'a> ListingReadAhead<'a> {
+    fn try_start(slot: &'a AtomicBool) -> Option<Self> {
+        slot.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(slot))
+    }
+}
+
+impl Drop for ListingReadAhead<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 const LISTING_META_INITIAL_READ_BYTES: usize = 4 << 10;
@@ -588,6 +637,176 @@ fn read_listing_metadata_entry_std(
             counts_toward_limit,
         })
     }
+}
+
+/// Stamps object directories for the listing cache, reusing one handle on
+/// their parent directory while consecutive objects share it.
+#[derive(Default)]
+struct ListingStamper {
+    #[cfg(target_os = "linux")]
+    parent: Option<StamperParent>,
+}
+
+/// An `O_PATH` handle on a parent directory, the RustFS generations of its
+/// path and of every ancestor below the disk root when it was opened, and
+/// whether stamps on its filesystem can be trusted.
+#[cfg(target_os = "linux")]
+struct StamperParent {
+    path: PathBuf,
+    dir: std::fs::File,
+    generations: Vec<(usize, u64)>,
+    trusted: bool,
+}
+
+/// Attempts to stamp one object while RustFS keeps moving its parent or an
+/// ancestor; after that the listing reads the object without the cache.
+#[cfg(target_os = "linux")]
+const STAMP_ATTEMPTS: usize = 2;
+
+/// Whether no RustFS mutation has begun on these paths since their
+/// generations were observed, and none is in flight.
+#[cfg(target_os = "linux")]
+fn generations_unchanged(generations: &[(usize, u64)]) -> bool {
+    generations
+        .iter()
+        .all(|&(slot, generation)| dir_listing_cache::observe(slot) == (generation, 0))
+}
+
+impl ListingStamper {
+    #[cfg(target_os = "linux")]
+    fn stamps(&mut self, root: &os::PublicationRoot, object_dir: &Path) -> std::io::Result<dir_listing_cache::ObjectStamps> {
+        let (Some(parent), Some(name)) = (object_dir.parent(), object_dir.file_name()) else {
+            return Err(std::io::Error::new(ErrorKind::InvalidInput, "object directory without a parent"));
+        };
+        let mut meta_path = PathBuf::from(name);
+        meta_path.push(STORAGE_FORMAT_FILE);
+        // The handle follows the directory it was opened on. Once RustFS
+        // renames or removes that directory or any directory above it (a
+        // prefix delete moves it to the trash), the path may name another
+        // directory or none, so stamps taken through the old handle would
+        // describe objects the path no longer leads to. Such a mutation bumps
+        // the generation of the path it moves and of its ancestors, never of
+        // what lies below, so the generations of the parent's path and of
+        // every ancestor below the disk root are checked like a seqlock:
+        // observed before the handle is opened, again before it is reused,
+        // and again after the stamps. Stamps are returned only if none
+        // changed and nothing was in flight; otherwise the handle is dropped
+        // and the next attempt opens the path afresh.
+        for _ in 0..STAMP_ATTEMPTS {
+            if !self
+                .parent
+                .as_ref()
+                .is_some_and(|open| open.path.as_path() == parent && generations_unchanged(&open.generations))
+            {
+                self.parent = None;
+                let generations = dir_listing_cache::path_generations(parent)
+                    .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "object parent outside a disk root"))?;
+                let dir = root.open_path_directory(parent)?;
+                let trusted = dir_listing_cache::stamps_trusted_on(&dir, parent);
+                self.parent = Some(StamperParent {
+                    path: parent.to_path_buf(),
+                    dir,
+                    generations,
+                    trusted,
+                });
+            }
+            let Some(open) = &self.parent else {
+                return Err(std::io::Error::new(ErrorKind::NotFound, "object parent directory"));
+            };
+            if !open.trusted {
+                return Err(std::io::Error::new(ErrorKind::Unsupported, "no stamps on this filesystem"));
+            }
+            #[cfg(test)]
+            run_before_object_stamp(object_dir);
+            let dir = dir_listing_cache::Stamp::at(&open.dir, Path::new(name))?;
+            let meta = dir_listing_cache::Stamp::at(&open.dir, &meta_path)?;
+            // The generation loads must not move before the stamps.
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            if generations_unchanged(&open.generations) {
+                return Ok(dir_listing_cache::ObjectStamps { dir, meta });
+            }
+            self.parent = None;
+        }
+        Err(std::io::Error::new(ErrorKind::Interrupted, "object parent moved while it was stamped"))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn stamps(&mut self, _root: &os::PublicationRoot, _object_dir: &Path) -> std::io::Result<dir_listing_cache::ObjectStamps> {
+        Err(std::io::Error::new(ErrorKind::Unsupported, "listing caches run on Linux only"))
+    }
+}
+
+/// Runs once, right before the stamper stamps `object_dir`.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_before_object_stamp(object_dir: &Path, hook: impl FnOnce() + Send + 'static) {
+    BEFORE_OBJECT_STAMP
+        .lock()
+        .expect("object stamp hooks")
+        .push((object_dir.to_path_buf(), Box::new(hook)));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+type ObjectStampHook = (PathBuf, Box<dyn FnOnce() + Send>);
+
+#[cfg(all(test, target_os = "linux"))]
+static BEFORE_OBJECT_STAMP: std::sync::Mutex<Vec<ObjectStampHook>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(test, target_os = "linux"))]
+fn run_before_object_stamp(object_dir: &Path) {
+    let hook = {
+        let mut hooks = BEFORE_OBJECT_STAMP.lock().expect("object stamp hooks");
+        hooks
+            .iter()
+            .position(|(dir, _)| dir == object_dir)
+            .map(|index| hooks.swap_remove(index).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// [`read_listing_metadata_entry_std`], served from memory while the object
+/// directory and its `xl.meta` keep the stamps and the generation they were
+/// read under (see `dir_listing_cache`).
+fn read_listing_metadata_entry_cached(
+    root: &os::PublicationRoot,
+    object_dir: &Path,
+    stamper: &mut ListingStamper,
+) -> core::result::Result<ListingMetadataRead, ReadAllError> {
+    let Some(slot) = dir_listing_cache::directory_slot(object_dir) else {
+        return read_listing_metadata_entry_std(root, object_dir);
+    };
+    // Ticket, then stamps, then the read: a change after the stamps either
+    // shows in the generation or leaves the stamps behind.
+    let ticket = dir_listing_cache::ReadTicket::start(slot);
+    let stamps = stamper.stamps(root, object_dir).ok();
+    // Tests freeze the stamps of an object that still exists, so only the
+    // generation can tell a change, as after a wall-clock step back.
+    #[cfg(test)]
+    let stamps = stamps.map(|real| dir_listing_cache::frozen_object_stamps(object_dir).unwrap_or(real));
+    if let Some(stamps) = &stamps
+        && let Some(cached) = dir_listing_cache::lookup_object(object_dir, slot, stamps)
+    {
+        let cached = cached.read();
+        return Ok(ListingMetadataRead {
+            bytes: cached.bytes.to_vec(),
+            #[cfg(test)]
+            file_meta: FileMeta::load(&cached.bytes).ok(),
+            data_dirs: cached.data_dirs.to_vec(),
+            has_namespace_child_candidate: cached.has_namespace_child_candidate,
+            counts_toward_limit: cached.counts_toward_limit,
+        });
+    }
+    let read = read_listing_metadata_entry_std(root, object_dir)?;
+    if let Some(stamps) = stamps {
+        dir_listing_cache::install_object(object_dir, ticket, stamps, || dir_listing_cache::ObjectRead {
+            bytes: read.bytes.as_slice().into(),
+            data_dirs: read.data_dirs.as_slice().into(),
+            has_namespace_child_candidate: read.has_namespace_child_candidate,
+            counts_toward_limit: read.counts_toward_limit,
+        });
+    }
+    Ok(read)
 }
 
 pub(crate) fn inline_metadata_rollback_dir(version_id: Uuid, meta: &FileMeta) -> Uuid {
@@ -3092,6 +3311,7 @@ struct DirectWriteInner {
     direct_cleared: bool,
     // Moves with the file and bounce buffer into every native flush.
     _resource_unit: Option<ResourceIoUnit>,
+    _listing_ticket: WriteTicket,
     #[cfg(test)]
     before_write: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
@@ -3183,7 +3403,13 @@ struct DirectWriter {
 
 #[cfg(target_os = "linux")]
 impl DirectWriter {
-    fn new(file: std::fs::File, align: usize, capacity: usize, resource_unit: Option<ResourceIoUnit>) -> std::io::Result<Self> {
+    fn new(
+        file: std::fs::File,
+        align: usize,
+        capacity: usize,
+        resource_unit: Option<ResourceIoUnit>,
+        listing_ticket: WriteTicket,
+    ) -> std::io::Result<Self> {
         let memory = resource_unit
             .as_ref()
             .and_then(ResourceIoUnit::memory_budget)
@@ -3198,6 +3424,7 @@ impl DirectWriter {
             align,
             direct_cleared: false,
             _resource_unit: resource_unit,
+            _listing_ticket: listing_ticket,
             #[cfg(test)]
             before_write: None,
         };
@@ -3216,7 +3443,8 @@ impl DirectWriter {
     #[cfg(test)]
     fn from_std_file_for_test(file: std::fs::File, align: usize, capacity: usize) -> Self {
         assert_eq!(capacity % align, 0, "test capacity must be an alignment multiple");
-        Self::new(file, align, capacity, current_resource_unit()).expect("aligned buffer allocation")
+        let no_listing_mutation = Arc::new(dir_listing_cache::DirMutationTicket::begin(std::iter::empty::<&Path>()));
+        Self::new(file, align, capacity, current_resource_unit(), no_listing_mutation).expect("aligned buffer allocation")
     }
 
     /// Drive an in-flight flush to completion, returning the recovered inner
@@ -3374,6 +3602,7 @@ fn open_direct_writer(
     file_path: &Path,
     state: &DirectIoWriteState,
     resource_unit: Option<ResourceIoUnit>,
+    listing_ticket: &WriteTicket,
 ) -> Result<Option<DirectWriter>> {
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -3415,7 +3644,9 @@ fn open_direct_writer(
 
     let align = *state.align.get_or_init(|| probe_direct_io_align(&file));
     let capacity = direct_write_staging_capacity(align);
-    Ok(Some(DirectWriter::new(file, align, capacity, resource_unit).map_err(to_file_error)?))
+    Ok(Some(
+        DirectWriter::new(file, align, capacity, resource_unit, Arc::clone(listing_ticket)).map_err(to_file_error)?,
+    ))
 }
 
 #[cfg(unix)]
@@ -4469,11 +4700,12 @@ async fn read_dir_entries_with_walk_stall(path: &Path, count: i32, stall: Option
     Ok(names)
 }
 
-/// Kernel stamp of a directory, read off the async workers.
-async fn directory_stamp(path: &Path) -> Result<dir_listing_cache::DirStamp> {
+/// Kernel stamp of a directory, read off the async workers; an error where
+/// the listing cache does not trust stamps.
+async fn directory_stamp(path: &Path) -> Result<dir_listing_cache::Stamp> {
     let path = path.to_path_buf();
     let io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
-    spawn_blocking_with_disk_io_permit(io_permit, move || dir_listing_cache::DirStamp::of(&path).map_err(to_file_error))
+    spawn_blocking_with_disk_io_permit(io_permit, move || dir_listing_cache::Stamp::of_directory(&path).map_err(to_file_error))
         .await
         .map_err(DiskError::from)?
         .map_err(DiskError::from)
@@ -4922,6 +5154,7 @@ struct ResourceWriteInner {
     file: std::fs::File,
     buffer: super::io_admission::memory::BackgroundBuffer,
     _resource_unit: ResourceIoUnit,
+    _listing_ticket: WriteTicket,
     #[cfg(test)]
     before_write: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
@@ -4940,7 +5173,13 @@ struct ResourceFileWriter {
 }
 
 impl ResourceFileWriter {
-    fn new(file: std::fs::File, resource_unit: ResourceIoUnit, reclaim_len: usize, reclaim_on_shutdown: bool) -> Self {
+    fn new(
+        file: std::fs::File,
+        resource_unit: ResourceIoUnit,
+        reclaim_len: usize,
+        reclaim_on_shutdown: bool,
+        listing_ticket: WriteTicket,
+    ) -> Self {
         #[cfg(target_os = "macos")]
         if reclaim_on_shutdown {
             let _ = set_std_fd_nocache(&file);
@@ -4952,6 +5191,7 @@ impl ResourceFileWriter {
                 file,
                 buffer: super::io_admission::memory::BackgroundBuffer::new(resource_unit.memory_budget()),
                 _resource_unit: resource_unit,
+                _listing_ticket: listing_ticket,
                 #[cfg(test)]
                 before_write: None,
             })),
@@ -5171,14 +5411,25 @@ fn take_presynced_tmp_file(file: &Path) -> bool {
     PRESYNCED_TMP_FILES.remove(file).is_some()
 }
 
+/// A RustFS namespace mutation that a file writer holds for its whole life:
+/// opening may create the file and its parent directories, and every write
+/// changes the file. Each blocking task that touches the file moves a clone
+/// along with it, so the mutation ends only after the last system call on
+/// the file returns, even if the writer is dropped first.
+type WriteTicket = Arc<dir_listing_cache::DirMutationTicket>;
+
+fn write_ticket(file_path: &Path) -> WriteTicket {
+    Arc::new(dir_listing_cache::DirMutationTicket::begin([file_path]))
+}
+
+/// Creates the file and possibly its parent directories, under the
+/// writer's [`WriteTicket`].
 fn open_lazy_local_file_std(
     file_path: &Path,
     volume_dir: &Path,
     _reclaim_on_shutdown: bool,
     parent_exists: bool,
 ) -> std::io::Result<std::fs::File> {
-    // Creates the file and possibly its parent directories.
-    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([file_path]);
     let mut open_opts = std::fs::OpenOptions::new();
     open_opts.write(true).create(true).truncate(true);
     let file = match parent_exists.then(|| open_opts.open(file_path)) {
@@ -5256,6 +5507,7 @@ pub(crate) struct LazyLocalFileWriter {
     last_integrity_digest: Option<[u8; 32]>,
     pending_integrity_idx: Option<(String, Bytes)>,
     state: LazyLocalFileWriterState,
+    listing_ticket: WriteTicket,
 }
 
 type LazyWriteResult = std::io::Result<(Option<std::fs::File>, usize, Option<[u8; 32]>)>;
@@ -5269,6 +5521,7 @@ enum LazyLocalFileWriterState {
 }
 
 impl LazyLocalFileWriter {
+    #[expect(clippy::too_many_arguments)]
     fn new(
         file_path: PathBuf,
         volume_dir: PathBuf,
@@ -5277,6 +5530,7 @@ impl LazyLocalFileWriter {
         sync_on_close: bool,
         mark_dir_presynced: bool,
         parent_exists: bool,
+        listing_ticket: WriteTicket,
     ) -> Self {
         Self {
             file_path,
@@ -5290,6 +5544,15 @@ impl LazyLocalFileWriter {
             last_integrity_digest: None,
             pending_integrity_idx: None,
             state: LazyLocalFileWriterState::Unopened,
+            listing_ticket,
+        }
+    }
+
+    /// A plain writer on a file already open, e.g. for appending.
+    fn opened(file: std::fs::File, file_path: PathBuf, volume_dir: PathBuf, listing_ticket: WriteTicket) -> Self {
+        Self {
+            state: LazyLocalFileWriterState::Open(file),
+            ..Self::new(file_path, volume_dir, 0, false, false, false, true, listing_ticket)
         }
     }
 
@@ -5310,7 +5573,9 @@ impl LazyLocalFileWriter {
         let parent_exists = self.parent_exists;
         let volume_dir_for_presync = (close_after && sync_on_close).then(|| self.volume_dir.clone());
         self.last_integrity_digest = None;
+        let listing_ticket = Arc::clone(&self.listing_ticket);
         let write_and_finish = move |mut file: std::fs::File, file_path: PathBuf| {
+            let _listing_ticket = listing_ticket;
             let digest = match integrity_spec {
                 Some((part, stripe, coding_index)) => {
                     Some(part.shard_digest(stripe, coding_index, &payload).map_err(|_| {
@@ -5510,7 +5775,9 @@ impl AsyncWrite for LazyLocalFileWriter {
                     let volume_dir = self.volume_dir.clone();
                     let reclaim_on_shutdown = self.reclaim_on_shutdown;
                     let parent_exists = self.parent_exists;
+                    let listing_ticket = Arc::clone(&self.listing_ticket);
                     self.state = LazyLocalFileWriterState::Closing(tokio::task::spawn_blocking(move || {
+                        let _listing_ticket = listing_ticket;
                         open_lazy_local_file_std(&file_path, &volume_dir, reclaim_on_shutdown, parent_exists).map(drop)
                     }));
                 }
@@ -5522,7 +5789,9 @@ impl AsyncWrite for LazyLocalFileWriter {
                     let reclaim_on_shutdown = self.reclaim_on_shutdown;
                     let sync_on_close = self.sync_on_close;
                     let mark_dir_presynced = self.mark_dir_presynced;
+                    let listing_ticket = Arc::clone(&self.listing_ticket);
                     self.state = LazyLocalFileWriterState::Closing(tokio::task::spawn_blocking(move || {
+                        let _listing_ticket = listing_ticket;
                         let idx_written = if let Some((idx_file_name, idx_payload)) = pending_idx {
                             let parent = file_path.parent().ok_or_else(|| {
                                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
@@ -5883,26 +6152,6 @@ impl StdBackend {
         )
     }
 
-    async fn open_file(&self, path: impl AsRef<Path>, mode: usize, skip_parent: impl AsRef<Path>) -> Result<File> {
-        if mode == O_CREATE | O_WRONLY | O_TRUNC {
-            os::record_native_publication(path.as_ref());
-        }
-        let mut skip_parent = skip_parent.as_ref();
-        if skip_parent.as_os_str().is_empty() {
-            skip_parent = self.io_root();
-        }
-
-        if let Some(parent) = path.as_ref().parent()
-            && parent != skip_parent
-        {
-            os::make_dir_all(parent, skip_parent).await?;
-        }
-
-        let f = super::fs::open_file(path.as_ref(), mode).await.map_err(to_file_error)?;
-
-        Ok(f)
-    }
-
     async fn open_resource_reader(
         &self,
         path: PathBuf,
@@ -5951,7 +6200,13 @@ impl StdBackend {
         .map_err(DiskError::from)?
     }
 
-    async fn open_resource_writer(&self, path: PathBuf, mode: WriteMode, resources: ResourceIoUnit) -> Result<FileWriter> {
+    async fn open_resource_writer(
+        &self,
+        path: PathBuf,
+        mode: WriteMode,
+        resources: ResourceIoUnit,
+        listing_ticket: WriteTicket,
+    ) -> Result<FileWriter> {
         #[cfg(target_os = "linux")]
         let mount_lease = self.mount_lease.clone();
         tokio::task::spawn_blocking(move || {
@@ -5988,7 +6243,8 @@ impl StdBackend {
                 }
             };
             let file = options.open(path).map_err(to_file_error)?;
-            Ok(Box::new(ResourceFileWriter::new(file, resources, reclaim_len, reclaim_on_shutdown)) as FileWriter)
+            let writer = ResourceFileWriter::new(file, resources, reclaim_len, reclaim_on_shutdown, listing_ticket);
+            Ok(Box::new(writer) as FileWriter)
         })
         .await
         .map_err(DiskError::from)?
@@ -6547,7 +6803,7 @@ impl LocalIoBackend for StdBackend {
                 record_mmap_copy_stage(metrics, metrics.metadata_validate_stage, metadata_validate_start);
             }
 
-            let mut f = self.open_file(file_path, O_RDONLY, volume_dir).await?;
+            let mut f = self.open_file_read_only(file_path).await?;
 
             if offset > 0 {
                 f.seek(SeekFrom::Start(offset as u64)).await?;
@@ -6662,6 +6918,9 @@ impl LocalIoBackend for StdBackend {
                                         || (file_name.starts_with(".part.1.") && file_name.contains(".proof.")))));
                     }
                 }
+                // A namespace mutation of every directory above the file
+                // until the writer and its last system call are done.
+                let listing_ticket = write_ticket(&file_path);
 
                 // O_DIRECT streaming write (Linux, opt-in): shard bytes stream
                 // straight to the device so the commit-point fdatasync no longer
@@ -6679,9 +6938,10 @@ impl LocalIoBackend for StdBackend {
                     os::record_native_publication(&direct_path);
                     let resource_unit = current_resource_unit();
                     let mount_lease = self.mount_lease.clone();
+                    let direct_ticket = Arc::clone(&listing_ticket);
                     let direct = tokio::task::spawn_blocking(move || {
                         let _mount_lease = mount_lease;
-                        open_direct_writer(&direct_path, &write_state, resource_unit)
+                        open_direct_writer(&direct_path, &write_state, resource_unit, &direct_ticket)
                     })
                     .await
                     .map_err(|err| DiskError::other(format!("O_DIRECT open task failed: {err}")))??;
@@ -6696,7 +6956,7 @@ impl LocalIoBackend for StdBackend {
                     if let Some(parent) = file_path.parent() {
                         os::make_dir_all(parent, &volume_dir).await?;
                     }
-                    return self.open_resource_writer(file_path, mode, resources).await;
+                    return self.open_resource_writer(file_path, mode, resources, listing_ticket).await;
                 }
 
                 let reclaim_on_shutdown = force_reclaim_cache || should_reclaim_file_cache_after_write(size_hint);
@@ -6708,6 +6968,7 @@ impl LocalIoBackend for StdBackend {
                     sync_on_close,
                     mark_dir_presynced,
                     parent_exists,
+                    listing_ticket,
                 )))
             }
             WriteMode::Append => {
@@ -6719,19 +6980,38 @@ impl LocalIoBackend for StdBackend {
                 }
 
                 check_path_length(file_path.to_string_lossy().as_ref())?;
+                let listing_ticket = write_ticket(&file_path);
 
+                if let Some(parent) = file_path.parent()
+                    && parent != volume_dir
+                {
+                    os::make_dir_all(parent, &volume_dir).await?;
+                }
                 if let Some(resources) = current_resource_unit() {
-                    if let Some(parent) = file_path.parent()
-                        && parent != volume_dir
-                    {
-                        os::make_dir_all(parent, &volume_dir).await?;
-                    }
-                    return self.open_resource_writer(file_path, mode, resources).await;
+                    return self.open_resource_writer(file_path, mode, resources, listing_ticket).await;
                 }
 
-                let f = self.open_file(file_path, O_CREATE | O_APPEND | O_WRONLY, volume_dir).await?;
-
-                Ok(Box::new(f))
+                // The open task holds the ticket, so a caller cancelled while
+                // the open is queued or running cannot end the mutation first.
+                os::record_native_publication(&file_path);
+                let open_ticket = Arc::clone(&listing_ticket);
+                let open_path = file_path.clone();
+                let file = super::io_admission::spawn_blocking_with_resource_ownership(move || {
+                    let _listing_ticket = open_ticket;
+                    #[cfg(all(test, not(windows)))]
+                    os::prepared_publication_test_hooks::run(
+                        os::prepared_publication_test_hooks::Stage::NativeCreateOpen,
+                        &open_path,
+                    );
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&open_path)
+                        .map_err(to_file_error)
+                })
+                .await
+                .map_err(DiskError::from)??;
+                Ok(Box::new(LazyLocalFileWriter::opened(file, file_path, volume_dir, listing_ticket)))
             }
         }
     }
@@ -8656,6 +8936,9 @@ pub struct LocalDisk {
     publication_root: os::PublicationRoot,
     publication_history: Option<os::NativePublicationRegistration>,
     delete_reserve: Arc<delete_reserve::DeleteReserve>,
+    /// Group-committed delete log (`RUSTFS_DELETE_LOG_ENABLE`); `None` keeps
+    /// the per-object barriers.
+    delete_log: Option<Arc<delete_log::DeleteLog>>,
     multipart_proof_authority: parking_lot::RwLock<Option<crate::disk::multipart_source::ProofVerificationContext>>,
     missing_abort_fences: Arc<multipart_source_state::MissingAbortFenceSet>,
     pub(crate) usage_watch_binding: Arc<super::usage_watch::DiskUsageWatchBinding>,
@@ -8682,6 +8965,8 @@ pub struct LocalDisk {
     endpoint_pool_idx: std::sync::atomic::AtomicI32,
     pub disk_info_cache: Arc<Cache<DiskInfo>>,
     pub scanning: Arc<AtomicU32>,
+    /// Held by the walk reading listing metadata ahead (see [`ListingReadAhead`]).
+    listing_read_ahead: AtomicBool,
     pub rotational: bool,
     pub fstype: String,
     pub major: u64,
@@ -9383,31 +9668,6 @@ impl LocalDisk {
         .await
         .map_err(DiskError::from)?;
 
-        let startup_cleanup_ready = Arc::new(AtomicU32::new(u32::from(!cleanup)));
-        let startup_cleanup_notify = Arc::new(Notify::new());
-
-        if cleanup
-            && let Err(err) = Self::cleanup_tmp_on_startup(
-                &io_root,
-                &publication_root,
-                startup_cleanup_ready.clone(),
-                startup_cleanup_notify.clone(),
-            )
-            .await
-        {
-            startup_cleanup_ready.store(1, Ordering::Release);
-            startup_cleanup_notify.notify_waiters();
-            warn!(
-                event = EVENT_DISK_LOCAL_STARTUP_CLEANUP,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
-                root = ?root,
-                state = "failed",
-                error = ?err,
-                "Local disk startup cleanup failed"
-            );
-        }
-
         // Use optimized path resolution instead of absolutize_virtually
         let format_path = root.join(RUSTFS_META_BUCKET).join(super::FORMAT_CONFIG_FILE);
         let io_format_path = io_root.join(RUSTFS_META_BUCKET).join(super::FORMAT_CONFIG_FILE);
@@ -9454,6 +9714,48 @@ impl LocalDisk {
             }
         }
 
+        // Replay only after the disk format and slot have been checked,
+        // before startup cleanup or requests can touch the namespace.
+        let (log_root, log_enabled) = (io_root.clone(), delete_log::enabled());
+        let log_publication_root = publication_root.clone();
+        let lease = os::acquire_namespace_mutation_lease_with_owner(&io_root, None).await;
+        let delete_log = os::run_blocking_namespace_operation_with_sync(lease, true, move || {
+            // The async caller can be cancelled before the worker opens its own
+            // handle. Keep the descriptor behind log_root alive until then.
+            let _publication_root = log_publication_root;
+            delete_log::DeleteLog::open(&log_root, log_enabled)
+        })
+        .await
+        .inspect_err(|err| {
+            log_startup_disk_io_error("delete_log_replay", &root, err);
+        })
+        .map_err(map_startup_root_io_error)?;
+
+        let startup_cleanup_ready = Arc::new(AtomicU32::new(u32::from(!cleanup)));
+        let startup_cleanup_notify = Arc::new(Notify::new());
+
+        if cleanup
+            && let Err(err) = Self::cleanup_tmp_on_startup(
+                &io_root,
+                &publication_root,
+                startup_cleanup_ready.clone(),
+                startup_cleanup_notify.clone(),
+            )
+            .await
+        {
+            startup_cleanup_ready.store(1, Ordering::Release);
+            startup_cleanup_notify.notify_waiters();
+            warn!(
+                event = EVENT_DISK_LOCAL_STARTUP_CLEANUP,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                root = ?root,
+                state = "failed",
+                error = ?err,
+                "Local disk startup cleanup failed"
+            );
+        }
+
         let format_info = FormatInfo {
             id,
             data: format_data,
@@ -9462,63 +9764,91 @@ impl LocalDisk {
             slot_cohort,
         };
         let root_clone = root.clone();
+        let cached_physical_device_ids: Arc<OnceLock<Vec<String>>> = Arc::new(OnceLock::new());
         let update_fn: UpdateFn<DiskInfo> = Box::new(move || {
             let disk_id = id;
             let root = root_clone.clone();
+            let physical_device_ids_cell = Arc::clone(&cached_physical_device_ids);
             Box::pin(async move {
-                match get_disk_info(root.clone()).await {
-                    Ok((info, is_root_disk)) => {
-                        let physical_device_ids = match win32_volume_path(&root).and_then(|volume_path| {
-                            rustfs_utils::os::get_physical_device_ids(volume_path.to_string_lossy().as_ref())
-                        }) {
-                            Ok(ids) => ids,
-                            Err(err) => {
-                                warn!(
-                                    event = EVENT_DISK_LOCAL_STARTUP_CLEANUP,
-                                    component = LOG_COMPONENT_ECSTORE,
-                                    subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
-                                    root = ?root,
-                                    state = "physical_device_id_lookup_failed",
-                                    error = ?err,
-                                    "Disk local startup metadata lookup failed"
-                                );
-                                Vec::new()
-                            }
+                let root_disk_threshold = runtime_sources::root_disk_threshold_for_erasure_disk().await;
+                let probe =
+                    tokio::task::spawn_blocking(move || -> Result<(rustfs_utils::os::DiskInfo, bool, Vec<String>, bool)> {
+                        let drive_path = root.to_string_lossy().to_string();
+                        check_path_length(&drive_path)?;
+                        let disk_info = win32_volume_path(Path::new(&drive_path))
+                            .and_then(|volume_path| get_info(&volume_path))
+                            .inspect_err(|err| {
+                                log_startup_disk_io_error("get_disk_info_stat", Path::new(&drive_path), err);
+                            })?;
+                        let is_root_disk = match root_disk_threshold {
+                            Some(threshold) if threshold > 0 => disk_info.total <= threshold,
+                            Some(_) => is_root_disk(&drive_path, SLASH_SEPARATOR).unwrap_or_default(),
+                            None => false,
                         };
+                        let physical_device_ids = physical_device_ids_cell
+                            .get_or_init(|| {
+                                match win32_volume_path(&root).and_then(|volume_path| {
+                                    rustfs_utils::os::get_physical_device_ids(volume_path.to_string_lossy().as_ref())
+                                }) {
+                                    Ok(ids) => ids,
+                                    Err(err) => {
+                                        warn!(
+                                            event = EVENT_DISK_LOCAL_STARTUP_CLEANUP,
+                                            component = LOG_COMPONENT_ECSTORE,
+                                            subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                                            root = ?root,
+                                            state = "physical_device_id_lookup_failed",
+                                            error = ?err,
+                                            "Disk local startup metadata lookup failed"
+                                        );
+                                        Vec::new()
+                                    }
+                                }
+                            })
+                            .clone();
                         // An erasure-set heal drops a marker on the disks it is
                         // rebuilding (see rustfs-heal); surface it so scanner
                         // coordination, lock selection and admin/metrics see
-                        // the rebuild. Refreshed with this cache (~1s).
-                        let healing = tokio::fs::try_exists(root.join(RUSTFS_META_BUCKET).join(super::HEALING_MARKER_PATH))
-                            .await
+                        // the rebuild. Refreshed with this cache (~2s).
+                        let healing = root
+                            .join(RUSTFS_META_BUCKET)
+                            .join(super::HEALING_MARKER_PATH)
+                            .try_exists()
                             .unwrap_or(false);
-                        let disk_info = DiskInfo {
-                            total: info.total,
-                            free: info.free,
-                            used: info.used,
-                            used_inodes: info.files.saturating_sub(info.ffree),
-                            free_inodes: info.ffree,
-                            major: info.major,
-                            minor: info.minor,
-                            fs_type: info.fstype,
-                            root_disk: is_root_disk,
-                            physical_device_ids,
-                            id: disk_id,
-                            healing,
-                            ..Default::default()
-                        };
-                        // if root {
-                        //     return Err(Error::new(DiskError::DriveIsRoot));
-                        // }
+                        Ok((disk_info, is_root_disk, physical_device_ids, healing))
+                    })
+                    .await
+                    .map_err(DiskError::from)?;
 
-                        Ok(disk_info)
-                    }
+                match probe {
+                    Ok((info, is_root_disk, physical_device_ids, healing)) => Ok(DiskInfo {
+                        total: info.total,
+                        free: info.free,
+                        used: info.used,
+                        used_inodes: info.files.saturating_sub(info.ffree),
+                        free_inodes: info.ffree,
+                        major: info.major,
+                        minor: info.minor,
+                        fs_type: info.fstype,
+                        root_disk: is_root_disk,
+                        physical_device_ids,
+                        id: disk_id,
+                        healing,
+                        ..Default::default()
+                    }),
                     Err(err) => Err(err.into()),
                 }
             })
         });
 
-        let cache = Cache::new(update_fn, Duration::from_secs(1), Opts::default());
+        let cache = Cache::new(
+            update_fn,
+            Duration::from_secs(2),
+            Opts {
+                return_last_good: true,
+                no_wait: true,
+            },
+        );
 
         // TODO(backlog): add O_DIRECT I/O support for performance-critical paths
         // TODO(backlog): populate DiskInfo in constructor
@@ -9527,6 +9857,7 @@ impl LocalDisk {
         super::dir_listing_cache::register_disk_root(&[root.as_path(), io_root.as_path()]);
         let mut disk = Self {
             delete_reserve,
+            delete_log,
             multipart_index,
             root: root.clone(),
             publication_root,
@@ -9547,6 +9878,7 @@ impl LocalDisk {
             format_control_key,
             disk_info_cache: Arc::new(cache),
             scanning: Arc::new(AtomicU32::new(0)),
+            listing_read_ahead: AtomicBool::new(false),
             rotational: Default::default(),
             fstype: Default::default(),
             minor: Default::default(),
@@ -10802,7 +11134,7 @@ impl LocalDisk {
         // Lock ordering: metadata_lock -> volume_lock -> namespace_lock.
         let metadata_lock = os::lookup_metadata_mutation_lock(&object_path);
         let mut namespace_owner: Option<Arc<dyn Send + Sync>> =
-            Some(os::acquire_metadata_mutation_lease_with_lock(&metadata_lock, namespace_owner).await);
+            Some(os::acquire_metadata_mutation_lease_with_lock(&metadata_lock, namespace_owner).await?);
         let mut volume_lock_opt = None;
         if opts.recoverable_delete || (opts.undo_write && opts.undo_delete) || opts.expected_overwrite.is_some() {
             let volume_lock = os::disk_volume_mutation_lock(&self.root, volume);
@@ -11699,7 +12031,7 @@ impl LocalDisk {
         {
             if opt.old_data_dir == Some(transaction_id) {
                 let object_path = self.get_object_path(volume, object)?;
-                namespace_owner = Some(os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await);
+                namespace_owner = Some(os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await?);
                 let handled = self
                     .finish_delete_transaction_with_namespace_owner(
                         volume,
@@ -11910,7 +12242,7 @@ impl LocalDisk {
             // A snapshot may postpone this mutation until after the caller's
             // object lock is released. Recheck metadata and recovery obligations
             // under the same metadata -> namespace order as normal publication.
-            let owner = os::acquire_metadata_mutation_lease(&self.get_object_path(volume, object)?, namespace_owner).await;
+            let owner = os::acquire_metadata_mutation_lease(&self.get_object_path(volume, object)?, namespace_owner).await?;
             if self.has_delete_transaction_evidence(volume, object).await? {
                 return Err(DiskError::DiskOngoingReq);
             }
@@ -12537,9 +12869,18 @@ impl LocalDisk {
         let mount_lease = self.mount_lease.clone();
         let volume_str = volume.to_owned();
         let root = self.publication_root.clone();
+        let use_object_cache = dir_listing_cache::objects_enabled();
         let remaining = object_names.len();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(spawn_blocking_with_disk_io_permit(io_permit, move || {
+            let mut stamper = ListingStamper::default();
+            let mut read_entry = |object_dir: &Path| {
+                if use_object_cache {
+                    read_listing_metadata_entry_cached(&root, object_dir, &mut stamper)
+                } else {
+                    read_listing_metadata_entry_std(&root, object_dir)
+                }
+            };
             stream_listing_metadata_batch(&object_names, tx, |object_name| {
                 let (bucket_path, object_dir) = build_local_disk_object_path(&io_root, &volume_str, object_name);
                 #[cfg(target_os = "linux")]
@@ -12547,7 +12888,7 @@ impl LocalDisk {
                     if let Err(err) = check_local_disk_object_path_components(&io_root, &bucket_path, &object_dir) {
                         return Err(ReadAllError::Disk(err));
                     }
-                    match read_listing_metadata_entry_std(&root, &object_dir) {
+                    match read_entry(&object_dir) {
                         Ok(read) => Ok(read),
                         Err(err) => {
                             if let Err(path_err) =
@@ -12563,7 +12904,7 @@ impl LocalDisk {
                 #[cfg(not(target_os = "linux"))]
                 {
                     match check_local_disk_valid_object_path(&io_root, &bucket_path, &object_dir) {
-                        Ok(()) => read_listing_metadata_entry_std(&root, &object_dir),
+                        Ok(()) => read_entry(&object_dir),
                         Err(err) => Err(ReadAllError::Disk(err)),
                     }
                 }
@@ -12779,7 +13120,7 @@ impl LocalDisk {
         pool_meta_native::reject_noncanonical_object(&self.root, volume, path)?;
         let object_path = self.get_object_path(volume, path)?;
         let mut namespace_owner: Option<Arc<dyn Send + Sync>> =
-            Some(os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await);
+            Some(os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await?);
         if opts.recoverable_delete || (opts.undo_write && opts.undo_delete) {
             let volume_guard = os::disk_volume_mutation_lock(&self.root, volume).read_owned().await;
             namespace_owner = Some(Arc::new((namespace_owner, volume_guard)));
@@ -12826,6 +13167,27 @@ impl LocalDisk {
                 namespace_owner.clone(),
             )
             .await;
+        }
+
+        // With the delete log on, DeleteObjects keys take the fused fast path
+        // of DeleteObject (one version, no generation guard), so they log too.
+        if self.delete_log.is_some()
+            && expected_current.is_none()
+            && let [fi] = fis
+            && let Some(rollback_dir) = opts.old_data_dir
+            && let Some(()) = self
+                .try_fused_recoverable_delete_version_with_paths(
+                    volume,
+                    path,
+                    fi,
+                    opts,
+                    rollback_dir,
+                    namespace_owner.clone(),
+                    None,
+                )
+                .await?
+        {
+            return Ok(());
         }
 
         let (data, _) = match self
@@ -12946,8 +13308,9 @@ impl LocalDisk {
                     || should_fail_after_delete_data_staged(path))
             {
                 let rollback_path = object_dir.join(rollback_dir.to_string());
-                os::record_native_publication(&rollback_path);
-                if let Err(err) = fs::create_dir_all(&rollback_path).await {
+                // A namespace mutation of the object directory, like the
+                // single-version path: listings must not keep its old read.
+                if let Err(err) = os::create_dir_all_with_namespace_owner(&rollback_path, namespace_owner.clone()).await {
                     let err: DiskError = to_file_error(err).into();
                     if reserved_version_delete {
                         return Err(self
@@ -13624,12 +13987,17 @@ impl LocalDisk {
             #[cfg(test)]
             run_owned_file_before_open(&path);
 
-            let (mut file, parent_handle) = if sync == SyncMode::FileAndDir {
-                root.create_truncate_with_parent(&path)?
-            } else {
-                (root.create_truncate(&path)?, None)
-            };
-            std::io::Write::write_all(&mut file, data.as_ref())?;
+            // Creating or rewriting a file in place (`xl.meta` through the
+            // DiskAPI, say) changes what listings read from its directory.
+            let (file, parent_handle) = dir_listing_cache::with_namespace_change([path.as_path()], || {
+                let (mut file, parent_handle) = if sync == SyncMode::FileAndDir {
+                    root.create_truncate_with_parent(&path)?
+                } else {
+                    (root.create_truncate(&path)?, None)
+                };
+                std::io::Write::write_all(&mut file, data.as_ref())?;
+                Ok::<_, std::io::Error>((file, parent_handle))
+            })?;
             if sync != SyncMode::None {
                 file.sync_data()?;
                 // FileOnly callers rename the file away, so the tmp
@@ -13901,6 +14269,8 @@ impl LocalDisk {
             dir_stack: Vec<PendingDirectory>,
             remaining_hidden: usize,
             prefetched_batch: Option<ListingMetadataBatch>,
+            /// Batches read ahead, each with the index in `entries` of its first object.
+            read_ahead: std::collections::VecDeque<(usize, ListingMetadataBatch)>,
             adaptive_batch_cap: usize,
             cached_tail: Option<CachedDirTail>,
         }
@@ -13939,6 +14309,8 @@ impl LocalDisk {
         let bounded_probe =
             !opts.recursive && !opts.incl_deleted && !opts.skip_hidden_prefix_check && opts.hidden_entry_budget > 0;
         let stall = opts.stall_timeout_duration();
+        let may_read_ahead = !current_disk_io_context().is_some_and(|context| context.class == DiskIoClass::Background);
+        let mut read_ahead_slot = None;
         let mut initial_prefix = prefix.as_str();
         let mut next_dir = Some((current, skip_current_dir_object, multipart_dir_to_skip));
         let mut ancestors = Vec::new();
@@ -14201,6 +14573,7 @@ impl LocalDisk {
                     dir_stack: Vec::new(),
                     remaining_hidden: opts.hidden_entry_budget,
                     prefetched_batch: None,
+                    read_ahead: std::collections::VecDeque::new(),
                     adaptive_batch_cap: WALK_DIR_BATCH_SIZE,
                     cached_tail,
                 }
@@ -14219,6 +14592,7 @@ impl LocalDisk {
                     dir_stack,
                     remaining_hidden,
                     prefetched_batch,
+                    read_ahead,
                     adaptive_batch_cap,
                     cached_tail,
                 } = &mut frame;
@@ -14228,6 +14602,7 @@ impl LocalDisk {
                     && tail.fill(entries)
                 {
                     *entry_idx = 0;
+                    read_ahead.clear();
                 }
 
                 let entry = entries.get(*entry_idx);
@@ -14271,6 +14646,10 @@ impl LocalDisk {
                         next_dir = Some((prefix.name, skip_object, dir_to_skip));
                         // The final child needs no continuation for this directory.
                         if entry.is_some() || !dir_stack.is_empty() {
+                            // A suspended directory keeps no batches read ahead: the
+                            // walk's bound on them holds across the whole tree, and
+                            // the dropped receivers stop their threads.
+                            read_ahead.clear();
                             ancestors.push(frame);
                         }
                         continue 'walk;
@@ -14339,28 +14718,86 @@ impl LocalDisk {
                                 }
                             }
                             spawned = true;
-                            let batch_limit = if opts.limit > 0 {
-                                usize::try_from(opts.limit - *objs_returned)
-                                    .unwrap_or(1)
-                                    .min(*adaptive_batch_cap)
+                            let limit_left = if opts.limit > 0 {
+                                usize::try_from(opts.limit - *objs_returned).unwrap_or(1)
                             } else {
-                                *adaptive_batch_cap
+                                usize::MAX
                             };
-                            let batch_names = if opts.identifier_tree_leaf.is_none()
+                            let batch_limit = limit_left.min(*adaptive_batch_cap);
+                            let batchable = opts.identifier_tree_leaf.is_none()
                                 && batch_limit > 1
                                 && dir_objes.is_empty()
-                                && dir_stack.iter().all(|(_, _, _, scan_required, _)| !*scan_required)
-                            {
-                                entries[batch_start..]
+                                && dir_stack.iter().all(|(_, _, _, scan_required, _)| !*scan_required);
+                            if !batchable {
+                                read_ahead.clear();
+                                *prefetched_batch = Some(
+                                    self.spawn_listing_metadata_batch(&opts.bucket, vec![meta.name.clone()], stall)
+                                        .await?,
+                                );
+                                continue;
+                            }
+                            if read_ahead_slot.is_none() && may_read_ahead {
+                                read_ahead_slot = ListingReadAhead::try_start(&self.listing_read_ahead);
+                            }
+                            let batch_size = if read_ahead_slot.is_some() {
+                                batch_limit.min(LISTING_READ_AHEAD_BATCH_SIZE)
+                            } else {
+                                batch_limit
+                            };
+                            // A batch read ahead serves this entry only if it starts here.
+                            if read_ahead.front().is_some_and(|(first, _)| *first == batch_start) {
+                                *prefetched_batch = read_ahead.pop_front().map(|(_, batch)| batch);
+                            } else {
+                                read_ahead.clear();
+                                let batch_names: Vec<String> = entries[batch_start..]
                                     .iter()
                                     .take_while(|c| !c.is_empty())
-                                    .take(batch_limit)
+                                    .take(batch_size)
                                     .map(|c| path_join_buf(&[current.as_str(), c.as_str()]))
-                                    .collect()
-                            } else {
-                                vec![meta.name.clone()]
-                            };
-                            *prefetched_batch = Some(self.spawn_listing_metadata_batch(&opts.bucket, batch_names, stall).await?);
+                                    .collect();
+                                *prefetched_batch =
+                                    Some(self.spawn_listing_metadata_batch(&opts.bucket, batch_names, stall).await?);
+                            }
+                            if read_ahead_slot.is_some() {
+                                // Read the next entries ahead, never more than this
+                                // page can still count, as the batch itself.
+                                let mut next = read_ahead.back().map_or_else(
+                                    || batch_start + prefetched_batch.as_ref().map_or(0, |batch| batch.remaining),
+                                    |(first, batch)| first + batch.remaining,
+                                );
+                                let mut budget = limit_left.saturating_sub(next - batch_start);
+                                while read_ahead.len() < LISTING_READ_AHEAD_BATCHES && budget > 0 {
+                                    let batch_names: Vec<String> = entries
+                                        .get(next..)
+                                        .unwrap_or_default()
+                                        .iter()
+                                        .take_while(|c| !c.is_empty())
+                                        .take(budget.min(LISTING_READ_AHEAD_BATCH_SIZE))
+                                        .map(|c| path_join_buf(&[current.as_str(), c.as_str()]))
+                                        .collect();
+                                    if batch_names.is_empty() {
+                                        break;
+                                    }
+                                    let len = batch_names.len();
+                                    read_ahead.push_back((
+                                        next,
+                                        self.spawn_listing_metadata_batch(&opts.bucket, batch_names, stall).await?,
+                                    ));
+                                    #[cfg(test)]
+                                    LISTING_READ_AHEAD_STARTED.with(|started| started.set(started.get() + 1));
+                                    next += len;
+                                    budget -= len;
+                                }
+                                #[cfg(test)]
+                                {
+                                    let held = read_ahead.len()
+                                        + ancestors
+                                            .iter()
+                                            .map(|parent: &ScanFrame| parent.read_ahead.len())
+                                            .sum::<usize>();
+                                    LISTING_READ_AHEAD_MOST_HELD.with(|most| most.set(most.get().max(held)));
+                                }
+                            }
                         };
                         match raw_res {
                             Ok(read) => Ok(read),
@@ -16115,6 +16552,22 @@ fn measure_local_batch_stage<T>(
     result
 }
 
+fn classify_check_parts_stat_error(err: std::io::Error) -> DiskError {
+    let e: DiskError = to_file_error(err).into();
+    match e {
+        DiskError::Io(ref io_err) if is_timeout_io_error(io_err) => DiskError::Timeout,
+        DiskError::Io(ref io_err) if is_hardware_or_mount_io_error(io_err) => DiskError::FaultyDisk,
+        other => other,
+    }
+}
+
+fn should_propagate_check_parts_error(err: &DiskError) -> bool {
+    matches!(
+        err,
+        DiskError::FaultyDisk | DiskError::UnformattedDisk | DiskError::DiskNotFound | DiskError::Timeout
+    )
+}
+
 impl LocalDisk {
     async fn check_deferred_org_volume(&self, org_volume: &str) -> Result<()> {
         let org_volume_path = self.io_get_bucket_path(org_volume)?;
@@ -16124,6 +16577,114 @@ impl LocalDisk {
                 .map_err(|e| to_access_error(e, DiskError::VolumeAccessDenied))?;
         }
         Ok(())
+    }
+
+    async fn check_parts_with_stat<F, Fut>(
+        &self,
+        volume: &str,
+        path: &str,
+        fi: &FileInfo,
+        mut stat_part: F,
+    ) -> Result<CheckPartsResp>
+    where
+        F: FnMut(PathBuf) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<std::fs::Metadata>>,
+    {
+        let layout = fi.validate(ValidationMode::RequireErasure)?.ok_or(DiskError::FileCorrupt)?;
+        let volume_dir = self.io_get_bucket_path(volume)?;
+        let file_path = self.io_get_object_path(volume, path)?;
+        check_path_length(file_path.to_string_lossy().as_ref())?;
+        let mut resp = CheckPartsResp {
+            results: vec![0; fi.parts.len()],
+        };
+
+        for (i, part) in fi.parts.iter().enumerate() {
+            let part_path = self.io_get_object_path(
+                volume,
+                path_join_buf(&[
+                    path,
+                    &fi.data_dir.map_or_else(|| "".to_string(), |dir| dir.to_string()),
+                    &format!("part.{}", part.number),
+                ])
+                .as_str(),
+            )?;
+
+            debug!(
+                event = EVENT_DISK_LOCAL_CHECK_PARTS,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                path = ?part_path,
+                part_number = part.number,
+                state = "checking",
+                "Disk local check_parts state changed"
+            );
+
+            match stat_part(part_path.clone()).await {
+                Ok(st) => {
+                    if st.is_dir() {
+                        resp.results[i] = CHECK_PART_FILE_NOT_FOUND;
+                        continue;
+                    }
+                    let expected_size = layout.shard_file_size(part.size).ok_or(DiskError::FileCorrupt)?;
+                    let expected_size = u64::try_from(expected_size).map_err(|_| DiskError::FileCorrupt)?;
+                    if st.len() < expected_size {
+                        resp.results[i] = CHECK_PART_FILE_CORRUPT;
+                        continue;
+                    }
+
+                    resp.results[i] = CHECK_PART_SUCCESS;
+                }
+                Err(err) => {
+                    debug!(
+                        event = EVENT_DISK_LOCAL_CHECK_PARTS,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                        path = ?part_path,
+                        part_number = part.number,
+                        state = "part_stat_failed",
+                        error = ?err,
+                        "Disk local check_parts state changed"
+                    );
+
+                    let e = classify_check_parts_stat_error(err);
+
+                    if e == DiskError::FileNotFound {
+                        if !skip_access_checks(volume)
+                            && let Err(access_err) = cached_access(&volume_dir).await
+                        {
+                            if access_err.kind() == ErrorKind::NotFound {
+                                resp.results[i] = CHECK_PART_VOLUME_NOT_FOUND;
+                                continue;
+                            }
+                            let volume_err = classify_check_parts_stat_error(access_err);
+                            if should_propagate_check_parts_error(&volume_err) {
+                                return Err(volume_err);
+                            }
+                        }
+                        resp.results[i] = CHECK_PART_FILE_NOT_FOUND;
+                    } else if should_propagate_check_parts_error(&e) {
+                        // Propagate drive/mount/timeout faults directly so DiskStore health tracking
+                        // isolates the failing drive and heal maps the error to offline
+                        // (`CHECK_PART_DISK_NOT_FOUND`) instead of swallowing it as `CHECK_PART_UNKNOWN`.
+                        return Err(e);
+                    } else {
+                        error!(
+                            event = EVENT_DISK_LOCAL_CHECK_PARTS,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                            path = ?file_path,
+                            part_number = part.number,
+                            state = "file_stat_failed",
+                            error = ?e,
+                            "Disk local check_parts state changed"
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
+
+        Ok(resp)
     }
 }
 
@@ -16816,91 +17377,8 @@ impl DiskAPI for LocalDisk {
     }
     #[tracing::instrument(level = "trace", skip_all)]
     async fn check_parts(&self, volume: &str, path: &str, fi: &FileInfo) -> Result<CheckPartsResp> {
-        let layout = fi.validate(ValidationMode::RequireErasure)?.ok_or(DiskError::FileCorrupt)?;
-        let volume_dir = self.io_get_bucket_path(volume)?;
-        let file_path = self.io_get_object_path(volume, path)?;
-        check_path_length(file_path.to_string_lossy().as_ref())?;
-        let mut resp = CheckPartsResp {
-            results: vec![0; fi.parts.len()],
-        };
-
-        for (i, part) in fi.parts.iter().enumerate() {
-            let part_path = self.io_get_object_path(
-                volume,
-                path_join_buf(&[
-                    path,
-                    &fi.data_dir.map_or_else(|| "".to_string(), |dir| dir.to_string()),
-                    &format!("part.{}", part.number),
-                ])
-                .as_str(),
-            )?;
-
-            debug!(
-                event = EVENT_DISK_LOCAL_CHECK_PARTS,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
-                path = ?part_path,
-                part_number = part.number,
-                state = "checking",
-                "Disk local check_parts state changed"
-            );
-
-            match lstat(&part_path).await {
-                Ok(st) => {
-                    if st.is_dir() {
-                        resp.results[i] = CHECK_PART_FILE_NOT_FOUND;
-                        continue;
-                    }
-                    let expected_size = layout.shard_file_size(part.size).ok_or(DiskError::FileCorrupt)?;
-                    let expected_size = u64::try_from(expected_size).map_err(|_| DiskError::FileCorrupt)?;
-                    if st.len() < expected_size {
-                        resp.results[i] = CHECK_PART_FILE_CORRUPT;
-                        continue;
-                    }
-
-                    resp.results[i] = CHECK_PART_SUCCESS;
-                }
-                Err(err) => {
-                    debug!(
-                        event = EVENT_DISK_LOCAL_CHECK_PARTS,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
-                        path = ?part_path,
-                        part_number = part.number,
-                        state = "part_stat_failed",
-                        error = ?err,
-                        "Disk local check_parts state changed"
-                    );
-
-                    let e: DiskError = to_file_error(err).into();
-
-                    if e == DiskError::FileNotFound {
-                        if !skip_access_checks(volume)
-                            && let Err(err) = cached_access(&volume_dir).await
-                            && err.kind() == ErrorKind::NotFound
-                        {
-                            resp.results[i] = CHECK_PART_VOLUME_NOT_FOUND;
-                            continue;
-                        }
-                        resp.results[i] = CHECK_PART_FILE_NOT_FOUND;
-                    } else {
-                        error!(
-                            event = EVENT_DISK_LOCAL_CHECK_PARTS,
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
-                            path = ?file_path,
-                            part_number = part.number,
-                            state = "file_stat_failed",
-                            error = ?e,
-                            "Disk local check_parts state changed"
-                        );
-                    }
-                    continue;
-                }
-            }
-        }
-
-        Ok(resp)
+        self.check_parts_with_stat(volume, path, fi, |part_path| async move { lstat(&part_path).await })
+            .await
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -18947,7 +19425,7 @@ impl DiskAPI for LocalDisk {
                 )
                 .await?;
             let owner = self.usage_watch_binding.owner(volume, Some(authority.clone()));
-            let owner: Option<Arc<dyn Send + Sync>> = Some(os::acquire_metadata_mutation_lease(&object_path, owner).await);
+            let owner: Option<Arc<dyn Send + Sync>> = Some(os::acquire_metadata_mutation_lease(&object_path, owner).await?);
             return self
                 .reconcile_transition_state_metadata(volume, path, fi.version_id, condition, owner, authority)
                 .await;
@@ -18961,7 +19439,7 @@ impl DiskAPI for LocalDisk {
             self.usage_watch_binding.owner(volume, source_owner)
         };
         let namespace_owner: Option<Arc<dyn Send + Sync>> =
-            Some(os::acquire_metadata_mutation_lease(&object_path, source_owner).await);
+            Some(os::acquire_metadata_mutation_lease(&object_path, source_owner).await?);
         if !fi.metadata.is_empty() || opts.audited_replica_patch.is_some() {
             let file_path = self.io_get_object_path(volume, path)?;
 
@@ -19118,7 +19596,7 @@ impl DiskAPI for LocalDisk {
         let object_path = self.get_object_path(volume, path)?;
         let source_owner = self.multipart_source_owner(volume, path, false, true, None).await?;
         let namespace_owner: Option<Arc<dyn Send + Sync>> =
-            Some(os::acquire_metadata_mutation_lease(&object_path, source_owner).await);
+            Some(os::acquire_metadata_mutation_lease(&object_path, source_owner).await?);
         self.write_metadata_with_namespace_owner(volume, path, fi, namespace_owner)
             .await
     }
@@ -19401,7 +19879,7 @@ impl DiskAPI for LocalDisk {
     #[tracing::instrument(level = "trace", skip_all)]
     async fn delete_volume(&self, volume: &str, force_delete: bool) -> Result<()> {
         let p = self.io_get_bucket_path(volume)?;
-        let _volume_mutation_guard = os::disk_volume_mutation_lock(&self.root, volume).write_owned().await;
+        let volume_mutation_guard = Arc::new(os::disk_volume_mutation_lock(&self.root, volume).write_owned().await);
 
         // Fence any in-flight native `make_volume` worker for this volume: wait for
         // an already-executing `mkdir` to finish so removal below deletes it, and
@@ -19411,6 +19889,26 @@ impl DiskAPI for LocalDisk {
         let delete_fence_guard = spawn_blocking_with_resource_ownership(move || VolumeDeleteFenceGuard::enter(volume_fence))
             .await
             .map_err(|_| DiskError::Io(IoError::other("volume delete fence task failed")))?;
+
+        if let Some(log) = &self.delete_log {
+            let bucket_dir = p
+                .strip_prefix(self.io_root())
+                .map_err(|_| DiskError::InvalidPath)?
+                .to_path_buf();
+            let log = Arc::clone(log);
+            // The fsync worker retains the guard even if the caller is
+            // cancelled. The volume lock precedes the namespace lease; do
+            // not take an object metadata lock from the volume write side.
+            let lease = os::acquire_namespace_mutation_lease_with_queue(
+                &p,
+                self.blocking_queue.clone(),
+                Some(volume_mutation_guard.clone()),
+            )
+            .await;
+            os::run_blocking_namespace_operation_with_sync(lease, true, move || log.handover_bucket(&bucket_dir))
+                .await
+                .map_err(to_file_error)?;
+        }
 
         // A streaming reader's snapshot lease defers the physical cleanup of
         // data dirs whose version delete already committed. Those remnants are
@@ -19433,7 +19931,7 @@ impl DiskAPI for LocalDisk {
         let mount_lease = Arc::clone(&self.mount_lease);
         let res = tokio::spawn(async move {
             let _usage_owner = usage_owner;
-            let _volume_mutation_guard = _volume_mutation_guard;
+            let _volume_mutation_guard = volume_mutation_guard;
             let _delete_fence_guard = delete_fence_guard;
             let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([physical_path.as_path()]);
             let result = if force_delete {

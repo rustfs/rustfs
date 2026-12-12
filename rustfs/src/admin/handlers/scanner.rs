@@ -209,6 +209,26 @@ fn scanner_freshness_status(
     }
 }
 
+fn effective_scanner_freshness_interval_seconds(
+    cycle_schedule: &rustfs_scanner::ScannerCycleScheduleStatus,
+    pause_backlog: &rustfs_scanner::ScannerPauseBacklogStatus,
+) -> u64 {
+    let mut effective = cycle_schedule.effective_interval_seconds();
+    // Follower nodes do not populate the process-local leader cycle schedule,
+    // so reflect the durable catch-up pacing interval while healthy post-pause
+    // catch-up is actively pacing cycles (never widening stale windows when
+    // catch-up is rate-limited, retry-exhausted, or degraded).
+    if pause_backlog.error.is_none()
+        && pause_backlog.durable
+        && pause_backlog.phase == rustfs_scanner::ScannerPauseBacklogPhase::CatchingUp
+        && !pause_backlog.rate_limited
+        && !pause_backlog.retry_exhausted
+    {
+        effective = effective.max(pause_backlog.thresholds.catch_up_min_interval_seconds);
+    }
+    effective
+}
+
 fn scanner_status_response(
     enabled: bool,
     metrics: ScannerMetricsReport,
@@ -217,7 +237,8 @@ fn scanner_status_response(
     data_movement_pause: ScannerDataMovementPauseStatus,
     pause_backlog: rustfs_scanner::ScannerPauseBacklogStatus,
 ) -> ScannerStatusResponse {
-    let freshness = scanner_freshness_status(&metrics, &runtime_config, cycle_schedule.effective_interval_seconds());
+    let effective_interval_seconds = effective_scanner_freshness_interval_seconds(&cycle_schedule, &pause_backlog);
+    let freshness = scanner_freshness_status(&metrics, &runtime_config, effective_interval_seconds);
     let catch_up_estimate = scanner_catch_up_estimate(&data_movement_pause, &pause_backlog, &metrics);
     ScannerStatusResponse {
         enabled,
@@ -244,7 +265,8 @@ fn ilm_expiry_status_response(
     data_movement_pause: ScannerDataMovementPauseStatus,
     pause_backlog: rustfs_scanner::ScannerPauseBacklogStatus,
 ) -> IlmExpiryStatusResponse {
-    let freshness = scanner_freshness_status(&metrics, &runtime_config, cycle_schedule.effective_interval_seconds());
+    let effective_interval_seconds = effective_scanner_freshness_interval_seconds(&cycle_schedule, &pause_backlog);
+    let freshness = scanner_freshness_status(&metrics, &runtime_config, effective_interval_seconds);
     let catch_up_estimate = scanner_catch_up_estimate(&data_movement_pause, &pause_backlog, &metrics);
     IlmExpiryStatusResponse {
         enabled,
@@ -1348,5 +1370,105 @@ mod tests {
         assert_eq!(observed_only.last_update_unix_secs, 1_080);
 
         assert_eq!(summarize_durable_usage_cycle(None, None, None), None);
+    }
+
+    #[test]
+    fn scanner_freshness_uses_durable_catch_up_interval_on_followers() {
+        let now = u64::try_from(Utc::now().timestamp().max(0)).expect("non-negative timestamp should fit in u64");
+        let metrics = ScannerMetricsReport {
+            last_cycle_end_unix_secs: now.saturating_sub(255),
+            ..Default::default()
+        };
+        let mut runtime_config = rustfs_scanner::scanner_runtime_config_status();
+        runtime_config.cycle_interval_seconds.value = 60;
+        let follower_schedule = rustfs_scanner::ScannerCycleScheduleStatus::default();
+        let catching_up = rustfs_scanner::ScannerPauseBacklogStatus {
+            durable: true,
+            phase: rustfs_scanner::ScannerPauseBacklogPhase::CatchingUp,
+            thresholds: rustfs_scanner::ScannerPauseBacklogThresholds {
+                catch_up_min_interval_seconds: 300,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let response = scanner_status_response(
+            true,
+            metrics.clone(),
+            runtime_config.clone(),
+            follower_schedule,
+            ScannerDataMovementPauseStatus::default(),
+            catching_up.clone(),
+        );
+        assert_eq!(response.freshness.state, "fresh");
+        assert_eq!(response.freshness.max_expected_age_seconds, 600);
+        assert_eq!(response.freshness.reason, None);
+
+        let ilm_response = ilm_expiry_status_response(
+            true,
+            metrics,
+            runtime_config,
+            follower_schedule,
+            ScannerDataMovementPauseStatus::default(),
+            catching_up,
+        );
+        assert_eq!(ilm_response.freshness.state, "fresh");
+        assert_eq!(ilm_response.freshness.max_expected_age_seconds, 600);
+    }
+
+    #[test]
+    fn scanner_freshness_keeps_retry_exhausted_and_rate_limited_stale_on_followers() {
+        let now = u64::try_from(Utc::now().timestamp().max(0)).expect("non-negative timestamp should fit in u64");
+        let metrics = ScannerMetricsReport {
+            last_cycle_end_unix_secs: now.saturating_sub(255),
+            ..Default::default()
+        };
+        let mut runtime_config = rustfs_scanner::scanner_runtime_config_status();
+        runtime_config.cycle_interval_seconds.value = 60;
+        let follower_schedule = rustfs_scanner::ScannerCycleScheduleStatus::default();
+
+        for backlog in [
+            rustfs_scanner::ScannerPauseBacklogStatus {
+                durable: true,
+                phase: rustfs_scanner::ScannerPauseBacklogPhase::RetryExhausted,
+                retry_exhausted: true,
+                thresholds: rustfs_scanner::ScannerPauseBacklogThresholds {
+                    catch_up_min_interval_seconds: 300,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            rustfs_scanner::ScannerPauseBacklogStatus {
+                durable: true,
+                phase: rustfs_scanner::ScannerPauseBacklogPhase::CatchingUp,
+                rate_limited: true,
+                thresholds: rustfs_scanner::ScannerPauseBacklogThresholds {
+                    catch_up_min_interval_seconds: 300,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            rustfs_scanner::ScannerPauseBacklogStatus {
+                durable: false,
+                phase: rustfs_scanner::ScannerPauseBacklogPhase::CatchingUp,
+                error: Some("ledger read failed".to_string()),
+                thresholds: rustfs_scanner::ScannerPauseBacklogThresholds {
+                    catch_up_min_interval_seconds: 300,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ] {
+            let response = scanner_status_response(
+                true,
+                metrics.clone(),
+                runtime_config.clone(),
+                follower_schedule,
+                ScannerDataMovementPauseStatus::default(),
+                backlog,
+            );
+            assert_eq!(response.freshness.state, "stale");
+            assert_eq!(response.freshness.max_expected_age_seconds, 120);
+        }
     }
 }

@@ -291,3 +291,144 @@ async fn head_answers(server: super::RustFSServer) {
 fn gateway_head_preserves_stored_headers_and_refusal_order() {
     super::with_stack(super::GATEWAY, head_answers);
 }
+
+#[test]
+#[serial_test::serial]
+fn gateway_get_if_range_drops_the_range_for_a_stale_validator() {
+    super::with_stack(super::GATEWAY, |server| async move {
+        const BUCKET: &str = "if-range-parity";
+        super::create_bucket_in_the_store(BUCKET).await;
+        let client = super::s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        let path = format!("/{BUCKET}/if-range");
+        let first = client
+            .put_object()
+            .bucket(BUCKET)
+            .key("if-range")
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(b"0123456789"))
+            .send()
+            .await
+            .expect("put the first representation");
+        let stale = first.e_tag().expect("first ETag").to_owned();
+
+        let endpoint = server.endpoint();
+        let wire = super::object_write::WireClient {
+            endpoint: &endpoint,
+            access_key: server.access_key(),
+            secret_key: server.secret_key(),
+        };
+        let matching = wire
+            .request("GET", &path, b"", &[("range", "bytes=0-4"), ("if-range", &stale)], Some(0))
+            .await;
+        assert_eq!(matching.status, 206);
+        assert_eq!(matching.body, "01234");
+
+        let current = client
+            .put_object()
+            .bucket(BUCKET)
+            .key("if-range")
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(b"ABCDEFGHIJKL"))
+            .send()
+            .await
+            .expect("overwrite the representation");
+        let current_etag = current.e_tag().expect("current ETag");
+
+        let stale_range = wire
+            .request("GET", &path, b"", &[("range", "bytes=0-4"), ("if-range", &stale)], Some(0))
+            .await;
+        assert_eq!(stale_range.status, 200, "a stale validator drops the range");
+        assert_eq!(stale_range.body, "ABCDEFGHIJKL");
+
+        let weak = format!("W/{current_etag}");
+        let weak_range = wire
+            .request("GET", &path, b"", &[("range", "bytes=0-4"), ("if-range", &weak)], Some(0))
+            .await;
+        assert_eq!(weak_range.status, 206, "a weak tag is compared by its opaque value");
+        assert_eq!(weak_range.body, "ABCDE");
+
+        let malformed = wire
+            .request("GET", &path, b"", &[("range", "bytes=0-4"), ("if-range", "not-a-validator")], Some(0))
+            .await;
+        assert_eq!(malformed.status, 200);
+        assert_eq!(malformed.body, "ABCDEFGHIJKL");
+
+        let older_date = wire
+            .request(
+                "GET",
+                &path,
+                b"",
+                &[("range", "bytes=0-4"), ("if-range", "Tue, 14 Nov 2023 22:13:20 GMT")],
+                Some(0),
+            )
+            .await;
+        assert_eq!(older_date.status, 200);
+        assert_eq!(older_date.body, "ABCDEFGHIJKL");
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn gateway_head_range_and_if_range_match_get_semantics() {
+    super::with_stack(super::GATEWAY, |server| async move {
+        const BUCKET: &str = "head-range-parity";
+        super::create_bucket_in_the_store(BUCKET).await;
+        let client = super::s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        let path = format!("/{BUCKET}/head-range");
+        let first = client
+            .put_object()
+            .bucket(BUCKET)
+            .key("head-range")
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(b"0123456789"))
+            .send()
+            .await
+            .expect("put the first representation");
+        let stale = first.e_tag().expect("first ETag").to_owned();
+
+        let endpoint = server.endpoint();
+        let wire = super::object_write::WireClient {
+            endpoint: &endpoint,
+            access_key: server.access_key(),
+            secret_key: server.secret_key(),
+        };
+        let ranged = wire.request("HEAD", &path, b"", &[("range", "bytes=0-4")], Some(0)).await;
+        assert_eq!(ranged.status, 206);
+        assert_eq!(ranged.headers.get("content-range").map(String::as_str), Some("bytes 0-4/10"));
+        assert_eq!(ranged.headers.get("content-length").map(String::as_str), Some("5"));
+        let last_modified = ranged.headers.get("last-modified").cloned().expect("Last-Modified");
+
+        let matching = wire
+            .request("HEAD", &path, b"", &[("range", "bytes=0-4"), ("if-range", &stale)], Some(0))
+            .await;
+        assert_eq!(matching.status, 206, "a matching ETag keeps the range");
+
+        let matching_date = wire
+            .request("HEAD", &path, b"", &[("range", "bytes=0-4"), ("if-range", &last_modified)], Some(0))
+            .await;
+        assert_eq!(matching_date.status, 206, "an equal Last-Modified date keeps the range");
+
+        let current = client
+            .put_object()
+            .bucket(BUCKET)
+            .key("head-range")
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(b"ABCDEFGHIJKL"))
+            .send()
+            .await
+            .expect("overwrite the representation");
+        let current_etag = current.e_tag().expect("current ETag");
+
+        let stale_range = wire
+            .request("HEAD", &path, b"", &[("range", "bytes=0-4"), ("if-range", &stale)], Some(0))
+            .await;
+        assert_eq!(stale_range.status, 200, "a stale validator drops the range");
+        assert_eq!(stale_range.headers.get("content-length").map(String::as_str), Some("12"));
+        assert!(!stale_range.headers.contains_key("content-range"));
+
+        let weak = format!("W/{current_etag}");
+        let weak_range = wire
+            .request("HEAD", &path, b"", &[("range", "bytes=0-4"), ("if-range", &weak)], Some(0))
+            .await;
+        assert_eq!(weak_range.status, 206, "a weak tag is compared by its opaque value");
+
+        let unsatisfiable = wire.request("HEAD", &path, b"", &[("range", "bytes=99-100")], Some(0)).await;
+        assert_eq!(unsatisfiable.status, 416);
+    });
+}

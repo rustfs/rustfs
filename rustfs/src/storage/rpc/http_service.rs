@@ -48,9 +48,9 @@ use rustfs_io_metrics::internode_metrics::{
     INTERNODE_OPERATION_READ_FILE_STREAM, INTERNODE_OPERATION_WALK_DIR, INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
 };
 use rustfs_s3_types::Body;
+use rustfs_utils::crypto::{Sha256Hasher, sha256};
 use serde::de::DeserializeOwned;
 use serde_urlencoded::from_bytes;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -87,6 +87,10 @@ const NS_SCANNER_PATH: &str = "/rustfs/rpc/ns_scanner";
 const NS_SCANNER_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
 const NS_SCANNER_REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(15);
 const NS_SCANNER_STREAM_BUFFER_SIZE: usize = 64 * 1024;
+/// Maximum time an active remote namespace scanner stream may take to unwind
+/// cooperatively after the HTTP server begins graceful shutdown. Kept well below
+/// the 10s HTTP/1+2 graceful connection drain deadline.
+const NS_SCANNER_SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// Target payload size per authenticated response stream frame (`<= STREAM_RESPONSE_FRAME_MAX_PAYLOAD`).
 /// Keeps multi-stripe large-object GETs pipelined (emitting the first 256 KiB frame immediately
 /// so stripe 0 can be decoded and streamed to the client on 4x4/3x2 instead of store-and-forwarding
@@ -326,6 +330,7 @@ macro_rules! log_internode_rpc_response_failure {
 #[derive(Clone)]
 pub struct InternodeRpcService<S> {
     inner: S,
+    shutdown: Option<CancellationToken>,
     #[cfg(feature = "internode-transport")]
     external: Option<Arc<super::external_transport::InstalledControlService>>,
 }
@@ -334,6 +339,7 @@ impl<S> InternodeRpcService<S> {
     pub fn new(inner: S) -> Self {
         Self {
             inner,
+            shutdown: None,
             #[cfg(feature = "internode-transport")]
             external: None,
         }
@@ -344,7 +350,16 @@ impl<S> InternodeRpcService<S> {
         inner: S,
         external: Option<Arc<super::external_transport::InstalledControlService>>,
     ) -> Self {
-        Self { inner, external }
+        Self {
+            inner,
+            shutdown: None,
+            external,
+        }
+    }
+
+    pub(crate) fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = Some(shutdown);
+        self
     }
 }
 
@@ -426,7 +441,7 @@ struct AuthenticatedResponseStream<S> {
     mac_template: Option<StreamAuthMacTemplate>,
     seq: u64,
     total_bytes: u64,
-    hasher: Sha256,
+    hasher: Sha256Hasher,
     pending_frames: std::collections::VecDeque<Bytes>,
     done: bool,
 }
@@ -439,7 +454,7 @@ impl<S> AuthenticatedResponseStream<S> {
             mac_template: None,
             seq: 0,
             total_bytes: 0,
-            hasher: Sha256::new(),
+            hasher: Sha256Hasher::new(),
             pending_frames: std::collections::VecDeque::new(),
             done: false,
         }
@@ -525,7 +540,7 @@ where
                 }
                 Poll::Ready(None) => {
                     this.done = true;
-                    let digest: [u8; 32] = this.hasher.clone().finalize().into();
+                    let digest: [u8; 32] = this.hasher.clone().finalize();
                     let version = this.auth.version;
                     let seq = this.seq;
                     let total_bytes = this.total_bytes;
@@ -572,7 +587,7 @@ fn verify_ns_scanner_body_digest(query: &NsScannerQuery, body: &[u8]) -> bool {
     let Some(expected) = query.ns_scanner_body_sha256.as_deref() else {
         return false;
     };
-    let actual = hex_simd::encode_to_string(Sha256::digest(body), hex_simd::AsciiCase::Lower);
+    let actual = hex_simd::encode_to_string(sha256(body), hex_simd::AsciiCase::Lower);
     expected == actual
 }
 
@@ -588,7 +603,7 @@ fn verify_walk_dir_body_digest(query: &WalkDirQuery, body: &[u8]) -> bool {
     let Some(expected) = query.walk_dir_body_sha256.as_deref() else {
         return false;
     };
-    let actual = hex_simd::encode_to_string(Sha256::digest(body), hex_simd::AsciiCase::Lower);
+    let actual = hex_simd::encode_to_string(sha256(body), hex_simd::AsciiCase::Lower);
     expected == actual
 }
 
@@ -675,11 +690,13 @@ where
             return Box::pin(async move { inner.call(req).await });
         }
 
+        let shutdown = self.shutdown.clone();
         #[cfg(feature = "internode-transport")]
         let external = self.external.clone();
         Box::pin(async move {
             Ok(handle_internode_rpc(
                 req,
+                shutdown,
                 #[cfg(feature = "internode-transport")]
                 external,
             )
@@ -695,6 +712,7 @@ fn is_internode_rpc_path(path: &str) -> bool {
 
 async fn handle_internode_rpc(
     req: Request<Incoming>,
+    shutdown: Option<CancellationToken>,
     #[cfg(feature = "internode-transport")] external: Option<Arc<super::external_transport::InstalledControlService>>,
 ) -> Response<Body> {
     let operation = internode_http_operation(req.uri().path());
@@ -736,12 +754,29 @@ async fn handle_internode_rpc(
                 },
                 None => response_with_status(StatusCode::NOT_FOUND, "internode rpc route not found"),
             },
-            (Method::GET, READ_FILE_STREAM_PATH) | (Method::HEAD, READ_FILE_STREAM_PATH) => handle_read_file(req).await,
+            (Method::GET, READ_FILE_STREAM_PATH) | (Method::HEAD, READ_FILE_STREAM_PATH) => {
+                if shutdown.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    response_with_status(StatusCode::SERVICE_UNAVAILABLE, "server is shutting down")
+                } else {
+                    handle_read_file(req).await
+                }
+            }
             #[cfg(all(feature = "nixl", target_os = "linux"))]
             (Method::GET, READ_FILE_NIXL_PATH) => super::nixl_read::handle_read_file_nixl(req).await,
             #[cfg(all(feature = "nixl", target_os = "linux"))]
             (Method::PUT, WRITE_FILE_NIXL_PATH) => super::nixl_read::handle_write_file_nixl(req).await,
-            (Method::GET, WALK_DIR_PATH) | (Method::HEAD, WALK_DIR_PATH) => handle_walk_dir(req).await,
+            (Method::GET, WALK_DIR_PATH) | (Method::HEAD, WALK_DIR_PATH) => {
+                if shutdown.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    response_with_status(StatusCode::SERVICE_UNAVAILABLE, "server is shutting down")
+                } else {
+                    let shutdown_grace = if wire_background {
+                        Duration::ZERO
+                    } else {
+                        FOREGROUND_WALK_DIR_SHUTDOWN_GRACE
+                    };
+                    handle_walk_dir(req, shutdown, shutdown_grace).await
+                }
+            }
             (Method::GET, NS_SCANNER_PATH) => match parse_query::<NsScannerCapabilityQuery>(&req) {
                 Ok(query) if query.ns_scanner_protocol == Some(NS_SCANNER_PROTOCOL_VERSION) => match query.ns_scanner_challenge {
                     Some(challenge) if !challenge.is_nil() => ns_scanner_capability_response(challenge, query),
@@ -750,7 +785,7 @@ async fn handle_internode_rpc(
                 Ok(_) => response_with_status(StatusCode::UPGRADE_REQUIRED, "namespace scanner protocol is unsupported"),
                 Err(response) => *response,
             },
-            (Method::POST, NS_SCANNER_PATH) => handle_ns_scanner(req).await,
+            (Method::POST, NS_SCANNER_PATH) => handle_ns_scanner(req, shutdown).await,
             (Method::GET, PUT_FILE_CAPABILITY_PATH) => match parse_query::<PutFileCapabilityQuery>(&req) {
                 Ok(query) if query.put_file_capability == Some(PUT_FILE_CAPABILITY_VERSION) => {
                     match query.put_file_challenge.filter(|challenge| !challenge.is_nil()) {
@@ -761,8 +796,20 @@ async fn handle_internode_rpc(
                 Ok(_) => response_with_status(StatusCode::UPGRADE_REQUIRED, "put_file capability is unsupported"),
                 Err(response) => *response,
             },
-            (Method::PUT, PUT_FILE_STREAM_PATH) => handle_put_file(req, false).await,
-            (Method::PUT, PUT_FILE_AUTH_STREAM_PATH) => handle_put_file(req, true).await,
+            (Method::PUT, PUT_FILE_STREAM_PATH) => {
+                if shutdown.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    response_with_status(StatusCode::SERVICE_UNAVAILABLE, "server is shutting down")
+                } else {
+                    handle_put_file(req, false).await
+                }
+            }
+            (Method::PUT, PUT_FILE_AUTH_STREAM_PATH) => {
+                if shutdown.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    response_with_status(StatusCode::SERVICE_UNAVAILABLE, "server is shutting down")
+                } else {
+                    handle_put_file(req, true).await
+                }
+            }
             _ => response_with_status(StatusCode::NOT_FOUND, "internode rpc route not found"),
         };
         if !response.status().is_success() {
@@ -1270,9 +1317,28 @@ fn read_file_stream_buffer_size(length: usize) -> usize {
     }
 }
 
-async fn handle_walk_dir(req: Request<Incoming>) -> Response<Body> {
+async fn handle_walk_dir(
+    req: Request<Incoming>,
+    shutdown: Option<CancellationToken>,
+    shutdown_grace: Duration,
+) -> Response<Body> {
     if req.method() == Method::HEAD {
         return empty_ok();
+    }
+    if shutdown.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        warn!(
+            event = EVENT_RPC_REQUEST_REJECTED,
+            component = LOG_COMPONENT_INTERNODE_RPC,
+            subsystem = LOG_SUBSYSTEM_DIRECTORY_WALK,
+            operation = INTERNODE_OPERATION_WALK_DIR,
+            result = "rejected",
+            status_code = StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            rpc_path = WALK_DIR_PATH,
+            method = %req.method(),
+            reason = "server_shutting_down",
+            "internode rpc request rejected"
+        );
+        return response_with_status(StatusCode::SERVICE_UNAVAILABLE, "background directory walk unavailable during shutdown");
     }
 
     let request_url = req.uri().to_string();
@@ -1404,10 +1470,12 @@ async fn handle_walk_dir(req: Request<Incoming>) -> Response<Body> {
     let stream_auth_header = stream_auth
         .as_ref()
         .map(|auth| stream_response_auth_header_value(auth.version));
-    let body = walk_dir_response_body_with_auth(
+    let body = walk_dir_response_body_with_auth_and_shutdown(
         propagate_completion_errors,
         preflight_missing_path_error,
         stream_auth,
+        shutdown,
+        shutdown_grace,
         move |mut writer| async move {
             walk_dir_with_legacy_meta_fallback(&disk, args, &mut writer)
                 .await
@@ -1501,7 +1569,22 @@ async fn walk_dir_with_legacy_meta_fallback<W: tokio::io::AsyncWrite + Unpin + S
     }
 }
 
-async fn handle_ns_scanner(req: Request<Incoming>) -> Response<Body> {
+async fn handle_ns_scanner(req: Request<Incoming>, shutdown: Option<CancellationToken>) -> Response<Body> {
+    if shutdown.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        warn!(
+            event = EVENT_RPC_REQUEST_REJECTED,
+            component = LOG_COMPONENT_INTERNODE_RPC,
+            subsystem = LOG_SUBSYSTEM_NAMESPACE_SCANNER,
+            operation = INTERNODE_OPERATION_NS_SCANNER,
+            result = "rejected",
+            status_code = StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            rpc_path = NS_SCANNER_PATH,
+            method = %Method::POST,
+            reason = "server_shutting_down",
+            "internode rpc request rejected"
+        );
+        return response_with_status(StatusCode::SERVICE_UNAVAILABLE, "namespace scanner unavailable during server shutdown");
+    }
     let query = match parse_query::<NsScannerQuery>(&req) {
         Ok(query) => query,
         Err(response) => return *response,
@@ -1762,7 +1845,7 @@ async fn handle_ns_scanner(req: Request<Incoming>) -> Response<Body> {
     );
 
     let log_disk = query.disk;
-    let response_body = ns_scanner_response_body(move |writer, disconnect| async move {
+    let response_body = ns_scanner_response_body_with_shutdown(shutdown, move |writer, disconnect| async move {
         let _admission = admission;
         let memory = writer.memory_budget();
         rustfs_scanner::serve_remote_scanner_request_with_memory(disk, request, writer, disconnect, memory)
@@ -1830,10 +1913,39 @@ where
     }
 }
 
+#[cfg(test)]
 async fn walk_dir_response_body_with_auth<F, Fut>(
     propagate_completion_errors: bool,
     preflight_missing_path_error: bool,
     stream_auth: Option<StreamResponseAuthContext>,
+    producer: F,
+) -> Result<Body, DiskError>
+where
+    F: FnOnce(BackgroundPipeWriter) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), DiskError>> + Send + 'static,
+{
+    walk_dir_response_body_with_auth_and_shutdown(
+        propagate_completion_errors,
+        preflight_missing_path_error,
+        stream_auth,
+        None,
+        Duration::ZERO,
+        producer,
+    )
+    .await
+}
+
+/// Grace window granted to in-flight foreground `walk_dir` streams once HTTP server
+/// shutdown begins. This leaves time for the connection to drain within the
+/// default listener budget. Shorter configured budgets may abort the connection first.
+const FOREGROUND_WALK_DIR_SHUTDOWN_GRACE: Duration = Duration::from_secs(7);
+
+async fn walk_dir_response_body_with_auth_and_shutdown<F, Fut>(
+    propagate_completion_errors: bool,
+    preflight_missing_path_error: bool,
+    stream_auth: Option<StreamResponseAuthContext>,
+    shutdown: Option<CancellationToken>,
+    shutdown_grace: Duration,
     producer: F,
 ) -> Result<Body, DiskError>
 where
@@ -1845,6 +1957,17 @@ where
     let (mut completion_tx, completion_rx) = oneshot::channel();
     let resource_context = RemoteBackgroundIo::take_current();
     spawn_traced(with_remote_background_io(resource_context, async move {
+        let shutdown_fut = async {
+            match shutdown.as_ref() {
+                Some(token) => {
+                    token.cancelled().await;
+                    if !shutdown_grace.is_zero() {
+                        tokio::time::sleep(shutdown_grace).await;
+                    }
+                }
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             result = producer(writer) => {
@@ -1854,6 +1977,13 @@ where
                 let _ = completion_tx.send(result);
             }
             _ = completion_tx.closed() => RemoteBackgroundIo::discard_current_progress(),
+            _ = shutdown_fut => {
+                RemoteBackgroundIo::discard_current_progress();
+                let _ = completion_tx.send(Err(DiskError::Io(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "remote walk_dir aborted by server shutdown",
+                ))));
+            }
         }
     }));
 
@@ -1888,7 +2018,7 @@ where
         None => match completion_rx.await {
             Ok(Ok(())) => match stream_auth {
                 Some(auth) => {
-                    let digest: [u8; 32] = Sha256::digest([]).into();
+                    let digest = sha256(&[]);
                     let template =
                         StreamAuthMacTemplate::new(auth.domain, &auth.url, &auth.method, auth.nonce).map_err(DiskError::other)?;
                     let eof = template.encode_eof_frame_for_version(auth.version, 0, 0, &digest);
@@ -1896,6 +2026,9 @@ where
                 }
                 None => Ok(Body::empty()),
             },
+            Ok(Err(DiskError::Io(ref io_err))) if io_err.kind() == io::ErrorKind::ConnectionAborted => {
+                Ok(walk_dir_error_body("remote walk_dir aborted by server shutdown"))
+            }
             Ok(Err(error)) if propagate_completion_errors => match error {
                 DiskError::FileNotFound | DiskError::VolumeNotFound => Err(error),
                 _ => Ok(walk_dir_error_body("remote walk_dir failed")),
@@ -1923,6 +2056,10 @@ where
         stream::once(async move {
             match completion_rx.await {
                 Ok(Ok(())) => None,
+                Ok(Err(DiskError::Io(io_err))) if io_err.kind() == io::ErrorKind::ConnectionAborted => Some(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "remote walk_dir aborted by server shutdown",
+                ))),
                 Ok(Err(_)) if propagate_completion_errors => Some(Err(io::Error::other("remote walk_dir failed"))),
                 Err(_) if propagate_completion_errors => {
                     Some(Err(io::Error::other("remote walk_dir task ended without a result")))
@@ -1934,7 +2071,16 @@ where
     )
 }
 
+#[cfg(test)]
 fn ns_scanner_response_body<F, Fut>(producer: F) -> Body
+where
+    F: FnOnce(BackgroundPipeWriter, CancellationToken) -> Fut + Send + 'static,
+    Fut: Future<Output = io::Result<()>> + Send + 'static,
+{
+    ns_scanner_response_body_with_shutdown(None, producer)
+}
+
+fn ns_scanner_response_body_with_shutdown<F, Fut>(shutdown: Option<CancellationToken>, producer: F) -> Body
 where
     F: FnOnce(BackgroundPipeWriter, CancellationToken) -> Fut + Send + 'static,
     Fut: Future<Output = io::Result<()>> + Send + 'static,
@@ -1949,6 +2095,12 @@ where
     spawn_traced(async move {
         let producer = producer(writer, disconnect.clone());
         tokio::pin!(producer);
+        let shutdown_fut = async {
+            match shutdown.as_ref() {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             result = &mut producer => {
@@ -1957,6 +2109,14 @@ where
             _ = completion_tx.closed() => {
                 disconnect.cancel();
                 let _ = producer.await;
+            }
+            _ = shutdown_fut => {
+                disconnect.cancel();
+                let _ = tokio::time::timeout(NS_SCANNER_SERVER_SHUTDOWN_GRACE, &mut producer).await;
+                let _ = completion_tx.send(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "remote namespace scanner aborted by server shutdown",
+                )));
             }
         }
     });
@@ -2399,7 +2559,7 @@ where
     let mut remaining = expected_size;
     let mut copied = 0_u64;
     let mut trailer = Vec::with_capacity(PUT_FILE_AUTH_TRAILER_LEN);
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::new();
 
     while let Some(bytes) = body.try_next().await.map_err(put_file_body_receive_error)? {
         if let Some(remaining) = remaining.as_mut() {
@@ -3576,6 +3736,120 @@ mod tests {
             .await
             .expect("dropping the response body should cancel the namespace scanner producer")
             .expect("drop notifier should send a cancellation signal");
+    }
+
+    #[tokio::test]
+    async fn server_shutdown_cancels_namespace_scanner_body_and_surfaces_error() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let body = super::ns_scanner_response_body_with_shutdown(Some(shutdown.clone()), move |_writer, disconnect| async move {
+            let _drop_notifier = DropNotifier(Some(dropped_tx));
+            let _ = started_tx.send(());
+            disconnect.cancelled().await;
+            Ok(())
+        });
+
+        started_rx.await.expect("namespace scanner producer should start");
+        shutdown.cancel();
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), BodyExt::collect(body))
+            .await
+            .expect("shutdown should terminate namespace scanner response body promptly")
+            .expect_err("shutdown-aborted namespace scanner stream must fail rather than emit clean EOF");
+        assert!(err.to_string().contains("aborted by server shutdown"));
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), dropped_rx)
+            .await
+            .expect("shutdown should drop the namespace scanner producer")
+            .expect("drop notifier should fire");
+    }
+
+    #[tokio::test]
+    async fn server_shutdown_aborts_background_walk_dir_body_with_error() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let body = super::walk_dir_response_body_with_auth_and_shutdown(
+            true,
+            false,
+            None,
+            Some(shutdown.clone()),
+            std::time::Duration::ZERO,
+            move |mut writer| async move {
+                writer.write_all(b"partial entry").await.map_err(DiskError::from)?;
+                let _ = started_tx.send(());
+                std::future::pending::<Result<(), DiskError>>().await
+            },
+        )
+        .await
+        .expect("walk_dir body should construct");
+
+        started_rx.await.expect("walk_dir producer should write initial chunk");
+        shutdown.cancel();
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), BodyExt::collect(body))
+            .await
+            .expect("shutdown should terminate background walk_dir body promptly")
+            .expect_err("shutdown-aborted walk_dir stream must surface an error");
+        assert!(err.to_string().contains("aborted by server shutdown"));
+    }
+
+    #[tokio::test]
+    async fn server_shutdown_aborts_legacy_walk_dir_even_when_completion_errors_disabled() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let body = super::walk_dir_response_body_with_auth_and_shutdown(
+            false,
+            false,
+            None,
+            Some(shutdown.clone()),
+            std::time::Duration::ZERO,
+            move |mut writer| async move {
+                writer.write_all(b"partial entry").await.map_err(DiskError::from)?;
+                let _ = started_tx.send(());
+                std::future::pending::<Result<(), DiskError>>().await
+            },
+        )
+        .await
+        .expect("legacy walk_dir response body should initialize");
+
+        started_rx.await.expect("legacy walk_dir producer should start");
+        shutdown.cancel();
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), BodyExt::collect(body))
+            .await
+            .expect("shutdown should terminate legacy walk_dir body promptly")
+            .expect_err("shutdown-aborted legacy walk_dir must never look like clean EOF");
+        assert!(err.to_string().contains("aborted by server shutdown"));
+    }
+
+    #[tokio::test]
+    async fn foreground_walk_dir_grace_allows_fast_completion_but_aborts_stalled_stream() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let body = super::walk_dir_response_body_with_auth_and_shutdown(
+            true,
+            false,
+            None,
+            Some(shutdown.clone()),
+            std::time::Duration::from_millis(50),
+            move |mut writer| async move {
+                writer.write_all(b"partial").await.map_err(DiskError::from)?;
+                let _ = started_tx.send(());
+                std::future::pending::<Result<(), DiskError>>().await
+            },
+        )
+        .await
+        .expect("foreground walk_dir response body should initialize");
+
+        started_rx.await.expect("foreground walk_dir producer should start");
+        shutdown.cancel();
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), BodyExt::collect(body))
+            .await
+            .expect("stalled foreground walk_dir should abort once grace expires")
+            .expect_err("stalled foreground walk_dir must surface shutdown abort error");
+        assert!(err.to_string().contains("aborted by server shutdown"));
     }
 
     #[tokio::test]

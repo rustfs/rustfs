@@ -1247,7 +1247,7 @@ fn open_descriptors() -> Vec<String> {
 /// its effects.
 #[test]
 fn enrollment_implementation_names_no_network_api() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/connect/offline/enrollment.rs");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/connect/src/offline/enrollment.rs");
     let source = fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
 
     // Prose is allowed to discuss the invariant it is documenting, so only code

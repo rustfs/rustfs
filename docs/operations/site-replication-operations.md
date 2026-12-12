@@ -4,9 +4,7 @@
 outage or incomplete topology change, changing a site's address, pairing sites
 that already contain data, or planning an upgrade.
 
-**Source of truth:** `rustfs/src/admin/handlers/site_replication.rs`,
-`rustfs/src/site_replication/`, and the bucket-replication worker under
-`crates/ecstore/src/bucket/replication/`.
+**Source of truth:** `rustfs/src/admin/handlers/site_replication.rs`, `crates/site-replication/` (`rustfs/src/site_replication.rs` for server host wiring), and the bucket-replication worker under `crates/ecstore/src/bucket/replication/`.
 
 Site replication combines two different convergence paths:
 
@@ -173,6 +171,8 @@ worker capacity, and target latency. Use queue depth and the rate of
 `Metrics.errors` rather than the formula alone to decide whether convergence is
 progressing.
 
+For bucket replication resync status, `Failed` with `Error: Bucket resync scan incomplete` means the source scan or its workers did not finish. A fatal dispatch error stops and joins local workers, including tasks waiting for a target response. The target may have accepted a request before its worker stopped. RustFS drains results it has received before saving the failure. The reported counts cover the progress available at that point. Resolve the underlying problem and start a new resync to revisit versions that may have been missed. A completed scan with failed versions retains its first available per-version error. Older records and failures before scanning may have no error detail.
+
 ## Changing a site's address
 
 Every site stores each peer's endpoint, its own included. The local entry is
@@ -318,6 +318,8 @@ same `s3:ForceDeleteObject` grant on the target side, or its force-deletes are
 rejected and counted as replication failures.
 
 The same policy grants `kms:GenerateDataKey` on every key, because a site running with `RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY=true` authorizes each SSE-KMS replica write against the key it resolves to. An account whose stored policy predates this grant is refreshed the same way; until that happens SSE-KMS objects stay `FAILED` with `AccessDenied` from the peer and catch up afterwards. The account holds no `kms:Decrypt`, so a read proxied to a peer for an SSE-KMS object that has not arrived yet is refused under enforcement. See [Per-key KMS authorization](kms-per-key-authorization.md#sse-kms-data-path).
+
+The same policy grants `s3:BypassGovernanceRetention` on every object. A site lets a replicated version purge through GOVERNANCE retention only when the replication credentials hold that action, and the same check applies to a replica write that shortens or clears GOVERNANCE retention on a single-part object; for a multipart object the receiving site still refuses that change, with or without the grant. Replication forwards no bypass header, so the receiving site does not re-check the original caller: it relies on the site that took the client request to have decided the change, which includes checking the caller's own `s3:BypassGovernanceRetention` when the version was retained there. GOVERNANCE retention on a site-replicated bucket therefore guards against direct requests to a site, not against changes its peers accepted. The grant is an ordinary policy grant, not one limited to replicated requests: a request signed with the account's own credentials can also delete a GOVERNANCE-retained version, singly or through a multi-object delete, or shorten its retention, by sending `x-amz-bypass-governance-retention: true`. The account's secret is exchanged between sites only; treat its disclosure as the loss of GOVERNANCE protection on every site. A version that is retained on one site only, for example because a retention change has not replicated yet, is purged on that site by a plain version delete accepted on the other. Without the grant, a version deleted on one site with `x-amz-bypass-governance-retention: true` stays on the peer, the deleting site logs `replication_purge_object_lock_denied`, and the sites stay diverged until the lock on the replica lapses. An account whose stored policy predates this grant is refreshed the same way, and the deleting site retries a refused purge when the scanner next reaches the version after its one-hour backoff expires. The refresh does not run while an endpoint refresh, a secret rotation, or a site removal is pending, on a site whose stored state records no parent for the account (logged as `service_account_parent_unknown`), or when the recorded parent differs from the account's and is no longer usable (logged as `service_account_parent_missing`); such a site keeps refusing these purges until the account is reconciled. COMPLIANCE retention and legal hold are never bypassed, with or without the grant. To keep replicated changes from bypassing GOVERNANCE retention on a bucket, deny `s3:BypassGovernanceRetention` in that bucket's policy; an explicit Deny still wins. A bucket-replication target configured with its own credentials needs the same `s3:BypassGovernanceRetention` grant on the target side, or such purges are refused there in the same way.
 
 Treat IAM divergence as a security incident: a user deleted on one site can
 remain usable on an unreachable peer until replay or repair completes. A peer

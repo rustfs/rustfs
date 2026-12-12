@@ -2213,6 +2213,9 @@ pub enum ControlPlaneErrorCode {
     /// The peer rejected a control-plane request before changing durable state.
     /// error_info carries the actionable validation reason.
     ControlPlaneErrorInvalidArgument = 2,
+    /// The peer hit transient contention (e.g. lock timeout, busy gate, or slowdown)
+    /// before changing durable state; callers should treat this as retryable 503.
+    ControlPlaneErrorServiceUnavailable = 3,
 }
 impl ControlPlaneErrorCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -2224,6 +2227,7 @@ impl ControlPlaneErrorCode {
             Self::ControlPlaneErrorUnspecified => "CONTROL_PLANE_ERROR_UNSPECIFIED",
             Self::ControlPlaneErrorNotInitialized => "CONTROL_PLANE_ERROR_NOT_INITIALIZED",
             Self::ControlPlaneErrorInvalidArgument => "CONTROL_PLANE_ERROR_INVALID_ARGUMENT",
+            Self::ControlPlaneErrorServiceUnavailable => "CONTROL_PLANE_ERROR_SERVICE_UNAVAILABLE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -2232,6 +2236,7 @@ impl ControlPlaneErrorCode {
             "CONTROL_PLANE_ERROR_UNSPECIFIED" => Some(Self::ControlPlaneErrorUnspecified),
             "CONTROL_PLANE_ERROR_NOT_INITIALIZED" => Some(Self::ControlPlaneErrorNotInitialized),
             "CONTROL_PLANE_ERROR_INVALID_ARGUMENT" => Some(Self::ControlPlaneErrorInvalidArgument),
+            "CONTROL_PLANE_ERROR_SERVICE_UNAVAILABLE" => Some(Self::ControlPlaneErrorServiceUnavailable),
             _ => None,
         }
     }

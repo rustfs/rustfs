@@ -17,7 +17,7 @@ use crate::heal::DiskStore;
 use crate::heal::storage::{HealListItem, HealObjectInfo};
 use crate::heal::storage_api::storage::{BucketInfo, DiskSetSelector};
 use crate::{Error, Result};
-use rustfs_common::mrf_channel::{MrfDeleteMarkerPurge, take_mrf_verified_repair_events_for};
+use rustfs_common::mrf_channel::{MrfDeleteMarkerPurge, consume_verified_mrf_repair_events, take_mrf_verified_repair_events_for};
 use rustfs_heal_contracts::heal_channel::HealOpts;
 use rustfs_madmin::heal_commands::HealResultItem;
 use std::sync::Mutex;
@@ -420,7 +420,7 @@ async fn held_absence_probe_rotates_due_keys_and_rejects_a_superseded_lease() {
             since_ms: 0,
         };
     }
-    let now = tokio::time::Instant::now();
+    let now = Instant::now();
     let backlog = writes.held_absence_backlog(now);
     assert_eq!(backlog.due, 2, "both persisted held entries are due");
     assert_eq!(
@@ -432,14 +432,14 @@ async fn held_absence_probe_rotates_due_keys_and_rejects_a_superseded_lease() {
     let old = writes.plan_maintenance(false, true).1.expect("oldest due hold");
     assert_eq!(old.object.as_ref(), "first");
     assert_eq!(
-        writes.held_absence_backlog(tokio::time::Instant::now()).due,
+        writes.held_absence_backlog(Instant::now()).due,
         1,
         "the selected key is rechecked after the one-minute delay"
     );
     let next = writes.plan_maintenance(false, true).1.expect("second due hold");
     assert_eq!(next.object.as_ref(), "second");
     assert!(writes.plan_maintenance(false, true).1.is_none());
-    assert_eq!(writes.held_absence_backlog(tokio::time::Instant::now()).due, 0);
+    assert_eq!(writes.held_absence_backlog(Instant::now()).due, 0);
 
     let mut replacement = writes.entries[&first].intent.clone();
     replacement.lease = None;
@@ -516,4 +516,38 @@ async fn stalled_retirement_lookup_does_not_delay_durable_admission() {
         .expect("consumer receipt")
         .expect("second checkpoint");
     assert_eq!(storage.calls().len(), 1, "one retirement lookup can be in flight");
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_generation_unknown_retires_when_the_observed_generation_is_deleted() {
+    let bucket = format!("retirement-legacy-{}", Uuid::new_v4());
+    let observed = Uuid::new_v4();
+    let mut writes = PartialWrites::default();
+    let key = admit(&mut writes, &bucket, "legacy-object", None, true);
+    writes.entries.get_mut(&key).expect("retained legacy fixture").state = ResponsibilityState::LegacyGenerationUnknown {
+        observed_bucket_incarnation_id: observed,
+        detected_at_ms: 17,
+    };
+    let storage = Arc::new(RetirementStorage::new(Vec::new(), Duration::ZERO));
+    storage.result.store(1, Ordering::Relaxed);
+    let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), None);
+
+    check_retirement_once(&mut writes, &manager).await;
+
+    assert_eq!(storage.calls().len(), 1);
+    assert_eq!(storage.calls()[0].bucket, bucket);
+    assert_eq!(
+        storage.calls()[0].incarnation,
+        observed,
+        "an entry without a bound source retires against the generation the identity probe observed"
+    );
+    let events = take_mrf_verified_repair_events_for(&bucket);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].bucket_incarnation_id, observed);
+    let mut anchors: Vec<_> = writes.anchors().cloned().collect();
+    assert_eq!(anchors.len(), 1, "the retiring entry gains an exact absence anchor");
+    assert_eq!(consume_verified_mrf_repair_events(&mut anchors, &events), 1);
+    let remaining: HashSet<_> = anchors.into_iter().collect();
+    assert!(writes.retain_unproven(&remaining));
+    assert_eq!(writes.depth(), 0, "the deleted observed generation discharges the legacy responsibility");
 }

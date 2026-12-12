@@ -285,6 +285,10 @@ impl AppContext {
         self.action_credentials.clone()
     }
 
+    pub fn action_credentials_ref(&self) -> &dyn ActionCredentialInterface {
+        self.action_credentials.as_ref()
+    }
+
     /// Publish this context's own root credentials (backlog#1052 S6).
     pub fn publish_action_credentials(&self, credentials: rustfs_credentials::Credentials) -> bool {
         self.action_credentials.publish(credentials)
@@ -292,6 +296,10 @@ impl AppContext {
 
     pub fn region(&self) -> Arc<dyn RegionInterface> {
         self.region.clone()
+    }
+
+    pub fn region_ref(&self) -> &dyn RegionInterface {
+        self.region.as_ref()
     }
 
     pub fn tier_config(&self) -> Arc<dyn TierConfigInterface> {
@@ -482,7 +490,22 @@ pub fn replace_global_app_context(context: Arc<AppContext>) -> Option<Arc<AppCon
 
 /// Get global application context if it has been initialized.
 pub fn get_global_app_context() -> Option<Arc<AppContext>> {
+    #[cfg(test)]
+    if let Ok(context) = TEST_AMBIENT_APP_CONTEXT.try_with(Arc::clone) {
+        return Some(context);
+    }
     APP_CONTEXT_SINGLETON.load_full()
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_AMBIENT_APP_CONTEXT: Arc<AppContext>;
+}
+
+/// Supply an ambient context for a test probe without changing the process global.
+#[cfg(test)]
+pub(crate) async fn with_test_global_app_context<F: std::future::Future>(context: Arc<AppContext>, operation: F) -> F::Output {
+    TEST_AMBIENT_APP_CONTEXT.scope(context, operation).await
 }
 
 /// Test-only: initialize IAM around the given store, build a

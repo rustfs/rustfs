@@ -27,7 +27,7 @@
 //! This file names no stack's types: it is generic over the services with one response
 //! type, so `server/http.rs` decides what they are and how their bodies meet.
 
-use crate::admin::router::{NATIVE_ADMIN_READS, claims_native_console_route, claims_route, object_lambda_target};
+use crate::admin::router::{NATIVE_ADMIN_READS, claims_native_console_route, claims_route};
 use crate::server::is_admin_path;
 use http::uri::PathAndQuery;
 use http::{Method, Request, Uri};
@@ -46,23 +46,35 @@ pub(super) fn claims_native_admin_read(method: &Method, uri: &Uri) -> bool {
         && NATIVE_ADMIN_READS
             .iter()
             .any(|row| row.method == method.as_str() && row.query.is_none() && (path == row.path || Some(path) == row.alias))
-        && object_lambda_target(method, uri).is_none()
+        && !crate::admin::router::is_object_lambda_request(method, uri)
 }
+
+/// Marker trait for services whose `poll_ready` unconditionally returns `Poll::Ready(Ok(()))`
+/// without mutating state or registering a waker.
+///
+/// Only types implementing this marker may opt into [`S3StackService::with_stateless_ready`],
+/// which avoids detaching the shared `Arc<GatewayServices>` via `Arc::make_mut` on every request.
+#[cfg(any(test, not(feature = "corpus-record")))]
+pub(crate) trait StatelessReadyService {}
 
 /// The S3 service of one server: the gateway stack with its website and control-plane services.
 ///
 /// The route table is shared behind an `Arc` so cloning `S3StackService` across the outer Tower
 /// middleware stack costs a single reference-count bump instead of cloning every mounted host.
-/// `poll_ready` and `call` detach once via `Arc::make_mut` so Tower readiness and dispatch run on
-/// the same mutable `GatewayServices` instance.
+/// By default (`stateless_ready == false`), `poll_ready` and `call` detach once via `Arc::make_mut`
+/// so Tower readiness and dispatch run on the same mutable `GatewayServices` instance. When every
+/// mounted host implements [`StatelessReadyService`] and [`Self::with_stateless_ready`] is enabled,
+/// `call` clones only the selected target host without cloning the rest of the route table.
 pub(crate) struct S3StackService<G, C = G, W = G> {
     services: Arc<GatewayServices<G, C, W>>,
+    stateless_ready: bool,
 }
 
 impl<G, C, W> Clone for S3StackService<G, C, W> {
     fn clone(&self) -> Self {
         Self {
             services: Arc::clone(&self.services),
+            stateless_ready: self.stateless_ready,
         }
     }
 }
@@ -111,6 +123,7 @@ impl<G> S3StackService<G> {
                 native_admin: None,
                 control_plane: None,
             }),
+            stateless_ready: false,
         }
     }
 }
@@ -125,6 +138,40 @@ where
         Arc::unwrap_or_clone(self.services)
     }
 
+    /// Marks every mounted host as having an unconditional `Poll::Ready(Ok(()))` readiness check,
+    /// avoiding full-table `Arc::make_mut` detachment on per-request `Oneshot` clones.
+    ///
+    /// Type-changing host builders (`with_native_console`, `with_native_website`) reset this flag
+    /// so callers must re-opt in whenever `C` or `W` changes.
+    #[cfg(any(test, not(feature = "corpus-record")))]
+    pub(crate) fn with_stateless_ready(mut self) -> Self
+    where
+        G: StatelessReadyService,
+        C: StatelessReadyService,
+        W: StatelessReadyService,
+    {
+        self.stateless_ready = true;
+        self
+    }
+
+    /// Enables [`Self::with_stateless_ready`] in standard builds where `s3` is not wrapped by the
+    /// stateful corpus-recording middleware.
+    #[cfg(not(feature = "corpus-record"))]
+    pub(crate) fn with_production_ready_policy(self) -> Self
+    where
+        G: StatelessReadyService,
+        C: StatelessReadyService,
+        W: StatelessReadyService,
+    {
+        self.with_stateless_ready()
+    }
+
+    /// Keeps stateful `poll_ready` delegation when `corpus-record` wraps `s3` in `Either`.
+    #[cfg(feature = "corpus-record")]
+    pub(crate) fn with_production_ready_policy(self) -> Self {
+        self
+    }
+
     /// Attaches the native console service.
     pub(crate) fn with_native_console<N>(self, native_console: Option<N>) -> S3StackService<G, N, W> {
         let services = self.into_services();
@@ -137,16 +184,19 @@ where
                 native_admin: services.native_admin,
                 control_plane: services.control_plane,
             }),
+            stateless_ready: false,
         }
     }
 
     /// Attaches the reserved-console SigV4 host used when the native console is disabled on this
     /// listener (e.g. the S3 port while a dedicated console listener serves assets).
     pub(crate) fn with_reserved_console(self, reserved_console: Option<G>) -> Self {
+        let stateless_ready = self.stateless_ready;
         let mut services = self.into_services();
         services.reserved_console = reserved_console;
         Self {
             services: Arc::new(services),
+            stateless_ready,
         }
     }
 
@@ -163,24 +213,29 @@ where
                 native_admin: services.native_admin,
                 control_plane: services.control_plane,
             }),
+            stateless_ready: false,
         }
     }
 
     /// Attaches the signed admin service.
     pub(crate) fn with_native_admin(self, native_admin: Option<G>) -> Self {
+        let stateless_ready = self.stateless_ready;
         let mut services = self.into_services();
         services.native_admin = native_admin;
         Self {
             services: Arc::new(services),
+            stateless_ready,
         }
     }
 
     /// Attaches the host of every other claimed route.
     pub(crate) fn with_control_plane(self, control_plane: Option<G>) -> Self {
+        let stateless_ready = self.stateless_ready;
         let mut services = self.into_services();
         services.control_plane = control_plane;
         Self {
             services: Arc::new(services),
+            stateless_ready,
         }
     }
 }
@@ -197,6 +252,16 @@ fn bare<R: Default, E>(status: http::StatusCode) -> Answer<R, E> {
 }
 
 impl<G, C, W> GatewayServices<G, C, W> {
+    fn attach_s3_request_extensions<B>(mut req: Request<B>) -> Request<B> {
+        if let Some(path) = OriginalS3Path::from_uri(req.uri()) {
+            req.extensions_mut().insert(path);
+        }
+        if let Some(authority) = req.uri().authority().cloned() {
+            req.extensions_mut().insert(OriginalS3Authority(authority));
+        }
+        req
+    }
+
     fn call<B, R, E>(&mut self, request: Request<B>) -> Answer<R, E>
     where
         G: Service<Request<B>, Response = http::Response<R>, Error = E>,
@@ -245,6 +310,55 @@ impl<G, C, W> GatewayServices<G, C, W> {
             None => bare(http::StatusCode::NOT_IMPLEMENTED),
         }
     }
+
+    fn call_cloned<B, R, E>(&self, req: Request<B>) -> Answer<R, E>
+    where
+        G: Service<Request<B>, Response = http::Response<R>, Error = E> + Clone,
+        C: Service<Request<B>, Response = http::Response<R>, Error = E> + Clone,
+        W: Service<Request<B>, Response = http::Response<R>, Error = E> + Clone,
+        G::Future: Send + 'static,
+        C::Future: Send + 'static,
+        W::Future: Send + 'static,
+        R: Default,
+    {
+        if let Some((claim, website)) = &self.native_website
+            && claim(req.uri(), req.headers())
+        {
+            let mut website = website.clone();
+            return Box::pin(website.call(req));
+        }
+        let is_claimed = claims_route(req.method(), req.uri(), req.headers());
+        if is_claimed && (req.headers().contains_key("x-auth-token") || req.headers().contains_key("x-storage-token")) {
+            return bare(http::StatusCode::FORBIDDEN);
+        }
+        if claims_native_console_route(req.method(), req.uri()) {
+            if let Some(console) = &self.native_console {
+                let mut console = console.clone();
+                return Box::pin(console.call(req));
+            }
+            if let Some(reserved_console) = &self.reserved_console {
+                let mut reserved_console = reserved_console.clone();
+                return Box::pin(reserved_console.call(req));
+            }
+        }
+        if let Some(admin) = &self.native_admin
+            && claims_native_admin_read(req.method(), req.uri())
+        {
+            let mut admin = admin.clone();
+            return Box::pin(admin.call(req));
+        }
+        if !is_claimed {
+            let mut s3 = self.s3.clone();
+            return Box::pin(s3.call(Self::attach_s3_request_extensions(req)));
+        }
+        match &self.control_plane {
+            Some(control_plane) => {
+                let mut control_plane = control_plane.clone();
+                Box::pin(control_plane.call(req))
+            }
+            None => bare(http::StatusCode::NOT_IMPLEMENTED),
+        }
+    }
 }
 
 impl<G, C, W, B, R, E> Service<Request<B>> for S3StackService<G, C, W>
@@ -262,6 +376,9 @@ where
     type Future = Answer<R, E>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if self.stateless_ready {
+            return Poll::Ready(Ok(()));
+        }
         let services = Arc::make_mut(&mut self.services);
         ready!(services.s3.poll_ready(cx))?;
         for host in [
@@ -284,6 +401,9 @@ where
     }
 
     fn call(&mut self, request: Request<B>) -> Self::Future {
+        if self.stateless_ready {
+            return self.services.call_cloned(request);
+        }
         Arc::make_mut(&mut self.services).call(request)
     }
 }
@@ -806,5 +926,158 @@ mod tests {
             answered_by(&mut enabled_stack, request(Method::GET, console_lambda.as_str())).await,
             "control-plane"
         );
+    }
+
+    impl StatelessReadyService for Named {}
+
+    #[tokio::test]
+    async fn stateless_ready_matches_stateful_dispatch_across_every_route_class() {
+        use tower::ServiceExt;
+
+        let build = |stateless: bool| {
+            let claim: HostClaim = Arc::new(|_uri: &http::Uri, headers: &http::HeaderMap| {
+                headers
+                    .get(http::header::HOST)
+                    .and_then(|host| host.to_str().ok())
+                    .is_some_and(|host| host.ends_with(".website.test"))
+            });
+            let stack = S3StackService::new(Named("gateway"))
+                .with_native_console(Some(Named("console")))
+                .with_reserved_console(Some(Named("reserved-console")))
+                .with_native_website(Some((claim, Named("website"))))
+                .with_native_admin(Some(Named("admin")))
+                .with_control_plane(Some(Named("control-plane")));
+            if stateless { stack.with_stateless_ready() } else { stack }
+        };
+
+        let stateful = build(false);
+        let stateless = build(true);
+        let console = format!("{}/index.html", crate::server::console_prefix());
+        let cases = [
+            (Method::GET, "/bucket/key", "localhost", None),
+            (Method::GET, "https://localhost:9001/bucket/key", "localhost", None),
+            (Method::GET, "/bucket/key", "site.website.test", None),
+            (Method::GET, "/rustfs/admin/v3/info", "localhost", None),
+            (Method::GET, "/rustfs/admin/v3/info?lambdaArn=arn", "localhost", None),
+            (Method::GET, "/rustfs/admin/v3/list-users", "localhost", Some(("x-auth-token", "tok"))),
+            (Method::GET, "/health", "localhost", Some(("x-storage-token", "tok"))),
+            (Method::GET, console.as_str(), "localhost", None),
+            (Method::GET, "/bucket?events", "localhost", None),
+        ];
+        for (method, target, host, extra) in cases {
+            let a = stateful
+                .clone()
+                .oneshot(to_host(method.clone(), target, host, extra))
+                .await
+                .unwrap();
+            let b = stateless
+                .clone()
+                .oneshot(to_host(method.clone(), target, host, extra))
+                .await
+                .unwrap();
+            assert_eq!(a.status(), b.status(), "{method} {host} {target}");
+            assert_eq!(a.into_body(), b.into_body(), "{method} {host} {target}");
+        }
+
+        // Missing control-plane returns 501 identically under stateless_ready.
+        let bare_stateless = S3StackService::new(Named("gateway")).with_stateless_ready();
+        let resp = bare_stateless
+            .clone()
+            .oneshot(request(Method::PUT, "/rustfs/admin/v3/add-user"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+
+        // Same-type host builders preserve stateless_ready, whereas type-changing
+        // `with_native_console` and `with_native_website` reset stateless_ready to false.
+        let preserved = bare_stateless
+            .with_reserved_console(Some(Named("reserved")))
+            .with_native_admin(Some(Named("admin")))
+            .with_control_plane(Some(Named("control-plane")));
+        assert!(preserved.stateless_ready);
+        let reset = preserved.with_native_console(Some(Named("console")));
+        assert!(!reset.stateless_ready);
+    }
+
+    #[tokio::test]
+    async fn stateless_ready_clones_only_selected_host_across_per_request_oneshots() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt;
+
+        struct CloneTracked {
+            name: &'static str,
+            clones: Arc<AtomicUsize>,
+        }
+
+        impl StatelessReadyService for CloneTracked {}
+
+        impl Clone for CloneTracked {
+            fn clone(&self) -> Self {
+                self.clones.fetch_add(1, Ordering::SeqCst);
+                Self {
+                    name: self.name,
+                    clones: Arc::clone(&self.clones),
+                }
+            }
+        }
+
+        impl Service<Request<()>> for CloneTracked {
+            type Response = Response<&'static str>;
+            type Error = Infallible;
+            type Future = Ready<Result<Self::Response, Self::Error>>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _request: Request<()>) -> Self::Future {
+                ready_future(Ok(Response::new(self.name)))
+            }
+        }
+
+        let s3_clones = Arc::new(AtomicUsize::new(0));
+        let console_clones = Arc::new(AtomicUsize::new(0));
+        let admin_clones = Arc::new(AtomicUsize::new(0));
+        let control_clones = Arc::new(AtomicUsize::new(0));
+        let stack = S3StackService::new(CloneTracked {
+            name: "gateway",
+            clones: Arc::clone(&s3_clones),
+        })
+        .with_native_console(Some(CloneTracked {
+            name: "console",
+            clones: Arc::clone(&console_clones),
+        }))
+        .with_native_admin(Some(CloneTracked {
+            name: "admin",
+            clones: Arc::clone(&admin_clones),
+        }))
+        .with_control_plane(Some(CloneTracked {
+            name: "control-plane",
+            clones: Arc::clone(&control_clones),
+        }))
+        .with_stateless_ready();
+
+        // Reset builder-phase clones before serving per-request oneshot clones.
+        for counter in [&s3_clones, &console_clones, &admin_clones, &control_clones] {
+            counter.store(0, Ordering::SeqCst);
+        }
+
+        for _ in 0..8 {
+            let resp = stack.clone().oneshot(request(Method::GET, "/bucket/key")).await.unwrap();
+            assert_eq!(resp.into_body(), "gateway");
+        }
+        assert_eq!(s3_clones.load(Ordering::SeqCst), 8);
+        assert_eq!(console_clones.load(Ordering::SeqCst), 0, "S3 requests must not clone console host");
+        assert_eq!(admin_clones.load(Ordering::SeqCst), 0, "S3 requests must not clone admin host");
+        assert_eq!(control_clones.load(Ordering::SeqCst), 0, "S3 requests must not clone control-plane host");
+
+        let admin_resp = stack
+            .clone()
+            .oneshot(request(Method::GET, "/rustfs/admin/v3/info"))
+            .await
+            .unwrap();
+        assert_eq!(admin_resp.into_body(), "admin");
+        assert_eq!(admin_clones.load(Ordering::SeqCst), 1);
+        assert_eq!(s3_clones.load(Ordering::SeqCst), 8, "admin requests must not clone S3 host");
     }
 }

@@ -22,7 +22,6 @@
 use crate::server::hybrid::HybridBody;
 use bytes::Bytes;
 use http::{Method, Request as HttpRequest, Response};
-use http_body::Body;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -52,17 +51,67 @@ pub struct HeadRequestBodyFixService<S> {
     inner: S,
 }
 
+pin_project_lite::pin_project! {
+    pub struct HeadRequestBodyFixFuture<F> {
+        #[pin]
+        inner: F,
+        is_head: bool,
+    }
+}
+
+impl<F, RestBody, GrpcBody, E> Future for HeadRequestBodyFixFuture<F>
+where
+    F: Future<Output = Result<Response<HybridBody<RestBody, GrpcBody>>, E>>,
+    RestBody: From<Bytes>,
+{
+    type Output = Result<Response<HybridBody<RestBody, GrpcBody>>, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let response = match this.inner.poll(cx) {
+            Poll::Ready(Ok(response)) => response,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => return Poll::Pending,
+        };
+        if !*this.is_head {
+            return Poll::Ready(Ok(response));
+        }
+        let (mut parts, body) = response.into_parts();
+        parts.headers.remove(http::header::TRANSFER_ENCODING);
+        let response = match body {
+            HybridBody::Rest { .. } => Response::from_parts(
+                parts,
+                HybridBody::Rest {
+                    rest_body: RestBody::from(Bytes::new()),
+                },
+            ),
+            HybridBody::Grpc {
+                grpc_body,
+                first_frame_started,
+                body_started,
+                first_frame_recorded,
+            } => Response::from_parts(
+                parts,
+                HybridBody::Grpc {
+                    grpc_body,
+                    first_frame_started,
+                    body_started,
+                    first_frame_recorded,
+                },
+            ),
+        };
+        Poll::Ready(Ok(response))
+    }
+}
+
 impl<S, ReqBody, RestBody, GrpcBody> Service<HttpRequest<ReqBody>> for HeadRequestBodyFixService<S>
 where
-    S: Service<HttpRequest<ReqBody>, Response = Response<HybridBody<RestBody, GrpcBody>>> + Clone + Send + 'static,
-    S::Future: Send + 'static,
-    ReqBody: Send + 'static,
-    RestBody: Body<Data = Bytes> + From<Bytes> + Send + 'static,
-    GrpcBody: Send + 'static,
+    S: Service<HttpRequest<ReqBody>, Response = Response<HybridBody<RestBody, GrpcBody>>>,
+    RestBody: From<Bytes>,
 {
     type Response = Response<HybridBody<RestBody, GrpcBody>>;
     type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = HeadRequestBodyFixFuture<S::Future>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
@@ -70,42 +119,10 @@ where
 
     fn call(&mut self, req: HttpRequest<ReqBody>) -> Self::Future {
         let is_head = req.method() == Method::HEAD;
-        let mut inner = self.inner.clone();
-
-        Box::pin(async move {
-            let response = inner.call(req).await?;
-            if !is_head {
-                return Ok(response);
-            }
-
-            let (mut parts, body) = response.into_parts();
-            parts.headers.remove(http::header::TRANSFER_ENCODING);
-
-            let response = match body {
-                HybridBody::Rest { .. } => Response::from_parts(
-                    parts,
-                    HybridBody::Rest {
-                        rest_body: RestBody::from(Bytes::new()),
-                    },
-                ),
-                HybridBody::Grpc {
-                    grpc_body,
-                    first_frame_started,
-                    body_started,
-                    first_frame_recorded,
-                } => Response::from_parts(
-                    parts,
-                    HybridBody::Grpc {
-                        grpc_body,
-                        first_frame_started,
-                        body_started,
-                        first_frame_recorded,
-                    },
-                ),
-            };
-
-            Ok(response)
-        })
+        HeadRequestBodyFixFuture {
+            inner: self.inner.call(req),
+            is_head,
+        }
     }
 }
 
@@ -114,6 +131,7 @@ mod tests {
     use super::*;
     use http::Request;
     use http::StatusCode;
+    use http_body::Body;
     use http_body_util::Empty;
     use http_body_util::{BodyExt, Full};
     use std::convert::Infallible;

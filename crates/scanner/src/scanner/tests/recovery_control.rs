@@ -1277,3 +1277,326 @@ async fn disabled_cleanup_later_failure_preserves_rebuilt_primary_status_identit
         }
     }
 }
+
+fn run_with_scanner_test_runtime<F>(future: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let stack_size = if cfg!(debug_assertions) {
+        8 * rustfs_config::DEFAULT_THREAD_STACK_SIZE
+    } else {
+        rustfs_config::DEFAULT_THREAD_STACK_SIZE
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(stack_size)
+        .enable_all()
+        .build()
+        .expect("build scanner test runtime");
+    let handle = runtime.spawn(future);
+    runtime.block_on(handle).expect("scanner test task must not panic");
+}
+
+#[test]
+#[serial]
+fn issue_9629_admin_reset_coordinates_with_live_scanner_leader() {
+    async fn reset_while_leader_is_paused<T>(
+        probe: &ScannerStartupObservedProbe,
+        store_id: uuid::Uuid,
+        reset: impl std::future::Future<Output = T>,
+    ) -> T {
+        // Pause the live leader before a scan can advance its usage floor.
+        probe.wait().await;
+        assert!(global_metrics().report().await.leader_lock_held_by_this_process);
+        tokio::pin!(reset);
+        assert!(futures::poll!(&mut reset).is_pending(), "reset must wait for the live leader");
+        assert!(scanner_reset_yield_remaining(store_id).is_some(), "reset must ask the leader to yield");
+        probe.resume();
+        tokio::time::timeout(SCANNER_RESET_LEADER_LOCK_TIMEOUT + Duration::from_secs(5), reset)
+            .await
+            .expect("reset must finish after the live leader yields")
+    }
+
+    run_with_scanner_test_runtime(async {
+        let (_dir, store) = setup_scanner_cycle_store().await;
+        let cycle = CurrentCycle {
+            current: 1,
+            next: 2,
+            ..Default::default()
+        };
+        save_config(
+            store.clone(),
+            DATA_USAGE_BLOOM_NAME_PATH.as_str(),
+            encode_scanner_cycle_state(&cycle, 1).expect("cycle encoding"),
+        )
+        .await
+        .expect("persist initial cycle state");
+        let usage = DataUsageInfo {
+            scanner_epoch: Some(1),
+            scanner_cycle: Some(1),
+            ..complete_usage_with_bucket_count(Some(std::time::SystemTime::UNIX_EPOCH), 0)
+        };
+        save_config(
+            store.clone(),
+            DATA_USAGE_OBJ_NAME_PATH.as_str(),
+            serde_json::to_vec(&usage).expect("usage encoding"),
+        )
+        .await
+        .expect("persist initial usage floor");
+
+        let startup_probe = ScannerStartupObservedProbe::install();
+        let scanner_ctx = CancellationToken::new();
+        let mut continuation = None;
+        let store_for_leader = store.clone();
+        let leader_ctx = scanner_ctx.clone();
+        let leader = tokio::spawn(async move {
+            let runtime_guard = ScannerRuntimeGuard::new();
+            let mut guard_loop = 0u32;
+            while !leader_ctx.is_cancelled() && guard_loop < 4 {
+                guard_loop += 1;
+                let _ = run_data_scanner_with_maintenance_state_for_generation(
+                    leader_ctx.clone(),
+                    store_for_leader.clone(),
+                    ScannerMaintenanceFeatures::default(),
+                    None,
+                    runtime_guard.startup_token(),
+                    &mut continuation,
+                    None,
+                )
+                .await;
+                wait_for_scanner_reset_yield_release(&leader_ctx, store_for_leader.scanner_store_id()).await;
+                if leader_ctx.is_cancelled() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+
+        let store_id = store.scanner_store_id();
+        let reset_cycle = reset_while_leader_is_paused(
+            &startup_probe,
+            store_id,
+            reset_scanner_cycle_recovery(CancellationToken::new(), store.clone()),
+        )
+        .await;
+        let reset_usage = reset_while_leader_is_paused(
+            &startup_probe,
+            store_id,
+            reset_scanner_usage_state_for_full_rebuild(CancellationToken::new(), store.clone()),
+        )
+        .await;
+
+        scanner_ctx.cancel();
+        drop(startup_probe);
+        tokio::time::timeout(Duration::from_secs(5), leader)
+            .await
+            .expect("live scanner must stop after cancellation")
+            .expect("live scanner must not panic");
+
+        assert!(
+            reset_cycle.is_ok(),
+            "admin scanner cycle reset failed while live scanner held leader.lock: {reset_cycle:?}"
+        );
+        assert!(
+            reset_usage.is_ok(),
+            "admin scanner usage reset failed while live scanner held leader.lock: {reset_usage:?}"
+        );
+    });
+}
+
+#[test]
+#[serial]
+fn issue_9629_admin_reset_clears_blocked_marker_while_live_scanner_holds_leader_lock() {
+    run_with_scanner_test_runtime(async {
+        let (_dir, store) = setup_scanner_cycle_store().await;
+        let cycle = CurrentCycle {
+            current: 3,
+            next: 42,
+            ..Default::default()
+        };
+        save_config(
+            store.clone(),
+            DATA_USAGE_BLOOM_NAME_PATH.as_str(),
+            encode_scanner_cycle_state(&cycle, 7).expect("cycle encoding"),
+        )
+        .await
+        .expect("persist initial cycle state");
+        let usage = DataUsageInfo {
+            scanner_epoch: Some(7),
+            scanner_cycle: Some(41),
+            ..complete_usage_with_bucket_count(Some(std::time::SystemTime::UNIX_EPOCH), 0)
+        };
+        save_config(
+            store.clone(),
+            DATA_USAGE_OBJ_NAME_PATH.as_str(),
+            serde_json::to_vec(&usage).expect("usage encoding"),
+        )
+        .await
+        .expect("persist initial usage floor");
+
+        let scanner_ctx = CancellationToken::new();
+        let mut continuation = None;
+        let store_for_leader = store.clone();
+        let leader_ctx = scanner_ctx.clone();
+        let leader = tokio::spawn(async move {
+            let runtime_guard = ScannerRuntimeGuard::new();
+            while !leader_ctx.is_cancelled() {
+                let _ = run_data_scanner_with_maintenance_state_for_generation(
+                    leader_ctx.clone(),
+                    store_for_leader.clone(),
+                    ScannerMaintenanceFeatures::default(),
+                    None,
+                    runtime_guard.startup_token(),
+                    &mut continuation,
+                    None,
+                )
+                .await;
+                if let Some(remaining) = scanner_reset_yield_remaining(store_for_leader.scanner_store_id()) {
+                    let _ = remaining;
+                    wait_for_scanner_reset_yield_release(&leader_ctx, store_for_leader.scanner_store_id()).await;
+                    continue;
+                }
+                if leader_ctx.is_cancelled() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+
+        // Wait for live scanner to claim leader.lock and persist its leadership claim (epoch >= 8)
+        // so startup usage-floor inspection has completed cleanly before planting the stale marker.
+        let claimed_epoch = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if global_metrics().report().await.leader_lock_held_by_this_process
+                    && let Ok(data) = read_config(store.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str()).await
+                    && let Ok((_, epoch)) = decode_scanner_cycle_state(&data)
+                    && epoch >= 8
+                {
+                    break epoch;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("live scanner must acquire leader.lock and persist leadership epoch");
+
+        let blocked_marker = ScannerCycleRecoveryMarker {
+            schema_version: 1,
+            primary_revision: "previous-primary".to_string(),
+            generation: 41,
+            leader_epoch: 7,
+            classification: "corrupt".to_string(),
+            first_detected_at_unix_secs: 1,
+            last_attempt_at_unix_secs: 2,
+            retry_count: 1,
+            reason: "operator reset in progress".to_string(),
+            path: DATA_USAGE_BLOOM_NAME_PATH.clone(),
+            quarantine_path: DATA_USAGE_BLOOM_RECOVERY_PATH.clone(),
+            state: "blocked".to_string(),
+        };
+        save_config(
+            store.clone(),
+            DATA_USAGE_BLOOM_RECOVERY_PATH.as_str(),
+            serde_json::to_vec(&blocked_marker).expect("marker encoding"),
+        )
+        .await
+        .expect("persist blocked recovery marker");
+
+        reset_scanner_cycle_recovery(CancellationToken::new(), store.clone())
+            .await
+            .expect("admin reset must coordinate yield with live leader and clear blocked marker");
+        assert!(
+            matches!(
+                read_config(store.clone(), DATA_USAGE_BLOOM_RECOVERY_PATH.as_str()).await,
+                Err(EcstoreError::ConfigNotFound)
+            ),
+            "blocked recovery marker must be removed by coordinated admin reset"
+        );
+
+        // After reset releases its yield lease, the live scanner should re-acquire leader.lock promptly
+        // and advance leadership past the reset fence epoch (claimed_epoch -> +1 reset -> >= +2 live claim).
+        let expected_resumed_epoch = claimed_epoch + 2;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let held = global_metrics().report().await.leader_lock_held_by_this_process;
+                let data = read_config(store.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str())
+                    .await
+                    .expect("durable cycle state");
+                let (cycle, epoch) = decode_scanner_cycle_state(&data).expect("valid cycle state");
+                if held && cycle.next >= 42 && epoch >= expected_resumed_epoch {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("live scanner must resume leadership past reset fence after admin reset finishes");
+
+        let usage: DataUsageInfo = serde_json::from_slice(
+            &read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
+                .await
+                .expect("durable usage fence"),
+        )
+        .expect("valid usage");
+        assert!(
+            usage.scanner_epoch >= Some(claimed_epoch + 1),
+            "usage fence epoch must be at least {}: {:?}",
+            claimed_epoch + 1,
+            usage.scanner_epoch
+        );
+        assert!(
+            usage.scanner_cycle >= Some(41),
+            "usage fence cycle must be at least 41: {:?}",
+            usage.scanner_cycle
+        );
+
+        scanner_ctx.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), leader).await;
+    });
+}
+
+#[tokio::test]
+#[serial]
+async fn issue_9629_concurrent_reset_yield_leases_stay_active_until_all_release() {
+    let store_a = uuid::Uuid::new_v4();
+    let store_b = uuid::Uuid::new_v4();
+    let token_1 = uuid::Uuid::new_v4();
+    let token_2 = uuid::Uuid::new_v4();
+
+    let parent = CancellationToken::new();
+    let (leader_a, _guard_a) = register_scanner_leader_yield(store_a, &parent);
+    let (leader_b, _guard_b) = register_scanner_leader_yield(store_b, &parent);
+    assert!(!leader_a.is_cancelled());
+    assert!(!leader_b.is_cancelled());
+
+    // Acquiring on store_a cancels only store_a's leader, leaving store_b untouched.
+    acquire_scanner_reset_yield(store_a, token_1, Duration::from_secs(5));
+    assert!(leader_a.is_cancelled(), "active leader for target store must be cancelled on yield");
+    assert!(!leader_b.is_cancelled(), "unrelated store leader must not be cancelled");
+    assert!(scanner_reset_yield_remaining(store_a).is_some());
+    assert!(scanner_reset_yield_remaining(store_b).is_none());
+
+    // A second overlapping reset token keeps store_a yielded even after token_1 releases.
+    acquire_scanner_reset_yield(store_a, token_2, Duration::from_secs(5));
+    release_scanner_reset_yield(store_a, token_1);
+    assert!(
+        scanner_reset_yield_remaining(store_a).is_some(),
+        "overlapping second yield token must remain active"
+    );
+
+    // Any leader registering while a yield lease is active must be cancelled immediately (race-free).
+    let (late_leader_a, _late_guard_a) = register_scanner_leader_yield(store_a, &parent);
+    assert!(
+        late_leader_a.is_cancelled(),
+        "leader registering during an active yield must cancel immediately"
+    );
+
+    // Releasing the final token clears the yield gate.
+    release_scanner_reset_yield(store_a, token_2);
+    assert!(scanner_reset_yield_remaining(store_a).is_none());
+    let (resumed_leader_a, _resumed_guard_a) = register_scanner_leader_yield(store_a, &parent);
+    assert!(
+        !resumed_leader_a.is_cancelled(),
+        "leader registering after all yield leases release must run normally"
+    );
+}

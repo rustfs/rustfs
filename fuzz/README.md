@@ -42,15 +42,21 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
 - `path_containment`
   - Exercises object-path acceptance and containment invariants using public path helpers.
 - `heal_admission`
-  - Exercises the production best-effort repair queue with saturation, abandoned receipts, FIFO dequeue, and receiptless cleanup submissions. Checks that a durable absence receipt can retire only its exact unversioned responsibility, preserving the same key with a newer replay lease.
+  - Exercises the production best-effort repair queue with saturation, abandoned receipts, FIFO dequeue, and receiptless cleanup submissions. Checks that a durable absence receipt can retire only its exact unversioned responsibility, preserving the same key with a newer replay lease. The core harness also mutates durable replacement generation records and checks that only an exact legacy timeout with matching scope and exhausted rebuild budget is eligible for a guarded retry.
 - `local_metadata`
   - Exercises `rustfs-filemeta` decoding, `rustfs-utils` block decompression, and bucket configuration clears across a metadata round trip. Clearing one field must preserve the other field and the bucket incarnation.
 - `policy_ingress`
   - Exercises RustFS-owned bucket policy and policy-doc JSON ingress behavior, including strict-vs-tolerant unknown-field expectations.
 - `sigv4_request`
   - Exercises public SigV4 request canonicalization and signing APIs (`try_sign_v4`, `try_pre_sign_v4`) using bounded `Arbitrary` requests and raw corpus fixtures with fixed test credentials and timestamp. No-panic client signing is paired with separate server-side presigned header rejection tests and rejection-branch mutation verification.
+- `bucket_resync_status`
+  - Exercises bucket resync snapshot decoding and checks that the fixed incomplete-scan error survives persistence alongside independently sanitized target errors.
+- `replication_expired_retention`
+  - Exercises the S3 error classification that stops retrying a rejected retention deadline. Transport failures, unrelated service errors, and future or missing deadlines must remain eligible for retry.
 - `notify_xml`
   - Exercises `NotificationConfiguration::from_reader` and `NotificationConfiguration::validate` on raw XML bytes and bounded `Arbitrary` XML variants, asserting deterministic rejection of duplicate queues, invalid filters, and unsupported topic/lambda configurations.
+- `fuzz_delete_log_record`
+  - Exercises the per-drive delete log decoder and replay index with damaged frames and truncated extents. Checks that a HANDOVER affects only its object when a batch shares a transaction ID, and that a torn HANDOVER falls back to the previous extent.
 - `fuzz_filemeta_decode`
   - Exercises `FileMeta` load/marshal round-trip, `InlineData`, and `sorts_before` total order.
 - `fuzz_bitrot_framing`
@@ -65,6 +71,8 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
   - Exercises `DefaultParser` versus `ExtParser`, the 256 KiB / 1024-column DoS guards, CSV normalization, and DataFusion execution.
 - `fuzz_compression_stream`
   - Exercises concatenated compressed multipart streams, short reads, backpressure, and a persistent read error after the last frame is truncated.
+- `fuzz_delete_legacy_ambiguous`
+  - Exercises ambiguous delete-recovery residue (`DeleteRecoveryJournal` / `FileMeta`), backup preservation, `blocked_delete_legacy_ambiguous` MRF parking, restart re-inspection, and keyed `heal_storage_repair_op` deduplication (`rustfs/rustfs#9669`).
 - `fuzz_erasure_range_decode`
   - Exercises erasure-coded range reads, fail-closed quorum loss, and the verified prefix emitted before a late bitrot error.
 - `fuzz_extract_quota`

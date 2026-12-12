@@ -19,6 +19,7 @@ use tokio::sync::Notify;
 
 use crate::fast_lock::optimized_notify::OptimizedNotify;
 use crate::fast_lock::types::{LockMode, LockPriority};
+use crate::sys::{LockClock as _, LockRuntime};
 
 /// Optimized atomic lock state encoding in u64
 /// Bits: [63:48] readers_count | [47:32] writers_waiting | [31:16] readers_waiting | [15:5] reserved | [4:2] writer_streak | [1] reader_turn | [0] writer_flag
@@ -59,14 +60,13 @@ impl Default for AtomicLockState {
 
 impl AtomicLockState {
     pub fn new() -> Self {
+        Self::new_at(SystemTime::now())
+    }
+
+    pub(crate) fn new_at(now: SystemTime) -> Self {
         Self {
             state: AtomicU64::new(0),
-            last_accessed: AtomicU64::new(
-                SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or(Duration::ZERO)
-                    .as_secs(),
-            ),
+            last_accessed: AtomicU64::new(now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs()),
         }
     }
 
@@ -195,6 +195,10 @@ impl AtomicLockState {
 
     /// Release shared lock
     pub fn release_shared(&self) -> bool {
+        self.release_shared_at(SystemTime::now())
+    }
+
+    pub(crate) fn release_shared_at(&self, now: SystemTime) -> bool {
         loop {
             let current = self.state.load(Ordering::Acquire);
             let readers = self.readers_count(current);
@@ -213,7 +217,7 @@ impl AtomicLockState {
                 .compare_exchange_weak(current, new_state, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                self.update_access_time();
+                self.update_access_time_from(now);
                 return true;
             }
         }
@@ -225,6 +229,10 @@ impl AtomicLockState {
     }
 
     pub(crate) fn release_exclusive_with_reader_turn(&self, has_live_reader_waiters: bool) -> (bool, bool) {
+        self.release_exclusive_with_reader_turn_at(has_live_reader_waiters, SystemTime::now())
+    }
+
+    pub(crate) fn release_exclusive_with_reader_turn_at(&self, has_live_reader_waiters: bool, now: SystemTime) -> (bool, bool) {
         loop {
             let current = self.state.load(Ordering::Acquire);
 
@@ -256,7 +264,7 @@ impl AtomicLockState {
                 .compare_exchange_weak(current, new_state, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                self.update_access_time();
+                self.update_access_time_from(now);
                 return (true, open_reader_turn);
             }
         }
@@ -448,6 +456,8 @@ pub struct ObjectLockState {
     pub shared_owners: parking_lot::RwLock<smallvec::SmallVec<[SharedOwnerEntry; 4]>>,
     /// Lock priority for conflict resolution
     pub priority: parking_lot::RwLock<LockPriority>,
+    /// Clock and RNG runtime (zero-sized in production builds).
+    pub(crate) runtime: LockRuntime,
 }
 
 #[derive(Clone, Debug)]
@@ -473,15 +483,22 @@ impl Default for ObjectLockState {
 
 impl ObjectLockState {
     pub fn new() -> Self {
+        Self::with_runtime(LockRuntime::default())
+    }
+
+    pub(crate) fn with_runtime(runtime: LockRuntime) -> Self {
+        let now = runtime.now_system();
+        let optimized_notify = OptimizedNotify::new_for_runtime(&runtime);
         Self {
-            atomic_state: AtomicLockState::new(),
+            atomic_state: AtomicLockState::new_at(now),
             admission: OnceLock::new(),
             read_notify: Notify::new(),
             write_notify: Notify::new(),
-            optimized_notify: OptimizedNotify::new(),
+            optimized_notify,
             current_owner: parking_lot::RwLock::new(None),
             shared_owners: parking_lot::RwLock::new(smallvec::SmallVec::new()),
             priority: parking_lot::RwLock::new(LockPriority::Normal),
+            runtime,
         }
     }
 
@@ -508,7 +525,7 @@ impl ObjectLockState {
     }
 
     fn record_shared_owner(&self, owner: &Arc<str>, lock_timeout: Duration) {
-        let now = SystemTime::now();
+        let now = self.runtime.now_system();
         self.atomic_state.update_access_time_from(now);
         let mut shared = self.shared_owners.write();
         if let Some(entry) = shared.iter_mut().find(|entry| entry.owner.as_ref() == owner.as_ref()) {
@@ -543,7 +560,7 @@ impl ObjectLockState {
             return false;
         }
 
-        let now = SystemTime::now();
+        let now = self.runtime.now_system();
         self.atomic_state.update_access_time_from(now);
         let mut current = self.current_owner.write();
         *current = Some(ExclusiveOwnerInfo {
@@ -558,7 +575,7 @@ impl ObjectLockState {
     pub fn release_shared(&self, owner: &Arc<str>) -> bool {
         let mut shared = self.shared_owners.write();
         if let Some(pos) = shared.iter().position(|entry| entry.owner.as_ref() == owner.as_ref()) {
-            if self.atomic_state.release_shared() {
+            if self.atomic_state.release_shared_at(self.runtime.now_system()) {
                 if shared[pos].count > 1 {
                     shared[pos].count -= 1;
                 } else {
@@ -595,7 +612,9 @@ impl ObjectLockState {
         let mut current = self.current_owner.write();
         if current.as_ref().is_some_and(|info| info.owner.as_ref() == owner.as_ref()) {
             let has_live_reader_waiters = self.optimized_notify.reader_waiters.load(Ordering::Acquire) > 0;
-            let (released, opened_reader_turn) = self.atomic_state.release_exclusive_with_reader_turn(has_live_reader_waiters);
+            let (released, opened_reader_turn) = self
+                .atomic_state
+                .release_exclusive_with_reader_turn_at(has_live_reader_waiters, self.runtime.now_system());
             if released {
                 *current = None;
                 drop(current);

@@ -18,10 +18,6 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use rustfs_storage_api as storage_contracts;
 
-pub(crate) mod managed {
-    pub(crate) use crate::storage::storage_api::managed::{BUCKET_VECTOR_STORAGE_PREFIX, BucketHandle};
-}
-
 pub(crate) mod integrity {
     pub(crate) use crate::storage::storage_api::ecstore_integrity::{
         IntegrityError, JobRequest, control_job, create_job, get_job, inventory, readiness, resume_job,
@@ -31,8 +27,8 @@ use time::OffsetDateTime;
 
 mod ecstore_bucket {
     pub(crate) use crate::storage::storage_api::ecstore_bucket::{
-        bandwidth, bucket_target_sys, durability, etag, lifecycle, metadata, metadata_sys, object_lock, quota, remote_s3_client,
-        replication, target, utils, versioning, versioning_sys,
+        bandwidth, bucket_target_sys, durability, etag, lifecycle, metadata, metadata_sys, object_lock, quota, replication,
+        target, utils, versioning, versioning_sys,
     };
 }
 
@@ -317,10 +313,6 @@ pub(crate) mod metadata {
     pub(crate) const OBJECT_LOCK_CONFIG: &str = super::ecstore_bucket::metadata::OBJECT_LOCK_CONFIG;
 
     pub(crate) type BucketMetadata = super::ecstore_bucket::metadata::BucketMetadata;
-
-    pub(crate) fn table_catalog_path_hash(value: &str) -> String {
-        super::ecstore_bucket::metadata::table_catalog_path_hash(value)
-    }
 }
 
 pub(crate) mod durability {
@@ -329,13 +321,6 @@ pub(crate) mod durability {
 
 pub(crate) mod etag {
     pub(crate) type BucketEtagConfig = super::ecstore_bucket::etag::BucketEtagConfig;
-}
-
-pub(crate) mod remote_s3_client {
-    pub(crate) type PathStyle = super::ecstore_bucket::remote_s3_client::PathStyle;
-    pub(crate) type RemoteCredentials = super::ecstore_bucket::remote_s3_client::RemoteCredentials;
-    pub(crate) type RemoteS3ClientError = super::ecstore_bucket::remote_s3_client::RemoteS3ClientError;
-    pub(crate) type RemoteS3RetryPolicy = super::ecstore_bucket::remote_s3_client::RemoteS3RetryPolicy;
 }
 
 pub(crate) mod metadata_sys {
@@ -962,6 +947,12 @@ pub(crate) fn read_admin_server_config_snapshot(api: Arc<ECStore>) -> BoxFuture<
     Box::pin(async move { ecstore_config::com::read_server_config_snapshot(api).await })
 }
 
+pub(crate) fn read_optional_admin_server_config(
+    api: Arc<ECStore>,
+) -> BoxFuture<'static, Result<Option<rustfs_config::server_config::Config>>> {
+    Box::pin(async move { ecstore_config::com::read_optional_server_config(api).await })
+}
+
 pub(crate) fn save_admin_server_config_snapshot<'a>(
     api: Arc<ECStore>,
     cfg: &'a rustfs_config::server_config::Config,
@@ -1053,7 +1044,7 @@ pub(crate) mod data_usage {
 }
 
 pub(crate) mod access {
-    pub(crate) use crate::app::{authorize_owned_internal_object_request, authorize_owned_request};
+    pub(crate) use crate::app::authorize_owned_request;
     pub(crate) use crate::storage::storage_api::access_consumer::{ReqInfo, authorize_get_object};
     pub(crate) use crate::storage::storage_api::request_context_consumer::{RequestContext, spawn_traced};
 }
@@ -1068,7 +1059,6 @@ pub(crate) mod bucket {
     pub(crate) use super::metadata;
     pub(crate) use super::metadata_sys;
     pub(crate) use super::quota;
-    pub(crate) use super::remote_s3_client;
     pub(crate) use super::replication;
     pub(crate) use super::target;
     pub(crate) use super::versioning_sys;
@@ -1108,8 +1098,8 @@ pub(crate) mod config {
     pub(crate) use super::{
         AdminServerConfigSaveResult, AdminServerConfigSnapshot, RUSTFS_META_BUCKET, STORAGE_CLASS_SUB_SYS, delete_admin_config,
         init_admin_config_defaults, read_admin_config, read_admin_config_without_migrate, read_admin_server_config_snapshot,
-        read_admin_server_config_with_generation, read_existing_admin_server_config_no_lock, save_admin_config,
-        save_admin_server_config_snapshot, with_admin_server_config_read_lock,
+        read_admin_server_config_with_generation, read_existing_admin_server_config_no_lock, read_optional_admin_server_config,
+        save_admin_config, save_admin_server_config_snapshot, with_admin_server_config_read_lock,
     };
     #[cfg(test)]
     pub(crate) use super::{
@@ -1151,7 +1141,6 @@ pub(crate) mod object {
     pub(crate) use crate::storage::storage_api::StorageObjectOptions;
     #[cfg(test)]
     pub(crate) use crate::storage::storage_api::StoragePutObjReader;
-    pub(crate) use crate::storage::storage_api::ecstore_object::WriteCommitGuard;
 }
 
 pub(crate) mod rebalance {

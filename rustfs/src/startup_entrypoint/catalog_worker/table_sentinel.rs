@@ -6,7 +6,6 @@
 use super::*;
 use crate::app::bucket_usecase::DefaultBucketUsecase;
 use crate::storage_api::table::contract::object::ObjectIO as _;
-use crate::storage_api::table::managed::ManagedBucketStorage as _;
 use crate::storage_api::table::test_support::BucketOperations as _;
 use crate::storage_api::table::{StorageObjectOptions, StoragePutObjReader};
 use crate::table_catalog::test_support::table_metadata_json;

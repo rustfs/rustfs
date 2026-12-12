@@ -118,7 +118,7 @@ pub(crate) struct StartupRuntimeLifecycle {
 }
 
 #[derive(Debug)]
-struct StartupShutdownFailure {
+pub(crate) struct StartupShutdownFailure {
     capacity: Option<Error>,
     maintenance: Option<Error>,
     fronts: Option<crate::startup_shutdown::FrontShutdownFailure>,
@@ -126,6 +126,12 @@ struct StartupShutdownFailure {
 }
 
 impl StartupShutdownFailure {
+    pub(crate) fn http12_retirement_timed_out(&self) -> bool {
+        self.fronts
+            .as_ref()
+            .is_some_and(|failure| failure.http12_retirement_timed_out())
+    }
+
     fn into_result(self) -> Result<()> {
         if self.capacity.is_none() && self.maintenance.is_none() && self.fronts.is_none() && self.observability.is_none() {
             return Ok(());
@@ -712,12 +718,7 @@ mod tests {
     #[tokio::test]
     async fn startup_http12_deadline_keeps_typed_child_and_later_cleanup_errors() {
         let (tx, _rx) = tokio::sync::broadcast::channel(1);
-        let task = tokio::spawn(crate::server::test_retire_http12_scope(
-            async {
-                panic!("expected HTTP scoped child panic");
-            },
-            tokio::time::Instant::now(),
-        ));
+        let task = tokio::spawn(crate::server::test_retire_http12_scope_with_panicked_child());
         let mut s3 = Some(crate::server::ShutdownHandle::new_http12(tx, task));
         let mut console = None;
         let mut optional = Vec::new();

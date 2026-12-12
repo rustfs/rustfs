@@ -30,8 +30,9 @@ use crate::bucket::lifecycle::{
     },
 };
 use crate::bucket::metadata_sys::{
-    acquire_bucket_metadata_transaction_read_lock_in, get_cached_bucket_incarnation_id_in, get_delete_config_from_disk_in,
-    get_object_lock_and_quota_config_from_disk_with_guard_in, get_object_lock_config_and_incarnation_from_disk_with_guard_in,
+    BucketAuthorityFence, acquire_bucket_metadata_transaction_read_lock_in, get_cached_bucket_incarnation_id_in,
+    get_delete_config_from_disk_in, get_object_lock_and_quota_config_from_disk_with_guard_in,
+    get_object_lock_config_and_incarnation_from_disk_with_guard_in,
 };
 use crate::bucket::object_lock::objectlock_sys::{
     check_object_lock_for_deletion_with_state, ensure_recursive_force_delete_allowed_for_state,
@@ -3505,8 +3506,14 @@ impl ECStore {
             "object_lock_admission_metadata_read",
         )
         .await?;
-        let (state, bucket_incarnation_id, config_revision) =
-            get_object_lock_config_and_incarnation_from_disk_with_guard_in(&self.ctx, bucket, Some(&lifecycle_guard)).await?;
+        let fence = BucketAuthorityFence::from_guards(bucket, &lifecycle_guard, &metadata_guard);
+        let (state, bucket_incarnation_id, config_revision) = get_object_lock_config_and_incarnation_from_disk_with_guard_in(
+            &self.ctx,
+            bucket,
+            Some(&lifecycle_guard),
+            fence.as_ref(),
+        )
+        .await?;
         if lifecycle_guard.is_lock_lost() || metadata_guard.is_lock_lost() {
             return Err(Error::other("bucket lifecycle lock was lost while loading the Object Lock snapshot"));
         }
@@ -3545,7 +3552,10 @@ impl ECStore {
         let metadata_guard = metadata_guard?;
 
         let authority_read_started = rustfs_io_metrics::put_stage_timer();
-        let authority = get_object_lock_and_quota_config_from_disk_with_guard_in(&self.ctx, bucket, Some(&lifecycle_guard)).await;
+        let fence = BucketAuthorityFence::from_guards(bucket, &lifecycle_guard, &metadata_guard);
+        let authority =
+            get_object_lock_and_quota_config_from_disk_with_guard_in(&self.ctx, bucket, Some(&lifecycle_guard), fence.as_ref())
+                .await;
         rustfs_io_metrics::record_put_object_stage_duration_from(
             rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_READY_SNAPSHOT_AUTHORITY_READ,
             authority_read_started,
@@ -3584,7 +3594,8 @@ impl ECStore {
         )
         .await?;
         let (state, bucket_incarnation_id, config_revision) =
-            get_object_lock_config_and_incarnation_from_disk_with_guard_in(&self.ctx, bucket, Some(&metadata_guard)).await?;
+            get_object_lock_config_and_incarnation_from_disk_with_guard_in(&self.ctx, bucket, Some(&metadata_guard), None)
+                .await?;
         if lifecycle_fence.is_lock_lost() || metadata_guard.is_lock_lost() {
             return Err(Error::other("bucket lock was lost while loading the Object Lock snapshot"));
         }
@@ -4862,17 +4873,23 @@ impl ECStore {
         opts: &ObjectOptions,
         target_pool_idx: usize,
     ) -> Result<bool> {
-        let equivalent = resolve_data_movement_tiered_resume_result(
-            self.find_data_movement_target_info(bucket, object, target_pool_idx, opts)
-                .await,
-            source,
-            opts.src_pool_idx,
-            target_pool_idx,
-        )?;
+        let target_result = self
+            .find_data_movement_target_info(bucket, object, target_pool_idx, opts)
+            .await;
+        let preexisting_migration_copy = target_result.as_ref().ok().and_then(Option::as_ref).is_some_and(|target| {
+            crate::data_movement::is_owned_data_movement_target(target)
+                || crate::data_movement::is_owned_data_movement_file_info(source)
+        });
+        let equivalent = resolve_data_movement_tiered_resume_result(target_result, source, opts.src_pool_idx, target_pool_idx)?;
         if equivalent && let Some(owner) = DecommissionCapacityOwner::from_options(opts) {
             let expected_data_bytes = usize::try_from(source.size).unwrap_or_default();
-            self.reconcile_decommission_capacity_after_equivalent_target(owner, target_pool_idx, expected_data_bytes)
-                .await?;
+            self.reconcile_decommission_capacity_after_overwrite_resume(
+                owner,
+                target_pool_idx,
+                expected_data_bytes,
+                preexisting_migration_copy,
+            )
+            .await?;
         }
         Ok(equivalent)
     }
@@ -6201,8 +6218,13 @@ impl ECStore {
     ) -> Result<ObjectInfo> {
         check_del_obj_args(bucket, object)?;
 
-        if opts.lifecycle_delete_all.is_some() && self.ctx.lock_manager().is_disabled() {
-            return Err(Error::other("lifecycle delete-all requires namespace locking"));
+        if (opts.lifecycle_delete_all.is_some() || opts.hourly_expiry_target.is_some()) && self.ctx.lock_manager().is_disabled() {
+            let message = if opts.lifecycle_delete_all.is_some() {
+                "lifecycle delete-all requires namespace locking"
+            } else {
+                "current-version lifecycle expiry requires namespace locking"
+            };
+            return Err(Error::other(message));
         }
 
         let _bucket_lifecycle_guard =
@@ -6245,8 +6267,17 @@ impl ECStore {
         }
         let current_bucket_incarnation_id = if let Some(metadata_guard) = _object_lock_metadata_guard.as_ref() {
             let guard_ref = _bucket_lifecycle_guard.as_deref().unwrap_or_else(|| metadata_guard.as_ref());
-            let (state, incarnation_id, config_revision) =
-                get_delete_config_from_disk_in(&self.ctx, bucket, Some(guard_ref), opts.lifecycle_expiry_policy.as_ref()).await?;
+            let fence = _bucket_lifecycle_guard
+                .as_deref()
+                .and_then(|lifecycle_guard| BucketAuthorityFence::from_guards(bucket, lifecycle_guard, metadata_guard));
+            let (state, incarnation_id, config_revision) = get_delete_config_from_disk_in(
+                &self.ctx,
+                bucket,
+                Some(guard_ref),
+                fence.as_ref(),
+                opts.lifecycle_expiry_policy.as_ref(),
+            )
+            .await?;
             opts.object_lock_config_snapshot = Some(Arc::new(ObjectLockConfigSnapshot::for_store_bucket_under_lifecycle_fence(
                 self.id,
                 bucket,
@@ -6289,8 +6320,8 @@ impl ECStore {
             notify_delete_namespace_acquired(bucket);
         }
         if let Some(expected) = &opts.hourly_expiry_target {
-            // The lifecycle delete owns the object write lock here. A fresh upload
-            // with the same key, or a concurrent tag edit, invalidates the event.
+            // Recheck under the object write lock. An overwrite, a same-key
+            // recreation after deletion, or a tag edit invalidates the event.
             let (current, _) = self
                 .get_latest_object_info_for_conditional_write(
                     bucket,
@@ -7127,27 +7158,31 @@ impl ECStore {
         if let Some(guard) = _object_lock_metadata_guard.as_ref() {
             opts.add_namespace_lock_guard(guard);
         }
-        let current_bucket_incarnation_id = if let Some(metadata_guard) = _object_lock_metadata_guard.as_ref() {
-            let (state, incarnation_id, config_revision) =
-                match get_delete_config_from_disk_in(&self.ctx, bucket, None, opts.lifecycle_expiry_policy.as_ref()).await {
-                    Ok(snapshot) => snapshot,
-                    Err(err) => return return_batch_delete_lock_error_with_accounting(objects.as_slice(), err),
-                };
-            opts.object_lock_config_snapshot = Some(Arc::new(ObjectLockConfigSnapshot::for_store_bucket_under_lifecycle_fence(
-                self.id,
-                bucket,
-                incarnation_id,
-                config_revision,
-                state,
-                opts.bucket_lifecycle_lock_fence
-                    .clone()
-                    .unwrap_or_else(NamespaceLockFence::new),
-                Arc::clone(metadata_guard),
-            )));
-            Some(incarnation_id)
-        } else {
-            None
-        };
+        let current_bucket_incarnation_id =
+            if let Some(metadata_guard) = _object_lock_metadata_guard.as_ref() {
+                let (state, incarnation_id, config_revision) =
+                    match get_delete_config_from_disk_in(&self.ctx, bucket, None, None, opts.lifecycle_expiry_policy.as_ref())
+                        .await
+                    {
+                        Ok(snapshot) => snapshot,
+                        Err(err) => return return_batch_delete_lock_error_with_accounting(objects.as_slice(), err),
+                    };
+                opts.object_lock_config_snapshot =
+                    Some(Arc::new(ObjectLockConfigSnapshot::for_store_bucket_under_lifecycle_fence(
+                        self.id,
+                        bucket,
+                        incarnation_id,
+                        config_revision,
+                        state,
+                        opts.bucket_lifecycle_lock_fence
+                            .clone()
+                            .unwrap_or_else(NamespaceLockFence::new),
+                        Arc::clone(metadata_guard),
+                    )));
+                Some(incarnation_id)
+            } else {
+                None
+            };
         if let (Some(expected), Some(current)) = (opts.expected_bucket_incarnation_id, current_bucket_incarnation_id)
             && expected != current
         {

@@ -17,7 +17,6 @@
 use super::storage_api::admin_usecase::admin::get_server_info;
 use super::storage_api::admin_usecase::capacity::{
     DecommissionUnresolvedEntry, PoolAdminDiagnostic, PoolDecommissionInfo, PoolMeta, PoolStatus, RebalStatus, RebalanceMeta,
-    get_total_usable_capacity, get_total_usable_capacity_free,
 };
 use super::storage_api::admin_usecase::contract::StorageAdminApi;
 use super::storage_api::admin_usecase::contract::bucket::{BucketOperations as _, BucketOptions};
@@ -33,14 +32,26 @@ use crate::cluster_snapshot::{
 use crate::error::ApiError;
 use crate::server::collect_dependency_readiness_report as collect_runtime_dependency_readiness_report;
 use crate::shared_types::DependencyReadiness;
-use rustfs_data_usage::DataUsageInfo;
+use rustfs_data_usage::{CapacityObservationStatus, DataUsageInfo};
 use rustfs_madmin::{InfoMessage, StorageInfo};
 use rustfs_s3_types::S3ErrorCode;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tracing::{debug, error, info, warn};
+use tracing::{error, warn};
 
 pub type AdminUsecaseResult<T> = Result<T, ApiError>;
+
+fn capacity_observation_status(observed: usize, expected: usize, cached: bool) -> CapacityObservationStatus {
+    if observed == 0 {
+        CapacityObservationStatus::Unknown
+    } else if observed < expected {
+        CapacityObservationStatus::Partial
+    } else if cached {
+        CapacityObservationStatus::Cached
+    } else {
+        CapacityObservationStatus::Live
+    }
+}
 
 /// `waitingReason` value reported while a pool is paused on target capacity.
 const DECOMMISSION_WAITING_REASON_CAPACITY: &str = "capacity";
@@ -351,71 +362,97 @@ impl DefaultAdminUsecase {
             .map_err(|_| Self::app_error(S3ErrorCode::InternalError, "list_bucket failed"))?;
         let mut info = Self::present_identity_bound_data_usage_snapshot(info, buckets.into_iter().map(|bucket| bucket.name));
 
-        let storage_info = StorageAdminApi::storage_info(store.as_ref()).await;
-
-        // Keep the same capacity correction behavior as the previous admin handler implementation.
-        const MAX_REASONABLE_CAPACITY: u64 = 100_000 * 1024 * 1024 * 1024 * 1024; // 100 PiB
-        const MIN_REASONABLE_CAPACITY: u64 = 1024 * 1024 * 1024; // 1 GiB
-
-        let total_u64 = get_total_usable_capacity(&storage_info.disks, &storage_info) as u64;
-        let free_u64 = get_total_usable_capacity_free(&storage_info.disks, &storage_info) as u64;
-
-        if total_u64 > MAX_REASONABLE_CAPACITY {
-            error!(
-                "Abnormal total capacity detected: {} bytes ({:.2} TiB), capping to physical capacity",
-                total_u64,
-                total_u64 as f64 / (1024.0_f64.powi(4))
-            );
-
-            let disk_count = storage_info.disks.len();
-            if disk_count > 0 {
-                use std::collections::HashSet;
-                let unique_disks: HashSet<String> = storage_info
-                    .disks
-                    .iter()
-                    .map(|disk| format!("{}|{}", disk.endpoint, disk.drive_path))
-                    .collect();
-
-                let actual_disk_count = unique_disks.len();
-
-                if let Some(first_disk) = storage_info.disks.first() {
-                    info.total_capacity = first_disk.total_space * actual_disk_count as u64;
-                    info.total_free_capacity = first_disk.available_space * actual_disk_count as u64;
-
-                    info!(
-                        "Applied capacity correction: {} unique disks, capacity per disk: {} bytes",
-                        actual_disk_count, first_disk.total_space
-                    );
-                } else {
-                    info.total_capacity = 0;
-                    info.total_free_capacity = 0;
-                }
-            } else {
-                info.total_capacity = 0;
-                info.total_free_capacity = 0;
-            }
-        } else if total_u64 < MIN_REASONABLE_CAPACITY && total_u64 > 0 {
-            warn!(
-                "Unusually small total capacity: {} bytes ({:.2} GiB)",
-                total_u64,
-                total_u64 as f64 / (1024.0_f64.powi(3))
-            );
-            info.total_capacity = total_u64;
-            info.total_free_capacity = free_u64;
-        } else {
-            info.total_capacity = total_u64;
-            info.total_free_capacity = free_u64;
-        }
-
-        info.total_used_capacity = info.total_capacity.saturating_sub(info.total_free_capacity);
-        debug!(
-            "Capacity statistics: total={:.2} TiB, free={:.2} TiB, used={:.2} TiB",
-            info.total_capacity as f64 / (1024.0_f64.powi(4)),
-            info.total_free_capacity as f64 / (1024.0_f64.powi(4)),
-            info.total_used_capacity as f64 / (1024.0_f64.powi(4))
-        );
+        let storage = StorageAdminApi::storage_info(store.as_ref()).await;
+        let endpoints = store.instance_endpoint_snapshot();
+        Self::apply_storage_capacity(&mut info, &storage, endpoints.as_deref());
 
         Ok(info)
+    }
+
+    fn apply_storage_capacity(info: &mut DataUsageInfo, storage: &StorageInfo, endpoints: Option<&EndpointServerPools>) {
+        let backend = &storage.backend;
+        let widths = &backend.standard_sc_data;
+        let sets = &backend.total_sets;
+        let expected = if widths.len() == sets.len() {
+            widths
+                .iter()
+                .zip(sets)
+                .try_fold(0usize, |slots, (&width, &sets)| slots.checked_add(width.checked_mul(sets)?))
+                .unwrap_or_default()
+        } else {
+            0
+        };
+
+        let mut samples = HashMap::new();
+        for disk in &storage.disks {
+            let (Ok(pool), Ok(set), Ok(slot)) = (
+                usize::try_from(disk.pool_index),
+                usize::try_from(disk.set_index),
+                usize::try_from(disk.disk_index),
+            ) else {
+                continue;
+            };
+            if expected == 0
+                || !sets.get(pool).is_some_and(|&count| set < count)
+                || !widths.get(pool).is_some_and(|&width| slot < width)
+            {
+                continue;
+            }
+            // Endpoints are flattened in set/slot order within each pool.
+            let configured = endpoints.and_then(|pools| pools.as_ref().get(pool)).and_then(|pool| {
+                pool.endpoints
+                    .as_ref()
+                    .get(set.checked_mul(pool.drives_per_set)?.checked_add(slot)?)
+            });
+            if configured.is_some_and(|endpoint| {
+                if endpoint.url.scheme() == "file" {
+                    disk.endpoint != endpoint.get_file_path()
+                } else {
+                    disk.endpoint != endpoint.url.as_str()
+                }
+            }) {
+                continue;
+            }
+            let observed = disk.has_capacity_observation();
+            let Some(total) = (if observed {
+                Some(disk.total_space)
+            } else {
+                disk.last_known_total_space
+            }) else {
+                continue;
+            };
+            let free = (observed && disk.available_space <= total).then_some(disk.available_space);
+            let live = observed && disk.capacity_observation_source.as_deref() == Some("live_probe");
+            let quality = (live, observed, free.is_some());
+            let sample = (quality, total, free);
+            let selected = samples.entry((pool, set, slot)).or_insert(sample);
+            if quality > selected.0 {
+                *selected = sample;
+            }
+        }
+
+        let provisioned_slots = samples.len();
+        let mut total = 0u64;
+        let mut free = 0u64;
+        let mut used = 0u64;
+        let mut measured_slots = 0;
+        let mut cached_provisioning = false;
+        let mut cached_usage = false;
+        for ((live, _, _), slot_total, slot_free) in samples.into_values() {
+            total = total.saturating_add(slot_total);
+            cached_provisioning |= !live;
+            if let Some(slot_free) = slot_free {
+                free = free.saturating_add(slot_free);
+                used = used.saturating_add(slot_total - slot_free);
+                measured_slots += 1;
+                cached_usage |= !live;
+            }
+        }
+        info.total_capacity = total;
+        info.total_free_capacity = free;
+        info.total_used_capacity = used;
+        info.total_capacity_status = Some(capacity_observation_status(provisioned_slots, expected, cached_provisioning));
+        info.used_free_capacity_status = Some(capacity_observation_status(measured_slots, expected, cached_usage));
     }
 
     pub async fn execute_list_pool_statuses(&self) -> AdminUsecaseResult<Vec<PoolStatus>> {
@@ -802,6 +839,113 @@ mod tests {
     use super::*;
     use time::OffsetDateTime;
 
+    #[test]
+    fn admin_capacity_keeps_provisioned_total_apart_from_partial_usage() {
+        let measured_disk = |disk_index, total_space, available_space| rustfs_madmin::Disk {
+            disk_index,
+            total_space,
+            available_space,
+            capacity_observation_source: Some("live_probe".into()),
+            ..Default::default()
+        };
+        let mut storage = StorageInfo {
+            disks: vec![
+                measured_disk(0, 100, 60),
+                measured_disk(1, 150, 40),
+                measured_disk(2, 900, 800),
+            ],
+            backend: rustfs_madmin::BackendInfo {
+                standard_sc_data: vec![2],
+                total_sets: vec![1],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut info = DataUsageInfo::default();
+        DefaultAdminUsecase::apply_storage_capacity(&mut info, &storage, None);
+        assert_eq!((info.total_capacity, info.total_used_capacity, info.total_free_capacity), (250, 150, 100));
+        assert_eq!(info.total_capacity_status, Some(CapacityObservationStatus::Live));
+        assert_eq!(info.used_free_capacity_status, Some(CapacityObservationStatus::Live));
+
+        storage.disks[1].capacity_observation_source = Some("snapshot".into());
+        DefaultAdminUsecase::apply_storage_capacity(&mut info, &storage, None);
+        assert_eq!((info.total_capacity, info.total_used_capacity, info.total_free_capacity), (250, 150, 100));
+        assert_eq!(info.total_capacity_status, Some(CapacityObservationStatus::Cached));
+        assert_eq!(info.used_free_capacity_status, Some(CapacityObservationStatus::Cached));
+
+        storage.disks[1] = rustfs_madmin::Disk {
+            disk_index: 1,
+            last_known_total_space: Some(150),
+            capacity_observation_source: Some("missing".into()),
+            ..Default::default()
+        };
+        DefaultAdminUsecase::apply_storage_capacity(&mut info, &storage, None);
+        assert_eq!((info.total_capacity, info.total_used_capacity, info.total_free_capacity), (250, 40, 60));
+        assert_eq!(info.total_capacity_status, Some(CapacityObservationStatus::Cached));
+        assert_eq!(info.used_free_capacity_status, Some(CapacityObservationStatus::Partial));
+
+        storage.disks[1].last_known_total_space = None;
+        DefaultAdminUsecase::apply_storage_capacity(&mut info, &storage, None);
+        assert_eq!((info.total_capacity, info.total_used_capacity, info.total_free_capacity), (100, 40, 60));
+        assert_eq!(info.total_capacity_status, Some(CapacityObservationStatus::Partial));
+
+        storage.disks = vec![measured_disk(0, 120, 65), measured_disk(1, 180, 55)];
+        DefaultAdminUsecase::apply_storage_capacity(&mut info, &storage, None);
+        let json = serde_json::to_value(&info).expect("serialize admin usage");
+        assert_eq!(json["total_capacity"], 300);
+        assert_eq!(json["total_capacity_status"], "live");
+        assert_eq!(json["used_free_capacity_status"], "live");
+    }
+
+    #[test]
+    fn admin_capacity_prefers_live_samples_from_the_configured_slot_endpoint() {
+        use crate::app::storage_api::context::{Endpoint, PoolEndpoints};
+
+        let current = Endpoint::try_from("http://peer-1:9000/current").expect("current drive endpoint");
+        let endpoints = EndpointServerPools::from(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: 1,
+            endpoints: vec![current.clone()].into(),
+            cmd_line: String::new(),
+            platform: String::new(),
+        }]);
+        let live = rustfs_madmin::Disk {
+            endpoint: current.to_string(),
+            total_space: 100,
+            available_space: 60,
+            capacity_observation_source: Some("live_probe".into()),
+            ..Default::default()
+        };
+        let stale = rustfs_madmin::Disk {
+            endpoint: current.to_string(),
+            last_known_total_space: Some(90),
+            ..Default::default()
+        };
+        let replaced = rustfs_madmin::Disk {
+            endpoint: "http://peer-1:9000/replaced".into(),
+            total_space: 500,
+            ..live.clone()
+        };
+        let mut storage = StorageInfo {
+            disks: vec![stale, replaced, live],
+            backend: rustfs_madmin::BackendInfo {
+                standard_sc_data: vec![1],
+                total_sets: vec![1],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut info = DataUsageInfo::default();
+        DefaultAdminUsecase::apply_storage_capacity(&mut info, &storage, Some(&endpoints));
+        assert_eq!((info.total_capacity, info.total_used_capacity, info.total_free_capacity), (100, 40, 60));
+        assert_eq!(info.total_capacity_status, Some(CapacityObservationStatus::Live));
+        storage.disks.reverse();
+        DefaultAdminUsecase::apply_storage_capacity(&mut info, &storage, Some(&endpoints));
+        assert_eq!((info.total_capacity, info.total_used_capacity, info.total_free_capacity), (100, 40, 60));
+        assert_eq!(info.total_capacity_status, Some(CapacityObservationStatus::Live));
+    }
+
     fn pool_diagnostic(
         pool: Option<PoolStatus>,
         availability: PoolAvailability,
@@ -955,6 +1099,7 @@ mod tests {
             scan_plan_digest: Some([1; 32]),
             complete: true,
             tombstone: false,
+            observation_only: false,
             segment_invalidation_proof: None,
         }];
         narrow_persisted_snapshot(&mut info, ["bucket-a".to_string()]);

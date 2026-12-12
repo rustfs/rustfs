@@ -16,23 +16,24 @@ use crate::{
     ObjectKey,
     client::{BatchAcquireOutcome, LockCleanupOutcome, LockClient},
     error::{LockError, Result},
+    sys::{LockClock as _, LockInstant, LockRuntime, PendingCleanupGuard, wait_for_global_pending_cleanups},
     types::{CacheFenceProof, CacheFenceStamp, LockAcquireStats, LockId, LockRequest, LockResponse, LockType},
 };
 use futures::{
     future::join_all,
     stream::{FuturesUnordered, StreamExt},
 };
+#[cfg(test)]
 use rand::RngExt as _;
 use rustfs_io_metrics::{
     record_lock_refresh_quorum_lost, record_read_lock_held_acquire, record_read_lock_held_release,
     record_write_lock_held_acquire, record_write_lock_held_release,
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::Instant;
 use tracing::{Instrument as _, debug, warn};
 
 const EVENT_DISTRIBUTED_LOCK_CLEANUP: &str = "distributed_lock_cleanup";
@@ -87,52 +88,19 @@ const REMOTE_LOCK_RPC_FAILED_PREFIX: &str = "remote lock rpc failed:";
 const REMOTE_LOCK_RPC_TIMED_OUT_PREFIX: &str = "remote lock rpc timed out:";
 const UNRECOVERABLE_QUORUM_FAILURE_PREFIX: &str = "unrecoverable quorum failure";
 
-static PENDING_CLEANUP_TASKS: AtomicUsize = AtomicUsize::new(0);
-static PENDING_CLEANUP_DRAINED: LazyLock<Notify> = LazyLock::new(Notify::new);
-
-struct PendingCleanupGuard;
-
-impl PendingCleanupGuard {
-    fn new() -> Self {
-        PENDING_CLEANUP_TASKS.fetch_add(1, Ordering::AcqRel);
-        Self
-    }
-}
-
-impl Drop for PendingCleanupGuard {
-    fn drop(&mut self) {
-        if PENDING_CLEANUP_TASKS.fetch_sub(1, Ordering::AcqRel) == 1 {
-            PENDING_CLEANUP_DRAINED.notify_waiters();
-        }
-    }
-}
-
 /// Wait up to `timeout` for all background distributed lock release/cleanup tasks spawned
 /// via [`DistributedLockGuard::drop`] / [`DistributedLock::spawn_cleanup`] to finish.
 ///
 /// Returns the number of cleanup tasks still in flight when the call returns (`0` when drained).
 pub async fn wait_for_pending_lock_releases(timeout: Duration) -> usize {
-    if PENDING_CLEANUP_TASKS.load(Ordering::Acquire) == 0 {
-        return 0;
-    }
-    let now = Instant::now();
-    let deadline = now.checked_add(timeout).unwrap_or(now);
-    loop {
-        let notified = PENDING_CLEANUP_DRAINED.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let remaining = PENDING_CLEANUP_TASKS.load(Ordering::Acquire);
-        if remaining == 0 || Instant::now() >= deadline {
-            return remaining;
-        }
-        tokio::select! {
-            biased;
-            _ = &mut notified => {}
-            _ = tokio::time::sleep_until(deadline) => {
-                return PENDING_CLEANUP_TASKS.load(Ordering::Acquire);
-            }
-        }
-    }
+    wait_for_global_pending_cleanups(timeout).await
+}
+
+/// Wait up to `timeout` (in simulated time) for all background distributed lock cleanup
+/// tasks bound to `clock` to finish.
+#[cfg(feature = "dst")]
+pub async fn wait_for_pending_lock_releases_with_clock(timeout: Duration, clock: &crate::sys::DstLockClock) -> usize {
+    clock.wait_for_pending_cleanups(timeout).await
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -343,13 +311,13 @@ fn derive_refresh_interval(entries_len: usize, ttl: Duration, injected: Option<D
 /// and delayed acquisitions whose base tick is already within `50ms` of `now` keep
 /// their exact unjittered deadline.
 fn first_heartbeat_instant(
-    now: Instant,
-    quorum_valid_until: Option<Instant>,
+    now: LockInstant,
+    quorum_valid_until: Option<LockInstant>,
     ttl: Duration,
     interval: Duration,
     jitter_seed: u64,
     batch_slot: Option<(usize, usize)>,
-) -> Instant {
+) -> LockInstant {
     // Acquisition can consume most of the original lease. Anchor the first tick
     // to that lease instead of waiting another full interval after admission.
     let base = quorum_valid_until
@@ -430,19 +398,31 @@ fn should_warn_lock_failure(error: &str) -> bool {
 #[derive(Debug, Default)]
 pub struct LockLostSignal {
     lost: AtomicBool,
-    valid_until: Mutex<Option<Instant>>,
+    valid_until: Mutex<Option<LockInstant>>,
     notify: Notify,
     voters: Option<Box<(usize, Vec<Arc<LockLostSignal>>)>>,
+    runtime: LockRuntime,
 }
 
 impl LockLostSignal {
-    fn set_valid_until(&self, valid_until: Instant) {
+    fn with_runtime(runtime: LockRuntime) -> Self {
+        Self {
+            lost: AtomicBool::new(false),
+            valid_until: Mutex::new(None),
+            notify: Notify::new(),
+            voters: None,
+            runtime,
+        }
+    }
+
+    fn set_valid_until(&self, valid_until: impl Into<LockInstant>) {
+        let valid_until = valid_until.into();
         if self.lost.load(Ordering::SeqCst) {
             return;
         }
         match self.valid_until.lock() {
             Ok(mut deadline) => {
-                if deadline.is_some_and(|current| Instant::now() >= current) {
+                if deadline.is_some_and(|current| self.runtime.now_instant() >= current) {
                     drop(deadline);
                     self.mark_lost();
                     return;
@@ -471,7 +451,7 @@ impl LockLostSignal {
             return true;
         }
         let expired = match self.valid_until.lock() {
-            Ok(deadline) => deadline.is_some_and(|valid_until| Instant::now() >= valid_until),
+            Ok(deadline) => deadline.is_some_and(|valid_until| self.runtime.now_instant() >= valid_until),
             Err(_) => true,
         };
         if expired {
@@ -521,7 +501,7 @@ impl LockLostSignal {
             match valid_until {
                 Some(valid_until) => {
                     tokio::select! {
-                        _ = tokio::time::sleep_until(valid_until) => {}
+                        _ = self.runtime.sleep_until(valid_until) => {}
                         _ = &mut notified => {}
                     }
                 }
@@ -536,13 +516,13 @@ struct HeldLockEntry {
     write_lease: Option<Arc<LockLostSignal>>,
     lock_id: LockId,
     client: Arc<dyn LockClient>,
-    valid_until: Instant,
+    valid_until: LockInstant,
     cache_fence_stamp: Option<CacheFenceStamp>,
 }
 
 impl HeldLockEntry {
-    fn track_write_lease(&mut self) {
-        let lease = Arc::new(LockLostSignal::default());
+    fn track_write_lease(&mut self, runtime: &LockRuntime) {
+        let lease = Arc::new(LockLostSignal::with_runtime(runtime.clone()));
         lease.set_valid_until(self.valid_until);
         self.write_lease = Some(lease);
     }
@@ -555,7 +535,7 @@ impl HeldLockEntry {
         })
     }
 
-    fn refreshed_until(&mut self, until: Instant) {
+    fn refreshed_until(&mut self, until: LockInstant) {
         self.valid_until = until;
         if let Some(lease) = &self.write_lease {
             lease.set_valid_until(until);
@@ -574,16 +554,18 @@ struct LockAcquireRound<'a> {
     grants: Vec<HeldLockEntry>,
     clients: &'a Arc<[Arc<dyn LockClient>]>,
     fallback_lock_id: &'a LockId,
+    runtime: LockRuntime,
 }
 
 impl LockAcquireRound<'_> {
     fn release_pending(&mut self, context: &'static str) {
         if !self.pending.is_empty() {
-            DistributedLock::spawn_pending_cleanup(
+            DistributedLock::spawn_pending_cleanup_with_runtime(
                 std::mem::take(&mut self.pending),
                 Arc::clone(self.clients),
                 (*self.fallback_lock_id).clone(),
                 context,
+                self.runtime.clone(),
             );
         }
     }
@@ -594,6 +576,7 @@ impl LockAcquireRound<'_> {
         DistributedLock::spawn_release_cleanup(
             grants.into_iter().map(|grant| (grant.lock_id, grant.client)).collect(),
             confirmed_context,
+            self.runtime.clone(),
         );
         self.release_pending(pending_context);
         achieved
@@ -608,7 +591,7 @@ impl Drop for LockAcquireRound<'_> {
 
 #[derive(Clone, Copy, Default)]
 struct LockVoterRetry {
-    deadline: Option<Instant>,
+    deadline: Option<LockInstant>,
     attempts: u32,
 }
 
@@ -618,6 +601,7 @@ struct LockBatchAcquireRound {
     grants: Vec<Vec<HeldLockEntry>>,
     clients: Arc<[Arc<dyn LockClient>]>,
     span: tracing::Span,
+    runtime: LockRuntime,
 }
 
 enum BatchRetryCleanupResult {
@@ -629,12 +613,13 @@ impl Drop for LockBatchAcquireRound {
     fn drop(&mut self) {
         let _span = self.span.enter();
         let entries = self.grants.iter().flatten().map(HeldLockEntry::release_entry).collect();
-        DistributedLock::spawn_release_cleanup(entries, "distributed_lock_cancelled_batch_acquisition");
+        DistributedLock::spawn_release_cleanup(entries, "distributed_lock_cancelled_batch_acquisition", self.runtime.clone());
         if !self.pending.is_empty() {
             DistributedLock::spawn_pending_batch_cleanup(
                 std::mem::take(&mut self.pending),
                 self.clients.clone(),
                 "distributed_lock_cancelled_batch_acquisition_cleanup",
+                self.runtime.clone(),
             );
         }
     }
@@ -682,7 +667,7 @@ struct ReplenishAcquireResult {
     voter_idx: usize,
     existing_entry_idx: Option<usize>,
     requested_lock_id: LockId,
-    started: Instant,
+    started: LockInstant,
     result: Result<LockResponse>,
 }
 
@@ -691,6 +676,7 @@ struct ReplenishAcquireResult {
 struct ReplenishRound {
     pending: JoinSet<ReplenishAcquireResult>,
     clients: Arc<[Arc<dyn LockClient>]>,
+    runtime: LockRuntime,
 }
 
 impl Drop for ReplenishRound {
@@ -700,6 +686,7 @@ impl Drop for ReplenishRound {
                 std::mem::take(&mut self.pending),
                 Arc::clone(&self.clients),
                 "distributed_lock_replenish_pending_cleanup",
+                self.runtime.clone(),
             );
         }
     }
@@ -724,6 +711,7 @@ struct HeartbeatContext {
     cancelled: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
     track_write_votes: bool,
+    runtime: LockRuntime,
 }
 
 impl HeartbeatContext {
@@ -767,7 +755,7 @@ impl HeartbeatContext {
             }
         };
         if should_release {
-            DistributedLock::spawn_release_cleanup(surviving, "distributed_lock_heartbeat_quorum_lost");
+            DistributedLock::spawn_release_cleanup(surviving, "distributed_lock_heartbeat_quorum_lost", self.runtime.clone());
         }
         for lease in entries.iter().filter_map(|entry| entry.write_lease.as_ref()) {
             lease.mark_lost();
@@ -836,6 +824,7 @@ pub struct DistributedLockGuard {
     write_domain: Option<Box<WriteDomainOwnership>>,
     cache_fence_proof: Option<CacheFenceProof>,
     acquire_stats: LockAcquireStats,
+    runtime: LockRuntime,
 }
 
 impl DistributedLockGuard {
@@ -851,8 +840,17 @@ impl DistributedLockGuard {
         lock_type: LockType,
         heartbeat: LockHeartbeatConfig,
         track_write_votes: bool,
+        runtime: LockRuntime,
     ) -> Self {
-        Self::new_with_stats(lock_id, entries, lock_type, heartbeat, track_write_votes, LockAcquireStats::default())
+        Self::new_with_stats(
+            lock_id,
+            entries,
+            lock_type,
+            heartbeat,
+            track_write_votes,
+            LockAcquireStats::default(),
+            runtime,
+        )
     }
 
     fn new_with_stats(
@@ -862,6 +860,7 @@ impl DistributedLockGuard {
         heartbeat: LockHeartbeatConfig,
         track_write_votes: bool,
         acquire_stats: LockAcquireStats,
+        runtime: LockRuntime,
     ) -> Self {
         record_lock_held_acquire(lock_type);
         let cache_fence_proof = (lock_type == LockType::Shared)
@@ -873,7 +872,7 @@ impl DistributedLockGuard {
                 )
             })
             .flatten();
-        let lock_lost = Arc::new(LockLostSignal::default());
+        let lock_lost = Arc::new(LockLostSignal::with_runtime(runtime.clone()));
         match Self::quorum_valid_until(&entries, heartbeat.refresh_quorum) {
             Some(valid_until) => lock_lost.set_valid_until(valid_until),
             None => lock_lost.mark_lost(),
@@ -881,7 +880,7 @@ impl DistributedLockGuard {
         // Non-renewable guards are fenced directly by LockLostSignal's deadline checks.
         if track_write_votes {
             for entry in &mut entries {
-                entry.track_write_lease();
+                entry.track_write_lease(&runtime);
             }
         }
         let shared_entries = Arc::new(Mutex::new(SharedGuardEntries::new(entries.clone())));
@@ -897,6 +896,7 @@ impl DistributedLockGuard {
                     cancelled: Arc::clone(&cancelled),
                     cancel_notify: Arc::clone(&cancel_notify),
                     track_write_votes,
+                    runtime: runtime.clone(),
                 };
                 handle.spawn(Self::run_heartbeat(entries, ctx))
             })
@@ -915,10 +915,11 @@ impl DistributedLockGuard {
             lock_lost,
             cache_fence_proof,
             acquire_stats,
+            runtime,
         }
     }
 
-    fn quorum_valid_until(entries: &[HeldLockEntry], refresh_quorum: usize) -> Option<Instant> {
+    fn quorum_valid_until(entries: &[HeldLockEntry], refresh_quorum: usize) -> Option<LockInstant> {
         if refresh_quorum == 0 || entries.len() < refresh_quorum {
             return None;
         }
@@ -935,13 +936,13 @@ impl DistributedLockGuard {
         entries: &[HeldLockEntry],
         absent: &[bool],
         refresh_quorum: usize,
-        now: Instant,
-    ) -> Option<Instant> {
+        now: LockInstant,
+    ) -> Option<LockInstant> {
         if refresh_quorum == 0 {
             return None;
         }
 
-        let mut deadlines: Vec<Instant> = entries
+        let mut deadlines: Vec<LockInstant> = entries
             .iter()
             .enumerate()
             .filter(|(idx, entry)| !absent.get(*idx).copied().unwrap_or(false) && entry.valid_until > now)
@@ -990,7 +991,7 @@ impl DistributedLockGuard {
         entries: &[HeldLockEntry],
         absent: &[bool],
         refresh_failed: &[bool],
-        now: Instant,
+        now: LockInstant,
     ) -> bool {
         let has_probe_entry = entries.iter().enumerate().any(|(idx, entry)| {
             !absent.get(idx).copied().unwrap_or(false)
@@ -1003,7 +1004,7 @@ impl DistributedLockGuard {
     /// strictly maintaining a live refresh quorum.
     ///
     /// SAFETY INVARIANT (zero split-brain): never acquires a missing/absent voter unless
-    /// `live_quorum_valid_until` strictly exceeds `Instant::now()` both before dispatch and
+    /// `live_quorum_valid_until` strictly exceeds `now_instant()` both before dispatch and
     /// at commit time. Any grant received after cancellation or quorum loss is immediately
     /// released.
     async fn run_replenish_cycle(
@@ -1015,7 +1016,7 @@ impl DistributedLockGuard {
         if ctx.is_cancelled() {
             return ReplenishCycleOutcome::Exit;
         }
-        let step_started = Instant::now();
+        let step_started = ctx.runtime.now_instant();
         let Some(mut valid_until) = Self::live_quorum_valid_until(entries, absent, ctx.config.refresh_quorum, step_started)
         else {
             ctx.signal_refresh_quorum_lost(entries, absent, LockRefreshStats::default());
@@ -1032,7 +1033,7 @@ impl DistributedLockGuard {
         let mut probe_pending = FuturesUnordered::new();
         for (idx, entry) in entries.iter().enumerate() {
             if !absent[idx] && (refresh_failed[idx] || entry.valid_until <= step_started) {
-                let refresh_started = Instant::now();
+                let refresh_started = ctx.runtime.now_instant();
                 let lock_id = entry.lock_id.clone();
                 let client = Arc::clone(&entry.client);
                 probe_pending.push(async move { (idx, refresh_started, client.refresh(&lock_id).await) });
@@ -1048,7 +1049,7 @@ impl DistributedLockGuard {
                     return ReplenishCycleOutcome::Exit;
                 }
                 let Some(current_valid_until) =
-                    Self::live_quorum_valid_until(entries, absent, ctx.config.refresh_quorum, Instant::now())
+                    Self::live_quorum_valid_until(entries, absent, ctx.config.refresh_quorum, ctx.runtime.now_instant())
                 else {
                     ctx.signal_refresh_quorum_lost(entries, absent, LockRefreshStats::default());
                     return ReplenishCycleOutcome::Exit;
@@ -1059,11 +1060,11 @@ impl DistributedLockGuard {
                 let next = tokio::select! {
                     biased;
                     _ = &mut cancelled => return ReplenishCycleOutcome::Exit,
-                    _ = tokio::time::sleep_until(valid_until) => {
+                    _ = ctx.runtime.sleep_until(valid_until) => {
                         ctx.signal_refresh_quorum_lost(entries, absent, LockRefreshStats::default());
                         return ReplenishCycleOutcome::Exit;
                     }
-                    _ = tokio::time::sleep_until(probe_deadline) => break,
+                    _ = ctx.runtime.sleep_until(probe_deadline) => break,
                     next = probe_pending.next() => next,
                 };
                 let Some((idx, refresh_started, result)) = next else {
@@ -1078,7 +1079,7 @@ impl DistributedLockGuard {
                     Ok(false) => {
                         absent[idx] = true;
                         refresh_failed[idx] = false;
-                        entries[idx].valid_until = Instant::now();
+                        entries[idx].valid_until = ctx.runtime.now_instant();
                         ctx.mark_entry_absent(idx);
                         any_progress = true;
                     }
@@ -1093,7 +1094,7 @@ impl DistributedLockGuard {
         if ctx.is_cancelled() {
             return ReplenishCycleOutcome::Exit;
         }
-        let after_probe = Instant::now();
+        let after_probe = ctx.runtime.now_instant();
         let Some(valid_until) = Self::live_quorum_valid_until(entries, absent, ctx.config.refresh_quorum, after_probe) else {
             ctx.signal_refresh_quorum_lost(entries, absent, LockRefreshStats::default());
             return ReplenishCycleOutcome::Exit;
@@ -1112,10 +1113,13 @@ impl DistributedLockGuard {
         let mut round = ReplenishRound {
             pending: JoinSet::new(),
             clients: Arc::clone(&ctx.config.all_clients),
+            runtime: ctx.runtime.clone(),
         };
         for (voter_idx, existing_entry_idx) in targets {
             let client = Arc::clone(&ctx.config.all_clients[voter_idx]);
-            let mut req = LockRequest::new(ctx.config.resource.clone(), ctx.config.lock_type, ctx.config.owner.clone())
+            let mut req = ctx
+                .runtime
+                .new_lock_request(ctx.config.resource.clone(), ctx.config.lock_type, ctx.config.owner.clone())
                 .with_acquire_timeout(acquire_wait)
                 .with_ttl(ctx.config.ttl)
                 .with_suppress_contention_logs(true);
@@ -1123,7 +1127,7 @@ impl DistributedLockGuard {
                 req = req.with_owner_incarnation(incarnation);
             }
             let requested_lock_id = req.lock_id.clone();
-            let started = Instant::now();
+            let started = ctx.runtime.now_instant();
             round.pending.spawn(async move {
                 let result = client.acquire_lock(&req).await;
                 ReplenishAcquireResult {
@@ -1145,7 +1149,7 @@ impl DistributedLockGuard {
                 return ReplenishCycleOutcome::Exit;
             }
             let Some(current_valid_until) =
-                Self::live_quorum_valid_until(entries, absent, ctx.config.refresh_quorum, Instant::now())
+                Self::live_quorum_valid_until(entries, absent, ctx.config.refresh_quorum, ctx.runtime.now_instant())
             else {
                 drop(round);
                 ctx.signal_refresh_quorum_lost(entries, absent, LockRefreshStats::default());
@@ -1159,12 +1163,12 @@ impl DistributedLockGuard {
                     drop(round);
                     return ReplenishCycleOutcome::Exit;
                 }
-                _ = tokio::time::sleep_until(current_valid_until) => {
+                _ = ctx.runtime.sleep_until(current_valid_until) => {
                     drop(round);
                     ctx.signal_refresh_quorum_lost(entries, absent, LockRefreshStats::default());
                     return ReplenishCycleOutcome::Exit;
                 }
-                _ = tokio::time::sleep_until(replenish_deadline) => break,
+                _ = ctx.runtime.sleep_until(replenish_deadline) => break,
                 joined = round.pending.join_next() => joined,
             };
             let Some(joined) = joined else {
@@ -1189,7 +1193,7 @@ impl DistributedLockGuard {
                 valid_until: grant_valid_until,
                 cache_fence_stamp: resp.cache_fence_stamp,
             };
-            let now_commit = Instant::now();
+            let now_commit = ctx.runtime.now_instant();
             let quorum_still_valid =
                 Self::live_quorum_valid_until(entries, absent, ctx.config.refresh_quorum, now_commit).is_some();
             let rejected_entry = if !quorum_still_valid || grant_valid_until <= now_commit {
@@ -1201,7 +1205,7 @@ impl DistributedLockGuard {
                 } else {
                     // Reusing the lost lease would revive guards that borrowed the old grant.
                     if ctx.track_write_votes {
-                        new_entry.track_write_lease();
+                        new_entry.track_write_lease(&ctx.runtime);
                     }
                     match res.existing_entry_idx {
                         Some(idx) => {
@@ -1226,6 +1230,7 @@ impl DistributedLockGuard {
                 DistributedLock::spawn_release_cleanup(
                     vec![(rejected.lock_id, rejected.client)],
                     "distributed_lock_replenish_discarded",
+                    ctx.runtime.clone(),
                 );
                 if !quorum_still_valid {
                     drop(round);
@@ -1275,8 +1280,8 @@ impl DistributedLockGuard {
             return;
         };
 
-        let now = Instant::now();
-        let jitter_seed: u64 = rand::rng().random();
+        let now = ctx.runtime.now_instant();
+        let jitter_seed: u64 = ctx.runtime.next_u64();
         let first_refresh = first_heartbeat_instant(
             now,
             Self::quorum_valid_until(&entries, ctx.config.refresh_quorum),
@@ -1285,15 +1290,14 @@ impl DistributedLockGuard {
             jitter_seed,
             ctx.config.batch_slot,
         );
-        let mut ticker = tokio::time::interval_at(first_refresh, interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ticker = ctx.runtime.interval_at_delay(first_refresh, interval);
 
         let base_replenish_interval = interval.min(HEARTBEAT_REPLENISH_INITIAL_INTERVAL);
         let max_replenish_backoff = interval.min(HEARTBEAT_REPLENISH_MAX_BACKOFF);
         let mut absent = vec![false; entries.len()];
         let mut refresh_failed = vec![false; entries.len()];
         let mut replenish_backoff = base_replenish_interval;
-        let mut next_replenish: Option<Instant> =
+        let mut next_replenish: Option<LockInstant> =
             if Self::needs_degraded_maintenance(&ctx.config.all_clients, &entries, &absent, &refresh_failed, now) {
                 now.checked_add(replenish_backoff)
             } else {
@@ -1308,7 +1312,7 @@ impl DistributedLockGuard {
                 return;
             }
 
-            let loop_now = Instant::now();
+            let loop_now = ctx.runtime.now_instant();
             let Some(valid_until) = Self::live_quorum_valid_until(&entries, &absent, ctx.config.refresh_quorum, loop_now) else {
                 ctx.signal_refresh_quorum_lost(&entries, &absent, LockRefreshStats::default());
                 return;
@@ -1326,11 +1330,11 @@ impl DistributedLockGuard {
             let event = tokio::select! {
                 biased;
                 _ = &mut cancelled => HeartbeatEvent::Cancelled,
-                _ = tokio::time::sleep_until(valid_until) => HeartbeatEvent::QuorumExpired,
+                _ = ctx.runtime.sleep_until(valid_until) => HeartbeatEvent::QuorumExpired,
                 _ = ticker.tick() => HeartbeatEvent::RefreshTick,
                 _ = async {
                     if let Some(deadline) = next_replenish {
-                        tokio::time::sleep_until(deadline).await;
+                        ctx.runtime.sleep_until(deadline).await;
                     }
                 }, if next_replenish.is_some() => HeartbeatEvent::ReplenishTick,
             };
@@ -1345,7 +1349,7 @@ impl DistributedLockGuard {
                     match Self::run_replenish_cycle(&mut entries, &mut absent, &mut refresh_failed, &ctx).await {
                         ReplenishCycleOutcome::Exit => return,
                         ReplenishCycleOutcome::Continue { any_progress } => {
-                            let after_replenish = Instant::now();
+                            let after_replenish = ctx.runtime.now_instant();
                             let Some(valid_until) =
                                 Self::live_quorum_valid_until(&entries, &absent, ctx.config.refresh_quorum, after_replenish)
                             else {
@@ -1381,7 +1385,7 @@ impl DistributedLockGuard {
                         if absent[idx] {
                             continue;
                         }
-                        let refresh_started = Instant::now();
+                        let refresh_started = ctx.runtime.now_instant();
                         let lock_id = entry.lock_id.clone();
                         let client = Arc::clone(&entry.client);
                         pending.push(async move { (idx, refresh_started, client.refresh(&lock_id).await) });
@@ -1391,9 +1395,12 @@ impl DistributedLockGuard {
                         if ctx.is_cancelled() {
                             return;
                         }
-                        let Some(valid_until) =
-                            Self::live_quorum_valid_until(&entries, &absent, ctx.config.refresh_quorum, Instant::now())
-                        else {
+                        let Some(valid_until) = Self::live_quorum_valid_until(
+                            &entries,
+                            &absent,
+                            ctx.config.refresh_quorum,
+                            ctx.runtime.now_instant(),
+                        ) else {
                             ctx.signal_refresh_quorum_lost(&entries, &absent, stats);
                             return;
                         };
@@ -1402,7 +1409,7 @@ impl DistributedLockGuard {
                         let next = tokio::select! {
                             biased;
                             _ = &mut cancelled => return,
-                            _ = tokio::time::sleep_until(valid_until) => {
+                            _ = ctx.runtime.sleep_until(valid_until) => {
                                 ctx.signal_refresh_quorum_lost(&entries, &absent, stats);
                                 return;
                             }
@@ -1426,7 +1433,7 @@ impl DistributedLockGuard {
                                 stats.not_found += 1;
                                 absent[idx] = true;
                                 refresh_failed[idx] = false;
-                                entries[idx].valid_until = Instant::now();
+                                entries[idx].valid_until = ctx.runtime.now_instant();
                                 ctx.mark_entry_absent(idx);
                                 state_changed = true;
                             }
@@ -1440,7 +1447,7 @@ impl DistributedLockGuard {
                         }
                     }
 
-                    let after_refresh = Instant::now();
+                    let after_refresh = ctx.runtime.now_instant();
                     match Self::live_quorum_valid_until(&entries, &absent, ctx.config.refresh_quorum, after_refresh) {
                         Some(valid_until) => {
                             ctx.lock_lost.set_valid_until(valid_until);
@@ -1633,7 +1640,7 @@ impl DistributedLockGuard {
                     .collect()
             }
         };
-        DistributedLock::spawn_release_cleanup(entries, "distributed_lock_guard_release");
+        DistributedLock::spawn_release_cleanup(entries, "distributed_lock_guard_release", self.runtime.clone());
         self.invalidate_write_votes();
 
         // Disarm to prevent double-release on drop
@@ -1667,6 +1674,8 @@ pub struct DistributedLock {
     /// split-voting across peers.
     canonical_coordinator: bool,
     order_object_writes: bool,
+    /// Clock and RNG runtime (zero-sized in production builds).
+    runtime: LockRuntime,
 }
 
 // None means the round deadline elapsed before the voter was contacted.
@@ -1676,7 +1685,7 @@ struct LockBatchAcquireTaskResult {
     key_indices: Vec<usize>,
     requests: Arc<[LockRequest]>,
     outcomes: Vec<BatchAcquireOutcome>,
-    started: Instant,
+    started: LockInstant,
     elapsed: Duration,
 }
 
@@ -1732,8 +1741,35 @@ impl DistributedLock {
         Self::new_shared(namespace.into(), clients.into(), quorum)
     }
 
+    /// Create a distributed lock bound to a deterministic simulation clock.
+    #[cfg(feature = "dst")]
+    pub fn new_with_dst_clock(
+        namespace: String,
+        clients: Vec<Arc<dyn LockClient>>,
+        quorum: usize,
+        clock: crate::sys::DstLockClock,
+    ) -> Self {
+        Self::new_shared_with_runtime(namespace.into(), clients.into(), quorum, LockRuntime::from_dst(clock))
+    }
+
+    /// Attach a deterministic simulation clock to this distributed lock coordinator.
+    #[cfg(feature = "dst")]
+    pub fn with_dst_clock(mut self, clock: crate::sys::DstLockClock) -> Self {
+        self.runtime = LockRuntime::from_dst(clock);
+        self
+    }
+
     /// Create a distributed lock that shares existing namespace and client allocations.
     pub(crate) fn new_shared(namespace: Arc<str>, clients: Arc<[Arc<dyn LockClient>]>, quorum: usize) -> Self {
+        Self::new_shared_with_runtime(namespace, clients, quorum, LockRuntime::default())
+    }
+
+    fn new_shared_with_runtime(
+        namespace: Arc<str>,
+        clients: Arc<[Arc<dyn LockClient>]>,
+        quorum: usize,
+        runtime: LockRuntime,
+    ) -> Self {
         let q = if clients.len() <= 1 {
             1
         } else {
@@ -1746,6 +1782,7 @@ impl DistributedLock {
             quorum: q,
             canonical_coordinator: false,
             order_object_writes: false,
+            runtime,
         }
     }
 
@@ -1839,12 +1876,13 @@ impl DistributedLock {
                     batch_slot: None,
                 };
                 Ok(Some(DistributedLockGuard::new_with_stats(
-                    LockId::new_unique(&request.resource),
+                    self.runtime.new_lock_id(&request.resource),
                     grants,
                     request.lock_type,
                     heartbeat,
                     track_write_votes,
                     acquire_stats,
+                    self.runtime.clone(),
                 )))
             }
             LockAcquireQuorumResult::Failed(failure) => {
@@ -1852,7 +1890,8 @@ impl DistributedLock {
                     .clients
                     .iter()
                     .find_map(|client| client.local_holder_snapshot(&request.resource));
-                let local_holder_diag = crate::client::format_lock_holder_diagnostic(local_holder.as_ref());
+                let local_holder_diag =
+                    crate::client::format_lock_holder_diagnostic_at(local_holder.as_ref(), self.runtime.now_system());
                 let timeout_ms = u64::try_from(request.acquire_timeout.as_millis()).unwrap_or(u64::MAX);
                 if !request.suppress_contention_logs && matches!(failure.kind, LockAcquireFailureKind::NonRetryable) {
                     warn!(
@@ -1956,7 +1995,9 @@ impl DistributedLock {
         ttl: Duration,
         contended_hint: bool,
     ) -> Result<Option<DistributedLockGuard>> {
-        let req = LockRequest::new(resource, LockType::Exclusive, owner)
+        let req = self
+            .runtime
+            .new_lock_request(resource, LockType::Exclusive, owner)
             .with_acquire_timeout(timeout)
             .with_ttl(ttl);
         self.acquire_guard_with_contended_hint(&req, contended_hint).await
@@ -2016,7 +2057,9 @@ impl DistributedLock {
                 missing.push(Arc::clone(client));
             }
         }
-        let request = LockRequest::new(resource.clone(), LockType::Exclusive, owner)
+        let request = self
+            .runtime
+            .new_lock_request(resource.clone(), LockType::Exclusive, owner)
             .with_acquire_timeout(timeout)
             .with_ttl(crate::fast_lock::DEFAULT_LOCK_TIMEOUT);
         if votes.is_empty() {
@@ -2033,7 +2076,12 @@ impl DistributedLock {
         }
         let mut acquire_stats = LockAcquireStats::default();
         if votes.len() < self.quorum {
-            let remaining = Self::new_shared(Arc::clone(&self.namespace), missing.into(), self.quorum - votes.len());
+            let remaining = Self::new_shared_with_runtime(
+                Arc::clone(&self.namespace),
+                missing.into(),
+                self.quorum - votes.len(),
+                self.runtime.clone(),
+            );
             let additional = remaining
                 .acquire_guard_for_domain(&request, true)
                 .await?
@@ -2051,11 +2099,12 @@ impl DistributedLock {
         }
         let lock_lost = Arc::new(LockLostSignal {
             voters: Some(Box::new((self.quorum, votes.iter().map(|vote| Arc::clone(&vote.lease)).collect()))),
+            runtime: self.runtime.clone(),
             ..Default::default()
         });
         record_lock_held_acquire(LockType::Exclusive);
         Ok(DistributedLockGuard {
-            lock_id: LockId::new_unique(&resource),
+            lock_id: self.runtime.new_lock_id(&resource),
             entries: Vec::new(),
             observed_replacements: OnceLock::new(),
             shared_entries: Arc::new(Mutex::new(SharedGuardEntries::new(Vec::new()))),
@@ -2068,6 +2117,7 @@ impl DistributedLock {
             cache_fence_proof: None,
             write_domain: Some(Box::new(WriteDomainOwnership::Borrowed { votes, _owners: owners })),
             acquire_stats,
+            runtime: self.runtime.clone(),
         })
     }
 
@@ -2080,7 +2130,9 @@ impl DistributedLock {
         timeout: Duration,
         ttl: Duration,
     ) -> Result<Option<DistributedLockGuard>> {
-        let req = LockRequest::new(resource, LockType::Exclusive, owner)
+        let req = self
+            .runtime
+            .new_lock_request(resource, LockType::Exclusive, owner)
             .with_acquire_timeout(timeout)
             .with_ttl(ttl)
             .with_suppress_contention_logs(true);
@@ -2096,7 +2148,9 @@ impl DistributedLock {
         timeout: Duration,
         ttl: Duration,
     ) -> Result<Option<DistributedLockGuard>> {
-        let req = LockRequest::new(resource, LockType::Shared, owner)
+        let req = self
+            .runtime
+            .new_lock_request(resource, LockType::Shared, owner)
             .with_acquire_timeout(timeout)
             .with_ttl(ttl);
         self.acquire_guard(&req).await
@@ -2111,7 +2165,9 @@ impl DistributedLock {
         timeout: Duration,
         ttl: Duration,
     ) -> Result<Option<DistributedLockGuard>> {
-        let req = LockRequest::new(resource, LockType::Shared, owner)
+        let req = self
+            .runtime
+            .new_lock_request(resource, LockType::Shared, owner)
             .with_acquire_timeout(timeout)
             .with_ttl(ttl)
             .request_cache_fence_stamp();
@@ -2133,7 +2189,7 @@ impl DistributedLock {
         timeout: Duration,
         ttl: Duration,
     ) -> Vec<Result<DistributedLockGuard>> {
-        let entered = Instant::now();
+        let entered = self.runtime.now_instant();
         let deadline = entered.checked_add(timeout).unwrap_or(entered);
         if resources.is_empty() {
             return Vec::new();
@@ -2155,7 +2211,7 @@ impl DistributedLock {
         let (cleanup_completed, mut cleanup_results) = tokio::sync::mpsc::channel(cleanup_capacity);
         let mut next_cleanup = None;
         let mut attempt = 0usize;
-        while results.iter().any(Option::is_none) && Instant::now() < deadline {
+        while results.iter().any(Option::is_none) && self.runtime.now_instant() < deadline {
             while let Some(completed) = next_cleanup.take().or_else(|| cleanup_results.try_recv().ok()) {
                 match completed {
                     BatchRetryCleanupResult::Key { key, confirmed } => {
@@ -2195,12 +2251,12 @@ impl DistributedLock {
             }) {
                 // Per-key cleanup tasks own their grants independently. Waiting
                 // here is necessary only when no other key can start a round.
-                match tokio::time::timeout_at(deadline, cleanup_results.recv()).await {
+                match self.runtime.timeout_at(deadline, cleanup_results.recv()).await {
                     Ok(Some(completed)) => {
                         next_cleanup = Some(completed);
                         continue;
                     }
-                    Ok(None) | Err(_) => break,
+                    Ok(None) | Err(()) => break,
                 }
             }
             if self.canonical_coordinator && self.clients.len() > 1 && required_quorum > 1 {
@@ -2213,8 +2269,10 @@ impl DistributedLock {
                     && !peer_cleanup_pending[single_key].iter().any(|&pending| pending)
                     && eligible[single_key].iter().all(|&enabled| enabled)
                 {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    let single_req = LockRequest::new(resources[single_key].clone(), LockType::Exclusive, owner)
+                    let remaining = deadline.saturating_duration_since(self.runtime.now_instant());
+                    let single_req = self
+                        .runtime
+                        .new_lock_request(resources[single_key].clone(), LockType::Exclusive, owner)
                         .with_acquire_timeout(remaining)
                         .with_ttl(ttl);
                     results[single_key] = Some(match self.acquire_guard(&single_req).await {
@@ -2229,7 +2287,7 @@ impl DistributedLock {
                 }
             }
             attempt = attempt.saturating_add(1);
-            let round_started = Instant::now();
+            let round_started = self.runtime.now_instant();
             let unresolved_keys = results
                 .iter()
                 .enumerate()
@@ -2243,7 +2301,8 @@ impl DistributedLock {
                 .enumerate()
                 .map(|(key, resource)| {
                     (results[key].is_none() && !cleanup_pending[key]).then(|| {
-                        LockRequest::new(resource.clone(), LockType::Exclusive, owner)
+                        self.runtime
+                            .new_lock_request(resource.clone(), LockType::Exclusive, owner)
                             .with_acquire_timeout(wait)
                             .with_ttl(ttl)
                     })
@@ -2254,6 +2313,7 @@ impl DistributedLock {
                 grants: vec![Vec::new(); resources.len()],
                 clients: self.clients.clone(),
                 span: tracing::Span::current(),
+                runtime: self.runtime.clone(),
             };
             for (peer_index, client) in self.clients.iter().enumerate() {
                 let key_indices: Vec<_> = (0..resources.len())
@@ -2264,13 +2324,14 @@ impl DistributedLock {
                 }
                 let requests: Arc<[LockRequest]> = key_indices.iter().filter_map(|&key| requests[key].clone()).collect();
                 let client = client.clone();
+                let runtime = self.runtime.clone();
                 round.pending.spawn(
                     async move {
                         // The local deadline is fixed before scheduling or is_local().
                         // Remote clients need the total deadline for queue/RPC headroom.
                         let local = client.is_local().await;
                         let peer_deadline = if local { round_deadline } else { deadline };
-                        let outcomes = if Instant::now() >= peer_deadline {
+                        let outcomes = if runtime.now_instant() >= peer_deadline {
                             requests
                                 .iter()
                                 .map(|request| BatchAcquireOutcome::RetryableNoGrant {
@@ -2278,7 +2339,17 @@ impl DistributedLock {
                                 })
                                 .collect()
                         } else {
-                            client.acquire_locks_batch_until(&requests, peer_deadline).await
+                            #[cfg(not(feature = "dst"))]
+                            {
+                                client.acquire_locks_batch_until(&requests, peer_deadline).await
+                            }
+                            #[cfg(feature = "dst")]
+                            {
+                                match peer_deadline {
+                                    LockInstant::Prod(inst) => client.acquire_locks_batch_until(&requests, inst).await,
+                                    LockInstant::Sim(_) => client.acquire_locks_batch_until_sim(&requests, peer_deadline).await,
+                                }
+                            }
                         };
                         LockBatchAcquireTaskResult {
                             peer_index,
@@ -2286,7 +2357,7 @@ impl DistributedLock {
                             requests,
                             outcomes,
                             started: round_started,
-                            elapsed: round_started.elapsed(),
+                            elapsed: runtime.elapsed(round_started),
                         }
                     }
                     .in_current_span(),
@@ -2304,14 +2375,35 @@ impl DistributedLock {
                 })
                 .collect();
             let mut excluded_pending = false;
+            let mut can_retry_without_pending = false;
             let mut peer_outcomes = Vec::with_capacity(self.clients.len());
             let mut rollback_grants = 0usize;
             // A peer batch can contain both successful and unresolved keys. Keep
             // consuming its entire output until every key is settled or D_total.
             while !round.pending.is_empty() && results.iter().any(Option::is_none) {
+                let wait_until = if can_retry_without_pending {
+                    round_deadline.min(deadline)
+                } else {
+                    deadline
+                };
                 let joined = tokio::select! {
                     biased;
-                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = self.runtime.sleep_until(wait_until) => {
+                        if can_retry_without_pending && self.runtime.now_instant() < deadline {
+                            for (key, peers) in eligible.iter_mut().enumerate() {
+                                if results[key].is_none() {
+                                    for (peer, enabled) in peers.iter_mut().enumerate() {
+                                        if pending_by_key[key][peer] {
+                                            *enabled = false;
+                                            peer_cleanup_pending[key][peer] = true;
+                                        }
+                                    }
+                                }
+                            }
+                            excluded_pending = true;
+                        }
+                        break;
+                    }
                     joined = round.pending.join_next() => joined,
                 };
                 let Some(joined) = joined else { break };
@@ -2379,10 +2471,10 @@ impl DistributedLock {
                 }
                 // Transfer cleanup synchronously before the next cancellation point.
                 rollback_grants += redundant.len();
-                Self::spawn_release_cleanup(redundant, "distributed_lock_batch_redundant_grants");
-                Self::spawn_uncertain_batch_cleanup(uncertain, "distributed_lock_batch_ambiguous");
+                Self::spawn_release_cleanup(redundant, "distributed_lock_batch_redundant_grants", self.runtime.clone());
+                Self::spawn_uncertain_batch_cleanup(uncertain, "distributed_lock_batch_ambiguous", self.runtime.clone());
 
-                let now = Instant::now();
+                let now = self.runtime.now_instant();
                 for (key, resource) in resources.iter().enumerate() {
                     if results[key].is_some() || cleanup_pending[key] {
                         continue;
@@ -2396,6 +2488,7 @@ impl DistributedLock {
                         Self::spawn_release_cleanup(
                             expired.iter().map(HeldLockEntry::release_entry).collect(),
                             "distributed_lock_batch_expired_grants",
+                            self.runtime.clone(),
                         );
                         let heartbeat = LockHeartbeatConfig {
                             ttl,
@@ -2409,18 +2502,22 @@ impl DistributedLock {
                             batch_slot: (resources.len() > 1).then_some((key, resources.len())),
                         };
                         results[key] = Some(Ok(DistributedLockGuard::new(
-                            LockId::new_unique(resource),
+                            self.runtime.new_lock_id(resource),
                             entries,
                             LockType::Exclusive,
                             heartbeat,
                             false,
+                            self.runtime.clone(),
                         )));
                     }
                 }
                 // Completed eligible peers can form a new quorum after rollback,
                 // even when a silent peer could complete the current quorum.
-                // Keep waiting only for keys without enough completed peers.
-                let can_retry_without_pending = results.iter().enumerate().all(|(key, result)| {
+                // However, on wide clusters (e.g., 256 peers, quorum 129) a single
+                // fast RetryableNoGrant among the first `required_quorum` replies
+                // must NOT abort the remaining in-flight peers before `round_deadline`
+                // while those pending peers can still complete quorum in this round.
+                can_retry_without_pending = results.iter().enumerate().all(|(key, result)| {
                     if result.is_some() || cleanup_pending[key] {
                         return true;
                     }
@@ -2433,7 +2530,17 @@ impl DistributedLock {
                             .count()
                             >= required_quorum
                 });
-                if can_retry_without_pending && !round.pending.is_empty() {
+                let any_key_can_reach_quorum_with_pending = results.iter().enumerate().any(|(key, result)| {
+                    if result.is_some() || cleanup_pending[key] {
+                        return false;
+                    }
+                    let pending_votes = pending_by_key[key].iter().filter(|&&value| value).count();
+                    pending_votes > 0 && achieved[key].saturating_add(pending_votes) >= required_quorum
+                });
+                if can_retry_without_pending
+                    && !round.pending.is_empty()
+                    && (now >= round_deadline || !any_key_can_reach_quorum_with_pending)
+                {
                     for (key, peers) in eligible.iter_mut().enumerate() {
                         if results[key].is_none() {
                             for (peer, enabled) in peers.iter_mut().enumerate() {
@@ -2451,7 +2558,8 @@ impl DistributedLock {
 
             for (key, grants) in round.grants.iter_mut().enumerate() {
                 if results[key].is_none() && !cleanup_pending[key] {
-                    achieved[key] = grants.iter().filter(|entry| Instant::now() < entry.valid_until).count();
+                    let now_grants = self.runtime.now_instant();
+                    achieved[key] = grants.iter().filter(|entry| now_grants < entry.valid_until).count();
                 }
                 if grants.is_empty() {
                     continue;
@@ -2460,14 +2568,16 @@ impl DistributedLock {
                 cleanup_pending[key] = true;
                 let entries = std::mem::take(grants);
                 let completed = cleanup_completed.clone();
+                let cleanup_runtime = self.runtime.clone();
                 // Spawn before the next await so cancellation cannot abandon
                 // these exact-ID grants. Other keys consume their own results.
                 Self::spawn_cleanup(
                     async move {
-                        let confirmed = Self::release_batch_for_retry(entries).await;
+                        let confirmed = Self::release_batch_for_retry(entries, cleanup_runtime).await;
                         let _ = completed.send(BatchRetryCleanupResult::Key { key, confirmed }).await;
                     },
                     "distributed_lock_batch_quorum_rollback",
+                    self.runtime.clone(),
                 );
             }
             // Dropping the round detaches all late replies before rollback awaits.
@@ -2478,6 +2588,7 @@ impl DistributedLock {
                     std::mem::take(&mut round.pending),
                     self.clients.clone(),
                     cleanup_completed.clone(),
+                    self.runtime.clone(),
                 );
             }
             drop(round);
@@ -2487,7 +2598,7 @@ impl DistributedLock {
                         && (!round_completed
                             || (!peer_cleanup_pending[key].iter().any(|&pending| pending)
                                 && eligible[key].iter().filter(|&&value| value).count() < required_quorum)))
-                        || Instant::now() >= deadline)
+                        || self.runtime.now_instant() >= deadline)
                 {
                     *result = Some(Err(LockError::QuorumNotReached {
                         required: required_quorum,
@@ -2517,7 +2628,7 @@ impl DistributedLock {
                     ?keys_by_achieved_votes,
                     ?peer_outcomes,
                     rollback_grants,
-                    acquire_ms = round_started.elapsed().as_millis(),
+                    acquire_ms = self.runtime.elapsed(round_started).as_millis(),
                     "Namespace batch lock acquisition did not reach quorum for all keys"
                 );
             } else {
@@ -2535,22 +2646,28 @@ impl DistributedLock {
                     ?keys_by_achieved_votes,
                     ?peer_outcomes,
                     rollback_grants,
-                    acquire_ms = round_started.elapsed().as_millis(),
+                    acquire_ms = self.runtime.elapsed(round_started).as_millis(),
                     "Namespace batch lock acquisition round completed"
                 );
             }
-            if results.iter().any(Option::is_none) && Instant::now() < deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
+            if results.iter().any(Option::is_none) && self.runtime.now_instant() < deadline {
+                let remaining = deadline.saturating_duration_since(self.runtime.now_instant());
                 let raw_backoff = if self.canonical_coordinator && self.clients.len() > 1 {
-                    Self::jittered_duration_ms(10, 25)
+                    self.jittered_duration_ms(10, 25)
                 } else {
-                    Self::lock_acquire_retry_backoff(attempt, &mut rand::rng())
+                    self.lock_acquire_retry_backoff_for_runtime(attempt)
                 };
                 let backoff = raw_backoff.min(remaining / 2);
                 if backoff.is_zero() {
                     break;
                 }
-                tokio::time::sleep_until(Instant::now().checked_add(backoff).unwrap_or(deadline).min(deadline)).await;
+                let wake_at = self
+                    .runtime
+                    .now_instant()
+                    .checked_add(backoff)
+                    .unwrap_or(deadline)
+                    .min(deadline);
+                self.runtime.sleep_until(wake_at).await;
             }
         }
         results
@@ -2574,7 +2691,7 @@ impl DistributedLock {
         next_client_index: &mut usize,
         target_pending: usize,
         start_offset: usize,
-        quorum_deadline: Instant,
+        quorum_deadline: LockInstant,
         dispatched_vote_rpcs: &mut u32,
     ) {
         let peer_count = self.clients.len();
@@ -2593,7 +2710,7 @@ impl DistributedLock {
         pending: &mut JoinSet<LockAcquireTaskResult>,
         request: &LockRequest,
         idx: usize,
-        quorum_deadline: Instant,
+        quorum_deadline: LockInstant,
         dispatched_vote_rpcs: &mut u32,
     ) {
         let Some(client) = self.clients.get(idx).cloned() else {
@@ -2601,16 +2718,17 @@ impl DistributedLock {
         };
         *dispatched_vote_rpcs = dispatched_vote_rpcs.saturating_add(1);
         let mut request = request.clone();
-        let scheduled = Instant::now();
+        let runtime = self.runtime.clone();
+        let scheduled = runtime.now_instant();
         pending.spawn(async move {
-            let entered = Instant::now();
+            let entered = runtime.now_instant();
             let remaining = quorum_deadline.saturating_duration_since(entered);
             if remaining.is_zero() {
                 return None;
             }
             request.acquire_timeout = request.acquire_timeout.min(remaining);
             let response = client.acquire_lock(&request).await;
-            if scheduled.elapsed() >= Duration::from_millis(100) {
+            if runtime.elapsed(scheduled) >= Duration::from_millis(100) {
                 tracing::trace!(
                     target: "rustfs_lock::namespace_owner",
                     event = EVENT_NAMESPACE_LOCK_ACQUIRE,
@@ -2622,7 +2740,7 @@ impl DistributedLock {
                     lock_id = %request.lock_id,
                     peer_index = idx,
                     queue_ms = entered.duration_since(scheduled).as_millis(),
-                    acquire_ms = entered.elapsed().as_millis(),
+                    acquire_ms = runtime.elapsed(entered).as_millis(),
                     "Namespace peer lock acquisition completed slowly"
                 );
             }
@@ -2683,6 +2801,7 @@ impl DistributedLock {
         }
     }
 
+    #[cfg(test)]
     fn lock_acquire_retry_backoff(attempt: usize, rng: &mut impl rand::Rng) -> Duration {
         let (initial, max_backoff) = Self::round_retry_backoff_bounds();
         let base = initial
@@ -2695,6 +2814,20 @@ impl DistributedLock {
         let upper_nanos = u64::try_from(upper.as_nanos()).unwrap_or(u64::MAX);
 
         Duration::from_nanos(rng.random_range(lower_nanos..=upper_nanos))
+    }
+
+    fn lock_acquire_retry_backoff_for_runtime(&self, attempt: usize) -> Duration {
+        let (initial, max_backoff) = Self::round_retry_backoff_bounds();
+        let base = initial
+            .saturating_mul(attempt.try_into().unwrap_or(u32::MAX))
+            .min(max_backoff);
+        let jitter = base / 4;
+        let lower = base.saturating_sub(jitter);
+        let upper = base.saturating_add(jitter);
+        let lower_nanos = u64::try_from(lower.as_nanos()).unwrap_or(u64::MAX);
+        let upper_nanos = u64::try_from(upper.as_nanos()).unwrap_or(u64::MAX);
+
+        Duration::from_nanos(self.runtime.gen_range_u64(lower_nanos, upper_nanos))
     }
 
     fn batch_wait_limit(&self, unresolved_keys: usize) -> Duration {
@@ -2720,7 +2853,16 @@ impl DistributedLock {
         }
     }
 
+    #[cfg(test)]
     async fn release_entries(entries: Vec<(LockId, Arc<dyn LockClient>)>, context: &'static str) {
+        Self::release_entries_with_runtime(entries, context, LockRuntime::default()).await;
+    }
+
+    async fn release_entries_with_runtime(
+        entries: Vec<(LockId, Arc<dyn LockClient>)>,
+        context: &'static str,
+        runtime: LockRuntime,
+    ) {
         let mut pending = entries;
 
         for attempt in 1..=UNLOCK_RETRY_ATTEMPTS {
@@ -2739,7 +2881,8 @@ impl DistributedLock {
             }
 
             if attempt < UNLOCK_RETRY_ATTEMPTS {
-                tokio::time::sleep(UNLOCK_RETRY_BACKOFF * attempt as u32).await;
+                let multiplier = u32::try_from(attempt).unwrap_or(u32::MAX);
+                runtime.sleep(UNLOCK_RETRY_BACKOFF.saturating_mul(multiplier)).await;
             }
         }
 
@@ -2753,12 +2896,12 @@ impl DistributedLock {
             context,
             "Distributed unlock cleanup remains unconfirmed; continuing with deferred retries"
         );
-        Self::release_entries_deferred(pending, context).await;
+        Self::release_entries_deferred(pending, context, runtime).await;
     }
 
     /// Retain rollback ownership independently of the foreground deadline. Keys
     /// with an unconfirmed grant are not retried; their remaining cleanup continues.
-    async fn release_batch_for_retry(mut entries: Vec<HeldLockEntry>) -> bool {
+    async fn release_batch_for_retry(mut entries: Vec<HeldLockEntry>, runtime: LockRuntime) -> bool {
         for attempt in 1..=UNLOCK_RETRY_ATTEMPTS {
             entries = join_all(entries.into_iter().map(|entry| async move {
                 match entry.client.cleanup_grant(&entry.lock_id).await {
@@ -2775,22 +2918,24 @@ impl DistributedLock {
             }
             if attempt < UNLOCK_RETRY_ATTEMPTS {
                 let multiplier = u32::try_from(attempt).unwrap_or(u32::MAX);
-                tokio::time::sleep(UNLOCK_RETRY_BACKOFF.saturating_mul(multiplier)).await;
+                runtime.sleep(UNLOCK_RETRY_BACKOFF.saturating_mul(multiplier)).await;
             }
         }
         Self::spawn_cleanup(
             Self::release_entries_deferred(
                 entries.into_iter().map(|entry| entry.release_entry()).collect(),
                 "distributed_lock_batch_quorum_rollback",
+                runtime.clone(),
             ),
             "distributed_lock_batch_quorum_rollback",
+            runtime,
         );
         false
     }
 
-    fn spawn_uncertain_batch_cleanup(entries: Vec<(LockId, Arc<dyn LockClient>)>, context: &'static str) {
+    fn spawn_uncertain_batch_cleanup(entries: Vec<(LockId, Arc<dyn LockClient>)>, context: &'static str, runtime: LockRuntime) {
         if !entries.is_empty() {
-            Self::spawn_cleanup(Self::release_uncertain_batch(entries, context), context);
+            Self::spawn_cleanup(Self::release_uncertain_batch(entries, context, runtime.clone()), context, runtime);
         }
     }
 
@@ -2800,7 +2945,9 @@ impl DistributedLock {
         mut pending: JoinSet<LockBatchAcquireTaskResult>,
         clients: Arc<[Arc<dyn LockClient>]>,
         completed: tokio::sync::mpsc::Sender<BatchRetryCleanupResult>,
+        runtime: LockRuntime,
     ) {
+        let task_runtime = runtime.clone();
         Self::spawn_cleanup(
             async move {
                 let mut cleanups = JoinSet::new();
@@ -2820,11 +2967,14 @@ impl DistributedLock {
                             cache_fence_stamp: None,
                         };
                         let completed = completed.clone();
+                        let entry_runtime = task_runtime.clone();
                         // Each task owns its grant before the drain next awaits.
                         cleanups.spawn(
                             async move {
                                 let confirmed = match outcome {
-                                    BatchAcquireOutcome::Granted { .. } => Self::release_batch_for_retry(vec![entry]).await,
+                                    BatchAcquireOutcome::Granted { .. } => {
+                                        Self::release_batch_for_retry(vec![entry], entry_runtime).await
+                                    }
                                     BatchAcquireOutcome::RetryableNoGrant { .. } => true,
                                     BatchAcquireOutcome::TerminalNoGrant { .. } => false,
                                     BatchAcquireOutcome::Ambiguous {
@@ -2834,6 +2984,7 @@ impl DistributedLock {
                                             Self::spawn_uncertain_batch_cleanup(
                                                 vec![(entry.lock_id, client)],
                                                 "distributed_lock_batch_retry_late_ambiguous",
+                                                entry_runtime,
                                             );
                                         }
                                         false
@@ -2848,12 +2999,17 @@ impl DistributedLock {
                 while cleanups.join_next().await.is_some() {}
             },
             "distributed_lock_batch_retry_late_cleanup",
+            runtime,
         );
     }
 
     /// Ambiguous acquisitions can still grant after an absence reply. Only an
     /// exact-ID release acknowledgement ends this conservative cleanup schedule.
-    async fn release_uncertain_batch(mut pending: Vec<(LockId, Arc<dyn LockClient>)>, context: &'static str) {
+    async fn release_uncertain_batch(
+        mut pending: Vec<(LockId, Arc<dyn LockClient>)>,
+        context: &'static str,
+        runtime: LockRuntime,
+    ) {
         let delays = [Duration::ZERO, UNLOCK_RETRY_BACKOFF, UNLOCK_RETRY_BACKOFF * 2]
             .into_iter()
             .chain(DEFERRED_UNLOCK_BACKOFF);
@@ -2861,7 +3017,9 @@ impl DistributedLock {
             if pending.is_empty() {
                 return;
             }
-            tokio::time::sleep(delay).await;
+            if !delay.is_zero() {
+                runtime.sleep(delay).await;
+            }
             pending = join_all(pending.into_iter().map(|(lock_id, client)| async move {
                 match client.release(&lock_id).await {
                     Ok(true) => None,
@@ -2932,10 +3090,14 @@ impl DistributedLock {
     /// caller runs on a background task, so waiting here blocks nobody; after
     /// the schedule is exhausted cleanup remains unconfirmed. A backend lease
     /// bounds the lifetime of any grant that still exists.
-    async fn release_entries_deferred(mut pending: Vec<(LockId, Arc<dyn LockClient>)>, context: &'static str) {
+    async fn release_entries_deferred(
+        mut pending: Vec<(LockId, Arc<dyn LockClient>)>,
+        context: &'static str,
+        runtime: LockRuntime,
+    ) {
         let mut attempt = UNLOCK_RETRY_ATTEMPTS;
         for delay in DEFERRED_UNLOCK_BACKOFF {
-            tokio::time::sleep(delay).await;
+            runtime.sleep(delay).await;
             attempt += 1;
             pending = Self::release_pending_once(pending, attempt, context).await;
             if pending.is_empty() {
@@ -2964,16 +3126,20 @@ impl DistributedLock {
         );
     }
 
-    fn spawn_release_cleanup(entries: Vec<(LockId, Arc<dyn LockClient>)>, context: &'static str) {
+    fn spawn_release_cleanup(entries: Vec<(LockId, Arc<dyn LockClient>)>, context: &'static str, runtime: LockRuntime) {
         if entries.is_empty() {
             return;
         }
 
-        Self::spawn_cleanup(Self::release_entries(entries, context), context);
+        Self::spawn_cleanup(Self::release_entries_with_runtime(entries, context, runtime.clone()), context, runtime);
     }
 
-    fn spawn_cleanup(cleanup: impl std::future::Future<Output = ()> + Send + 'static, context: &'static str) {
-        let guard = PendingCleanupGuard::new();
+    fn spawn_cleanup(
+        cleanup: impl std::future::Future<Output = ()> + Send + 'static,
+        context: &'static str,
+        runtime: LockRuntime,
+    ) {
+        let guard = PendingCleanupGuard::new(&runtime);
         let cleanup = async move {
             let _guard = guard;
             cleanup.await;
@@ -3007,7 +3173,9 @@ impl DistributedLock {
         mut pending: JoinSet<LockBatchAcquireTaskResult>,
         clients: Arc<[Arc<dyn LockClient>]>,
         context: &'static str,
+        runtime: LockRuntime,
     ) {
+        let task_runtime = runtime.clone();
         Self::spawn_cleanup(
             async move {
                 let mut releases = JoinSet::new();
@@ -3052,13 +3220,15 @@ impl DistributedLock {
                                     } => {}
                                 }
                             }
+                            let confirmed_runtime = task_runtime.clone();
+                            let uncertain_runtime = task_runtime.clone();
                             // Keep cleanup concurrent across peers without blocking the
                             // drain on one release or one deferred uncertainty schedule.
                             releases.spawn(
                                 async move {
                                     tokio::join!(
-                                        Self::release_entries(confirmed, context),
-                                        Self::release_uncertain_batch(uncertain, context)
+                                        Self::release_entries_with_runtime(confirmed, context, confirmed_runtime),
+                                        Self::release_uncertain_batch(uncertain, context, uncertain_runtime)
                                     );
                                 }
                                 .in_current_span(),
@@ -3090,15 +3260,28 @@ impl DistributedLock {
                 }
             },
             context,
+            runtime,
         );
     }
 
+    #[cfg(test)]
     fn spawn_pending_cleanup(
-        mut pending: JoinSet<LockAcquireTaskResult>,
+        pending: JoinSet<LockAcquireTaskResult>,
         clients: Arc<[Arc<dyn LockClient>]>,
         fallback_lock_id: LockId,
         context: &'static str,
     ) {
+        Self::spawn_pending_cleanup_with_runtime(pending, clients, fallback_lock_id, context, LockRuntime::default());
+    }
+
+    fn spawn_pending_cleanup_with_runtime(
+        mut pending: JoinSet<LockAcquireTaskResult>,
+        clients: Arc<[Arc<dyn LockClient>]>,
+        fallback_lock_id: LockId,
+        context: &'static str,
+        runtime: LockRuntime,
+    ) {
+        let task_runtime = runtime.clone();
         Self::spawn_cleanup(
             async move {
                 let mut releases = JoinSet::new();
@@ -3113,7 +3296,11 @@ impl DistributedLock {
 
                             // Deferred retries may wait tens of seconds; never hold up the
                             // next late completion behind them.
-                            releases.spawn(Self::release_entries(vec![(lock_id, client.clone())], context));
+                            releases.spawn(Self::release_entries_with_runtime(
+                                vec![(lock_id, client.clone())],
+                                context,
+                                task_runtime.clone(),
+                            ));
                         }
                         Ok(Some((idx, Ok(resp)))) => {
                             tracing::debug!(
@@ -3148,6 +3335,7 @@ impl DistributedLock {
                 }
             },
             context,
+            runtime,
         );
     }
 
@@ -3155,10 +3343,12 @@ impl DistributedLock {
         mut pending: JoinSet<ReplenishAcquireResult>,
         clients: Arc<[Arc<dyn LockClient>]>,
         context: &'static str,
+        runtime: LockRuntime,
     ) {
         if pending.is_empty() {
             return;
         }
+        let task_runtime = runtime.clone();
         Self::spawn_cleanup(
             async move {
                 let mut releases = JoinSet::new();
@@ -3169,7 +3359,11 @@ impl DistributedLock {
                     {
                         let lock_id = resp.lock_info.map(|info| info.id).unwrap_or(res.requested_lock_id);
                         if let Some(client) = clients.get(res.voter_idx) {
-                            releases.spawn(Self::release_entries(vec![(lock_id, Arc::clone(client))], context));
+                            releases.spawn(Self::release_entries_with_runtime(
+                                vec![(lock_id, Arc::clone(client))],
+                                context,
+                                task_runtime.clone(),
+                            ));
                         }
                     }
                 }
@@ -3188,6 +3382,7 @@ impl DistributedLock {
                 }
             },
             context,
+            runtime,
         );
     }
 
@@ -3211,14 +3406,12 @@ impl DistributedLock {
         }
     }
 
-    fn jittered_duration_ms(low_ms: u64, high_ms: u64) -> Duration {
-        let mut rng = rand::rng();
-        Duration::from_millis(rng.random_range(low_ms..=high_ms))
+    fn jittered_duration_ms(&self, low_ms: u64, high_ms: u64) -> Duration {
+        Duration::from_millis(self.runtime.gen_range_u64(low_ms, high_ms))
     }
 
-    fn jittered_duration_us(low_us: u64, high_us: u64) -> Duration {
-        let mut rng = rand::rng();
-        Duration::from_micros(rng.random_range(low_us..=high_us))
+    fn jittered_duration_us(&self, low_us: u64, high_us: u64) -> Duration {
+        Duration::from_micros(self.runtime.gen_range_u64(low_us, high_us))
     }
 
     async fn acquire_canonical_exclusive_quorum(
@@ -3228,7 +3421,7 @@ impl DistributedLock {
     ) -> Result<LockAcquireQuorumResult> {
         let peer_count = self.clients.len();
         let required_quorum = self.required_quorum(LockType::Exclusive);
-        let start = Instant::now();
+        let start = self.runtime.now_instant();
         let deadline = start.checked_add(request.acquire_timeout).unwrap_or(start);
         let base_coord = fnv1a_64_coordinator_index(&self.namespace, &request.resource, peer_count);
         let mut failed_peers = vec![false; peer_count];
@@ -3243,18 +3436,18 @@ impl DistributedLock {
         let mut last_hard_failure_kind: Option<LockAcquireFailureKind> = None;
         let mut quorum_impossible_observed = false;
 
-        while Instant::now() < deadline {
+        while self.runtime.now_instant() < deadline {
             let failed_count = failed_peers.iter().filter(|&&failed| failed).count();
             if peer_count.saturating_sub(failed_count) < required_quorum {
                 if matches!(last_hard_failure_kind, Some(LockAcquireFailureKind::RetryableContention)) {
                     quorum_impossible_observed = true;
-                    let rem = deadline.saturating_duration_since(Instant::now());
+                    let rem = deadline.saturating_duration_since(self.runtime.now_instant());
                     if rem.is_zero() {
                         break;
                     }
-                    let backoff = Self::lock_acquire_retry_backoff(attempts as usize, &mut rand::rng());
+                    let backoff = self.lock_acquire_retry_backoff_for_runtime(attempts as usize);
                     let sleep_for = backoff.min(rem / 2).max(Duration::from_millis(1)).min(rem);
-                    tokio::time::sleep(sleep_for).await;
+                    self.runtime.sleep(sleep_for).await;
                     failed_peers.fill(false);
                     coord_offset = 0;
                     continue;
@@ -3283,7 +3476,7 @@ impl DistributedLock {
             }
             let coord_idx = (base_coord + coord_offset) % peer_count;
 
-            let now = Instant::now();
+            let now = self.runtime.now_instant();
             let remaining = deadline.saturating_duration_since(now);
             if remaining.is_zero() {
                 break;
@@ -3297,17 +3490,18 @@ impl DistributedLock {
                 CANONICAL_COORD_ACQUIRE_TIMEOUT
             };
             let mut coord_req = request.clone();
-            coord_req.lock_id = LockId::new_unique(&request.resource);
+            coord_req.lock_id = self.runtime.new_lock_id(&request.resource);
             coord_req.acquire_timeout = remaining.min(coord_limit);
             let mut follower_req = request.clone();
-            follower_req.lock_id = LockId::new_unique(&request.resource);
-            let coord_started = Instant::now();
+            follower_req.lock_id = self.runtime.new_lock_id(&request.resource);
+            let coord_started = self.runtime.now_instant();
             let coord_valid_until = coord_started.checked_add(request.ttl).unwrap_or(coord_started);
             let mut round = LockAcquireRound {
                 pending: JoinSet::new(),
                 grants: Vec::new(),
                 clients: &self.clients,
                 fallback_lock_id: &coord_req.lock_id,
+                runtime: self.runtime.clone(),
             };
             self.spawn_lock_request(&mut round.pending, &coord_req, coord_idx, deadline, &mut dispatched_vote_rpcs);
 
@@ -3322,12 +3516,12 @@ impl DistributedLock {
             while !round.pending.is_empty() {
                 tokio::select! {
                     biased;
-                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = self.runtime.sleep_until(deadline) => break,
                     res = round.pending.join_next() => {
                         coord_joined = res;
                         break;
                     }
-                    _ = tokio::time::sleep_until(probe_at), if !online_probed => {
+                    _ = self.runtime.sleep_until(probe_at), if !online_probed => {
                         online_probed = true;
                         if !self.clients[coord_idx].is_online().await {
                             coord_blackholed = true;
@@ -3385,9 +3579,9 @@ impl DistributedLock {
                     if is_definitive_lock_contention(&error) {
                         quorum_impossible_observed = false;
                         had_contention = true;
-                        let rem = deadline.saturating_duration_since(Instant::now());
+                        let rem = deadline.saturating_duration_since(self.runtime.now_instant());
                         if !rem.is_zero() {
-                            tokio::time::sleep(Self::jittered_duration_us(1000, 3000).min(rem)).await;
+                            self.runtime.sleep(self.jittered_duration_us(1000, 3000).min(rem)).await;
                         }
                         continue;
                     }
@@ -3434,22 +3628,36 @@ impl DistributedLock {
             // Phase 2: Fast parallel fanout to remaining healthy followers.
             // Escalate follower wait across consecutive Phase-2 contentions:
             // 80ms -> 160ms -> 320ms -> 640ms, capped at 1000ms and `remaining`.
-            let now = Instant::now();
+            let now = self.runtime.now_instant();
             if now >= deadline || now >= coord_valid_until {
                 drop(round);
                 break;
             }
             let remaining = deadline.saturating_duration_since(now);
-            let scaled_follower_wait = CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT
+            let base_follower_timeout = if peer_count >= 128 {
+                Duration::from_millis(350)
+            } else if peer_count >= 32 {
+                Duration::from_millis(160)
+            } else {
+                CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT
+            };
+            let delivery_slack = if peer_count >= 128 {
+                Duration::from_millis(150)
+            } else if peer_count >= 32 {
+                Duration::from_millis(80)
+            } else {
+                CANONICAL_FOLLOWER_DELIVERY_SLACK
+            };
+            let scaled_follower_wait = base_follower_timeout
                 .saturating_mul(1u32.checked_shl(phase2_contentions.min(4)).unwrap_or(16))
                 .min(CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT_MAX);
             let follower_wait = remaining.min(scaled_follower_wait);
             follower_req.acquire_timeout = follower_wait;
             round.fallback_lock_id = &follower_req.lock_id;
-            let follower_started = Instant::now();
+            let follower_started = self.runtime.now_instant();
             let follower_valid_until = follower_started.checked_add(request.ttl).unwrap_or(follower_started);
             let phase2_deadline = follower_started
-                .checked_add(follower_wait.saturating_add(CANONICAL_FOLLOWER_DELIVERY_SLACK))
+                .checked_add(follower_wait.saturating_add(delivery_slack))
                 .unwrap_or(deadline)
                 .min(deadline);
             for (idx, &failed) in failed_peers.iter().enumerate() {
@@ -3464,7 +3672,7 @@ impl DistributedLock {
                 }
                 let next = tokio::select! {
                     biased;
-                    _ = tokio::time::sleep_until(phase2_deadline) => break,
+                    _ = self.runtime.sleep_until(phase2_deadline) => break,
                     res = round.pending.join_next() => res,
                 };
                 let Some(joined) = next else { break };
@@ -3519,7 +3727,7 @@ impl DistributedLock {
             }
 
             if round.grants.len() >= required_quorum {
-                let now = Instant::now();
+                let now = self.runtime.now_instant();
                 if now < deadline && now < coord_valid_until && now < follower_valid_until {
                     round.release_pending("distributed_lock_canonical_success_cleanup");
                     return Ok(LockAcquireQuorumResult::Granted(
@@ -3544,23 +3752,25 @@ impl DistributedLock {
             drop(round);
             if !held.is_empty() {
                 let (tx, rx) = tokio::sync::oneshot::channel();
+                let cleanup_runtime = self.runtime.clone();
                 Self::spawn_cleanup(
                     async move {
-                        let confirmed = Self::release_batch_for_retry(held).await;
+                        let confirmed = Self::release_batch_for_retry(held, cleanup_runtime).await;
                         let _ = tx.send(confirmed);
                     },
                     "distributed_lock_canonical_phase2_rollback",
+                    self.runtime.clone(),
                 );
-                let _ = tokio::time::timeout_at(deadline, rx).await;
+                let _ = self.runtime.timeout_at(deadline, rx).await;
             }
-            let rem = deadline.saturating_duration_since(Instant::now());
+            let rem = deadline.saturating_duration_since(self.runtime.now_instant());
             if !rem.is_zero() {
                 let backoff = if coord_offset > 0 {
-                    Self::jittered_duration_ms(8, 25)
+                    self.jittered_duration_ms(8, 25)
                 } else {
-                    Self::jittered_duration_ms(5, 15)
+                    self.jittered_duration_ms(5, 15)
                 };
-                tokio::time::sleep(backoff.min(rem)).await;
+                self.runtime.sleep(backoff.min(rem)).await;
             }
         }
 
@@ -3599,14 +3809,14 @@ impl DistributedLock {
             return self.acquire_canonical_exclusive_quorum(request, contended_hint).await;
         }
 
-        let start = Instant::now();
+        let start = self.runtime.now_instant();
         let deadline = start.checked_add(request.acquire_timeout).unwrap_or(start);
         let mut attempt = 1;
         let mut last_failure: Option<LockAcquireQuorumFailure> = None;
         let mut dispatched_vote_rpcs = 0_u32;
 
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(self.runtime.now_instant());
             if remaining.is_zero() {
                 break;
             }
@@ -3623,7 +3833,7 @@ impl DistributedLock {
                 LOCK_PEER_ACQUIRE_TIMEOUT
             };
             attempt_request.acquire_timeout = self.peer_acquire_timeout(remaining, peer_wait_limit);
-            attempt_request.lock_id = LockId::new_unique(&request.resource);
+            attempt_request.lock_id = self.runtime.new_lock_id(&request.resource);
 
             // Object writers start at the anchor. An anchor-only refusal can represent
             // a single stale or contended voter, so the next attempt may bypass it.
@@ -3670,7 +3880,7 @@ impl DistributedLock {
             }
 
             // A final timeout cannot establish whether an earlier quorum failure recovered.
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(self.runtime.now_instant());
             let preserve_quorum_failure = failure.attempt_timed_out
                 && remaining.is_zero()
                 && last_failure.as_ref().is_some_and(|failure| failure.quorum_impossible);
@@ -3681,13 +3891,13 @@ impl DistributedLock {
                 break;
             }
             let backoff = if self.canonical_coordinator && request.lock_type == LockType::Shared && self.clients.len() > 1 {
-                Self::jittered_duration_ms(10, 25)
+                self.jittered_duration_ms(10, 25)
             } else {
-                Self::lock_acquire_retry_backoff(attempt, &mut rand::rng())
+                self.lock_acquire_retry_backoff_for_runtime(attempt)
             };
             // Keep time for another acquire attempt instead of abandoning the
             // caller's remaining budget when the jittered backoff grows large.
-            tokio::time::sleep(backoff.min(remaining / 2)).await;
+            self.runtime.sleep(backoff.min(remaining / 2)).await;
             attempt += 1;
         }
 
@@ -3724,14 +3934,14 @@ impl DistributedLock {
     async fn acquire_lock_quorum_once(
         &self,
         request: &LockRequest,
-        quorum_deadline: Instant,
+        quorum_deadline: LockInstant,
         serialize_on_anchor: bool,
     ) -> Result<LockAcquireQuorumResult> {
         let voter_count =
             u32::try_from(self.clients.len().max(1)).map_err(|_| LockError::internal("lock voter count exceeds u32"))?;
         let required_quorum = self.required_quorum(request.lock_type);
         let mut awaiting_anchor = serialize_on_anchor && self.clients.len() > 1;
-        let attempt_started = Instant::now();
+        let attempt_started = self.runtime.now_instant();
         let quorum_timeout = quorum_deadline.saturating_duration_since(attempt_started);
         if quorum_timeout.is_zero() {
             return Ok(LockAcquireQuorumResult::Failed(Self::lock_acquire_attempt_timeout(0, None, None)));
@@ -3742,6 +3952,7 @@ impl DistributedLock {
             grants: Vec::new(),
             clients: &self.clients,
             fallback_lock_id: &request.lock_id,
+            runtime: self.runtime.clone(),
         };
         let mut next_client_index = 0usize;
         let start_offset = if self.canonical_coordinator && request.lock_type == LockType::Shared && self.clients.len() > 1 {
@@ -3781,8 +3992,10 @@ impl DistributedLock {
         } else {
             hedge_interval
         };
-        let hedge_timer = tokio::time::sleep_until(attempt_started.checked_add(first_hedge).unwrap_or(quorum_deadline));
-        let deadline_timer = tokio::time::sleep_until(quorum_deadline);
+        let hedge_timer = self
+            .runtime
+            .sleep_until_resettable(attempt_started.checked_add(first_hedge).unwrap_or(quorum_deadline));
+        let deadline_timer = self.runtime.sleep_until(quorum_deadline);
         tokio::pin!(hedge_timer, deadline_timer);
 
         while !round.pending.is_empty() {
@@ -3793,10 +4006,10 @@ impl DistributedLock {
                 result = round.pending.join_next() => result,
                 _ = async {
                     if let Some(deadline) = next_retry {
-                        tokio::time::sleep_until(deadline).await;
+                        self.runtime.sleep_until(deadline).await;
                     }
                 }, if next_retry.is_some() => {
-                    let now = Instant::now();
+                    let now = self.runtime.now_instant();
                     if now < quorum_deadline {
                         for (idx, retry) in retries.iter_mut().enumerate() {
                             if retry.deadline.is_some_and(|deadline| deadline <= now) {
@@ -3808,7 +4021,7 @@ impl DistributedLock {
                     continue;
                 }
                 _ = &mut hedge_timer, if next_client_index < self.clients.len() => {
-                    let now = Instant::now();
+                    let now = self.runtime.now_instant();
                     if now < quorum_deadline {
                         // A silent anchor should not force one timer interval per voter.
                         let target_pending = if awaiting_anchor {
@@ -3891,11 +4104,13 @@ impl DistributedLock {
                                 && request.lock_type == LockType::Shared
                                 && self.clients.len() > 1
                             {
-                                Self::jittered_duration_ms(10, 25)
+                                self.jittered_duration_ms(10, 25)
                             } else {
                                 LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF.saturating_mul(retry.attempts)
                             };
-                            retry.deadline = Instant::now()
+                            retry.deadline = self
+                                .runtime
+                                .now_instant()
                                 .checked_add(backoff)
                                 .filter(|deadline| *deadline < quorum_deadline);
                         }
@@ -3945,7 +4160,7 @@ impl DistributedLock {
             }
 
             if round.grants.len() >= required_quorum {
-                let now = Instant::now();
+                let now = self.runtime.now_instant();
                 if now >= quorum_deadline {
                     break;
                 }
@@ -4005,7 +4220,7 @@ impl DistributedLock {
             }
         }
 
-        if Instant::now() >= quorum_deadline {
+        if self.runtime.now_instant() >= quorum_deadline {
             let achieved = round.rollback("distributed_lock_attempt_timeout", "distributed_lock_attempt_timeout_cleanup");
             let mut failure = Self::lock_acquire_attempt_timeout(achieved, last_failure, last_failure_kind);
             failure.dispatched_vote_rpcs = dispatched_vote_rpcs;
@@ -4064,7 +4279,7 @@ mod tests {
     };
     use crate::{
         GlobalLockManager, LocalClient, LockCleanupOutcome, LockError, LockId, LockInfo, LockRequest, LockResponse, LockStats,
-        LockType, ObjectKey, client::LockClient,
+        LockType, ObjectKey, client::LockClient, sys::LockRuntime,
     };
     use rand::{SeedableRng as _, TryRng, rngs::StdRng};
     use std::assert_matches;
@@ -4592,7 +4807,7 @@ mod tests {
             LockRequest::new(ObjectKey::new("bucket", "hot"), LockType::Exclusive, "writer").with_acquire_timeout(budget);
         let started = Instant::now();
         let votes = lock
-            .acquire_lock_quorum_once(&request, started + budget, true)
+            .acquire_lock_quorum_once(&request, LockRuntime::from_tokio_instant(started + budget), true)
             .await
             .expect("retry round");
         let LockAcquireQuorumResult::Granted(votes, _) = votes else {
@@ -5771,7 +5986,11 @@ mod tests {
             let started = tokio::time::Instant::now();
 
             let result = lock
-                .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, true)
+                .acquire_lock_quorum_once(
+                    &request,
+                    LockRuntime::from_tokio_instant(Instant::now() + request.acquire_timeout),
+                    true,
+                )
                 .await
                 .expect("the three remaining peers can form quorum");
 
@@ -5816,7 +6035,7 @@ mod tests {
                 .with_acquire_timeout(Duration::from_secs(1));
             let started = Instant::now();
 
-            lock.acquire_lock_quorum_once(&request, started + request.acquire_timeout, true)
+            lock.acquire_lock_quorum_once(&request, LockRuntime::from_tokio_instant(started + request.acquire_timeout), true)
                 .await
                 .expect("ordered fallback round should complete");
 
@@ -5847,9 +6066,13 @@ mod tests {
             .with_acquire_timeout(Duration::from_secs(1));
 
         let failure = expect_quorum_failure(
-            lock.acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, true)
-                .await
-                .expect("contended replacement must finish the ordered round"),
+            lock.acquire_lock_quorum_once(
+                &request,
+                LockRuntime::from_tokio_instant(Instant::now() + request.acquire_timeout),
+                true,
+            )
+            .await
+            .expect("contended replacement must finish the ordered round"),
         );
         assert_matches!(failure.kind, LockAcquireFailureKind::RetryableContention);
         assert!(!failure.quorum_impossible);
@@ -5878,7 +6101,11 @@ mod tests {
                 .with_acquire_timeout(Duration::from_secs(2));
 
             let result = lock
-                .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, true)
+                .acquire_lock_quorum_once(
+                    &request,
+                    LockRuntime::from_tokio_instant(Instant::now() + request.acquire_timeout),
+                    true,
+                )
                 .await
                 .expect("the first voter can report definitive contention");
 
@@ -5910,7 +6137,7 @@ mod tests {
         let started = tokio::time::Instant::now();
 
         let result = lock
-            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, true)
+            .acquire_lock_quorum_once(&request, LockRuntime::from_tokio_instant(Instant::now() + request.acquire_timeout), true)
             .await
             .expect("the silent anchor must leave time for the remaining voters");
 
@@ -6270,7 +6497,7 @@ mod tests {
         tokio::time::advance(request.acquire_timeout).await;
 
         let failure = expect_quorum_failure(
-            lock.acquire_lock_quorum_once(&request, deadline, false)
+            lock.acquire_lock_quorum_once(&request, LockRuntime::from_tokio_instant(deadline), false)
                 .await
                 .expect("expired round should finish without a peer request"),
         );
@@ -6288,7 +6515,13 @@ mod tests {
         let mut dispatched_vote_rpcs = 0;
         let remaining = Duration::from_secs(1);
         let deadline = Instant::now() + remaining;
-        lock.spawn_lock_request(&mut pending, &request, 0, deadline, &mut dispatched_vote_rpcs);
+        lock.spawn_lock_request(
+            &mut pending,
+            &request,
+            0,
+            LockRuntime::from_tokio_instant(deadline),
+            &mut dispatched_vote_rpcs,
+        );
         tokio::time::advance(remaining).await;
 
         assert_matches!(pending.join_next().await, Some(Ok(None)));
@@ -6315,7 +6548,7 @@ mod tests {
         let request = LockRequest::new(ObjectKey::new("bucket", "partial-grants"), LockType::Shared, "owner")
             .with_acquire_timeout(Duration::from_secs(1));
         let result = lock
-            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, false)
+            .acquire_lock_quorum_once(&request, LockRuntime::from_tokio_instant(Instant::now() + request.acquire_timeout), false)
             .await
             .expect("partial quorum should return a timeout response");
         let failure = expect_quorum_failure(result);
@@ -6525,7 +6758,11 @@ mod tests {
             let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
                 .with_acquire_timeout(Duration::from_secs(2));
             let result = lock
-                .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, false)
+                .acquire_lock_quorum_once(
+                    &request,
+                    LockRuntime::from_tokio_instant(Instant::now() + request.acquire_timeout),
+                    false,
+                )
                 .await
                 .expect("round result");
             let failure = expect_quorum_failure(result);
@@ -6547,7 +6784,7 @@ mod tests {
             .with_acquire_timeout(Duration::from_secs(2));
         let started = Instant::now();
         let result = lock
-            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, false)
+            .acquire_lock_quorum_once(&request, LockRuntime::from_tokio_instant(Instant::now() + request.acquire_timeout), false)
             .await
             .expect("round result");
         let failure = expect_quorum_failure(result);
@@ -6584,7 +6821,7 @@ mod tests {
             .with_acquire_timeout(Duration::from_secs(2));
         let started = Instant::now();
         let result = lock
-            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, false)
+            .acquire_lock_quorum_once(&request, LockRuntime::from_tokio_instant(Instant::now() + request.acquire_timeout), false)
             .await
             .expect("round result");
         let failure = expect_quorum_failure(result);
@@ -6612,7 +6849,7 @@ mod tests {
         let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
             .with_acquire_timeout(Duration::from_secs(1));
         let result = lock
-            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, false)
+            .acquire_lock_quorum_once(&request, LockRuntime::from_tokio_instant(Instant::now() + request.acquire_timeout), false)
             .await
             .expect("round result");
         let failure = expect_quorum_failure(result);
@@ -6727,7 +6964,7 @@ mod tests {
             .with_acquire_timeout(Duration::from_secs(5));
         let mut attempt = Box::pin(tokio::task::unconstrained(lock.acquire_lock_quorum_once(
             &request,
-            Instant::now() + request.acquire_timeout,
+            LockRuntime::from_tokio_instant(Instant::now() + request.acquire_timeout),
             false,
         )));
         assert!(matches!(poll!(&mut attempt), Poll::Pending));
@@ -7367,7 +7604,11 @@ mod tests {
                 .with_ttl(Duration::from_secs(30));
 
             let outcome = lock
-                .acquire_lock_quorum_once(&request, Instant::now() + Duration::from_millis(500), true)
+                .acquire_lock_quorum_once(
+                    &request,
+                    LockRuntime::from_tokio_instant(Instant::now() + Duration::from_millis(500)),
+                    true,
+                )
                 .await
                 .expect("quorum attempt must complete");
             assert!(
@@ -7400,7 +7641,11 @@ mod tests {
             .with_acquire_timeout(Duration::from_millis(500))
             .with_ttl(Duration::from_secs(30));
         let outcome = lock
-            .acquire_lock_quorum_once(&request, Instant::now() + Duration::from_millis(500), true)
+            .acquire_lock_quorum_once(
+                &request,
+                LockRuntime::from_tokio_instant(Instant::now() + Duration::from_millis(500)),
+                true,
+            )
             .await
             .expect("contention attempt must complete");
         assert!(matches!(
@@ -7606,7 +7851,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn first_heartbeat_instant_bounds_and_stratifies_batch_slots() {
-        let now = Instant::now();
+        let now = crate::sys::LockInstant::from(Instant::now());
 
         // Sub-second intervals keep their exact unjittered deadline.
         let short_ttl = Duration::from_millis(300);

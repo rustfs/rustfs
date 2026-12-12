@@ -239,16 +239,17 @@ pub mod bucket {
             acquire_scanner_bucket_incarnation_read_fence, capture_bucket_metadata_incarnation, delete, delete_if_incarnation,
             delete_if_incarnation_at, delete_under_transaction_lock, find_object_lock_config_state, get, get_accelerate_config,
             get_bucket_policy, get_bucket_policy_raw, get_bucket_targets_config, get_config_from_disk, get_cors_config,
-            get_durability_config, get_etag_config, get_global_bucket_metadata_sys, get_hourly_lifecycle_config,
-            get_lifecycle_config, get_logging_config, get_notification_config, get_object_lock_config,
-            get_object_lock_config_state, get_on_demand_migration_config, get_on_demand_migration_config_in,
-            get_public_access_block_config, get_quota_config, get_replication_config, get_request_payment_config,
-            get_s3_tagging_config, get_sse_config, get_tagging_config, get_versioning_config, get_website_config,
-            init_bucket_metadata_sys, list_bucket_targets, read_hourly_lifecycle_config, register_bucket_config_subscriber,
-            reload_bucket_metadata, remove_bucket_metadata, remove_bucket_metadata_if_absent, replace_hourly_lifecycle_config,
-            set_bucket_metadata, update, update_bucket_targets_under_transaction_lock, update_config_with, update_if_incarnation,
-            update_if_incarnation_at, update_quota_if_incarnation, update_quota_if_incarnation_at, update_s3_tagging_config,
-            update_under_transaction_lock, update_under_transaction_lock_at,
+            get_durability_config, get_etag_config, get_expiration_lifecycle_configs, get_global_bucket_metadata_sys,
+            get_hourly_lifecycle_config, get_lifecycle_config, get_logging_config, get_notification_config,
+            get_object_lock_config, get_object_lock_config_state, get_on_demand_migration_config,
+            get_on_demand_migration_config_in, get_public_access_block_config, get_quota_config, get_replication_config,
+            get_request_payment_config, get_s3_tagging_config, get_sse_config, get_tagging_config, get_versioning_config,
+            get_website_config, init_bucket_metadata_sys, list_bucket_targets, read_hourly_lifecycle_config,
+            register_bucket_config_subscriber, reload_bucket_metadata, remove_bucket_metadata, remove_bucket_metadata_if_absent,
+            replace_hourly_lifecycle_config, set_bucket_metadata, update, update_bucket_targets_under_transaction_lock,
+            update_config_with, update_if_incarnation, update_if_incarnation_at, update_quota_if_incarnation,
+            update_quota_if_incarnation_at, update_s3_tagging_config, update_under_transaction_lock,
+            update_under_transaction_lock_at,
         };
         #[cfg(feature = "test-util")]
         pub use crate::bucket::metadata_sys::{ConfigWriteLockProbe, test_support};
@@ -386,7 +387,8 @@ pub mod capacity {
     pub use crate::core::pools::{
         DecommissionUnresolvedEntry, PoolAdminDiagnostic, PoolAvailability, PoolCapacityStatus, PoolDecommissionInfo,
         PoolDiagnosticStatus, PoolMeta, PoolStatus, get_total_usable_capacity, get_total_usable_capacity_free,
-        is_pool_activation_fleet_proof_error, path2_bucket_object, path2_bucket_object_with_base_path,
+        is_pool_activation_fleet_proof_error, is_pool_activation_lock_timeout, is_retryable_pool_activation_error,
+        path2_bucket_object, path2_bucket_object_with_base_path,
     };
     pub use crate::store::utils::is_reserved_or_invalid_bucket;
 }
@@ -437,11 +439,11 @@ pub mod config {
             ServerConfigCorruptError, ServerConfigSaveResult, ServerConfigSnapshot, delete_config, delete_config_no_lock,
             is_server_config_corrupt_error, lookup_configs, read_config, read_config_no_lock, read_config_with_metadata,
             read_config_without_migrate, read_config_without_migrate_no_lock, read_existing_server_config_no_lock,
-            read_server_config_snapshot, read_server_config_with_generation, save_config, save_config_no_lock,
-            save_config_with_opts, save_config_with_opts_quiet, save_server_config, save_server_config_no_lock,
-            save_server_config_snapshot, save_server_config_snapshot_with_generation, server_config_path,
-            try_migrate_server_config, with_config_object_read_lock, with_config_object_write_lock, with_server_config_read_lock,
-            with_server_config_write_lock,
+            read_optional_server_config, read_server_config_snapshot, read_server_config_with_generation, save_config,
+            save_config_no_lock, save_config_with_opts, save_config_with_opts_quiet, save_server_config,
+            save_server_config_no_lock, save_server_config_snapshot, save_server_config_snapshot_with_generation,
+            server_config_path, try_migrate_server_config, with_config_object_read_lock, with_config_object_write_lock,
+            with_server_config_read_lock, with_server_config_write_lock,
         };
     }
 
@@ -500,6 +502,8 @@ pub mod disk {
     pub use crate::disk::disk_store::get_object_disk_read_timeout;
     #[cfg(feature = "test-util")]
     pub use crate::disk::disk_store::wait_for_multipart_index_bootstrap;
+    #[cfg(all(feature = "test-util", unix))]
+    pub use crate::disk::local::committed_paths_for_test as delete_log_committed_paths_for_test;
     pub use crate::disk::local::{ReplacementExecutionLease, ScanGuard};
     #[cfg(feature = "test-util")]
     pub use crate::disk::local::{local_durability_modes, set_local_rename_data_fail_after_metadata_commit};
@@ -740,13 +744,15 @@ pub mod rpc {
         AuthenticatedChannel, AuthenticatedPeerCapabilityBitset, CanonicalSha256Sink, CapabilityBitsetAdvertisement,
         KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, MAX_NETWORK_PROBE_BYTES, MAX_NETWORK_PROBE_DURATION, NetworkPeerProbeClient,
         NetworkPeerProbeError, NetworkPeerProbeMeasurement, NetworkPeerTarget, PEER_REST_POOL_RELOAD_OP,
-        PEER_REST_POOL_RELOAD_PAYLOAD, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM,
-        PeerCapabilityBitsetObservation, PeerDriveAdmissionView, PeerFleetCapabilityObservation, PeerRestClient, PeerS3Client,
-        RPC_CAPABILITY_BITSET_HEADER, RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1,
-        RpcReplayCacheAdmissionError, S3PeerSys, SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC,
-        ScannerBucketListing, ScannerDirtyUsageAcknowledgement, ScannerPeerActivity, ScannerPeerDirtyUsageBucket,
-        ScannerPeerDirtyUsageSnapshot, ScannerPublicationLease, ScannerScopedDirtyUsageAckEntry, StreamAuthMacTemplate,
-        StreamAuthVersion, StreamResponseAuthDomain, TONIC_RPC_PREFIX, TonicInterceptor, build_put_file_auth_trailer,
+        PEER_REST_POOL_RELOAD_PAYLOAD, PEER_REST_SCANNER_RESET_YIELD_OP, PEER_REST_SCANNER_RESET_YIELD_STORE_ID,
+        PEER_REST_SCANNER_RESET_YIELD_TOKEN, PEER_REST_SCANNER_RESET_YIELD_TTL_MS, PEER_RESTDRY_RUN, PEER_RESTSIGNAL,
+        PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM, PeerCapabilityBitsetObservation, PeerDriveAdmissionView,
+        PeerFleetCapabilityObservation, PeerRestClient, PeerS3Client, RPC_CAPABILITY_BITSET_HEADER,
+        RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1, RpcReplayCacheAdmissionError, S3PeerSys,
+        SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM, SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, ScannerBucketListing,
+        ScannerDirtyUsageAcknowledgement, ScannerPeerActivity, ScannerPeerDirtyUsageBucket, ScannerPeerDirtyUsageSnapshot,
+        ScannerPublicationLease, ScannerScopedDirtyUsageAckEntry, StreamAuthMacTemplate, StreamAuthVersion,
+        StreamResponseAuthDomain, TONIC_RPC_PREFIX, TonicInterceptor, build_put_file_auth_trailer,
         check_and_record_signed_rpc_nonce, check_and_record_signed_rpc_nonce_for_peer, decode_heal_bucket_rpc_options,
         encode_heal_bucket_rpc_options, encode_stream_auth_data_frame, encode_stream_auth_eof_frame, gen_signature_headers,
         gen_tonic_replay_scope_headers, gen_tonic_signature_headers, gen_tonic_signature_interceptor, hash_canonical_body,
@@ -820,7 +826,7 @@ pub mod storage {
         analyze_topology_transition, find_local_disk_by_ref, find_local_disk_by_ref_for_rpc,
         find_local_disk_by_ref_for_scanner_rpc, init_local_disks, init_local_disks_with_instance_ctx, init_lock_clients,
         prewarm_local_disk_id_map, prewarm_local_disk_id_map_with_instance_ctx, refresh_local_disks_for_topology_reload,
-        refresh_lock_clients, summarize_endpoint_pools, summarize_pool_geometry,
+        refresh_lock_clients, stage_prefix_local_disks_preserving_rpc_map, summarize_endpoint_pools, summarize_pool_geometry,
     };
     pub use crate::store::{HealObjectAbsenceProof, HealObjectStorageResult};
 }

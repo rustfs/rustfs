@@ -226,7 +226,90 @@ pub struct RequestEnvelope {
     residual_extensions: Extensions,
 }
 
+/// Pre-extracted transport and signature payloads for [`RequestEnvelope::from_direct_parts`],
+/// avoiding intermediate `http::Extensions` boxing and hash-map allocation on the gateway path.
+pub(crate) struct DirectEnvelopeParts {
+    pub(crate) remote_addr: Option<SocketAddr>,
+    pub(crate) client_info: Option<ClientInfo>,
+    pub(crate) native_tls_transport: Option<bool>,
+    pub(crate) request_context: Option<RequestContext>,
+    pub(crate) server_context: Option<Arc<ServerContextSlot>>,
+    pub(crate) body_read_control: Option<BodyReadControl>,
+    pub(crate) markers: crate::storage_api::server::http::access::AccessMarkers,
+}
+
+/// Reusable owned fields moved out of an early-authorized [`RequestEnvelope`]
+/// for [`crate::server::gateway_stack::EarlyAuthHandoff`].
+pub(crate) struct EarlyHandoffEnvelopeParts {
+    pub(crate) req_info: Option<ReqInfo>,
+    pub(crate) headers: HeaderMap,
+    pub(crate) request_context: Option<RequestContext>,
+    pub(crate) region: Option<String>,
+    pub(crate) service: Option<String>,
+}
+
 impl RequestEnvelope {
+    /// Consumes this envelope to hand off its already-built reusable fields
+    /// into [`crate::server::gateway_stack::EarlyAuthHandoff`] without cloning.
+    pub(crate) fn into_early_handoff_parts(self) -> EarlyHandoffEnvelopeParts {
+        EarlyHandoffEnvelopeParts {
+            req_info: self.req_info,
+            headers: self.headers,
+            request_context: self.request_context,
+            region: self.region,
+            service: self.service,
+        }
+    }
+
+    /// Builds an envelope directly from pre-extracted typed payloads without
+    /// allocating or unboxing an `http::Extensions` map.
+    pub(crate) fn from_direct_parts(head: RequestHead, parts: DirectEnvelopeParts) -> Self {
+        let signature = parts.markers.signature();
+        Self {
+            method: head.method,
+            uri: head.uri,
+            headers: head.headers,
+            credentials: head.credentials,
+            region: head.region,
+            service: head.service,
+            remote_addr: parts.remote_addr,
+            client_info: parts.client_info,
+            native_tls_transport: parts.native_tls_transport,
+            request_context: parts.request_context,
+            server_context: parts.server_context,
+            body_read_control: parts.body_read_control,
+            verified_sigv4: signature.sigv4.then_some(VerifiedSigV4Request),
+            verified_presigned: signature.presigned.then_some(VerifiedPresignedRequest),
+            website_read: None,
+            check_list_bucket_on_missing_key: false,
+            post_object: None,
+            gateway_post: false,
+            gateway_post_archive_identity: None,
+            post_object_policy_headers: None,
+            req_info: None,
+            bucket_generation: None,
+            pending_delete_bucket_generation: None,
+            copy_source_bucket_generation: None,
+            odm_read_generation: None,
+            bucket_config_mutation: None,
+            table_publication_guards: None,
+            table_list_access: None,
+            object_tag_conditions: None,
+            multipart_staging_operation: parts.markers.staging(),
+            staged_multipart_part_authorization: None,
+            requested_object_lock_retention: None,
+            requested_object_lock_retain_until: None,
+            requested_object_legal_hold: None,
+            requested_object_tags: None,
+            requested_copy_source: None,
+            permission_probe: false,
+            permission_probe_caller_authentication: None,
+            permission_probe_auth_type: None,
+            permission_probe_known_request_facts: 0,
+            residual_extensions: Extensions::new(),
+        }
+    }
+
     /// Builds an envelope from what an edge decoded and the request's
     /// extensions. A payload the request does not carry leaves its field
     /// `None`; it is never replaced by a default.

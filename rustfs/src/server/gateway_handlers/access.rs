@@ -62,14 +62,6 @@ pub(super) fn admit<'a>(
     });
     Box::pin(async move {
         let mut envelope = envelope?;
-        let credentials = envelope.credentials();
-        let access_key = credentials.map(|credentials| credentials.access_key().to_owned());
-        let session_token = Zeroizing::new(
-            credentials
-                .and_then(|credentials| credentials.session_token())
-                .unwrap_or_default()
-                .to_owned(),
-        );
         let req_info = if let Some(identity) = keystone {
             let (credentials, had_session_token) = identity?;
             let mut info = resolve_req_info(server_ctx, None, "", envelope.request_context().cloned()).await?;
@@ -77,14 +69,23 @@ pub(super) fn admit<'a>(
             info.cred = Some(credentials);
             info.keystone_session_present = Some(had_session_token);
             info
-        } else if let Some(mut info) = early_handoff
-            .as_ref()
-            .and_then(|handoff| handoff.take_caller(Arc::as_ptr(server_ctx) as usize, access_key.as_deref(), &session_token))
-        {
-            info.request_context = envelope.request_context().cloned();
-            info
         } else {
-            resolve_req_info(server_ctx, access_key.as_deref(), &session_token, envelope.request_context().cloned()).await?
+            let credentials = envelope.credentials();
+            let access_key_ref = credentials.map(|cred| cred.access_key());
+            let session_token_ref = credentials.and_then(|cred| cred.session_token()).unwrap_or_default();
+            if let Some(mut info) = early_handoff
+                .as_ref()
+                .and_then(|handoff| handoff.take_caller(Arc::as_ptr(server_ctx) as usize, access_key_ref, session_token_ref))
+            {
+                if info.request_context.is_none() {
+                    info.request_context = envelope.request_context().cloned();
+                }
+                info
+            } else {
+                let access_key = access_key_ref.map(str::to_owned);
+                let session_token = Zeroizing::new(session_token_ref.to_owned());
+                resolve_req_info(server_ctx, access_key.as_deref(), &session_token, envelope.request_context().cloned()).await?
+            }
         };
         envelope.install_req_info(req_info);
         admit_operation(envelope.method(), envelope.headers(), envelope.uri().query(), operation, signature)?;

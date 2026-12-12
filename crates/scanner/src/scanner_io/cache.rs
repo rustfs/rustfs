@@ -1040,6 +1040,7 @@ pub(super) fn completed_usage_candidate(
                     scan_plan_digest: Some(result.info.scan_plan_digest.ok_or(CandidateOutcome::SetState)?.0),
                     complete: true,
                     tombstone: false,
+                    observation_only: false,
                     segment_invalidation_proof: clone_cache_value(&result.info.segment_invalidation_proof),
                 })
             })
@@ -1521,6 +1522,7 @@ pub(super) fn observational_data_usage_info(
                     scan_plan_digest: digest,
                     complete,
                     tombstone: false,
+                    observation_only: false,
                     segment_invalidation_proof,
                 });
                 usable.push((selected, last_update));
@@ -1533,6 +1535,7 @@ pub(super) fn observational_data_usage_info(
                     scan_plan_digest: Some(expected_plan_digest.0),
                     complete: false,
                     tombstone: false,
+                    observation_only: observation_source.is_some(),
                     segment_invalidation_proof: None,
                 });
             }

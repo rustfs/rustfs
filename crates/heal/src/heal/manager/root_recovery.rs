@@ -563,7 +563,7 @@ fn encode_root_record(value: &impl Serialize, limit: usize) -> Result<EcstoreDis
 #[derive(Default)]
 pub(crate) struct RootHealRecovery {
     mutation: Mutex<()>,
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(any(test, feature = "test-util", feature = "dst"))]
     disabled_for_tests: bool,
     #[cfg(test)]
     disks: Option<Vec<DiskStore>>,
@@ -709,7 +709,7 @@ where
                 let Some(delay_ms) = backoffs.next() else {
                     return Err(err);
                 };
-                sleep(Duration::from_millis(delay_ms)).await;
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             Err(err) => return Err(err),
         }
@@ -839,7 +839,7 @@ impl RootHealRecovery {
         }
     }
 
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(any(test, feature = "test-util", feature = "dst"))]
     pub(super) fn disabled_for_tests() -> Self {
         Self {
             mutation: Mutex::new(()),
@@ -852,7 +852,7 @@ impl RootHealRecovery {
     }
 
     async fn disks(&self) -> Result<Vec<DiskStore>> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(Vec::new());
         }
@@ -870,7 +870,7 @@ impl RootHealRecovery {
     }
 
     pub(crate) async fn resume_disk(&self, task_id: &str) -> Result<Option<DiskStore>> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(None);
         }
@@ -1198,7 +1198,7 @@ impl RootHealRecovery {
         if !is_admin_heal_recovery(&request.heal_type, request.source) {
             return Ok(());
         }
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(());
         }
@@ -1253,7 +1253,7 @@ impl RootHealRecovery {
     }
 
     pub(crate) async fn cluster_scope(&self, task: &HealTask) -> Result<Option<AdminClusterScope>> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(None);
         }
@@ -1268,7 +1268,7 @@ impl RootHealRecovery {
 
     pub(crate) async fn checkpoint_cluster_scope(&self, task: &HealTask, scope: &AdminClusterScope) -> Result<()> {
         scope.validate()?;
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(());
         }
@@ -1307,7 +1307,7 @@ impl RootHealRecovery {
         if !is_admin_heal_recovery(heal_type, source) {
             return Ok(false);
         }
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(false);
         }
@@ -1358,7 +1358,7 @@ impl RootHealRecovery {
     }
 
     pub(super) async fn cancel_pending(&self, task_id: &str) -> Result<bool> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(false);
         }
@@ -1402,7 +1402,7 @@ impl RootHealRecovery {
         if !is_admin_heal_recovery(heal_type, source) || completed.heal_type != *heal_type {
             return Ok(false);
         }
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(false);
         }
@@ -1444,7 +1444,7 @@ impl RootHealRecovery {
     }
 
     pub(super) async fn completed(&self, task_id: &str) -> Result<Option<CompletedHealStatus>> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(None);
         }
@@ -1470,7 +1470,7 @@ impl RootHealRecovery {
     }
 
     pub(super) async fn completed_matches_path(&self, heal_path: &str) -> Result<bool> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(false);
         }
@@ -1503,7 +1503,7 @@ impl RootHealRecovery {
     }
 
     pub(super) async fn gc_terminal_receipts_once(&self, now: SystemTime) -> Result<RootTerminalGcReport> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(RootTerminalGcReport::default());
         }
@@ -1632,7 +1632,7 @@ impl RootHealRecovery {
     }
 
     pub(super) async fn inventory(&self) -> Result<RootHealInventory> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return Ok(RootHealInventory::default());
         }
@@ -1681,7 +1681,7 @@ impl RootHealRecovery {
     /// read. Status queries are best-effort: an unreadable inventory reports
     /// no issue rather than failing the query.
     pub(crate) async fn record_issue(&self, task_id: &str) -> Option<String> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(any(test, feature = "test-util", feature = "dst"))]
         if self.disabled_for_tests {
             return None;
         }

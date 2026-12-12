@@ -341,7 +341,7 @@ pub struct QuotaAdmission {
     quota_limit: u64,
 }
 
-/// The object identity and filter inputs observed by an hourly rule.
+/// The object identity and filter inputs observed by a queued expiration rule.
 /// Never serialized or logged. The worker compares these under the write lock.
 #[doc(hidden)]
 pub struct HourlyExpiryTarget {
@@ -1355,7 +1355,7 @@ pub struct ObjectOptions {
     /// transaction lock before logical deletion. Not persisted or sent over RPC.
     #[doc(hidden)]
     pub lifecycle_expiry_policy: Option<rustfs_lifecycle::ExpiryPolicySnapshot>,
-    /// Object and matching attributes observed when hourly expiry was scheduled.
+    /// Object and matching attributes observed when current-version expiry was scheduled.
     #[doc(hidden)]
     pub hourly_expiry_target: Option<Arc<HourlyExpiryTarget>>,
     #[doc(hidden)]
@@ -1506,6 +1506,16 @@ pub struct ObjectOptions {
     /// replication-authorized options builders may set this.
     pub preserve_ciphertext: bool,
     pub delete_marker: bool,
+    /// An authorized replication DELETE that names the delete marker to
+    /// create through the source-version headers and carries no `versionId`
+    /// query. Only a marker creation has this shape: a version purge
+    /// addresses the version in the query. A marker that is already present
+    /// is therefore kept, so a re-delivered creation stays a creation.
+    ///
+    /// A request that carries both the query and the delete-marker header is
+    /// not covered: that shape is also used to purge a marker version, so it
+    /// keeps removing a marker that is present.
+    pub replica_delete_marker_create: bool,
     pub synthetic_version_id: bool,
 
     pub transition: TransitionOptions,
@@ -1681,6 +1691,7 @@ impl std::fmt::Debug for ObjectOptions {
             .field("replication_legalhold_timestamp", &self.replication_legalhold_timestamp)
             .field("preserve_ciphertext", &self.preserve_ciphertext)
             .field("delete_marker", &self.delete_marker)
+            .field("replica_delete_marker_create", &self.replica_delete_marker_create)
             .field("synthetic_version_id", &self.synthetic_version_id)
             .field(
                 "transition",
@@ -2913,8 +2924,8 @@ impl ObjectInfo {
             replication_status_internal: self.replication_status_internal.clone(),
             version_purge_status_internal: self.version_purge_status_internal.clone(),
             replicate_decision_str: self.replication_decision.clone(),
-            targets: replication_statuses_map(self.replication_status_internal.clone().unwrap_or_default().as_str()),
-            purge_targets: version_purge_statuses_map(self.version_purge_status_internal.clone().unwrap_or_default().as_str()),
+            targets: replication_statuses_map(self.replication_status_internal.as_deref().unwrap_or_default()),
+            purge_targets: version_purge_statuses_map(self.version_purge_status_internal.as_deref().unwrap_or_default()),
             reset_statuses_map: self
                 .user_defined
                 .iter()

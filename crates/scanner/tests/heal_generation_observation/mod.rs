@@ -24,7 +24,7 @@ use rustfs_heal::{
 use rustfs_heal_contracts::{
     completion::subscribe_heal_completions,
     heal_channel::{HealScanMode, init_heal_channels},
-    outcome::HealExecutionOutcome,
+    outcome::{HealExecutionOutcome, HealObjectDisposition},
 };
 use rustfs_scanner::{
     ScannerObjectOptions, ScannerPutObjReader, SizeSummary, scanner_folder::ScannerItem, scanner_heal_observation_status,
@@ -36,9 +36,11 @@ use std::{
     time::Duration,
 };
 use time::OffsetDateTime;
+use tokio::io::AsyncReadExt as _;
 
 use super::storage_api::lifecycle::{
-    NamespaceLocking, ObjectIO, ObjectOperations, ShardIntegrityWriteMode, WriteCommitGuard, WriteCompletion,
+    NamespaceLocking, ObjectIO, ObjectOperations, ObjectToDelete, STORAGE_FORMAT_FILE, ShardIntegrityWriteMode, WriteCommitGuard,
+    WriteCompletion, is_err_object_not_found,
 };
 
 #[derive(Default)]
@@ -99,16 +101,34 @@ async fn put_protected(env: &TestECStoreEnv, bucket: &str, object: &str, fill: u
 #[test]
 #[serial_test::serial]
 fn overwritten_unversioned_generation_is_only_a_data_dir_observation() {
+    run_generation_observation_in_child("overwritten_unversioned_generation_is_only_a_data_dir_observation", false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial]
+fn stale_scan_and_deep_heal_preserve_the_replacement_after_logged_batch_delete() {
+    run_generation_observation_in_child("stale_scan_and_deep_heal_preserve_the_replacement_after_logged_batch_delete", true);
+}
+
+fn run_generation_observation_in_child(test_name: &str, batch_delete: bool) {
     const CHILD_ENV: &str = "RUSTFS_TEST_SCANNER_HEAL_GENERATION_CHILD";
     const CHILD_STARTED: &str = "scanner-heal-generation-child-started";
     if std::env::var_os(CHILD_ENV).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test executable"));
+        command
             .arg("--exact")
-            .arg("heal_generation_observation::overwritten_unversioned_generation_is_only_a_data_dir_observation")
+            .arg(format!("heal_generation_observation::{test_name}"))
             .arg("--nocapture")
-            .env(CHILD_ENV, "1")
-            .output()
-            .expect("run scanner-heal test in an isolated process");
+            .env(CHILD_ENV, "1");
+        if batch_delete {
+            command.envs([
+                ("RUSTFS_DELETE_LOG_ENABLE", "true"),
+                ("RUSTFS_DELETE_LOG_SEGMENT_MIB", "1"),
+                ("RUSTFS_DURABILITY_MODE", "strict"),
+            ]);
+        }
+        let output = command.output().expect("run scanner-heal test in an isolated process");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && stdout.contains(CHILD_STARTED),
@@ -123,14 +143,15 @@ fn overwritten_unversioned_generation_is_only_a_data_dir_observation() {
         .enable_all()
         .build()
         .expect("scanner-heal test runtime")
-        .block_on(run_overwritten_unversioned_generation_observation());
+        .block_on(run_unversioned_generation_observation(batch_delete));
 }
 
-async fn run_overwritten_unversioned_generation_observation() {
+async fn run_unversioned_generation_observation(batch_delete: bool) {
     let root = tempfile::tempdir().expect("local erasure-set fixture");
     let env = TestECStoreEnv::builder().base_dir(root.path()).build().await;
     let bucket = "scanner-generation";
     let object = "overwritten-object";
+    let deleted_object = "deleted-only";
     env.make_bucket(bucket, false).await;
 
     // The old timestamp exercises the scanner's real Deep selection without
@@ -145,6 +166,41 @@ async fn run_overwritten_unversioned_generation_observation() {
     assert!(discovered.version_id.is_none_or(|id| id.is_nil()), "fixture must be unversioned");
     let generation_a = discovered.data_dir.filter(|id| !id.is_nil()).expect("generation A");
 
+    if batch_delete {
+        put_protected(&env, bucket, deleted_object, 0x43, now - time::Duration::minutes(4)).await;
+        let targets = [object, deleted_object]
+            .into_iter()
+            .map(|name| ObjectToDelete {
+                object_name: name.to_owned(),
+                ..Default::default()
+            })
+            .collect();
+        let (_, errors) = env
+            .ecstore
+            .delete_objects(bucket, targets, ScannerObjectOptions::default())
+            .await;
+        assert!(matches!(errors.as_slice(), [None, None]), "both batch targets must commit: {errors:?}");
+        #[cfg(target_os = "linux")]
+        for disk in &env.disk_paths {
+            let committed =
+                super::storage_api::delete_log_committed_paths_for_test(disk).expect("decode durable delete-log records");
+            for name in [object, deleted_object] {
+                assert!(
+                    committed.contains(&std::path::Path::new(bucket).join(name)),
+                    "the eligible batch target {name} must write a COMMIT record on {disk:?}"
+                );
+            }
+        }
+        for name in [object, deleted_object] {
+            let missing = env
+                .ecstore
+                .get_object_info(bucket, name, &ScannerObjectOptions::default())
+                .await
+                .expect_err("the committed batch target must be absent");
+            assert!(is_err_object_not_found(&missing), "expected a missing key, got {missing:?}");
+        }
+    }
+
     put_protected(&env, bucket, object, 0x42, now - time::Duration::minutes(3)).await;
     let current = env
         .ecstore
@@ -153,7 +209,14 @@ async fn run_overwritten_unversioned_generation_observation() {
         .expect("read generation B from storage");
     assert!(current.version_id.is_none_or(|id| id.is_nil()), "replacement must remain unversioned");
     let generation_b = current.data_dir.filter(|id| !id.is_nil()).expect("generation B");
-    assert_ne!(generation_a, generation_b, "the overwrite must change data_dir");
+    assert_ne!(generation_a, generation_b, "the replacement must change data_dir");
+
+    let missing_replica = batch_delete.then(|| env.disk_paths[0].join(bucket).join(object).join(STORAGE_FORMAT_FILE));
+    if let Some(path) = &missing_replica {
+        tokio::fs::remove_file(path)
+            .await
+            .expect("remove one replacement metadata replica to require a real repair");
+    }
 
     let manager = Arc::new(HealManager::new(
         Arc::new(ECStoreHealStorage::new(env.ecstore.clone())),
@@ -209,6 +272,28 @@ async fn run_overwritten_unversioned_generation_observation() {
     assert_eq!((&*receipt.identity.bucket, &*receipt.identity.object), (bucket, object));
     assert_eq!(receipt.quorum_selected_data_dir, Some(generation_b), "storage selected generation B");
     assert!(receipt.deep_check_observed, "the protected Deep check path must be observed");
+    if let Some(path) = &missing_replica {
+        assert_eq!(receipt.disposition, HealObjectDisposition::Repaired, "Heal must repair generation B");
+        assert!(path.is_file(), "the missing generation B replica must be restored");
+        let mut reader = env
+            .ecstore
+            .get_object_reader(bucket, object, None, Default::default(), &ScannerObjectOptions::default())
+            .await
+            .expect("read the repaired replacement body");
+        let mut body = Vec::new();
+        reader
+            .stream
+            .read_to_end(&mut body)
+            .await
+            .expect("read the replacement bytes");
+        assert_eq!(body, vec![0x42; 256 * 1024 + 137], "the repaired replacement must remain intact");
+        let missing = env
+            .ecstore
+            .get_object_info(bucket, deleted_object, &ScannerObjectOptions::default())
+            .await
+            .expect_err("the other batch target must stay deleted after Heal");
+        assert!(is_err_object_not_found(&missing), "expected a missing key, got {missing:?}");
+    }
 
     let status = tokio::time::timeout(Duration::from_secs(30), async {
         loop {

@@ -71,6 +71,7 @@ pub(crate) mod s3_extension;
 pub mod scanner;
 pub mod service_account;
 pub mod site_replication;
+pub mod storage_units;
 pub mod sts;
 pub mod system;
 pub mod table_catalog;
@@ -198,6 +199,8 @@ mod tests {
         let _set_config_handler = config_admin::SetConfigHandler {};
         let _list_audit_targets = audit::ListAuditTargets {};
         let _get_module_switches = module_switch::GetModuleSwitchesHandler {};
+        let _get_storage_units = storage_units::GetStorageUnitsHandler {};
+        let _update_storage_units = storage_units::UpdateStorageUnitsHandler {};
         let _get_version_check = version_check::GetVersionCheckHandler {};
         let _get_cluster_snapshot = cluster_snapshot::GetClusterSnapshotHandler {};
         let _get_extension_catalog = extensions::GetExtensionCatalogHandler {};

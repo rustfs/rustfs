@@ -1583,6 +1583,10 @@ fn test_scan_cycle_partial_reason_maps_budget_reason() {
         scan_cycle_partial_reason(Some(ScannerCycleBudgetReason::Directories)),
         ScanCyclePartialReason::Directories
     );
+    assert_eq!(
+        scan_cycle_partial_reason(Some(ScannerCycleBudgetReason::Entries)),
+        ScanCyclePartialReason::Directories
+    );
     assert_eq!(scan_cycle_partial_reason(None), ScanCyclePartialReason::Unknown);
 }
 
@@ -1595,6 +1599,10 @@ fn test_scan_cycle_partial_source_maps_budget_reason() {
     );
     assert_eq!(
         scan_cycle_partial_source(Some(ScannerCycleBudgetReason::Directories)),
+        Some(ScannerWorkSource::Usage)
+    );
+    assert_eq!(
+        scan_cycle_partial_source(Some(ScannerCycleBudgetReason::Entries)),
         Some(ScannerWorkSource::Usage)
     );
     assert_eq!(scan_cycle_partial_source(None), None);

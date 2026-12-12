@@ -343,6 +343,11 @@ mod dir_fsync_failures {
     }
 }
 
+#[cfg(all(test, unix))]
+pub(in crate::disk) fn fail_next_dir_fsync_for_test(path: &Path, kind: io::ErrorKind) {
+    dir_fsync_failures::set(path, kind);
+}
+
 /// Inject one error at the real directory-fsync boundary for a local path.
 #[cfg(all(feature = "test-util", unix))]
 pub fn set_local_dir_fsync_failure(disk: &crate::disk::Disk, volume: &str, path: &str, kind: io::ErrorKind) -> Result<()> {
@@ -373,6 +378,8 @@ pub(crate) mod prepared_publication_test_hooks {
         MetadataReadAfterRead,
         #[cfg(test)]
         Rollback,
+        #[cfg(test)]
+        NativeCreateOpen,
         #[cfg(test)]
         DirFsync,
         #[cfg(test)]
@@ -2971,6 +2978,8 @@ pub(crate) struct DiskBlockingQueue {
     fsync_worker_policy: FsyncWorkerPolicy,
     #[cfg(test)]
     before_idle_spin: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    after_response_sent: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3046,6 +3055,8 @@ impl DiskBlockingQueue {
             fsync_worker_policy,
             #[cfg(test)]
             before_idle_spin: Mutex::new(None),
+            #[cfg(test)]
+            after_response_sent: Mutex::new(None),
         })
     }
 
@@ -3264,6 +3275,8 @@ impl DiskBlockingQueue {
         let (tx, rx) = oneshot::channel();
         let dispatch = StageTimer::new(true, stages.0);
         let resource_unit = super::io_admission::current_resource_unit();
+        #[cfg(test)]
+        let after_response_sent = self.after_response_sent.lock().take();
         self.enqueue_on_lane(
             lane,
             Box::new(move || {
@@ -3272,7 +3285,13 @@ impl DiskBlockingQueue {
                 drop(dispatch);
                 let _execution = StageTimer::new(true, stages.1);
                 let result = operation(&|| tx.is_closed());
+                // Native work has ended before its waiter observes completion.
+                drop(_resource_unit);
                 let _ = tx.send(result);
+                #[cfg(test)]
+                if let Some(after_response_sent) = after_response_sent {
+                    after_response_sent();
+                }
             }),
         );
         rx.await.map_err(|err| io::Error::other(format!("{label}: {err}")))?
@@ -3543,13 +3562,18 @@ fn disk_namespace_mutation_lock_by_key(key: &[u8]) -> Arc<NamespaceMutationLock>
     DISK_NAMESPACE_MUTATION_LOCKS.get_or_create_by_key(key, || AsyncMutex::new(()))
 }
 
-static DISK_METADATA_MUTATION_LOCKS: LazyLock<ShardedPathLockRegistry<NamespaceMutationLock>> =
+static DISK_METADATA_MUTATION_LOCKS: LazyLock<ShardedPathLockRegistry<MetadataMutationLock>> =
     LazyLock::new(ShardedPathLockRegistry::new);
+
+struct MetadataMutationLock {
+    gate: Arc<NamespaceMutationLock>,
+    pending_deletes: Mutex<Vec<Arc<dyn LoggedDeleteHandover>>>,
+}
 
 /// Distinct handle for the per-object metadata mutation lock domain so callers
 /// cannot accidentally swap metadata and namespace lock handles across stages.
 #[derive(Clone)]
-pub(crate) struct MetadataMutationLockHandle(Arc<NamespaceMutationLock>);
+pub(crate) struct MetadataMutationLockHandle(Arc<MetadataMutationLock>);
 
 #[cfg(all(test, unix))]
 impl MetadataMutationLockHandle {
@@ -3570,7 +3594,10 @@ impl NamespaceMutationLockHandle {
 }
 
 pub(crate) fn lookup_metadata_mutation_lock(object: &Path) -> MetadataMutationLockHandle {
-    MetadataMutationLockHandle(DISK_METADATA_MUTATION_LOCKS.get_or_create(object, || AsyncMutex::new(())))
+    MetadataMutationLockHandle(DISK_METADATA_MUTATION_LOCKS.get_or_create(object, || MetadataMutationLock {
+        gate: Arc::new(AsyncMutex::new(())),
+        pending_deletes: Mutex::new(Vec::new()),
+    }))
 }
 
 pub(in crate::disk) fn lookup_namespace_mutation_lock(path: &Path) -> NamespaceMutationLockHandle {
@@ -3582,13 +3609,38 @@ pub(in crate::disk) fn lookup_namespace_mutation_lock(path: &Path) -> NamespaceM
 /// may retain it after cancellation of the async caller.
 pub(crate) struct MetadataMutationLease {
     _guard: OwnedMutexGuard<()>,
+    // Keep this entry in the weak registry while the gate is held.
+    _lock: MetadataMutationLockHandle,
     _owner: Option<Arc<dyn Send + Sync>>,
+}
+
+impl MetadataMutationLease {
+    pub(in crate::disk) fn validate_delete_observation(&self, transaction: uuid::Uuid, committed: bool) -> io::Result<()> {
+        for delete in logged_deletes(&self._lock, None) {
+            delete.validate_observation(committed && delete.transaction() == transaction)?;
+        }
+        Ok(())
+    }
+}
+
+/// Hold the metadata gate for a read-only recovery snapshot. The reader must
+/// validate logged evidence before treating the snapshot as durable.
+pub(in crate::disk) async fn acquire_metadata_observation_lease(object: &Path) -> Arc<MetadataMutationLease> {
+    lock_metadata(&lookup_metadata_mutation_lock(object), None).await
+}
+
+async fn lock_metadata(lock: &MetadataMutationLockHandle, owner: Option<Arc<dyn Send + Sync>>) -> Arc<MetadataMutationLease> {
+    Arc::new(MetadataMutationLease {
+        _guard: Arc::clone(&lock.0.gate).lock_owned().await,
+        _lock: lock.clone(),
+        _owner: owner,
+    })
 }
 
 pub(crate) async fn acquire_metadata_mutation_lease(
     object: &Path,
     owner: Option<Arc<dyn Send + Sync>>,
-) -> Arc<MetadataMutationLease> {
+) -> io::Result<Arc<MetadataMutationLease>> {
     let lock = lookup_metadata_mutation_lock(object);
     acquire_metadata_mutation_lease_with_lock(&lock, owner).await
 }
@@ -3596,11 +3648,91 @@ pub(crate) async fn acquire_metadata_mutation_lease(
 pub(crate) async fn acquire_metadata_mutation_lease_with_lock(
     lock: &MetadataMutationLockHandle,
     owner: Option<Arc<dyn Send + Sync>>,
-) -> Arc<MetadataMutationLease> {
-    Arc::new(MetadataMutationLease {
-        _guard: lock.0.clone().lock_owned().await,
-        _owner: owner,
-    })
+) -> io::Result<Arc<MetadataMutationLease>> {
+    acquire_metadata_mutation_lease_allowing(lock, owner, None).await
+}
+
+/// Like `acquire_metadata_mutation_lease_with_lock`, but the logged delete
+/// `allowed` (the caller's own) keeps depending on the delete log. Any other
+/// logged delete of the object is handed over before the lease is returned.
+/// A failed handover leaves its tag in place and prevents this mutation.
+pub(crate) async fn acquire_metadata_mutation_lease_allowing(
+    lock: &MetadataMutationLockHandle,
+    owner: Option<Arc<dyn Send + Sync>>,
+    allowed: Option<uuid::Uuid>,
+) -> io::Result<Arc<MetadataMutationLease>> {
+    let lease = lock_metadata(lock, owner).await;
+    let pending = logged_deletes(lock, allowed);
+    let Some(first) = pending.first() else {
+        return Ok(lease);
+    };
+    let queue = disk_blocking_queue_for_path(first.path());
+    let handover_lease = Arc::clone(&lease);
+    let lock = lock.clone();
+    // Keep the metadata lock and its parent owner in the queued job even if
+    // the async waiter disappears. A tag is removed only after its handover.
+    queue
+        .run_fsync_cancellable(move |_| {
+            let _lease = handover_lease;
+            for delete in pending {
+                let transaction = delete.transaction();
+                delete
+                    .handover()
+                    .inspect_err(|error| log_failed_delete_handover(transaction, error))?;
+                unregister_logged_delete(&lock, transaction);
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(lease)
+}
+
+const EVENT_DELETE_LOG_HANDOVER: &str = "delete_log_handover";
+const LOG_COMPONENT_ECSTORE: &str = "ecstore";
+const LOG_SUBSYSTEM_DISK_OS: &str = "disk_os";
+
+fn log_failed_delete_handover(transaction: uuid::Uuid, error: &io::Error) {
+    tracing::error!(
+        event = EVENT_DELETE_LOG_HANDOVER,
+        component = LOG_COMPONENT_ECSTORE,
+        subsystem = LOG_SUBSYSTEM_DISK_OS,
+        result = "failed",
+        %transaction,
+        error_kind = ?error.kind(),
+        raw_os_error = ?error.raw_os_error(),
+        "Delete log handover failed"
+    );
+}
+
+/// A delete whose durability still depends on its disk's delete log.
+pub(crate) trait LoggedDeleteHandover: Send + Sync {
+    fn path(&self) -> &Path;
+    fn transaction(&self) -> uuid::Uuid;
+    /// Verify that the state visible under the metadata gate is WAL-backed.
+    fn validate_observation(&self, observed_commit: bool) -> io::Result<()>;
+    /// Make its state durable without the log (blocking).
+    fn handover(&self) -> io::Result<()>;
+}
+
+pub(crate) fn register_logged_delete(lock: &MetadataMutationLockHandle, pending: Arc<dyn LoggedDeleteHandover>) {
+    lock.0.pending_deletes.lock().push(pending);
+}
+
+pub(crate) fn unregister_logged_delete(lock: &MetadataMutationLockHandle, transaction: uuid::Uuid) {
+    lock.0
+        .pending_deletes
+        .lock()
+        .retain(|pending| pending.transaction() != transaction);
+}
+
+fn logged_deletes(lock: &MetadataMutationLockHandle, allowed: Option<uuid::Uuid>) -> Vec<Arc<dyn LoggedDeleteHandover>> {
+    lock.0
+        .pending_deletes
+        .lock()
+        .iter()
+        .filter(|pending| Some(pending.transaction()) != allowed)
+        .cloned()
+        .collect()
 }
 
 /// Keeps a namespace transaction serialized even when its async waiter is
@@ -3608,7 +3740,7 @@ pub(crate) async fn acquire_metadata_mutation_lease_with_lock(
 pub(crate) struct NamespaceMutationLease {
     // Marks the leased paths as changing for directory listings until the
     // lease, and with it the last blocking call that holds it, is gone.
-    _dir_ticket: super::dir_listing_cache::DirMutationTicket,
+    _dir_ticket: Option<super::dir_listing_cache::DirMutationTicket>,
     _namespace_guard: OwnedMutexGuard<()>,
     _staging_guard: Option<OwnedMutexGuard<()>>,
     _volume_guard: Option<OwnedRwLockReadGuard<()>>,
@@ -3655,9 +3787,27 @@ pub(in crate::disk) async fn acquire_namespace_mutation_lease_with_lock_and_queu
     blocking_queue: Arc<DiskBlockingQueue>,
     namespace_owner: Option<Arc<dyn Send + Sync>>,
 ) -> Arc<NamespaceMutationLease> {
+    acquire_namespace_lease(lock, blocking_queue, namespace_owner, true).await
+}
+
+/// Serialize an inspection with namespace writers without invalidating listings.
+pub(in crate::disk) async fn acquire_namespace_observation_lease(
+    path: &Path,
+    owner: Option<Arc<dyn Send + Sync>>,
+) -> Arc<NamespaceMutationLease> {
+    let lock = lookup_namespace_mutation_lock(path);
+    acquire_namespace_lease(&lock, disk_blocking_queue_for_path(path), owner, false).await
+}
+
+async fn acquire_namespace_lease(
+    lock: &NamespaceMutationLockHandle,
+    blocking_queue: Arc<DiskBlockingQueue>,
+    namespace_owner: Option<Arc<dyn Send + Sync>>,
+    mutating: bool,
+) -> Arc<NamespaceMutationLease> {
     let namespace_guard = lock.0.clone().lock_owned().await;
     Arc::new(NamespaceMutationLease {
-        _dir_ticket: super::dir_listing_cache::DirMutationTicket::begin([lock.1.as_path()]),
+        _dir_ticket: mutating.then(|| super::dir_listing_cache::DirMutationTicket::begin([lock.1.as_path()])),
         _namespace_guard: namespace_guard,
         _staging_guard: None,
         _volume_guard: None,
@@ -3729,9 +3879,9 @@ pub(crate) async fn acquire_rename_data_mutation_lease_with_owner(
     let volume_guard = disk_volume_mutation_lock(root, volume).read_owned().await;
     let blocking_queue = disk_blocking_queue_for_root(root);
     Arc::new(NamespaceMutationLease {
-        _dir_ticket: super::dir_listing_cache::DirMutationTicket::begin(
+        _dir_ticket: Some(super::dir_listing_cache::DirMutationTicket::begin(
             std::iter::once(destination_object).chain(staging_prefix),
-        ),
+        )),
         _namespace_guard: namespace_guard,
         _staging_guard: staging_guard,
         _volume_guard: Some(volume_guard),
@@ -5178,6 +5328,7 @@ pub(crate) mod multipart_source_syscall_failures {
         arm(&FAILURES, stage, path, error, false)
     }
     /// Fails the first `stage` on any direct child of `dir`.
+    #[cfg(target_os = "linux")]
     pub(crate) fn fail_once_below(stage: Stage, dir: &Path, kind: io::ErrorKind) -> FailureGuard {
         let error = io::Error::new(kind, "injected native physical syscall failure");
         arm(&FAILURES_BELOW, stage, dir, error, true)
@@ -6782,6 +6933,14 @@ impl PublicationRoot {
             rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
             rustix::fs::Mode::empty(),
         )
+    }
+
+    /// Opens a directory below the root as an `O_PATH` handle for `*at`
+    /// lookups relative to it, refusing symlinks on the way like every other
+    /// open here.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_path_directory(&self, path: &Path) -> io::Result<std::fs::File> {
+        self.open_relative(path, rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY, rustix::fs::Mode::empty())
     }
 
     #[cfg(target_os = "linux")]
@@ -9988,6 +10147,147 @@ mod tests {
     use std::time::Duration;
     use tempfile::tempdir;
     use tracing_subscriber::fmt::MakeWriter;
+
+    #[tokio::test]
+    async fn cancelled_metadata_handover_keeps_lease_until_all_records_are_durable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Handover {
+            path: PathBuf,
+            transaction: uuid::Uuid,
+            gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+            completed: AtomicUsize,
+        }
+
+        impl LoggedDeleteHandover for Handover {
+            fn path(&self) -> &Path {
+                &self.path
+            }
+
+            fn transaction(&self) -> uuid::Uuid {
+                self.transaction
+            }
+
+            fn validate_observation(&self, _: bool) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn handover(&self) -> io::Result<()> {
+                if let Some((entered, release)) = self.gate.lock().expect("handover gate").take() {
+                    let _ = entered.send(());
+                    let _ = release.blocking_recv();
+                }
+                self.completed.fetch_add(1, Ordering::Release);
+                Ok(())
+            }
+        }
+
+        let root = tempdir().expect("drive");
+        let queue = register_disk_blocking_queue(root.path(), root.path());
+        let path = root.path().join("bucket/key");
+        let lock = lookup_metadata_mutation_lock(&path);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let first = Arc::new(Handover {
+            path: path.clone(),
+            transaction: uuid::Uuid::new_v4(),
+            gate: Mutex::new(Some((entered_tx, release_rx))),
+            completed: AtomicUsize::new(0),
+        });
+        register_logged_delete(&lock, first.clone());
+        drop(
+            acquire_metadata_mutation_lease_allowing(&lock, None, Some(first.transaction))
+                .await
+                .expect("the delete can acquire its own lease"),
+        );
+        assert_eq!(first.completed.load(Ordering::Acquire), 0, "the delete can continue its own transaction");
+        let second = Arc::new(Handover {
+            path,
+            transaction: uuid::Uuid::new_v4(),
+            gate: Mutex::new(None),
+            completed: AtomicUsize::new(0),
+        });
+        register_logged_delete(&lock, second.clone());
+
+        let owner = Arc::new(());
+        let weak_owner = Arc::downgrade(&owner);
+        let waiting_lock = lock.clone();
+        let waiting = tokio::spawn(async move { acquire_metadata_mutation_lease_with_lock(&waiting_lock, Some(owner)).await });
+        tokio::time::timeout(Duration::from_secs(10), entered_rx)
+            .await
+            .expect("the blocking handover started")
+            .expect("receive handover entry");
+        waiting.abort();
+        assert!(matches!(waiting.await, Err(err) if err.is_cancelled()));
+        assert!(
+            Arc::clone(&lock.0.gate).try_lock_owned().is_err(),
+            "another mutation cannot overtake a detached handover"
+        );
+        assert!(weak_owner.upgrade().is_some(), "the worker retains the caller's parent owner");
+        assert_eq!(logged_deletes(&lock, None).len(), 2, "pending records survive cancellation");
+        release_tx.send(()).expect("release handover");
+        let next = tokio::time::timeout(Duration::from_secs(10), acquire_metadata_mutation_lease_with_lock(&lock, None))
+            .await
+            .expect("the next mutation can acquire the lease after both handovers")
+            .expect("both handovers succeeded");
+        assert_eq!(first.completed.load(Ordering::Acquire), 1);
+        assert_eq!(second.completed.load(Ordering::Acquire), 1);
+        assert!(logged_deletes(&lock, None).is_empty());
+        drop(lock);
+        let same_key = lookup_metadata_mutation_lock(&root.path().join("bucket/key"));
+        assert!(
+            Arc::clone(&same_key.0.gate).try_lock_owned().is_err(),
+            "an active lease keeps the same entry in the weak registry"
+        );
+        drop((next, queue));
+    }
+
+    #[tokio::test]
+    async fn failed_metadata_handover_retains_tag_and_blocks_later_mutations() {
+        struct FailingHandover {
+            path: PathBuf,
+            transaction: uuid::Uuid,
+        }
+
+        impl LoggedDeleteHandover for FailingHandover {
+            fn path(&self) -> &Path {
+                &self.path
+            }
+
+            fn transaction(&self) -> uuid::Uuid {
+                self.transaction
+            }
+
+            fn validate_observation(&self, _: bool) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn handover(&self) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            }
+        }
+
+        let root = tempdir().expect("drive");
+        let path = root.path().join("bucket/key");
+        let lock = lookup_metadata_mutation_lock(&path);
+        let transaction = uuid::Uuid::new_v4();
+        register_logged_delete(
+            &lock,
+            Arc::new(FailingHandover {
+                path: path.clone(),
+                transaction,
+            }),
+        );
+
+        for _ in 0..2 {
+            let result = acquire_metadata_mutation_lease(&path, None).await;
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::StorageFull));
+            assert_eq!(logged_deletes(&lock, None).len(), 1, "handover tag must survive failure");
+        }
+
+        let other = root.path().join("bucket/other");
+        assert!(acquire_metadata_mutation_lease(&other, None).await.is_ok());
+    }
 
     #[tokio::test]
     async fn rename_staging_leases_are_ordered_and_deduplicated() {
@@ -14691,6 +14991,75 @@ mod tests {
                     .expect("idle worker retires without stranded jobs");
                 }
                 assert_eq!(completed.load(Ordering::Relaxed), 8 * 8 * 64);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resource_disk_queue_releases_unit_before_publishing_completion() {
+        use crate::disk::io_admission::with_background_resource_unit;
+        use rustfs_concurrency::adaptive::AdaptiveAdmission;
+        use std::num::NonZeroU16;
+
+        for lane in [
+            DiskBlockingLane::Foreground,
+            DiskBlockingLane::Isolated,
+            DiskBlockingLane::Fsync,
+            DiskBlockingLane::MetadataRead,
+        ] {
+            for fail in [false, true] {
+                let queue = DiskBlockingQueue::new();
+                let gate = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
+                let (paused_tx, paused_rx) = oneshot::channel();
+                let (release_tx, release_rx) = oneshot::channel::<()>();
+                let (finished_tx, finished_rx) = oneshot::channel();
+                *queue.after_response_sent.lock() = Some(Box::new(move || {
+                    let _ = paused_tx.send(());
+                    let _ = release_rx.blocking_recv();
+                    let _ = finished_tx.send(());
+                }));
+                let result = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    with_background_resource_unit(
+                        gate.acquire().await,
+                        queue.run_on_lane(
+                            lane,
+                            "completion ordering test failed",
+                            DiskBlockingQueue::test_stages_for_lane(lane),
+                            move |_| {
+                                if fail {
+                                    Err(io::Error::other("expected native operation failure"))
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                        ),
+                    ),
+                )
+                .await;
+                let paused = tokio::time::timeout(Duration::from_secs(5), paused_rx).await;
+                let retained_at_completion = gate.snapshot().active;
+                // Always release the blocking worker before asserting, including in the negative control.
+                drop(release_tx);
+                let finished = tokio::time::timeout(Duration::from_secs(5), finished_rx).await;
+
+                paused
+                    .expect("worker reached completion pause")
+                    .expect("worker reported completion pause");
+                finished
+                    .expect("worker cleanup completed")
+                    .expect("worker reported cleanup completion");
+                let result = result.expect("the response must arrive before worker cleanup");
+                if fail {
+                    assert_eq!(result.expect_err("native failure must reach its caller").kind(), io::ErrorKind::Other);
+                } else {
+                    result.expect("native success must reach its caller");
+                }
+                assert_eq!(
+                    retained_at_completion, 0,
+                    "completed native work must return its unit before notifying its waiter"
+                );
+                assert_eq!(gate.snapshot().active, 0, "the worker must not retain its producer after cleanup");
             }
         }
     }

@@ -25,10 +25,10 @@
 mod request_validation;
 
 #[cfg(test)]
-use crate::auth::AuthType;
+use crate::auth::{AuthType, VerifiedPresignedRequest, VerifiedSigV4Request};
 use crate::auth::{
-    RUSTFS_MAX_CONTENT_LENGTH_QUERY, RUSTFS_MAX_TOTAL_OBJECT_SIZE_QUERY, VerifiedPresignedRequest, VerifiedSigV4Request,
-    check_key_valid_with_context, parse_presigned_multipart_max_total_object_size, parse_presigned_put_max_content_length,
+    RUSTFS_MAX_CONTENT_LENGTH_QUERY, RUSTFS_MAX_TOTAL_OBJECT_SIZE_QUERY, check_key_valid_with_context,
+    parse_presigned_multipart_max_total_object_size, parse_presigned_put_max_content_length,
 };
 use crate::license::license_check;
 use crate::storage::req_info::ReqInfo;
@@ -40,7 +40,8 @@ use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use std::sync::Arc;
 
 /// What an edge's signature verification established about a request, as the access phase
-/// records it for the readers of [`VerifiedSigV4Request`] and [`VerifiedPresignedRequest`].
+/// records it for the readers of [`crate::auth::VerifiedSigV4Request`] and
+/// [`crate::auth::VerifiedPresignedRequest`].
 ///
 /// Each edge derives it from its own verdict; the legacy edge from the signature form s3s verified.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,6 +83,15 @@ impl AccessMarkers {
         }
     }
 
+    pub(crate) fn staging(self) -> Option<MultipartStagingOperation> {
+        self.staging
+    }
+
+    pub(crate) fn signature(self) -> VerifiedSignature {
+        self.signature
+    }
+
+    #[cfg(test)]
     pub(crate) fn install(self, extensions: &mut http::Extensions) {
         if let Some(staging) = self.staging {
             extensions.insert(staging);
@@ -121,7 +131,7 @@ pub(crate) async fn resolve_req_info(
         None => (None, false),
     };
     let region = match app_context.as_deref() {
-        Some(context) => context.region().get(),
+        Some(context) => context.region_ref().get(),
         None => runtime_sources::current_region(),
     };
     Ok(ReqInfo {

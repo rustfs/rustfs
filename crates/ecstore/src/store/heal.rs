@@ -641,8 +641,11 @@ impl ECStore {
             if object.is_some() && summary.pending > 0 {
                 return Err(StorageError::ErasureReadQuorum);
             }
-            if let Some(object) = &object && !opts.dry_run && summary.blocked > 0 {
-                return Err(summary.generation_conflict_error(&bucket, object).unwrap_or(StorageError::SlowDown));
+            if let Some(object) = &object
+                && !opts.dry_run
+                && summary.blocked > 0
+            {
+                return Err(summary.unresolved_heal_error(&bucket, object).unwrap_or(StorageError::SlowDown));
             }
             let delete_recovery = rustfs_madmin::heal_commands::DeleteRecoveryStatus {
                 pending: summary.pending,
@@ -1650,7 +1653,7 @@ impl ECStore {
                     .pools
                     .get(pool_index)
                     .ok_or_else(|| invalid_heal_pool_index(pool_index, self.pools.len()))?;
-                let set = pool.disk_set.get(set_index).cloned().ok_or_else(|| {
+                let set = pool.disk_set.get(set_index).ok_or_else(|| {
                     StorageError::InvalidArgument(
                         "heal".to_string(),
                         "set".to_string(),
@@ -3593,6 +3596,22 @@ mod tests {
                 .await
                 .expect("readback")
         );
+        let two_targets = set.set_endpoints[..2].iter().map(ToString::to_string).collect::<Vec<_>>();
+        let null_version = Uuid::nil().to_string();
+        assert!(
+            store
+                .replacement_targets_have_version(bucket, object, &null_version, 0, 0, &two_targets)
+                .await
+                .expect("null version on both targets")
+        );
+        for (version, targets) in [("invalid-version", targets.as_slice()), ("", &["unknown-disk".to_string()])] {
+            assert!(
+                !store
+                    .replacement_targets_have_version(bucket, object, version, 0, 0, targets)
+                    .await
+                    .expect("reject malformed version or unknown target")
+            );
+        }
         let disk = set.disks.read().await[0].clone().expect("target disk");
         disk.delete(
             bucket,

@@ -24,7 +24,7 @@ REPOSITORY = "rustfs/rustfs"
 SCHEMA = 1
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
-VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:alpha|beta|rc)\.(0|[1-9][0-9]*))?\Z")
+VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:alpha|beta|rc|preview)\.(0|[1-9][0-9]*))?\Z")
 TARGETS = ("linux-x86_64-musl", "linux-aarch64-musl", "linux-x86_64-gnu", "linux-aarch64-gnu", "macos-aarch64", "windows-x86_64")
 LINUX = TARGETS[:4]
 DESKTOP = TARGETS[4:]
@@ -44,6 +44,7 @@ RECIPE_PATHS = (
     "scripts/release/deliver.py",
     "scripts/release/publish.py",
     "scripts/release/release_gate.py",
+    "scripts/release/verify_cert_verdict.py",
     "scripts/release/package_versions.sh",
     "scripts/release/package_service_scripts.sh",
     "scripts/release/build_deb.sh",

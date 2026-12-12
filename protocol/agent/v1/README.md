@@ -24,7 +24,7 @@ The regression suite:
    stale allowlist entries, and unapproved Schema-accepted Reject vectors.
 4. Enables `FormatChecker` so `format: date-time` is asserted.
 5. Checks the job-envelope Schema limits against the corresponding Rust runtime
-   constants in `rustfs/src/connect/diagnostics/job.rs`.
+   constants in `crates/connect/src/diagnostics/job.rs`.
 6. Verifies the nested and top-level SHA-256 fixture manifest chain.
 
 ## Runtime-only semantic checks

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Nested async futures overflow the default query depth on rustc 1.99.
+#![recursion_limit = "256"]
+
 /// Scope-based hotpath measurement for `#[async_trait]` methods, where
 /// `#[hotpath::measure]` would only time the boxed-future construction.
 /// The guard records wall time from this statement until the enclosing
@@ -114,6 +117,11 @@ pub mod fuzz_exports {
     }
 
     pub use crate::disk::DeleteOptions;
+
+    /// Exercise the delete log segment and record decoders.
+    pub fn fuzz_delete_log_record(data: &[u8]) {
+        crate::disk::local::fuzz_decode_delete_log(data);
+    }
     pub use crate::erasure::coding::{BitrotReader, BitrotWriter, ShardChunkRead, ShardSource, bitrot_verify};
     pub use crate::set_disk::multipart_object_checksum_record;
     pub use crate::store::list_objects::{

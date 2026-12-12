@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(test)]
+pub(crate) use rustfs_vector_lance::fault_test;
+pub(crate) use rustfs_vector_lance::{filter, lance, model};
+
 pub(crate) mod access_core;
 pub(crate) mod engine;
-#[cfg(test)]
-pub(crate) mod fault_test;
-pub(crate) mod filter;
-pub(crate) mod lance;
-pub(crate) mod model;
 pub(crate) mod pagination;
 pub(crate) mod protocol;
+#[cfg(test)]
+mod protocol_access_tests;
 pub(crate) mod service;

@@ -14,7 +14,7 @@
 
 //! GetObject read path: cold fill, resume, stream tuning.
 
-use super::get_response::{GetObjectBody, GetObjectFields, GetObjectOutputFacts};
+use super::get_response::{GetObjectBody, GetObjectFields, GetObjectOutputFacts, if_range_matches};
 use super::head::ResponseEtag;
 use super::veeam_sosapi;
 use crate::app::dto_values::timestamp;
@@ -687,11 +687,37 @@ const ENV_GET_DISK_READ_IDLE_TIMEOUT_SECS: &str = "RUSTFS_GET_DISK_READ_IDLE_TIM
 const DEFAULT_GET_DISK_READ_IDLE_TIMEOUT_SECS: u64 = 120;
 
 fn configured_get_disk_read_idle_timeout() -> Duration {
-    Duration::from_secs(rustfs_utils::get_env_u64(
-        ENV_GET_DISK_READ_IDLE_TIMEOUT_SECS,
-        DEFAULT_GET_DISK_READ_IDLE_TIMEOUT_SECS,
-    ))
-    .max(GET_DISK_READ_IDLE_TIMEOUT)
+    #[cfg(test)]
+    {
+        Duration::from_secs(rustfs_utils::get_env_u64(
+            ENV_GET_DISK_READ_IDLE_TIMEOUT_SECS,
+            DEFAULT_GET_DISK_READ_IDLE_TIMEOUT_SECS,
+        ))
+        .max(GET_DISK_READ_IDLE_TIMEOUT)
+    }
+    #[cfg(not(test))]
+    {
+        static CACHED: OnceLock<Duration> = OnceLock::new();
+        *CACHED.get_or_init(|| {
+            Duration::from_secs(rustfs_utils::get_env_u64(
+                ENV_GET_DISK_READ_IDLE_TIMEOUT_SECS,
+                DEFAULT_GET_DISK_READ_IDLE_TIMEOUT_SECS,
+            ))
+            .max(GET_DISK_READ_IDLE_TIMEOUT)
+        })
+    }
+}
+
+fn cached_get_object_disk_read_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        get_object_disk_read_timeout()
+    }
+    #[cfg(not(test))]
+    {
+        static CACHED: OnceLock<Duration> = OnceLock::new();
+        *CACHED.get_or_init(get_object_disk_read_timeout)
+    }
 }
 const GET_DISK_READ_MIN_WINDOW_BYTES: usize = 64 * 1024;
 
@@ -701,7 +727,7 @@ struct DiskReadLease<R> {
     pending: Option<PendingDiskRead>,
     closed: bool,
     expired: bool,
-    abandoned: tokio_util::sync::CancellationToken,
+    abandoned: Option<tokio_util::sync::CancellationToken>,
     last_progress: tokio::time::Instant,
     window_start: tokio::time::Instant,
     window_bytes: usize,
@@ -741,16 +767,286 @@ impl<R> DiskReadLease<R> {
     }
 }
 
-struct DiskReadPermitReader<R> {
+fn spawn_pending_disk_read_drain<R: AsyncRead + Send + 'static>(
+    mut reader: Pin<Box<R>>,
+    permit: Option<GetObjectDiskPermit>,
+    pending: PendingDiskRead,
+    abandoned: tokio_util::sync::CancellationToken,
+) {
+    pending.waker.wake();
+    let capacity = pending.capacity;
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        drop(reader);
+        drop(permit);
+        return;
+    };
+    handle.spawn(async move {
+        // A cancelled or expired response must not release disk admission while a
+        // submitted read is still running. Complete just that pending read,
+        // discard its result, and never start another read.
+        let mut scratch = vec![0_u8; capacity.min(64 * 1024)];
+        let mut buffer = ReadBuf::new(&mut scratch);
+        tokio::select! {
+            biased;
+            _ = abandoned.cancelled() => {},
+            _ = std::future::poll_fn(|cx| reader.as_mut().poll_read(cx, &mut buffer)) => {},
+        }
+        drop(reader);
+        drop(permit);
+    });
+}
+
+struct RetiredLeaseParts<R> {
+    reader: Option<Pin<Box<R>>>,
+    permit: Option<GetObjectDiskPermit>,
+    pending: Option<PendingDiskRead>,
+    abandoned: Option<tokio_util::sync::CancellationToken>,
+}
+
+fn take_retired_lease_parts<R>(state: &mut DiskReadLease<R>) -> RetiredLeaseParts<R> {
+    state.closed = true;
+    let reader = state.reader.take();
+    let permit = state.permit.take();
+    let pending = state.pending.take();
+    let abandoned = if reader.is_some() && pending.is_some() {
+        Some(
+            state
+                .abandoned
+                .get_or_insert_with(tokio_util::sync::CancellationToken::new)
+                .clone(),
+        )
+    } else {
+        None
+    };
+    RetiredLeaseParts {
+        reader,
+        permit,
+        pending,
+        abandoned,
+    }
+}
+
+fn finish_retired_lease_parts<R: AsyncRead + Send + 'static>(parts: RetiredLeaseParts<R>) {
+    let RetiredLeaseParts {
+        reader,
+        permit,
+        pending,
+        abandoned,
+    } = parts;
+    match (reader, pending, abandoned) {
+        (Some(reader), Some(pending), Some(abandoned)) => {
+            spawn_pending_disk_read_drain(reader, permit, pending, abandoned);
+        }
+        (reader, pending, _) => {
+            if let Some(pending) = pending {
+                pending.waker.wake();
+            }
+            drop(reader);
+            drop(permit);
+        }
+    }
+}
+
+trait DiskReadLeaseWatch: Send + Sync {
+    /// Checks the lease at `now`, returning `Some(next_deadline)` if it remains
+    /// active, or `None` once closed/expired (releasing resources immediately or
+    /// handing off an in-flight read to a drain task).
+    fn check_at(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant>;
+}
+
+impl<R: AsyncRead + Send + 'static> DiskReadLeaseWatch for Mutex<DiskReadLease<R>> {
+    fn check_at(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        let mut state = self.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closed {
+            return None;
+        }
+        state.check_deadline(now);
+        if state.expired {
+            let parts = take_retired_lease_parts(&mut state);
+            drop(state);
+            finish_retired_lease_parts(parts);
+            return None;
+        }
+        Some(now + state.next_check_delay(now).max(Duration::from_millis(1)))
+    }
+}
+
+static NEXT_DISK_WATCH_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Default)]
+struct DiskWatchTable {
+    deadlines: std::collections::HashMap<u64, tokio::time::Instant>,
+    schedule: std::collections::BTreeMap<(tokio::time::Instant, u64), std::sync::Weak<dyn DiskReadLeaseWatch>>,
+    armed_deadline: Option<tokio::time::Instant>,
+}
+
+impl DiskWatchTable {
+    fn insert(&mut self, deadline: tokio::time::Instant, lease: std::sync::Weak<dyn DiskReadLeaseWatch>) -> (u64, bool) {
+        let id = NEXT_DISK_WATCH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.deadlines.insert(id, deadline);
+        self.schedule.insert((deadline, id), lease);
+        let wake = self.armed_deadline.is_none_or(|armed| deadline < armed);
+        (id, wake)
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(deadline) = self.deadlines.remove(&id) {
+            self.schedule.remove(&(deadline, id));
+        }
+    }
+}
+
+struct DiskReadWatchdog {
+    table: parking_lot::Mutex<DiskWatchTable>,
+    notify: tokio::sync::Notify,
+    task_started: std::sync::atomic::AtomicBool,
+}
+
+impl Default for DiskReadWatchdog {
+    fn default() -> Self {
+        Self {
+            table: parking_lot::Mutex::new(DiskWatchTable::default()),
+            notify: tokio::sync::Notify::new(),
+            task_started: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+static DISK_READ_WATCHDOGS: std::sync::LazyLock<
+    parking_lot::RwLock<std::collections::HashMap<tokio::runtime::Id, Arc<DiskReadWatchdog>>>,
+> = std::sync::LazyLock::new(|| parking_lot::RwLock::new(std::collections::HashMap::new()));
+
+struct DiskRuntimeCleanup {
+    runtime_id: tokio::runtime::Id,
+    owner: Arc<DiskReadWatchdog>,
+}
+
+impl Drop for DiskRuntimeCleanup {
+    fn drop(&mut self) {
+        let mut map = DISK_READ_WATCHDOGS.write();
+        self.owner.task_started.store(false, std::sync::atomic::Ordering::Release);
+        if map.get(&self.runtime_id).is_some_and(|cur| Arc::ptr_eq(cur, &self.owner)) {
+            map.remove(&self.runtime_id);
+        }
+    }
+}
+
+fn disk_read_watchdog_for(handle: &tokio::runtime::Handle) -> Arc<DiskReadWatchdog> {
+    let id = handle.id();
+    {
+        let read = DISK_READ_WATCHDOGS.read();
+        if let Some(wd) = read.get(&id) {
+            return Arc::clone(wd);
+        }
+    }
+    let mut write = DISK_READ_WATCHDOGS.write();
+    Arc::clone(write.entry(id).or_insert_with(|| Arc::new(DiskReadWatchdog::default())))
+}
+
+type DueDiskWatchEntry = (u64, std::sync::Weak<dyn DiskReadLeaseWatch>, Arc<dyn DiskReadLeaseWatch>);
+
+async fn run_disk_read_watchdog(watchdog: Arc<DiskReadWatchdog>) {
+    loop {
+        let mut due: Vec<DueDiskWatchEntry> = Vec::new();
+        let next_deadline = {
+            let mut table = watchdog.table.lock();
+            let now = tokio::time::Instant::now();
+            while let Some((&(deadline, _), _)) = table.schedule.first_key_value() {
+                if deadline > now {
+                    break;
+                }
+                let Some(((_, id), weak)) = table.schedule.pop_first() else {
+                    break;
+                };
+                if let Some(strong) = weak.upgrade()
+                    && table.deadlines.contains_key(&id)
+                {
+                    due.push((id, weak, strong));
+                } else {
+                    table.deadlines.remove(&id);
+                }
+            }
+            if due.is_empty() {
+                let min_deadline = table.schedule.first_key_value().map(|(&(d, _), _)| d);
+                table.armed_deadline = min_deadline;
+                min_deadline
+            } else {
+                table.armed_deadline = None;
+                None
+            }
+        };
+
+        if !due.is_empty() {
+            let now = tokio::time::Instant::now();
+            let mut updates = Vec::with_capacity(due.len());
+            for (id, weak, lease) in due {
+                let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lease.check_at(now)))
+                    .ok()
+                    .flatten();
+                updates.push((id, weak, next));
+            }
+            let sleep_until = {
+                let mut table = watchdog.table.lock();
+                for (id, weak, next) in updates {
+                    if let std::collections::hash_map::Entry::Occupied(mut occ) = table.deadlines.entry(id) {
+                        if let Some(deadline) = next {
+                            *occ.get_mut() = deadline;
+                            table.schedule.insert((deadline, id), weak);
+                        } else {
+                            occ.remove();
+                        }
+                    }
+                }
+                let min_deadline = table.schedule.first_key_value().map(|(&(d, _), _)| d);
+                table.armed_deadline = min_deadline;
+                min_deadline
+            };
+            match sleep_until {
+                Some(deadline) => {
+                    tokio::select! {
+                        biased;
+                        _ = watchdog.notify.notified() => {},
+                        _ = tokio::time::sleep_until(deadline) => {},
+                    }
+                }
+                None => watchdog.notify.notified().await,
+            }
+            continue;
+        }
+
+        match next_deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    biased;
+                    _ = watchdog.notify.notified() => {},
+                    _ = tokio::time::sleep_until(deadline) => {},
+                }
+            }
+            None => watchdog.notify.notified().await,
+        }
+    }
+}
+
+struct DiskReadWatchSlot {
+    watchdog: Arc<DiskReadWatchdog>,
+    id: u64,
+}
+
+impl Drop for DiskReadWatchSlot {
+    fn drop(&mut self) {
+        self.watchdog.table.lock().remove(self.id);
+    }
+}
+
+struct DiskReadPermitReader<R: AsyncRead + Send + 'static> {
     lease: Arc<Mutex<DiskReadLease<R>>>,
-    changed: Arc<tokio::sync::Notify>,
+    watch_slot: Option<DiskReadWatchSlot>,
 }
 
 /// Out-of-band control over a [`DiskReadPermitReader`]'s lease, for the
 /// owner that decides a submitted read is stalled rather than merely unread.
 struct DiskReadLeaseControl<R> {
     lease: Arc<Mutex<DiskReadLease<R>>>,
-    changed: Arc<tokio::sync::Notify>,
 }
 
 impl<R> DiskReadLeaseControl<R> {
@@ -760,18 +1056,19 @@ impl<R> DiskReadLeaseControl<R> {
     /// read as stalled has already given up on its result, so the slot goes
     /// back to the pool and the read is dropped with the reader.
     fn abandon(&self) {
-        let waker = {
+        let (reader, permit, waker) = {
             let mut state = self.lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             state.closed = true;
-            state.abandoned.cancel();
-            state.reader.take();
-            state.permit.take();
-            state.pending.take().map(|read| read.waker)
+            if let Some(abandoned) = state.abandoned.as_ref() {
+                abandoned.cancel();
+            }
+            (state.reader.take(), state.permit.take(), state.pending.take().map(|read| read.waker))
         };
         if let Some(waker) = waker {
             waker.wake();
         }
-        self.changed.notify_one();
+        drop(reader);
+        drop(permit);
     }
 }
 
@@ -779,7 +1076,7 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
     fn new(inner: R, disk_permit: GetObjectDiskPermit) -> Self {
         // Leave the configured upstream stall/reopen window ahead of this
         // downstream lease, including the high-latency drive profile.
-        let idle_timeout = get_object_disk_read_timeout()
+        let idle_timeout = cached_get_object_disk_read_timeout()
             .saturating_mul(2)
             .max(configured_get_disk_read_idle_timeout());
         Self::with_idle_timeout(inner, disk_permit, idle_timeout)
@@ -788,84 +1085,66 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
     fn lease_control(&self) -> DiskReadLeaseControl<R> {
         DiskReadLeaseControl {
             lease: self.lease.clone(),
-            changed: self.changed.clone(),
         }
     }
 
     fn with_idle_timeout(inner: R, disk_permit: GetObjectDiskPermit, idle_timeout: Duration) -> Self {
         let now = tokio::time::Instant::now();
+        let progress_window = idle_timeout.saturating_mul(2);
+        let initial_delay = idle_timeout.min(progress_window).min(GET_DISK_READ_IDLE_TIMEOUT);
         let lease = Arc::new(Mutex::new(DiskReadLease {
             reader: Some(Box::pin(inner)),
             permit: Some(disk_permit),
             pending: None,
             closed: false,
             expired: false,
-            abandoned: tokio_util::sync::CancellationToken::new(),
+            abandoned: None,
             last_progress: now,
             window_start: now,
             window_bytes: 0,
             idle_timeout,
-            progress_window: idle_timeout.saturating_mul(2),
+            progress_window,
         }));
-        let changed = Arc::new(tokio::sync::Notify::new());
-        tokio::spawn(Self::watch(lease.clone(), changed.clone()));
-        Self { lease, changed }
-    }
-
-    async fn watch(lease: Arc<Mutex<DiskReadLease<R>>>, changed: Arc<tokio::sync::Notify>) {
-        let (reader, permit, pending, abandoned) = loop {
-            let next_check = {
-                let mut state = lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if !state.closed {
-                    state.check_deadline(tokio::time::Instant::now());
-                }
-                if state.closed || state.expired {
-                    state.closed = true;
-                    break (state.reader.take(), state.permit.take(), state.pending.take(), state.abandoned.clone());
-                }
-                state.next_check_delay(tokio::time::Instant::now())
-            };
-            tokio::select! {
-                _ = tokio::time::sleep(next_check) => {},
-                _ = changed.notified() => {},
+        let watch_slot = tokio::runtime::Handle::try_current().ok().map(|handle| {
+            let runtime_id = handle.id();
+            let watchdog = disk_read_watchdog_for(&handle);
+            let weak: std::sync::Weak<dyn DiskReadLeaseWatch> =
+                Arc::downgrade(&(Arc::clone(&lease) as Arc<dyn DiskReadLeaseWatch>));
+            let (id, wake) = watchdog.table.lock().insert(now + initial_delay, weak);
+            if !watchdog.task_started.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let cleanup = DiskRuntimeCleanup {
+                    runtime_id,
+                    owner: Arc::clone(&watchdog),
+                };
+                let task_wd = Arc::clone(&watchdog);
+                handle.spawn(async move {
+                    let _cleanup = cleanup;
+                    run_disk_read_watchdog(task_wd).await;
+                });
+            } else if wake {
+                watchdog.notify.notify_one();
             }
-        };
-        let pending_capacity = pending.map(|read| {
-            read.waker.wake();
-            read.capacity
+            DiskReadWatchSlot { watchdog, id }
         });
-        if let Some(mut reader) = reader {
-            if let Some(capacity) = pending_capacity {
-                // A cancelled response must not release disk admission while a
-                // submitted read is still running. Complete just that pending
-                // read, discard its result, and never start another read.
-                let mut scratch = vec![0_u8; capacity.min(64 * 1024)];
-                let mut buffer = ReadBuf::new(&mut scratch);
-                // An explicit stalled-read timeout can retire admission even
-                // after this task has taken ownership of the pending read.
-                tokio::select! {
-                    biased;
-                    _ = abandoned.cancelled() => {},
-                    _ = std::future::poll_fn(|cx| reader.as_mut().poll_read(cx, &mut buffer)) => {},
-                }
-            }
-            drop(reader);
-        }
-        drop(permit);
+        Self { lease, watch_slot }
     }
 }
 
-impl<R: AsyncRead> AsyncRead for DiskReadPermitReader<R> {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+impl<R: AsyncRead + Send + 'static> AsyncRead for DiskReadPermitReader<R> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        let mut state = self.lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let this = self.as_mut().get_mut();
+        let mut state = this.lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if !state.closed {
             state.check_deadline(tokio::time::Instant::now());
         }
         if state.expired {
-            self.changed.notify_one();
+            let parts = take_retired_lease_parts(&mut state);
+            drop(state);
+            this.watch_slot.take();
+            finish_retired_lease_parts(parts);
             return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "GetObject disk-read admission expired",
@@ -886,9 +1165,12 @@ impl<R: AsyncRead> AsyncRead for DiskReadPermitReader<R> {
             if result.is_err() || progress == 0 {
                 state.closed = true;
                 // The read completed, so normal EOF/error can release inline.
-                state.reader.take();
-                state.permit.take();
-                self.changed.notify_one();
+                let reader = state.reader.take();
+                let permit = state.permit.take();
+                drop(state);
+                this.watch_slot.take();
+                drop(reader);
+                drop(permit);
             } else {
                 state.last_progress = tokio::time::Instant::now();
                 state.window_bytes = state.window_bytes.saturating_add(progress);
@@ -906,16 +1188,14 @@ impl<R: AsyncRead> AsyncRead for DiskReadPermitReader<R> {
     }
 }
 
-impl<R> Drop for DiskReadPermitReader<R> {
+impl<R: AsyncRead + Send + 'static> Drop for DiskReadPermitReader<R> {
     fn drop(&mut self) {
-        let mut state = self.lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.closed = true;
-        if state.pending.is_none() {
-            state.reader.take();
-            state.permit.take();
-        }
-        // The watchdog takes ownership of an outstanding read on cancellation.
-        self.changed.notify_one();
+        self.watch_slot.take();
+        let parts = {
+            let mut state = self.lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            take_retired_lease_parts(&mut state)
+        };
+        finish_retired_lease_parts(parts);
     }
 }
 
@@ -2755,6 +3035,29 @@ impl DefaultObjectUsecase {
         Ok(())
     }
 
+    /// Whether the request's `If-Range` validator still describes `info`.
+    ///
+    /// The response ETag is resolved because it is the one the client saw for this object; the
+    /// caller must have authorized the object's KMS key before this runs, because a sealed
+    /// response ETag may open the stored data key.
+    async fn if_range_permits(envelope: &RequestEnvelope, bucket: &str, key: &str, info: &ObjectInfo) -> bool {
+        let Some(value) = envelope.headers().get(http::header::IF_RANGE) else {
+            return true;
+        };
+        // A present but unreadable value is malformed, not absent: it cannot describe the
+        // representation and therefore drops the range like any other invalid validator.
+        let value = value.to_str().unwrap_or_default();
+        let trimmed = value.trim();
+        let etag = if trimmed.starts_with('"') || trimmed.starts_with("W/\"") {
+            crate::storage::sse::read_response_etag(bucket, key, &info.user_defined, info.etag.as_deref())
+                .await
+                .or_else(|| info.etag.clone())
+        } else {
+            info.etag.clone()
+        };
+        if_range_matches(value, etag.as_deref(), info.mod_time)
+    }
+
     async fn validate_get_object_before_body(
         envelope: &RequestEnvelope,
         input: &GetObjectFields,
@@ -3110,7 +3413,7 @@ impl DefaultObjectUsecase {
                 key,
             )
             .await?;
-            let prepared = track_object_read_setup(
+            let mut prepared = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
                     envelope,
@@ -3125,6 +3428,24 @@ impl DefaultObjectUsecase {
             // entering `into_reader()`, which unwraps the stored DEK inside
             // ecstore without a request principal (rustfs/backlog#2702).
             authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
+            let mut rs = rs;
+            if rs.is_some() && !Self::if_range_permits(envelope, bucket, key, prepared.object_info()).await {
+                // A stale validator drops the range: serving bytes from the representation the
+                // client did not hold is the spliced download If-Range exists to prevent.
+                rs = None;
+                prepared = track_object_read_setup(
+                    object_traffic_health.as_deref(),
+                    Self::with_get_object_conditions(
+                        envelope,
+                        input,
+                        part_number,
+                        store.prepare_get_object_reader(bucket, key, None, HeaderMap::new(), opts),
+                    ),
+                )
+                .await
+                .map_err(map_get_object_reader_error)?;
+                authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
+            }
             if conditional {
                 Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, prepared.object_info()).await?;
             }
@@ -3180,7 +3501,7 @@ impl DefaultObjectUsecase {
             )
             .await?,
         );
-        let initial_metadata = track_object_read_setup(
+        let mut initial_metadata = track_object_read_setup(
             object_traffic_health.as_deref(),
             store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts),
         )
@@ -3189,6 +3510,19 @@ impl DefaultObjectUsecase {
         // Authorize `kms:Decrypt` before conditional checks, cache hits, cold
         // fills, or `into_reader()` DEK unwrapping (rustfs/backlog#2702).
         authorize_sse_kms_object_read(read_principal.as_ref(), &initial_metadata.object_info().user_defined).await?;
+        let mut rs = rs;
+        if rs.is_some() && !Self::if_range_permits(envelope, bucket, key, initial_metadata.object_info()).await {
+            // A stale validator drops the range: serving bytes from the representation the client
+            // did not hold is the spliced download If-Range exists to prevent.
+            rs = None;
+            initial_metadata = track_object_read_setup(
+                object_traffic_health.as_deref(),
+                store.prepare_get_object_reader(bucket, key, None, HeaderMap::new(), opts),
+            )
+            .await
+            .map_err(map_get_object_reader_error)?;
+            authorize_sse_kms_object_read(read_principal.as_ref(), &initial_metadata.object_info().user_defined).await?;
+        }
         let mut cache_fill_allowed = true;
         let mut legacy_hook_missed = false;
         if conditional {
@@ -3888,9 +4222,13 @@ impl DefaultObjectUsecase {
         part_number: Option<usize>,
         rs: Option<&HTTPRangeSpec>,
     ) -> S3Result<ResponseChecksums> {
+        // `Range` and `partNumber` are already rejected as mutually exclusive in
+        // `validate_get_object_request`. For `GET ?partNumber=N`, `finish_get_object_read`
+        // synthesizes an `HTTPRangeSpec` solely to format `Content-Range`, so part reads
+        // must still return per-part checksums when `x-amz-checksum-mode: ENABLED`.
         if let Some(checksum_mode) = headers.get(AMZ_CHECKSUM_MODE)
             && checksum_mode.to_str().unwrap_or_default() == "ENABLED"
-            && rs.is_none()
+            && (rs.is_none() || part_number.is_some())
         {
             let (decrypted_checksums, is_multipart) = info.decrypt_checksums(part_number.unwrap_or(0), headers).map_err(|e| {
                 error!(error = %e, "GetObject checksum decryption failed");
@@ -4569,11 +4907,26 @@ impl DefaultObjectUsecase {
 
         let output_version_id = s3_response_version_id(info.version_id);
 
+        let has_amz_meta = info.user_defined.len() > 8
+            || info
+                .user_defined
+                .keys()
+                .any(|k| rustfs_utils::http::starts_with_ignore_ascii_case(k, "x-amz-"));
+        let has_std_resp_meta = info.user_defined.len() > 8
+            || info
+                .user_defined
+                .keys()
+                .any(|k| matches!(k.as_str(), "cache-control" | "content-disposition" | "content-language"));
+
         // x-amz-restore: extract from object metadata
-        let restore = info.user_defined.get(AMZ_RESTORE).and_then(|v| {
-            let rs = parse_restore_obj_status(v).ok()?;
-            Some(rs.to_string2())
-        });
+        let restore = has_amz_meta
+            .then(|| {
+                info.user_defined.get(AMZ_RESTORE).and_then(|v| {
+                    let rs = parse_restore_obj_status(v).ok()?;
+                    Some(rs.to_string2())
+                })
+            })
+            .flatten();
 
         // x-amz-expiration: predict from lifecycle configuration
         let lifecycle_expiration_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
@@ -4584,11 +4937,18 @@ impl DefaultObjectUsecase {
             .expires
             .map(|value| value.format(RFC1123).map_err(S3Error::internal_error))
             .transpose()?;
-        let cache_control = info.user_defined.get("cache-control").cloned();
-        let content_disposition = info.user_defined.get("content-disposition").cloned();
+        let (cache_control, content_disposition, content_language) = if has_std_resp_meta {
+            (
+                info.user_defined.get("cache-control").cloned(),
+                info.user_defined.get("content-disposition").cloned(),
+                info.user_defined.get("content-language").cloned(),
+            )
+        } else {
+            (None, None, None)
+        };
 
         let metadata_filter_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
-        let metadata = filter_object_metadata(&info.user_defined);
+        let metadata = collect_object_metadata_btree(&info.user_defined);
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_METADATA_FILTER, metadata_filter_start);
         let output_struct_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let parts_count = Self::get_object_parts_count(part_number, &info);
@@ -4605,16 +4965,20 @@ impl DefaultObjectUsecase {
                 last_modified: last_modified.map(timestamp),
                 content_type: content_type.map(|value| value.to_string()),
                 content_encoding: info.content_encoding.clone(),
-                content_language: info.user_defined.get("content-language").cloned(),
+                content_language,
                 cache_control,
                 expires: expires.map(Into::into),
                 content_disposition,
                 content_range,
                 parts_count,
-                metadata: metadata.unwrap_or_default().into_iter().collect(),
-                website_redirect_location: envelope
-                    .website_read()
-                    .and_then(|_| info.user_defined.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned()),
+                metadata,
+                website_redirect_location: has_amz_meta
+                    .then(|| {
+                        envelope
+                            .website_read()
+                            .and_then(|_| info.user_defined.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned())
+                    })
+                    .flatten(),
                 server_side_encryption: server_side_encryption.map(gateway_dto::ServerSideEncryption::custom),
                 sse_customer_algorithm,
                 sse_customer_key_md5,

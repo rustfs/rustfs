@@ -1282,6 +1282,32 @@
       "origin": "added"
     },
     {
+      "workflow": ".github/workflows/nightly-kani-mcdc.yml",
+      "name": "Nightly Kani and MC/DC Verification",
+      "roles": [
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [
+        "27 8 * * *"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 36,
+      "never_ran_grace_until": "2026-12-16T00:00:00Z",
+      "result_owner": "nightly-kani-mcdc.yml",
+      "disposition": "nightly Kani bounded model checking harnesses across rustfs-utils, rustfs-filemeta, and rustfs-ecstore plus nightly condition/MC/DC coverage on core pure-Rust suites on ubuntu-latest",
+      "failure_owner": "watchdog",
+      "origin": "added"
+    },
+    {
       "workflow": ".github/workflows/nightly-rdma.yml",
       "name": "Nightly RDMA Build",
       "roles": [
@@ -1307,6 +1333,31 @@
       "failure_owner": "workflow",
       "origin": "added",
       "alert_contract": "scheduled-validation"
+    },
+    {
+      "workflow": ".github/workflows/nightly-sanitizers-miri.yml",
+      "name": "Nightly Miri and Sanitizers",
+      "roles": [
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [
+        "13 7 * * *"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 36,
+      "result_owner": "nightly-sanitizers-miri.yml",
+      "disposition": "nightly Miri undefined-behavior checks plus AddressSanitizer and ThreadSanitizer memory and data-race verification on ubuntu-latest",
+      "failure_owner": "watchdog",
+      "origin": "added"
     },
     {
       "workflow": ".github/workflows/nix-flake-update.yml",
@@ -2022,6 +2073,32 @@
       "disposition": "Explicit immutable candidate stage",
       "monitor_reason": "Operator-requested release stage has no periodic freshness obligation.",
       "origin": "release-candidate-migration"
+    },
+    {
+      "workflow": ".github/workflows/hotpath-recurring-benchmark.yml",
+      "name": "hotpath-cloud recurring benchmark",
+      "roles": [
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [
+        "37 4 * * *"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 36,
+      "never_ran_grace_until": "2026-12-31T00:00:00Z",
+      "result_owner": "hotpath-recurring-benchmark.yml",
+      "disposition": "daily hotpath-cloud regression checks of the rustfs-ecstore erasure encode and decode Criterion benchmarks on ubuntu-24.04",
+      "failure_owner": "watchdog",
+      "origin": "added"
     }
   ]
 }

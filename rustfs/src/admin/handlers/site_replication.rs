@@ -190,6 +190,7 @@ fn site_replicator_service_account_policy() -> S3Result<Policy> {
         "s3:DeleteObjectVersionTagging",
         "s3:GetObjectRetention",
         "s3:PutObjectRetention",
+        "s3:BypassGovernanceRetention",
         "s3:GetObjectLegalHold",
         "s3:PutObjectLegalHold"
       ],
@@ -214,6 +215,12 @@ fn site_replicator_service_account_policy() -> S3Result<Policy> {
 ///   replica `PUT` of an SSE-KMS object against the key it resolves to. `kms:Decrypt` is deliberately absent:
 ///   replication never reads through this account, and granting it would let a read proxied to a peer return
 ///   an SSE-KMS object to a caller who holds no `kms:Decrypt` of their own.
+/// - `s3:BypassGovernanceRetention`: the receiving site lets a replicated version purge, or a replicated
+///   retention change that shortens or clears GOVERNANCE retention, through its WORM gate only when the
+///   caller holds this action. Replication forwards no bypass header, so the peer relies on the site
+///   that took the client request to have decided the delete; without the grant it refuses a purge the
+///   source authorized and the sites stay diverged until the lock on the replica lapses. COMPLIANCE
+///   retention and legal hold are not covered by this action.
 fn site_replicator_policy_is_current(policy: Option<&Policy>) -> BoxFuture<'_, bool> {
     Box::pin(async move {
         let Some(policy) = policy else {
@@ -240,7 +247,14 @@ fn site_replicator_policy_is_current(policy: Option<&Policy>) -> BoxFuture<'_, b
             object: "any-key",
             ..force_delete
         };
-        policy.is_allowed(&force_delete).await && policy.is_allowed(&generate_data_key).await
+        let bypass_governance = rustfs_policy::policy::Args {
+            action: Action::S3Action(rustfs_policy::policy::action::S3Action::BypassGovernanceRetentionAction),
+            object: "prefix/object",
+            ..force_delete
+        };
+        policy.is_allowed(&force_delete).await
+            && policy.is_allowed(&generate_data_key).await
+            && policy.is_allowed(&bypass_governance).await
     })
 }
 
@@ -1026,12 +1040,32 @@ fn peer_edit_capability_supported(capability: &str) -> bool {
     matches!(capability, "endpoint-target-refresh" | "peer-tls-settings" | "derived-rule-contract")
 }
 
-fn validate_add_sites(sites: &[PeerSite], local_peer: &PeerInfo) -> S3Result<()> {
+/// The name a site of an `add` request ends up with: the requested one, else the one already on
+/// record for it, else the one inferred from its endpoint host. Mirrors what [`build_join_peers`]
+/// stores, so validation judges the names the topology will actually carry.
+fn resolved_add_site_name(state: &SiteReplicationState, local_peer: &PeerInfo, site: &PeerSite) -> String {
+    let requested = site.name.trim();
+    if !requested.is_empty() {
+        return requested.to_string();
+    }
+    let recorded = if same_identity_endpoint(&site.endpoint, &local_peer.endpoint) {
+        Some(local_peer.name.clone())
+    } else {
+        existing_peer_for_endpoint(state, &site.endpoint).map(|peer| peer.name)
+    };
+    recorded
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| infer_site_name(&site.endpoint))
+}
+
+fn validate_add_sites(state: &SiteReplicationState, sites: &[PeerSite], local_peer: &PeerInfo) -> S3Result<()> {
     if sites.is_empty() {
         return Err(s3_error!(InvalidRequest, "at least one site is required"));
     }
 
     let mut seen = HashSet::new();
+    // Resolved name -> endpoint of the site holding it, when that site left its name out.
+    let mut seen_names: HashMap<String, Option<&str>> = HashMap::new();
     let mut remote_count = 0usize;
     for site in sites {
         if site.endpoint.trim().is_empty() {
@@ -1041,6 +1075,20 @@ fn validate_add_sites(sites: &[PeerSite], local_peer: &PeerInfo) -> S3Result<()>
         let endpoint_key = site_identity_key(&site.endpoint);
         if !seen.insert(endpoint_key) {
             return Err(s3_error!(InvalidRequest, "duplicate site endpoint `{}`", site.endpoint));
+        }
+        // Removal addresses sites by name, and naming this site removes the whole configuration here,
+        // so two sites under one name would let a removal meant for a peer dissolve the topology.
+        // A site that leaves its name out still gets one, so the resolved names are what must differ.
+        let name = resolved_add_site_name(state, local_peer, site);
+        let unnamed = site.name.trim().is_empty().then_some(site.endpoint.as_str());
+        if let Some(holder_unnamed) = seen_names.insert(name.clone(), unnamed) {
+            return Err(match unnamed.or(holder_unnamed) {
+                Some(endpoint) => s3_error!(
+                    InvalidRequest,
+                    "duplicate site name `{name}`: site `{endpoint}` has no name in the request and resolves to it; name it explicitly"
+                ),
+                None => s3_error!(InvalidRequest, "duplicate site name `{name}`"),
+            });
         }
 
         if same_identity_endpoint(&site.endpoint, &local_peer.endpoint) {
@@ -1086,6 +1134,39 @@ fn ensure_local_site_present(sites: &mut Vec<PeerSite>, local_peer: &PeerInfo) {
             ca_cert_pem: local_peer.ca_cert_pem.clone(),
         },
     );
+}
+
+/// The local peer an `add` request works with, and the request completed with the local site.
+///
+/// The web console's "Set Up Site Replication" omits the local deployment from the payload, so it is
+/// injected for the add preflight (a no-op for `mc`, which lists every site).
+///
+/// The local site then takes the name the request states for it. Its record is otherwise named after
+/// the stored state or, on a first add, after its endpoint host, while every other site takes the
+/// requested name: the site receiving `add` would be the only one the operator's name does not reach,
+/// on itself and on every peer it sends the join to. A request that leaves the name empty keeps the
+/// current one.
+///
+/// Requested names are trimmed here, once, before anything reads them: validation and removal
+/// compare trimmed names, so a stored name with surrounding whitespace could not be removed by
+/// name, and a whitespace-only name would replace the current one with a blank.
+fn local_peer_for_add(local_endpoint: String, state: &SiteReplicationState, sites: &mut Vec<PeerSite>) -> PeerInfo {
+    for site in sites.iter_mut() {
+        let trimmed = site.name.trim();
+        if trimmed.len() != site.name.len() {
+            site.name = trimmed.to_string();
+        }
+    }
+    let mut local_peer = local_peer_at_endpoint(local_endpoint, state);
+    ensure_local_site_present(sites, &local_peer);
+    if let Some(site) = sites
+        .iter()
+        .find(|site| same_identity_endpoint(&site.endpoint, &local_peer.endpoint))
+        && !site.name.is_empty()
+    {
+        local_peer.name = site.name.clone();
+    }
+    local_peer
 }
 
 fn idp_settings_value(settings: &IDPSettings) -> S3Result<serde_json::Value> {
@@ -7408,11 +7489,8 @@ impl Operation for SiteReplicationAddHandler {
             if pending_endpoint_refresh(&current_state).is_some() {
                     return Err(s3_error!(InvalidRequest, "endpoint target refresh is pending"));
                 }
-                let local_peer = local_peer_at_endpoint(local_endpoint, &current_state);
-                // The web console's "Set Up Site Replication" omits the local deployment from the payload;
-                // inject it so the add preflight (which requires the local deployment) succeeds. No-op for `mc`.
-                ensure_local_site_present(&mut sites, &local_peer);
-                validate_add_sites(&sites, &local_peer)?;
+                let local_peer = local_peer_for_add(local_endpoint, &current_state, &mut sites);
+                validate_add_sites(&current_state, &sites, &local_peer)?;
                 let preflight_infos = add_preflight_infos(&sites, &current_state, &local_peer).await?;
                 validate_add_preflight_topology(&preflight_infos, &local_peer)?;
                 let expected_updated_at = current_state.updated_at;

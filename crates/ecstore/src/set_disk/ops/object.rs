@@ -58,8 +58,8 @@ use super::super::{
     issue3031_diag_enabled, join_all, known_put_object_storage_size, part_checksum_algorithm, path_join_buf, put_restore_opts,
     record_compression_total_memory, record_get_codec_streaming_gate_decision, record_get_direct_memory_decision,
     record_get_object_pipeline_failure, record_get_object_pipeline_failure_for_path, record_get_object_reader_path_observation,
-    record_get_stage_duration_if_enabled, record_lock_acquire, reduce_read_quorum_errs, reduce_write_quorum_errs,
-    release_materialized_read_lock, replication_write_may_pass_worm_gate_with_inbound_metadata,
+    record_get_stage_duration_if_enabled, record_lock_acquire, redelivers_replica_delete_marker_create, reduce_read_quorum_errs,
+    reduce_write_quorum_errs, release_materialized_read_lock, replication_write_may_pass_worm_gate_with_inbound_metadata,
     republishes_data_movement_delete_marker, require_restore_operation_id, resolve_delete_version_state,
     resolve_tiered_decommission_write_quorum_result, resolve_write_layout, restore_commit_operation_id_from_metadata,
     restore_operation_id_from_metadata, send_event, set_disk_delete_creates_delete_marker,
@@ -6992,10 +6992,9 @@ impl SetDisks {
                             ),
                                   (cleanup_bucket, cleanup_object),
                                   targets,
-                                  old_current_source_all_successful_checked,
-                                  all_online_local_succeeded| {
+                                  tail_summary| {
                                 cleanup_set.observe_tier_free_version_rename_data_source_capability(
-                                    old_current_source_all_successful_checked,
+                                    tail_summary.old_current_source_all_successful_checked,
                                 );
                                 drop(object_lock_guard);
                                 drop(write_context);
@@ -7027,7 +7026,10 @@ impl SetDisks {
                                         .await;
                                     let tmp_delete_started = rustfs_io_metrics::put_stage_timer();
                                     if zero_target_cleanup
-                                        && (all_online_local_succeeded
+                                        && (tail_summary.all_online_local_succeeded
+                                            || (direct_inline_commit
+                                                && tail_summary.all_slots_converged
+                                                && !issue3031_diag_enabled())
                                             || rename_tail_cleanup_zero_target_tmp_delete_skip_enabled())
                                     {
                                         rustfs_io_metrics::record_put_object_stage_duration(
@@ -7416,11 +7418,12 @@ impl SetDisks {
                     );
                 }
 
-                let all_local_disks_cleaned_tmp = all_commit_disks_local
+                let skip_tmp_cleanup = (all_commit_disks_local
                     && online_disks.len() == commit_set.set_drive_count
                     && online_disks.iter().all(Option::is_some)
-                    && !issue3031_diag_enabled();
-                if !tail_owns_tmp_cleanup && !all_local_disks_cleaned_tmp {
+                    && !issue3031_diag_enabled())
+                    || (direct_inline_commit && !needs_immediate_heal && !issue3031_diag_enabled());
+                if !tail_owns_tmp_cleanup && !skip_tmp_cleanup {
                     let cleanup_set = commit_set.clone();
                     cleanup_runtime::spawn(commit_cleanup_reservation.clone(), async move {
                         let mut cleanup_tmp_dir_buffer = Uuid::encode_buffer();
@@ -10831,6 +10834,7 @@ impl SetDisks {
         // An explicit purge can carry deleted=true for the existing marker.
         // It must not create a repair intent that could reintroduce that marker.
         if quorum_result.is_ok()
+            && !is_meta_bucketname(bucket)
             && fi.deleted
             && (fi.mark_deleted || force_del_marker)
             && !fi.tier_free_version()
@@ -12989,6 +12993,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         vr.version_id
                     },
                     replication_state: vr.replication_state_internal.clone(),
+                    // A retained purge tombstone keeps the source version's
+                    // original mtime. The durable retry verifies that identity.
+                    delete_marker_mtime: goi.mod_time,
                     source_missing,
                     ..Default::default()
                 };
@@ -14352,7 +14359,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
             fi.set_tier_free_version_id(&find_vid.to_string());
 
-            let marker_incarnation = if republishes_data_movement_delete_marker(&opts, &goi, version_found) {
+            let marker_incarnation = if republishes_data_movement_delete_marker(&opts, &goi, version_found)
+                || redelivers_replica_delete_marker_create(&opts, &goi, version_found)
+            {
                 // Keep the existing marker's birth identity, including an
                 // unknown legacy identity, identical on newly repaired disks.
                 authoritative_file_info.delete_marker_incarnation()
@@ -14539,11 +14548,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
     #[tracing::instrument(level = "trace", skip(self))]
     async fn add_partial(&self, bucket: &str, object: &str, version_id: &str) -> Result<()> {
-        let source_bucket_incarnation_id = if is_meta_bucketname(bucket) {
-            None
-        } else {
-            self.bucket_incarnation_id_from_disk(bucket).await.ok()
-        };
+        if is_meta_bucketname(bucket) {
+            // System metadata repair remains with its writer and deployment fence;
+            // user-bucket durable MRF cannot authorize or discharge it.
+            return Ok(());
+        }
+        let source_bucket_incarnation_id = self.bucket_incarnation_id_from_disk(bucket).await.ok();
         self.add_partial_with_source_incarnation(bucket, object, version_id, source_bucket_incarnation_id)
             .await
     }
@@ -14561,10 +14571,21 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             self.invalidate_get_object_metadata_cache(bucket, object).await;
         }
 
-        // Guard lock for metadata update
+        // Guard lock for metadata update. Multi-pool callers acquire the fixed
+        // and target object write locks before entering pool capacity admission
+        // and attach them to `opts.write_lock_context`; re-acquiring the target
+        // write lock here when `replication_status_writeback` is set self-deadlocks
+        // the caller while it holds `.rustfs.sys/pool.bin` in shared mode.
         #[cfg(any(test, feature = "test-util"))]
         pause_put_object_commit(bucket, object, PutObjectCommitPause::BeforeMetadata).await;
-        let _lock_guard = if !opts.no_lock || opts.replication_status_writeback.is_some() {
+        let borrowed_replication_write_lock = if opts.no_lock && opts.replication_status_writeback.is_some() {
+            let target_lock =
+                crate::storage_api_contracts::namespace::NamespaceLocking::new_ns_lock(self, bucket, object).await?;
+            opts.borrows_target_write_lock(bucket, object, &target_lock)?
+        } else {
+            false
+        };
+        let _lock_guard = if !opts.no_lock || (opts.replication_status_writeback.is_some() && !borrowed_replication_write_lock) {
             Some(self.acquire_write_lock_diag("put_object_metadata", bucket, object).await?)
         } else {
             None
@@ -14658,6 +14679,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 .await?;
         }
         if _lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
+            || (borrowed_replication_write_lock
+                && opts
+                    .borrowed_write_guards(bucket, object)
+                    .iter()
+                    .any(|guard| guard.is_lock_lost() || guard.is_released()))
             || opts
                 .namespace_lock_fence
                 .as_ref()
@@ -20869,6 +20895,79 @@ mod metadata_mutation_generation_tests {
     }
 
     #[tokio::test]
+    async fn replication_status_writeback_reuses_matching_borrowed_write_guard_and_rejects_lost_guard() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "replication-status-borrowed-guard";
+        let object = "live.bin";
+        for disk in &disk_stores {
+            disk.make_volume(bucket).await.expect("bucket volume should be created");
+        }
+
+        let mut reader = PutObjReader::from_vec(b"live payload".to_vec());
+        set_disks
+            .put_object(bucket, object, &mut reader, &ObjectOptions::default())
+            .await
+            .expect("source object should be written");
+        let snapshot = set_disks
+            .get_object_info(bucket, object, &ObjectOptions::default())
+            .await
+            .expect("source object should be readable")
+            .replication_generation_snapshot();
+
+        let ns_lock = set_disks
+            .new_ns_lock(bucket, object)
+            .await
+            .expect("object lock should be created");
+        let borrowed_guard = crate::object_api::WriteCommitGuard::acquire(&ns_lock, get_lock_acquire_timeout())
+            .await
+            .expect("outer write guard should be acquired");
+        let mut opts = ObjectOptions {
+            eval_metadata: Some(replication_metadata(None, None, "arn:test=COMPLETED;")),
+            replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
+                expected_generation: snapshot.clone(),
+                mode: ReplicationStatusWritebackMode::Update,
+            })),
+            ..Default::default()
+        };
+        opts.add_write_commit_guard(&borrowed_guard);
+
+        let updated =
+            tokio::time::timeout(std::time::Duration::from_secs(2), set_disks.put_object_metadata(bucket, object, &opts))
+                .await
+                .expect("borrowed write guard must prevent self-deadlock on replication status writeback")
+                .expect("replication status writeback should succeed under borrowed write guard");
+        assert_eq!(updated.replication_status_internal.as_deref(), Some("arn:test=COMPLETED;"));
+
+        ns_lock
+            .get_write_lock_quiet(std::time::Duration::from_millis(50))
+            .await
+            .expect_err("outer guard must still be held during borrowed writeback");
+        drop(opts);
+        drop(borrowed_guard);
+
+        let mut raw_guard = ns_lock
+            .get_write_lock(get_lock_acquire_timeout())
+            .await
+            .expect("write lock should be free after outer guard drop");
+        raw_guard.release();
+        let raw_guard = Arc::new(raw_guard);
+        let mut released_opts = ObjectOptions {
+            eval_metadata: Some(replication_metadata(None, None, "arn:test=FAILED;")),
+            replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
+                expected_generation: snapshot,
+                mode: ReplicationStatusWritebackMode::Update,
+            })),
+            ..Default::default()
+        };
+        released_opts.add_owned_write_lock(raw_guard, bucket, object);
+        let err = set_disks
+            .put_object_metadata(bucket, object, &released_opts)
+            .await
+            .expect_err("released borrowed write guard must be rejected before commit");
+        assert!(matches!(err, StorageError::NamespaceLockQuorumUnavailable { .. }));
+    }
+
+    #[tokio::test]
     #[serial_test::serial]
     async fn replication_terminal_cas_quorum_failure_never_deletes_surviving_metadata() {
         temp_env::async_with_vars([("RUSTFS_HEAL_DANGLING_DELETE_GRACE_SECS", Some("0"))], async {
@@ -22446,6 +22545,7 @@ mod transition_commit_failure_tests {
                     parts_metadata,
                     online_disks,
                     shuffled_non_inline: None,
+                    cached_object_info: None,
                     read_quorum: 2,
                     verified_inline_body: None,
                     distributed_fence_proof: None,
@@ -28739,6 +28839,22 @@ mod put_object_tmp_cleanup_tests {
             }
         })
         .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(capacity_dirty_scope)]
+    async fn issue_9629_add_partial_and_persist_skip_system_metadata_buckets() {
+        let (_dirs, _disks, set) = hermetic_set_disks(4).await;
+        for meta_bucket in [RUSTFS_META_BUCKET, crate::disk::MIGRATING_META_BUCKET] {
+            assert!(
+                !set.persist_partial_write(meta_bucket, "buckets/.bloomcycle.bin", None, None)
+                    .await,
+                "persist_partial_write must never durably admit {meta_bucket} objects into MRF"
+            );
+            set.add_partial(meta_bucket, "buckets/.bloomcycle.bin", "")
+                .await
+                .expect("add_partial on meta bucket should return Ok without enqueuing MRF");
+        }
     }
 
     #[tokio::test]
@@ -35544,6 +35660,258 @@ mod degraded_missing_delete_tests {
             "chunked 1,002-mutation guarded batch must succeed against LocalDisk: {:?}",
             errs.iter().flatten().take(3).collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod replica_delete_marker_redelivery_tests {
+    use super::hermetic_set_disks_support::hermetic_set_disks_isolated;
+    use super::*;
+    use crate::bucket::replication::ReplicationStatusType;
+    use rustfs_filemeta::VersionType;
+
+    /// What the request layer builds for an authorized replication DELETE
+    /// that addresses `version_id`.
+    fn replica_version_delete_options(version_id: Uuid, mod_time: OffsetDateTime) -> ObjectOptions {
+        let mut opts = ObjectOptions {
+            versioned: true,
+            version_id: Some(version_id.to_string()),
+            replication_request: true,
+            mod_time: Some(mod_time),
+            object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(ObjectLockConfigState::ConfirmedAbsent))),
+            ..Default::default()
+        };
+        opts.set_replica_status(ReplicationStatusType::Replica);
+        opts
+    }
+
+    /// The marker-creation shape: the version comes from the source-version
+    /// headers, with the delete-marker header and no `versionId` query.
+    fn replica_marker_create_options(version_id: Uuid, mod_time: OffsetDateTime) -> ObjectOptions {
+        ObjectOptions {
+            delete_marker: true,
+            replica_delete_marker_create: true,
+            ..replica_version_delete_options(version_id, mod_time)
+        }
+    }
+
+    async fn put_data_version(set: &SetDisks, bucket: &str, key: &str, mod_time: OffsetDateTime) -> Uuid {
+        set.put_object(
+            bucket,
+            key,
+            &mut PutObjReader::from_vec(b"replicated body".to_vec()),
+            &ObjectOptions {
+                versioned: true,
+                mod_time: Some(mod_time),
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("put the data version")
+        .version_id
+        .expect("a versioned put returns its version id")
+    }
+
+    async fn versions_on_every_disk(disks: &[DiskStore], bucket: &str, key: &str) -> Vec<Vec<(Option<Uuid>, VersionType)>> {
+        let mut per_disk = Vec::with_capacity(disks.len());
+        for disk in disks {
+            let raw = disk
+                .read_all(bucket, &format!("{key}/{STORAGE_FORMAT_FILE}"))
+                .await
+                .expect("read xl.meta");
+            let meta = FileMeta::load(&raw).expect("decode xl.meta");
+            per_disk.push(
+                meta.versions
+                    .iter()
+                    .map(|version| (version.header.version_id, version.header.version_type.clone()))
+                    .collect(),
+            );
+        }
+        per_disk
+    }
+
+    async fn marker_mod_time_on_every_disk(
+        disks: &[DiskStore],
+        bucket: &str,
+        key: &str,
+        marker: Uuid,
+    ) -> Vec<Option<OffsetDateTime>> {
+        let mut per_disk = Vec::with_capacity(disks.len());
+        for disk in disks {
+            let raw = disk
+                .read_all(bucket, &format!("{key}/{STORAGE_FORMAT_FILE}"))
+                .await
+                .expect("read xl.meta");
+            let meta = FileMeta::load(&raw).expect("decode xl.meta");
+            per_disk.push(
+                meta.versions
+                    .iter()
+                    .find(|version| version.header.version_id == Some(marker))
+                    .and_then(|version| version.header.mod_time),
+            );
+        }
+        per_disk
+    }
+
+    async fn current_is_hidden(set: &SetDisks, bucket: &str, key: &str) -> bool {
+        let current = ObjectOptions {
+            versioned: true,
+            ..Default::default()
+        };
+        match set.get_object_info(bucket, key, &current).await {
+            Ok(info) => info.delete_marker,
+            Err(err) => is_err_object_not_found(&err),
+        }
+    }
+
+    #[tokio::test]
+    async fn redelivered_replica_marker_creation_keeps_the_marker() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "replica-marker-redelivery";
+        let key = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+
+        let put_time = OffsetDateTime::now_utc() - time::Duration::seconds(20);
+        let marker_time = put_time + time::Duration::seconds(1);
+        let data_version = put_data_version(&set, bucket, key, put_time).await;
+        let marker = Uuid::new_v4();
+        let expected = vec![(Some(marker), VersionType::Delete), (Some(data_version), VersionType::Object)];
+
+        // The source's S3 client re-sends the request when its response is
+        // lost, so the target sees the identical creation more than once.
+        for delivery in 1..=3 {
+            let info = set
+                .delete_object(bucket, key, replica_marker_create_options(marker, marker_time))
+                .await
+                .unwrap_or_else(|err| panic!("delivery {delivery} of the marker creation failed: {err:?}"));
+            assert!(info.delete_marker, "delivery {delivery} must answer with delete-marker semantics");
+            assert_eq!(info.version_id, Some(marker), "delivery {delivery} must answer with the marker version");
+
+            for (disk, versions) in versions_on_every_disk(&disks, bucket, key).await.into_iter().enumerate() {
+                assert_eq!(
+                    versions, expected,
+                    "disk {disk} must hold the marker above the data version after delivery {delivery}"
+                );
+            }
+            assert_eq!(
+                marker_mod_time_on_every_disk(&disks, bucket, key, marker).await,
+                vec![Some(marker_time); disks.len()],
+                "the marker must keep the source modification time after delivery {delivery}"
+            );
+            assert!(
+                current_is_hidden(&set, bucket, key).await,
+                "the key must read as deleted after delivery {delivery}"
+            );
+            set.get_object_info(
+                bucket,
+                key,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(data_version.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|err| panic!("the data version must survive delivery {delivery}: {err:?}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn redelivered_replica_marker_creation_restores_the_marker_on_a_drive_that_missed_it() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "replica-marker-redelivery-degraded";
+        let key = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+
+        let put_time = OffsetDateTime::now_utc() - time::Duration::seconds(20);
+        let marker_time = put_time + time::Duration::seconds(1);
+        let data_version = put_data_version(&set, bucket, key, put_time).await;
+        let marker = Uuid::new_v4();
+        let meta_path = format!("{key}/{STORAGE_FORMAT_FILE}");
+        let before_marker = disks[0]
+            .read_all(bucket, &meta_path)
+            .await
+            .expect("read xl.meta before the marker");
+
+        set.delete_object(bucket, key, replica_marker_create_options(marker, marker_time))
+            .await
+            .expect("first delivery creates the marker");
+        // The first delivery reached write quorum without this drive.
+        disks[0]
+            .write_all(bucket, &meta_path, before_marker)
+            .await
+            .expect("roll one drive back to the state before the marker");
+        assert_eq!(
+            versions_on_every_disk(&disks, bucket, key).await[0],
+            vec![(Some(data_version), VersionType::Object)],
+            "the fixture drive must lack the marker before the re-delivery"
+        );
+
+        set.delete_object(bucket, key, replica_marker_create_options(marker, marker_time))
+            .await
+            .expect("the re-delivered creation succeeds");
+
+        let expected = vec![(Some(marker), VersionType::Delete), (Some(data_version), VersionType::Object)];
+        for (disk, versions) in versions_on_every_disk(&disks, bucket, key).await.into_iter().enumerate() {
+            assert_eq!(versions, expected, "disk {disk} must hold the marker after the re-delivery");
+        }
+        assert_eq!(
+            marker_mod_time_on_every_disk(&disks, bucket, key, marker).await,
+            vec![Some(marker_time); disks.len()],
+            "every drive must hold the marker with the source modification time"
+        );
+        assert!(current_is_hidden(&set, bucket, key).await, "the key must read as deleted");
+    }
+
+    #[tokio::test]
+    async fn replica_marker_purge_shapes_still_remove_the_marker() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "replica-marker-purge";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+
+        let put_time = OffsetDateTime::now_utc() - time::Duration::seconds(20);
+        let marker_time = put_time + time::Duration::seconds(1);
+        let purge_time = marker_time + time::Duration::seconds(1);
+
+        // `versionId` query without the delete-marker header: a marker purge.
+        // `versionId` query with the delete-marker header: a peer that sends
+        // this shape uses it for marker purges too, so a present marker is
+        // still removed.
+        for (key, purge_carries_marker_header) in [("purged", false), ("ambiguous", true)] {
+            let data_version = put_data_version(&set, bucket, key, put_time).await;
+            let marker = Uuid::new_v4();
+            set.delete_object(bucket, key, replica_marker_create_options(marker, marker_time))
+                .await
+                .expect("create the replica marker");
+            assert!(current_is_hidden(&set, bucket, key).await, "{key}: the marker hides the key");
+
+            let purge = ObjectOptions {
+                delete_marker: purge_carries_marker_header,
+                ..replica_version_delete_options(marker, purge_time)
+            };
+            set.delete_object(bucket, key, purge)
+                .await
+                .unwrap_or_else(|err| panic!("{key}: the marker purge failed: {err:?}"));
+
+            for (disk, versions) in versions_on_every_disk(&disks, bucket, key).await.into_iter().enumerate() {
+                assert_eq!(
+                    versions,
+                    vec![(Some(data_version), VersionType::Object)],
+                    "{key}: disk {disk} must hold only the data version after the purge"
+                );
+            }
+            assert!(
+                !current_is_hidden(&set, bucket, key).await,
+                "{key}: the data version must be current again after the purge"
+            );
+        }
     }
 }
 

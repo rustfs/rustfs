@@ -4401,4 +4401,127 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn erasure_shard_size_and_range_offset_invariants_hold_on_boundaries() {
+        for uses_legacy in [false, true] {
+            for (data_shards, parity_shards, block_size) in [
+                (1, 0, 1),
+                (2, 2, 8),
+                (4, 2, 1024 * 1024),
+                (8, 8, 10 * 1024 * 1024),
+                (12, 4, 10 * 1024 * 1024),
+            ] {
+                for total_length in [0, 1, block_size - 1, block_size, block_size + 1, block_size * 3 + 7] {
+                    for (start_offset, len1, len2) in [
+                        (0, 0, 0),
+                        (0, 0, 1),
+                        (0, 1, total_length),
+                        (total_length, 0, 1),
+                        (usize::MAX, 0, usize::MAX),
+                    ] {
+                        super::erasure_arithmetic_verification::assert_erasure_shard_range_invariants(
+                            data_shards,
+                            parity_shards,
+                            block_size,
+                            uses_legacy,
+                            total_length,
+                            start_offset,
+                            len1,
+                            len2,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(test, kani))]
+mod erasure_arithmetic_verification {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn assert_erasure_shard_range_invariants(
+        data_shards: usize,
+        parity_shards: usize,
+        block_size: usize,
+        uses_legacy: bool,
+        total_length: usize,
+        start_offset: usize,
+        length1: usize,
+        length2: usize,
+    ) {
+        let erasure = Erasure {
+            data_shards,
+            parity_shards,
+            encoder: None,
+            legacy_encoder: None,
+            block_size,
+            uses_legacy,
+            _id: Uuid::nil(),
+        };
+
+        assert!(erasure.has_valid_dimensions());
+        assert_eq!(erasure.total_shard_count(), data_shards + parity_shards);
+
+        let shard_size = erasure.shard_size();
+        assert!(shard_size > 0);
+        if uses_legacy {
+            assert_eq!(shard_size % 2, 0);
+        }
+        assert!(shard_size.saturating_mul(data_shards) >= block_size);
+
+        let full_shard_len = erasure.shard_file_size_bytes(total_length);
+        assert!(full_shard_len.saturating_mul(data_shards) >= total_length);
+        assert_eq!(erasure.shard_file_size(total_length as i64), full_shard_len as i64);
+        assert_eq!(erasure.shard_file_size(0), 0);
+        assert_eq!(erasure.shard_file_size(-1), -1);
+
+        let off1 = erasure.shard_file_offset(start_offset, length1, total_length);
+        let off2 = erasure.shard_file_offset(start_offset, length2, total_length);
+        assert!(off1 <= full_shard_len);
+        assert!(off2 <= full_shard_len);
+        if length1 <= length2 {
+            assert!(off1 <= off2);
+        }
+        assert_eq!(erasure.shard_file_offset(0, 0, total_length), 0);
+        if total_length > 0 && length1 > 0 && start_offset.saturating_add(length1) >= total_length {
+            assert_eq!(off1, full_shard_len);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::erasure_arithmetic_verification;
+
+    #[kani::proof]
+    fn verify_erasure_shard_file_offset_and_size_bounds() {
+        let data_shards: usize = kani::any();
+        let parity_shards: usize = kani::any();
+        let block_size: usize = kani::any();
+        let uses_legacy: bool = kani::any();
+        let total_length: usize = kani::any();
+        let start_offset: usize = kani::any();
+        let length1: usize = kani::any();
+        let length2: usize = kani::any();
+
+        kani::assume(data_shards >= 1 && data_shards <= 16);
+        kani::assume(parity_shards <= data_shards && data_shards + parity_shards <= 16);
+        kani::assume(block_size >= 1 && block_size <= (64 << 20));
+        kani::assume(total_length <= (1usize << 40));
+        kani::assume(length1 <= length2);
+
+        erasure_arithmetic_verification::assert_erasure_shard_range_invariants(
+            data_shards,
+            parity_shards,
+            block_size,
+            uses_legacy,
+            total_length,
+            start_offset,
+            length1,
+            length2,
+        );
+    }
 }

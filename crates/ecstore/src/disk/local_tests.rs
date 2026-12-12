@@ -151,7 +151,7 @@ async fn synchronous_direct_open_attempt_consumes_native_history() {
     let path = disk.io_get_object_path(&bucket, "direct-child").expect("direct I/O path");
 
     assert!(
-        open_direct_writer(&path, &DirectIoWriteState::new(), None).is_err(),
+        open_direct_writer(&path, &DirectIoWriteState::new(), None, &write_ticket(&path)).is_err(),
         "the actual synchronous O_DIRECT entry must observe the missing bucket parent"
     );
     assert!(
@@ -788,7 +788,9 @@ async fn guarded_delete_queued_before_replacement_rejects_stale_generation() {
         .await
         .expect("write original metadata");
     let transaction = Uuid::new_v4();
-    let owner = os::acquire_metadata_mutation_lease(&disk.get_object_path("bucket", object).expect("object path"), None).await;
+    let owner = os::acquire_metadata_mutation_lease(&disk.get_object_path("bucket", object).expect("object path"), None)
+        .await
+        .expect("metadata lease");
     let mut deletion = Box::pin(disk.delete_versions_guarded_recoverable(
         "bucket",
         vec![guarded_delete_group(original.clone(), expected)],
@@ -3239,6 +3241,82 @@ async fn test_check_parts_classifies_part_and_volume_failures() {
         vec![CHECK_PART_VOLUME_NOT_FOUND; fi.parts.len()],
         "missing volume must not be reported as recoverable missing shards"
     );
+}
+
+#[tokio::test]
+async fn test_check_parts_propagates_eio_mount_and_timeout_io_errors() {
+    use crate::disk::CHECK_PART_UNKNOWN;
+    use tempfile::tempdir;
+
+    let dir = tempdir().expect("temp dir should be created");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("temp dir should be utf8")).expect("endpoint should parse");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should be created");
+
+    let bucket = "bucket";
+    let object = "dir/object";
+    let data_dir = Uuid::parse_str("02020202-0202-0202-0202-020202020202").expect("data dir should parse");
+    let fi = test_check_parts_file_info(data_dir);
+    ensure_test_volume(&disk, bucket).await;
+
+    // Timeout io::ErrorKind must propagate as DiskError::Timeout rather than CHECK_PART_UNKNOWN.
+    let timeout_err = disk
+        .check_parts_with_stat(bucket, object, &fi, |_| async {
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "lstat timed out"))
+        })
+        .await
+        .expect_err("timeout lstat error must propagate from check_parts");
+    assert_eq!(timeout_err, DiskError::Timeout);
+
+    // Mount/transport io::ErrorKind faults must propagate as DiskError::FaultyDisk.
+    for kind in [
+        std::io::ErrorKind::NotConnected,
+        std::io::ErrorKind::ReadOnlyFilesystem,
+        std::io::ErrorKind::StaleNetworkFileHandle,
+    ] {
+        let mount_err = disk
+            .check_parts_with_stat(
+                bucket,
+                object,
+                &fi,
+                |_| async move { Err(std::io::Error::new(kind, "injected mount fault")) },
+            )
+            .await
+            .expect_err("mount fault lstat error must propagate from check_parts");
+        assert_eq!(mount_err, DiskError::FaultyDisk, "unexpected mapping for {kind:?}");
+    }
+
+    #[cfg(unix)]
+    {
+        for raw_os_err in [
+            libc::EIO,
+            libc::ENOTCONN,
+            libc::ESTALE,
+            libc::ENODEV,
+            libc::ENXIO,
+            libc::EROFS,
+        ] {
+            let hw_err = disk
+                .check_parts_with_stat(bucket, object, &fi, |_| async move { Err(std::io::Error::from_raw_os_error(raw_os_err)) })
+                .await
+                .expect_err("unix hardware/mount errno must propagate from check_parts");
+            assert_eq!(hw_err, DiskError::FaultyDisk, "unexpected mapping for errno {raw_os_err}");
+        }
+
+        let unix_timeout_err = disk
+            .check_parts_with_stat(bucket, object, &fi, |_| async { Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT)) })
+            .await
+            .expect_err("unix ETIMEDOUT must propagate from check_parts");
+        assert_eq!(unix_timeout_err, DiskError::Timeout);
+    }
+
+    // Non-hardware errors (e.g. PermissionDenied) must continue mapping to CHECK_PART_UNKNOWN per part.
+    let perm_resp = disk
+        .check_parts_with_stat(bucket, object, &fi, |_| async {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied"))
+        })
+        .await
+        .expect("permission denied should remain per-part CHECK_PART_UNKNOWN");
+    assert_eq!(perm_resp.results, vec![CHECK_PART_UNKNOWN; fi.parts.len()]);
 }
 
 #[tokio::test]
@@ -9763,7 +9841,9 @@ async fn retired_marker_condition_preserves_replacements_and_other_versions() {
         );
     }
     disk.write_metadata("", bucket, object, old.clone()).await.unwrap();
-    let lease = os::acquire_metadata_mutation_lease(&disk.get_object_path(bucket, object).unwrap(), None).await;
+    let lease = os::acquire_metadata_mutation_lease(&disk.get_object_path(bucket, object).unwrap(), None)
+        .await
+        .expect("metadata lease");
     let pending = tokio::spawn({
         let disk = disk.clone();
         let request = request.clone();
@@ -14034,7 +14114,8 @@ async fn test_scan_dir_marker_with_children_emits_sorted_stream() {
     );
 }
 
-async fn scan_cached_stream(disk: &LocalDisk, bucket: &str, forward_to: Option<&str>, limit: i32) -> Vec<(String, bool)> {
+#[cfg(target_os = "linux")]
+async fn scan_cached_entries(disk: &LocalDisk, bucket: &str, forward_to: Option<&str>, limit: i32) -> Vec<MetaCacheEntry> {
     use rustfs_filemeta::MetacacheReader;
     let (reader, mut writer) = tokio::io::duplex(1 << 20);
     let mut out = MetacacheWriter::new(&mut writer);
@@ -14053,16 +14134,20 @@ async fn scan_cached_stream(disk: &LocalDisk, bucket: &str, forward_to: Option<&
     out.close().await.expect("close");
     drop(out);
     drop(writer);
-    MetacacheReader::new(reader)
-        .read_all()
+    MetacacheReader::new(reader).read_all().await.expect("read")
+}
+
+#[cfg(target_os = "linux")]
+async fn scan_cached_stream(disk: &LocalDisk, bucket: &str, forward_to: Option<&str>, limit: i32) -> Vec<(String, bool)> {
+    scan_cached_entries(disk, bucket, forward_to, limit)
         .await
-        .expect("read")
         .into_iter()
         .map(|entry| (entry.name, !entry.metadata.is_empty()))
         .collect()
 }
 
 /// One ListObjectsV2 page as the S3 layer sees it: objects after the marker.
+#[cfg(target_os = "linux")]
 async fn scan_cached_page(disk: &LocalDisk, bucket: &str, forward_to: Option<&str>, limit: i32) -> Vec<String> {
     scan_cached_stream(disk, bucket, forward_to, limit)
         .await
@@ -14072,6 +14157,7 @@ async fn scan_cached_page(disk: &LocalDisk, bucket: &str, forward_to: Option<&st
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn put_raw_object(bucket_dir: &std::path::Path, name: &str) {
     let object_dir = bucket_dir.join(name);
     std::fs::create_dir_all(&object_dir).expect("object dir");
@@ -14083,6 +14169,7 @@ async fn settle_directory() {
     tokio::time::sleep(Duration::from_millis(250)).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn scan_dir_cached_listing_pages_like_a_fresh_read() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -14104,6 +14191,7 @@ async fn scan_dir_cached_listing_pages_like_a_fresh_read() {
     expected.sort();
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
     let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let _local = dir_listing_cache::assume_local_filesystem(disk.io_root());
     let listing_dir = disk.get_bucket_path_for_io(bucket).expect("bucket path");
     settle_directory().await;
 
@@ -14159,6 +14247,155 @@ async fn scan_dir_cached_listing_pages_like_a_fresh_read() {
     assert!(dir_listing_cache::is_cached(&listing_dir), "reads must not evict a valid listing");
 }
 
+async fn scan_entries_with(
+    disk: &LocalDisk,
+    bucket: &str,
+    forward_to: Option<&str>,
+    limit: i32,
+    recursive: bool,
+) -> Vec<(String, Vec<u8>)> {
+    use rustfs_filemeta::MetacacheReader;
+    let (reader, mut writer) = tokio::io::duplex(1 << 20);
+    let mut out = MetacacheWriter::new(&mut writer);
+    let opts = WalkDirOptions {
+        bucket: bucket.to_string(),
+        base_dir: "".to_string(),
+        recursive,
+        forward_to: forward_to.map(str::to_string),
+        limit,
+        ..Default::default()
+    };
+    let mut objs_returned = 0;
+    disk.scan_dir("".to_string(), "".to_string(), &opts, &mut out, &mut objs_returned, false, None)
+        .await
+        .expect("scan");
+    out.close().await.expect("close");
+    drop(out);
+    drop(writer);
+    MetacacheReader::new(reader)
+        .read_all()
+        .await
+        .expect("read")
+        .into_iter()
+        .map(|entry| (entry.name, entry.metadata))
+        .collect()
+}
+
+/// Reading listing metadata ahead on several threads streams exactly what one
+/// batch at a time streams: the same entries with the same metadata, in the
+/// same order, stopping at the same limit, from a fresh directory read and
+/// from the sorted listing, recursive or not, with plain objects, objects
+/// with children, directory markers, prefixes and directories that are not
+/// objects.
+#[tokio::test]
+async fn scan_dir_read_ahead_streams_exactly_what_one_batch_at_a_time_streams() {
+    for (bucket, bulk) in [("read-ahead-fresh", 300), ("read-ahead-cached", 1100)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bucket_dir = dir.path().join(bucket);
+        let mut names: Vec<String> = (0..bulk).map(|i| format!("o-{i:05}")).collect();
+        names.extend(["s", "s/child", "s/child-2", "t/u/v", "m/x"].map(String::from));
+        names.push(format!("m{GLOBAL_DIR_SUFFIX}"));
+        for name in &names {
+            let object_dir = bucket_dir.join(name);
+            std::fs::create_dir_all(&object_dir).expect("object dir");
+            // Metadata unique to each object: an entry paired with another's shows.
+            std::fs::write(object_dir.join(STORAGE_FORMAT_FILE), format!("meta of {name}")).expect("object metadata");
+        }
+        // Directories that are not objects, between and after the objects.
+        std::fs::create_dir_all(bucket_dir.join("o-00100-empty")).expect("empty dir");
+        std::fs::create_dir_all(bucket_dir.join("zz-empty")).expect("empty dir");
+        let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+        settle_directory().await;
+
+        let markers = [
+            None,
+            Some("o-00000"),
+            Some("o-00007"),
+            Some("o-00099"),
+            Some("o-00100"),
+            Some("o-00150x"),
+            Some("o-00299"),
+            Some("m"),
+            Some("s"),
+            Some("s/child"),
+            Some("t/u"),
+            Some("zzz"),
+        ];
+        let mut started = 0;
+        for recursive in [true, false] {
+            for marker in markers {
+                for limit in [0, 1, 2, 7, 33, 100, 1000] {
+                    LISTING_READ_AHEAD_STARTED.with(|count| count.set(0));
+                    let ahead = scan_entries_with(&disk, bucket, marker, limit, recursive).await;
+                    started += LISTING_READ_AHEAD_STARTED.with(std::cell::Cell::get);
+                    // With the disk's slot held the walk reads one batch at a time.
+                    let slot = ListingReadAhead::try_start(&disk.listing_read_ahead).expect("slot is free between walks");
+                    LISTING_READ_AHEAD_STARTED.with(|count| count.set(0));
+                    let one_at_a_time = scan_entries_with(&disk, bucket, marker, limit, recursive).await;
+                    assert_eq!(LISTING_READ_AHEAD_STARTED.with(std::cell::Cell::get), 0);
+                    drop(slot);
+                    assert_eq!(ahead, one_at_a_time, "{bucket}: marker {marker:?}, limit {limit}, recursive {recursive}");
+                }
+            }
+        }
+        assert!(started > 0, "{bucket}: the walks must have read ahead");
+    }
+}
+
+/// A walk never holds more than [`LISTING_READ_AHEAD_BATCHES`] batches read
+/// ahead, however deep the tree: a directory suspended while the walk descends
+/// into a child keeps none. Every level starts with a subdirectory, so the
+/// walk descends into it right after reading ahead the objects that follow.
+#[tokio::test]
+async fn scan_dir_read_ahead_stays_bounded_across_nested_directories() {
+    const DEPTH: usize = 5;
+    const OBJECTS_PER_LEVEL: usize = 70;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "read-ahead-nested";
+    let mut level_dir = dir.path().join(bucket);
+    let mut expected = Vec::new();
+    let mut level_prefix = String::new();
+    for level in 0..DEPTH {
+        for i in 0..OBJECTS_PER_LEVEL {
+            let name = format!("{level_prefix}o-{i:03}");
+            let object_dir = level_dir.join(format!("o-{i:03}"));
+            std::fs::create_dir_all(&object_dir).expect("object dir");
+            std::fs::write(object_dir.join(STORAGE_FORMAT_FILE), format!("meta of {name}")).expect("object metadata");
+            expected.push(name);
+        }
+        if level + 1 < DEPTH {
+            level_dir = level_dir.join("000_sub");
+            level_prefix.push_str("000_sub/");
+        }
+    }
+    expected.sort();
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    settle_directory().await;
+
+    LISTING_READ_AHEAD_STARTED.with(|count| count.set(0));
+    LISTING_READ_AHEAD_MOST_HELD.with(|most| most.set(0));
+    let listed = scan_entries_with(&disk, bucket, None, 0, true).await;
+    let mut objects: Vec<String> = listed
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| !name.ends_with('/'))
+        .collect();
+    objects.sort();
+    assert_eq!(objects, expected);
+    assert!(
+        LISTING_READ_AHEAD_STARTED.with(std::cell::Cell::get) >= DEPTH * LISTING_READ_AHEAD_BATCHES,
+        "every level must have read ahead"
+    );
+    let most_held = LISTING_READ_AHEAD_MOST_HELD.with(std::cell::Cell::get);
+    assert!(
+        most_held <= LISTING_READ_AHEAD_BATCHES,
+        "{most_held} batches read ahead at once over {DEPTH} levels, bound is {LISTING_READ_AHEAD_BATCHES}"
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn scan_dir_cached_listing_sees_put_and_delete_between_pages() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -14169,6 +14406,7 @@ async fn scan_dir_cached_listing_sees_put_and_delete_between_pages() {
     }
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
     let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let _local = dir_listing_cache::assume_local_filesystem(disk.io_root());
     let listing_dir = disk.get_bucket_path_for_io(bucket).expect("bucket path");
     settle_directory().await;
 
@@ -14184,6 +14422,7 @@ async fn scan_dir_cached_listing_sees_put_and_delete_between_pages() {
     assert_eq!(second, ["k-0010", "k-0010a", "k-0011", "k-0013"], "PUT and DELETE before the page");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn scan_dir_lists_an_object_created_in_the_same_tick_as_the_read() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -14191,27 +14430,36 @@ async fn scan_dir_lists_an_object_created_in_the_same_tick_as_the_read() {
     let bucket_dir = dir.path().join(bucket);
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
     let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let _local = dir_listing_cache::assume_local_filesystem(disk.io_root());
     for i in 0..1100 {
         put_raw_object(&bucket_dir, &format!("r-{i:04}"));
     }
+    let mut changed = std::time::Instant::now();
     let listing_dir = disk.get_bucket_path_for_io(bucket).expect("bucket path");
 
     // The directory changed just now: the read lands in the racy window, so a
     // later change in the same timestamp tick could leave the stamp identical.
     for round in 0..20 {
         let before = scan_cached_page(&disk, bucket, None, 0).await;
-        assert!(
-            !dir_listing_cache::is_cached(&listing_dir),
-            "a directory read inside the racy window must not be cached"
-        );
+        // Only a read that began well inside the 100 ms margin (timestamps lag
+        // the clock by up to a tick) is sure to land in it; a loaded machine
+        // can take longer, and then caching the quiet directory is correct.
+        if changed.elapsed() < Duration::from_millis(50) {
+            assert!(
+                !dir_listing_cache::is_cached(&listing_dir),
+                "a directory read inside the racy window must not be cached"
+            );
+        }
         let name = format!("r-{:04}", 1100 + round);
         put_raw_object(&bucket_dir, &name);
+        changed = std::time::Instant::now();
         let after = scan_cached_page(&disk, bucket, None, 0).await;
         assert_eq!(after.len(), before.len() + 1);
         assert!(after.contains(&name), "{name} was created before the list started");
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scan_dir_cached_listing_is_consistent_with_concurrent_puts_and_deletes() {
     use std::collections::HashMap;
@@ -14242,6 +14490,7 @@ async fn scan_dir_cached_listing_is_consistent_with_concurrent_puts_and_deletes(
     }
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
     let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("disk"));
+    let _local = dir_listing_cache::assume_local_filesystem(disk.io_root());
     ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
     let staging_dir = dir.path().join(RUSTFS_META_TMP_BUCKET);
     settle_directory().await;
@@ -14397,9 +14646,12 @@ async fn scan_dir_cached_listing_is_consistent_with_concurrent_puts_and_deletes(
 /// Keys of the large buckets below: above the production
 /// RUSTFS_LIST_DIR_CACHE_MIN_ENTRIES (1024), and enough for two refills of
 /// CACHED_TAIL_CHUNK (1024).
+#[cfg(target_os = "linux")]
 const FROZEN_KEYS: usize = 2500;
+#[cfg(target_os = "linux")]
 const FROZEN_BUCKET: &str = "frozen";
 
+#[cfg(target_os = "linux")]
 fn frozen_key(i: usize) -> String {
     format!("k-{i:05}")
 }
@@ -14408,14 +14660,17 @@ fn frozen_key(i: usize) -> String {
 /// it looks quiet, so a read installs its listing without waiting out the
 /// racy margin, and no change shows in it, as after a wall-clock step back.
 /// Only the RustFS generation can then invalidate the listing.
+#[cfg(target_os = "linux")]
 struct FrozenBucket {
     disk: LocalDisk,
     listing_dir: PathBuf,
     live: std::collections::BTreeSet<String>,
     _frozen: dir_listing_cache::FrozenStamp,
+    _local: dir_listing_cache::ReportedFilesystemType,
     dir: tempfile::TempDir,
 }
 
+#[cfg(target_os = "linux")]
 async fn frozen_bucket(keys: usize) -> FrozenBucket {
     let dir = tempfile::tempdir().expect("tempdir");
     let bucket_dir = dir.path().join(FROZEN_BUCKET);
@@ -14425,6 +14680,7 @@ async fn frozen_bucket(keys: usize) -> FrozenBucket {
     }
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
     let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let local = dir_listing_cache::assume_local_filesystem(disk.io_root());
     ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
     let listing_dir = disk.get_bucket_path_for_io(FROZEN_BUCKET).expect("bucket path");
     let frozen = dir_listing_cache::freeze_stamp(&listing_dir);
@@ -14433,10 +14689,12 @@ async fn frozen_bucket(keys: usize) -> FrozenBucket {
         listing_dir,
         live,
         _frozen: frozen,
+        _local: local,
         dir,
     }
 }
 
+#[cfg(target_os = "linux")]
 impl FrozenBucket {
     /// Lists the first page until the listing is installed. Generation slots
     /// are shared by hash, so a concurrent test can briefly hold this one.
@@ -14494,6 +14752,7 @@ impl FrozenBucket {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn scan_dir_cached_listing_follows_every_namespace_mutation_route() {
     let mut bucket = frozen_bucket(FROZEN_KEYS).await;
@@ -14597,6 +14856,7 @@ async fn scan_dir_cached_listing_follows_every_namespace_mutation_route() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn scan_dir_cached_listing_at_production_thresholds_and_tail_chunks() {
     // One entry short of RUSTFS_LIST_DIR_CACHE_MIN_ENTRIES: always read fresh.
@@ -14638,6 +14898,770 @@ async fn scan_dir_cached_listing_at_production_thresholds_and_tail_chunks() {
     assert!(
         dir_listing_cache::STATS.hits.load(std::sync::atomic::Ordering::Relaxed) > hits_before,
         "the pages must be served from the sorted listing"
+    );
+}
+
+/// One null version of `name` with `size` inline bytes, whose ETag carries `seq`.
+#[cfg(target_os = "linux")]
+fn listed_object_version(name: &str, seq: u64, size: usize, mod_time: OffsetDateTime) -> FileInfo {
+    let mut fi = test_file_info(name, Uuid::nil(), None, Some(Bytes::from(vec![b'x'; size])));
+    fi.version_id = None;
+    fi.fresh = true;
+    fi.mod_time = Some(mod_time);
+    fi.metadata.insert("etag".to_string(), format!("etag-{seq:06}"));
+    fi
+}
+
+/// Overwrites `name` through the RustFS metadata path, which takes namespace leases.
+#[cfg(target_os = "linux")]
+async fn put_listed_object(disk: &LocalDisk, bucket: &str, name: &str, seq: u64, size: usize) {
+    disk.write_metadata("", bucket, name, listed_object_version(name, seq, size, OffsetDateTime::now_utc()))
+        .await
+        .expect("write metadata");
+}
+
+/// `xl.meta` contents an external writer could put in place.
+#[cfg(target_os = "linux")]
+fn listed_object_bytes(name: &str, seq: u64, size: usize, mod_time: OffsetDateTime) -> Vec<u8> {
+    let mut meta = FileMeta::new();
+    meta.add_version(listed_object_version(name, seq, size, mod_time))
+        .expect("add version");
+    meta.marshal_msg().expect("marshal")
+}
+
+/// ETag, size and modification time the listing shows for `name`.
+#[cfg(target_os = "linux")]
+fn listed_object_info(bucket: &str, entries: &[MetaCacheEntry], name: &str) -> (String, i64, Option<OffsetDateTime>) {
+    let entry = entries
+        .iter()
+        .find(|entry| entry.name == name)
+        .unwrap_or_else(|| panic!("{name} must be listed"));
+    let fi = entry.to_fileinfo(bucket).expect("listed metadata decodes");
+    (fi.metadata.get("etag").cloned().unwrap_or_default(), fi.size, fi.mod_time)
+}
+
+#[cfg(target_os = "linux")]
+fn listed_pairs(entries: &[MetaCacheEntry]) -> Vec<(&str, &[u8])> {
+    entries
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.metadata.as_slice()))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn scan_dir_object_cache_lists_every_overwrite_like_a_fresh_read() {
+    use std::fs::{FileTimes, OpenOptions};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "cached-objects";
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let _local = dir_listing_cache::assume_local_filesystem(disk.io_root());
+    ensure_test_volume(&disk, bucket).await;
+    let names: Vec<String> = (0..40).map(|i| format!("o-{i:03}")).collect();
+    for name in &names {
+        put_listed_object(&disk, bucket, name, 1, 8).await;
+    }
+    let object_dir = |name: &str| build_local_disk_object_path(disk.io_root(), bucket, name).1;
+    let xl_meta = |name: &str| dir.path().join(bucket).join(name).join(STORAGE_FORMAT_FILE);
+    let fresh = || dir_listing_cache::bypassed(scan_cached_entries(&disk, bucket, None, 0));
+    settle_directory().await;
+
+    let first = scan_cached_entries(&disk, bucket, None, 0).await;
+    // A recursive walk also emits each object's directory as an empty prefix entry.
+    assert_eq!(first.iter().filter(|entry| !entry.metadata.is_empty()).count(), names.len());
+    assert!(
+        names
+            .iter()
+            .all(|name| dir_listing_cache::is_object_cached(&object_dir(name))),
+        "quiet objects must be cached after one listing"
+    );
+    let hits = dir_listing_cache::OBJECT_STATS.hits.load(Ordering::Relaxed);
+    let second = scan_cached_entries(&disk, bucket, None, 0).await;
+    assert!(
+        dir_listing_cache::OBJECT_STATS.hits.load(Ordering::Relaxed) >= hits + names.len() as u64,
+        "the second listing must be served from memory"
+    );
+    assert_eq!(listed_pairs(&second), listed_pairs(&fresh().await));
+
+    // A RustFS overwrite: new ETag, size and modification time in the very next listing.
+    let (_, _, before) = listed_object_info(bucket, &second, "o-005");
+    put_listed_object(&disk, bucket, "o-005", 2, 16).await;
+    let after = scan_cached_entries(&disk, bucket, None, 0).await;
+    let (etag, size, mod_time) = listed_object_info(bucket, &after, "o-005");
+    assert_eq!((etag.as_str(), size), ("etag-000002", 16));
+    assert!(mod_time > before, "the listing must show the new modification time");
+    assert!(
+        !dir_listing_cache::is_object_cached(&object_dir("o-005")),
+        "an object written inside the racy window must not be cached"
+    );
+    assert_eq!(listed_pairs(&after), listed_pairs(&fresh().await));
+
+    // An external rename over xl.meta, without a ticket: only the kernel stamp can tell.
+    settle_directory().await;
+    let _ = scan_cached_entries(&disk, bucket, None, 0).await;
+    assert!(dir_listing_cache::is_object_cached(&object_dir("o-010")));
+    let staged = dir.path().join("staged-xl.meta");
+    std::fs::write(&staged, listed_object_bytes("o-010", 3, 24, OffsetDateTime::now_utc())).expect("stage");
+    std::fs::rename(&staged, xl_meta("o-010")).expect("rename over xl.meta");
+    let after = scan_cached_entries(&disk, bucket, None, 0).await;
+    let (etag, size, _) = listed_object_info(bucket, &after, "o-010");
+    assert_eq!((etag.as_str(), size), ("etag-000003", 24));
+    assert_eq!(listed_pairs(&after), listed_pairs(&fresh().await));
+
+    // An external in-place rewrite with the same size that puts the old mtime back:
+    // only the ctime tells.
+    settle_directory().await;
+    let _ = scan_cached_entries(&disk, bucket, None, 0).await;
+    assert!(dir_listing_cache::is_object_cached(&object_dir("o-020")));
+    let (_, _, listed_time) = listed_object_info(bucket, &after, "o-020");
+    let path = xl_meta("o-020");
+    let old = std::fs::metadata(&path).expect("stat");
+    let replacement = listed_object_bytes("o-020", 4, 8, listed_time.expect("mod time"));
+    assert_eq!(replacement.len() as u64, old.len(), "same size, so only the times differ");
+    let mut file = OpenOptions::new().write(true).truncate(true).open(&path).expect("open");
+    file.write_all(&replacement).expect("rewrite");
+    file.set_times(FileTimes::new().set_modified(old.modified().expect("mtime")))
+        .expect("restore mtime");
+    drop(file);
+    assert_eq!(std::fs::metadata(&path).expect("stat").modified().ok(), old.modified().ok());
+    let after = scan_cached_entries(&disk, bucket, None, 0).await;
+    assert_eq!(listed_object_info(bucket, &after, "o-020").0, "etag-000004");
+    assert_eq!(listed_pairs(&after), listed_pairs(&fresh().await));
+
+    // A RustFS mutation that leaves both stamps untouched still invalidates.
+    settle_directory().await;
+    let _ = scan_cached_entries(&disk, bucket, None, 0).await;
+    assert!(dir_listing_cache::is_object_cached(&object_dir("o-030")));
+    drop(dir_listing_cache::DirMutationTicket::begin([object_dir("o-030")
+        .join(STORAGE_FORMAT_FILE)
+        .as_path()]));
+    assert!(!dir_listing_cache::is_object_cached(&object_dir("o-030")));
+}
+
+/// Every RustFS route that rewrites an object's `xl.meta` or adds to its
+/// directory bumps the object's generation: with the object's stamps frozen,
+/// as after a wall-clock step back, the next listing still shows what a
+/// fresh read shows. Add new write routes here.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn scan_dir_object_cache_follows_every_metadata_route_with_frozen_stamps() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "frozen-objects";
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let _local = dir_listing_cache::assume_local_filesystem(disk.io_root());
+    ensure_test_volume(&disk, bucket).await;
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+    let routes = [
+        "write_metadata",
+        "rename_data",
+        "delete_version",
+        "delete_versions",
+        "write_all",
+        "rename_file",
+    ];
+    for route in routes {
+        put_listed_object(&disk, bucket, route, 1, 8).await;
+    }
+    let object_dir = |name: &str| build_local_disk_object_path(disk.io_root(), bucket, name).1;
+    // A canonical delete marker: no size, parts, data dir or erasure layout.
+    let marker = |name: &str| FileInfo {
+        name: name.to_string(),
+        version_id: Some(Uuid::new_v4()),
+        deleted: true,
+        mod_time: Some(OffsetDateTime::now_utc()),
+        ..Default::default()
+    };
+    let tmp = dir.path().join(RUSTFS_META_TMP_BUCKET);
+    let mut stale = Vec::new();
+    for route in routes {
+        let stamps = ListingStamper::default()
+            .stamps(&disk.publication_root, &object_dir(route))
+            .expect("stamps");
+        let _frozen = dir_listing_cache::freeze_object_stamps(&object_dir(route), stamps);
+        // Generation slots are shared by hash: a concurrent test can briefly hold this one.
+        for _ in 0..100 {
+            let _ = scan_cached_entries(&disk, bucket, None, 0).await;
+            if dir_listing_cache::is_object_cached(&object_dir(route)) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dir_listing_cache::is_object_cached(&object_dir(route)),
+            "{route}: a quiet object must be cached"
+        );
+        let meta_path = format!("{route}/{STORAGE_FORMAT_FILE}");
+        match route {
+            "write_metadata" => put_listed_object(&disk, bucket, route, 2, 8).await,
+            "rename_data" => {
+                let data_dir = Uuid::new_v4();
+                let staged = tmp.join("staged-object").join(data_dir.to_string());
+                std::fs::create_dir_all(&staged).expect("staged data dir");
+                std::fs::write(staged.join("part.1"), b"data").expect("staged data");
+                let fi = test_file_info(route, Uuid::new_v4(), Some(data_dir), None);
+                disk.rename_data(RUSTFS_META_TMP_BUCKET, "staged-object", fi, bucket, route)
+                    .await
+                    .expect("rename_data");
+            }
+            "delete_version" => disk
+                .delete_version(bucket, route, marker(route), false, DeleteOptions::default())
+                .await
+                .expect("delete marker"),
+            "delete_versions" => disk
+                .delete_versions_internal(bucket, route, &[marker(route)], &DeleteOptions::default(), None)
+                .await
+                .expect("batch delete marker"),
+            "write_all" => {
+                // A listing reads the object right before the in-place write.
+                let target = disk.io_get_object_path(bucket, &meta_path).expect("target path");
+                let root = disk.publication_root.clone();
+                let reader_dir = object_dir(route);
+                set_owned_file_before_open(&target, move || {
+                    let _ = read_listing_metadata_entry_cached(&root, &reader_dir, &mut ListingStamper::default());
+                });
+                disk.write_all(
+                    bucket,
+                    &meta_path,
+                    Bytes::from(listed_object_bytes(route, 3, 8, OffsetDateTime::now_utc())),
+                )
+                .await
+                .expect("write_all");
+            }
+            "rename_file" => {
+                std::fs::write(tmp.join("staged-xl"), listed_object_bytes(route, 4, 8, OffsetDateTime::now_utc()))
+                    .expect("staged metadata");
+                disk.rename_file(RUSTFS_META_TMP_BUCKET, "staged-xl", bucket, &meta_path)
+                    .await
+                    .expect("rename_file");
+            }
+            _ => unreachable!(),
+        }
+        let cached = scan_cached_entries(&disk, bucket, None, 0).await;
+        let fresh = dir_listing_cache::bypassed(scan_cached_entries(&disk, bucket, None, 0)).await;
+        if listed_pairs(&cached) != listed_pairs(&fresh) {
+            stale.push(route);
+        }
+    }
+    assert!(stale.is_empty(), "routes the object cache missed with frozen stamps: {stale:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scan_dir_object_cache_never_lists_a_version_older_than_an_acknowledged_overwrite() {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "cached-overwrites";
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("disk"));
+    let _local = dir_listing_cache::assume_local_filesystem(disk.io_root());
+    ensure_test_volume(&disk, bucket).await;
+    let names: Arc<Vec<String>> = Arc::new((0..60).map(|i| format!("w-{i:03}")).collect());
+    let acked: Arc<parking_lot::Mutex<HashMap<String, u64>>> = Arc::default();
+    for name in names.iter() {
+        put_listed_object(&disk, bucket, name, 0, 8).await;
+        acked.lock().insert(name.clone(), 0);
+    }
+    let staging = dir.path().join("staging");
+    std::fs::create_dir_all(&staging).expect("staging");
+    settle_directory().await;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (disk, names, acked, stop) = (disk.clone(), names.clone(), acked.clone(), stop.clone());
+        let bucket_dir = dir.path().join(bucket);
+        tokio::spawn(async move {
+            let mut seq = 0u64;
+            while !stop.load(Ordering::SeqCst) {
+                // Bursts separated by quiet gaps, so objects get cached in between.
+                for _ in 0..8 {
+                    seq += 1;
+                    let name = names[usize::try_from(seq * 37).expect("index") % names.len()].clone();
+                    if seq.is_multiple_of(2) {
+                        put_listed_object(&disk, bucket, &name, seq, 8 + usize::try_from(seq % 5).expect("size")).await;
+                    } else {
+                        // An external writer: an atomic rename over xl.meta, without a ticket.
+                        let staged = staging.join(seq.to_string());
+                        let target = bucket_dir.join(&name).join(STORAGE_FORMAT_FILE);
+                        let bytes = listed_object_bytes(&name, seq, 8, OffsetDateTime::now_utc());
+                        tokio::task::spawn_blocking(move || {
+                            std::fs::write(&staged, bytes)?;
+                            std::fs::rename(&staged, &target)
+                        })
+                        .await
+                        .expect("join")
+                        .expect("external overwrite");
+                    }
+                    acked.lock().insert(name, seq);
+                }
+                tokio::time::sleep(Duration::from_millis(if seq.is_multiple_of(3) { 0 } else { 150 })).await;
+            }
+        })
+    };
+
+    let hits = dir_listing_cache::OBJECT_STATS.hits.load(Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut pages = 0usize;
+    while Instant::now() < deadline {
+        let mut marker: Option<String> = None;
+        loop {
+            let before = acked.lock().clone();
+            let entries = scan_cached_entries(&disk, bucket, marker.as_deref(), 25).await;
+            pages += 1;
+            let page: Vec<&MetaCacheEntry> = entries
+                .iter()
+                .filter(|entry| !entry.metadata.is_empty() && marker.as_ref().is_none_or(|m| &entry.name > m))
+                .collect();
+            for entry in &page {
+                let (etag, _, _) = listed_object_info(bucket, &entries, &entry.name);
+                let seq: u64 = etag
+                    .strip_prefix("etag-")
+                    .and_then(|seq| seq.parse().ok())
+                    .expect("listed ETag");
+                assert!(
+                    seq >= before[&entry.name],
+                    "{} listed version {seq} although version {} was acknowledged before the page",
+                    entry.name,
+                    before[&entry.name]
+                );
+            }
+            // The limit counts the marker, which the filter drops.
+            let full_page = page.len() + usize::from(marker.is_some()) == 25;
+            match page.last() {
+                Some(last) if full_page => marker = Some(last.name.clone()),
+                _ => break,
+            }
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    writer.await.expect("writer");
+    assert!(pages > 20, "the lister must have run many pages, ran {pages}");
+    assert!(
+        dir_listing_cache::OBJECT_STATS.hits.load(Ordering::Relaxed) > hits,
+        "pages must have been served from memory between the bursts"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn listing_stamper_reopens_a_parent_that_rustfs_moved_away() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "stamped-parent";
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let _local = dir_listing_cache::assume_local_filesystem(disk.io_root());
+    ensure_test_volume(&disk, bucket).await;
+    let bucket_dir = dir.path().join(bucket);
+    put_raw_object(&bucket_dir, "p/obj");
+    let object_dir = build_local_disk_object_path(disk.io_root(), bucket, "p/obj").1;
+
+    let mut stamper = ListingStamper::default();
+    let before = stamper.stamps(&disk.publication_root, &object_dir).expect("stamps");
+    // A prefix delete moves the directory away; a new object then takes its path.
+    let moved = dir.path().join("trash-p");
+    dir_listing_cache::with_namespace_change([bucket_dir.join("p").as_path(), moved.as_path()], || {
+        std::fs::rename(bucket_dir.join("p"), &moved)
+    })
+    .expect("move the prefix away");
+    put_raw_object(&bucket_dir, "p/obj");
+
+    let after = stamper.stamps(&disk.publication_root, &object_dir).expect("stamps");
+    let fresh = ListingStamper::default()
+        .stamps(&disk.publication_root, &object_dir)
+        .expect("fresh stamps");
+    assert_eq!(after, fresh, "stamps must describe the object the path leads to now");
+    assert_ne!(after, before, "the new object is another inode");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn listing_stamper_reopens_a_parent_whose_ancestor_rustfs_moved_away() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "stamped-ancestor";
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let _local = dir_listing_cache::assume_local_filesystem(disk.io_root());
+    ensure_test_volume(&disk, bucket).await;
+    let bucket_dir = dir.path().join(bucket);
+    let object_dir = |name: &str| build_local_disk_object_path(disk.io_root(), bucket, name).1;
+    let move_away = |prefix: &str| {
+        let from = bucket_dir.join(prefix);
+        let to = dir.path().join(format!("trash-{prefix}"));
+        dir_listing_cache::with_namespace_change([from.as_path(), to.as_path()], || std::fs::rename(&from, &to))
+            .expect("move the prefix away");
+    };
+
+    // A prefix delete two levels up moves `a` to the trash while the batch
+    // still has `a/b/two` to stamp. It bumps `a` and its ancestors, not `a/b`.
+    put_raw_object(&bucket_dir, "a/b/one");
+    put_raw_object(&bucket_dir, "a/b/two");
+    let mut stamper = ListingStamper::default();
+    stamper
+        .stamps(&disk.publication_root, &object_dir("a/b/one"))
+        .expect("stamps");
+    move_away("a");
+    let gone = stamper
+        .stamps(&disk.publication_root, &object_dir("a/b/two"))
+        .expect_err("the path leads nowhere now");
+    assert_eq!(gone.kind(), ErrorKind::NotFound, "stamps must not come from the trashed directory");
+
+    // Same move, then a new object takes the path.
+    put_raw_object(&bucket_dir, "x/y/obj");
+    let mut stamper = ListingStamper::default();
+    let before = stamper
+        .stamps(&disk.publication_root, &object_dir("x/y/obj"))
+        .expect("stamps");
+    move_away("x");
+    put_raw_object(&bucket_dir, "x/y/obj");
+    let after = stamper
+        .stamps(&disk.publication_root, &object_dir("x/y/obj"))
+        .expect("stamps");
+    let fresh = ListingStamper::default()
+        .stamps(&disk.publication_root, &object_dir("x/y/obj"))
+        .expect("fresh stamps");
+    assert_eq!(after, fresh, "stamps must describe the object the path leads to now");
+    assert_ne!(after, before, "the new object is another inode");
+}
+
+/// RustFS moves an ancestor of the parent between the stamper's handle check
+/// and its stamps: the stamps must not come from the moved-away handle.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn listing_stamper_discards_stamps_taken_while_an_ancestor_moved() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "stamped-race";
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let _local = dir_listing_cache::assume_local_filesystem(disk.io_root());
+    ensure_test_volume(&disk, bucket).await;
+    let bucket_dir = dir.path().join(bucket);
+    let object_dir = |name: &str| build_local_disk_object_path(disk.io_root(), bucket, name).1;
+    let move_away = |prefix: &str, then_put: Option<&str>| {
+        let (bucket_dir, prefix) = (bucket_dir.clone(), prefix.to_string());
+        let trash = dir.path().join(format!("trash-{prefix}"));
+        let then_put = then_put.map(str::to_string);
+        move || {
+            let from = bucket_dir.join(&prefix);
+            dir_listing_cache::with_namespace_change([from.as_path(), trash.as_path()], || std::fs::rename(&from, &trash))
+                .expect("move the prefix away");
+            if let Some(name) = then_put {
+                put_raw_object(&bucket_dir, &name);
+            }
+        }
+    };
+
+    // The batch reuses its handle on `a/b`; `a` moves to the trash right
+    // before `a/b/two` is stamped through it.
+    put_raw_object(&bucket_dir, "a/b/one");
+    put_raw_object(&bucket_dir, "a/b/two");
+    let mut stamper = ListingStamper::default();
+    stamper
+        .stamps(&disk.publication_root, &object_dir("a/b/one"))
+        .expect("stamps");
+    set_before_object_stamp(&object_dir("a/b/two"), move_away("a", None));
+    let gone = stamper
+        .stamps(&disk.publication_root, &object_dir("a/b/two"))
+        .expect_err("the path leads nowhere now");
+    assert_eq!(gone.kind(), ErrorKind::NotFound, "stamps must not come from the trashed directory");
+
+    // A fresh handle: `x` moves right after it is opened, and a new object
+    // takes the path before the stamps.
+    put_raw_object(&bucket_dir, "x/y/obj");
+    set_before_object_stamp(&object_dir("x/y/obj"), move_away("x", Some("x/y/obj")));
+    let stamps = ListingStamper::default()
+        .stamps(&disk.publication_root, &object_dir("x/y/obj"))
+        .expect("stamps");
+    let fresh = ListingStamper::default()
+        .stamps(&disk.publication_root, &object_dir("x/y/obj"))
+        .expect("fresh stamps");
+    assert_eq!(stamps, fresh, "stamps must describe the object the path leads to now");
+}
+
+/// Every writer `create_file` and `append_file` return holds a namespace
+/// mutation of the directories above its file from the open until it is
+/// closed and dropped, so listings neither install nor serve what it changes.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn file_writers_are_listing_mutations_until_dropped() {
+    use crate::disk::io_admission::{test_resource_units, with_optional_resource_unit};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "written-objects";
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    ensure_test_volume(&disk, bucket).await;
+    let mut missed = Vec::new();
+    for (i, (route, append, direct, resources)) in [
+        ("create_file", false, false, false),
+        ("create_file with a resource unit", false, false, true),
+        ("create_file with O_DIRECT", false, true, false),
+        ("append_file", true, false, false),
+        ("append_file with a resource unit", true, false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let object = format!("o-{i}");
+        let path = format!("{object}/data/part.1");
+        let file = dir.path().join(bucket).join(&path);
+        if append {
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("data dir");
+            std::fs::write(&file, b"old-").expect("existing part");
+        }
+        let slot = dir_listing_cache::directory_slot(&build_local_disk_object_path(disk.io_root(), bucket, &object).1)
+            .expect("object slot");
+        let in_flight = || dir_listing_cache::observe(slot).1 > 0;
+        let unit = resources.then(|| test_resource_units(1).0);
+        let open = with_optional_resource_unit(unit, async {
+            if append {
+                disk.append_file(bucket, &path).await
+            } else {
+                disk.create_file("", bucket, &path, 4).await
+            }
+        });
+        let mut writer = if direct {
+            temp_env::async_with_vars([(ENV_RUSTFS_OBJECT_DIRECT_IO_WRITE_ENABLE, Some("true"))], open).await
+        } else {
+            open.await
+        }
+        .expect(route);
+        if !in_flight() {
+            missed.push(format!("{route}: after the open"));
+        }
+        writer.write_all(b"data").await.expect("write");
+        writer.flush().await.expect("flush");
+        if !in_flight() {
+            missed.push(format!("{route}: after a write"));
+        }
+        let generation = dir_listing_cache::observe(slot).0;
+        writer.shutdown().await.expect("shutdown");
+        drop(writer);
+        if dir_listing_cache::observe(slot).0 == generation {
+            missed.push(format!("{route}: closing must end the mutation"));
+        }
+        let expected: &[u8] = if append { b"old-data" } else { b"data" };
+        assert_eq!(std::fs::read(&file).expect("written part"), expected, "{route}");
+    }
+    assert!(missed.is_empty(), "writers outside a listing mutation: {missed:?}");
+}
+
+/// `create_file` or `append_file` is cancelled while its open is paused in
+/// the blocking task: the mutation must stay in flight until the open
+/// returns, and end with a generation bump after it. Covers every open the
+/// call makes itself; the plain `create_file` writer opens later, in its own
+/// tasks. Where the filesystem refuses `O_DIRECT | O_CREAT` with `EINVAL`
+/// (ramfs, tmpfs on older kernels) the O_DIRECT open falls back at once and
+/// may leave no file: the file is not waited for, the mutation still is.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_file_opens_stay_listing_mutations_until_the_open_returns() {
+    use crate::disk::io_admission::{test_resource_units, with_optional_resource_unit};
+    use crate::disk::os::prepared_publication_test_hooks as hooks;
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "cancelled-opens";
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("disk"));
+    ensure_test_volume(&disk, bucket).await;
+    let direct_create_supported = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let probe = dir.path().join("o-direct-probe");
+        let opened = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&probe);
+        let _ = std::fs::remove_file(&probe);
+        match opened {
+            Ok(_) => true,
+            Err(err) if is_direct_io_unsupported(&err) => false,
+            Err(err) => panic!("O_DIRECT probe: {err}"),
+        }
+    };
+    let mut missed = Vec::new();
+    for (i, (route, append, direct, resources)) in [
+        ("create_file with a resource unit", false, false, true),
+        ("create_file with O_DIRECT", false, true, false),
+        ("append_file", true, false, false),
+        ("append_file with a resource unit", true, false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let object = format!("o-{i}");
+        let path = format!("{object}/data/part.1");
+        let io_file = disk.io_get_object_path(bucket, &path).expect("I/O path");
+        let slot = dir_listing_cache::directory_slot(&build_local_disk_object_path(disk.io_root(), bucket, &object).1)
+            .expect("object slot");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let pause = move || {
+            entered_tx.send(()).expect("signal the paused open");
+            let _ = release_rx.recv();
+        };
+        let _hook = if append && !resources {
+            Some(hooks::install_at(hooks::Stage::NativeCreateOpen, &io_file, pause))
+        } else {
+            set_owned_file_before_open(&io_file, pause);
+            None
+        };
+        let run = async {
+            let open = {
+                let (disk, path) = (Arc::clone(&disk), path.clone());
+                let unit = resources.then(|| test_resource_units(1).0);
+                tokio::spawn(with_optional_resource_unit(unit, async move {
+                    if append {
+                        disk.append_file(bucket, &path).await.map(drop)
+                    } else {
+                        disk.create_file("", bucket, &path, 4).await.map(drop)
+                    }
+                }))
+            };
+            let entered = tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(30)))
+                .await
+                .expect("join");
+            assert!(entered.is_ok(), "{route}: the open must reach its pause");
+            open.abort();
+            assert!(open.await.expect_err("cancelled").is_cancelled(), "{route}: the caller must be cancelled");
+        };
+        if direct {
+            temp_env::async_with_vars([(ENV_RUSTFS_OBJECT_DIRECT_IO_WRITE_ENABLE, Some("true"))], run).await;
+        } else {
+            run.await;
+        }
+        if dir_listing_cache::observe(slot).1 == 0 {
+            missed.push(format!("{route}: nothing in flight once the caller was cancelled"));
+        }
+        let generation = dir_listing_cache::observe(slot).0;
+        // A refused O_DIRECT open returns at once, possibly without a file.
+        let expect_file = !direct || direct_create_supported;
+        release_tx.send(()).expect("release the open");
+        let finished = timeout(Duration::from_secs(10), async {
+            while dir_listing_cache::observe(slot).1 > 0 || (expect_file && !io_file.exists()) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(
+            finished.is_ok(),
+            "{route}: 10 s after the release the open has not finished: mutations in flight {}, file created {} (expected {expect_file})",
+            dir_listing_cache::observe(slot).1,
+            io_file.exists(),
+        );
+        if !expect_file {
+            eprintln!("{route}: O_DIRECT | O_CREAT is refused here; the file is not applicable, the mutation is checked");
+        }
+        if dir_listing_cache::observe(slot).0 == generation {
+            missed.push(format!("{route}: no generation bump after the open returned"));
+        }
+    }
+    assert!(missed.is_empty(), "cancelled opens outside a listing mutation: {missed:?}");
+}
+
+/// Neither listing cache trusts stamps on a filesystem outside the allowlist,
+/// here Lustre (`statfs` magic 0x0BD00BD0): listings read every directory and
+/// `xl.meta`. The same disk reported as ext4 caches both.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn listing_caches_stay_off_on_filesystems_outside_the_allowlist() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "cluster-fs";
+    let bucket_dir = dir.path().join(bucket);
+    for i in 0..1100 {
+        put_raw_object(&bucket_dir, &format!("r-{i:04}"));
+    }
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    put_listed_object(&disk, bucket, "o-1", 1, 8).await;
+    let listing_dir = disk.get_bucket_path_for_io(bucket).expect("bucket path");
+    let object_dir = build_local_disk_object_path(disk.io_root(), bucket, "o-1").1;
+    settle_directory().await;
+
+    let lustre = dir_listing_cache::report_filesystem_type(disk.io_root(), 0x0BD0_0BD0);
+    let expected = dir_listing_cache::bypassed(scan_cached_page(&disk, bucket, None, 0)).await;
+    for _ in 0..3 {
+        assert_eq!(scan_cached_page(&disk, bucket, None, 0).await, expected);
+    }
+    assert!(!dir_listing_cache::is_cached(&listing_dir), "no directory listing from Lustre stamps");
+    assert!(!dir_listing_cache::is_object_cached(&object_dir), "no object read from Lustre stamps");
+    drop(lustre);
+
+    let _ext4 = dir_listing_cache::assume_local_filesystem(disk.io_root());
+    // Generation slots are shared by hash: a concurrent test can briefly hold these.
+    for _ in 0..100 {
+        assert_eq!(scan_cached_page(&disk, bucket, None, 0).await, expected);
+        if dir_listing_cache::is_cached(&listing_dir) && dir_listing_cache::is_object_cached(&object_dir) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(dir_listing_cache::is_cached(&listing_dir), "the same disk on ext4 caches its listing");
+    assert!(
+        dir_listing_cache::is_object_cached(&object_dir),
+        "the same disk on ext4 caches its objects"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn batch_version_delete_creates_its_rollback_dir_as_a_listing_mutation() {
+    use crate::disk::os::prepared_publication_test_hooks as hooks;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let bucket = "batch-rollback";
+    let object = "dir/object";
+    ensure_test_volume(&disk, bucket).await;
+    let object_dir = dir.path().join(bucket).join(object);
+    let data_dir = Uuid::new_v4();
+    let rollback_dir = Uuid::new_v4();
+    fs::create_dir_all(object_dir.join(data_dir.to_string()))
+        .await
+        .expect("data dir");
+    fs::write(object_dir.join(data_dir.to_string()).join("part.1"), b"x")
+        .await
+        .expect("part");
+    let fi = test_file_info(object, Uuid::new_v4(), Some(data_dir), None);
+    fs::write(object_dir.join(STORAGE_FORMAT_FILE), test_meta(fi.clone()))
+        .await
+        .expect("metadata");
+
+    // The batch delete stages the data dir under a new rollback directory in
+    // the object directory. Record whether the object directory's generation
+    // slot has a mutation in flight while that directory is created.
+    let (_, xl_path) = disk
+        .io_get_bucket_and_object_path(bucket, &format!("{object}/{STORAGE_FORMAT_FILE}"))
+        .expect("I/O path");
+    let io_object_dir = xl_path.parent().expect("object dir").to_path_buf();
+    let slot = dir_listing_cache::directory_slot(&io_object_dir).expect("object slot");
+    let seen = Arc::new(Mutex::new(None));
+    let record = Arc::clone(&seen);
+    let _hook = hooks::install_at(hooks::Stage::CreateDirectory, &io_object_dir.join(rollback_dir.to_string()), move || {
+        *record.lock().expect("record") = Some(dir_listing_cache::observe(slot).1);
+    });
+    disk.delete_versions_internal(
+        bucket,
+        object,
+        &[fi],
+        &DeleteOptions {
+            old_data_dir: Some(rollback_dir),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .expect("batch delete");
+    let in_flight = seen.lock().expect("record").take();
+    assert!(
+        in_flight.is_some_and(|n| n > 0),
+        "the rollback directory must be created as a namespace mutation of the object directory, saw {in_flight:?}"
     );
 }
 
@@ -17461,6 +18485,29 @@ async fn test_local_disk_disk_info() {
 
     // Clean up the test directory
     let _ = fs::remove_dir_all(&test_dir).await;
+}
+
+#[tokio::test]
+async fn test_local_disk_disk_info_concurrent_cached_reads_succeed_without_blocking() {
+    use tempfile::tempdir;
+
+    let dir = tempdir().expect("tempdir");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf8 path")).expect("endpoint");
+    let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local disk"));
+
+    let first = disk.disk_info(&DiskInfoOptions::default()).await.expect("initial disk_info");
+    assert!(first.total > 0);
+
+    let mut handles = Vec::with_capacity(32);
+    for _ in 0..32 {
+        let d = Arc::clone(&disk);
+        handles.push(tokio::spawn(async move { d.disk_info(&DiskInfoOptions::default()).await }));
+    }
+    for handle in handles {
+        let info = handle.await.expect("join").expect("cached disk_info");
+        assert_eq!(info.total, first.total);
+        assert_eq!(info.physical_device_ids, first.physical_device_ids);
+    }
 }
 
 #[tokio::test]
@@ -20485,8 +21532,13 @@ async fn buffered_resource_writer_surfaces_native_failure() {
     for operation in ["flush", "shutdown", "write"] {
         let file = tempfile::NamedTempFile::new().expect("read-only fixture");
         let (resources, gates) = test_resource_units(1);
-        let mut writer =
-            ResourceFileWriter::new(std::fs::File::open(file.path()).expect("read-only descriptor"), resources, 0, false);
+        let mut writer = ResourceFileWriter::new(
+            std::fs::File::open(file.path()).expect("read-only descriptor"),
+            resources,
+            0,
+            false,
+            write_ticket(file.path()),
+        );
         assert_eq!(writer.write(b"cannot write").await.expect("queued write"), 12);
         let error = match operation {
             "flush" => writer.flush().await.expect_err("native flush error"),
@@ -20518,6 +21570,7 @@ async fn buffered_writer_memory_denial_accepts_no_bytes_and_preserves_retry() {
         resources.with_memory_budget(memory.clone()),
         0,
         false,
+        write_ticket(file.path()),
     );
     writer.write_all(b"abcd").await.expect("initial write");
     writer.flush().await.expect("initial native completion");
@@ -20559,7 +21612,13 @@ fn buffered_resource_writer_retains_running_job_after_runtime_shutdown() {
     let memory = BackgroundMemoryBudget::new();
     memory.set_sampled_limit(29, Duration::from_secs(30));
     let resources = resources.with_memory_budget(memory.clone());
-    let mut writer = ResourceFileWriter::new(std::fs::File::create(&path).expect("shard file"), resources, 0, false);
+    let mut writer = ResourceFileWriter::new(
+        std::fs::File::create(&path).expect("shard file"),
+        resources,
+        0,
+        false,
+        write_ticket(&path),
+    );
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let ResourceWriteState::Idle(Some(inner)) = &mut writer.state else { panic!("new writer is idle") };
@@ -20675,7 +21734,9 @@ async fn direct_writer_memory_denial_preserves_backend_and_retained_storage() {
     let dir = tempfile::tempdir().expect("direct writer memory fixture");
     std::fs::create_dir(dir.path().join("bucket")).expect("bucket");
     let backend = StdBackend::new(dir.path().to_path_buf());
-    let probe = open_direct_writer(&dir.path().join("probe"), &backend.direct_io_write, None).expect("probe direct writer");
+    let probe_path = dir.path().join("probe");
+    let probe =
+        open_direct_writer(&probe_path, &backend.direct_io_write, None, &write_ticket(&probe_path)).expect("probe direct writer");
     let Some(probe) = probe else {
         eprintln!("SKIP direct_writer_memory_denial_preserves_backend_and_retained_storage: O_DIRECT unavailable");
         return;
@@ -20751,6 +21812,7 @@ fn direct_writer_retains_running_buffer_after_runtime_shutdown() {
         512,
         1024,
         Some(resources.with_memory_budget(memory.clone())),
+        write_ticket(&path),
     )
     .expect("accounted direct writer");
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();

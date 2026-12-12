@@ -64,8 +64,8 @@ path = "tests/embedded_gateway_stack_test/main.rs"
 [features]
 internode-transport = ["rustfs-ecstore/internode-transport", "rustfs-rio/internode-transport"]
 default = ["ftps", "webdav", "gcs"]
-fips = ["rustls/fips", "tokio-rustls/fips", "rustfs-tls-runtime/fips", "rustfs-ecstore/fips", "rustfs-protocols/fips", "rustfs-s3-client/fips", "rustfs-targets/fips", "rustfs-utils/fips", "rustfs-gateway-adapter/fips", "rustfs-gateway/fips", "rustfs-gateway-http/fips"]
-gcs = ["rustfs-ecstore/gcs", "dep:google-cloud-auth"]
+fips = ["rustls/fips", "tokio-rustls/fips", "rustfs-tls-runtime/fips", "rustfs-ecstore/fips", "rustfs-on-demand-migration/fips", "rustfs-protocols/fips", "rustfs-s3-client/fips", "rustfs-site-replication/fips", "rustfs-targets/fips", "rustfs-utils/fips", "rustfs-gateway-adapter/fips", "rustfs-gateway/fips", "rustfs-gateway-http/fips", "rustfs-connect/fips", "rustfs-s3vectors-protocol/fips", "rustfs-s3tables-protocol/fips"]
+gcs = ["rustfs-ecstore/gcs", "rustfs-on-demand-migration/gcs"]
 metrics-gpu = ["rustfs-obs/gpu"]
 ftps = ["rustfs-protocols/ftps"]
 swift = ["rustfs-protocols/swift"]
@@ -79,9 +79,9 @@ full = ["metrics-gpu", "ftps", "swift", "webdav", "sftp", "pyroscope", "gcs"]
 corpus-record = ["dep:rustfs-gateway-corpus-recorder"]
 e2e-test-hooks = ["rustfs-ecstore/e2e-test-hooks", "rustfs-scanner/e2e-test-hooks"]
 # Shortens Connect credentials only in debug E2E builds.
-connect-e2e-short-credentials = []
+connect-e2e-short-credentials = ["rustfs-connect/connect-e2e-short-credentials"]
 # Builds the dedicated rustfs-cli-e2e target with a build-time public enrollment root.
-offline-enrollment-e2e-root = []
+offline-enrollment-e2e-root = ["rustfs-connect/offline-enrollment-e2e-root"]
 m-compatible = ["rustfs-ecstore/m-compatible", "rustfs-sse/m-compatible"]
 # Registers the node-local, non-durable `memory` bucket engine (tests and
 # benchmarks of the bucket engine framework; single-node deployments only).
@@ -92,7 +92,7 @@ bucket-engines = ["dep:rustfs-kvcache"]
 cuobject = ["dep:rustfs-cuobject", "rustfs-cuobject/server"]
 # NIXL/UCX transport for S3-over-RDMA; replaces cuobject when both are enabled.
 nixl = ["dep:rustfs-nixl", "rustfs-nixl/sys"]
-pyroscope = ["rustfs-obs/pyroscope", "dep:pyroscope", "dep:object", "dep:symbolic-demangle"]
+pyroscope = ["rustfs-obs/pyroscope", "rustfs-connect/pyroscope"]
 # Tokio runtime telemetry. Requires `--cfg tokio_unstable`; use `make build-profiling`.
 dial9 = ["rustfs-obs/dial9"]
 # Diagnostic-only Rust GlobalAlloc live-byte accounting; adds per-allocation atomic updates.
@@ -147,12 +147,16 @@ hotpath = [
     "rustfs-rio/hotpath",
     "rustfs-s3-ops/hotpath",
     "rustfs-s3-types/hotpath",
+    "rustfs-s3tables-protocol/hotpath",
     "rustfs-s3select-api/hotpath",
     "rustfs-s3select-query/hotpath",
+    "rustfs-s3vectors-protocol/hotpath",
     "rustfs-scanner/hotpath",
     "rustfs-security-governance/hotpath",
     "rustfs-signer/hotpath",
     "rustfs-storage-api/hotpath",
+    "rustfs-table-catalog/hotpath",
+    "rustfs-table-iceberg/hotpath",
     "rustfs-targets/hotpath",
     "rustfs-tls-runtime/hotpath",
     "rustfs-trusted-proxies/hotpath",
@@ -191,12 +195,16 @@ hotpath-alloc = [
     "rustfs-rio/hotpath-alloc",
     "rustfs-s3-ops/hotpath-alloc",
     "rustfs-s3-types/hotpath-alloc",
+    "rustfs-s3tables-protocol/hotpath-alloc",
     "rustfs-s3select-api/hotpath-alloc",
     "rustfs-s3select-query/hotpath-alloc",
+    "rustfs-s3vectors-protocol/hotpath-alloc",
     "rustfs-scanner/hotpath-alloc",
     "rustfs-security-governance/hotpath-alloc",
     "rustfs-signer/hotpath-alloc",
     "rustfs-storage-api/hotpath-alloc",
+    "rustfs-table-catalog/hotpath-alloc",
+    "rustfs-table-iceberg/hotpath-alloc",
     "rustfs-targets/hotpath-alloc",
     "rustfs-tls-runtime/hotpath-alloc",
     "rustfs-trusted-proxies/hotpath-alloc",
@@ -235,12 +243,16 @@ hotpath-cpu = [
     "rustfs-rio/hotpath-cpu",
     "rustfs-s3-ops/hotpath-cpu",
     "rustfs-s3-types/hotpath-cpu",
+    "rustfs-s3tables-protocol/hotpath-cpu",
     "rustfs-s3select-api/hotpath-cpu",
     "rustfs-s3select-query/hotpath-cpu",
+    "rustfs-s3vectors-protocol/hotpath-cpu",
     "rustfs-scanner/hotpath-cpu",
     "rustfs-security-governance/hotpath-cpu",
     "rustfs-signer/hotpath-cpu",
     "rustfs-storage-api/hotpath-cpu",
+    "rustfs-table-catalog/hotpath-cpu",
+    "rustfs-table-iceberg/hotpath-cpu",
     "rustfs-targets/hotpath-cpu",
     "rustfs-tls-runtime/hotpath-cpu",
     "rustfs-trusted-proxies/hotpath-cpu",
@@ -253,21 +265,16 @@ hotpath-cpu = [
 workspace = true
 
 [dependencies]
-lance = { workspace = true }
-lance-core = { workspace = true }
-lance-file = { workspace = true }
-lance-index = { workspace = true }
-lance-io = { workspace = true }
-lance-table = { workspace = true }
-object_store_lance = { workspace = true }
 hotpath.workspace = true
 # RustFS Internal Crates
 rustfs-heal = { workspace = true }
 rustfs-audit = { workspace = true }
+rustfs-cgroup-resources = { workspace = true }
 rustfs-common = { workspace = true }
 rustfs-heal-contracts = { workspace = true }
 rustfs-scanner-metrics = { workspace = true }
 rustfs-config = { workspace = true, features = ["notify", "server-config-model"] }
+rustfs-connect = { workspace = true }
 rustfs-crypto = { workspace = true }
 rustfs-credentials = { workspace = true }
 rustfs-ecstore = { workspace = true }
@@ -298,24 +305,31 @@ rustfs-rio = { workspace = true }
 rustfs-s3-client = { workspace = true }
 rustfs-s3-types = { workspace = true }
 rustfs-s3-ops = { workspace = true }
+rustfs-s3tables-protocol = { workspace = true }
+rustfs-site-replication = { workspace = true }
 rustfs-sse = { workspace = true }
 rustfs-security-governance = { workspace = true }
 rustfs-data-usage = { workspace = true }
 rustfs-s3select-api = { workspace = true, default-features = true }
 rustfs-s3select-query = { workspace = true }
+rustfs-s3vectors-protocol = { workspace = true }
 rustfs-bucket-engine = { workspace = true }
 rustfs-kvcache = { workspace = true, optional = true }
 rustfs-extension-schema = { workspace = true }
 rustfs-targets = { workspace = true }
 rustfs-storage-api = { workspace = true }
+rustfs-table-catalog = { workspace = true }
+rustfs-table-iceberg = { workspace = true }
 rustfs-tls-runtime = { workspace = true }
 rustfs-trusted-proxies = { workspace = true }
 rustfs-utils = { workspace = true, features = ["compress", "crypto", "egress", "hash", "http", "io", "net", "obj", "os", "path", "string"] }
+rustfs-vector-lance = { workspace = true }
 rustfs-zip = { workspace = true }
 rustfs-io-core = { workspace = true }
 rustfs-io-metrics = { workspace = true }
 rustfs-object-capacity = { workspace = true }
 rustfs-object-data-cache = { workspace = true, features = ["cache"] }
+rustfs-on-demand-migration = { workspace = true }
 rustfs-concurrency = { workspace = true }
 rustfs-scanner = { workspace = true }
 tempfile = { workspace = true }
@@ -340,9 +354,7 @@ reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "ch
 socket2 = { workspace = true, features = ["all"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "process", "io-util", "fs"] }
 tokio-rustls = { workspace = true, default-features = false, features = ["logging", "tls12", "aws-lc-rs"] }
-aws-smithy-runtime-api = { workspace = true, features = ["http-1x"] }
 aws-smithy-types = { workspace = true }
-google-cloud-auth = { workspace = true, optional = true }
 moka = { workspace = true, features = ["future", "sync"] }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 aws-sdk-s3 = { workspace = true, default-features = false, features = ["sigv4a", "default-https-client", "rt-tokio"] }
@@ -372,7 +384,6 @@ snap.workspace = true
 zstd.workspace = true
 
 # Cryptography and Security
-ed25519-dalek.workspace = true
 rustls = { workspace = true, default-features = false, features = ["aws-lc-rs", "logging", "tls12", "prefer-post-quantum", "std"] }
 rustls-pki-types = { workspace = true }
 rustix = { workspace = true, features = ["param", "fs", "process", "time"] }
@@ -419,7 +430,6 @@ chacha20poly1305 = { workspace = true }
 # Observability and Metrics
 metrics = { workspace = true }
 opentelemetry = { workspace = true }
-opentelemetry-proto = { workspace = true, features = ["trace"] }
 tracing-opentelemetry = { workspace = true }
 # Data structures
 hashbrown = { workspace = true, features = ["serde", "rayon"] }
@@ -429,21 +439,22 @@ rustfs-mimalloc = { workspace = true }
 libsystemd.workspace = true
 rustfs-mimalloc = { workspace = true, features = ["no_thp"] }
 
-[target.'cfg(any(all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")), all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
-pyroscope = { workspace = true, optional = true, features = ["backend-pprof-rs"] }
-
-[target.'cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-object = { workspace = true, optional = true, features = ["read", "std", "elf"] }
-symbolic-demangle = { version = "=13.9.0", default-features = false, features = ["rust"], optional = true }
-
 [dev-dependencies]
+ed25519-dalek.workspace = true
+opentelemetry-proto = { workspace = true, features = ["trace"] }
+rustfs-connect = { workspace = true, features = ["test-util"] }
 h2.workspace = true
 aws-sdk-s3vectors = { workspace = true, features = ["rt-tokio"] }
 aws-sdk-s3tables = { workspace = true, features = ["rt-tokio"] }
 aws-smithy-http-client = { workspace = true, features = ["default-client", "rt-tokio"] }
+aws-smithy-runtime-api = { workspace = true, features = ["http-1x"] }
 rustfs-targets = { workspace = true, features = ["test-support"] }
+rustfs-table-catalog = { workspace = true, features = ["test-support"] }
+rustfs-table-iceberg = { workspace = true, features = ["test-support"] }
 uuid = { workspace = true, features = ["v4", "v5", "fast-rng", "macro-diagnostics"] }
 rustfs-iam = { workspace = true, features = ["test-util"] }
+rustfs-on-demand-migration = { workspace = true, features = ["test-util"] }
+rustfs-site-replication = { workspace = true, features = ["test-util"] }
 rustfs-sse = { workspace = true, features = ["test-util"] }
 rustfs-s3-types = { workspace = true, features = ["http-response"] }
 s3s = { git = "https://github.com/s3s-project/s3s", rev = "5761ddfe4c509fcac87e3b99fd5bd9e176b442c0", features = ["minio"] }
@@ -468,4 +479,5 @@ zip = { workspace = true }
 # the ecstore `api::tier::test_util` facade module (rustfs/backlog#1148 ilm-6).
 rustfs-ecstore = { workspace = true, features = ["test-util"] }
 rustfs-heal = { workspace = true, features = ["test-util"] }
+rustfs-vector-lance = { workspace = true, features = ["test-support"] }
 rustfs-console-assets = { workspace = true, features = ["test-fixtures"] }

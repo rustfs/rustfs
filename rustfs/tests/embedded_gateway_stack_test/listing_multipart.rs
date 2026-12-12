@@ -238,7 +238,26 @@ async fn the_listing_names_every_stored_key(server: RustFSServer) {
             .await
             .expect("ListObjects");
         assert_eq!(first.is_truncated(), Some(true));
-        assert_eq!(first.next_marker(), Some(expected[0].as_str()), "{encoding:?}");
+        assert_eq!(
+            first.next_marker(),
+            None,
+            "ListObjects without a delimiter omits NextMarker: {encoding:?}"
+        );
+
+        let delimited = client
+            .list_objects()
+            .bucket(LISTED_BUCKET)
+            .set_encoding_type(encoding.clone())
+            .delimiter("/")
+            .max_keys(1)
+            .send()
+            .await
+            .expect("ListObjects with a delimiter");
+        assert_eq!(delimited.is_truncated(), Some(true));
+        assert!(
+            delimited.next_marker().is_some(),
+            "a delimited truncated page carries NextMarker: {encoding:?}"
+        );
 
         let versions = client
             .list_object_versions()

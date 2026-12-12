@@ -529,6 +529,10 @@ fn parse_commit_receipt(bytes: &[u8]) -> Result<CommitReceipt> {
     })
 }
 
+pub(super) fn receipt_matches_logged_intent(bytes: &[u8], journal: &DeleteRecoveryJournal) -> Option<bool> {
+    parse_commit_receipt(bytes).ok().map(|receipt| receipt.journal == *journal)
+}
+
 pub(super) struct DeletePreparationContext {
     pub transaction: Uuid,
     pub bucket_incarnation: Option<Uuid>,
@@ -2177,7 +2181,7 @@ impl LocalDisk {
         let root = self.io_get_object_path(volume, object)?;
         let volume = volume.to_owned();
         let object = object.to_owned();
-        let lease = os::acquire_namespace_mutation_lease_with_owner(&root, owner).await;
+        let lease = os::acquire_namespace_observation_lease(&root, owner).await;
         let recovery_scope = recovery_operation_scope();
         os::run_blocking_namespace_operation(lease, move || {
             Ok((|| {
@@ -2241,7 +2245,7 @@ impl LocalDisk {
             return Err(DiskError::InvalidPath);
         }
         let path = build_local_disk_bucket_path(self.io_root(), volume);
-        Ok(os::acquire_namespace_mutation_lease_with_owner(&path, None).await)
+        Ok(os::acquire_namespace_observation_lease(&path, None).await)
     }
 
     pub(in crate::disk) fn advance_background_delete_discovery(
@@ -2421,7 +2425,7 @@ impl LocalDisk {
         session: DiscoverySession,
         limit: u32,
     ) -> Result<(Vec<DeleteTransactionId>, Option<DiscoverySession>)> {
-        let lease = os::acquire_namespace_mutation_lease_with_owner(path, None).await;
+        let lease = os::acquire_namespace_observation_lease(path, None).await;
         self.validate_delete_discovery_owner(&session)?;
         // A discovery page can lstat thousands of entries on a cold tree. The
         // one-worker foreground lane also serves GET metadata reads, so a page
@@ -2453,7 +2457,7 @@ impl LocalDisk {
         }
         let path = self.delete_discovery_path(volume, Some(object))?;
         let session = self.new_delete_discovery_session(volume, Some(object), &path)?;
-        let lease = os::acquire_namespace_mutation_lease_with_owner(&path, None).await;
+        let lease = os::acquire_namespace_observation_lease(&path, None).await;
         self.validate_delete_discovery_owner(&session)?;
         // The blocking owner drops every directory handle even if the RPC waiter disappears.
         // A partial inventory is never evidence of absence and never enters DISCOVERY_SESSIONS.
@@ -2576,33 +2580,17 @@ impl LocalDisk {
         transaction: Uuid,
         max_entries: u32,
     ) -> Result<super::super::BoundedDeleteRecoveryInspection> {
-        if !safe_path(object, false)
-            || transaction.is_nil()
-            || !(1..=super::super::DELETE_RECOVERY_MAX_INSPECTION_ENTRIES).contains(&max_entries)
-        {
+        if !(1..=super::super::DELETE_RECOVERY_MAX_INSPECTION_ENTRIES).contains(&max_entries) {
             return Err(DiskError::InvalidPath);
         }
-        let root = self.get_object_path(volume, object)?;
-        let owner = os::acquire_metadata_mutation_lease(&root, None).await;
-        let lease = os::acquire_namespace_mutation_lease_with_owner(&root, Some(owner)).await;
-        let volume = volume.to_owned();
-        let object = object.to_owned();
-        // Same lane as the unbounded inspection: a bulk delete inspects one
-        // transaction per key on every drive, and the one-worker foreground
-        // namespace lane would serialize those behind every other mutation.
-        os::run_blocking_namespace_operation_with_sync(lease, true, move || {
-            let budget = crate::object_api::DeleteRecoveryWorkBudget::new(max_entries);
-            Ok(
-                inspection_with_markers_bounded(&root, &volume, &object, transaction, Some(&budget)).map(|(inspection, _)| {
-                    super::super::BoundedDeleteRecoveryInspection {
-                        inspection,
-                        visited: max_entries - budget.remaining(),
-                    }
-                }),
-            )
+        let budget = Arc::new(crate::object_api::DeleteRecoveryWorkBudget::new(max_entries));
+        let inspection = self
+            .observe_delete_recovery(volume, object, transaction, Some(Arc::clone(&budget)))
+            .await?;
+        Ok(super::super::BoundedDeleteRecoveryInspection {
+            inspection,
+            visited: max_entries - budget.remaining(),
         })
-        .await
-        .map_err(to_file_error)?
     }
 
     pub(super) async fn delete_recovery_inspect(
@@ -2611,12 +2599,30 @@ impl LocalDisk {
         object: &str,
         transaction: Uuid,
     ) -> Result<DeleteRecoveryInspection> {
+        self.observe_delete_recovery(volume, object, transaction, None).await
+    }
+
+    async fn observe_delete_recovery(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+        budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
+    ) -> Result<DeleteRecoveryInspection> {
         if !safe_path(object, false) || transaction.is_nil() {
             return Err(DiskError::InvalidPath);
         }
         let object_path = self.get_object_path(volume, object)?;
-        let owner: Option<Arc<dyn Send + Sync>> = Some(os::acquire_metadata_mutation_lease(&object_path, None).await);
-        self.delete_recovery_inspect_owned(volume, object, transaction, owner).await
+        let metadata = os::acquire_metadata_observation_lease(&object_path).await;
+        let (inspection, _) = self
+            .delete_recovery_inspect_owned_with_markers(volume, object, transaction, Some(metadata.clone()), budget)
+            .await?;
+        let committed = matches!(
+            inspection.state,
+            DeleteRecoveryState::QuorumCommitted | DeleteRecoveryState::CommitFinished
+        );
+        metadata.validate_delete_observation(transaction, committed)?;
+        Ok(inspection)
     }
 
     pub(super) async fn delete_recovery_inspect_owned(
@@ -2627,7 +2633,7 @@ impl LocalDisk {
         owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<DeleteRecoveryInspection> {
         Ok(self
-            .delete_recovery_inspect_owned_with_markers(volume, object, transaction, owner)
+            .delete_recovery_inspect_owned_with_markers(volume, object, transaction, owner, None)
             .await?
             .0)
     }
@@ -2638,25 +2644,17 @@ impl LocalDisk {
         object: &str,
         transaction: Uuid,
         owner: Option<Arc<dyn Send + Sync>>,
+        budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
     ) -> Result<(DeleteRecoveryInspection, bool)> {
         let root = self.io_get_object_path(volume, object)?;
         self.io_get_object_path(volume, &format!("{object}/{transaction}"))?;
         let volume = volume.to_owned();
         let object = object.to_owned();
-        let lease = os::acquire_namespace_mutation_lease_with_owner(&root, owner).await;
-        let scope = recovery_operation_scope();
-        // Journal inspections ride the durable-mutation lane (the fused delete
-        // prepare already does): a bulk delete publishes one transaction per
-        // key, and the one-worker foreground namespace lane would serialize
-        // those per-drive publishes behind every other mutation.
+        let lease = os::acquire_namespace_observation_lease(&root, owner).await;
+        let budget = budget.or_else(|| recovery_operation_scope().map(|scope| Arc::clone(&scope.budget)));
+        // Bulk recovery snapshots share the fsync lane with discovery.
         os::run_blocking_namespace_operation_with_sync(lease, true, move || {
-            Ok(inspection_with_markers_bounded(
-                &root,
-                &volume,
-                &object,
-                transaction,
-                scope.as_ref().map(|scope| scope.budget.as_ref()),
-            ))
+            Ok(inspection_with_markers_bounded(&root, &volume, &object, transaction, budget.as_deref()))
         })
         .await
         .map_err(to_file_error)?
@@ -2946,7 +2944,7 @@ impl LocalDisk {
             return Err(DiskError::InvalidPath);
         }
         let object_path = self.get_object_path(volume, object)?;
-        let metadata_owner = os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await;
+        let metadata_owner = os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await?;
         let volume_guard = os::disk_volume_mutation_lock(&self.root, volume).read_owned().await;
         let owner: Option<Arc<dyn Send + Sync>> = Some(Arc::new((metadata_owner, volume_guard)));
         self.delete_recovery_settle_owned(volume, object, transaction, expected_fingerprint, action, owner)
@@ -2990,7 +2988,7 @@ impl LocalDisk {
         }
 
         let (mut observed, mut has_data_dir_work) = self
-            .delete_recovery_inspect_owned_with_markers(volume, object, transaction, owner.clone())
+            .delete_recovery_inspect_owned_with_markers(volume, object, transaction, owner.clone(), None)
             .await?;
         if observed.fingerprint != expected_fingerprint {
             return Err(DiskError::OutdatedXLMeta);
@@ -3203,7 +3201,7 @@ impl LocalDisk {
                 )
                 .await?;
                 (observed, has_data_dir_work) = self
-                    .delete_recovery_inspect_owned_with_markers(volume, object, transaction, owner.clone())
+                    .delete_recovery_inspect_owned_with_markers(volume, object, transaction, owner.clone(), None)
                     .await?;
             } else {
                 return Ok(observed);
@@ -3800,11 +3798,16 @@ impl LocalDisk {
 
         let recovery_scope = recovery_operation_scope();
         let reserve = self.delete_reserve.clone();
+        let delete_log = self.delete_log.clone().filter(|_| sync);
+        let log_root = self.io_root().to_path_buf();
+        let log_lock = metadata_lock.clone();
         type FusedStage1Outcome = Option<(Option<Uuid>, PathBuf, PreparedDeleteReceiptEntry)>;
+        let publication_root = self.publication_root.clone();
         let res = os::run_blocking_namespace_operation_with_sync(
             lease,
             sync,
             move || -> std::io::Result<Result<FusedStage1Outcome>> {
+                let _publication_root = publication_root;
                 #[cfg(unix)]
                 let file_path_dir = match preopened_dir {
                     #[cfg(target_os = "linux")]
@@ -3825,6 +3828,7 @@ impl LocalDisk {
                     None
                 };
                 let buf = match read_child_regular_bytes(file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path) {
+                    Ok(buf) if buf.is_empty() => return Ok(Ok(None)),
                     Ok(buf) => buf,
                     Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Ok(None)),
                     Err(err) => return Err(err),
@@ -3847,7 +3851,13 @@ impl LocalDisk {
                             .iter()
                             .map(|v| generation(v.into_fileinfo(&volume_str, &object_str, true)?))
                             .collect::<Result<_>>()?;
-                        let old_dir = meta.delete_version(&fi_clone)?;
+                        let old_dir = match meta.delete_version(&fi_clone) {
+                            Ok(dir) => dir,
+                            Err(rustfs_filemeta::Error::FileNotFound | rustfs_filemeta::Error::FileVersionNotFound) => {
+                                return Ok(None);
+                            }
+                            Err(err) => return Err(err.into()),
+                        };
                         if old_dir.is_some_and(|dir| dir == transaction || dir.is_nil()) {
                             return Err(DiskError::FileCorrupt);
                         }
@@ -3938,7 +3948,7 @@ impl LocalDisk {
                         Ok(None) => return Ok(Ok(None)),
                         Err(err) => return Ok(Err(err)),
                     };
-                let (staged, rollback_dir_fd) = reserve.retry_after_enospc(|| {
+                let create_private_stage = || {
                     let staged = match tempfile::Builder::new().prefix("delete-prep-").tempdir_in(&staging_root) {
                         Ok(dir) => dir,
                         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -3952,7 +3962,7 @@ impl LocalDisk {
                     let rollback_dir_fd = open_dir_fd(&staged_dir).ok().map(Arc::new);
                     #[cfg(not(unix))]
                     let rollback_dir_fd: Option<Arc<std::fs::File>> = None;
-                    if link_child_files_in_dirs(
+                    let backup_to_sync = if link_child_files_in_dirs(
                         file_path_dir.as_deref(),
                         STORAGE_FORMAT_FILE,
                         &file_path,
@@ -3968,31 +3978,80 @@ impl LocalDisk {
                             &staged_dir,
                             &buf,
                         )?;
-                        if sync && !buf.is_empty() {
-                            file.sync_data()?;
-                        }
-                    }
-                    let mut written_files = Vec::with_capacity(2);
+                        sync.then_some(file)
+                    } else {
+                        None
+                    };
+                    let mut prepared_to_sync = None;
                     for (name, bytes) in [(TARGET, target.as_deref()), (PREPARED, Some(journal_raw.as_slice()))] {
                         let Some(bytes) = bytes else {
                             continue;
                         };
                         let file = create_and_write_child_file_in_dir(rollback_dir_fd.as_deref(), name, &staged_dir, bytes)?;
                         if sync && !bytes.is_empty() {
-                            written_files.push(file);
+                            if name == TARGET {
+                                // The surviving head must be durable before publication in either protocol.
+                                file.sync_data()?;
+                            } else {
+                                prepared_to_sync = Some(file);
+                            }
                         }
-                    }
-                    for file in written_files {
-                        file.sync_data()?;
-                    }
-                    if sync {
-                        os::fsync_directory_handle_std(&staged_dir, rollback_dir_fd.as_deref())?;
                     }
                     #[cfg(test)]
                     preparation_io_fault::run(&destination)?;
-                    Ok((staged, rollback_dir_fd))
-                })?;
+                    Ok((staged, rollback_dir_fd, [backup_to_sync, prepared_to_sync]))
+                };
+                let private_stage = reserve.retry_after_enospc(&create_private_stage)?;
                 let tx_name = transaction.to_string();
+                // Occupied or unscanned transaction directories use the legacy protocol.
+                // Writes to private staging do not publish a transaction.
+                let logged = match delete_log.as_ref().filter(|_| destination_missing) {
+                    Some(log) => match (bucket_path.strip_prefix(&log_root), file_path.strip_prefix(&log_root)) {
+                        (Ok(bucket_dir), Ok(object_dir)) => {
+                            let intent = delete_log::Intent {
+                                transaction,
+                                bucket_dir,
+                                object_dir,
+                                data_dir: old_dir,
+                                prepared: &journal_raw,
+                                original: &buf,
+                                target: target.as_deref(),
+                            };
+                            match log.log_intent(&intent, &log_lock)? {
+                                Some(lsn) => {
+                                    log.wait(lsn)?;
+                                    Some((log, object_dir))
+                                }
+                                None => None,
+                            }
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                };
+                let barrier = sync && logged.is_none();
+                let (staged, rollback_dir_fd) = if barrier {
+                    let mut first_stage = Some(private_stage);
+                    reserve.retry_after_enospc(|| {
+                        // A retry needs new files and fresh writes. A second sync
+                        // on a file with failed writeback cannot repair lost data.
+                        let (staged, dir, files) = match first_stage.take() {
+                            Some(stage) => stage,
+                            None => create_private_stage()?,
+                        };
+                        #[cfg(test)]
+                        preparation_io_fault::run(&destination.join(PREPARED))?;
+                        for file in files.into_iter().flatten() {
+                            file.sync_data()?;
+                        }
+                        os::fsync_directory_handle_std(staged.path(), dir.as_deref())?;
+                        Ok((staged, dir))
+                    })?
+                } else {
+                    let (staged, dir, _) = private_stage;
+                    (staged, dir)
+                };
+
                 if !destination_missing {
                     match std::fs::symlink_metadata(&destination) {
                         Ok(metadata) if metadata.is_dir() => {
@@ -4009,102 +4068,160 @@ impl LocalDisk {
                     }
                 }
                 let staged_dir = staged.keep();
-                os::record_native_publication(&destination);
-                if let Err(err) = reserve
-                    .retry_after_enospc(|| rename_into_dir_fd(&staged_dir, file_path_dir.as_deref(), &tx_name, &destination))
-                {
-                    let _ = std::fs::remove_dir_all(&staged_dir);
-                    return Err(err);
-                }
-                let old_data_path = old_dir
-                    .map(|uuid| (uuid.to_string(), file_path.join(uuid.to_string())))
-                    .filter(|(_, p)| old_data_dir_state.unwrap_or_else(|| p.is_dir()));
-                if sync && let Err(err) = os::fsync_directory_handle_std(&file_path, file_path_dir.as_deref()) {
-                    let _ = std::fs::remove_dir_all(&destination);
-                    return Err(err);
-                }
-                #[cfg(all(test, unix))]
-                fused_prepare_checkpoint::run(&file_path);
-                let mut reserved_data_path = None;
-                if let Some((old_dir_name, old_path)) = old_data_path {
-                    let reserved_name = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
-                    let old_dir_file = open_child_dir_fd(file_path_dir.as_deref(), &old_dir_name, &old_path);
-                    let reserve_res = reserve.retry_after_enospc(|| -> std::io::Result<()> {
-                        #[cfg(test)]
-                        preparation_io_fault::run(&old_path.join(&reserved_name))?;
-                        let marker = create_and_write_child_file_in_dir(old_dir_file.as_ref(), &reserved_name, &old_path, &[])?;
-                        if sync {
-                            marker.sync_all()?;
-                            os::fsync_directory_handle_std(&old_path, old_dir_file.as_ref())?;
-                        }
-                        Ok(())
-                    });
-                    if let Err(err) = reserve_res {
-                        let _ = unlink_child_file(old_dir_file.as_ref(), &reserved_name, &old_path.join(&reserved_name));
+                let mut directory_published = false;
+                let publication = (|| -> std::io::Result<bool> {
+                    os::record_native_publication(&destination);
+                    if let Err(err) = reserve
+                        .retry_after_enospc(|| rename_into_dir_fd(&staged_dir, file_path_dir.as_deref(), &tx_name, &destination))
+                    {
+                        let _ = std::fs::remove_dir_all(&staged_dir);
+                        return Err(err);
+                    }
+                    directory_published = true;
+                    let old_data_path = old_dir
+                        .map(|uuid| (uuid.to_string(), file_path.join(uuid.to_string())))
+                        .filter(|(_, p)| old_data_dir_state.unwrap_or_else(|| p.is_dir()));
+                    if barrier && let Err(err) = os::fsync_directory_handle_std(&file_path, file_path_dir.as_deref()) {
                         let _ = std::fs::remove_dir_all(&destination);
                         return Err(err);
                     }
-                    reserved_data_path = Some((old_path, reserved_name, old_dir_file));
-                }
-                if let Some(ref target_bytes) = target {
-                    // A provisional head must stay outside the published recovery transaction.
-                    let target_in_rollback = destination.join(TARGET);
-                    let linked_xl = staging_root.join(format!("delete-xl-{transaction}"));
-                    os::record_native_publication(&xl_path);
-                    let linked = match link_from_dir_fd(rollback_dir_fd.as_deref(), TARGET, &target_in_rollback, &linked_xl) {
-                        Ok(()) => true,
-                        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                            let _ = std::fs::remove_file(&linked_xl);
-                            link_from_dir_fd(rollback_dir_fd.as_deref(), TARGET, &target_in_rollback, &linked_xl).is_ok()
-                        }
-                        Err(_) => false,
-                    };
-                    let write_res = if linked {
-                        let rename_res = reserve.retry_after_enospc(|| {
-                            rename_into_dir_fd(&linked_xl, file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
+                    #[cfg(all(test, unix))]
+                    fused_prepare_checkpoint::run(&file_path);
+                    let mut reserved_data_path = None;
+                    if let Some((old_dir_name, old_path)) = old_data_path {
+                        let reserved_name = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
+                        let old_dir_file = open_child_dir_fd(file_path_dir.as_deref(), &old_dir_name, &old_path);
+                        let reserve_res = reserve.retry_after_enospc(|| -> std::io::Result<()> {
+                            #[cfg(test)]
+                            preparation_io_fault::run(&old_path.join(&reserved_name))?;
+                            let marker =
+                                create_and_write_child_file_in_dir(old_dir_file.as_ref(), &reserved_name, &old_path, &[])?;
+                            if barrier {
+                                marker.sync_all()?;
+                                os::fsync_directory_handle_std(&old_path, old_dir_file.as_ref())?;
+                            }
+                            Ok(())
                         });
-                        if rename_res.is_err() {
-                            let _ = std::fs::remove_file(&linked_xl);
+                        if let Err(err) = reserve_res {
+                            if logged.is_none() {
+                                let _ = unlink_child_file(old_dir_file.as_ref(), &reserved_name, &old_path.join(&reserved_name));
+                                let _ = std::fs::remove_dir_all(&destination);
+                            }
+                            return Err(err);
                         }
-                        rename_res
-                    } else {
-                        (|| -> std::io::Result<()> {
-                            let staged_xl =
-                                reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, target_bytes, sync))?;
-                            reserve.retry_after_enospc(|| {
-                                rename_into_dir_fd(staged_xl.path(), file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
-                            })
-                        })()
-                    };
-                    if let Err(err) = write_res {
-                        if let Some((old_path, reserved_name, old_dir_file)) = &reserved_data_path {
-                            let _ = unlink_child_file(old_dir_file.as_ref(), reserved_name, &old_path.join(reserved_name));
+                        reserved_data_path = Some((old_path, reserved_name, old_dir_file));
+                    }
+                    if let Some(ref target_bytes) = target {
+                        // A provisional head must stay outside the published recovery transaction.
+                        let target_in_rollback = destination.join(TARGET);
+                        let linked_xl = staging_root.join(format!("delete-xl-{}", Uuid::new_v4()));
+                        os::record_native_publication(&xl_path);
+                        let linked = match link_from_dir_fd(rollback_dir_fd.as_deref(), TARGET, &target_in_rollback, &linked_xl) {
+                            Ok(()) => true,
+                            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                                let _ = std::fs::remove_file(&linked_xl);
+                                link_from_dir_fd(rollback_dir_fd.as_deref(), TARGET, &target_in_rollback, &linked_xl).is_ok()
+                            }
+                            Err(_) => false,
+                        };
+                        let write_res = if linked {
+                            let rename_res = reserve.retry_after_enospc(|| {
+                                rename_into_dir_fd(&linked_xl, file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
+                            });
+                            if rename_res.is_err() {
+                                let _ = std::fs::remove_file(&linked_xl);
+                            }
+                            rename_res
+                        } else {
+                            (|| -> std::io::Result<()> {
+                                let staged_xl =
+                                    reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, target_bytes, sync))?;
+                                reserve.retry_after_enospc(|| {
+                                    rename_into_dir_fd(staged_xl.path(), file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
+                                })
+                            })()
+                        };
+                        if let Err(err) = write_res {
+                            if logged.is_none() {
+                                if let Some((old_path, reserved_name, old_dir_file)) = &reserved_data_path {
+                                    let _ =
+                                        unlink_child_file(old_dir_file.as_ref(), reserved_name, &old_path.join(reserved_name));
+                                }
+                                let _ = std::fs::remove_dir_all(&destination);
+                            }
+                            return Err(err);
                         }
-                        let _ = std::fs::remove_dir_all(&destination);
+                    } else if let Err(err) = unlink_child_file(file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
+                        && err.kind() != ErrorKind::NotFound
+                    {
+                        if logged.is_none() {
+                            if let Some((old_path, reserved_name, old_dir_file)) = &reserved_data_path {
+                                let _ = unlink_child_file(old_dir_file.as_ref(), reserved_name, &old_path.join(reserved_name));
+                            }
+                            let _ = std::fs::remove_dir_all(&destination);
+                        }
                         return Err(err);
                     }
-                } else if let Err(err) = unlink_child_file(file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
-                    && err.kind() != ErrorKind::NotFound
-                {
-                    if let Some((old_path, reserved_name, old_dir_file)) = &reserved_data_path {
-                        let _ = unlink_child_file(old_dir_file.as_ref(), reserved_name, &old_path.join(reserved_name));
+                    if barrier {
+                        os::fsync_directory_handle_std(&file_path, file_path_dir.as_deref())?;
                     }
-                    let _ = std::fs::remove_dir_all(&destination);
-                    return Err(err);
-                }
-                if sync {
-                    os::fsync_directory_handle_std(&file_path, file_path_dir.as_deref())?;
-                }
-                let had_old_data_dir = reserved_data_path.is_some();
-                if let Some((old_path, reserved_name, old_dir_file)) = reserved_data_path {
-                    let recovery_name = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
-                    match rename_in_same_dir_fd_in_dir(old_dir_file.as_ref(), &reserved_name, &recovery_name, &old_path) {
-                        Ok(()) if sync => os::fsync_directory_handle_std(&old_path, old_dir_file.as_ref())?,
-                        Ok(()) => {}
-                        Err(err) if err.kind() == ErrorKind::NotFound => {}
-                        Err(err) => return Err(err),
+                    let had_old_data_dir = reserved_data_path.is_some();
+                    if let Some((old_path, reserved_name, old_dir_file)) = reserved_data_path {
+                        let recovery_name = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
+                        match rename_in_same_dir_fd_in_dir(old_dir_file.as_ref(), &reserved_name, &recovery_name, &old_path) {
+                            Ok(()) if barrier => os::fsync_directory_handle_std(&old_path, old_dir_file.as_ref())?,
+                            Ok(()) => {}
+                            Err(err) if err.kind() == ErrorKind::NotFound => {}
+                            Err(err) => return Err(err),
+                        }
                     }
-                }
+                    Ok(had_old_data_dir)
+                })();
+                let had_old_data_dir = match publication {
+                    Ok(had_old_data_dir) => had_old_data_dir,
+                    Err(err) => {
+                        if let Some((log, relative)) = logged {
+                            // An owned PREPARED record is sufficient for legacy recovery.
+                            // An unpublished, unchanged key can be handed over with no journal.
+                            let (can_handover, cancelled) = match std::fs::symlink_metadata(&destination) {
+                                Ok(metadata) if metadata.is_dir() => {
+                                    let published_dir = open_child_dir_fd(file_path_dir.as_deref(), &tx_name, &destination);
+                                    let transaction_file_matches = |name: &str, expected: &[u8]| {
+                                        read_child_regular_bytes(published_dir.as_ref(), name, &destination.join(name))
+                                            .is_ok_and(|bytes| bytes == expected)
+                                    };
+                                    let owns_transaction = transaction_file_matches(PREPARED, &journal_raw)
+                                        && transaction_file_matches(STORAGE_FORMAT_FILE_BACKUP, &buf)
+                                        && match target.as_deref() {
+                                            Some(expected) => transaction_file_matches(TARGET, expected),
+                                            None => matches!(
+                                                read_child_regular_bytes(published_dir.as_ref(), TARGET, &destination.join(TARGET)),
+                                                Err(error) if error.kind() == ErrorKind::NotFound
+                                            ),
+                                        };
+                                    (owns_transaction, false)
+                                }
+                                Err(ref error) if error.kind() == ErrorKind::NotFound => {
+                                    let unchanged = read_child_regular_bytes(file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
+                                        .is_ok_and(|current| current == buf);
+                                    // ENOSPC from the initial rename leaves the key untouched.
+                                    // Other rename failures may have an indeterminate outcome.
+                                    (unchanged, unchanged && !directory_published && err.kind() == ErrorKind::StorageFull)
+                                }
+                                _ => (false, false),
+                            };
+                            if cancelled {
+                                log.cancel_unpublished(transaction, relative).inspect_err(|error| log.fail(error))?;
+                            } else if can_handover {
+                                log.handover(transaction, relative).inspect_err(|error| log.fail(error))?;
+                            } else {
+                                // Preserve the INTENT when a write failure leaves ownership uncertain.
+                                log.fail(&err);
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
                 Ok(Ok(Some((
                     old_dir.filter(|_| had_old_data_dir),
                     destination,
@@ -4209,7 +4326,14 @@ impl LocalDisk {
             }
         };
         // Lock ordering: metadata_lock -> volume_lock -> namespace_lock.
-        let metadata_owner = os::acquire_metadata_mutation_lease_with_lock(&metadata_lock, namespace_owner).await;
+        // Only this request's own cached Stage 1 entry keeps a logged delete
+        // on the log; any other caller hands it over first.
+        let metadata_owner = os::acquire_metadata_mutation_lease_allowing(
+            &metadata_lock,
+            namespace_owner,
+            cached_receipt.is_some().then_some(transaction),
+        )
+        .await?;
         let volume_guard = volume_lock.clone().read_owned().await;
         let owner: Option<Arc<dyn Send + Sync>> = Some(Arc::new((metadata_owner, volume_guard)));
         let rollback = root.join(transaction.to_string());
@@ -4223,11 +4347,22 @@ impl LocalDisk {
         let object_str = object.to_owned();
 
         let reserve = self.delete_reserve.clone();
+        let delete_log = self
+            .delete_log
+            .clone()
+            .filter(|_| sync && cached_receipt.is_some())
+            .and_then(|log| {
+                root.strip_prefix(self.io_root())
+                    .ok()
+                    .map(|relative| (log, relative.to_path_buf()))
+            });
         type PublishDeleteFastReturn = (DeleteRecoveryJournal, bool, bool, Option<(PathBuf, PublishedDeleteReceiptEntry)>);
+        let publication_root = self.publication_root.clone();
         let res = os::run_blocking_namespace_operation_with_sync(
             lease,
             sync,
             move || -> std::io::Result<Result<Option<PublishDeleteFastReturn>>> {
+                let _publication_root = publication_root;
                 if let Some((
                     journal_raw,
                     journal,
@@ -4240,6 +4375,8 @@ impl LocalDisk {
                     && child_regular_file_exists_in_dir(rollback_dir_fd.as_deref(), PREPARED, &rollback)
                 {
                     // Share the immutable Stage 1 PREPARED inode; any later receipt update must replace the entry by rename.
+                    let logged = delete_log.filter(|(log, relative)| log.state(transaction, relative) == Some(false));
+                    let barrier = sync && logged.is_none();
                     let linked = if !sync || prepared_synced {
                         os::record_native_publication(&receipt_path);
                         reserve
@@ -4260,17 +4397,17 @@ impl LocalDisk {
                         false
                     };
                     if linked {
-                        if sync {
+                        if barrier {
                             os::fsync_directory_handle_std(&rollback, rollback_dir_fd.as_deref())?;
                         }
                     } else {
-                        let tmp_receipt = staging_root.join(format!("receipt-{transaction}.tmp"));
+                        let tmp_receipt = staging_root.join(format!("receipt-{}.tmp", Uuid::new_v4()));
                         let receipt_bytes = format_commit_receipt_bytes(&journal_raw, false);
                         let write_res = (|| -> std::io::Result<()> {
                             reserve.retry_after_enospc(|| {
                                 let mut file = std::fs::File::create(&tmp_receipt)?;
                                 std::io::Write::write_all(&mut file, &receipt_bytes)?;
-                                if sync && !receipt_bytes.is_empty() {
+                                if barrier && !receipt_bytes.is_empty() {
                                     file.sync_data()?;
                                 }
                                 #[cfg(test)]
@@ -4286,7 +4423,7 @@ impl LocalDisk {
                                     &receipt_path,
                                 )
                             })?;
-                            if sync {
+                            if barrier {
                                 os::fsync_directory_handle_std(&rollback, rollback_dir_fd.as_deref())?;
                             }
                             Ok(())
@@ -4294,6 +4431,14 @@ impl LocalDisk {
                         if let Err(err) = write_res {
                             let _ = std::fs::remove_file(&tmp_receipt);
                             return Err(err);
+                        }
+                    }
+                    if let Some((log, relative)) = logged {
+                        // The receipt's barrier: COMMIT is durable before the
+                        // disk reports the receipt as published.
+                        match log.log_commit(transaction, &relative)? {
+                            Some(lsn) => log.wait(lsn)?,
+                            None => os::fsync_directory_handle_std(&rollback, rollback_dir_fd.as_deref())?,
                         }
                     }
                     let published_entry = bucket_path.map(|bucket_path| {
@@ -4513,12 +4658,22 @@ impl LocalDisk {
             }
         };
         // Lock ordering: metadata_lock -> volume_lock -> namespace_lock.
-        let metadata_owner = os::acquire_metadata_mutation_lease_with_lock(&metadata_lock, namespace_owner).await;
+        let fast_entry = cached_journal_raw.is_some();
+        let metadata_owner =
+            os::acquire_metadata_mutation_lease_allowing(&metadata_lock, namespace_owner, fast_entry.then_some(transaction))
+                .await?;
         let volume_guard = volume_lock.read_owned().await;
         let owner: Option<Arc<dyn Send + Sync>> = Some(Arc::new((metadata_owner, volume_guard)));
         let rollback = root.join(transaction.to_string());
         let receipt_path = rollback.join(DELETE_QUORUM_COMMITTED_FILE);
         let sync = effective_durability(volume).syncs_recovery_protocol_state();
+        // A committed logged delete needs no cleanup barriers: until the
+        // next checkpoint syncs it, replay can repeat the cleanup.
+        let logged = self.delete_log.clone().filter(|_| fast_entry && sync).and_then(|log| {
+            let relative = root.strip_prefix(self.io_root()).ok()?;
+            (log.state(transaction, relative) == Some(true)).then(|| (log, relative.to_path_buf()))
+        });
+        let barrier = sync && logged.is_none();
 
         let mut claims: Vec<SnapshotLeaseDeleteClaim> = Vec::with_capacity(journal.data_dirs.len());
         for data_dir in &journal.data_dirs {
@@ -4560,7 +4715,9 @@ impl LocalDisk {
         };
 
         let reserve = self.delete_reserve.clone();
+        let publication_root = self.publication_root.clone();
         let res = os::run_blocking_namespace_operation_with_sync(lease, sync, move || -> std::io::Result<()> {
+            let _publication_root = publication_root;
             let persist_receipt = |finished: bool| -> std::io::Result<()> {
                 let receipt_bytes = match &cached_journal_raw {
                     Some(raw) => format_commit_receipt_bytes(raw, finished),
@@ -4574,10 +4731,11 @@ impl LocalDisk {
                         serde_json::to_vec(&receipt).map_err(std::io::Error::other)?
                     }
                 };
-                let staged_receipt = reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, &receipt_bytes, sync))?;
+                let staged_receipt =
+                    reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, &receipt_bytes, barrier))?;
                 os::record_native_publication(&receipt_path);
                 reserve.retry_after_enospc(|| std::fs::rename(staged_receipt.path(), &receipt_path))?;
-                if sync {
+                if barrier {
                     let _ = os::fsync_dir_std(&rollback);
                 }
                 Ok(())
@@ -4637,10 +4795,10 @@ impl LocalDisk {
                                         Err(err) if is_dir_not_empty_error(&err) => {}
                                         Err(err) => return Err(err),
                                     }
-                                    if !dir_removed && sync {
+                                    if !dir_removed && barrier {
                                         os::fsync_dir_std(&dir_path)?;
                                     }
-                                } else if sync {
+                                } else if barrier {
                                     os::fsync_directory_handle_std(&dir_path, data_dir_fd.as_ref())?;
                                 }
                             }
@@ -4650,7 +4808,7 @@ impl LocalDisk {
                     }
                 }
             }
-            if had_physical_data_dirs && sync && (file_path_dir.is_some() || root.is_dir()) {
+            if had_physical_data_dirs && barrier && (file_path_dir.is_some() || root.is_dir()) {
                 os::fsync_directory_handle_std(&root, file_path_dir.as_deref())?;
             }
             if fast_cleanup {
@@ -4710,7 +4868,7 @@ impl LocalDisk {
                     }
                 }
             }
-            if sync && let Err(err) = os::fsync_directory_handle_std(&rollback, rollback_dir_fd.as_deref()) {
+            if barrier && let Err(err) = os::fsync_directory_handle_std(&rollback, rollback_dir_fd.as_deref()) {
                 drop(rollback_dir_fd.take());
                 drop(file_path_dir.take());
                 if has_target || had_physical_data_dirs {
@@ -4753,6 +4911,11 @@ impl LocalDisk {
                         }));
                     }
                 }
+            }
+            // A cancelled async waiter cannot strand the completed cleanup
+            // in the log while the blocking finalizer still owns the leases.
+            if let Some((log, relative)) = logged {
+                log.finish(transaction, &relative);
             }
             Ok(())
         })
@@ -5401,7 +5564,9 @@ mod tests {
             .await
             .expect("corrupt source");
         let object_path = disk.get_object_path("recovery", "object").expect("object mutation path");
-        let held = os::acquire_metadata_mutation_lease(&object_path, None).await;
+        let held = os::acquire_metadata_mutation_lease(&object_path, None)
+            .await
+            .expect("metadata lease");
         let groups = ["object", "corrupt", "healthy"]
             .into_iter()
             .map(|name| super::super::FileInfoVersions {
@@ -9153,6 +9318,8 @@ mod tests {
     async fn delete_recovery_evidence_probes_do_not_register_public_cursors() {
         let (_temp, disk, _, _) = fixture().await;
         apply(&disk, Uuid::new_v4()).await;
+        let root_slot = crate::disk::dir_listing_cache::directory_slot(disk.io_root()).expect("registered disk root");
+        let before = crate::disk::dir_listing_cache::observe(root_slot);
         for _ in 0..256 {
             assert!(
                 disk.delete_recovery_has_evidence("recovery", "object")
@@ -9168,6 +9335,11 @@ mod tests {
                 .flatten()
                 .all(|session| session.disk_root != disk.io_root()),
             "early positive probes must not consume any public cursor slots"
+        );
+        assert_eq!(
+            crate::disk::dir_listing_cache::observe(root_slot),
+            before,
+            "evidence probes must not invalidate ancestor listings"
         );
     }
 
@@ -10475,6 +10647,533 @@ mod tests {
         assert!(!rollback.exists(), "rollback directory must be pruned");
         assert!(!root.join(data_dir.to_string()).exists(), "physical data_dir must be removed");
         assert!(!root.exists(), "empty object directory must be pruned");
+    }
+
+    /// An object on a disk whose delete log is on: inline, or with a data dir
+    /// (whose fake part only cleanup may touch: rollback validates parts).
+    #[cfg(unix)]
+    async fn logged_delete_fixture(physical: bool) -> (tempfile::TempDir, LocalDisk, FileInfo, PathBuf, Option<Uuid>, Vec<u8>) {
+        let (temp, mut disk, mut info, original) = fixture().await;
+        let root = temp.path().join("recovery/object");
+        if !physical {
+            disk.delete_log = super::super::delete_log::DeleteLog::open(disk.io_root(), true).expect("delete log");
+            assert!(disk.delete_log.is_some());
+            return (temp, disk, info, root, None, original);
+        }
+        info.data = None;
+        rustfs_utils::http::metadata_compat::remove_str(
+            &mut info.metadata,
+            rustfs_utils::http::metadata_compat::SUFFIX_INLINE_DATA,
+        );
+        let data_dir = Uuid::new_v4();
+        info.data_dir = Some(data_dir);
+        std::fs::create_dir_all(root.join(data_dir.to_string())).expect("data dir");
+        std::fs::write(root.join(data_dir.to_string()).join("part.1"), b"physical-payload").expect("part");
+        let mut meta = FileMeta::new();
+        meta.add_version(info.clone()).expect("version");
+        let original = meta.marshal_msg().expect("metadata");
+        std::fs::write(root.join(STORAGE_FORMAT_FILE), &original).expect("xl.meta");
+        disk.delete_log = super::super::delete_log::DeleteLog::open(disk.io_root(), true).expect("delete log");
+        assert!(disk.delete_log.is_some());
+        (temp, disk, info, root, Some(data_dir), original)
+    }
+
+    /// Drops the disk and its log as a crash would, then opens it again.
+    #[cfg(unix)]
+    async fn reopen_after_crash(temp: &tempfile::TempDir, disk: LocalDisk) -> LocalDisk {
+        let log = Arc::downgrade(disk.delete_log.as_ref().expect("log"));
+        drop(disk);
+        // The checkpoint thread may hold the log for an instant.
+        while log.upgrade().is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let endpoint = Endpoint::try_from(temp.path().to_str().expect("UTF-8 disk path")).expect("endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("reopen replays the delete log");
+        assert!(disk.delete_log.is_none(), "the log stays off unless enabled");
+        let log_dir = disk.io_root().join(RUSTFS_META_BUCKET).join("delete-log");
+        assert_eq!(std::fs::read_dir(log_dir).expect("log dir").count(), 0, "replay empties the log");
+        disk
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_log_legacy_sync_retry_rebuilds_the_private_stage() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let _mode = durability_mode_override::set(DurabilityMode::Strict);
+        let (_temp, disk, info, _) = fixture().await;
+        let transaction = Uuid::new_v4();
+        let destination = disk
+            .io_get_object_path("recovery", "object")
+            .expect("object directory")
+            .join(transaction.to_string());
+        let staging = disk.io_get_bucket_path(RUSTFS_META_TMP_BUCKET).expect("staging root");
+        let first = Arc::new(std::sync::Mutex::new(None));
+        let old_directory = Arc::clone(&first);
+        let _fault = preparation_io_fault::install(&destination.join(PREPARED), move || {
+            let first_stage = std::fs::read_dir(&staging)?
+                .filter_map(std::result::Result::ok)
+                .find(|entry| entry.file_name().to_string_lossy().starts_with("delete-prep-"))
+                .expect("one private preparation");
+            *old_directory.lock().expect("stage handle") = Some(std::fs::File::open(first_stage.path())?);
+            Err(std::io::Error::from(ErrorKind::StorageFull))
+        });
+        let opts = DeleteOptions {
+            recoverable_delete: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            disk.try_fused_recoverable_delete_version("recovery", "object", &info, &opts, transaction, None)
+                .await
+                .expect("retry from a rewritten private stage"),
+            Some(())
+        );
+        let guard = first.lock().expect("stage handle");
+        let discarded = guard.as_ref().expect("first sync encountered the error");
+        assert_ne!(
+            discarded.metadata().expect("discarded stage metadata").ino(),
+            std::fs::metadata(destination).expect("published directory").ino(),
+            "the sync retry must publish a different, newly written stage"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_log_replay_waits_for_disk_slot_validation() {
+        let temp = tempfile::tempdir().expect("temporary disk");
+        let mut endpoint = Endpoint::try_from(temp.path().to_str().expect("UTF-8 disk path")).expect("endpoint");
+        endpoint.set_idx = 0;
+        endpoint.disk_idx = 1;
+
+        let metadata = temp.path().join(RUSTFS_META_BUCKET);
+        let log_dir = metadata.join("delete-log");
+        std::fs::create_dir_all(&log_dir).expect("metadata directory");
+        let leftover = log_dir.join("seg-0000000000000001.tmp");
+        std::fs::write(&leftover, b"interrupted preallocation").expect("temporary segment");
+
+        let mut format = crate::layout::format::FormatV3::new(1, 2);
+        format.erasure.this = format.erasure.sets[0][0];
+        std::fs::write(metadata.join(crate::disk::FORMAT_CONFIG_FILE), format.to_json().expect("disk format"))
+            .expect("persist format");
+
+        assert!(matches!(LocalDisk::new(&endpoint, false).await, Err(DiskError::InconsistentDisk)));
+        assert!(leftover.is_file(), "wrong-slot disk must not be changed by replay");
+
+        endpoint.disk_idx = 0;
+        let _disk = LocalDisk::new(&endpoint, false).await.expect("correct disk slot");
+        assert!(!leftover.exists(), "admitted disk must replay with the writer disabled");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_log_finishes_after_fast_cleanup_waiter_is_cancelled() {
+        use crate::disk::os::prepared_publication_test_hooks as hooks;
+
+        let _mode = durability_mode_override::set(DurabilityMode::Strict);
+        let (_temp, disk, info, root, _, _) = logged_delete_fixture(false).await;
+        let transaction = Uuid::new_v4();
+        let opts = DeleteOptions {
+            recoverable_delete: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            disk.try_fused_recoverable_delete_version("recovery", "object", &info, &opts, transaction, None)
+                .await
+                .expect("logged fused delete"),
+            Some(())
+        );
+        let (journal, sole, target) = disk
+            .try_publish_prepared_delete_local("recovery", "object", transaction, None)
+            .await
+            .expect("publish")
+            .expect("committed delete");
+        assert!(sole && target);
+
+        let log = disk.delete_log.clone().expect("log");
+        let relative = Path::new("recovery/object");
+        assert_eq!(log.state(transaction, relative), Some(true));
+        let syncs = log.syncs_for_test();
+        let committed = disk
+            .inspect_delete_transaction("recovery", "object", transaction)
+            .await
+            .expect("observe a durable COMMIT");
+        assert_eq!(committed.state, DeleteRecoveryState::QuorumCommitted);
+        assert_eq!(log.state(transaction, relative), Some(true));
+        assert_eq!(log.syncs_for_test(), syncs);
+        let rollback = disk
+            .io_get_object_path("recovery", &format!("object/{transaction}"))
+            .expect("rollback");
+        let receipt = rollback.join(DELETE_QUORUM_COMMITTED_FILE);
+        let (entered, reached) = tokio::sync::oneshot::channel();
+        let (release, resumed) = std::sync::mpsc::channel::<()>();
+        let _hook = hooks::install_at(hooks::Stage::Remove, &rollback.join(PREPARED), move || {
+            let _ = entered.send(());
+            let _ = resumed.recv();
+        });
+        let task = tokio::spawn(async move {
+            disk.try_finish_and_finalize_prepared_delete_local("recovery", "object", transaction, &journal, None)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), reached)
+            .await
+            .expect("cleanup reaches the blocking worker")
+            .expect("cleanup unlink hook");
+        task.abort();
+        assert!(task.await.expect_err("finalizer waiter is cancelled").is_cancelled());
+        release.send(()).expect("let blocking cleanup finish");
+        let _drained =
+            tokio::time::timeout(Duration::from_secs(5), os::acquire_namespace_mutation_lease_with_owner(&receipt, None))
+                .await
+                .expect("cancelled worker releases its namespace lease");
+
+        assert!(!root.exists(), "physical cleanup finished");
+        assert_eq!(log.state(transaction, relative), None, "finished delete must be eligible for checkpoint");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_log_inspection_rejects_a_visible_receipt_after_commit_sync_failure() {
+        let _mode = durability_mode_override::set(DurabilityMode::Strict);
+        let (_temp, disk, info, root, _, _) = logged_delete_fixture(false).await;
+        let transaction = Uuid::new_v4();
+        let opts = DeleteOptions {
+            recoverable_delete: true,
+            ..Default::default()
+        };
+        let fused = disk
+            .try_fused_recoverable_delete_version("recovery", "object", &info, &opts, transaction, None)
+            .await;
+        assert_eq!(fused.expect("logged fused delete"), Some(()));
+
+        let log = disk.delete_log.as_ref().expect("log");
+        log.fail_next_sync_for_test();
+        assert!(
+            disk.try_publish_prepared_delete_local("recovery", "object", transaction, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            root.join(transaction.to_string())
+                .join(DELETE_QUORUM_COMMITTED_FILE)
+                .is_file()
+        );
+
+        let syncs = log.syncs_for_test();
+        assert!(
+            disk.inspect_delete_transaction("recovery", "object", transaction)
+                .await
+                .is_err(),
+            "a receipt alone cannot certify an unsuccessful WAL commit"
+        );
+        assert!(
+            disk.inspect_delete_transaction_bounded("recovery", "object", Uuid::new_v4(), 256)
+                .await
+                .is_err(),
+            "a different transaction cannot infer clean absence from the same key"
+        );
+        assert_eq!(log.syncs_for_test(), syncs);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_log_prepare_failure_leaves_only_owned_recovery_evidence() {
+        let _mode = durability_mode_override::set(DurabilityMode::Strict);
+        for fail_after_publication in [false, true] {
+            let (temp, disk, info, root, data_dir, original) = logged_delete_fixture(true).await;
+            let transaction = Uuid::new_v4();
+            let opts = DeleteOptions {
+                recoverable_delete: true,
+                ..Default::default()
+            };
+            let object = disk.io_get_object_path("recovery", "object").expect("object path");
+            let fault_path = if fail_after_publication {
+                object
+                    .join(data_dir.expect("shard directory").to_string())
+                    .join(format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"))
+            } else {
+                object.join(transaction.to_string())
+            };
+            let _fault = preparation_io_fault::install(&fault_path, || Err(std::io::Error::from(ErrorKind::PermissionDenied)));
+            assert!(
+                disk.try_fused_recoverable_delete_version("recovery", "object", &info, &opts, transaction, None)
+                    .await
+                    .is_err()
+            );
+            let log = disk.delete_log.as_ref().expect("log enabled");
+            assert_eq!(log.state(transaction, Path::new("recovery/object")), None);
+            assert_eq!(std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("original metadata"), original);
+            let rollback = root.join(transaction.to_string());
+            assert_eq!(rollback.join(PREPARED).exists(), fail_after_publication);
+
+            let disk = reopen_after_crash(&temp, disk).await;
+            assert_eq!(std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("metadata after replay"), original);
+            assert_eq!(rollback.exists(), fail_after_publication);
+            if fail_after_publication {
+                let inspected = disk
+                    .inspect_delete_transaction("recovery", "object", transaction)
+                    .await
+                    .expect("prepared evidence");
+                assert_eq!(inspected.state, DeleteRecoveryState::NewPrepared);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_log_replay_restores_the_protocol_state_that_unsynced_mutations_lost() {
+        let _mode = durability_mode_override::set(DurabilityMode::Strict);
+        for stage in ["intent", "intent-torn", "commit", "legacy-receipt", "torn-receipt", "done"] {
+            let (temp, disk, info, root, data_dir, original) =
+                logged_delete_fixture(!matches!(stage, "intent" | "intent-torn")).await;
+            let transaction = Uuid::new_v4();
+            let opts = DeleteOptions {
+                recoverable_delete: true,
+                ..Default::default()
+            };
+            let fused = disk
+                .try_fused_recoverable_delete_version("recovery", "object", &info, &opts, transaction, None)
+                .await
+                .expect("logged fused delete");
+            assert_eq!(fused, Some(()));
+            let log = disk.delete_log.clone().expect("log");
+            assert_eq!(
+                log.state(transaction, Path::new("recovery/object")),
+                Some(false),
+                "INTENT logged before the mutations"
+            );
+            assert!(!root.join(STORAGE_FORMAT_FILE).exists());
+            let mut journal = None;
+            if matches!(stage, "commit" | "torn-receipt" | "done") {
+                let (published, sole, target) = disk
+                    .try_publish_prepared_delete_local("recovery", "object", transaction, None)
+                    .await
+                    .expect("publish")
+                    .expect("published");
+                assert!(sole && target);
+                assert_eq!(
+                    log.state(transaction, Path::new("recovery/object")),
+                    Some(true),
+                    "COMMIT logged with the receipt"
+                );
+                journal = Some(published);
+            }
+            if stage == "done" {
+                let journal = journal.as_ref().expect("journal");
+                assert!(
+                    disk.try_finish_and_finalize_prepared_delete_local("recovery", "object", transaction, journal, None)
+                        .await
+                        .expect("finalize")
+                );
+                assert_eq!(log.state(transaction, Path::new("recovery/object")), None);
+                assert!(!root.exists());
+            }
+            drop(log);
+
+            // Power loss: none of the unsynced namespace changes reached the disk.
+            let rollback = root.join(transaction.to_string());
+            let legacy_prepared =
+                (stage == "legacy-receipt").then(|| std::fs::read(rollback.join(PREPARED)).expect("prepared journal"));
+            let _ = std::fs::remove_dir_all(&rollback);
+            std::fs::create_dir_all(&root).expect("object dir");
+            if let Some(bytes) = &legacy_prepared {
+                std::fs::create_dir(&rollback).expect("legacy receipt directory");
+                std::fs::write(rollback.join(DELETE_QUORUM_COMMITTED_FILE), bytes).expect("legacy receipt");
+            }
+            if matches!(stage, "intent-torn" | "torn-receipt") {
+                std::fs::create_dir(&rollback).expect("torn receipt directory");
+                for name in [PREPARED, STORAGE_FORMAT_FILE_BACKUP, DELETE_QUORUM_COMMITTED_FILE] {
+                    std::fs::write(rollback.join(name), b"partial write").expect("torn journal file");
+                }
+            }
+            if let Some(data_dir) = data_dir {
+                let data_path = root.join(data_dir.to_string());
+                std::fs::create_dir_all(&data_path).expect("data dir");
+                std::fs::write(data_path.join("part.1"), b"physical-payload").expect("part");
+                for prefix in [RESERVED_DELETE_DATA_DIR_MARKER_PREFIX, RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX] {
+                    let _ = std::fs::remove_file(data_path.join(format!("{prefix}{transaction}")));
+                }
+            }
+            std::fs::write(root.join(STORAGE_FORMAT_FILE), &original).expect("xl.meta");
+            let nested = data_dir.map(|data_dir| root.join(data_dir.to_string()).join("independent-child"));
+            if stage == "done" {
+                let nested = nested.as_ref().expect("child prefix");
+                std::fs::create_dir_all(nested).expect("nested key");
+                std::fs::write(nested.join(STORAGE_FORMAT_FILE), b"child metadata").expect("nested metadata");
+            }
+            let disk = reopen_after_crash(&temp, disk).await;
+
+            match stage {
+                "intent" | "intent-torn" => {
+                    // The prepared journal is back exactly; the set decides.
+                    let prepared: DeleteRecoveryJournal =
+                        serde_json::from_slice(&std::fs::read(rollback.join(PREPARED)).expect("PREPARED")).expect("journal");
+                    assert_eq!(prepared.transaction, transaction);
+                    assert_eq!(std::fs::read(rollback.join(STORAGE_FORMAT_FILE_BACKUP)).expect("backup"), original);
+                    assert!(!rollback.join(DELETE_QUORUM_COMMITTED_FILE).exists());
+                    let inspected = disk
+                        .inspect_delete_transaction("recovery", "object", transaction)
+                        .await
+                        .expect("inspect");
+                    assert_eq!(inspected.state, DeleteRecoveryState::NewPrepared);
+                    assert!(
+                        disk.rollback_prepared_delete("recovery", "object", transaction, None)
+                            .await
+                            .expect("rollback")
+                    );
+                    assert_eq!(std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("restored"), original);
+                    assert!(!rollback.exists());
+                }
+                "commit" | "legacy-receipt" | "torn-receipt" => {
+                    let data_path = root.join(data_dir.expect("data dir").to_string());
+                    assert!(
+                        data_path
+                            .join(format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"))
+                            .is_file()
+                    );
+                    // The decision survives: the original metadata stays gone.
+                    assert!(!root.join(STORAGE_FORMAT_FILE).exists(), "a committed delete never comes back");
+                    assert!(rollback.join(DELETE_QUORUM_COMMITTED_FILE).is_file());
+                    let inspected = disk
+                        .inspect_delete_transaction("recovery", "object", transaction)
+                        .await
+                        .expect("inspect");
+                    assert_eq!(inspected.state, DeleteRecoveryState::QuorumCommitted);
+                    let journal = journal.unwrap_or_else(|| {
+                        serde_json::from_slice(legacy_prepared.as_deref().expect("legacy proof")).expect("journal")
+                    });
+                    assert!(
+                        disk.try_finish_and_finalize_prepared_delete_local("recovery", "object", transaction, &journal, None)
+                            .await
+                            .expect("finalize")
+                    );
+                    assert!(!root.exists());
+                }
+                _ => {
+                    let nested = nested.as_ref().expect("child prefix");
+                    assert!(!root.join(STORAGE_FORMAT_FILE).exists());
+                    assert!(rollback.join(DELETE_QUORUM_COMMITTED_FILE).is_file());
+                    assert!(
+                        disk.try_finish_and_finalize_prepared_delete_local(
+                            "recovery",
+                            "object",
+                            transaction,
+                            journal.as_ref().expect("journal"),
+                            None,
+                        )
+                        .await
+                        .expect("finalize through legacy cleanup")
+                    );
+                    assert_eq!(
+                        std::fs::read(nested.join(STORAGE_FORMAT_FILE)).expect("child survives"),
+                        b"child metadata"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_log_volume_handover_preserves_same_name_recreated_bucket() {
+        let _mode = durability_mode_override::set(DurabilityMode::Strict);
+        for complete_cleanup in [false, true] {
+            let (temp, disk, info, root, _, original) = logged_delete_fixture(false).await;
+            let transaction = Uuid::new_v4();
+            let opts = DeleteOptions {
+                recoverable_delete: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                disk.try_fused_recoverable_delete_version("recovery", "object", &info, &opts, transaction, None)
+                    .await
+                    .expect("logged fused delete"),
+                Some(())
+            );
+            let (journal, sole, target) = disk
+                .try_publish_prepared_delete_local("recovery", "object", transaction, None)
+                .await
+                .expect("publish")
+                .expect("published");
+            assert!(sole && target);
+            if complete_cleanup {
+                assert!(
+                    disk.try_finish_and_finalize_prepared_delete_local("recovery", "object", transaction, &journal, None)
+                        .await
+                        .expect("finalize")
+                );
+            }
+            disk.delete_volume("recovery", true).await.expect("remove old bucket");
+            std::fs::create_dir_all(&root).expect("recreate same-name bucket and object");
+            std::fs::write(root.join(STORAGE_FORMAT_FILE), &original).expect("write byte-identical metadata");
+            let _disk = reopen_after_crash(&temp, disk).await;
+            assert_eq!(std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("new object"), original);
+            assert!(!root.join(transaction.to_string()).exists(), "no old transaction may survive");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_log_hands_a_delete_over_before_another_metadata_mutation() {
+        let _mode = durability_mode_override::set(DurabilityMode::Strict);
+        let (temp, disk, info, root, _, original) = logged_delete_fixture(false).await;
+        let transaction = Uuid::new_v4();
+        let opts = DeleteOptions {
+            recoverable_delete: true,
+            ..Default::default()
+        };
+        let fused = disk
+            .try_fused_recoverable_delete_version("recovery", "object", &info, &opts, transaction, None)
+            .await
+            .expect("logged fused delete");
+        assert_eq!(fused, Some(()));
+        let log = disk.delete_log.clone().expect("log");
+        assert_eq!(log.state(transaction, Path::new("recovery/object")), Some(false));
+        let syncs = log.syncs_for_test();
+        let root_slot = crate::disk::dir_listing_cache::directory_slot(disk.io_root()).expect("registered disk root");
+        let before = crate::disk::dir_listing_cache::observe(root_slot);
+        let inspected = disk
+            .inspect_delete_transaction("recovery", "object", transaction)
+            .await
+            .expect("inspect prepared delete");
+        assert_eq!(inspected.state, DeleteRecoveryState::NewPrepared);
+        let bounded = disk
+            .inspect_delete_transaction_bounded("recovery", "object", transaction, 256)
+            .await
+            .expect("bounded inspection of prepared delete");
+        assert_eq!(bounded.inspection, inspected);
+        assert_eq!(log.state(transaction, Path::new("recovery/object")), Some(false));
+        assert_eq!(log.syncs_for_test(), syncs, "inspection must not hand the transaction over");
+        assert_eq!(
+            crate::disk::dir_listing_cache::observe(root_slot),
+            before,
+            "read-only recovery must not invalidate ancestor listings"
+        );
+
+        // Settlement takes the mutating lease and persists the handover
+        // before acting on the same inspection fingerprint.
+        disk.delete_recovery_settle(
+            "recovery",
+            "object",
+            transaction,
+            inspected.fingerprint,
+            DeleteRecoveryAction::Rollback,
+            None,
+        )
+        .await
+        .expect("rollback");
+        assert_ne!(
+            crate::disk::dir_listing_cache::observe(root_slot).0,
+            before.0,
+            "settlement must invalidate affected ancestor listings"
+        );
+        assert_eq!(log.state(transaction, Path::new("recovery/object")), None, "handed over");
+        assert_eq!(std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("restored"), original);
+        drop(log);
+        // Replay ignores a handed-over delete, even with its journal gone.
+        let disk = reopen_after_crash(&temp, disk).await;
+        assert!(!root.join(transaction.to_string()).exists());
+        assert_eq!(std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("metadata"), original);
+        drop(disk);
     }
 
     #[cfg(all(any(test, feature = "test-util"), not(windows)))]

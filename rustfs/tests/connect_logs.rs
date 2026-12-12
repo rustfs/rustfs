@@ -12,13 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod connect {
-    pub use rustfs::connect::DeviceIdentity;
-}
-
-#[allow(dead_code)]
-#[path = "../src/connect/diagnostics/logs.rs"]
-mod logs;
+use rustfs::connect;
 
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read as _, Write as _};
@@ -27,13 +21,14 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64_simd::URL_SAFE_NO_PAD;
-use logs::{
-    CaptureMode, ConfiguredLogSource, LOGS_CAPABILITY, LocalLogConsent, LogCaptureError, LogCaptureRequest, LogProvenance,
-    export_logs_from, save_signed_log_export,
-};
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature, VerifyingKey};
 use p256::pkcs8::DecodePublicKey as _;
+use rustfs_connect::diagnostics::test_util::{ConfiguredLogSource, MAX_LOG_EVENTS, MAX_LOG_SOURCE_BYTES, export_logs_from};
+use rustfs_connect::diagnostics::{
+    CaptureMode, LOGS_CAPABILITY, LocalLogConsent, LogCaptureError, LogCaptureRequest, LogProvenance, SignedLogExport,
+    save_signed_log_export,
+};
 use sha2::{Digest as _, Sha256};
 use time::{Duration as TimeDuration, OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Mutex;
@@ -305,7 +300,7 @@ async fn consent_limits_and_source_boundary_fail_closed() {
     ));
 
     let mut over_limit = request(CaptureMode::Batch);
-    over_limit.max_events = logs::MAX_EVENTS + 1;
+    over_limit.max_events = MAX_LOG_EVENTS + 1;
     assert!(matches!(
         export_logs_from(&over_limit, &key, &CancellationToken::new(), &source).await,
         Err(LogCaptureError::LimitExceeded)
@@ -362,7 +357,7 @@ async fn local_export_is_private_no_clobber_and_cancel_safe() {
     ));
 }
 
-fn assert_archive_contains_no_sentinels(export: &logs::SignedLogExport, sentinels: &[&str]) {
+fn assert_archive_contains_no_sentinels(export: &SignedLogExport, sentinels: &[&str]) {
     let raw_lossy = String::from_utf8_lossy(&export.archive_bytes);
     for sentinel in sentinels {
         assert!(!raw_lossy.contains(sentinel), "raw zip archive leaked sentinel: {sentinel}");
@@ -438,8 +433,8 @@ async fn batch_capture_truncates_oversized_source_without_leaking_secrets() {
         "https://user:SENTINEL_OVERSIZED_PASS@otlp.invalid?token=SENTINEL_OVERSIZED_QUERY",
     ];
     let filler_line = format!("{}\n", "p".repeat(1_024));
-    let mut content = String::with_capacity(logs::MAX_SOURCE_BYTES + 4_096);
-    while content.len() <= logs::MAX_SOURCE_BYTES + 2_048 {
+    let mut content = String::with_capacity(MAX_LOG_SOURCE_BYTES + 4_096);
+    while content.len() <= MAX_LOG_SOURCE_BYTES + 2_048 {
         content.push_str(&filler_line);
     }
     content.push_str(&line(

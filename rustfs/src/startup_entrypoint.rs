@@ -21,7 +21,7 @@ use crate::{
         ConnectRelayMaterialKind, ConnectRelayOpts, ConnectReportUploadOpts, ConnectSiteReplicationPerformanceOpts,
         ConnectTelemetryArtifactOpts, ConnectTelemetryCommands, ConnectThreadProfileScope, ConnectTopCommands, Opt,
     },
-    startup_lifecycle::{StartupRuntimeLifecycle, run_startup_runtime_lifecycle},
+    startup_lifecycle::{StartupRuntimeLifecycle, StartupShutdownFailure, run_startup_runtime_lifecycle},
     startup_preflight::{StartupServerPreflightError, bootstrap_external_prefix_compat, init_startup_server_preflight},
     startup_server::{StartupHttpServers, StartupListenContext, init_startup_http_servers, init_startup_listen_context},
     startup_services::init_startup_runtime_services,
@@ -111,6 +111,7 @@ fn run_on_startup_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'stat
 
 fn run_process_on_current_thread(#[cfg(feature = "internode-transport")] build: Option<BuildPeerTransport>) -> ExitCode {
     crate::storage_api::set_build_commit_id(crate::version::get_commit_id());
+    crate::connect::ensure_connect_host_installed();
     // Building the process runtime is a startup fatal boundary.
     let (runtime, dial9_guard) = crate::server::build_tokio_runtime().expect("Failed to build Tokio runtime");
     let result = runtime.block_on(async_main(
@@ -138,16 +139,17 @@ fn run_process_on_current_thread(#[cfg(feature = "internode-transport")] build: 
 }
 
 fn shutdown_process_runtime(runtime: tokio::runtime::Runtime, result: Result<()>) {
-    let endpoint_discovery_timed_out = result
-        .as_ref()
-        .err()
-        .and_then(Error::get_ref)
-        .is_some_and(|source| source.is::<StartupEndpointDiscoveryTimeout>());
+    let retirement_timed_out = result.as_ref().err().and_then(Error::get_ref).is_some_and(|source| {
+        source.is::<StartupEndpointDiscoveryTimeout>()
+            || source
+                .downcast_ref::<StartupShutdownFailure>()
+                .is_some_and(StartupShutdownFailure::http12_retirement_timed_out)
+    });
     drop(result);
 
-    // The topology timed out before publishing disks or opening listeners. A
-    // system DNS call may still be running on the blocking pool after cancellation.
-    if endpoint_discovery_timed_out {
+    // An unresolved resolver or TLS file read can outlive its Tokio observer.
+    // Unconfirmed HTTP shutdown keeps recovery markers in place.
+    if retirement_timed_out {
         runtime.shutdown_background();
     } else {
         drop(runtime);
@@ -2196,7 +2198,7 @@ fn run_server<'a>(
             },
         );
 
-        if let Err(err) = crate::pool_reload::verify_startup_peer_topology_agreement_pre_store(
+        let startup_plan = match crate::pool_reload::verify_startup_peer_topology_agreement_pre_store(
             &server_ctx,
             &endpoint_pools,
             &instance_ctx,
@@ -2204,16 +2206,43 @@ fn run_server<'a>(
         )
         .await
         {
-            crate::pool_reload::unregister_runtime(&server_ctx);
-            return Err(err);
-        }
+            Ok(plan) => plan,
+            Err(err) => {
+                crate::pool_reload::unregister_runtime(&server_ctx);
+                return Err(err);
+            }
+        };
+
+        let (active_endpoint_pools, staged_rolling_prefix) = match startup_plan {
+            crate::pool_reload::StartupTopologyPlan::Full => (endpoint_pools.clone(), false),
+            crate::pool_reload::StartupTopologyPlan::StagedRollingPrefix { prefix_pool_count } => {
+                let prefix_pools = crate::storage_api::startup::storage::EndpointServerPools::from(
+                    endpoint_pools.as_ref()[..prefix_pool_count].to_vec(),
+                );
+                let prefix_volumes: Vec<String> = prefix_pools.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
+                instance_ctx.replace_endpoints(prefix_pools.clone());
+                if let Err(err) = crate::storage_api::startup::storage::stage_prefix_local_disks_preserving_rpc_map(
+                    &instance_ctx,
+                    prefix_pools.clone(),
+                )
+                .await
+                {
+                    crate::pool_reload::unregister_runtime(&server_ctx);
+                    return Err(Error::other(err));
+                }
+                crate::storage_api::startup::storage::prewarm_local_disk_id_map_with_instance_ctx(&instance_ctx).await;
+                crate::storage_api::startup::storage::refresh_lock_clients(prefix_pools.clone());
+                crate::pool_reload::stage_rolling_expansion_prefix_volumes(&server_ctx, prefix_volumes);
+                (prefix_pools, true)
+            }
+        };
 
         let StartupStorageRuntime {
             store,
             shutdown_token: ctx,
         } = match init_startup_storage_runtime(
             server_addr,
-            &endpoint_pools,
+            &active_endpoint_pools,
             readiness.clone(),
             instance_ctx,
             storage_shutdown_token,
@@ -2227,7 +2256,11 @@ fn run_server<'a>(
             }
         };
 
+        crate::pool_reload::clear_startup_peer_drift_error(&server_ctx);
         crate::pool_reload::reconcile_startup_maintenance_state(&server_ctx, &store).await;
+        if !staged_rolling_prefix {
+            crate::pool_reload::notify_peers_rolling_expansion_committed(&server_ctx, &active_endpoint_pools).await;
+        }
 
         #[cfg(feature = "e2e-test-hooks")]
         if let Ok(nonce) = std::env::var("RUSTFS_E2E_STARTUP_CAS_NONCE") {
@@ -2262,7 +2295,7 @@ fn run_server<'a>(
         let catalog_worker_context = server_ctx.clone();
         let service_runtime = match init_startup_runtime_services(
             &config,
-            endpoint_pools,
+            active_endpoint_pools,
             store.clone(),
             ctx.clone(),
             readiness.clone(),
@@ -2277,6 +2310,16 @@ fn run_server<'a>(
                 return Err(err);
             }
         };
+
+        if staged_rolling_prefix {
+            crate::pool_reload::spawn_staged_rolling_expansion_watcher(&server_ctx);
+        } else {
+            let wakeup_ctx = server_ctx.clone();
+            let wakeup_eps = endpoint_pools;
+            tokio::spawn(async move {
+                crate::pool_reload::notify_peers_rolling_expansion_committed(&wakeup_ctx, &wakeup_eps).await;
+            });
+        }
 
         #[cfg(all(test, unix))]
         let _catalog_worker = catalog_worker::start_if_configured(store.clone(), catalog_worker_context, ctx.clone()).await?;

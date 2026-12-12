@@ -17,6 +17,9 @@ use super::harness::{
     wait_until,
 };
 use crate::common::{init_logging, signed_request};
+use aws_sdk_s3::error::ProvideErrorMetadata;
+use aws_sdk_s3::primitives::{ByteStream, DateTime};
+use aws_sdk_s3::types::{ObjectLockMode, ObjectLockRetention, ObjectLockRetentionMode, ReplicationStatus};
 use http::{Method, StatusCode};
 use rustfs_madmin::{PeerSite, ReplicateAddStatus, SiteReplicationInfo, SyncStatus};
 use std::time::Duration;
@@ -171,6 +174,18 @@ async fn pair_sites(site_a: &DistCluster, site_b: &DistCluster) -> TestResult {
     );
     wait_for_site_replication_enabled(&site_a.cluster).await?;
     wait_for_site_replication_enabled(&site_b.cluster).await?;
+    // Every site, the one that received `add` included, carries the name the request gave it. The
+    // endpoints are loopback addresses, so a name inferred from the host could not pass for either.
+    for (cluster, own_name) in [(&site_a.cluster, "site-a"), (&site_b.cluster, "site-b")] {
+        let info = site_replication_info(cluster).await?;
+        let mut names: Vec<&str> = info.sites.iter().map(|site| site.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            (info.name.as_str(), names.as_slice()),
+            (own_name, ["site-a", "site-b"].as_slice()),
+            "site names differ from the add request on {own_name}"
+        );
+    }
     Ok(())
 }
 
@@ -287,4 +302,164 @@ async fn four_node_site_replication_resync_start_right_after_pairing_reports_no_
         resync.buckets
     );
     Ok(())
+}
+
+/// The GOVERNANCE retain-until date the site holds for its own replica of the version, or `None`
+/// while the replica has not landed. A site answers a read for a version it does not hold by
+/// proxying it to the peer, so only a response that reports the version as a replica counts.
+async fn governance_replica_retain_until(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    key: &str,
+    version: &str,
+) -> TestResult<Option<i64>> {
+    match client.head_object().bucket(bucket).key(key).version_id(version).send().await {
+        Ok(head)
+            if head.replication_status() == Some(&ReplicationStatus::Replica)
+                && head.object_lock_mode() == Some(&ObjectLockMode::Governance) =>
+        {
+            Ok(head.object_lock_retain_until_date().map(DateTime::secs))
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.as_service_error().is_some_and(|service| service.is_not_found()) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Two paired sites and, on both, one version of `key` under GOVERNANCE retention for two days.
+/// Returns the sites, the bucket, the version id and the retain-until date.
+async fn paired_sites_with_governance_replica(key: &str) -> TestResult<(DistCluster, DistCluster, String, String, i64)> {
+    let (site_a, site_b) = DistCluster::start_replication_pair().await?;
+    pair_sites(&site_a, &site_b).await?;
+
+    let client_a = site_a.client(0)?;
+    let client_b = site_b.client(0)?;
+    let bucket = unique_bucket("govbypass");
+    client_a
+        .create_bucket()
+        .bucket(&bucket)
+        .object_lock_enabled_for_bucket(true)
+        .send()
+        .await?;
+    wait_until(
+        Duration::from_secs(60),
+        || async { Ok(client_b.head_bucket().bucket(&bucket).send().await.is_ok()) },
+        "object-lock bucket created on the peer site",
+    )
+    .await?;
+
+    let retain_until = time::OffsetDateTime::now_utc().unix_timestamp() + 2 * 86_400;
+    let put = client_a
+        .put_object()
+        .bucket(&bucket)
+        .key(key)
+        .object_lock_mode(ObjectLockMode::Governance)
+        .object_lock_retain_until_date(DateTime::from_secs(retain_until))
+        .body(ByteStream::from_static(b"governance-retained"))
+        .send()
+        .await?;
+    let version = put
+        .version_id()
+        .ok_or("missing version id for the retained object")?
+        .to_string();
+    wait_until(
+        Duration::from_secs(60),
+        || async { Ok(governance_replica_retain_until(&client_b, &bucket, key, &version).await? == Some(retain_until)) },
+        "retained version replicated to the peer as a GOVERNANCE replica",
+    )
+    .await?;
+    Ok((site_a, site_b, bucket, version, retain_until))
+}
+
+/// rustfs/rustfs#6850: a version under GOVERNANCE retention that is permanently deleted on one site
+/// with an authorized bypass must also leave the peer. Replication forwards no bypass header, so the
+/// peer lets the purge through only when the replication account itself may bypass GOVERNANCE
+/// retention; without that the sites stay diverged until the lock on the replica lapses.
+#[tokio::test]
+async fn four_node_site_replication_replicates_bypass_authorized_governance_version_purge() -> TestResult {
+    init_logging();
+    let key = "purged.bin";
+    let (site_a, site_b, bucket, version, _) = paired_sites_with_governance_replica(key).await?;
+    let client_a = site_a.client(0)?;
+    let client_b = site_b.client(0)?;
+
+    let refused = client_a
+        .delete_object()
+        .bucket(&bucket)
+        .key(key)
+        .version_id(&version)
+        .send()
+        .await
+        .expect_err("a version delete without bypass must be refused under GOVERNANCE retention");
+    assert_eq!(
+        refused.as_service_error().and_then(ProvideErrorMetadata::code),
+        Some("AccessDenied"),
+        "the refusal must be the object-lock denial: {refused:?}"
+    );
+
+    client_a
+        .delete_object()
+        .bucket(&bucket)
+        .key(key)
+        .version_id(&version)
+        .bypass_governance_retention(true)
+        .send()
+        .await?;
+
+    // The version is gone on the source, so a proxied read cannot stand in for it any more: the peer
+    // reports it missing only once its own copy has been purged.
+    wait_until(
+        Duration::from_secs(60),
+        || async {
+            match client_b
+                .head_object()
+                .bucket(&bucket)
+                .key(key)
+                .version_id(&version)
+                .send()
+                .await
+            {
+                Ok(_) => Ok(false),
+                Err(error) if error.as_service_error().is_some_and(|service| service.is_not_found()) => Ok(true),
+                Err(error) => Err(error.into()),
+            }
+        },
+        "bypass-authorized version purge replicated to the peer",
+    )
+    .await
+}
+
+/// A GOVERNANCE retention period shortened on one site with an authorized bypass must shorten on
+/// the peer too. The replica write carries the new date and no bypass header, so the peer applies
+/// it to its retained replica only when the replication account itself may bypass GOVERNANCE
+/// retention. Single-part object: a multipart replica takes a different write path.
+#[tokio::test]
+async fn four_node_site_replication_replicates_bypass_authorized_governance_retention_shortening() -> TestResult {
+    init_logging();
+    let key = "shortened.bin";
+    let (site_a, site_b, bucket, version, retain_until) = paired_sites_with_governance_replica(key).await?;
+    let client_a = site_a.client(0)?;
+    let client_b = site_b.client(0)?;
+
+    let shortened_until = retain_until - 86_400;
+    client_a
+        .put_object_retention()
+        .bucket(&bucket)
+        .key(key)
+        .version_id(&version)
+        .bypass_governance_retention(true)
+        .retention(
+            ObjectLockRetention::builder()
+                .mode(ObjectLockRetentionMode::Governance)
+                .retain_until_date(DateTime::from_secs(shortened_until))
+                .build(),
+        )
+        .send()
+        .await?;
+    wait_until(
+        Duration::from_secs(60),
+        || async { Ok(governance_replica_retain_until(&client_b, &bucket, key, &version).await? == Some(shortened_until)) },
+        "bypass-authorized GOVERNANCE retention shortening replicated to the peer",
+    )
+    .await
 }

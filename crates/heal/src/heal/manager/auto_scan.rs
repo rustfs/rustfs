@@ -41,12 +41,18 @@ impl HealManager {
         let blocks = self.replacement_recovery_blocks.clone();
         let cancel_token = self.cancel_token.clone();
         let notify = self.notify.clone();
+        let runtime = self.runtime.clone();
         let mut duration = {
             let config = config.read().await;
             config.heal_interval
         };
         if duration < Duration::from_secs(10) {
             duration = Duration::from_secs(10);
+        }
+        let total_drives = storage.total_cluster_drives();
+        let large_cluster = total_drives >= 256;
+        if large_cluster {
+            duration = duration.max(Duration::from_secs(60));
         }
         info!(
             target: "rustfs::heal::manager",
@@ -59,7 +65,18 @@ impl HealManager {
         );
 
         self.workers.spawn_fixed(1, move |_parent| async move {
-            let mut interval = interval(duration);
+            if large_cluster {
+                // Defer and stagger the first large-cluster auto-scan pass so
+                // hundreds of nodes do not flood remote disks with replacement-intent
+                // RPCs simultaneously during cold boot.
+                let jitter_ms = (uuid::Uuid::new_v4().as_u128() as u64) % (duration.as_millis() as u64);
+                let initial_delay = Duration::from_secs(30) + Duration::from_millis(jitter_ms);
+                tokio::select! {
+                    _ = cancel_token.cancelled() => return,
+                    _ = runtime.sleep(initial_delay) => {}
+                }
+            }
+            let mut interval = runtime.interval(duration);
 
             loop {
                 let mut candidate_count = 0usize;
@@ -741,10 +758,9 @@ impl HealManager {
                             let admission = admission_decision.result;
                             let should_notify =
                                 matches!(admission, HealAdmissionResult::Accepted) && config.event_driven_scheduler_enable;
-                            let displaced_terminal = admission_decision
-                                .displaced_request
-                                .as_ref()
-                                .map(|request| record_displaced_terminal(&displaced_terminals, request));
+                            let displaced_terminal = admission_decision.displaced_request.as_ref().map(|request| {
+                                record_displaced_terminal_at(&displaced_terminals, request, runtime.now_system())
+                            });
                             if matches!(admission, HealAdmissionResult::Accepted)
                                 && let Some(anchor) = recovery_anchor
                             {
@@ -758,11 +774,12 @@ impl HealManager {
                             if let (Some(displaced_task_id), Some(displaced_terminal)) =
                                 (admission_decision.displaced_task_id().map(ToOwned::to_owned), displaced_terminal)
                             {
-                                remove_displaced_task_aliases(
+                                remove_displaced_task_aliases_at(
                                     &task_aliases,
                                     &displaced_terminals,
                                     &displaced_task_id,
                                     &displaced_terminal,
+                                    runtime.now_system(),
                                 )
                                 .await;
                                 if let Some(targets) = lock_mrf_repair_notice_targets(&mrf_repair_notice_targets).remove(&displaced_task_id) {

@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::runtime_sources::{AppContext, current_action_credentials, current_ready_iam_handle};
+use crate::runtime_sources::{
+    AppContext, current_action_credentials, current_action_credentials_shared, current_ready_iam_handle,
+};
 use facts::{AuthzFacts, AuthzPrincipal, AuthzTarget};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -253,18 +255,17 @@ pub async fn check_key_valid_with_context(
     }
 
     // Prefer this server's context (backlog#1052 S6); fall back to the ambient
-    // process credentials when no context was threaded in.
-    let root_cred = match ctx {
-        Some(context) => context.action_credentials().get(),
-        None => current_action_credentials(),
+    // process credentials only when no context was threaded in.
+    let shared_root = match ctx {
+        Some(context) => context.action_credentials_ref().get_shared(),
+        None => current_action_credentials_shared(),
     };
-    let Some(mut cred) = root_cred else {
+    let Some(root_ref) = shared_root.as_deref() else {
         return Err(owned_error!(InternalError, "get_global_action_cred {:?}", IamError::IamSysNotInitialized));
     };
 
-    let matched_root = constant_time_eq(&cred.access_key, access_key);
-    let sys_cred = if !matched_root {
-        let root_copy = cred.clone();
+    let matched_root = constant_time_eq(&root_ref.access_key, access_key);
+    let mut cred = if !matched_root {
         let iam_store = match ctx {
             Some(context) if context.iam().is_ready() => Ok(context.iam().handle()),
             Some(_) => Err(()),
@@ -322,17 +323,26 @@ pub async fn check_key_valid_with_context(
             return Err(owned_error!(InvalidAccessKeyId, "check key failed"));
         };
 
-        cred = u.credentials;
-        Some(root_copy)
+        u.credentials
     } else {
-        None
+        root_ref.clone()
     };
 
-    let claims = check_claims_from_token_with_context(session_token, &cred, ctx)?;
+    // On the non-root branch, re-read context credentials after the awaited IAM
+    // lookup so an in-flight root secret rotation cannot verify stale STS tokens.
+    let claims = if matched_root {
+        let sys_secret = shared_root
+            .as_deref()
+            .map_or(cred.secret_key.as_str(), |root| root.secret_key.as_str());
+        check_claims_from_token_with_sys_secret(session_token, &cred, sys_secret)?
+    } else {
+        check_claims_from_token_with_context(session_token, &cred, ctx)?
+    };
 
     cred.claims = if !claims.is_empty() { Some(claims) } else { None };
 
-    let owner = has_root_access(sys_cred.as_ref().unwrap_or(&cred), &cred);
+    let sys_ref = shared_root.as_deref().unwrap_or(&cred);
+    let owner = has_root_access(sys_ref, &cred);
     Ok((cred, owner))
 }
 
@@ -374,18 +384,35 @@ fn check_claims_from_token_with_context(
 ) -> OwnedResult<HashMap<String, Value>> {
     check_session_token(token, cred)?;
 
-    let sys_cred = match ctx {
-        Some(context) => context.action_credentials().get(),
-        None => current_action_credentials(),
+    let shared_sys = match ctx {
+        Some(context) => context.action_credentials_ref().get_shared(),
+        None => current_action_credentials_shared(),
     };
-    let Some(sys_cred) = sys_cred else {
+    let Some(sys_cred) = shared_sys.as_deref() else {
         return Err(owned_error!(InternalError, "action cred not init"));
     };
 
+    decode_claims_from_token_with_sys_secret(token, cred, &sys_cred.secret_key)
+}
+
+fn check_claims_from_token_with_sys_secret(
+    token: &str,
+    cred: &Credentials,
+    sys_secret: &str,
+) -> OwnedResult<HashMap<String, Value>> {
+    check_session_token(token, cred)?;
+    decode_claims_from_token_with_sys_secret(token, cred, sys_secret)
+}
+
+fn decode_claims_from_token_with_sys_secret(
+    token: &str,
+    cred: &Credentials,
+    sys_secret: &str,
+) -> OwnedResult<HashMap<String, Value>> {
     let (token, secret) = if cred.is_service_account() {
         (cred.session_token.as_str(), cred.secret_key.as_str())
     } else {
-        (token, sys_cred.secret_key.as_str())
+        (token, sys_secret)
     };
 
     if !token.is_empty() {
@@ -402,10 +429,15 @@ fn check_claims_from_token_with_context(
 }
 
 pub fn get_session_token<'a>(uri: &'a Uri, hds: &'a HeaderMap) -> Option<&'a str> {
+    const AMZ_SECURITY_TOKEN: http::HeaderName = http::HeaderName::from_static("x-amz-security-token");
     let token = hds
-        .get("x-amz-security-token")
+        .get(&AMZ_SECURITY_TOKEN)
         .map(|v| v.to_str().unwrap_or_default())
-        .or_else(|| get_query_param(uri.query().unwrap_or_default(), "x-amz-security-token"));
+        .or_else(|| {
+            uri.query()
+                .filter(|q| !q.is_empty())
+                .and_then(|q| get_query_param(q, "x-amz-security-token"))
+        });
 
     trace!(
         event = EVENT_SESSION_TOKEN_EXTRACTION,
@@ -483,7 +515,21 @@ pub fn get_condition_values_with_client_info(
     remote_addr: Option<SocketAddr>,
     client_info: Option<&ClientInfo>,
 ) -> HashMap<String, Vec<String>> {
-    condition_values(header, cred, version_id, region, remote_addr, None, client_info)
+    let root = current_action_credentials().unwrap_or_default();
+    let principal = AuthzPrincipal::new(cred, &root.access_key);
+    condition_values(header, &principal, version_id, region, remote_addr, None, client_info)
+}
+
+/// Derive admin policy conditions using the root of the serving instance.
+pub(crate) fn get_scoped_admin_condition_values(
+    header: &HeaderMap,
+    cred: &Credentials,
+    remote_addr: Option<SocketAddr>,
+    client_info: Option<&ClientInfo>,
+    root_access_key: &str,
+) -> HashMap<String, Vec<String>> {
+    let principal = AuthzPrincipal::new(cred, root_access_key);
+    condition_values(header, &principal, None, None, remote_addr, None, client_info)
 }
 
 /// Get condition values for policy evaluation with optional query-string values.
@@ -506,7 +552,9 @@ pub fn get_condition_values_with_query(
     remote_addr: Option<SocketAddr>,
     query: Option<&str>,
 ) -> HashMap<String, Vec<String>> {
-    condition_values(header, cred, version_id, region, remote_addr, query, None)
+    let root = current_action_credentials().unwrap_or_default();
+    let principal = AuthzPrincipal::new(cred, &root.access_key);
+    condition_values(header, &principal, version_id, region, remote_addr, query, None)
 }
 
 /// The condition values the legacy edge evaluates policies with: what
@@ -514,15 +562,13 @@ pub fn get_condition_values_with_query(
 /// the secret headers [`facts::forward_secret_headers`] still copies in.
 fn condition_values(
     header: &HeaderMap,
-    cred: &Credentials,
+    principal: &AuthzPrincipal<'_>,
     version_id: Option<&str>,
     region: Option<rustfs_s3_types::Region>,
     remote_addr: Option<SocketAddr>,
     query: Option<&str>,
     client_info: Option<&ClientInfo>,
 ) -> HashMap<String, Vec<String>> {
-    let root = current_action_credentials().unwrap_or_default();
-    let principal = AuthzPrincipal::new(cred, &root.access_key);
     let target = AuthzTarget {
         action: Action::None,
         bucket: "",
@@ -532,7 +578,7 @@ fn condition_values(
     };
     let request_facts =
         AuthzFacts::from_request_parts(header, query, remote_addr, client_info, target, OffsetDateTime::now_utc());
-    let mut conditions = facts::build_conditions(&principal, &request_facts);
+    let mut conditions = facts::build_conditions(principal, &request_facts);
     facts::forward_secret_headers(header, &mut conditions);
     conditions
 }

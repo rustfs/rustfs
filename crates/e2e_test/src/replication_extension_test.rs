@@ -3262,7 +3262,7 @@ async fn test_set_remote_target_update_rejects_missing_target() -> Result<(), Bo
     Ok(())
 }
 
-async fn send_set_replication_target_update_request(
+pub(crate) async fn send_set_replication_target_update_request(
     source_env: &RustFSTestEnvironment,
     source_bucket: &str,
     ops: &[&str],
@@ -6195,6 +6195,129 @@ async fn test_bucket_replication_replays_failed_entries_after_source_restart() -
         "replayed delete marker for {deleted_key} did not reach the target (backlog#858); state={target_state:?}"
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_bucket_replication_restarts_accepted_deletes_with_scanner_disabled() -> TestResult {
+    init_logging();
+    let mut source = RustFSTestEnvironment::new().await?;
+    let mut target = RustFSTestEnvironment::new().await?;
+    let mut source_env = replication_fast_env();
+    source_env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    source_env.push(("RUSTFS_SCANNER_ENABLED", "false"));
+    source.start_rustfs_server_without_cleanup_with_env(&source_env).await?;
+    target.start_rustfs_server_without_cleanup(vec![]).await?;
+    let source_client = source.create_s3_client();
+    let target_client = target.create_s3_client();
+    let source_bucket = "repl-accepted-delete-src";
+    let target_bucket = "repl-accepted-delete-dst";
+    source_client.create_bucket().bucket(source_bucket).send().await?;
+    target_client.create_bucket().bucket(target_bucket).send().await?;
+    enable_bucket_versioning(&source, source_bucket).await?;
+    enable_bucket_versioning(&target, target_bucket).await?;
+    let arn = set_replication_target(&source, source_bucket, &target, target_bucket).await?;
+    put_bucket_replication_with_delete_statuses(&source, source_bucket, &arn, "Enabled", Some("Enabled")).await?;
+
+    let marker_key = "hide.dat";
+    let purge_key = "purge-version.dat";
+    let marker_payload = b"retained under a delete marker";
+    let survivor_payload = b"older version must survive an explicit purge";
+    let marker_payload_version = source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(marker_key)
+        .body(ByteStream::from_static(marker_payload))
+        .send()
+        .await?
+        .version_id
+        .ok_or("missing marker object's version")?;
+    let survivor_version = source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(purge_key)
+        .body(ByteStream::from_static(survivor_payload))
+        .send()
+        .await?
+        .version_id
+        .ok_or("missing older version")?;
+    let purged_version = source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(purge_key)
+        .body(ByteStream::from_static(b"this version must be purged"))
+        .send()
+        .await?
+        .version_id
+        .ok_or("missing purge version")?;
+    assert_replication_converged(&source_client, source_bucket, &target_client, target_bucket).await?;
+    let before_delete = list_replication_state(&target_client, target_bucket).await?;
+    assert_eq!(before_delete.len(), 3);
+
+    target.stop_server();
+    let accepted_marker = source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(marker_key)
+        .send()
+        .await?;
+    assert_eq!(accepted_marker.delete_marker(), Some(true));
+    let marker_id = accepted_marker
+        .version_id()
+        .ok_or("accepted delete omitted marker version")?
+        .to_owned();
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(purge_key)
+        .version_id(&purged_version)
+        .send()
+        .await?;
+    // Kill the source as soon as the client has the replies. Do not wait for
+    // workers to report either failure or success.
+    source.stop_server();
+
+    let retry_dir = Path::new(&source.temp_dir).join(".rustfs.sys/config/replication/delete-retry-v1");
+    let mut retry_entries = fs::read_dir(&retry_dir).await?;
+    let mut persisted = 0;
+    while let Some(entry) = retry_entries.next_entry().await? {
+        if entry.path().extension().is_some_and(|extension| extension == "bin") {
+            persisted += 1;
+        }
+    }
+    assert_eq!(persisted, 2, "both accepted operations must survive a source process crash");
+    target.restart_server_preserving_data(vec![], &[]).await?;
+    source.restart_server_preserving_data(vec![], &source_env).await?;
+    assert_replication_converged(&source_client, source_bucket, &target_client, target_bucket).await?;
+
+    let after_restart = list_replication_state(&target_client, target_bucket).await?;
+    assert_eq!(after_restart.len(), 3);
+    assert_eq!(after_restart.iter().filter(|entry| entry.delete_marker).count(), 1);
+    assert!(
+        after_restart
+            .iter()
+            .any(|entry| entry.key == marker_key && entry.delete_marker && entry.version_id == marker_id)
+    );
+    assert!(!after_restart.iter().any(|entry| entry.version_id == purged_version));
+    for (client, bucket) in [(&source_client, source_bucket), (&target_client, target_bucket)] {
+        for (key, version, expected) in [
+            (marker_key, &marker_payload_version, marker_payload.as_slice()),
+            (purge_key, &survivor_version, survivor_payload.as_slice()),
+        ] {
+            let body = client
+                .get_object()
+                .bucket(bucket)
+                .key(key)
+                .version_id(version)
+                .send()
+                .await?
+                .body
+                .collect()
+                .await?
+                .into_bytes();
+            assert_eq!(Sha256::digest(&body), Sha256::digest(expected), "{bucket}/{key} version {version}");
+        }
+    }
     Ok(())
 }
 

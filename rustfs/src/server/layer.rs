@@ -30,7 +30,7 @@ use crate::storage_api::server::layer::apply_cors_headers;
 #[cfg(feature = "diagnostic-local-batch")]
 use crate::storage_api::server::layer::batch_diagnostic;
 use crate::storage_api::server::layer::request_context::{
-    RequestContext, extract_request_id_from_headers, in_propagated_request_id, spawn_traced,
+    RequestContext, extract_request_id_from_headers, in_propagated_request_id,
 };
 use bytes::Bytes;
 use futures::future::{BoxFuture, Either};
@@ -53,13 +53,14 @@ use rustfs_protocols::swift::SwiftRouter;
 use rustfs_utils::get_env_opt_str;
 use rustfs_utils::http::headers::{AMZ_REQUEST_ID, REQUEST_ID_HEADER};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio_util::sync::CancellationToken;
 use tower::{Layer, Service};
 use tracing::{Level, debug, error, info, warn};
 use url::form_urlencoded;
@@ -611,31 +612,28 @@ pub struct RequestLoggingService<S> {
     inner: S,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct RequestLogContext {
-    request_id: String,
-    trace_id: Option<String>,
-    span_id: Option<String>,
+    request_started_at: Option<RequestContext>,
+    fallback_request_id: Option<String>,
     client_ip: Option<IpAddr>,
     peer_addr: Option<SocketAddr>,
     method: Method,
     uri: Uri,
-    request_started_at: Option<RequestContext>,
     fallback_start: Instant,
     has_s3_accounting: bool,
+    watchdog_cancelled: AtomicBool,
 }
 
 impl RequestLogContext {
     fn from_request<B>(req: &HttpRequest<B>) -> Self {
         let request_context = req.extensions().get::<RequestContext>().cloned();
-        let request_id = request_context
-            .as_ref()
-            .map(|ctx| ctx.request_id.clone())
-            .unwrap_or_else(|| extract_request_id_from_headers(req.headers()));
+        let fallback_request_id = request_context
+            .is_none()
+            .then(|| extract_request_id_from_headers(req.headers()));
         Self {
-            request_id,
-            trace_id: request_context.as_ref().and_then(|ctx| ctx.trace_id.clone()),
-            span_id: request_context.as_ref().and_then(|ctx| ctx.span_id.clone()),
+            request_started_at: request_context,
+            fallback_request_id,
             client_ip: super::rate_limit::client_ip(req),
             peer_addr: req
                 .extensions()
@@ -644,10 +642,32 @@ impl RequestLogContext {
                 .or_else(|| req.extensions().get::<SocketAddr>().copied()),
             method: req.method().clone(),
             uri: req.uri().clone(),
-            request_started_at: request_context,
             fallback_start: Instant::now(),
             has_s3_accounting: S3HttpRequestGuard::is_active(),
+            watchdog_cancelled: AtomicBool::new(false),
         }
+    }
+
+    fn request_id(&self) -> &str {
+        self.request_started_at
+            .as_ref()
+            .map(|ctx| ctx.request_id.as_str())
+            .or(self.fallback_request_id.as_deref())
+            .unwrap_or("unknown")
+    }
+
+    fn trace_id(&self) -> &str {
+        self.request_started_at
+            .as_ref()
+            .and_then(|ctx| ctx.trace_id.as_deref())
+            .unwrap_or("unknown")
+    }
+
+    fn span_id(&self) -> &str {
+        self.request_started_at
+            .as_ref()
+            .and_then(|ctx| ctx.span_id.as_deref())
+            .unwrap_or("unknown")
     }
 
     fn duration_ms(&self) -> u64 {
@@ -689,9 +709,9 @@ impl RequestLogContext {
             event = HTTP_REQUEST_INFLIGHT_SLOW_EVENT,
             component = LOG_COMPONENT_SERVER,
             subsystem = LOG_SUBSYSTEM_HTTP,
-            request_id = %self.request_id,
-            trace_id = %self.trace_id.as_deref().unwrap_or("unknown"),
-            span_id = %self.span_id.as_deref().unwrap_or("unknown"),
+            request_id = %self.request_id(),
+            trace_id = %self.trace_id(),
+            span_id = %self.span_id(),
             peer_addr = %self.peer_addr(),
             method = %self.method.as_str(),
             uri = %self.redacted_uri(),
@@ -704,12 +724,8 @@ impl RequestLogContext {
     }
 
     fn log_response<ResBody>(&self, response: &Response<ResBody>) {
-        let duration_ms = self.duration_ms();
         let status = response.status();
         let status_code = status.as_u16();
-        let result = Self::result_label(status);
-        let trace_id = self.trace_id.as_deref().unwrap_or("unknown");
-        let span_id = self.span_id.as_deref().unwrap_or("unknown");
 
         if status.is_server_error() {
             if !tracing::enabled!(target: HTTP_SERVER_LOG_TARGET, Level::ERROR) {
@@ -752,9 +768,9 @@ impl RequestLogContext {
                 event = HTTP_REQUEST_COMPLETED_EVENT,
                 component = LOG_COMPONENT_SERVER,
                 subsystem = LOG_SUBSYSTEM_HTTP,
-                request_id = %self.request_id,
-                trace_id = %trace_id,
-                span_id = %span_id,
+                request_id = %self.request_id(),
+                trace_id = %self.trace_id(),
+                span_id = %self.span_id(),
                 peer_addr = %self.peer_addr(),
                 method = %self.method.as_str(),
                 uri = self.uri.path(),
@@ -763,8 +779,8 @@ impl RequestLogContext {
                 error_cause,
                 subcause_503,
                 suppressed_errors,
-                duration_ms,
-                result,
+                duration_ms = self.duration_ms(),
+                result = Self::result_label(status),
                 "HTTP request completed"
             );
         } else {
@@ -776,15 +792,15 @@ impl RequestLogContext {
                 event = HTTP_REQUEST_COMPLETED_EVENT,
                 component = LOG_COMPONENT_SERVER,
                 subsystem = LOG_SUBSYSTEM_HTTP,
-                request_id = %self.request_id,
-                trace_id = %trace_id,
-                span_id = %span_id,
+                request_id = %self.request_id(),
+                trace_id = %self.trace_id(),
+                span_id = %self.span_id(),
                 peer_addr = %self.peer_addr(),
                 method = %self.method.as_str(),
                 uri = %self.redacted_uri(),
                 status_code,
-                duration_ms,
-                result,
+                duration_ms = self.duration_ms(),
+                result = Self::result_label(status),
                 "HTTP request completed"
             );
         }
@@ -799,9 +815,9 @@ impl RequestLogContext {
             event = HTTP_REQUEST_FAILED_EVENT,
             component = LOG_COMPONENT_SERVER,
             subsystem = LOG_SUBSYSTEM_HTTP,
-            request_id = %self.request_id,
-            trace_id = %self.trace_id.as_deref().unwrap_or("unknown"),
-            span_id = %self.span_id.as_deref().unwrap_or("unknown"),
+            request_id = %self.request_id(),
+            trace_id = %self.trace_id(),
+            span_id = %self.span_id(),
             peer_addr = %self.peer_addr(),
             method = %self.method.as_str(),
             uri = %self.redacted_uri(),
@@ -813,12 +829,202 @@ impl RequestLogContext {
     }
 }
 
+const INFLIGHT_WATCHDOG_SHARDS: usize = 8;
+type WatchdogKey = (tokio::time::Instant, u64);
+
+struct WatchdogEntry {
+    context: Arc<RequestLogContext>,
+    dispatch: tracing::Dispatch,
+    span: tracing::Span,
+}
+
+struct WatchdogShard {
+    entries: parking_lot::Mutex<BTreeMap<WatchdogKey, WatchdogEntry>>,
+    notify: tokio::sync::Notify,
+    task_started: AtomicBool,
+}
+
+impl Default for WatchdogShard {
+    fn default() -> Self {
+        Self {
+            entries: parking_lot::Mutex::new(BTreeMap::new()),
+            notify: tokio::sync::Notify::new(),
+            task_started: AtomicBool::new(false),
+        }
+    }
+}
+
+struct RuntimeWatchdog {
+    shards: [Arc<WatchdogShard>; INFLIGHT_WATCHDOG_SHARDS],
+    active_tasks: AtomicUsize,
+}
+
+impl RuntimeWatchdog {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Arc::new(WatchdogShard::default())),
+            active_tasks: AtomicUsize::new(0),
+        }
+    }
+}
+
+static RUNTIME_WATCHDOGS: std::sync::LazyLock<
+    parking_lot::RwLock<std::collections::HashMap<tokio::runtime::Id, Arc<RuntimeWatchdog>>>,
+> = std::sync::LazyLock::new(|| parking_lot::RwLock::new(std::collections::HashMap::new()));
+
+static NEXT_WATCHDOG_SHARD: AtomicUsize = AtomicUsize::new(0);
+static NEXT_WATCHDOG_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static THREAD_WATCHDOG_SHARD: usize = NEXT_WATCHDOG_SHARD.fetch_add(1, Ordering::Relaxed) % INFLIGHT_WATCHDOG_SHARDS;
+}
+
+struct RuntimeShardCleanup {
+    runtime_id: tokio::runtime::Id,
+    owner: Arc<RuntimeWatchdog>,
+    shard: Arc<WatchdogShard>,
+}
+
+impl Drop for RuntimeShardCleanup {
+    fn drop(&mut self) {
+        let mut map = RUNTIME_WATCHDOGS.write();
+        self.shard.task_started.store(false, Ordering::Release);
+        if self.owner.active_tasks.fetch_sub(1, Ordering::AcqRel) == 1
+            && self.owner.active_tasks.load(Ordering::Acquire) == 0
+            && map.get(&self.runtime_id).is_some_and(|cur| Arc::ptr_eq(cur, &self.owner))
+        {
+            map.remove(&self.runtime_id);
+        }
+    }
+}
+
+fn watchdog_shard_for(handle: &tokio::runtime::Handle) -> (Arc<RuntimeWatchdog>, Arc<WatchdogShard>) {
+    let id = handle.id();
+    let runtime = {
+        let read = RUNTIME_WATCHDOGS.read();
+        read.get(&id).cloned()
+    }
+    .unwrap_or_else(|| {
+        let mut write = RUNTIME_WATCHDOGS.write();
+        Arc::clone(write.entry(id).or_insert_with(|| Arc::new(RuntimeWatchdog::new())))
+    });
+    let shard_idx = THREAD_WATCHDOG_SHARD.with(|idx| *idx);
+    let shard = Arc::clone(&runtime.shards[shard_idx]);
+    (runtime, shard)
+}
+
+struct InflightWatchdogGuard {
+    shard: Arc<WatchdogShard>,
+    context: Arc<RequestLogContext>,
+    key: WatchdogKey,
+}
+
+impl InflightWatchdogGuard {
+    fn register(context: &Arc<RequestLogContext>) -> Option<Self> {
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let runtime_id = handle.id();
+        let (runtime, shard) = watchdog_shard_for(&handle);
+        let entry = WatchdogEntry {
+            context: Arc::clone(context),
+            dispatch: tracing::dispatcher::get_default(Clone::clone),
+            span: tracing::Span::current(),
+        };
+        let (key, wake) = {
+            let mut entries = shard.entries.lock();
+            let id = NEXT_WATCHDOG_ID.fetch_add(1, Ordering::Relaxed);
+            let deadline = tokio::time::Instant::now() + HTTP_REQUEST_INFLIGHT_WARN_THRESHOLD;
+            let wake = entries.first_key_value().is_none_or(|(&(head, _), _)| deadline < head);
+            let key = (deadline, id);
+            entries.insert(key, entry);
+            (key, wake)
+        };
+        if !shard.task_started.swap(true, Ordering::AcqRel) {
+            runtime.active_tasks.fetch_add(1, Ordering::AcqRel);
+            let cleanup = RuntimeShardCleanup {
+                runtime_id,
+                owner: runtime,
+                shard: Arc::clone(&shard),
+            };
+            let task_shard = Arc::clone(&shard);
+            handle.spawn(async move {
+                let _cleanup = cleanup;
+                run_inflight_watchdog(task_shard).await;
+            });
+        } else if wake {
+            shard.notify.notify_one();
+        }
+        Some(Self {
+            shard,
+            context: Arc::clone(context),
+            key,
+        })
+    }
+}
+
+impl Drop for InflightWatchdogGuard {
+    fn drop(&mut self) {
+        self.context.watchdog_cancelled.store(true, Ordering::Release);
+        let entry = self.shard.entries.lock().remove(&self.key);
+        drop(entry);
+    }
+}
+
+fn pop_due_watchdog_entries(
+    shard: &WatchdogShard,
+    now: tokio::time::Instant,
+) -> (Vec<WatchdogEntry>, Option<tokio::time::Instant>) {
+    let mut due = Vec::new();
+    let mut entries = shard.entries.lock();
+    while let Some((&(deadline, _), _)) = entries.first_key_value() {
+        if deadline <= now {
+            if let Some((_, entry)) = entries.pop_first() {
+                due.push(entry);
+            }
+        } else {
+            break;
+        }
+    }
+    let next_deadline = entries.first_key_value().map(|(&(deadline, _), _)| deadline);
+    (due, next_deadline)
+}
+
+fn emit_due_watchdog_entries(due: Vec<WatchdogEntry>) {
+    for entry in due {
+        if entry.context.watchdog_cancelled.load(Ordering::Acquire) {
+            continue;
+        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            tracing::dispatcher::with_default(&entry.dispatch, || {
+                let _enter = entry.span.enter();
+                entry.context.log_slow_inflight();
+            });
+        }));
+    }
+}
+
+async fn run_inflight_watchdog(shard: Arc<WatchdogShard>) {
+    loop {
+        let (due, next_deadline) = pop_due_watchdog_entries(&shard, tokio::time::Instant::now());
+        emit_due_watchdog_entries(due);
+        match next_deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    biased;
+                    _ = shard.notify.notified() => {},
+                    _ = tokio::time::sleep_until(deadline) => {},
+                }
+            }
+            None => shard.notify.notified().await,
+        }
+    }
+}
+
 impl<S, B, ResBody> Service<HttpRequest<B>> for RequestLoggingService<S>
 where
-    S: Service<HttpRequest<B>, Response = Response<ResBody>> + Clone + Send + 'static,
+    S: Service<HttpRequest<B>, Response = Response<ResBody>>,
     S::Future: Send + 'static,
     S::Error: std::fmt::Display + Send + 'static,
-    B: Send + 'static,
+    ResBody: Send + 'static,
 {
     type Response = Response<ResBody>;
     type Error = S::Error;
@@ -829,31 +1035,17 @@ where
     }
 
     fn call(&mut self, req: HttpRequest<B>) -> Self::Future {
-        let context = RequestLogContext::from_request(&req);
+        let context = Arc::new(RequestLogContext::from_request(&req));
         let host = req.headers().get(http::header::HOST).cloned();
         let user_agent = req.headers().get(http::header::USER_AGENT).cloned();
-        let mut inner = self.inner.clone();
-        let watchdog = tracing::enabled!(target: HTTP_SERVER_LOG_TARGET, Level::WARN).then(CancellationToken::new);
-        if let Some(watchdog) = watchdog.as_ref() {
-            spawn_traced({
-                let watchdog = watchdog.clone();
-                let watchdog_context = context.clone();
-                async move {
-                    tokio::select! {
-                        biased;
-                        _ = watchdog.cancelled() => {}
-                        _ = tokio::time::sleep(HTTP_REQUEST_INFLIGHT_WARN_THRESHOLD) => {
-                            watchdog_context.log_slow_inflight();
-                        }
-                    }
-                }
-            });
-        }
+        // An unpolled or unwinding response future drops `watchdog_guard` automatically.
+        let watchdog_guard = tracing::enabled!(target: HTTP_SERVER_LOG_TARGET, Level::WARN)
+            .then(|| InflightWatchdogGuard::register(&context))
+            .flatten();
+        let inner_fut = self.inner.call(req);
 
-        // An unpolled response future must also cancel its watchdog on drop.
-        let watchdog_guard = watchdog.map(CancellationToken::drop_guard);
         Box::pin(async move {
-            let (mut result, pending) = super::gateway_stack::indeterminate_audit::collect(inner.call(req)).await;
+            let (mut result, pending) = super::gateway_stack::indeterminate_audit::collect(inner_fut).await;
             drop(watchdog_guard);
             if let (Ok(response), Some(pending)) = (&mut result, pending) {
                 pending.attach(
@@ -1023,17 +1215,18 @@ fn health_compat_kms_ready_check_enabled() -> bool {
 }
 
 fn resolve_public_health_probe(method: &Method, path: &str) -> Option<HealthProbe> {
-    if (method != Method::GET && method != Method::HEAD) || !health_endpoint_enabled() {
+    if method != Method::GET && method != Method::HEAD {
         return None;
     }
 
-    match path {
-        HEALTH_PREFIX | HEALTH_COMPAT_LIVE_PATH | MINIO_HEALTH_LIVE_PATH => Some(HealthProbe::Liveness),
-        HEALTH_READY_PATH | MINIO_HEALTH_READY_PATH => Some(HealthProbe::Readiness),
-        MINIO_HEALTH_CLUSTER_PATH => Some(HealthProbe::ClusterWrite),
-        MINIO_HEALTH_CLUSTER_READ_PATH => Some(HealthProbe::ClusterRead),
-        _ => None,
-    }
+    let probe = match path {
+        HEALTH_PREFIX | HEALTH_COMPAT_LIVE_PATH | MINIO_HEALTH_LIVE_PATH => HealthProbe::Liveness,
+        HEALTH_READY_PATH | MINIO_HEALTH_READY_PATH => HealthProbe::Readiness,
+        MINIO_HEALTH_CLUSTER_PATH => HealthProbe::ClusterWrite,
+        MINIO_HEALTH_CLUSTER_READ_PATH => HealthProbe::ClusterRead,
+        _ => return None,
+    };
+    health_endpoint_enabled().then_some(probe)
 }
 
 fn alias_busy_threshold_exceeded(active_requests: u64) -> bool {
@@ -1130,6 +1323,8 @@ where
         .expect("failed to build health response")
 }
 
+type PublicHealthBoxFuture<R, E> = Pin<Box<dyn Future<Output = Result<R, E>> + Send>>;
+
 impl<S, ReqBody, RestBody, GrpcBody> Service<HttpRequest<ReqBody>> for PublicHealthEndpointService<S>
 where
     S: Service<HttpRequest<ReqBody>, Response = Response<HybridBody<RestBody, GrpcBody>>> + Clone + Send + 'static,
@@ -1140,7 +1335,7 @@ where
 {
     type Response = Response<HybridBody<RestBody, GrpcBody>>;
     type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = futures::future::Either<S::Future, PublicHealthBoxFuture<Self::Response, Self::Error>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
@@ -1158,13 +1353,12 @@ where
                 .installed_app_context()
                 .map(|context| context.object_traffic_health());
             let readiness = Arc::clone(&self.readiness);
-            return Box::pin(async move {
+            return futures::future::Either::Right(Box::pin(async move {
                 Ok(build_public_health_http_response(method, path, object_traffic_health, readiness.as_ref()).await)
-            });
+            }));
         }
 
-        let mut inner = self.inner.clone();
-        Box::pin(async move { inner.call(req).await })
+        futures::future::Either::Left(self.inner.call(req))
     }
 }
 
@@ -3778,9 +3972,9 @@ pub(in crate::server) mod tests {
 
         let context = RequestLogContext::from_request(&request);
 
-        assert_eq!(context.request_id, "req-ctx");
-        assert_eq!(context.trace_id.as_deref(), Some("trace-123"));
-        assert_eq!(context.span_id.as_deref(), Some("span-456"));
+        assert_eq!(context.request_id(), "req-ctx");
+        assert_eq!(context.trace_id(), "trace-123");
+        assert_eq!(context.span_id(), "span-456");
         assert_eq!(context.peer_addr(), "127.0.0.1:9000");
         assert_eq!(context.method.as_str(), "PUT");
         assert_eq!(context.redacted_uri(), "/bucket/object.txt");
@@ -3969,6 +4163,129 @@ pub(in crate::server) mod tests {
         let output = String::from_utf8(captured.lock().expect("logs").clone()).expect("UTF-8 logs");
         assert_eq!(output.matches(HTTP_REQUEST_INFLIGHT_SLOW_EVENT).count(), 1, "{output}");
         drop(response);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_logging_watchdog_preserves_span_and_survives_overlapping_completion() {
+        let writer = SharedWriter::default();
+        let captured = writer.buffer.clone();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(writer)
+                .finish(),
+        );
+        let inner = tower::service_fn(|req: HttpRequest<()>| {
+            let path = req.uri().path().to_owned();
+            async move {
+                if path == "/first" {
+                    tokio::time::sleep(HTTP_REQUEST_INFLIGHT_WARN_THRESHOLD + Duration::from_secs(1)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+                Ok::<_, Infallible>(Response::new(()))
+            }
+        });
+        let mut service = RequestLoggingLayer.layer(inner);
+        let mut first = {
+            let span = tracing::warn_span!("parent_http_span", req_tag = "alpha");
+            let _enter = span.enter();
+            service.call(HttpRequest::builder().uri("/first").body(()).expect("req"))
+        };
+        assert!(futures::poll!(&mut first).is_pending());
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(HTTP_REQUEST_INFLIGHT_WARN_THRESHOLD).await;
+        tokio::task::yield_now().await;
+        let output = String::from_utf8(captured.lock().expect("logs").clone()).expect("UTF-8 logs");
+        assert_eq!(output.matches(HTTP_REQUEST_INFLIGHT_SLOW_EVENT).count(), 1, "{output}");
+        assert!(output.contains("parent_http_span"), "slow warning must retain span context: {output}");
+
+        // Register a second request after the first warned, then let the first complete;
+        // dropping the first guard must never cancel the second request's warning.
+        let mut second = service.call(HttpRequest::builder().uri("/second").body(()).expect("req"));
+        assert!(futures::poll!(&mut second).is_pending());
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures::poll!(&mut first).is_ready());
+        drop(first);
+
+        tokio::time::advance(HTTP_REQUEST_INFLIGHT_WARN_THRESHOLD).await;
+        tokio::task::yield_now().await;
+        let output = String::from_utf8(captured.lock().expect("logs").clone()).expect("UTF-8 logs");
+        assert_eq!(output.matches(HTTP_REQUEST_INFLIGHT_SLOW_EVENT).count(), 2, "{output}");
+        assert!(output.contains("/second"), "{output}");
+        drop(second);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_logging_watchdog_skips_entries_cancelled_after_batch_extraction() {
+        let writer = SharedWriter::default();
+        let captured = writer.buffer.clone();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(writer)
+                .finish(),
+        );
+        assert!(tracing::enabled!(target: HTTP_SERVER_LOG_TARGET, Level::WARN));
+
+        let shard = Arc::new(WatchdogShard::default());
+        let deadline = tokio::time::Instant::now();
+        let ctx_live = Arc::new(RequestLogContext::from_request(
+            &HttpRequest::builder().uri("/still-pending").body(()).expect("req"),
+        ));
+        let ctx_cancelled = Arc::new(RequestLogContext::from_request(
+            &HttpRequest::builder().uri("/completed-during-batch").body(()).expect("req"),
+        ));
+        let guard_live = {
+            let key = (deadline, NEXT_WATCHDOG_ID.fetch_add(1, Ordering::Relaxed));
+            shard.entries.lock().insert(
+                key,
+                WatchdogEntry {
+                    context: Arc::clone(&ctx_live),
+                    dispatch: tracing::dispatcher::get_default(Clone::clone),
+                    span: tracing::Span::current(),
+                },
+            );
+            InflightWatchdogGuard {
+                shard: Arc::clone(&shard),
+                context: Arc::clone(&ctx_live),
+                key,
+            }
+        };
+        let guard_cancelled = {
+            let key = (deadline, NEXT_WATCHDOG_ID.fetch_add(1, Ordering::Relaxed));
+            shard.entries.lock().insert(
+                key,
+                WatchdogEntry {
+                    context: Arc::clone(&ctx_cancelled),
+                    dispatch: tracing::dispatcher::get_default(Clone::clone),
+                    span: tracing::Span::current(),
+                },
+            );
+            InflightWatchdogGuard {
+                shard: Arc::clone(&shard),
+                context: Arc::clone(&ctx_cancelled),
+                key,
+            }
+        };
+
+        let (due, next_deadline) = pop_due_watchdog_entries(&shard, deadline);
+        assert_eq!(due.len(), 2);
+        assert!(next_deadline.is_none());
+
+        drop(guard_cancelled);
+        emit_due_watchdog_entries(due);
+
+        let output = String::from_utf8(captured.lock().expect("logs").clone()).expect("UTF-8 logs");
+        assert_eq!(output.matches(HTTP_REQUEST_INFLIGHT_SLOW_EVENT).count(), 1, "{output}");
+        assert!(output.contains("/still-pending"), "{output}");
+        assert!(!output.contains("/completed-during-batch"), "{output}");
+        drop(guard_live);
     }
 
     #[tokio::test]

@@ -20,7 +20,9 @@ use rustfs_storage_api as storage_contracts;
 pub(crate) use crate::storage::storage_api::set_build_commit_id;
 
 pub(crate) mod capacity {
-    pub(crate) use crate::storage::storage_api::ecstore_capacity::is_pool_activation_fleet_proof_error;
+    pub(crate) use crate::storage::storage_api::ecstore_capacity::{
+        is_pool_activation_fleet_proof_error, is_pool_activation_lock_timeout, is_retryable_pool_activation_error,
+    };
 
     pub(crate) mod service {
         pub(crate) use crate::storage::storage_api::{all_local_disk, disk_drive_path, disk_endpoint};
@@ -297,7 +299,7 @@ pub(crate) mod server {
 
         pub(crate) mod request_context {
             pub(crate) use crate::storage::storage_api::request_context_consumer::{
-                RequestContext, extract_request_id_from_headers, in_propagated_request_id, spawn_traced,
+                RequestContext, extract_request_id_from_headers, in_propagated_request_id,
             };
         }
     }
@@ -369,16 +371,10 @@ pub(crate) mod site_replication {
     };
     pub(crate) use crate::storage::storage_api::ecstore_object::WriteCommitGuard;
 
-    #[cfg(test)]
-    pub(crate) use crate::storage::storage_api::ecstore_bucket::replication::merge_incoming_replication_config;
-    pub(crate) use crate::storage::storage_api::ecstore_bucket::replication::{
-        OperatorRuleContract, assign_site_replication_rule_priorities, is_site_replication_role,
-        replication_target_arn_deployment_id, site_replication_rule_deployment_id,
-    };
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::replication::OperatorRuleContract;
     pub(crate) use crate::storage::storage_api::ecstore_bucket::target::{
-        ARN, BucketTarget, BucketTargetType, BucketTargets, Credentials,
+        BucketTarget, BucketTargetType, BucketTargets, Credentials, LatencyStat,
     };
-    pub(crate) use crate::storage::storage_api::ecstore_bucket::utils::{deserialize, serialize};
     pub(crate) use crate::storage::storage_api::ecstore_bucket::versioning::VersioningApi;
     #[cfg(test)]
     pub(crate) use crate::storage::storage_api::ecstore_config::com::save_config;
@@ -397,20 +393,6 @@ pub(crate) mod site_replication {
             capture_bucket_metadata_incarnation, get, get_replication_config, get_versioning_config, list_bucket_targets,
             update_if_incarnation, update_under_transaction_lock,
         };
-    }
-
-    /// S3 wire types for the service module, funneled here so the module
-    /// itself stays off the direct s3s surface (s3s footprint ratchet).
-    pub(crate) mod s3 {
-        pub(crate) use rustfs_gateway_types::dto::Status;
-        pub(crate) use rustfs_gateway_types::persistence::PersistedVersioningConfiguration as VersioningConfiguration;
-        pub(crate) use rustfs_gateway_types::persistence::{
-            PersistedLifecycleConfiguration, PersistedLifecycleRule, PersistedOptionalReplicationStatus,
-            PersistedReplicationConfiguration, PersistedReplicationDestination, PersistedReplicationRule,
-            PersistedReplicationStatus, PersistedSourceSelectionCriteria,
-        };
-        #[cfg(test)]
-        pub(crate) use rustfs_gateway_types::persistence::{PersistedLifecycleExpiration, PersistedTransition};
     }
 }
 
@@ -538,7 +520,7 @@ pub(crate) mod startup {
             ECStore, EndpointServerPools, InstanceContext, bootstrap_instance_ctx, global_config_init_error_is_deterministic,
             init_background_replication, init_compression_total_memory_from_backend, init_ecstore_config, init_global_config_sys,
             init_local_disks_with_instance_ctx, init_lock_clients, new_instance_ctx, prewarm_local_disk_id_map_with_instance_ctx,
-            try_migrate_server_config,
+            refresh_lock_clients, stage_prefix_local_disks_preserving_rpc_map, try_migrate_server_config,
         };
     }
 }
@@ -561,11 +543,12 @@ pub(crate) mod vector {
         AccountNamespaceId, BucketIncarnation, BucketPublicName, StorageBucketId,
     };
     pub(crate) use crate::storage::storage_api::managed::{
-        BucketHandle, BucketIdentityError, BucketKind, ManagedObjectAccess, ManagedObjectOperation, ManagedTableId,
+        BucketHandle, BucketKind, ManagedObjectAccess, ManagedObjectOperation, ManagedTableId,
     };
 }
 
 pub(crate) mod table {
+    #[cfg(test)]
     pub(crate) mod managed {
         pub(crate) use crate::storage::storage_api::managed::{
             AccountNamespaceId, BucketHandle, BucketIncarnation, BucketIncarnationFenceGuard, BucketKind, BucketPublicName,
@@ -573,50 +556,23 @@ pub(crate) mod table {
         };
     }
 
-    pub(crate) use crate::storage::storage_api::ecstore_bucket::utils::check_valid_bucket_name_strict;
-    pub(crate) use crate::storage::storage_api::ecstore_object::{WriteCommitGuard, WriteCompletion};
-    pub(crate) use crate::storage::storage_api::request_context_consumer::spawn_traced_join;
+    #[cfg(test)]
     pub(crate) mod contract {
-        pub(crate) mod http {
-            pub(crate) use super::super::super::storage_contracts::HTTPPreconditions;
-        }
-
-        pub(crate) mod list {
-            pub(crate) use super::super::super::storage_contracts::{
-                AuthoritativeListOperations, ListObjectVersionsInfo, ListObjectsV2Info, ListOperations, ObjectInfoOrErr,
-                WalkOptions,
-            };
-        }
-
-        pub(crate) mod namespace {
-            pub(crate) use super::super::super::storage_contracts::NamespaceLocking;
-        }
-
-        pub(crate) mod multipart {
-            pub(crate) use super::super::super::storage_contracts::MultipartUploadInspection;
-        }
-
         pub(crate) mod object {
-            pub(crate) use super::super::super::storage_contracts::{ObjectIO, ObjectOperations};
-        }
-
-        pub(crate) mod range {
-            pub(crate) use super::super::super::storage_contracts::HTTPRangeSpec;
+            pub(crate) use super::super::super::storage_contracts::ObjectIO;
         }
     }
 
+    pub(crate) use crate::storage::storage_api::get_bucket_metadata;
+    #[cfg(test)]
     pub(crate) use crate::storage::storage_api::{
-        BUCKET_TABLE_CATALOG_META_PREFIX, BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX, BUCKET_TABLE_CONFIG,
-        BUCKET_TABLE_RESERVED_PREFIX, Error, RUSTFS_META_BUCKET, StorageDeletedObject, StorageError, StorageGetObjectReader,
-        StorageObjectInfo, StorageObjectOptions, StorageObjectToDelete, StoragePutObjReader, get_bucket_metadata,
-        get_lock_acquire_timeout, table_catalog_path_hash,
+        RUSTFS_META_BUCKET, StorageError, StorageObjectOptions, StorageObjectToDelete, StoragePutObjReader,
+        get_lock_acquire_timeout,
     };
 
     #[cfg(test)]
     pub(crate) mod test_support {
-        pub(crate) use crate::storage::storage_api::contract::bucket::{
-            BUCKET_LIFECYCLE_LOCK_OBJECT, BucketOperations, MakeBucketOptions,
-        };
+        pub(crate) use crate::storage::storage_api::contract::bucket::{BucketOperations, MakeBucketOptions};
         pub(crate) use crate::storage::storage_api::managed::HealOpts;
     }
 }

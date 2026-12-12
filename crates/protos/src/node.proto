@@ -33,6 +33,9 @@ enum ControlPlaneErrorCode {
   // The peer rejected a control-plane request before changing durable state.
   // error_info carries the actionable validation reason.
   CONTROL_PLANE_ERROR_INVALID_ARGUMENT = 2;
+  // The peer hit transient contention (e.g. lock timeout, busy gate, or slowdown)
+  // before changing durable state; callers should treat this as retryable 503.
+  CONTROL_PLANE_ERROR_SERVICE_UNAVAILABLE = 3;
 }
 
 message PingRequest {

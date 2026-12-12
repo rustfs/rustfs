@@ -44,9 +44,12 @@ MAX_BUDGET_SECONDS = 3600
 ALL_TARGETS = (
     "admission_permit",
     "archive_extract",
+    "bucket_resync_status",
     "bucket_validation",
     "fuzz_bitrot_framing",
     "fuzz_compression_stream",
+    "fuzz_delete_legacy_ambiguous",
+    "fuzz_delete_log_record",
     "fuzz_erasure_range_decode",
     "fuzz_extract_quota",
     "fuzz_filemeta_decode",
@@ -66,6 +69,7 @@ ALL_TARGETS = (
     "path_containment",
     "peer_ip_snapshot",
     "policy_ingress",
+    "replication_expired_retention",
     "sigv4_request",
 )
 
@@ -86,9 +90,12 @@ FULL_TRIGGER_PATTERNS = (
 TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
     "admission_permit": ("crates/concurrency/**",),
     "archive_extract": ("crates/utils/**",),
+    "bucket_resync_status": ("crates/replication/src/resync.rs", "crates/ecstore/src/bucket/replication/**"),
     "bucket_validation": ("crates/ecstore/**", "crates/utils/**", "rustfs/src/vector/**"),
     "fuzz_bitrot_framing": ("crates/ecstore/**", "crates/utils/**"),
     "fuzz_compression_stream": ("crates/rio/**", "crates/utils/**"),
+    "fuzz_delete_legacy_ambiguous": ("crates/ecstore/**", "crates/filemeta/**", "crates/heal/**"),
+    "fuzz_delete_log_record": ("crates/ecstore/src/disk/local/delete_log*",),
     "fuzz_erasure_range_decode": ("crates/ecstore/**", "crates/filemeta/**", "crates/storage-api/**", "crates/utils/**"),
     "fuzz_extract_quota": ("crates/ecstore/**", "crates/utils/**", "rustfs/src/app/object/extract.rs"),
     "fuzz_filemeta_decode": ("crates/filemeta/**", "crates/utils/**"),
@@ -120,6 +127,7 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
     "path_containment": ("crates/ecstore/**", "crates/utils/**"),
     "peer_ip_snapshot": ("rustfs/src/server/http/cluster_peer_ips.rs", "rustfs/src/server/http/cluster_peer_ips/**"),
     "policy_ingress": ("crates/policy/**", "crates/security-governance/**", "rustfs/src/vector/**"),
+    "replication_expired_retention": ("crates/replication/**", "crates/ecstore/src/bucket/replication/**"),
     "sigv4_request": ("crates/signer/**", "crates/utils/**", "rustfs/src/auth.rs"),
 }
 

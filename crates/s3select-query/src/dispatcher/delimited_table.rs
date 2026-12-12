@@ -33,7 +33,7 @@ use bytes::{Buf as _, Bytes};
 use datafusion::{
     arrow::{csv, datatypes::SchemaRef, error::ArrowError, json, record_batch::RecordBatch},
     catalog::Session,
-    common::{DataFusionError, Result as DFResult, config::CsvOptions},
+    common::{DataFusionError, Result as DFResult, config::CsvOptions, tree_node::TreeNodeRecursion},
     datasource::{
         TableProvider,
         listing::PartitionedFile,
@@ -49,7 +49,7 @@ use datafusion::{
     logical_expr::{Expr, TableType},
     object_store::{GetOptions, ObjectStore, ObjectStoreExt as _, path::Path},
     physical_expr::projection::ProjectionExprs,
-    physical_plan::{DisplayFormatType, ExecutionPlan, metrics::ExecutionPlanMetricsSet},
+    physical_plan::{DisplayFormatType, ExecutionPlan, PhysicalExpr, apply_expression_roots, metrics::ExecutionPlanMetricsSet},
 };
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream::BoxStream};
 use rustfs_s3select_api::QueryResult;
@@ -245,6 +245,13 @@ impl FileSource for DelimitedSource {
             }
             _ => Ok(()),
         }
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+    ) -> DFResult<TreeNodeRecursion> {
+        apply_expression_roots(self.projection.source.iter(), f)
     }
 }
 

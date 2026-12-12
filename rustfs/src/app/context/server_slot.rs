@@ -95,6 +95,16 @@ impl std::fmt::Debug for ServerContextSlot {
     }
 }
 
+impl rustfs_table_catalog::CatalogServerContext for ServerContextSlot {
+    fn installed_object_store(&self) -> Option<Arc<crate::app::storage_api::context::ECStore>> {
+        self.installed_app_context().map(|context| context.object_store())
+    }
+
+    fn has_installed_app_context(&self) -> bool {
+        self.installed_app_context().is_some()
+    }
+}
+
 impl ServerContextSlot {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {

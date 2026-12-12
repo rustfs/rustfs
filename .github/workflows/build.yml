@@ -366,6 +366,9 @@ jobs:
           # finds that tag's own warm cache and falls back to main's.
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           install-cross-tools: ${{ matrix.cross }}
+          # GNU ld can overflow CALL26 relocations in large static ARM binaries.
+          # Keep the target's Cortex-A53 workaround and use LLD branch thunks.
+          install-fast-linker: ${{ matrix.target == 'aarch64-unknown-linux-musl' }}
           install-test-tools: 'false'
 
       - name: Download static console assets
@@ -400,6 +403,7 @@ jobs:
           BUILD_TYPE: ${{ needs.build-check.outputs.build_type }}
           VERSION: ${{ needs.build-check.outputs.version }}
           TARGET_ID: ${{ matrix.target_id }}
+          RUNNER_LABEL: ${{ matrix.os }}
           RUSTFS_BUILD_VERSION: ${{ needs.build-check.outputs.build_type == 'candidate' && needs.build-check.outputs.version || '' }}
           BUILD_TARGET: ${{ matrix.target }}
           BUILD_OS: ${{ matrix.platform }}-${{ startsWith(matrix.target, 'aarch64-') && 'aarch64' || 'x86_64' }}
@@ -414,6 +418,14 @@ jobs:
             IS_PRODUCTION="true"
             PROFILE_DIR="production"
             CARGO_PROFILE_ARGS=(--profile production)
+          fi
+
+          if [[ "$IS_PRODUCTION" == "true" && "${RUNNER_LABEL:-}" == "sm-standard-4" ]]; then
+            # Bound concurrent rustc processes within the 28 GiB sm-standard-4
+            # cgroup limit (Swap: 0) during production builds so parallel
+            # workspace compilation does not wedge the pod in page-cache
+            # thrashing; ThinLTO still parallelizes across codegen-units = 16.
+            export CARGO_BUILD_JOBS=4
           fi
 
           if [[ "$IS_PRODUCTION" == "true" ]]; then

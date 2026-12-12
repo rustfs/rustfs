@@ -252,10 +252,22 @@ impl DefaultBucketUsecase {
                     }
                 }
                 (None, None) => {
-                    let (continuation_token, start_after) = if request.allow_v1_scan_marker
+                    // A V1 marker may be a server-issued scan cursor or a literal key that
+                    // happens to end in the scan tag. Only a cursor validated against this
+                    // bucket, prefix and delimiter resumes the scan; everything else is a
+                    // literal marker (S3 clients continue from the last Key).
+                    let v1_marker_resumes_scan = request.allow_v1_scan_marker
                         && params.decoded_continuation_token.is_none()
-                        && params.start_after_for_query.as_deref().is_some_and(is_v1_passthrough_cursor)
-                    {
+                        && params.start_after_for_query.as_deref().is_some_and(|marker| {
+                            is_v1_passthrough_cursor(marker)
+                                && crate::storage::ECStore::marker_resumes_scan(
+                                    bucket,
+                                    &params.prefix,
+                                    params.delimiter.as_deref(),
+                                    marker,
+                                )
+                        });
+                    let (continuation_token, start_after) = if v1_marker_resumes_scan {
                         (params.start_after_for_query.clone(), None)
                     } else {
                         (params.decoded_continuation_token.clone(), params.start_after_for_query.clone())
@@ -352,7 +364,15 @@ fn list_objects_output(
     encoding_type: Option<gateway_dto::EncodingType>,
 ) -> S3Result<gateway_dto::ListObjectsOutput> {
     let cursor = info.next_continuation_token.as_deref().filter(|_| cursor_is_a_key);
-    let next_marker = list_objects_next_marker(&info, cursor);
+    // AWS omits NextMarker when the request has no delimiter, because clients continue from the
+    // last Key. A truncated page with no entries has no last Key, so it must keep the cursor or
+    // the client cannot resume (hidden delete-marker budget exhaustion is the common case).
+    let page_has_entries = info.objects.iter().any(|object| !object.name.is_empty()) || !info.prefixes.is_empty();
+    let next_marker = if params.delimiter.is_some() || !page_has_entries {
+        list_objects_next_marker(&info, cursor)
+    } else {
+        None
+    };
     let is_truncated = info.is_truncated;
     let (contents, common_prefixes) = page_entries(info.objects, info.prefixes, false)?;
     Ok(gateway_dto::ListObjectsOutput {
@@ -807,6 +827,40 @@ mod tests {
     }
 
     #[test]
+    fn v1_next_marker_is_absent_without_a_delimiter() {
+        let truncated = || ListObjectsV2Info {
+            is_truncated: true,
+            ..page(vec![object("a"), object("b")], &[])
+        };
+        let with_delimiter =
+            list_objects_output(truncated(), "bucket", params(None, None), None, true, None).expect("a representable page");
+        assert_eq!(with_delimiter.next_marker.as_deref(), Some("b"));
+
+        let without_delimiter =
+            parse_list_objects_v2_params(Some(String::new()), None, None, None, None).expect("valid parameters");
+        let output =
+            list_objects_output(truncated(), "bucket", without_delimiter, None, true, None).expect("a representable page");
+        assert_eq!(output.next_marker, None, "AWS omits NextMarker without a delimiter");
+
+        // A truncated page with no entries has no last Key to continue from, so the cursor must
+        // stay on the wire even without a delimiter.
+        let empty_page = ListObjectsV2Info {
+            is_truncated: true,
+            next_continuation_token: Some("scan-cursor".to_owned()),
+            ..page(vec![], &[])
+        };
+        let without_delimiter =
+            parse_list_objects_v2_params(Some(String::new()), None, None, None, None).expect("valid parameters");
+        let output =
+            list_objects_output(empty_page, "bucket", without_delimiter, None, true, None).expect("a representable page");
+        assert_eq!(
+            output.next_marker.as_deref(),
+            Some("scan-cursor"),
+            "an undelimited truncated page without entries must keep a resume token"
+        );
+    }
+
+    #[test]
     fn a_sealed_cursor_is_never_a_next_marker() {
         let info = ListObjectsV2Info {
             is_truncated: true,
@@ -1084,23 +1138,35 @@ mod tests {
             }
             assert_eq!(dash_prefixes, vec!["q-A-", "q-C-", "q-G-"]);
 
-            // 3. A tampered/mismatched V1 scan cursor must fail closed with InvalidArgument.
+            // 3. A tampered V1 scan-shaped marker is a literal key: live AWS S3 treats every
+            // V1 marker as a key, so the listing resumes after it instead of failing closed.
             let bad_scan = "p/A/[rustfs_cache:v2,scan:1,payload:not-valid-base64!!!]";
-            let err = usecase
-                .execute_list_objects(
-                    envelope(),
-                    gateway_dto::ListObjectsInput {
-                        bucket: bucket.clone(),
-                        prefix: Some("p/".to_owned()),
-                        delimiter: Some("/".to_owned()),
-                        marker: Some(bad_scan.to_owned()),
-                        max_keys: Some(5),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect_err("forged V1 scan cursor must be rejected");
-            assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+            let mut tampered_marker: Option<String> = Some(bad_scan.to_owned());
+            let mut tampered_prefixes = Vec::new();
+            for _ in 0..20 {
+                let out = usecase
+                    .execute_list_objects(
+                        envelope(),
+                        gateway_dto::ListObjectsInput {
+                            bucket: bucket.clone(),
+                            prefix: Some("p/".to_owned()),
+                            delimiter: Some("/".to_owned()),
+                            marker: tampered_marker.clone(),
+                            max_keys: Some(5),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("a tampered V1 marker is a literal key");
+                tampered_prefixes.extend(out.common_prefixes.into_iter().map(|cp| cp.prefix));
+                if !out.is_truncated {
+                    break;
+                }
+                tampered_marker = out.next_marker;
+            }
+            // The marker sorts inside p/A/, so AWS omits that folded prefix and returns only
+            // the prefixes that follow the marker (live AWS probe, us-east-1, 2026-12-10).
+            assert_eq!(tampered_prefixes, vec!["p/C/", "p/G/"]);
 
             // 4. V2 StartAfter remains strictly literal even when shaped like a scan cursor.
             let v2_literal_start_after = usecase
@@ -1147,11 +1213,16 @@ mod tests {
                     )
                     .await
                     .expect("V1 literal cache-shaped key page should succeed");
+                let next = out
+                    .next_marker
+                    .clone()
+                    .or_else(|| out.contents.last().map(|obj| obj.key.as_str().to_owned()));
                 seen_lit.extend(out.contents.into_iter().map(|obj| obj.key.as_str().to_owned()));
                 if !out.is_truncated {
                     break;
                 }
-                lit_marker = out.next_marker;
+                // Without a delimiter AWS omits NextMarker; continue from the last Key.
+                lit_marker = next;
             }
             assert_eq!(seen_lit, lit_keys);
         });

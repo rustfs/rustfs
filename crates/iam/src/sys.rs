@@ -258,7 +258,7 @@ pub async fn with_scoped_root_credentials<F: std::future::Future>(
     SCOPED_ROOT_CREDENTIALS.scope(root_credentials, operation).await
 }
 
-fn effective_root_credentials() -> Option<Credentials> {
+pub(crate) fn effective_root_credentials() -> Option<Credentials> {
     SCOPED_ROOT_CREDENTIALS
         .try_with(Clone::clone)
         .unwrap_or_else(|_| crate::root_credentials::credentials())
@@ -10581,5 +10581,48 @@ mod tests {
             none_in_b.is_none() && !none_valid,
             "empty scoped root credentials must fail closed instead of falling back to ambient root"
         );
+    }
+
+    #[tokio::test]
+    async fn scoped_root_controls_service_account_parent_inheritance() {
+        let _ = init_global_action_credentials(Some("ambient-policy-root".to_owned()), Some("ambient-policy-secret".to_owned()));
+        let ambient_root = crate::root_credentials::credentials().expect("ambient root initialized");
+        let scoped_root = Credentials {
+            access_key: "scoped-policy-root-b".to_owned(),
+            secret_key: "scoped-policy-secret-b".to_owned(),
+            status: ACCOUNT_ON.to_owned(),
+            ..Default::default()
+        };
+        let iam_sys = IamSys::new(IamCache::new(StsTestMockStore::new(true)).await.expect("initialize IAM"));
+        let groups = None;
+        let conditions = HashMap::new();
+        with_scoped_root_credentials(Some(scoped_root.clone()), async {
+            assert!(crate::is_root_access_key(&scoped_root.access_key));
+            assert!(!crate::is_root_access_key(&ambient_root.access_key));
+            for (parent, expected_owner) in [(&scoped_root.access_key, true), (&ambient_root.access_key, false)] {
+                let claims = HashMap::from([
+                    ("parent".to_owned(), Value::String(parent.clone())),
+                    (iam_policy_claim_name_sa(), Value::String(INHERITED_POLICY_TYPE.to_owned())),
+                ]);
+                let args = Args {
+                    account: "derived-policy-caller",
+                    groups: &groups,
+                    action: Action::AdminAction(AdminAction::ConfigUpdateAdminAction),
+                    bucket: "",
+                    object: "",
+                    conditions: &conditions,
+                    is_owner: false,
+                    claims: &claims,
+                    deny_only: false,
+                };
+                let prepared = iam_sys.prepare_service_account_auth(&args, parent).await;
+                assert_eq!(
+                    matches!(prepared.mode, PreparedIamMode::ServiceAccount { is_owner: true, .. }),
+                    expected_owner,
+                    "only this server's root-derived account may inherit owner authority"
+                );
+            }
+        })
+        .await;
     }
 }

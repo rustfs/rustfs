@@ -89,6 +89,7 @@ use rustfs_protos::proto_gen::node_service::{
 use rustfs_trusted_proxies::ClientInfo;
 use rustfs_utils::net::parse_and_resolve_address;
 use socket2::{SockRef, TcpKeepalive};
+use std::collections::HashSet;
 use std::io::{Error, Result};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -866,31 +867,56 @@ struct InFlightService<S> {
     inner: S,
 }
 
+pin_project_lite::pin_project! {
+    struct InFlightFuture<F> {
+        #[pin]
+        inner: F,
+        guard: Option<InFlightGuard>,
+    }
+}
+
+impl<F: Future> Future for InFlightFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        struct ReleaseUnlessPending<'a>(&'a mut Option<InFlightGuard>, bool);
+
+        impl Drop for ReleaseUnlessPending<'_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    let _ = self.0.take();
+                }
+            }
+        }
+
+        let this = self.project();
+        let mut release = ReleaseUnlessPending(this.guard, false);
+        let poll = this.inner.poll(cx);
+        if poll.is_pending() {
+            release.1 = true;
+        }
+        poll
+    }
+}
+
 impl<S, B, ResBody> Service<HttpRequest<B>> for InFlightService<S>
 where
-    S: Service<HttpRequest<B>, Response = Response<ResBody>> + Clone + Send + 'static,
-    S::Future: Send + 'static,
-    B: Send + 'static,
+    S: Service<HttpRequest<B>, Response = Response<ResBody>>,
 {
     type Response = Response<ResBody>;
     type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+    type Future = InFlightFuture<S::Future>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
     fn call(&mut self, req: HttpRequest<B>) -> Self::Future {
-        // Clone-and-replace so the guard lives for exactly THIS request's
-        // future (the standard tower pattern for a `Clone` inner service). The
-        // guard is dropped when the future resolves to a response (any status)
-        // or a service error, or if the future is cancelled — decrementing the
-        // gauge exactly once in every case.
-        let mut inner = self.inner.clone();
-        Box::pin(async move {
-            let _guard = InFlightGuard::new();
-            inner.call(req).await
-        })
+        let guard = InFlightGuard::new();
+        InFlightFuture {
+            inner: self.inner.call(req),
+            guard: Some(guard),
+        }
     }
 }
 
@@ -899,11 +925,17 @@ struct HttpJoinState {
     handles: FuturesUnordered<tokio::task::JoinHandle<()>>,
     first_error: Option<Arc<tokio::task::JoinError>>,
     failures: u64,
+    aborted: Option<HashSet<tokio::task::Id>>,
 }
+
+const HTTP_FORCED_RETIREMENT_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl HttpJoinState {
     fn record(&mut self, result: std::result::Result<(), tokio::task::JoinError>) -> Option<tokio::task::JoinError> {
         if let Err(error) = result {
+            if error.is_cancelled() && self.aborted.as_ref().is_some_and(|aborted| aborted.contains(&error.id())) {
+                return None;
+            }
             self.failures = self.failures.saturating_add(1);
             if self.first_error.is_none() {
                 self.first_error = Some(Arc::new(error));
@@ -943,17 +975,37 @@ impl HttpTaskExecutor {
         self.0.control.lock().clone()
     }
 
-    fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) -> tokio::task::Id {
-        let tracked = self.0.tracker.track_future(future);
+    fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) -> Option<tokio::task::Id> {
         self.reap_ready();
         let joins = self.0.joins.lock();
+        if joins.aborted.is_some() {
+            return None;
+        }
+        let tracked = self.0.tracker.track_future(future);
         let handle = tokio::spawn(tracked);
         let id = handle.id();
         joins.handles.push(handle);
         drop(joins);
         // FuturesUnordered::push does not poll a newly registered JoinHandle.
         self.0.registered.notify_one();
-        id
+        Some(id)
+    }
+
+    fn abort_remaining(&self) {
+        let mut joins = self.0.joins.lock();
+        // Seal descendant registration under the same lock used to publish handles.
+        // Handles taken by join() have already dropped every tracked future.
+        joins.aborted = Some(
+            joins
+                .handles
+                .iter()
+                .filter(|handle| !handle.is_finished())
+                .map(|handle| {
+                    handle.abort();
+                    handle.id()
+                })
+                .collect(),
+        );
     }
 
     fn record_join(&self, result: std::result::Result<(), tokio::task::JoinError>) {
@@ -1019,7 +1071,7 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     fn execute(&self, future: F) {
-        self.spawn(future);
+        let _ = self.spawn(future);
     }
 }
 
@@ -1060,6 +1112,7 @@ async fn retire_http12_children(
     let observed = tokio::time::timeout_at(deadline, drain.as_mut()).await;
     let deadline_missed = observed.is_err() || tokio::time::Instant::now() >= deadline;
     if deadline_missed {
+        let budget = deadline.saturating_duration_since(started);
         warn!(
             event = EVENT_HTTP_CONNECTION_DRAIN,
             component = LOG_COMPONENT_SERVER,
@@ -1073,29 +1126,47 @@ async fn retire_http12_children(
                 "graceful"
             },
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-            budget_ms = deadline.saturating_duration_since(started).as_secs_f64() * 1000.0,
+            budget_ms = budget.as_secs_f64() * 1000.0,
             tracked_futures = tasks.0.tracker.len(),
             active_connections,
-            timeout_secs = 10,
+            timeout_secs = budget.as_secs() + u64::from(budget.subsec_nanos() != 0),
             "HTTP connection drain timed out"
         );
     }
-    let (first_child_error, child_failures) = match observed {
-        Ok(result) => result,
-        Err(_) => drain.as_mut().await,
+    let forced = observed.is_err();
+    let retirement = match observed {
+        Ok(result) => Some(result),
+        Err(_) => {
+            tasks.abort_remaining();
+            tokio::time::timeout(HTTP_FORCED_RETIREMENT_TIMEOUT, drain.as_mut())
+                .await
+                .ok()
+        }
+    };
+    let children_joined = retirement.is_some();
+    let (first_child_error, child_failures) = retirement.unwrap_or_else(|| {
+        let joins = tasks.0.joins.lock();
+        (joins.first_error.clone(), joins.failures)
+    });
+    let state = if children_joined {
+        "children_retired"
+    } else {
+        "children_unconfirmed"
     };
     debug!(
         event = EVENT_HTTP_CONNECTION_DRAIN,
         component = LOG_COMPONENT_SERVER,
         subsystem = LOG_SUBSYSTEM_TRANSPORT,
-        state = "children_retired",
+        state,
         deadline_missed,
+        forced,
         child_failures,
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "HTTP child tasks retired"
     );
     Http12ShutdownOutcome {
         deadline_missed,
+        children_joined,
         first_child_error,
         child_failures,
         unverified_h3,
@@ -1146,15 +1217,21 @@ pub(super) async fn retire_tls_reloader(
         );
     }
     outcome.unverified_tls_reloader = true;
-    outcome.tls_reloader = Some(match observed {
-        Ok(receipt) => receipt,
-        Err(_) => stop.as_mut().await,
-    });
+    outcome.tls_reloader = match observed {
+        Ok(receipt) => Some(receipt),
+        // The reload driver may own a blocking file read. Keep its original
+        // receipt unconfirmed if the shared read outlives this budget.
+        Err(_) => tokio::time::timeout(HTTP_FORCED_RETIREMENT_TIMEOUT, stop.as_mut()).await.ok(),
+    };
     debug!(
         event = EVENT_HTTP_CONNECTION_DRAIN,
         component = LOG_COMPONENT_SERVER,
         subsystem = LOG_SUBSYSTEM_TRANSPORT,
-        state = "tls_reloader_retired",
+        state = if outcome.tls_reloader.is_some() {
+            "tls_reloader_retired"
+        } else {
+            "tls_reloader_unconfirmed"
+        },
         deadline_missed,
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "TLS reloader retired"
@@ -1167,8 +1244,18 @@ pub(crate) async fn test_retire_http12_scope(
     deadline: tokio::time::Instant,
 ) -> Http12ShutdownOutcome {
     let tasks = HttpTaskExecutor::new();
-    tasks.spawn(future);
+    let _ = tasks.spawn(future);
     retire_http12_children(std::future::ready(()), tasks, deadline, false, false, 0).await
+}
+
+#[cfg(test)]
+pub(crate) async fn test_retire_http12_scope_with_panicked_child() -> Http12ShutdownOutcome {
+    let tasks = HttpTaskExecutor::new();
+    let _ = tasks.spawn(async { panic!("expected HTTP scoped child panic") });
+    tokio::time::timeout(Duration::from_secs(5), tasks.reap_one())
+        .await
+        .expect("record the real child panic before retiring");
+    retire_http12_children(std::future::ready(()), tasks, tokio::time::Instant::now(), false, false, 0).await
 }
 
 #[cfg(test)]
@@ -1360,7 +1447,7 @@ where
     B: http_body::Body<Data = Bytes> + Unpin,
 {
     inner: Option<B>,
-    state: Arc<EarlyResponseBodyState<B>>,
+    state: Option<Arc<EarlyResponseBodyState<B>>>,
     complete: bool,
 }
 
@@ -1368,7 +1455,7 @@ impl<B> EarlyResponseBody<B>
 where
     B: http_body::Body<Data = Bytes> + Unpin,
 {
-    fn new(body: B, state: Arc<EarlyResponseBodyState<B>>) -> Self {
+    fn new(body: B, state: Option<Arc<EarlyResponseBodyState<B>>>) -> Self {
         Self {
             inner: Some(body),
             state,
@@ -1392,7 +1479,9 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        self.state.mark_polled();
+        if let Some(state) = self.state.as_ref() {
+            state.mark_polled();
+        }
         let Some(body) = self.inner.as_mut() else {
             self.complete = true;
             return Poll::Ready(None);
@@ -1426,7 +1515,9 @@ where
         if self.complete {
             return;
         }
-
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
         let Some(body) = self.inner.take() else {
             return;
         };
@@ -1434,7 +1525,7 @@ where
             return;
         }
 
-        self.state.abandon(body);
+        state.abandon(body);
     }
 }
 
@@ -1600,7 +1691,6 @@ fn has_expect_100_continue(headers: &HeaderMap) -> bool {
 impl<S, B, ResBody, ServiceError> Service<HttpRequest<B>> for EarlyResponseBodyService<S>
 where
     S: Service<HttpRequest<ObservedBody<EarlyResponseBody<B>>>, Response = Response<ResBody>, Error = ServiceError>
-        + Clone
         + Send
         + 'static,
     <S as Service<HttpRequest<ObservedBody<EarlyResponseBody<B>>>>>::Future: Send + 'static,
@@ -1617,8 +1707,7 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: HttpRequest<B>) -> Self::Future {
-        let task_owner = self.task_owner.clone();
+    fn call(&mut self, mut req: HttpRequest<B>) -> Self::Future {
         let version = req.version();
         let is_http1 = matches!(version, Version::HTTP_10 | Version::HTTP_11);
         let body_is_empty = req.body().is_end_stream();
@@ -1630,35 +1719,45 @@ where
         // PUT until client read_timeout. Close the HTTP/1.x connection cleanly without affecting
         // HTTP/2, HTTP/3, or normal non-empty uploads whose body is polled.
         let expect_continue = is_http1 && has_expect_100_continue(req.headers());
-        let mut inner = self.inner.clone();
-        let mut req = req;
         let control = BodyReadControl::default();
         req.extensions_mut().insert(control.clone());
 
-        let mut drain_context = EarlyResponseBodyDrainContext::from_request(&req, self.idle_timeout);
-        let state = Arc::new(EarlyResponseBodyState::default());
+        let (state, drain_context, task_owner) = if preserve_on_drop {
+            (
+                Some(Arc::new(EarlyResponseBodyState::default())),
+                Some(EarlyResponseBodyDrainContext::from_request(&req, self.idle_timeout)),
+                self.task_owner.clone(),
+            )
+        } else {
+            (None, None, None)
+        };
         let guarded_req = req.map({
-            let state = Arc::clone(&state);
+            let state = state.clone();
             move |body| ObservedBody::new(EarlyResponseBody::new(body, state), control)
         });
+        let inner_fut = self.inner.call(guarded_req);
 
         Box::pin(async move {
-            let result = inner.call(guarded_req).await;
-            if let Some(abandoned) = state.take_abandoned() {
+            let result = inner_fut.await;
+            if let Some(state) = state.as_ref()
+                && let Some(abandoned) = state.take_abandoned()
+            {
                 if !preserve_on_drop {
                     return result;
                 }
                 return match result {
                     Ok(mut response) => {
                         response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
-                        drain_context.status_code = response.status().as_u16();
-                        spawn_early_response_body_drain(abandoned, drain_context, task_owner);
+                        if let Some(mut drain_context) = drain_context {
+                            drain_context.status_code = response.status().as_u16();
+                            spawn_early_response_body_drain(abandoned, drain_context, task_owner);
+                        }
                         Ok(response)
                     }
                     Err(err) => Err(err),
                 };
             }
-            if expect_continue && (body_is_empty || !state.was_polled()) {
+            if expect_continue && (body_is_empty || state.as_ref().is_some_and(|s| !s.was_polled())) {
                 return result.map(|mut response| {
                     response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
                     response
@@ -1672,9 +1771,15 @@ where
 /// The error of the S3 service under the middleware.
 pub(crate) type EdgeError = Box<dyn std::error::Error + Send + Sync>;
 
+enum EdgeBodyInner {
+    Empty,
+    Gateway(rustfs_gateway::Body),
+    Boxed(http_body_util::combinators::UnsyncBoxBody<Bytes, EdgeError>),
+}
+
 /// The body of the S3 service under the middleware: whatever the gateway, the native console or a
 /// refusal written in this file answers, behind one type the middleware is written against.
-pub(crate) struct EdgeBody(http_body_util::combinators::UnsyncBoxBody<Bytes, EdgeError>);
+pub(crate) struct EdgeBody(EdgeBodyInner);
 
 impl EdgeBody {
     pub(super) fn new<B>(body: B) -> Self
@@ -1683,19 +1788,27 @@ impl EdgeBody {
         B::Error: Into<EdgeError>,
     {
         use http_body_util::BodyExt;
-        Self(body.map_err(Into::into).boxed_unsync())
+        Self(EdgeBodyInner::Boxed(body.map_err(Into::into).boxed_unsync()))
+    }
+
+    pub(super) fn from_gateway(body: rustfs_gateway::Body) -> Self {
+        Self(EdgeBodyInner::Gateway(body))
     }
 }
 
 impl Default for EdgeBody {
     fn default() -> Self {
-        Self::new(http_body_util::Empty::new())
+        Self(EdgeBodyInner::Empty)
     }
 }
 
 impl From<Bytes> for EdgeBody {
     fn from(bytes: Bytes) -> Self {
-        Self::new(http_body_util::Full::new(bytes))
+        if bytes.is_empty() {
+            Self(EdgeBodyInner::Empty)
+        } else {
+            Self::new(http_body_util::Full::new(bytes))
+        }
     }
 }
 
@@ -1713,15 +1826,29 @@ impl http_body::Body for EdgeBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.0).poll_frame(cx)
+        match &mut self.0 {
+            EdgeBodyInner::Empty => Poll::Ready(None),
+            EdgeBodyInner::Gateway(body) => Pin::new(body)
+                .poll_frame(cx)
+                .map(|opt| opt.map(|res| res.map_err(Into::into))),
+            EdgeBodyInner::Boxed(body) => Pin::new(body).poll_frame(cx),
+        }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.0.is_end_stream()
+        match &self.0 {
+            EdgeBodyInner::Empty => true,
+            EdgeBodyInner::Gateway(body) => body.is_end_stream(),
+            EdgeBodyInner::Boxed(body) => body.is_end_stream(),
+        }
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
-        self.0.size_hint()
+        match &self.0 {
+            EdgeBodyInner::Empty => http_body::SizeHint::with_exact(0),
+            EdgeBodyInner::Gateway(body) => body.size_hint(),
+            EdgeBodyInner::Boxed(body) => body.size_hint(),
+        }
     }
 }
 
@@ -1744,6 +1871,32 @@ type S3EdgeService =
 #[derive(Clone)]
 struct GatewayEdgeService(GatewayStack);
 
+#[cfg(not(feature = "corpus-record"))]
+impl crate::server::stack::StatelessReadyService for GatewayEdgeService {}
+
+pin_project_lite::pin_project! {
+    struct GatewayEdgeFuture<F> {
+        #[pin]
+        inner: F,
+    }
+}
+
+impl<F> Future for GatewayEdgeFuture<F>
+where
+    F: Future<Output = Response<rustfs_gateway::Body>>,
+{
+    type Output = std::result::Result<Response<EdgeBody>, EdgeError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.project()
+            .inner
+            .poll(cx)
+            .map(|response| Ok(response.map(EdgeBody::from_gateway)))
+    }
+}
+
+type GatewayStackFuture = Pin<Box<dyn Future<Output = Response<rustfs_gateway::Body>> + Send>>;
+
 impl<B> Service<HttpRequest<B>> for GatewayEdgeService
 where
     B: http_body::Body<Data = Bytes> + Send + 'static,
@@ -1751,15 +1904,16 @@ where
 {
     type Response = Response<EdgeBody>;
     type Error = EdgeError;
-    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+    type Future = GatewayEdgeFuture<GatewayStackFuture>;
 
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, request: HttpRequest<B>) -> Self::Future {
-        let answer = self.0.call(request);
-        Box::pin(async move { Ok(answer.await.map(EdgeBody::new)) })
+        GatewayEdgeFuture {
+            inner: Box::pin(self.0.call(request)),
+        }
     }
 }
 
@@ -1768,6 +1922,9 @@ struct NativeConsoleEdgeService {
     router: axum::Router,
     server_ctx: Arc<ServerContextSlot>,
 }
+
+#[cfg(not(feature = "corpus-record"))]
+impl crate::server::stack::StatelessReadyService for NativeConsoleEdgeService {}
 
 impl NativeConsoleEdgeService {
     fn for_config(config: &config::Config, server_ctx: Arc<ServerContextSlot>) -> Option<Self> {
@@ -1808,6 +1965,9 @@ where
 /// The website host on the gateway stack: the owned host RustFS serves on its website domains.
 #[derive(Clone)]
 struct NativeWebsiteEdgeService(Arc<crate::app::website::WebsiteHost>);
+
+#[cfg(not(feature = "corpus-record"))]
+impl crate::server::stack::StatelessReadyService for NativeWebsiteEdgeService {}
 
 impl NativeWebsiteEdgeService {
     /// The website service and the requests it claims, when website domains are configured
@@ -1879,6 +2039,7 @@ fn assemble_s3_stack(
         .with_reserved_console(reserved_console)
         .with_native_website(NativeWebsiteEdgeService::claiming(website))
         .with_native_admin(Some(native_admin))
+        .with_production_ready_policy()
         .with_control_plane(Some(control_plane)))
 }
 
@@ -2003,8 +2164,8 @@ fn make_http_trace_span<ReqBody>(request: &HttpRequest<ReqBody>) -> Span {
         span_id = %span_id,
         status_code = tracing::field::Empty,
         method = %request.method(),
-        peer_addr = %request_peer_addr(request),
-        uri = %redact_sensitive_uri_query(request.uri()),
+        peer_addr = tracing::field::Empty,
+        uri = tracing::field::Empty,
         version = ?request.version(),
         user_agent = tracing::field::Empty,
         content_type = tracing::field::Empty,
@@ -2013,20 +2174,26 @@ fn make_http_trace_span<ReqBody>(request: &HttpRequest<ReqBody>) -> Span {
     if span.is_disabled() {
         return span;
     }
-    let parent_context =
-        global::get_text_map_propagator(|propagator| propagator.extract(&HeaderMapCarrier::new(request.headers())));
-    if let Err(e) = span.set_parent(parent_context) {
-        debug!(component = LOG_COMPONENT_SERVER, subsystem = LOG_SUBSYSTEM_HTTP, error = ?e, "Failed to propagate tracing context");
-    }
-    for (header_name, header_value) in request.headers() {
-        let value = header_value.to_str().unwrap_or("invalid");
-        if header_name == "user-agent" {
-            span.record("user_agent", value);
-        } else if header_name == "content-type" {
-            span.record("content_type", value);
-        } else if header_name == "content-length" {
-            span.record("content_length", value);
+    span.record("peer_addr", tracing::field::display(request_peer_addr(request)));
+    span.record("uri", tracing::field::display(redact_sensitive_uri_query(request.uri())));
+    let headers = request.headers();
+    if headers.contains_key(http::header::HeaderName::from_static("traceparent"))
+        || headers.contains_key(http::header::HeaderName::from_static("tracestate"))
+        || headers.contains_key(http::header::HeaderName::from_static("baggage"))
+    {
+        let parent_context = global::get_text_map_propagator(|propagator| propagator.extract(&HeaderMapCarrier::new(headers)));
+        if let Err(e) = span.set_parent(parent_context) {
+            debug!(component = LOG_COMPONENT_SERVER, subsystem = LOG_SUBSYSTEM_HTTP, error = ?e, "Failed to propagate tracing context");
         }
+    }
+    if let Some(value) = headers.get(http::header::USER_AGENT) {
+        span.record("user_agent", value.to_str().unwrap_or("invalid"));
+    }
+    if let Some(value) = headers.get(http::header::CONTENT_TYPE) {
+        span.record("content_type", value.to_str().unwrap_or("invalid"));
+    }
+    if let Some(value) = headers.get(http::header::CONTENT_LENGTH) {
+        span.record("content_length", value.to_str().unwrap_or("invalid"));
     }
 
     span
@@ -2505,6 +2672,13 @@ async fn start_http_server_inner(
         rustfs_config::ENV_HTTP_REQUEST_BODY_READ_TIMEOUT,
         rustfs_config::DEFAULT_HTTP_REQUEST_BODY_READ_TIMEOUT,
     ));
+    let http_graceful_shutdown_timeout = Duration::from_secs(
+        rustfs_utils::get_env_u64(
+            rustfs_config::ENV_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT,
+            rustfs_config::DEFAULT_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT,
+        )
+        .min(rustfs_config::MAX_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT),
+    );
     let keystone_config = rustfs_keystone::KeystoneConfig::from_env().map_err(Error::other)?;
     if keystone_config.enable {
         crate::startup_auth::init_keystone_auth_once(keystone_config)
@@ -2748,7 +2922,7 @@ async fn start_http_server_inner(
             });
             #[cfg(test)]
             if let Some(control) = tasks.test_control() {
-                *control.peer_refresh_task.lock() = Some(peer_refresh_task);
+                *control.peer_refresh_task.lock() = peer_refresh_task;
             }
             #[cfg(not(test))]
             let _ = peer_refresh_task;
@@ -2763,6 +2937,7 @@ async fn start_http_server_inner(
         };
         let graceful = GracefulShutdown::new();
         let tls_handshake_stop = tokio_util::sync::CancellationToken::new();
+        let internode_rpc_shutdown = tokio_util::sync::CancellationToken::new();
         debug!(
             event = EVENT_HTTP_ACCEPT_LOOP_STATE,
             component = LOG_COMPONENT_SERVER,
@@ -2906,6 +3081,7 @@ async fn start_http_server_inner(
                 server_ctx: Arc::clone(&server_ctx),
                 tls_handshake_timeout: Duration::from_secs(http1_header_read_timeout),
                 tls_handshake_stop: tls_handshake_stop.clone(),
+                internode_rpc_shutdown: internode_rpc_shutdown.clone(),
                 request_body_idle_timeout: http_request_body_read_timeout,
             };
 
@@ -2918,14 +3094,14 @@ async fn start_http_server_inner(
             ));
             #[cfg(test)]
             if let Some(control) = tasks.test_control() {
-                *control.connection_task.lock() = Some(connection_task);
+                *control.connection_task.lock() = connection_task;
                 *control.connection_abort.lock() = tasks
                     .0
                     .joins
                     .lock()
                     .handles
                     .iter()
-                    .find(|handle| handle.id() == connection_task)
+                    .find(|handle| Some(handle.id()) == connection_task)
                     .map(tokio::task::JoinHandle::abort_handle);
             }
             #[cfg(not(test))]
@@ -2948,13 +3124,17 @@ async fn start_http_server_inner(
         // already hold a watcher. Retire only that pre-request phase immediately.
         tls_handshake_stop.cancel();
         peer_refresh_stop.cancel();
+        // Cancel long-lived background streaming internode RPCs (ns_scanner and
+        // background walk_dir) so they unwind cooperatively inside the HTTP drain
+        // window instead of pinning HTTP/2 connections past the grace deadline.
+        internode_rpc_shutdown.cancel();
         drop(http_server);
         drop(internode_http_server);
         #[cfg(feature = "http3")]
         let unverified_h3 = http3_server.is_some();
         #[cfg(not(feature = "http3"))]
         let unverified_h3 = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + http_graceful_shutdown_timeout;
         if let Some(task) = &tls_reload_task {
             task.request_stop();
         }
@@ -3072,6 +3252,7 @@ struct ConnectionContext {
     /// other transport parameters to avoid a per-connection env read.
     tls_handshake_timeout: Duration,
     tls_handshake_stop: tokio_util::sync::CancellationToken,
+    internode_rpc_shutdown: tokio_util::sync::CancellationToken,
     /// Inter-chunk timeout used while discarding a raw HTTP/1 request body
     /// after an S3 operation has already produced its response.
     request_body_idle_timeout: Duration,
@@ -3333,6 +3514,7 @@ fn process_connection(
                 server_ctx,
                 tls_handshake_timeout,
                 tls_handshake_stop,
+                internode_rpc_shutdown,
                 request_body_idle_timeout,
             } = context;
 
@@ -3391,12 +3573,13 @@ fn process_connection(
             let http_service =
                 EarlyResponseBodyService::new(s3_service, request_body_idle_timeout).with_task_owner(task_owner.clone());
             #[cfg(not(feature = "internode-transport"))]
-            let http_service = InternodeRpcService::new(http_service);
+            let http_service = InternodeRpcService::new(http_service).with_shutdown(internode_rpc_shutdown);
             #[cfg(feature = "internode-transport")]
             let http_service = InternodeRpcService::with_external_control(
                 http_service,
                 if is_console { None } else { server_ctx.peer_control() },
-            );
+            )
+            .with_shutdown(internode_rpc_shutdown);
 
             let core_service = TcpCoreService::new(hybrid(http_service, rpc_service));
 
@@ -4041,7 +4224,10 @@ fn configure_listener_socket(socket: &socket2::Socket, recv_buffer_bytes: usize)
             "Socket option is unavailable"
         );
     }
-    if let Err(e) = socket.set_send_buffer_size(4 * rustfs_config::MI_B) {
+    let send_buffer_bytes = rustfs_utils::get_env_usize("RUSTFS_HTTP_SOCKET_SEND_BUFFER_BYTES", 4 * rustfs_config::MI_B);
+    if send_buffer_bytes > 0
+        && let Err(e) = socket.set_send_buffer_size(send_buffer_bytes)
+    {
         debug!(
             event = EVENT_SOCKET_OPTION_UNAVAILABLE,
             component = LOG_COMPONENT_SERVER,
@@ -7516,11 +7702,11 @@ mod tests {
         assert!(client_timely && matches!(retired, Ok(crate::server::ShutdownReceipt::Http12ChildrenRetired(_))));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn http12_late_ready_observation_uses_original_deadline() {
         let tasks = HttpTaskExecutor::new();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        tasks.spawn(async move {
+        let _ = tasks.spawn(async move {
             let _ = release_rx.await;
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -7543,6 +7729,45 @@ mod tests {
         );
         assert_eq!(outcome.child_failures, 0);
         assert!(outcome.first_child_error.is_none());
+        assert!(!outcome.failed(), "a confirmed late join is not a runtime failure");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http12_grace_expiry_aborts_tracked_children_and_seals_registration() {
+        let tasks = HttpTaskExecutor::new();
+        let stopped = tokio_util::sync::CancellationToken::new();
+        let stop_guard = stopped.clone().drop_guard();
+        let _ = tasks.spawn(async move {
+            let _stop_guard = stop_guard;
+            std::future::pending::<()>().await;
+        });
+        let grace = Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + grace;
+        let outcome = tokio::time::timeout(
+            grace + HTTP_FORCED_RETIREMENT_TIMEOUT + Duration::from_secs(1),
+            retire_http12_children(stopped.cancelled(), tasks.clone(), deadline, false, false, 1),
+        )
+        .await
+        .expect("the listener must retire while its child is still waiting");
+        assert!(stopped.is_cancelled());
+        assert!(outcome.deadline_missed() && outcome.verified_scope_complete());
+        assert_eq!(outcome.child_failures, 0);
+        assert!(outcome.first_child_error.is_none());
+        assert!(tasks.spawn(std::future::ready(())).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http12_grace_expiry_bounds_unconfirmed_retirement() {
+        let tasks = HttpTaskExecutor::new();
+        let grace = Duration::from_secs(10);
+        let outcome = tokio::time::timeout(
+            grace + HTTP_FORCED_RETIREMENT_TIMEOUT + Duration::from_secs(1),
+            retire_http12_children(std::future::pending(), tasks, tokio::time::Instant::now() + grace, false, false, 1),
+        )
+        .await
+        .expect("an unconfirmed graceful owner must not wait forever");
+        assert!(outcome.deadline_missed() && outcome.retirement_timed_out());
+        assert!(!outcome.verified_scope_complete());
     }
 
     #[tokio::test]
@@ -7558,7 +7783,7 @@ mod tests {
                 }
             });
             if index == 0 {
-                first_id = Some(id);
+                first_id = id;
             }
             if tokio::time::timeout(Duration::from_secs(5), async {
                 while !tasks.0.joins.lock().handles.iter().all(tokio::task::JoinHandle::is_finished) {
@@ -11219,6 +11444,48 @@ mod tests {
         let result = futures::executor::block_on(svc.call(req));
         assert!(result.is_err(), "ErrService must return an error");
         assert_eq!(active_http_requests(), before, "gauge must net to zero on service error");
+
+        // Retaining a completed or panicked future without dropping it must still release the guard.
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        {
+            let before = active_http_requests();
+            let mut svc = InFlightLayer.layer(StatusService { status: StatusCode::OK });
+            let req = HttpRequest::builder().body(Empty::<Bytes>::new()).expect("request");
+            let mut fut = Box::pin(svc.call(req));
+            assert_eq!(active_http_requests(), before + 1, "guard must be active before poll");
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+            assert_eq!(active_http_requests(), before, "completed Ok future must release guard before drop");
+            drop(fut);
+            assert_eq!(active_http_requests(), before);
+        }
+        {
+            let before = active_http_requests();
+            let mut svc = InFlightLayer.layer(ErrService);
+            let req = HttpRequest::builder().body(Empty::<Bytes>::new()).expect("request");
+            let mut fut = Box::pin(svc.call(req));
+            assert_eq!(active_http_requests(), before + 1, "guard must be active before poll");
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+            assert_eq!(active_http_requests(), before, "completed Err future must release guard before drop");
+            drop(fut);
+            assert_eq!(active_http_requests(), before);
+        }
+        {
+            let before = active_http_requests();
+            let panic_svc = tower::service_fn(|_req: HttpRequest<Empty<Bytes>>| {
+                std::future::poll_fn(|_| -> Poll<std::result::Result<Response<Empty<Bytes>>, std::convert::Infallible>> {
+                    panic!("in-flight inner panic")
+                })
+            });
+            let mut svc = InFlightLayer.layer(panic_svc);
+            let req = HttpRequest::builder().body(Empty::<Bytes>::new()).expect("request");
+            let mut fut = Box::pin(svc.call(req));
+            assert_eq!(active_http_requests(), before + 1, "guard must be active before poll");
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(&mut cx)));
+            assert!(panicked.is_err());
+            assert_eq!(active_http_requests(), before, "unwinding poll must release guard before drop");
+            drop(fut);
+            assert_eq!(active_http_requests(), before);
+        }
     }
     #[cfg(feature = "http3")]
     #[tokio::test]

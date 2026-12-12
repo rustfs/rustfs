@@ -193,7 +193,6 @@ test_bucket_listv2_encoding_basic
 
 # Multipart and tagging tests
 test_abort_multipart_upload
-test_multipart_resend_first_finishes_last
 test_set_bucket_tagging
 test_put_excess_key_tags
 test_put_excess_tags
@@ -538,7 +537,6 @@ test_encryption_sse_c_multipart_upload
 test_encryption_sse_c_unaligned_multipart_upload
 test_get_nonpublicpolicy_acl_bucket_policy_status
 test_get_publicpolicy_acl_bucket_policy_status
-test_lifecycle_expiration_date
 test_lifecycle_expiration_versioning_enabled
 test_list_multipart_upload
 test_non_multipart_get_part

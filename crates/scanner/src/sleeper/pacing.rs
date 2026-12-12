@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+#[cfg(test)]
 use tokio::time::Instant;
 
 const PACING_QUANTUM: Duration = Duration::from_millis(1);
@@ -37,7 +38,7 @@ static PACING_BATCHES: LazyLock<metrics::Counter> = LazyLock::new(|| {
 pub(crate) struct PacingDebt {
     pending: Duration,
     objects: u32,
-    started: Option<Instant>,
+    started: Option<ScannerInstant>,
     reset_generation: u64,
     #[cfg(test)]
     pub(crate) charged_objects: u64,
@@ -54,18 +55,14 @@ impl PacingDebt {
         self.started = None;
     }
 
-    fn prepare(&mut self, config: PacingConfig) {
-        if self.reset_generation != config.reset_generation
-            || !DynamicSleeper::should_sleep()
-            || config.factor == 0.0
-            || config.max_sleep.is_zero()
-        {
+    fn prepare(&mut self, config: PacingConfig, idle_mode: bool) {
+        if self.reset_generation != config.reset_generation || !idle_mode || config.factor == 0.0 || config.max_sleep.is_zero() {
             self.reset();
         }
         self.reset_generation = config.reset_generation;
     }
 
-    fn charge(&mut self, delay: Duration, now: Instant) {
+    fn charge(&mut self, delay: Duration, now: ScannerInstant) {
         self.pending = self.pending.saturating_add(delay);
         self.objects = self.objects.saturating_add(1);
         if !self.pending.is_zero() {
@@ -81,7 +78,7 @@ impl PacingDebt {
 
     // Bounds are checked at scanner operation boundaries; an in-flight I/O
     // operation does not create a second timer or task just to collect debt.
-    fn due(&self, config: PacingConfig, now: Instant) -> bool {
+    fn due(&self, config: PacingConfig, now: ScannerInstant) -> bool {
         !self.pending.is_zero()
             && (self.pending >= PACING_QUANTUM.min(config.max_sleep)
                 || self.objects >= PACING_MAX_OBJECTS
@@ -104,11 +101,14 @@ fn proportional_delay(elapsed: Duration, config: PacingConfig) -> Duration {
 }
 
 /// Dropping a cancelled wait still records the time actually spent waiting.
-struct PacingWait(Instant);
+struct PacingWait {
+    start: ScannerInstant,
+    runtime: ScannerRuntime,
+}
 
 impl Drop for PacingWait {
     fn drop(&mut self) {
-        global_metrics().record_scanner_throttle_sleep(self.0.elapsed());
+        global_metrics().record_scanner_throttle_sleep(self.runtime.elapsed(self.start));
     }
 }
 
@@ -128,15 +128,16 @@ impl DynamicSleeper {
 
     async fn pace(&self, debt: &mut PacingDebt, elapsed: Option<Duration>, folder: bool, flush: bool) {
         let config = self.read_config();
-        debt.prepare(config);
-        if !Self::should_sleep() || (flush && debt.pending.is_zero()) {
+        let idle_mode = self.should_sleep();
+        debt.prepare(config, idle_mode);
+        if !idle_mode || (flush && debt.pending.is_zero()) {
             return;
         }
         if let Some(elapsed) = elapsed {
-            debt.charge(proportional_delay(elapsed, config), Instant::now());
+            debt.charge(proportional_delay(elapsed, config), self.runtime.now_instant());
         }
         let foreground = self.foreground_backoff();
-        let now = Instant::now();
+        let now = self.runtime.now_instant();
         let folder_reaches_deadline = folder
             && debt.started.is_some_and(|start| {
                 now.duration_since(start)
@@ -160,7 +161,7 @@ impl DynamicSleeper {
                 if repay {
                     debt.pending = debt.pending.saturating_sub(paid);
                 }
-                debt.prepare(self.read_config());
+                debt.prepare(self.read_config(), self.should_sleep());
                 if !repay || debt.pending.is_zero() {
                     break;
                 }
@@ -177,7 +178,7 @@ impl DynamicSleeper {
     }
 
     async fn wait_pacing(&self, debt: Duration, folder: bool, foreground: Duration, reset_generation: u64) -> Duration {
-        let start = Instant::now();
+        let start = self.runtime.now_instant();
         let mut measurement = None;
         loop {
             // Register before reading configuration so an update cannot be
@@ -186,7 +187,7 @@ impl DynamicSleeper {
             tokio::pin!(changed);
             changed.as_mut().enable();
             let config = self.read_config();
-            if !Self::should_sleep() {
+            if !self.should_sleep() {
                 return Duration::ZERO;
             }
             let proportional = if config.reset_generation == reset_generation && config.factor > 0.0 {
@@ -200,14 +201,18 @@ impl DynamicSleeper {
                 Duration::ZERO
             };
             let duration = proportional.saturating_add(folder_gap).max(foreground);
-            let remaining = duration.saturating_sub(start.elapsed());
+            let elapsed = self.runtime.elapsed(start);
+            let remaining = duration.saturating_sub(elapsed);
             if remaining.is_zero() {
-                return start.elapsed().saturating_sub(folder_gap);
+                return elapsed.saturating_sub(folder_gap);
             }
-            measurement.get_or_insert_with(|| PacingWait(Instant::now()));
+            measurement.get_or_insert_with(|| PacingWait {
+                start: self.runtime.now_instant(),
+                runtime: self.runtime.clone(),
+            });
             tokio::select! {
-                _ = tokio::time::sleep(remaining) => {
-                    return start.elapsed().saturating_sub(folder_gap);
+                _ = self.runtime.sleep(remaining) => {
+                    return self.runtime.elapsed(start).saturating_sub(folder_gap);
                 }
                 _ = &mut changed => {}
             }

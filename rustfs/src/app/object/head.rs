@@ -14,6 +14,7 @@
 
 //! HeadObject path.
 
+use super::get_response::if_range_matches;
 use super::veeam_sosapi;
 use super::*;
 
@@ -54,8 +55,19 @@ pub(crate) struct ResponseEtag {
 
 impl ResponseEtag {
     pub(crate) fn to_http_header(&self) -> Result<http::HeaderValue, http::header::InvalidHeaderValue> {
-        let prefix = if self.weak { "W/" } else { "" };
-        http::HeaderValue::from_bytes(format!("{prefix}\"{}\"", self.opaque).as_bytes())
+        let prefix = if self.weak { b"W/".as_slice() } else { b"".as_slice() };
+        let total = prefix.len() + 2 + self.opaque.len();
+        if total <= 96 {
+            let mut buf = [0u8; 96];
+            buf[..prefix.len()].copy_from_slice(prefix);
+            buf[prefix.len()] = b'"';
+            buf[prefix.len() + 1..prefix.len() + 1 + self.opaque.len()].copy_from_slice(self.opaque.as_bytes());
+            buf[total - 1] = b'"';
+            http::HeaderValue::from_bytes(&buf[..total])
+        } else {
+            let prefix_str = if self.weak { "W/" } else { "" };
+            http::HeaderValue::from_bytes(format!("{prefix_str}\"{}\"", self.opaque).as_bytes())
+        }
     }
 
     pub(super) fn from_stored(value: &str) -> Self {
@@ -534,7 +546,7 @@ impl DefaultObjectUsecase {
                 // Parse part number from Option<i32> to Option<usize> with validation
                 let part_number: Option<usize> = parse_part_number_i32_to_usize(raw_part_number, "HEAD")?;
 
-                let rs = range.map(byte_range_to_http_range_spec).transpose()?;
+                let mut rs = range.map(byte_range_to_http_range_spec).transpose()?;
 
                 if rs.is_some() && part_number.is_some() {
                     return Err(s3_error!(InvalidArgument, "range and part_number invalid"));
@@ -699,6 +711,15 @@ impl DefaultObjectUsecase {
                 // with: it is the only one a client has seen for this object.
                 let response_etag =
                     crate::storage::sse::read_response_etag(&bucket, &key, &info.user_defined, info.etag.as_deref()).await;
+                // A stale If-Range validator drops the range exactly as on GET: the response
+                // must describe the representation the validator names, so a client never
+                // splices a partial body from a different object.
+                if rs.is_some()
+                    && let Some(value) = req.headers().get(http::header::IF_RANGE)
+                    && !if_range_matches(value.to_str().unwrap_or_default(), response_etag.as_deref(), info.mod_time)
+                {
+                    rs = None;
+                }
                 let conditions = check_preconditions_with_etag(req.headers(), &info, response_etag.as_deref());
                 if conditions.is_err() && !replication_check {
                     let principal = SseKmsPrincipal::from_request(&req);
@@ -721,10 +742,19 @@ impl DefaultObjectUsecase {
                 let content_type = info.content_type.clone();
                 let last_modified = info.mod_time.map(timestamp);
 
-                let content_length = info.get_actual_size().map_err(|e| {
+                let mut content_length = info.get_actual_size().map_err(|e| {
                     error!(error = %e, "Failed to resolve actual object size");
                     ApiError::from(e)
                 })?;
+                let content_range = if let Some(rs) = &rs {
+                    let total_size = content_length;
+                    let (start, length) = rs.get_offset_length(total_size).map_err(ApiError::from)?;
+                    content_length = length;
+                    let start = start as i64;
+                    Some(format!("bytes {}-{}/{}", start, start + length - 1, total_size))
+                } else {
+                    None
+                };
 
                 let metadata_map = &info.user_defined;
                 let HeadSseResponseFields {
@@ -755,12 +785,28 @@ impl DefaultObjectUsecase {
                 } else {
                     ResponseChecksums::default()
                 };
+                let has_amz_meta = metadata_map.len() > 8
+                    || metadata_map
+                        .keys()
+                        .any(|k| rustfs_utils::http::starts_with_ignore_ascii_case(k, "x-amz-"));
+                let has_std_resp_meta = metadata_map.len() > 8
+                    || metadata_map
+                        .keys()
+                        .any(|k| matches!(k.as_str(), "cache-control" | "content-disposition" | "content-language"));
                 // Extract standard HTTP headers from user_defined metadata
                 // Note: These headers are stored with lowercase keys by extract_metadata_from_mime
-                let cache_control = metadata_map.get("cache-control").cloned();
-                let content_disposition = metadata_map.get("content-disposition").cloned();
-                let content_language = metadata_map.get("content-language").cloned();
-                let website_redirect_location = metadata_map.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned();
+                let (cache_control, content_disposition, content_language) = if has_std_resp_meta {
+                    (
+                        metadata_map.get("cache-control").cloned(),
+                        metadata_map.get("content-disposition").cloned(),
+                        metadata_map.get("content-language").cloned(),
+                    )
+                } else {
+                    (None, None, None)
+                };
+                let website_redirect_location = has_amz_meta
+                    .then(|| metadata_map.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned())
+                    .flatten();
                 let expires = info
                     .expires
                     .map(|expires| expires.format(RFC1123).map_err(S3Error::internal_error))
@@ -778,7 +824,7 @@ impl DefaultObjectUsecase {
                     website_redirect_location,
                     expires: expires.map(Into::into),
                     last_modified,
-                    metadata: filter_object_metadata(metadata_map).unwrap_or_default().into_iter().collect(),
+                    metadata: collect_object_metadata_btree(metadata_map),
                     version_id: s3_response_version_id(info.version_id),
                     server_side_encryption,
                     sse_customer_algorithm,
@@ -816,6 +862,14 @@ impl DefaultObjectUsecase {
                 // CORS layer instead. In case both are applicable, this bucket-level CORS logic
                 // takes precedence for these read operations.
                 let mut response = read_answer(&bucket, req.method(), req.headers(), output).await;
+                if let Some(content_range) = content_range {
+                    response.headers.insert(
+                        http::header::CONTENT_RANGE,
+                        HeaderValue::from_str(&content_range)
+                            .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "invalid content range"))?,
+                    );
+                    response.status = Some(StatusCode::PARTIAL_CONTENT);
+                }
 
                 // Emit additional-checksum headers (XXHash3/64/128, SHA-512) that s3s cannot
                 // carry on the typed HeadObjectOutput (#1257).
@@ -846,70 +900,70 @@ impl DefaultObjectUsecase {
                             .insert(http::HeaderName::from_static(rustfs_utils::http::AMZ_OBJECT_TAGGING_LOWER), header_value);
                     }
                 }
-                let retention_allowed = replication_check
-                    || ([
-                        AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER,
-                        AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE,
-                        AMZ_OBJECT_LOCK_MODE_LOWER,
-                        AMZ_OBJECT_LOCK_MODE,
-                    ]
-                    .iter()
-                    .any(|key| metadata_map.contains_key(*key))
-                        && object_metadata_action_allowed(&req, S3Action::GetObjectRetentionAction).await?);
-                if let Some(retain_date) = metadata_map
-                    .get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER)
-                    .or_else(|| metadata_map.get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE))
-                    && retention_allowed
-                    && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER.as_bytes())
-                    && let Ok(header_value) = HeaderValue::from_str(retain_date)
-                {
-                    response.headers.insert(header_name, header_value);
-                }
-                if let Some(mode) = metadata_map
-                    .get(AMZ_OBJECT_LOCK_MODE_LOWER)
-                    .or_else(|| metadata_map.get(AMZ_OBJECT_LOCK_MODE))
-                    && retention_allowed
-                    && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_OBJECT_LOCK_MODE_LOWER.as_bytes())
-                    && let Ok(header_value) = HeaderValue::from_str(mode)
-                {
-                    response.headers.insert(header_name, header_value);
-                }
-                if let Some(legal_hold) = metadata_map
-                    .get(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER)
-                    .or_else(|| metadata_map.get(AMZ_OBJECT_LOCK_LEGAL_HOLD))
-                    && (replication_check || object_metadata_action_allowed(&req, S3Action::GetObjectLegalHoldAction).await?)
-                    && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER.as_bytes())
-                    && let Ok(header_value) = HeaderValue::from_str(legal_hold)
-                {
-                    response.headers.insert(header_name, header_value);
-                }
-
-                if let Some(amz_restore) = metadata_map.get(AMZ_RESTORE) {
-                    let Ok(restore_status) = parse_restore_obj_status(amz_restore) else {
-                        return Err(err_meta("parse amz_restore failed."));
-                    };
-                    if let Ok(header_value) = HeaderValue::from_str(restore_status.to_string2().as_str()) {
-                        response.headers.insert(AMZ_RESTORE, header_value);
+                if has_amz_meta {
+                    let retain_date = metadata_map
+                        .get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER)
+                        .or_else(|| metadata_map.get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE));
+                    let mode = metadata_map
+                        .get(AMZ_OBJECT_LOCK_MODE_LOWER)
+                        .or_else(|| metadata_map.get(AMZ_OBJECT_LOCK_MODE));
+                    let retention_allowed = replication_check
+                        || ((retain_date.is_some() || mode.is_some())
+                            && object_metadata_action_allowed(&req, S3Action::GetObjectRetentionAction).await?);
+                    if let Some(retain_date) = retain_date
+                        && retention_allowed
+                        && let Ok(header_value) = HeaderValue::from_str(retain_date)
+                    {
+                        response
+                            .headers
+                            .insert(http::HeaderName::from_static(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER), header_value);
                     }
-                }
-                if let Some(amz_restore_request_date) = metadata_map.get(AMZ_RESTORE_REQUEST_DATE)
-                    && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_RESTORE_REQUEST_DATE.as_bytes())
-                {
-                    let Ok(amz_restore_request_date) = OffsetDateTime::parse(amz_restore_request_date, &Rfc3339) else {
-                        return Err(err_meta("parse amz_restore_request_date failed."));
-                    };
-                    let Ok(amz_restore_request_date) = amz_restore_request_date.format(&RFC1123) else {
-                        return Err(err_meta("format amz_restore_request_date failed."));
-                    };
-                    if let Ok(header_value) = HeaderValue::from_str(&amz_restore_request_date) {
+                    if let Some(mode) = mode
+                        && retention_allowed
+                        && let Ok(header_value) = HeaderValue::from_str(mode)
+                    {
+                        response
+                            .headers
+                            .insert(http::HeaderName::from_static(AMZ_OBJECT_LOCK_MODE_LOWER), header_value);
+                    }
+                    if let Some(legal_hold) = metadata_map
+                        .get(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER)
+                        .or_else(|| metadata_map.get(AMZ_OBJECT_LOCK_LEGAL_HOLD))
+                        && (replication_check || object_metadata_action_allowed(&req, S3Action::GetObjectLegalHoldAction).await?)
+                        && let Ok(header_value) = HeaderValue::from_str(legal_hold)
+                    {
+                        response
+                            .headers
+                            .insert(http::HeaderName::from_static(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER), header_value);
+                    }
+
+                    if let Some(amz_restore) = metadata_map.get(AMZ_RESTORE) {
+                        let Ok(restore_status) = parse_restore_obj_status(amz_restore) else {
+                            return Err(err_meta("parse amz_restore failed."));
+                        };
+                        if let Ok(header_value) = HeaderValue::from_str(restore_status.to_string2().as_str()) {
+                            response.headers.insert(AMZ_RESTORE, header_value);
+                        }
+                    }
+                    if let Some(amz_restore_request_date) = metadata_map.get(AMZ_RESTORE_REQUEST_DATE)
+                        && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_RESTORE_REQUEST_DATE.as_bytes())
+                    {
+                        let Ok(amz_restore_request_date) = OffsetDateTime::parse(amz_restore_request_date, &Rfc3339) else {
+                            return Err(err_meta("parse amz_restore_request_date failed."));
+                        };
+                        let Ok(amz_restore_request_date) = amz_restore_request_date.format(&RFC1123) else {
+                            return Err(err_meta("format amz_restore_request_date failed."));
+                        };
+                        if let Ok(header_value) = HeaderValue::from_str(&amz_restore_request_date) {
+                            response.headers.insert(header_name, header_value);
+                        }
+                    }
+                    if let Some(amz_restore_expiry_days) = metadata_map.get(AMZ_RESTORE_EXPIRY_DAYS)
+                        && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_RESTORE_EXPIRY_DAYS.as_bytes())
+                        && let Ok(header_value) = HeaderValue::from_str(amz_restore_expiry_days)
+                    {
                         response.headers.insert(header_name, header_value);
                     }
-                }
-                if let Some(amz_restore_expiry_days) = metadata_map.get(AMZ_RESTORE_EXPIRY_DAYS)
-                    && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_RESTORE_EXPIRY_DAYS.as_bytes())
-                    && let Ok(header_value) = HeaderValue::from_str(amz_restore_expiry_days)
-                {
-                    response.headers.insert(header_name, header_value);
                 }
                 if info.replication_status != ReplicationStatusType::Empty
                     && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_BUCKET_REPLICATION_STATUS.as_bytes())
@@ -947,6 +1001,24 @@ fn head_sse_response_fields(
     metadata: &HashMap<String, String>,
     request_sse_customer_key_md5: Option<&String>,
 ) -> HeadSseResponseFields {
+    const MIN_HEAD_SSE_METADATA_KEY_LEN: usize = rustfs_utils::http::object_encryption_keys::INTERNAL_ENCRYPTION_KEY_HEADER.len();
+    if metadata.is_empty()
+        || (metadata.len() <= 8
+            && !metadata.keys().any(|key| {
+                key.len() >= MIN_HEAD_SSE_METADATA_KEY_LEN
+                    && !key.starts_with("x-amz-meta-")
+                    && key != "x-rustfs-internal-inline-data"
+                    && key != "x-minio-internal-inline-data"
+            }))
+    {
+        return HeadSseResponseFields {
+            server_side_encryption: None,
+            sse_customer_algorithm: None,
+            sse_customer_key_md5: None,
+            sse_kms_key_id: None,
+        };
+    }
+
     if let Some(headers) = crate::storage::sse::classify_unrecorded_sse_response(metadata, request_sse_customer_key_md5) {
         return HeadSseResponseFields {
             server_side_encryption: headers
@@ -1776,6 +1848,62 @@ mod tests {
         assert_eq!(err.code(), &S3ErrorCode::Custom("ErrMeta".into()));
         assert_eq!(err.status_code(), Some(StatusCode::INTERNAL_SERVER_ERROR));
         assert_eq!(err.message(), Some("parse amz_restore failed."));
+    }
+
+    #[test]
+    fn head_sse_response_fields_key_len_prefilter_covers_all_sse_metadata_keys() {
+        use rustfs_utils::http::headers::{SSEC_ALGORITHM_HEADER, SSEC_KEY_MD5_HEADER};
+        use rustfs_utils::http::object_encryption_keys::{
+            INTERNAL_ENCRYPTION_KEY_HEADER, INTERNAL_ENCRYPTION_KEY_ID_HEADER, MINIO_INTERNAL_ENCRYPTION_KMS_DATA_KEY_HEADER,
+            MINIO_INTERNAL_ENCRYPTION_KMS_KEY_ID_HEADER, MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER,
+            MINIO_INTERNAL_ENCRYPTION_MULTIPART_HEADER, MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER,
+            MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER,
+        };
+
+        let min_len = INTERNAL_ENCRYPTION_KEY_HEADER.len();
+        for key in [
+            "x-amz-server-side-encryption",
+            "x-amz-server-side-encryption-customer-algorithm",
+            "x-amz-server-side-encryption-customer-key-md5",
+            "x-amz-server-side-encryption-aws-kms-key-id",
+            SSEC_ALGORITHM_HEADER,
+            SSEC_KEY_MD5_HEADER,
+            INTERNAL_ENCRYPTION_KEY_HEADER,
+            INTERNAL_ENCRYPTION_KEY_ID_HEADER,
+            MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER,
+            MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER,
+            MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER,
+            MINIO_INTERNAL_ENCRYPTION_KMS_DATA_KEY_HEADER,
+            MINIO_INTERNAL_ENCRYPTION_KMS_KEY_ID_HEADER,
+            MINIO_INTERNAL_ENCRYPTION_MULTIPART_HEADER,
+        ] {
+            assert!(
+                key.len() >= min_len,
+                "SSE metadata key {key:?} ({}) is shorter than prefilter {min_len}",
+                key.len()
+            );
+        }
+
+        let plain = HashMap::from([
+            ("content-type".to_string(), "application/octet-stream".to_string()),
+            ("etag".to_string(), "0123456789abcdef0123456789abcdef".to_string()),
+            ("x-amz-meta-very-long-user-metadata-key".to_string(), "val".to_string()),
+            ("x-rustfs-internal-inline-data".to_string(), "true".to_string()),
+        ]);
+        let plain_fields = head_sse_response_fields(&plain, None);
+        assert!(plain_fields.server_side_encryption.is_none());
+        assert!(plain_fields.sse_customer_algorithm.is_none());
+        assert!(plain_fields.sse_customer_key_md5.is_none());
+        assert!(plain_fields.sse_kms_key_id.is_none());
+
+        let mut keyless = plain.clone();
+        keyless.insert(INTERNAL_ENCRYPTION_KEY_HEADER.to_string(), "d3JhcHBlZA==".to_string());
+        assert!(head_sse_response_fields(&keyless, None).server_side_encryption.is_none());
+
+        let mut sse_s3 = plain;
+        sse_s3.insert("x-amz-server-side-encryption".to_string(), "AES256".to_string());
+        let sse_fields = head_sse_response_fields(&sse_s3, None);
+        assert_eq!(sse_fields.server_side_encryption.as_ref().map(|v| v.as_str()), Some("AES256"));
     }
 }
 

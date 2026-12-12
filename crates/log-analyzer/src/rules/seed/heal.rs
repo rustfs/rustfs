@@ -151,6 +151,28 @@ pub(super) fn rules() -> Vec<Rule> {
             )
         },
         Rule {
+            evidence_fields: strings(["task_id", "heal_type", "set", "bucket", "object", "version_id", "error"]),
+            anchors: strings([
+                "blocked_delete_legacy_ambiguous",
+                "delete recovery found an ambiguous legacy residue",
+            ]),
+            ..base(
+                "heal-delete-legacy-ambiguous",
+                P2Degraded,
+                "heal",
+                "heal 检测到冲突或遗留删除残留需要人工核查",
+                any([
+                    all([
+                        field("event", "heal_scheduler_state"),
+                        field("state", "blocked_delete_legacy_ambiguous"),
+                    ]),
+                    contains("delete recovery found an ambiguous legacy residue"),
+                ]),
+                "删除恢复在对象目录中发现了无法自动判定的历史残留或冲突备份,已暂停自动清理并保留现场。",
+                "保留遗留备份与事务回执,按 bucket/object 查看 MRF 阻塞项及 delete-transaction-recovery 文档,确认权威备份后再处理并执行 recheck。",
+            )
+        },
+        Rule {
             evidence_fields: strings(["task_id", "heal_type", "set", "detail"]),
             anchors: strings([
                 "verification_unavailable",

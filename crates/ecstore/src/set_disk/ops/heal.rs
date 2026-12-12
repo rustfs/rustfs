@@ -239,6 +239,7 @@ enum ReadRepairPausePhase {
     PartStaging(usize),
     Commit,
     IncarnationCommit,
+    DeleteMarkerProof,
     OverwriteSlotRestored(usize),
 }
 
@@ -915,19 +916,38 @@ impl SetDisks {
         version_id: &str,
         targets: &[String],
     ) -> disk::error::Result<bool> {
-        let disks = self.get_disks_internal().await;
-
-        let mut target_disks = Vec::with_capacity(targets.len());
-
-        for target in targets {
-            let Some(index) = self.set_endpoints.iter().position(|endpoint| endpoint.to_string() == *target) else {
-                return Ok(false);
-            };
-            let Some(disk) = disks.get(index).and_then(Option::as_ref) else {
-                return Ok(false);
-            };
-            target_disks.push(disk.clone());
+        if targets.is_empty() {
+            return Ok(true);
         }
+        let requested_version = if version_id.is_empty() {
+            None
+        } else {
+            let Ok(version) = Uuid::parse_str(version_id) else {
+                return Ok(false);
+            };
+            Some(version)
+        };
+
+        // Select only the admitted slots from a single live snapshot. Do not
+        // hold the topology lock over disk I/O or retain handles across reads.
+        let target_disks = {
+            let disks = self.disks.read().await;
+            let mut target_disks = smallvec::SmallVec::<[DiskStore; 1]>::new();
+            for target in targets {
+                let Some(index) = self
+                    .set_endpoints
+                    .iter()
+                    .position(|endpoint| endpoint.display_name() == target.as_str())
+                else {
+                    return Ok(false);
+                };
+                let Some(disk) = disks.get(index).and_then(Option::as_ref) else {
+                    return Ok(false);
+                };
+                target_disks.push(disk.clone());
+            }
+            target_disks
+        };
 
         let read_options = ReadOptions {
             incl_free_versions: false,
@@ -951,17 +971,11 @@ impl SetDisks {
                 if !file_info_is_valid_for_metadata(&file_info) {
                     return Ok(false);
                 }
-                if !version_id.is_empty() {
-                    let Ok(requested_version) = Uuid::parse_str(version_id) else {
-                        return Ok(false);
-                    };
-                    // Treat absent and nil UUID metadata as the same null slot.
-                    let actual_version = file_info.version_id.filter(|version_id| !version_id.is_nil());
-                    if (requested_version.is_nil() && actual_version.is_some())
-                        || (!requested_version.is_nil() && actual_version != Some(requested_version))
-                    {
-                        return Ok(false);
-                    }
+                // Treat absent and nil UUID metadata as the same null slot.
+                if requested_version.is_some_and(|version| {
+                    file_info.version_id.filter(|id| !id.is_nil()) != Some(version).filter(|id| !id.is_nil())
+                }) {
+                    return Ok(false);
                 }
                 if file_info.is_canonical_delete_marker() || file_info.is_remote() {
                     return Ok(true);
@@ -1291,24 +1305,14 @@ impl SetDisks {
     }
 
     async fn probe_delete_recovery_state_for_shared_heal(&self, bucket: &str, object: &str) -> SharedHealDeleteRecoveryProbe {
-        const DISCOVERY_PAGE_SIZE: u32 = 256;
         let disks = self.disk_inventory().await;
         let complete_inventory = disks.len() == self.set_drive_count && disks.iter().all(Option::is_some);
-        let results: Vec<disk::error::Result<bool>> = join_all(disks.iter().flatten().map(|disk| async {
-            let mut cursor = None;
-            loop {
-                let page = disk
-                    .discover_delete_transactions(bucket, Some(object), cursor, DISCOVERY_PAGE_SIZE)
-                    .await?;
-                if !page.transactions.is_empty() {
-                    return Ok(true);
-                }
-                cursor = page.next;
-                if cursor.is_none() {
-                    return Ok(false);
-                }
-            }
-        }))
+        let results = join_all(
+            disks
+                .iter()
+                .flatten()
+                .map(|disk| disk.has_delete_transaction_evidence(bucket, object)),
+        )
         .await;
 
         let mut found_transactions = false;
@@ -2047,6 +2051,52 @@ impl SetDisks {
                                 .is_some_and(|guard| guard.is_lock_lost())
                             {
                                 return Err(DiskError::DiskOngoingReq);
+                            }
+                            // Check the proof while the same object lock still owns the observation.
+                            // The orphan-reclaim path can release the shared lock before returning.
+                            if result.metadata_verified
+                                && latest_meta.is_canonical_delete_marker()
+                                && opts.pool == Some(self.pool_index)
+                                && opts.set == Some(self.set_index)
+                                && (_read_repair_read_lock_guard.is_some() || namespace_owner.is_some())
+                                && let Some(retirement) = retirement
+                                && let Some(incarnation) = retirement.current_incarnation.filter(|id| !id.is_nil())
+                                && result.after.drives.len() == result.disk_count
+                                && parts_metadata.len() == result.disk_count
+                                && online_disks.len() == result.disk_count
+                            {
+                                let observed_marker_is_healthy = parts_metadata.iter().zip(&disks).zip(&online_disks).all(
+                                    |((metadata, observed), online)| {
+                                        matches!((observed, online), (Some(observed), Some(online)) if Arc::ptr_eq(observed, online))
+                                            && metadata.is_canonical_delete_marker()
+                                            && metadata.delete_marker_incarnation() == Some(incarnation)
+                                    },
+                                );
+                                let registered = if observed_marker_is_healthy {
+                                    #[cfg(test)]
+                                    pause_read_repair(bucket, object, ReadRepairPausePhase::DeleteMarkerProof).await;
+                                    // Reconnect publishes replacements under the registry's write lock.
+                                    // Keep the live-slot check and proof publication under the read lock.
+                                    Some(self.disks.read().await)
+                                } else {
+                                    None
+                                };
+                                if retirement.lifecycle_guard.is_lock_lost()
+                                    || _read_repair_read_lock_guard
+                                        .as_ref()
+                                        .is_some_and(|guard| guard.is_lock_lost())
+                                    || commit_fence.is_some_and(|check| !check())
+                                {
+                                    return Err(DiskError::DiskOngoingReq);
+                                }
+                                if let Some(registered) = registered
+                                    && registered.len() == result.disk_count
+                                    && disks.iter().zip(registered.iter()).all(|(observed, current)| {
+                                        matches!((observed, current), (Some(observed), Some(current)) if Arc::ptr_eq(observed, current))
+                                    })
+                                {
+                                    result.verified_delete_marker_incarnation = Some(*incarnation.as_bytes());
+                                }
                             }
                             return Ok((result, None));
                         }
@@ -4316,6 +4366,7 @@ fn finalize_object_heal_result(
     }
     if error.is_some() {
         result.quorum_selected_data_dir = None;
+        result.verified_delete_marker_incarnation = None;
     }
     (result, error)
 }
@@ -5352,6 +5403,73 @@ mod heal_result_report_tests {
     use tracing_subscriber::fmt::MakeWriter;
     use uuid::Uuid;
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn healthy_mrf_marker_proof_rejects_drive_replaced_during_observation() {
+        let (_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores(None).await;
+        let bucket = "mrf-marker-drive-replaced";
+        let object = "marker";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("test bucket");
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("bucket incarnation");
+        let set = store.pools[0].get_disks_by_key(object);
+        let mut marker = FileInfo {
+            name: object.to_owned(),
+            deleted: true,
+            mark_deleted: true,
+            mod_time: Some(OffsetDateTime::now_utc()),
+            ..Default::default()
+        };
+        marker.set_delete_marker_incarnation(incarnation);
+        let original = set.get_disks_internal().await;
+        for disk in &original {
+            disk.as_ref()
+                .expect("each original slot is populated")
+                .delete_version(bucket, object, marker.clone(), true, crate::disk::DeleteOptions::default())
+                .await
+                .expect("seed the same null marker on each drive");
+        }
+        let opts = HealOpts {
+            pool: Some(0),
+            set: Some(set.set_index),
+            scan_mode: HealScanMode::Deep,
+            ..Default::default()
+        };
+        let initial = store
+            .heal_mrf_object_at_incarnation(bucket, object, "", incarnation, &opts)
+            .await
+            .expect("verify observed marker");
+        assert_eq!(initial.item.verified_delete_marker_incarnation, Some(*incarnation.as_bytes()));
+
+        let (_pause, arrived, release) =
+            ReadRepairPauseScope::install_at(bucket, object, super::ReadRepairPausePhase::DeleteMarkerProof);
+        let (_replacement_dir, _, replacement) = real_disk().await;
+        let heal_store = Arc::clone(&store);
+        let heal = tokio::spawn(async move {
+            heal_store
+                .heal_mrf_object_at_incarnation(bucket, object, "", incarnation, &opts)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified())
+            .await
+            .expect("park after both old drive observations");
+        set.disks.write().await[0] = Some(replacement);
+        release.notify_one();
+
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(10), heal)
+            .await
+            .expect("heal finishes")
+            .expect("heal task")
+            .expect("report observed metadata");
+        assert!(observed.item.metadata_verified);
+        assert_eq!(observed.item.verified_delete_marker_incarnation, None);
+    }
+
     #[test]
     fn lost_object_lock_revokes_storage_proofs_and_returns_retryable_error() {
         let mut absence = Some(super::HealedObjectAbsence {
@@ -5363,6 +5481,7 @@ mod heal_result_report_tests {
             integrity_verified: true,
             repair_verified: true,
             metadata_verified: true,
+            verified_delete_marker_incarnation: Some([2; 16]),
             metadata_repair_verified: true,
             legacy_identity_unverified: true,
             quorum_selected_data_dir: Some([1; 16]),
@@ -5374,6 +5493,7 @@ mod heal_result_report_tests {
         assert!(!result.integrity_verified);
         assert!(!result.repair_verified);
         assert!(!result.metadata_verified);
+        assert_eq!(result.verified_delete_marker_incarnation, None);
         assert!(!result.metadata_repair_verified);
         assert!(!result.legacy_identity_unverified);
         assert_eq!(result.quorum_selected_data_dir, None);

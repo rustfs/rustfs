@@ -435,6 +435,9 @@ pub struct ReplicatedTargetInfo {
     pub endpoint: String,
     pub secure: bool,
     pub error: Option<String>,
+    /// Source retention deadline the target refused, published with FAILED.
+    #[serde(skip)]
+    pub expired_retention_rejection: Option<String>,
     /// Version the target assigned to the delete marker it just created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_delete_marker_version_id: Option<String>,
@@ -1000,8 +1003,8 @@ impl ReplicateObjectInfo {
 
     /// Returns replication status of a target
     pub fn target_replication_status(&self, arn: &str) -> ReplicationStatusType {
-        let binding = self.replication_status_internal.clone().unwrap_or_default();
-        let captures = REPL_STATUS_REGEX.captures_iter(&binding);
+        let binding = self.replication_status_internal.as_deref().unwrap_or_default();
+        let captures = REPL_STATUS_REGEX.captures_iter(binding);
         for cap in captures {
             if cap.len() == 3 && &cap[1] == arn {
                 return ReplicationStatusType::from(&cap[2]);

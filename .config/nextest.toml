@@ -117,7 +117,7 @@ threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
 # Both scheduler fixtures write receipts to disk under real retry deadlines.
-filter = 'package(rustfs) & (test(/^connect::diagnostics::schedule::tests::/) | (binary(=connect_diagnostic_schedule) & test(=missing_inventory_has_bounded_retries_and_durable_failure_receipt)))'
+filter = '(package(rustfs-connect) & test(/^diagnostics::schedule::tests::/)) | (package(rustfs) & binary(=connect_diagnostic_schedule) & test(=missing_inventory_has_bounded_retries_and_durable_failure_receipt))'
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
@@ -147,7 +147,7 @@ threads-required = "num-test-threads"
 # Reserve capacity so sibling disk-heavy tests cannot consume its 2s
 # registration budget; retain the queued backup and deadlock assertions.
 [[profile.default.overrides]]
-filter = 'package(rustfs) & test(=admin::handlers::table_catalog::tests::cold_object_registration_completes_while_other_bucket_backup_waits)'
+filter = 'package(rustfs) & test(=app::table_usecase::tests::cold_object_registration_completes_while_other_bucket_backup_waits)'
 threads-required = "num-test-threads"
 
 # This 12-disk three-pool hot-reload and Pool-0 decommission E2E fixture drives
@@ -190,7 +190,7 @@ setup = 'ecstore-base-stack'
 # futures in libtest threads; they overflow the default 2 MiB stack.
 # The real Lance Catalog fixture composes the same ECStore publication path.
 [[profile.default.scripts]]
-filter = 'package(rustfs) & (test(/^admin::handlers::table_catalog::tests::/) | test(/^table_catalog::store::tests::/) | test(=app::object::get::tests::execute_get_object_resumes_from_relocated_pool_without_splicing_body) | test(=startup_services::tests::managed_lance_ecstore_catalog_commits_exact_files))'
+filter = '(package(rustfs) & (test(/^admin::handlers::table_catalog::tests::/) | test(/^app::table_usecase::tests::/) | test(/^table_catalog::store::tests::/) | test(=app::object::get::tests::execute_get_object_resumes_from_relocated_pool_without_splicing_body) | test(=startup_services::tests::managed_lance_ecstore_catalog_commits_exact_files))) | (package(rustfs-table-catalog) & test(/^store::tests::/)) | (package(rustfs-table-iceberg) & test(/^tests::/))'
 setup = 'ecstore-base-stack'
 
 # These real-store regressions compose deep storage futures on Linux test threads.
@@ -317,7 +317,7 @@ threads-required = "num-test-threads"
 # This cancellation probe hashes the serving executable before acquiring its
 # collector lease. Keep competing test processes out of its 30s startup budget.
 [[profile.default.overrides]]
-filter = 'package(rustfs) & test(=connect::diagnostics::trace_runtime::tests::local_runtime_profile_cancellation_waits_for_lease_release)'
+filter = 'package(rustfs-connect) & test(=diagnostics::trace_runtime::tests::local_runtime_profile_cancellation_waits_for_lease_release)'
 threads-required = "num-test-threads"
 
 # These real IAM/state fixtures keep production lock-acquisition limits while
@@ -501,7 +501,7 @@ package(rustfs-ecstore) & (
 threads-required = "num-test-threads"
 
 [[profile.ci.overrides]]
-filter = 'package(rustfs) & (test(/^connect::diagnostics::schedule::tests::/) | (binary(=connect_diagnostic_schedule) & test(=missing_inventory_has_bounded_retries_and_durable_failure_receipt)))'
+filter = '(package(rustfs-connect) & test(/^diagnostics::schedule::tests::/)) | (package(rustfs) & binary(=connect_diagnostic_schedule) & test(=missing_inventory_has_bounded_retries_and_durable_failure_receipt))'
 threads-required = "num-test-threads"
 
 [[profile.ci.overrides]]
@@ -546,7 +546,7 @@ threads-required = "num-test-threads"
 # Reserve capacity so sibling disk-heavy tests cannot consume its 2s
 # registration budget; retain the queued backup and deadlock assertions.
 [[profile.ci.overrides]]
-filter = 'package(rustfs) & test(=admin::handlers::table_catalog::tests::cold_object_registration_completes_while_other_bucket_backup_waits)'
+filter = 'package(rustfs) & test(=app::table_usecase::tests::cold_object_registration_completes_while_other_bucket_backup_waits)'
 threads-required = "num-test-threads"
 
 # Match the local capacity reservation for the 12-disk three-pool hot-reload
@@ -605,7 +605,7 @@ filter = 'package(rustfs-ecstore) | package(rustfs-s3select-api) | package(rustf
 setup = 'ecstore-base-stack'
 
 [[profile.ci.scripts]]
-filter = 'package(rustfs) & (test(/^admin::handlers::table_catalog::tests::/) | test(/^table_catalog::store::tests::/) | test(=app::object::get::tests::execute_get_object_resumes_from_relocated_pool_without_splicing_body) | test(=startup_services::tests::managed_lance_ecstore_catalog_commits_exact_files))'
+filter = '(package(rustfs) & (test(/^admin::handlers::table_catalog::tests::/) | test(/^app::table_usecase::tests::/) | test(/^table_catalog::store::tests::/) | test(=app::object::get::tests::execute_get_object_resumes_from_relocated_pool_without_splicing_body) | test(=startup_services::tests::managed_lance_ecstore_catalog_commits_exact_files))) | (package(rustfs-table-catalog) & test(/^store::tests::/)) | (package(rustfs-table-iceberg) & test(/^tests::/))'
 setup = 'ecstore-base-stack'
 
 # These real-store regressions compose deep storage futures on Linux test threads.
@@ -741,7 +741,7 @@ threads-required = "num-test-threads"
 
 # Preserve the cancellation probe's startup budget and assertions in CI too.
 [[profile.ci.overrides]]
-filter = 'package(rustfs) & test(=connect::diagnostics::trace_runtime::tests::local_runtime_profile_cancellation_waits_for_lease_release)'
+filter = 'package(rustfs-connect) & test(=diagnostics::trace_runtime::tests::local_runtime_profile_cancellation_waits_for_lease_release)'
 threads-required = "num-test-threads"
 
 # Keep the same IAM/state fixture capacity reservation in CI without changing the
