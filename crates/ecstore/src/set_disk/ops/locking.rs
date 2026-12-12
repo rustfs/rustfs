@@ -32,11 +32,25 @@ use futures::{StreamExt, stream, stream::FuturesUnordered};
 use rand::prelude::SliceRandom;
 use rustfs_heal_contracts::heal_channel::{create_auto_replacement_disks_request, send_heal_request};
 use rustfs_utils::path::object_name_disk_identity;
+use std::time::Duration;
 #[cfg(test)]
 use uuid::Uuid;
 
 // Bound batching when another reconnect is still pending.
 const REPLACEMENT_BATCH_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+// Leave enough of the default foreground read-lock budget for a fresh
+// quorum after a crashed writer's last renewable lease expires.
+const DISTRIBUTED_OBJECT_WRITE_LEASE_TTL: Duration = Duration::from_secs(3);
+
+fn uses_short_object_write_lease(resource: &ObjectKey) -> bool {
+    resource.version.is_none()
+        && !crate::bucket::utils::is_meta_bucketname(resource.bucket.as_ref())
+        && !resource.object.is_empty()
+        // The bucket namespace guard shares its key with a same-name object.
+        && resource.object != resource.bucket
+        && resource.object.as_ref() != crate::storage_api_contracts::bucket::BUCKET_LIFECYCLE_LOCK_OBJECT
+        && resource.object.as_ref() != rustfs_common::table_catalog::TABLE_BUCKET_PUBLICATION_LOCK_PATH
+}
 
 #[async_trait::async_trait]
 impl crate::storage_api_contracts::namespace::NamespaceLocking for SetDisks {
@@ -80,8 +94,13 @@ impl SetDisks {
             // Calculate quorum from the exact client domain used by this lock.
             let lockers_count = lockers.len();
             let write_quorum = if lockers_count > 1 { (lockers_count / 2) + 1 } else { 1 };
-            NamespaceLock::with_clients_and_quorum_shared(self.set_lock_namespace.clone(), lockers, write_quorum)
-                .with_canonical_coordinator(true)
+            let lock = NamespaceLock::with_clients_and_quorum_shared(self.set_lock_namespace.clone(), lockers, write_quorum)
+                .with_canonical_coordinator(true);
+            if uses_short_object_write_lease(&resource) {
+                lock.with_distributed_write_lease_ttl(DISTRIBUTED_OBJECT_WRITE_LEASE_TTL)
+            } else {
+                lock
+            }
         } else {
             NamespaceLock::with_local_manager_shared(self.set_lock_namespace.clone(), self.local_lock_manager.clone())
         };
@@ -133,7 +152,13 @@ impl SetDisks {
         if resources.is_empty() {
             return Vec::new();
         }
-        let lock = self.namespace_lock_for_key(resources[0].clone()).await;
+        // Batch grants share one lease setting. Preserve the control lease if
+        // the batch includes a resource outside the ordinary object domain.
+        let policy_key = resources
+            .iter()
+            .find(|key| !uses_short_object_write_lease(key))
+            .unwrap_or(&resources[0]);
+        let lock = self.namespace_lock_for_key(policy_key.clone()).await;
         lock.get_write_locks_batch(resources, timeout)
             .await
             .into_iter()

@@ -38,20 +38,17 @@ struct VoterAuditState {
     acquire_rpcs: AtomicU64,
     exclusive_grants: AtomicU64,
     release_rpcs: AtomicU64,
-    active_exclusive_locks: [parking_lot::Mutex<HashMap<ObjectKey, HashSet<LockId>>>; 4],
+    outstanding_exclusive_grants: [parking_lot::Mutex<HashSet<LockId>>; 4],
 }
 
 impl VoterAuditState {
-    fn total_active_exclusive_locks(&self) -> usize {
-        self.active_exclusive_locks
-            .iter()
-            .map(|map| map.lock().values().map(HashSet::len).sum::<usize>())
-            .sum()
-    }
-
-    async fn wait_for_zero_active_locks(&self) {
+    async fn wait_for_released_grants(&self) {
         tokio::time::timeout(Duration::from_secs(3), async {
-            while self.total_active_exclusive_locks() > 0 {
+            while self
+                .outstanding_exclusive_grants
+                .iter()
+                .any(|grants| !grants.lock().is_empty())
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -63,7 +60,7 @@ impl VoterAuditState {
 #[derive(Debug)]
 struct InstrumentedVoterClient {
     voter_idx: usize,
-    inner: LocalClient,
+    inner: Arc<LocalClient>,
     is_local_voter: bool,
     one_way_delay: Duration,
     extra_acquire_delay_us: Arc<AtomicU64>,
@@ -103,15 +100,20 @@ impl LockClient for InstrumentedVoterClient {
             && request.lock_type == LockType::Exclusive
         {
             self.audit.exclusive_grants.fetch_add(1, Ordering::Relaxed);
-            let mut active_by_key = self.audit.active_exclusive_locks[self.voter_idx].lock();
-            let active = active_by_key.entry(request.resource.clone()).or_default();
-            active.insert(request.lock_id.clone());
+            self.audit.outstanding_exclusive_grants[self.voter_idx]
+                .lock()
+                .insert(request.lock_id.clone());
+            // Expiry and release can hand off ownership before the old caller
+            // returns. Inspect the voter's live leases at a single snapshot.
+            let leases = self.inner.list_lock_leases().await;
+            let active = leases.iter().filter(|lease| {
+                lease.resource == request.resource && lease.lock_type == LockType::Exclusive && !lease.remaining_ttl.is_zero()
+            });
             assert!(
-                active.len() <= 1,
-                "voter {} granted overlapping exclusive locks on {}: {:?}",
+                active.count() <= 1,
+                "voter {} granted overlapping exclusive locks on {}: {leases:?}",
                 self.voter_idx,
                 request.resource,
-                *active
             );
         }
         if !self.one_way_delay.is_zero() {
@@ -128,15 +130,9 @@ impl LockClient for InstrumentedVoterClient {
         if self.offline.load(Ordering::Acquire) {
             return Err(Self::offline_err());
         }
-        let res = self.inner.release(lock_id).await;
-        let mut active_by_key = self.audit.active_exclusive_locks[self.voter_idx].lock();
-        if let Some(set) = active_by_key.get_mut(&lock_id.resource) {
-            set.remove(lock_id);
-            if set.is_empty() {
-                active_by_key.remove(&lock_id.resource);
-            }
-        }
-        res
+        let released = self.inner.release(lock_id).await?;
+        self.audit.outstanding_exclusive_grants[self.voter_idx].lock().remove(lock_id);
+        Ok(released)
     }
 
     async fn refresh(&self, lock_id: &LockId) -> rustfs_lock::Result<bool> {
@@ -147,15 +143,9 @@ impl LockClient for InstrumentedVoterClient {
     }
 
     async fn force_release(&self, lock_id: &LockId) -> rustfs_lock::Result<bool> {
-        let res = self.inner.force_release(lock_id).await;
-        let mut active_by_key = self.audit.active_exclusive_locks[self.voter_idx].lock();
-        if let Some(set) = active_by_key.get_mut(&lock_id.resource) {
-            set.remove(lock_id);
-            if set.is_empty() {
-                active_by_key.remove(&lock_id.resource);
-            }
-        }
-        res
+        let released = self.inner.force_release(lock_id).await?;
+        self.audit.outstanding_exclusive_grants[self.voter_idx].lock().remove(lock_id);
+        Ok(released)
     }
 
     async fn check_status(&self, lock_id: &LockId) -> rustfs_lock::Result<Option<LockInfo>> {
@@ -183,7 +173,6 @@ struct MultiVoterSetDisksCluster {
     _dirs: Vec<TempDir>,
     disks: Vec<DiskStore>,
     nodes: Vec<Arc<SetDisks>>,
-    _voter_managers: [Arc<GlobalLockManager>; 4],
     voter_offline: [Arc<AtomicBool>; 4],
     voter_extra_delay_us: [Arc<AtomicU64>; 4],
     audit: Arc<VoterAuditState>,
@@ -242,7 +231,8 @@ impl MultiVoterSetDisksCluster {
             .expect("disks should bind to multipart proof authority");
 
         let shared_disks = Arc::new(RwLock::new(disk_opts));
-        let voter_managers: [Arc<GlobalLockManager>; 4] = std::array::from_fn(|_| Arc::new(GlobalLockManager::new()));
+        let voters: [Arc<LocalClient>; 4] =
+            std::array::from_fn(|_| Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new()))));
         let voter_offline: [Arc<AtomicBool>; 4] = std::array::from_fn(|_| Arc::new(AtomicBool::new(false)));
         let voter_extra_delay_us: [Arc<AtomicU64>; 4] = std::array::from_fn(|_| Arc::new(AtomicU64::new(0)));
         let audit = Arc::new(VoterAuditState::default());
@@ -258,7 +248,7 @@ impl MultiVoterSetDisksCluster {
                     let one_way_delay = if is_local { Duration::ZERO } else { remote_rtt / 2 };
                     Arc::new(InstrumentedVoterClient {
                         voter_idx,
-                        inner: LocalClient::with_manager(Arc::clone(&voter_managers[voter_idx])),
+                        inner: Arc::clone(&voters[voter_idx]),
                         is_local_voter: is_local,
                         one_way_delay,
                         extra_acquire_delay_us: Arc::clone(&voter_extra_delay_us[voter_idx]),
@@ -289,7 +279,6 @@ impl MultiVoterSetDisksCluster {
             _dirs: dirs,
             disks: disk_stores,
             nodes,
-            _voter_managers: voter_managers,
             voter_offline,
             voter_extra_delay_us,
             audit,
@@ -398,7 +387,7 @@ async fn queued_hot_key_puts_preserve_version_ordering_mod_time_monotonicity_and
         exclusive_grants >= (writer_count as u64) * 3,
         "each of {writer_count} writes must independently obtain >=3 voter grants, got {exclusive_grants}"
     );
-    cluster.audit.wait_for_zero_active_locks().await;
+    cluster.audit.wait_for_released_grants().await;
     for node in &cluster.nodes {
         assert_eq!(
             node.commit_lock_wait_queue.active_key_count(),
@@ -579,7 +568,7 @@ async fn concurrent_queued_if_none_match_and_if_match_writes_enforce_exact_singl
     for node in &cluster.nodes {
         assert_eq!(node.commit_lock_wait_queue.active_key_count(), 0);
     }
-    cluster.audit.wait_for_zero_active_locks().await;
+    cluster.audit.wait_for_released_grants().await;
 }
 
 #[test]
@@ -738,13 +727,7 @@ fn mid_wait_cancellation_wakes_next_writer_cleans_late_grants_and_leaks_zero_ent
             for delay in &cluster.voter_extra_delay_us[1..4] {
                 delay.store(0, Ordering::Release);
             }
-            tokio::time::timeout(Duration::from_secs(3), async {
-                while cluster.audit.total_active_exclusive_locks() > 0 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("all early and late-arriving voter grants must be cleaned up after cancellation");
+            cluster.audit.wait_for_released_grants().await;
 
             assert_eq!(set.commit_lock_wait_queue.active_key_count(), 0);
 
@@ -762,7 +745,7 @@ fn mid_wait_cancellation_wakes_next_writer_cleans_late_grants_and_leaks_zero_ent
             .await
             .expect("fresh PUT after late-grant cleanup must succeed");
             assert_eq!(set.commit_lock_wait_queue.active_key_count(), 0);
-            cluster.audit.wait_for_zero_active_locks().await;
+            cluster.audit.wait_for_released_grants().await;
         });
     });
 
@@ -911,7 +894,7 @@ fn bounded_local_commit_queue_enforces_original_deadline_and_max_waiters_cap() {
                     drop(g2);
 
                     assert_eq!(set.commit_lock_wait_queue.active_key_count(), 0);
-                    cluster.audit.wait_for_zero_active_locks().await;
+                    cluster.audit.wait_for_released_grants().await;
                 });
             },
         );
@@ -1085,7 +1068,7 @@ fn preferred_voter_offline_set_disks_hot_and_cold_control_commits_and_stage_trac
                 })
                 .await
                 .expect("early-ACK rename tails must drain and prune all local commit queue entries");
-                cluster.audit.wait_for_zero_active_locks().await;
+                cluster.audit.wait_for_released_grants().await;
             });
         });
     });

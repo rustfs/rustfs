@@ -1672,6 +1672,7 @@ pub struct DistributedLock {
     namespace: Arc<str>,
     /// Quorum size for exclusive/write operations
     quorum: usize,
+    pub(crate) default_write_lease_ttl: Duration,
     /// Serialize single-key exclusive acquisitions through a deterministic key coordinator
     /// before follower fanout so multi-node hot-key writers queue in FIFO order instead of
     /// split-voting across peers.
@@ -1783,6 +1784,7 @@ impl DistributedLock {
             clients,
             namespace,
             quorum: q,
+            default_write_lease_ttl: crate::fast_lock::DEFAULT_LOCK_TIMEOUT,
             canonical_coordinator: false,
             order_object_writes: false,
             runtime,
@@ -2064,7 +2066,7 @@ impl DistributedLock {
             .runtime
             .new_lock_request(resource.clone(), LockType::Exclusive, owner)
             .with_acquire_timeout(timeout)
-            .with_ttl(crate::fast_lock::DEFAULT_LOCK_TIMEOUT);
+            .with_ttl(self.default_write_lease_ttl);
         if votes.is_empty() {
             return self
                 .acquire_guard_for_domain(&request, true)
