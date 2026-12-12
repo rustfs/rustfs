@@ -192,11 +192,17 @@ where
     Box::pin(async move {
         prepare_table_compaction(backend, table_bucket, namespace, table, entry, current_metadata, config)
             .await
-            .map(|(report, _)| report)
+            .map(|(report, _, _)| report)
     })
 }
 
-type PreparedTableCompaction = (TableCompactionPlanningReport, Option<CompactionDeleteInventory>);
+pub(crate) type CompactionDeleteScope = BTreeMap<usize, BTreeSet<String>>;
+
+type PreparedTableCompaction = (
+    TableCompactionPlanningReport,
+    Option<CompactionDeleteInventory>,
+    Vec<CompactionDeleteScope>,
+);
 
 pub(crate) fn prepare_table_compaction<'a, B>(
     backend: &'a B,
@@ -216,6 +222,7 @@ where
             .and_then(serde_json::Value::as_i64);
         let warehouse_object_prefix = table_warehouse_object_prefix(entry).ok();
         let mut delete_inventory = None;
+        let mut delete_scopes = Vec::new();
         let mut snapshot_reports = Vec::new();
         let mut candidates = Vec::new();
         let mut rewrite_groups = Vec::new();
@@ -249,10 +256,10 @@ where
                                 current_metadata,
                                 &config,
                             )
-                            .await
+                            .await?
                             {
-                                Ok(planning) => planning,
-                                Err(_) => {
+                                Some(planning) => planning,
+                                None => {
                                     snapshot_reports.push(TableCompactionSnapshotReport {
                                         snapshot_id: Some(current_snapshot_id),
                                         manifest_list: Some(manifest_list.to_string()),
@@ -279,7 +286,8 @@ where
                                     reasons: compaction_row_level_planning_reasons(&row_level_planning),
                                 });
                             } else if !candidates.is_empty() && snapshot_reports.is_empty() {
-                                rewrite_groups = compaction_rewrite_groups(&candidates, &config);
+                                (rewrite_groups, delete_scopes) =
+                                    compaction_rewrite_groups(&candidates, &config, delete_inventory.as_ref())?;
                                 let (status, reasons) = if rewrite_groups.is_empty() {
                                     (
                                         TableCompactionPlanningStatus::NoCandidates,
@@ -355,6 +363,7 @@ where
                 snapshot_reports,
             },
             delete_inventory,
+            delete_scopes,
         ))
     })
 }
@@ -366,115 +375,156 @@ fn compaction_data_file_candidates<'a, B>(
     manifest_list: &'a str,
     current_metadata: &'a serde_json::Value,
     config: &'a TableCompactionPlanningConfig,
-) -> BoxFuture<'a, TableCatalogStoreResult<CompactionManifestPlanning>>
+) -> BoxFuture<'a, TableCatalogStoreResult<Option<CompactionManifestPlanning>>>
 where
     B: TableCatalogObjectBackend,
 {
     Box::pin(async move {
-        let table_bucket = &entry.table_bucket;
-        let Some(manifest_list_key) = table_catalog_object_key_from_location(table_bucket, manifest_list) else {
-            return Err(TableCatalogStoreError::Invalid(
-                "compaction manifest list must be inside the table bucket".to_string(),
-            ));
+        let Ok(list_bytes) = read_compaction_manifest_list(backend, entry, warehouse_object_prefix, manifest_list).await else {
+            return Ok(None);
         };
-        if table_maintenance_object_kind_for_entry(entry, warehouse_object_prefix, &manifest_list_key)
-            != Some(TableMetadataMaintenanceObjectKind::ManifestList)
-        {
-            return Err(TableCatalogStoreError::Invalid(
-                "compaction manifest list must be inside the table metadata directory".to_string(),
-            ));
-        }
-        let Some(manifest_list_object) = backend
-            .read_object_limited(table_bucket, &manifest_list_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
-            .await?
-        else {
-            return Err(TableCatalogStoreError::NotFound(format!("compaction manifest list {manifest_list_key}")));
-        };
-        let (list_bytes, manifest_list, has_delete_manifest, standard_layout) = tokio::task::spawn_blocking(move || {
-            let list = manifest_list_object.data;
-            let parsed = decode_manifest_list_avro(&list)?;
-            let has_deletes = parsed.references.iter().any(|descriptor| descriptor.content == Some(1));
-            let valid = has_deletes && validate_v2_layout(&list, None).is_ok();
-            Ok::<_, TableCatalogStoreError>((list, parsed, has_deletes, valid))
+        let (list_bytes, manifest_list, has_deletes) = tokio::task::spawn_blocking(move || {
+            let (parsed, has_deletes) = decode_compaction_manifest_list(&list_bytes)?;
+            Ok::<_, TableCatalogStoreError>((list_bytes, parsed, has_deletes))
         })
         .await
         .map_err(|e| TableCatalogStoreError::Internal(format!("compaction manifest-list parser: {e}")))??;
-        if standard_layout
-            && let Ok(inventory) = compaction_delete_inventory(backend, entry, current_metadata, list_bytes, &manifest_list).await
-        {
-            return plan_delete_inventory(entry, warehouse_object_prefix, inventory, config);
+        if has_deletes {
+            let inventory = compaction_delete_inventory(backend, entry, current_metadata, list_bytes, &manifest_list).await?;
+            return plan_delete_inventory(entry, warehouse_object_prefix, inventory, config).map(Some);
         }
-        let mut planning = CompactionManifestPlanning::default();
-        for manifest in manifest_list.references {
-            let manifest_location = manifest.manifest_path;
-            let Some(manifest_key) = table_catalog_object_key_from_location(table_bucket, &manifest_location) else {
-                return Err(TableCatalogStoreError::Invalid(
-                    "compaction manifest must be inside the table bucket".to_string(),
-                ));
-            };
-            if table_maintenance_object_kind_for_entry(entry, warehouse_object_prefix, &manifest_key)
-                != Some(TableMetadataMaintenanceObjectKind::ManifestFile)
-            {
-                return Err(TableCatalogStoreError::Invalid(
-                    "compaction manifest must be inside the table metadata directory".to_string(),
-                ));
-            }
-            let Some(manifest_object) = backend
-                .read_object_limited(table_bucket, &manifest_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
-                .await?
-            else {
-                return Err(TableCatalogStoreError::NotFound(format!("compaction manifest {manifest_key}")));
-            };
-            for reference in decode_manifest_avro_async(manifest_object.data).await?.references {
-                if has_delete_manifest && reference.entry_status == Some(2) {
-                    continue;
-                }
-                if reference.object_kind != TableMetadataMaintenanceObjectKind::DataFile {
-                    record_compaction_row_level_delete_file(
-                        backend,
-                        entry,
-                        warehouse_object_prefix,
-                        &mut planning.row_level_planning,
-                        &reference,
-                    )
-                    .await?;
-                    continue;
-                }
-                validate_compaction_manifest_entry_status(reference.entry_status)?;
-                let Some(data_key) = table_catalog_object_key_from_location(table_bucket, &reference.location) else {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "compaction data file must be inside the table bucket".to_string(),
-                    ));
-                };
-                if table_maintenance_object_kind_for_entry(entry, warehouse_object_prefix, &data_key)
-                    != Some(TableMetadataMaintenanceObjectKind::DataFile)
-                {
-                    return Err(TableCatalogStoreError::Invalid(
-                        "compaction data file must be inside the table data directory".to_string(),
-                    ));
-                }
-                let Some(data_metadata) = backend.object_metadata(table_bucket, &data_key).await? else {
-                    return Err(TableCatalogStoreError::NotFound(format!("compaction data file {data_key}")));
-                };
-                let size_bytes = data_metadata.size;
-                if size_bytes <= config.small_file_threshold_bytes {
-                    planning.candidates.push(TableCompactionDataFileCandidate {
-                        rewrite_prefix: compaction_data_file_rewrite_prefix_for_entry(entry, warehouse_object_prefix, &data_key)
-                            .unwrap_or_else(|| data_key.clone()),
-                        location: data_key,
-                        size_bytes,
-                        sort_order_id: reference.sort_order_id,
-                    });
-                }
-            }
-        }
-        if has_delete_manifest && planning.row_level_planning.delete_file_count == 0 {
+        Ok(
+            ordinary_compaction_candidates(backend, entry, warehouse_object_prefix, manifest_list, config)
+                .await
+                .ok(),
+        )
+    })
+}
+
+fn decode_compaction_manifest_list(bytes: &[u8]) -> TableCatalogStoreResult<(DecodedManifestList, bool)> {
+    let parsed = decode_manifest_list_avro(bytes)?;
+    let has_deletes = parsed.references.iter().any(|descriptor| descriptor.content == Some(1));
+    if parsed
+        .references
+        .iter()
+        .any(|descriptor| descriptor.format_version == 2 && !matches!(descriptor.content, Some(0 | 1)))
+    {
+        return Err(TableCatalogStoreError::Invalid("invalid v2 manifest list content".into()));
+    }
+    // A renamed or mistyped content field cannot classify a standard
+    // manifest list as an ordinary data-only list.
+    if has_deletes || has_v2_manifest_list_markers(bytes)? {
+        validate_v2_layout(bytes, None)?;
+    }
+    Ok((parsed, has_deletes))
+}
+
+fn has_v2_manifest_list_markers(bytes: &[u8]) -> TableCatalogStoreResult<bool> {
+    let reader = apache_avro::Reader::new(bytes)
+        .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid compaction manifest list header: {err}")))?;
+    let header_v2 = reader.user_metadata().get("format-version").map(Vec::as_slice) == Some(b"2");
+    let field_ids_v2 = matches!(reader.writer_schema(), apache_avro::Schema::Record(record) if record.fields.iter().any(|field|
+        matches!(field.custom_attributes.get("field-id").and_then(serde_json::Value::as_i64), Some(515..=517))
+    ));
+    Ok(header_v2 || field_ids_v2)
+}
+
+async fn read_compaction_manifest_list<B: TableCatalogObjectBackend>(
+    backend: &B,
+    entry: &TableEntry,
+    warehouse_object_prefix: Option<&str>,
+    manifest_list: &str,
+) -> TableCatalogStoreResult<Vec<u8>> {
+    let table_bucket = &entry.table_bucket;
+    let Some(manifest_list_key) = table_catalog_object_key_from_location(table_bucket, manifest_list) else {
+        return Err(TableCatalogStoreError::Invalid(
+            "compaction manifest list must be inside the table bucket".to_string(),
+        ));
+    };
+    if table_maintenance_object_kind_for_entry(entry, warehouse_object_prefix, &manifest_list_key)
+        != Some(TableMetadataMaintenanceObjectKind::ManifestList)
+    {
+        return Err(TableCatalogStoreError::Invalid(
+            "compaction manifest list must be inside the table metadata directory".to_string(),
+        ));
+    }
+    backend
+        .read_object_limited(table_bucket, &manifest_list_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
+        .await?
+        .map(|object| object.data)
+        .ok_or_else(|| TableCatalogStoreError::NotFound(format!("compaction manifest list {manifest_list_key}")))
+}
+
+async fn ordinary_compaction_candidates<B: TableCatalogObjectBackend>(
+    backend: &B,
+    entry: &TableEntry,
+    warehouse_object_prefix: Option<&str>,
+    manifest_list: DecodedManifestList,
+    config: &TableCompactionPlanningConfig,
+) -> TableCatalogStoreResult<CompactionManifestPlanning> {
+    let table_bucket = &entry.table_bucket;
+    let mut planning = CompactionManifestPlanning::default();
+    for manifest in manifest_list.references {
+        let manifest_location = manifest.manifest_path;
+        let Some(manifest_key) = table_catalog_object_key_from_location(table_bucket, &manifest_location) else {
             return Err(TableCatalogStoreError::Invalid(
-                "unable to validate the snapshot's delete manifests for compaction".to_owned(),
+                "compaction manifest must be inside the table bucket".to_string(),
+            ));
+        };
+        if table_maintenance_object_kind_for_entry(entry, warehouse_object_prefix, &manifest_key)
+            != Some(TableMetadataMaintenanceObjectKind::ManifestFile)
+        {
+            return Err(TableCatalogStoreError::Invalid(
+                "compaction manifest must be inside the table metadata directory".to_string(),
             ));
         }
-        Ok(planning)
-    })
+        let Some(manifest_object) = backend
+            .read_object_limited(table_bucket, &manifest_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
+            .await?
+        else {
+            return Err(TableCatalogStoreError::NotFound(format!("compaction manifest {manifest_key}")));
+        };
+        for reference in decode_manifest_avro_async(manifest_object.data).await?.references {
+            if reference.object_kind != TableMetadataMaintenanceObjectKind::DataFile {
+                record_compaction_row_level_delete_file(
+                    backend,
+                    entry,
+                    warehouse_object_prefix,
+                    &mut planning.row_level_planning,
+                    &reference,
+                )
+                .await?;
+                continue;
+            }
+            validate_compaction_manifest_entry_status(reference.entry_status)?;
+            let Some(data_key) = table_catalog_object_key_from_location(table_bucket, &reference.location) else {
+                return Err(TableCatalogStoreError::Invalid(
+                    "compaction data file must be inside the table bucket".to_string(),
+                ));
+            };
+            if table_maintenance_object_kind_for_entry(entry, warehouse_object_prefix, &data_key)
+                != Some(TableMetadataMaintenanceObjectKind::DataFile)
+            {
+                return Err(TableCatalogStoreError::Invalid(
+                    "compaction data file must be inside the table data directory".to_string(),
+                ));
+            }
+            let Some(data_metadata) = backend.object_metadata(table_bucket, &data_key).await? else {
+                return Err(TableCatalogStoreError::NotFound(format!("compaction data file {data_key}")));
+            };
+            let size_bytes = data_metadata.size;
+            if size_bytes <= config.small_file_threshold_bytes {
+                planning.candidates.push(TableCompactionDataFileCandidate {
+                    rewrite_prefix: compaction_data_file_rewrite_prefix_for_entry(entry, warehouse_object_prefix, &data_key)
+                        .unwrap_or_else(|| data_key.clone()),
+                    location: data_key,
+                    size_bytes,
+                    sort_order_id: reference.sort_order_id,
+                });
+            }
+        }
+    }
+    Ok(planning)
 }
 
 fn plan_delete_inventory(
@@ -774,11 +824,57 @@ where
     })
 }
 
+#[derive(Default)]
+struct PendingRewriteGroup<'a> {
+    locations: Vec<&'a str>,
+    bytes: u64,
+    delete_paths: BTreeMap<usize, Vec<&'a str>>,
+}
+
+impl PendingRewriteGroup<'_> {
+    fn finish(
+        self,
+        groups: &mut Vec<TableCompactionRewriteGroup>,
+        scopes: &mut Vec<CompactionDeleteScope>,
+        sort_order_id: Option<i32>,
+        min_input_files: usize,
+        remaining_uri_bytes: &mut usize,
+    ) -> TableCatalogStoreResult<()> {
+        if self.locations.len() < min_input_files {
+            return Ok(());
+        }
+        let mut scope = BTreeMap::new();
+        for (index, paths) in self.delete_paths {
+            let mut owned = BTreeSet::new();
+            for path in paths {
+                *remaining_uri_bytes = remaining_uri_bytes.checked_sub(path.len()).ok_or_else(|| {
+                    TableCatalogStoreError::Invalid("compaction delete scope exceeds the file URI byte limit".into())
+                })?;
+                owned.insert(path.to_owned());
+            }
+            scope.insert(index, owned);
+        }
+        scopes.push(scope);
+        groups.push(TableCompactionRewriteGroup {
+            group_id: format!("{:04}", groups.len() + 1),
+            sort_order_id,
+            input_file_count: self.locations.len(),
+            input_file_locations: self.locations.into_iter().map(str::to_owned).collect(),
+            input_bytes: self.bytes,
+            output_file_location: None,
+            output_bytes: None,
+        });
+        Ok(())
+    }
+}
+
 fn compaction_rewrite_groups(
     candidates: &[TableCompactionDataFileCandidate],
     config: &TableCompactionPlanningConfig,
-) -> Vec<TableCompactionRewriteGroup> {
+    inventory: Option<&CompactionDeleteInventory>,
+) -> TableCatalogStoreResult<(Vec<TableCompactionRewriteGroup>, Vec<CompactionDeleteScope>)> {
     let mut groups = Vec::new();
+    let mut scopes = Vec::new();
     let mut candidates_by_prefix = BTreeMap::<(&str, Option<i32>), Vec<&TableCompactionDataFileCandidate>>::new();
     for candidate in candidates {
         candidates_by_prefix
@@ -786,31 +882,66 @@ fn compaction_rewrite_groups(
             .or_default()
             .push(candidate);
     }
-
+    let data_by_key: BTreeMap<_, _> = inventory
+        .into_iter()
+        .flat_map(|i| &i.data_files)
+        .map(|data| (data.object_key.as_str(), data))
+        .collect();
+    let deletes = inventory.map_or(&[][..], |i| i.delete_files.as_slice());
+    let mut remaining_checks = 65_536_usize;
+    let mut remaining_uri_bytes = 8 * 1024 * 1024_usize;
+    let limit = compaction_rewrite_group_byte_limit(config);
     for ((_, sort_order_id), prefix_candidates) in candidates_by_prefix {
-        push_compaction_rewrite_groups_for_prefix(&mut groups, prefix_candidates.as_slice(), sort_order_id, config);
-    }
-    groups
-}
-
-fn push_compaction_rewrite_groups_for_prefix(
-    groups: &mut Vec<TableCompactionRewriteGroup>,
-    candidates: &[&TableCompactionDataFileCandidate],
-    sort_order_id: Option<i32>,
-    config: &TableCompactionPlanningConfig,
-) {
-    let mut current_locations = Vec::new();
-    let mut current_bytes = 0_u64;
-    let group_limit = compaction_rewrite_group_byte_limit(config);
-    for candidate in candidates {
-        let next_bytes = current_bytes.saturating_add(candidate.size_bytes);
-        if !current_locations.is_empty() && next_bytes > group_limit {
-            push_compaction_rewrite_group(groups, &mut current_locations, &mut current_bytes, sort_order_id, config);
+        if prefix_candidates.len() < config.min_input_files {
+            continue;
         }
-        current_locations.push(candidate.location.clone());
-        current_bytes = current_bytes.saturating_add(candidate.size_bytes);
+        let mut pending = PendingRewriteGroup::default();
+        for candidate in prefix_candidates {
+            if candidate.size_bytes > limit {
+                continue;
+            }
+            let mut applicable = Vec::new();
+            let mut standalone = candidate.size_bytes;
+            let mut extra = candidate.size_bytes;
+            if !deletes.is_empty() {
+                remaining_checks = remaining_checks.checked_sub(deletes.len()).ok_or_else(|| {
+                    TableCatalogStoreError::Invalid("compaction delete scope exceeds the comparison limit".into())
+                })?;
+                let data = data_by_key
+                    .get(candidate.location.as_str())
+                    .ok_or_else(|| TableCatalogStoreError::Invalid("compaction input is absent from the base snapshot".into()))?;
+                for (index, delete) in deletes.iter().enumerate() {
+                    if delete.applies_to(data) {
+                        applicable.push((index, data.file_path.as_str()));
+                        standalone = standalone.saturating_add(delete.file_size_bytes);
+                        if !pending.delete_paths.contains_key(&index) {
+                            extra = extra.saturating_add(delete.file_size_bytes);
+                        }
+                    }
+                }
+            }
+            if standalone > limit {
+                continue;
+            }
+            if pending.bytes.saturating_add(extra) > limit {
+                std::mem::take(&mut pending).finish(
+                    &mut groups,
+                    &mut scopes,
+                    sort_order_id,
+                    config.min_input_files,
+                    &mut remaining_uri_bytes,
+                )?;
+                extra = standalone;
+            }
+            pending.bytes += extra;
+            pending.locations.push(&candidate.location);
+            for (index, path) in applicable {
+                pending.delete_paths.entry(index).or_default().push(path);
+            }
+        }
+        pending.finish(&mut groups, &mut scopes, sort_order_id, config.min_input_files, &mut remaining_uri_bytes)?;
     }
-    push_compaction_rewrite_group(groups, &mut current_locations, &mut current_bytes, sort_order_id, config);
+    Ok((groups, scopes))
 }
 
 /// The commit path holds one rewrite group's stored inputs in memory, so a
@@ -872,30 +1003,6 @@ fn compaction_data_file_output_prefix(output_data_prefix: &str, relative_path: &
         .rsplit_once('/')
         .map(|(partition_path, _)| format!("{output_data_prefix}/{partition_path}"))
         .unwrap_or_else(|| output_data_prefix.to_string())
-}
-
-fn push_compaction_rewrite_group(
-    groups: &mut Vec<TableCompactionRewriteGroup>,
-    current_locations: &mut Vec<String>,
-    current_bytes: &mut u64,
-    sort_order_id: Option<i32>,
-    config: &TableCompactionPlanningConfig,
-) {
-    if current_locations.len() >= config.min_input_files {
-        let input_file_count = current_locations.len();
-        groups.push(TableCompactionRewriteGroup {
-            group_id: format!("{:04}", groups.len() + 1),
-            sort_order_id,
-            input_file_locations: std::mem::take(current_locations),
-            input_file_count,
-            input_bytes: *current_bytes,
-            output_file_location: None,
-            output_bytes: None,
-        });
-    } else {
-        current_locations.clear();
-    }
-    *current_bytes = 0;
 }
 
 pub fn compaction_rewrite_group_partition(
@@ -1580,7 +1687,7 @@ mod tests {
         // pack 16 files (1 GiB) into the first group, twice the stored ceiling.
         let candidates = (0..20).map(|index| candidate(index, 64 * 1024 * 1024)).collect::<Vec<_>>();
 
-        let groups = compaction_rewrite_groups(&candidates, &config);
+        let (groups, _) = compaction_rewrite_groups(&candidates, &config, None).expect("ordinary data file groups");
 
         let ceiling = u64::try_from(TABLE_COMPACTION_MAX_STORED_BYTES).expect("ceiling fits in u64");
         assert!(groups.len() > 1, "candidates above the ceiling must split into several groups");
@@ -1608,7 +1715,7 @@ mod tests {
         };
         let candidates = (0..5).map(|index| candidate(index, 48 * 1024)).collect::<Vec<_>>();
 
-        let groups = compaction_rewrite_groups(&candidates, &config);
+        let (groups, _) = compaction_rewrite_groups(&candidates, &config, None).expect("ordinary data file groups");
 
         assert_eq!(
             groups.iter().map(|group| group.input_file_count).collect::<Vec<_>>(),

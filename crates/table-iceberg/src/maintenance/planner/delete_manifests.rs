@@ -69,6 +69,45 @@ pub(super) fn partition_matches(left: &[(String, Value)], right: &[(String, Valu
         })
 }
 
+fn partition_spec_fields(metadata: &serde_json::Value, spec_id: i32) -> TableCatalogStoreResult<&[serde_json::Value]> {
+    metadata["partition-specs"]
+        .as_array()
+        .and_then(|specs| specs.iter().find(|spec| spec["spec-id"].as_i64() == Some(i64::from(spec_id))))
+        .and_then(|spec| spec["fields"].as_array())
+        .map(Vec::as_slice)
+        .ok_or_else(|| invalid("unknown manifest partition spec"))
+}
+
+/// Imported data files may omit an identity source column. Its value comes
+/// from the file's partition spec, which can differ from the table default.
+pub(crate) fn identity_partition_values(
+    metadata: &serde_json::Value,
+    spec_id: i32,
+    partition: &[(String, Value)],
+) -> TableCatalogStoreResult<BTreeMap<i32, Value>> {
+    let fields = partition_spec_fields(metadata, spec_id)?;
+    if fields.len() != partition.len() {
+        return Err(invalid("inconsistent compaction partition tuple"));
+    }
+    let mut values = BTreeMap::new();
+    for (field, (name, value)) in fields.iter().zip(partition) {
+        if field["name"].as_str() != Some(name.as_str()) {
+            return Err(invalid("partition tuple does not match the data file's partition spec"));
+        }
+        if field["transform"].as_str() == Some("identity") {
+            let id = field["source-id"]
+                .as_i64()
+                .and_then(|id| i32::try_from(id).ok())
+                .filter(|id| *id > 0)
+                .ok_or_else(|| invalid("invalid identity partition source ID"))?;
+            if values.insert(id, value.clone()).is_some() {
+                return Err(invalid("duplicate identity partition source ID"));
+            }
+        }
+    }
+    Ok(values)
+}
+
 pub(crate) struct CompactionManifestSnapshot {
     pub(crate) snapshot_id: i64,
     pub(crate) sequence_number: i64,
@@ -392,9 +431,6 @@ pub(super) async fn compaction_delete_inventory<B: TableCatalogObjectBackend>(
         .as_array()
         .and_then(|schemas| schemas.iter().find(|s| s["schema-id"].as_i64() == Some(current_schema_id)))
         .ok_or_else(|| invalid("missing current Iceberg schema"))?;
-    let specs = metadata["partition-specs"]
-        .as_array()
-        .ok_or_else(|| invalid("missing Iceberg partition specs"))?;
     let warehouse = table_warehouse_object_prefix(entry)?;
     if decoded.references.len() > TABLE_COMMIT_MAX_MANIFESTS {
         return Err(invalid("compaction manifest count exceeds the server limit"));
@@ -424,11 +460,7 @@ pub(super) async fn compaction_delete_inventory<B: TableCatalogObjectBackend>(
         {
             return Err(invalid("invalid or duplicate v2 manifest list entry"));
         }
-        let spec = specs
-            .iter()
-            .find(|s| s["spec-id"].as_i64() == Some(i64::from(spec_id)))
-            .and_then(|s| s["fields"].as_array())
-            .ok_or_else(|| invalid("unknown manifest partition spec"))?;
+        let spec = partition_spec_fields(metadata, spec_id)?;
         let bytes = read_manifest_object(
             backend,
             entry,
@@ -444,7 +476,7 @@ pub(super) async fn compaction_delete_inventory<B: TableCatalogObjectBackend>(
         remaining_stored = remaining_stored
             .checked_sub(bytes.len())
             .ok_or_else(|| invalid("compaction metadata exceeds the input limit"))?;
-        let avro_partition = spec.clone();
+        let avro_partition = spec.to_vec();
         let (bytes, parsed) = tokio::task::spawn_blocking(move || {
             let parsed = decode_manifest_avro(&bytes)?;
             validate_v2_layout(&bytes, Some((&avro_partition, content)))?;

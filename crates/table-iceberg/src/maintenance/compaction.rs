@@ -14,7 +14,7 @@
 
 mod deletes;
 
-use self::deletes::{CompactionDeleteInput, DeleteIndex, InputSchema, compaction_data_schema, output_schema_for_data};
+use self::deletes::{CompactionDeleteInput, DeleteIndex, InputSchema, TableProjection, compaction_data_schema, project_batch};
 use crate::*;
 use datafusion::arrow::array::{
     Array, BinaryArray, BinaryViewArray, FixedSizeListArray, LargeBinaryArray, LargeListArray, LargeListViewArray,
@@ -292,7 +292,7 @@ fn compact_parquet_with_budgets(
     compact_parquet(
         input_files.into_iter().map(CompactionDataInput::from).collect(),
         Vec::new(),
-        &serde_json::Value::Null,
+        None,
         limit,
         write_limit,
         group_limit,
@@ -342,7 +342,7 @@ impl InputBudget {
         let builder = ParquetRecordBatchReaderBuilder::try_new(data.clone())
             .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to read compaction parquet {location}: {err}")))?;
         let metadata = builder.metadata().file_metadata();
-        identity.validate(builder.schema(), metadata.schema_descr(), location)?;
+        let schema = identity.validate(builder.schema(), metadata.schema_descr(), location)?;
         for group in builder.metadata().row_groups() {
             let mut columns = 0;
             for column in group.columns() {
@@ -355,7 +355,7 @@ impl InputBudget {
             add_budget(&mut self.declared, group_bytes.max(columns), self.limit)?;
         }
         let rows = u64::try_from(metadata.num_rows()).map_err(|_| budget_error())?;
-        Ok((builder.schema().clone(), metadata.schema_descr().num_columns(), rows))
+        Ok((schema, metadata.schema_descr().num_columns(), rows))
     }
     fn charge(&mut self, bytes: usize) -> TableCatalogStoreResult<()> {
         add_budget(&mut self.decoded, bytes, self.limit)
@@ -376,7 +376,7 @@ fn parquet_reader(
 fn compact_parquet(
     input_files: Vec<CompactionDataInput>,
     delete_files: Vec<CompactionDeleteInput>,
-    table_schema: &serde_json::Value,
+    table_projection: Option<&TableProjection>,
     limit: usize,
     write_limit: usize,
     group_limit: usize,
@@ -392,11 +392,12 @@ fn compact_parquet(
     let mut files = Vec::new();
     let mut leaf_columns = 0;
     let mut row_counts = BTreeMap::new();
-    let data_schema = if table_schema.is_null() && delete_files.is_empty() {
-        None
-    } else {
-        Some(compaction_data_schema(table_schema)?)
-    };
+    let data_schema = table_projection.map(compaction_data_schema).transpose()?;
+    if data_schema.is_none() && !delete_files.is_empty() {
+        return Err(TableCatalogStoreError::Invalid(
+            "missing Iceberg schema for delete-aware compaction".to_owned(),
+        ));
+    }
     for CompactionDataInput {
         location,
         data,
@@ -407,8 +408,19 @@ fn compact_parquet(
         let (file_schema, columns, rows) =
             budget.inspect(&location, &data, data_schema.as_ref().map_or(InputSchema::Ordinary, InputSchema::Data))?;
         leaf_columns = leaf_columns.max(columns);
-        let (output_schema, input_schema) = match &data_schema {
-            Some(fields) => (output_schema_for_data(&file_schema, fields)?, Some(view_schema(&file_schema)?)),
+        let (output_schema, projection) = match &data_schema {
+            Some(data_schema) => {
+                budget.charge(
+                    data_schema
+                        .output
+                        .fields()
+                        .len()
+                        .saturating_mul(size_of::<deletes::ProjectedColumn<'_>>()),
+                )?;
+                let columns = data_schema.columns_for(&file_schema)?;
+                leaf_columns = leaf_columns.max(columns.len());
+                (data_schema.output.clone(), Some((view_schema(&file_schema)?, columns)))
+            }
             None => (file_schema, None),
         };
         match &schema {
@@ -427,7 +439,7 @@ fn compact_parquet(
             budget.charge(128_usize.saturating_add(location.len()))?;
             row_counts.insert(location.clone(), rows);
         }
-        files.push((location, data, input_schema));
+        files.push((location, data, projection));
     }
     let schema = schema
         .ok_or_else(|| TableCatalogStoreError::Invalid("compaction requires at least one parquet input file".to_owned()))?;
@@ -460,20 +472,17 @@ fn compact_parquet(
     )
     .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to build compaction writer: {err}")))?;
     let mut record_count = 0_u64;
-    for (location, data, input_schema) in files {
-        let reader = parquet_reader(data, input_schema.unwrap_or_else(|| read_schema.clone()), &location)?;
+    for (location, data, projection) in files {
+        let input_schema = projection.as_ref().map_or(&read_schema, |(schema, _)| schema);
+        let reader = parquet_reader(data, input_schema.clone(), &location)?;
         let file_deletes = deletes.for_file(&location);
         let mut row_position = 0_u64;
         for batch in reader {
             let batch = batch
                 .map_err(|err| TableCatalogStoreError::Invalid(format!("failed to decode compaction batch {location}: {err}")))?;
             budget.charge(batch.get_array_memory_size())?;
-            // Parquet files can use REQUIRED for an optional table column. Decode
-            // each physical schema, then bind its arrays to the common output schema.
-            let batch = if data_schema.is_some() {
-                datafusion::arrow::record_batch::RecordBatch::try_new(read_schema.clone(), batch.columns().to_vec()).map_err(
-                    |err| TableCatalogStoreError::Invalid(format!("failed to bind compaction batch {location}: {err}")),
-                )?
+            let batch = if let Some((_, columns)) = &projection {
+                project_batch(&batch, read_schema.clone(), columns, &mut budget)?
             } else {
                 batch
             };
@@ -545,7 +554,7 @@ pub fn run_compaction_worker(
     run_compaction_worker_with_deletes(
         input_files.into_iter().map(CompactionDataInput::from).collect(),
         Vec::new(),
-        serde_json::Value::Null,
+        None,
         admission,
     )
 }
@@ -553,7 +562,7 @@ pub fn run_compaction_worker(
 fn run_compaction_worker_with_deletes(
     input_files: Vec<CompactionDataInput>,
     delete_files: Vec<CompactionDeleteInput>,
-    table_schema: serde_json::Value,
+    table_projection: Option<TableProjection>,
     admission: Arc<OwnedSemaphorePermit>,
 ) -> BoxFuture<'static, TableCatalogStoreResult<CompactedParquetFile>> {
     Box::pin(async move {
@@ -572,7 +581,7 @@ fn run_compaction_worker_with_deletes(
             compact_parquet(
                 input_files,
                 delete_files,
-                &table_schema,
+                table_projection.as_ref(),
                 TABLE_COMPACTION_MAX_DECODED_BYTES,
                 COMPACTION_WRITE_BYTES,
                 COMPACTION_MAX_ROW_GROUPS,
@@ -658,59 +667,19 @@ struct PlannedDelete<'a> {
     applies_to: BTreeSet<String>,
 }
 
-fn plan_group_deletes<'a>(
-    inventory: &'a CompactionDeleteInventory,
-    groups: &[TableCompactionRewriteGroup],
-    data_files: &BTreeMap<&str, &CompactedDataFile>,
-    max_bytes: u64,
-) -> TableCatalogStoreResult<Vec<Vec<PlannedDelete<'a>>>> {
-    // Bound both planning comparisons and the copies of full URIs handed to workers.
-    const MAX_SCOPE_CHECKS: usize = 65_536;
-    const MAX_URI_BYTES: usize = 8 * 1024 * 1024;
-    let mut checks = 0;
-    let mut uri_bytes = 0;
-    let mut planned_groups = Vec::with_capacity(groups.len());
-    let ceiling = max_bytes.min(u64::try_from(TABLE_COMPACTION_MAX_STORED_BYTES).unwrap_or(u64::MAX));
-    for group in groups {
-        if group.sort_order_id.is_some_and(|id| id != 0) {
-            return Err(TableCatalogStoreError::Invalid(
-                "delete-file compaction requires unsorted inputs".to_owned(),
-            ));
-        }
-        let pairs = group
-            .input_file_locations
-            .len()
-            .checked_mul(inventory.delete_files.len())
-            .ok_or_else(budget_error)?;
-        add_budget(&mut checks, pairs, MAX_SCOPE_CHECKS)?;
-        let mut bytes = group.input_bytes;
-        let mut deletes = Vec::new();
-        for file in &inventory.delete_files {
-            let mut applies_to = BTreeSet::new();
-            for key in &group.input_file_locations {
-                let data = data_files.get(key.as_str()).ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("compaction input is absent from the base snapshot".to_owned())
-                })?;
-                if file.applies_to(data) {
-                    add_budget(&mut uri_bytes, data.file_path.len(), MAX_URI_BYTES)?;
-                    applies_to.insert(data.file_path.clone());
-                }
-            }
-            if !applies_to.is_empty() {
-                bytes = bytes
-                    .checked_add(file.file_size_bytes)
-                    .filter(|total| *total <= ceiling)
-                    .ok_or_else(|| {
-                        TableCatalogStoreError::Invalid(
-                            "compaction data and delete files exceed the rewrite group byte limit".to_owned(),
-                        )
-                    })?;
-                deletes.push(PlannedDelete { file, applies_to });
-            }
-        }
-        planned_groups.push(deletes);
-    }
-    Ok(planned_groups)
+fn plan_group_deletes(inventory: &CompactionDeleteInventory, scopes: Vec<CompactionDeleteScope>) -> Vec<Vec<PlannedDelete<'_>>> {
+    scopes
+        .into_iter()
+        .map(|scope| {
+            scope
+                .into_iter()
+                .map(|(index, applies_to)| PlannedDelete {
+                    file: &inventory.delete_files[index],
+                    applies_to,
+                })
+                .collect()
+        })
+        .collect()
 }
 
 async fn read_compaction_input<B: TableCatalogObjectBackend>(
@@ -809,7 +778,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                     entry.metadata_location
                 )));
             };
-            let (mut report, delete_inventory) =
+            let (mut report, delete_inventory, delete_scopes) =
                 prepare_table_compaction(object_backend, table_bucket, &namespace, &table, &entry, &current_metadata, config)
                     .await?;
             if report.status != TableCompactionPlanningStatus::RewriteCandidates {
@@ -863,13 +832,7 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                 return Err(compaction_stored_input_ceiling_error(&oversized.group_id));
             }
             let (delete_schema, delete_groups) = if let Some(inventory) = &delete_inventory {
-                let groups = plan_group_deletes(
-                    inventory,
-                    &report.rewrite_groups,
-                    &current_data_files_by_key,
-                    report.config.max_rewrite_bytes_per_job,
-                )?;
-                (Some(&inventory.schema), groups)
+                (Some(&inventory.schema), plan_group_deletes(inventory, delete_scopes))
             } else {
                 (None, vec![Vec::new(); report.rewrite_groups.len()])
             };
@@ -926,10 +889,13 @@ impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCata
                                 .then(|| file.equality_ids.clone()),
                         });
                     }
-                    run_compaction_worker_with_deletes(input_files, inputs, schema.clone(), Arc::clone(&admission)).await?
+                    let projection = TableProjection {
+                        table: schema.clone(),
+                        identities: identity_partition_values(&current_metadata, partition_spec_id, &partition)?,
+                    };
+                    run_compaction_worker_with_deletes(input_files, inputs, Some(projection), Arc::clone(&admission)).await?
                 } else {
-                    run_compaction_worker_with_deletes(input_files, Vec::new(), serde_json::Value::Null, Arc::clone(&admission))
-                        .await?
+                    run_compaction_worker_with_deletes(input_files, Vec::new(), None, Arc::clone(&admission)).await?
                 };
                 let output_bytes = u64::try_from(compacted_file.data.len()).unwrap_or(u64::MAX);
                 // Keep output memory and admission with the actual write owner

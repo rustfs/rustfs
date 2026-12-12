@@ -61,6 +61,27 @@ fn v2_deletes_respect_sequences_partition_and_global_scope() {
 }
 
 #[test]
+fn identity_values_use_the_data_files_spec_and_source_field_ids() {
+    let metadata = serde_json::json!({
+        "default-spec-id": 1,
+        "partition-specs": [
+            {"spec-id": 0, "fields": [
+                {"field-id": 1001, "source-id": 2, "name": "market", "transform": "identity"},
+                {"field-id": 1002, "source-id": 3, "name": "shard", "transform": "bucket[8]"}
+            ]},
+            {"spec-id": 1, "fields": []}
+        ]
+    });
+    let region = Value::String("us".into());
+    for value in [region, Value::Null] {
+        let tuple = [("market".into(), value.clone()), ("shard".into(), Value::Int(3))];
+        let projected = identity_partition_values(&metadata, 0, &tuple).expect("original file spec");
+        assert_eq!(projected, BTreeMap::from([(2, value)]));
+        assert!(identity_partition_values(&metadata, 1, &tuple).is_err());
+    }
+}
+
+#[test]
 fn floating_partition_values_use_iceberg_bit_order() {
     let p = |v| vec![("x".into(), Value::Float(v))];
     assert!(partition_matches(&p(f32::NAN), &p(f32::from_bits(0x7f80_0001))));
@@ -289,4 +310,85 @@ fn historical_partition_source_types_bind_to_the_declared_transform() {
     assert!(partition_matches(&[("day".into(), Value::Date(2))], &[("day".into(), Value::Int(2))]));
     field["transform"] = serde_json::json!("undocumented");
     assert!(validate_partition_type(&field, &schema, &Schema::Date).is_err());
+}
+
+#[test]
+fn compaction_groups_charge_each_applicable_delete_once_and_skip_oversized_inputs() {
+    let data_files = (0..5)
+        .map(|index| CompactedDataFile {
+            object_key: format!("data/{index}"),
+            file_path: format!("s3://bucket/data/{index}"),
+            file_size_bytes: 20,
+            ..data(2, 15, 2)
+        })
+        .collect::<Vec<_>>();
+    let candidates = data_files
+        .iter()
+        .map(|file| TableCompactionDataFileCandidate {
+            location: file.object_key.clone(),
+            rewrite_prefix: "data".into(),
+            sort_order_id: None,
+            size_bytes: file.file_size_bytes,
+        })
+        .collect::<Vec<_>>();
+    let delete = |target, size| CompactionDeleteFile {
+        object_key: format!("data/delete-{size}"),
+        file_path: format!("s3://bucket/data/delete-{size}"),
+        content: ManifestDataFileContent::PositionDelete,
+        equality_ids: vec![],
+        file_size_bytes: size,
+        record_count: 1,
+        sequence_number: 3,
+        file_sequence_number: 3,
+        partition_spec_id: 2,
+        partition: vec![("day".into(), Value::Int(15))],
+        global_equality: false,
+        referenced_data_file: target,
+    };
+    let inventory = CompactionDeleteInventory {
+        delete_files: vec![delete(None, 60), delete(Some(data_files[1].file_path.clone()), 45)],
+        data_files,
+        data_manifests: BTreeMap::new(),
+        manifest_list: vec![],
+        schema: serde_json::Value::Null,
+        snapshot_sequence: 3,
+        parent_id: 1,
+    };
+    let mut config = TableCompactionPlanningConfig {
+        target_file_size_bytes: 40,
+        small_file_threshold_bytes: 20,
+        min_input_files: 2,
+        max_rewrite_bytes_per_job: 100,
+    };
+    let (groups, scopes) = compaction_rewrite_groups(&candidates, &config, Some(&inventory)).expect("feasible groups");
+    assert_eq!(groups.len(), 2);
+    assert_eq!(scopes.len(), groups.len());
+    for ((group, scope), indexes) in groups.iter().zip(scopes).zip([[0, 2], [3, 4]]) {
+        assert_eq!(group.input_bytes, 100);
+        assert_eq!(group.input_file_locations, indexes.map(|index| format!("data/{index}")));
+        assert_eq!(
+            scope,
+            BTreeMap::from([(0, indexes.map(|index| format!("s3://bucket/data/{index}")).into())])
+        );
+    }
+
+    config.max_rewrite_bytes_per_job = 99;
+    let (groups, scopes) = compaction_rewrite_groups(&candidates, &config, Some(&inventory)).expect("no feasible pair");
+    assert!(groups.is_empty() && scopes.is_empty());
+}
+
+#[test]
+fn compaction_rejects_a_v2_content_field_that_masks_the_reserved_id() {
+    let mut fields = LIST_FIELDS
+        .iter()
+        .map(|(name, id, ty)| serde_json::json!({"name":name, "field-id":id, "type":ty}))
+        .collect::<Vec<_>>();
+    fields.iter_mut().find(|f| f["name"] == "content").unwrap()["field-id"] = serde_json::json!(900);
+    fields.push(serde_json::json!({"name": "renamed_content", "field-id": 517, "type": "int"}));
+    let list = manifest_list_with_fields(&fields);
+    assert_eq!(decode_manifest_list_avro(&list).unwrap().references[0].content, Some(0));
+    let Err(err) = decode_compaction_manifest_list(&list) else {
+        panic!("v2 field identity must be checked before data-only planning")
+    };
+    assert!(err.to_string().contains("content conflicts with field ID 517"));
 }

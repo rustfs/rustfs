@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use super::*;
+use apache_avro::types::Value as AvroValue;
 use datafusion::arrow::array::{BooleanArray, Int32Array, Int64Array, RecordBatch};
+use datafusion::common::ScalarValue;
 use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use datafusion::parquet::basic::{ConvertedType, LogicalType};
 use datafusion::parquet::schema::types::{BasicTypeInfo, SchemaDescriptor};
@@ -40,10 +42,20 @@ fn field_id(field: &Field) -> Option<i32> {
     field.metadata().get(PARQUET_FIELD_ID_META_KEY)?.parse().ok()
 }
 
-pub(super) struct DataField {
+pub(super) struct TableProjection {
+    pub(super) table: serde_json::Value,
+    pub(super) identities: BTreeMap<i32, AvroValue>,
+}
+
+pub(super) struct DataSchema {
+    pub(super) output: SchemaRef,
+    fields: BTreeMap<i32, DataField>,
+}
+
+struct DataField {
     kind: &'static str,
     required: bool,
-    projects_null: bool,
+    missing_value: Option<ScalarValue>,
 }
 
 fn primitive_kind(ty: &DataType) -> Option<&'static str> {
@@ -75,41 +87,81 @@ fn iceberg_primitive_annotation(info: &BasicTypeInfo, kind: Option<&str>) -> boo
     }
 }
 
-pub(super) fn compaction_data_schema(schema: &serde_json::Value) -> TableCatalogStoreResult<BTreeMap<i32, DataField>> {
-    let fields = schema["fields"]
+fn identity_value(value: &AvroValue, ty: &DataType) -> TableCatalogStoreResult<ScalarValue> {
+    Ok(match (avro_non_union_value(value), ty) {
+        (AvroValue::Boolean(v), DataType::Boolean) => ScalarValue::Boolean(Some(*v)),
+        (AvroValue::Int(v), DataType::Int32) => ScalarValue::Int32(Some(*v)),
+        (AvroValue::Long(v), DataType::Int64) => ScalarValue::Int64(Some(*v)),
+        (AvroValue::Int(v), DataType::Int64) => ScalarValue::Int64(Some(i64::from(*v))),
+        (AvroValue::Float(v), DataType::Float32) => ScalarValue::Float32(Some(*v)),
+        (AvroValue::Double(v), DataType::Float64) => ScalarValue::Float64(Some(*v)),
+        (AvroValue::Float(v), DataType::Float64) => ScalarValue::Float64(Some(f64::from(*v))),
+        (AvroValue::String(v), DataType::Utf8View) => ScalarValue::Utf8View(Some(v.clone())),
+        (AvroValue::Bytes(v), DataType::BinaryView) => ScalarValue::BinaryView(Some(v.clone())),
+        (AvroValue::Null, _) => ScalarValue::try_from(ty).map_err(|err| invalid(err.to_string()))?,
+        _ => return Err(invalid("identity partition value differs from its Iceberg source field type")),
+    })
+}
+
+pub(super) fn compaction_data_schema(projection: &TableProjection) -> TableCatalogStoreResult<DataSchema> {
+    let fields = projection.table["fields"]
         .as_array()
         .ok_or_else(|| invalid("missing Iceberg compaction schema fields"))?;
     if fields.len() > COMPACTION_SCHEMA_FIELDS {
         return Err(budget_error());
     }
     let mut result = BTreeMap::new();
+    let mut output = Vec::with_capacity(fields.len());
     for field in fields {
         let id = field["id"]
             .as_i64()
             .and_then(|id| i32::try_from(id).ok())
             .filter(|id| *id > 0)
             .ok_or_else(|| invalid("invalid Iceberg compaction schema field ID"))?;
-        let kind = match field["type"].as_str() {
-            Some("boolean") => "boolean",
-            Some("int") => "int",
-            Some("long") => "long",
-            Some("float") => "float",
-            Some("double") => "double",
-            Some("string") => "string",
-            Some("binary") => "binary",
+        let ty = match field["type"].as_str() {
+            Some("boolean") => DataType::Boolean,
+            Some("int") => DataType::Int32,
+            Some("long") => DataType::Int64,
+            Some("float") => DataType::Float32,
+            Some("double") => DataType::Float64,
+            Some("string") => DataType::Utf8,
+            Some("binary") => DataType::Binary,
             _ => return Err(invalid(format!("unsupported data type for Iceberg compaction field ID {id}"))),
         };
+        let name = field["name"].as_str().ok_or_else(|| invalid("missing Iceberg field name"))?;
         let required = field["required"]
             .as_bool()
             .ok_or_else(|| invalid("missing Iceberg field required flag"))?;
-        let projects_null = !required && field["initial-default"].is_null();
+        let read_type = match ty {
+            DataType::Utf8 => DataType::Utf8View,
+            DataType::Binary => DataType::BinaryView,
+            _ => ty.clone(),
+        };
+        let missing_value = match projection.identities.get(&id) {
+            Some(value) => {
+                let value = identity_value(value, &read_type)?;
+                if required && value.is_null() {
+                    return Err(invalid(format!("null identity partition value for required Iceberg field ID {id}")));
+                }
+                Some(value)
+            }
+            None if !required && field["initial-default"].is_null() => {
+                Some(ScalarValue::try_from(&read_type).map_err(|err| invalid(err.to_string()))?)
+            }
+            None => None,
+        };
+        let kind = primitive_kind(&ty).ok_or_else(|| invalid("unsupported Iceberg data type"))?;
+        output.push(
+            Field::new(name, ty, !required)
+                .with_metadata(std::collections::HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_owned(), id.to_string())])),
+        );
         if result
             .insert(
                 id,
                 DataField {
                     kind,
                     required,
-                    projects_null,
+                    missing_value,
                 },
             )
             .is_some()
@@ -117,40 +169,98 @@ pub(super) fn compaction_data_schema(schema: &serde_json::Value) -> TableCatalog
             return Err(invalid("duplicate Iceberg compaction schema field ID"));
         }
     }
-    Ok(result)
+    Ok(DataSchema {
+        output: Arc::new(Schema::new(output)),
+        fields: result,
+    })
 }
 
-/// Keep Iceberg field identity and the physical Arrow type of each column,
-/// with nullability from the table. File-specific metadata (including the
-/// writer's iceberg.schema) describes an input file and cannot be reused.
-pub(super) fn output_schema_for_data(schema: &Schema, fields: &BTreeMap<i32, DataField>) -> TableCatalogStoreResult<SchemaRef> {
-    let fields = schema
-        .fields()
+pub(super) enum ProjectedColumn<'a> {
+    Physical(usize),
+    Constant(&'a ScalarValue),
+}
+
+impl DataSchema {
+    pub(super) fn columns_for(&self, physical: &Schema) -> TableCatalogStoreResult<Vec<ProjectedColumn<'_>>> {
+        let indexes: BTreeMap<_, _> = physical
+            .fields()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, field)| Some((field_id(field)?, i)))
+            .collect();
+        self.output
+            .fields()
+            .iter()
+            .map(|field| {
+                let id = field_id(field).ok_or_else(|| invalid("missing projected field ID"))?;
+                if let Some(index) = indexes.get(&id) {
+                    Ok(ProjectedColumn::Physical(*index))
+                } else {
+                    self.fields
+                        .get(&id)
+                        .and_then(|field| field.missing_value.as_ref())
+                        .map(ProjectedColumn::Constant)
+                        .ok_or_else(|| invalid(format!("cannot project missing Parquet field ID {id}")))
+                }
+            })
+            .collect()
+    }
+}
+
+pub(super) fn project_batch(
+    batch: &RecordBatch,
+    output: SchemaRef,
+    columns: &[ProjectedColumn<'_>],
+    budget: &mut InputBudget,
+) -> TableCatalogStoreResult<RecordBatch> {
+    let rows = batch.num_rows();
+    for column in columns {
+        if let ProjectedColumn::Constant(value) = column {
+            // Arrow stores one copy of a byte-view constant, but encoding or
+            // hashing its logical value can read the payload once per row.
+            let bytes = match value {
+                ScalarValue::Utf8View(Some(text)) => text.len(),
+                ScalarValue::BinaryView(Some(data)) => data.len(),
+                _ => 0,
+            };
+            let repeated_bytes = rows.saturating_sub(1).saturating_mul(bytes);
+            budget.charge(
+                rows.saturating_mul(16)
+                    .saturating_add(value.size())
+                    .saturating_add(repeated_bytes)
+                    .saturating_add(128),
+            )?;
+        }
+    }
+    let arrays = columns
         .iter()
-        .map(|field| {
-            let id = field_id(field).ok_or_else(|| invalid("missing data Parquet field ID"))?;
-            let table_field = fields
-                .get(&id)
-                .ok_or_else(|| invalid(format!("missing Iceberg field ID {id}")))?;
-            Ok(Field::new(field.name(), field.data_type().clone(), !table_field.required)
-                .with_metadata(std::collections::HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_owned(), id.to_string())])))
+        .map(|column| match column {
+            ProjectedColumn::Physical(index) => Ok(batch.column(*index).clone()),
+            ProjectedColumn::Constant(value) => value
+                .to_array_of_size(rows)
+                .map_err(|err| invalid(format!("failed to project partition or null value: {err}"))),
         })
         .collect::<TableCatalogStoreResult<Vec<_>>>()?;
-    Ok(Arc::new(Schema::new(fields)))
+    RecordBatch::try_new(output, arrays).map_err(|err| invalid(format!("failed to project compaction batch: {err}")))
 }
 
 pub(super) enum InputSchema<'a> {
     Ordinary,
-    Data(&'a BTreeMap<i32, DataField>),
+    Data(&'a DataSchema),
     Delete,
 }
 
 impl InputSchema<'_> {
     /// Embedded Arrow metadata can override names, types, and IDs. Check the
     /// physical Parquet schema used by independent Iceberg readers as well.
-    pub(super) fn validate(&self, schema: &Schema, descriptor: &SchemaDescriptor, location: &str) -> TableCatalogStoreResult<()> {
+    pub(super) fn validate(
+        &self,
+        schema: &SchemaRef,
+        descriptor: &SchemaDescriptor,
+        location: &str,
+    ) -> TableCatalogStoreResult<SchemaRef> {
         if matches!(self, Self::Ordinary) {
-            return Ok(());
+            return Ok(schema.clone());
         }
         if !descriptor.root_schema().is_group() || schema.fields().len() > COMPACTION_SCHEMA_FIELDS {
             return Err(invalid(format!("unsupported compaction Parquet schema in {location}")));
@@ -164,13 +274,18 @@ impl InputSchema<'_> {
         let mut seen = BTreeSet::new();
         for ((parquet, field), raw_field) in physical.iter().zip(schema.fields()).zip(raw.fields()) {
             let info = parquet.get_basic_info();
+            // An embedded Arrow dictionary is a memory representation of the physical values.
+            let embedded_type = match field.data_type() {
+                DataType::Dictionary(_, value) => value.as_ref(),
+                value => value,
+            };
             if !info.has_id()
                 || info.id() <= 0
                 || !seen.insert(info.id())
                 || Some(info.id()) != field_id(field)
                 || parquet.name() != field.name()
                 || !iceberg_primitive_annotation(info, primitive_kind(raw_field.data_type()))
-                || primitive_kind(field.data_type()) != primitive_kind(raw_field.data_type())
+                || primitive_kind(embedded_type) != primitive_kind(raw_field.data_type())
                 || field.is_nullable() != raw_field.is_nullable()
             {
                 return Err(invalid(format!(
@@ -180,10 +295,11 @@ impl InputSchema<'_> {
             if let Self::Data(expected) = self {
                 let id = info.id();
                 let data = expected
+                    .fields
                     .get(&id)
                     .ok_or_else(|| invalid(format!("data Parquet field ID {id} absent from the current Iceberg schema")))?;
                 if !parquet.is_primitive()
-                    || primitive_kind(field.data_type()) != Some(data.kind)
+                    || primitive_kind(raw_field.data_type()) != Some(data.kind)
                     || data.required && field.is_nullable()
                 {
                     return Err(invalid(format!(
@@ -192,12 +308,7 @@ impl InputSchema<'_> {
                 }
             }
         }
-        if let Self::Data(expected) = self
-            && expected.iter().any(|(id, field)| !seen.contains(id) && !field.projects_null)
-        {
-            return Err(invalid(format!("cannot project missing data Parquet field from {location}")));
-        }
-        Ok(())
+        Ok(Arc::new(raw))
     }
 }
 
@@ -219,7 +330,7 @@ struct EqualityIndex {
 impl DeleteIndex {
     pub(super) fn read(
         input: Vec<CompactionDeleteInput>,
-        table_fields: Option<&BTreeMap<i32, DataField>>,
+        table_fields: Option<&DataSchema>,
         data_schema: &Schema,
         row_counts: &BTreeMap<String, u64>,
         budget: &mut InputBudget,
@@ -251,7 +362,7 @@ impl DeleteIndex {
             });
             if let Some(ids) = delete.equality_ids {
                 let fields = table_fields.ok_or_else(|| invalid("missing compaction schema for equality deletes"))?;
-                let (source_columns, data_columns) = equality_columns(&ids, fields, &schema, data_schema)?;
+                let (source_columns, data_columns) = equality_columns(&ids, &fields.fields, &schema, data_schema)?;
                 let mut keys = HashSet::new();
                 for batch in reader {
                     let batch = batch?;
@@ -352,9 +463,8 @@ fn equality_columns(
                 "compaction requires matching current and Parquet types for equality field ID {id}"
             )));
         }
-        // InputSchema already checked that a missing data field projects null
-        // under the table's current schema and that present fields match by ID.
-        let data_key = column_for_id(data, *id);
+        // Data batches are projected to the current table schema before matching.
+        let data_key = Some(column_for_id(data, *id).ok_or_else(|| invalid("missing projected equality field"))?);
         source.push(Some(key));
         target.push(data_key);
     }
@@ -459,6 +569,13 @@ mod tests {
         writer.into_inner().expect("finish test Parquet")
     }
 
+    fn projection(table: serde_json::Value) -> TableProjection {
+        TableProjection {
+            table,
+            identities: BTreeMap::new(),
+        }
+    }
+
     fn data_input(location: &str, data: Vec<u8>, rows: u64) -> CompactionDataInput {
         CompactionDataInput {
             location: location.to_owned(),
@@ -486,7 +603,7 @@ mod tests {
                 })
                 .collect(),
             deletes,
-            &json!({"fields":fields}),
+            Some(&projection(json!({"fields":fields}))),
             16 * 1024 * 1024,
             256 * 1024,
             64,
@@ -584,13 +701,201 @@ mod tests {
         let result = rewrite(vec![(A, data_ids(vec![1, 2]))], vec![delete()], fields).expect("project optional field");
         assert!(output_ids(result).is_empty());
         for fields in [
-            json!([{"id":2,"type":"long","required":false}]),
-            json!([{"id":2,"type":"int","required":true}]),
-            json!([{"id":2,"type":"int","required":false,"initial-default":7}]),
+            json!([{"id":2,"name":"added","type":"long","required":false}]),
+            json!([{"id":2,"name":"added","type":"int","required":true}]),
+            json!([{"id":2,"name":"added","type":"int","required":false,"initial-default":7}]),
             json!([]),
         ] {
             assert!(rewrite(vec![(A, data_ids(vec![1, 2]))], vec![delete()], fields).is_err());
         }
+    }
+
+    #[test]
+    fn projects_identity_constants_and_optional_nulls_before_matching_equality_deletes() {
+        let source = TableProjection {
+            table: json!({"fields": [
+                {"id":1,"name":"renamed_id","type":"long","required":false},
+                {"id":2,"name":"region","type":"string","required":false},
+                {"id":3,"name":"shard","type":"long","required":true},
+                {"id":4,"name":"added","type":"int","required":false}
+            ]}),
+            identities: BTreeMap::from([
+                (2, AvroValue::Union(1, Box::new(AvroValue::String("west".into())))),
+                (3, AvroValue::Int(7)),
+            ]),
+        };
+        let reordered = parquet(vec![
+            ("region", 2, Arc::new(StringArray::from(vec!["west", "west"]))),
+            ("old_id", 1, Arc::new(Int64Array::from(vec![12, 13]))),
+        ]);
+        let files = vec![data_input(A, data_ids(vec![10, 11]), 2), data_input(B, reordered, 2)];
+        let delete = CompactionDeleteInput {
+            file_path: "deletes".into(),
+            data: parquet(vec![
+                ("id", 1, Arc::new(Int64Array::from(vec![11, 12]))),
+                ("region", 2, Arc::new(StringArray::from(vec!["west", "west"]))),
+            ]),
+            record_count: 2,
+            applies_to: BTreeSet::from([A.into(), B.into()]),
+            equality_ids: Some(vec![2, 1]),
+        };
+        let result =
+            compact_parquet(files, vec![delete], Some(&source), 1024 * 1024, 64 * 1024, 16, 512).expect("rewrite partitions");
+        assert_eq!(result.record_count, 2);
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(result.data)).expect("output metadata");
+        let fields = reader.schema().fields();
+        assert_eq!(
+            fields.iter().map(|f| (f.name().as_str(), field_id(f))).collect::<Vec<_>>(),
+            [
+                ("renamed_id", Some(1)),
+                ("region", Some(2)),
+                ("shard", Some(3)),
+                ("added", Some(4))
+            ]
+        );
+        assert!(!fields[2].is_nullable());
+        let batches = reader
+            .build()
+            .expect("output reader")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("read projected data");
+        let mut ids = Vec::new();
+        for batch in batches {
+            ids.extend_from_slice(typed_array::<Int64Array>(&batch, 0).expect("ids").values());
+            assert!(
+                typed_array::<StringArray>(&batch, 1)
+                    .expect("region")
+                    .iter()
+                    .all(|v| v == Some("west"))
+            );
+            assert!(
+                typed_array::<Int64Array>(&batch, 2)
+                    .expect("shard")
+                    .iter()
+                    .all(|v| v == Some(7))
+            );
+            assert_eq!(batch.column(3).null_count(), batch.num_rows());
+        }
+        assert_eq!(ids, [10, 13]);
+    }
+
+    #[test]
+    fn repeated_partition_bytes_share_arrow_buffers_and_charge_work_across_batches() {
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(vec![0; 64]))],
+        )
+        .expect("data batch");
+        let output = Arc::new(Schema::new(vec![
+            Field::new("region", DataType::Utf8View, false),
+            Field::new("key", DataType::BinaryView, false),
+        ]));
+        let region = ScalarValue::Utf8View(Some("a".repeat(64)));
+        let key = ScalarValue::BinaryView(Some(vec![0; 64]));
+        let columns = [ProjectedColumn::Constant(&region), ProjectedColumn::Constant(&key)];
+        let mut budget = InputBudget {
+            limit: 16 * 1024,
+            stored: 0,
+            declared: 0,
+            decoded: 0,
+        };
+        let projected = project_batch(&batch, output.clone(), &columns, &mut budget).expect("first batch fits");
+        assert_eq!(projected.num_rows(), 64);
+        let strings = typed_array::<StringViewArray>(&projected, 0).expect("string views");
+        let binary = typed_array::<BinaryViewArray>(&projected, 1).expect("binary views");
+        for buffers in [strings.data_buffers(), binary.data_buffers()] {
+            assert_eq!(buffers.iter().map(|b| b.len()).sum::<usize>(), 64);
+        }
+        assert!(budget.decoded >= 2 * 64 * 64);
+        let err = project_batch(&batch, output, &columns, &mut budget).expect_err("second batch exceeds cumulative work budget");
+        assert!(matches!(err, TableCatalogStoreError::Invalid(message) if message.contains("expanded-value budget")));
+    }
+
+    #[test]
+    fn normalizes_dictionary_and_wide_arrow_columns_to_iceberg_string_and_binary() {
+        use datafusion::arrow::array::{DictionaryArray, Int8Array};
+        use datafusion::arrow::datatypes::Int8Type;
+
+        let string_dictionary = || {
+            Arc::new(
+                DictionaryArray::<Int8Type>::try_new(
+                    Int8Array::from(vec![0, 1]),
+                    Arc::new(StringArray::from(vec!["remove", "keep"])),
+                )
+                .expect("dictionary strings"),
+            ) as ArrayRef
+        };
+        let binary_dictionary = Arc::new(
+            DictionaryArray::<Int8Type>::try_new(
+                Int8Array::from(vec![1, 0]),
+                Arc::new(BinaryArray::from(vec![b"b".as_slice(), b"a".as_slice()])),
+            )
+            .expect("dictionary binary"),
+        ) as ArrayRef;
+        let first = parquet(vec![
+            ("id", 1, Arc::new(Int64Array::from(vec![1, 2]))),
+            ("key", 2, string_dictionary()),
+            ("value", 3, binary_dictionary),
+        ]);
+        let second = parquet(vec![
+            ("id", 1, Arc::new(Int64Array::from(vec![3, 4]))),
+            ("key", 2, Arc::new(LargeStringArray::from(vec!["remove", "keep"]))),
+            ("value", 3, Arc::new(LargeBinaryArray::from(vec![b"x".as_slice(), b"y".as_slice()]))),
+        ]);
+        let delete = CompactionDeleteInput {
+            file_path: "deletes".into(),
+            data: parquet(vec![("key", 2, string_dictionary().slice(0, 1))]),
+            record_count: 1,
+            applies_to: BTreeSet::from([A.into(), B.into()]),
+            equality_ids: Some(vec![2]),
+        };
+        let result = rewrite(
+            vec![(A, first), (B, second)],
+            vec![delete],
+            json!([
+                {"id":2,"name":"key","type":"string","required":false},
+                {"id":3,"name":"value","type":"binary","required":false}
+            ]),
+        )
+        .expect("rewrite dictionary data");
+        assert_eq!(result.record_count, 2);
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(result.data)).expect("output metadata");
+        assert_eq!(reader.schema().field(1).data_type(), &DataType::Utf8);
+        assert_eq!(reader.schema().field(2).data_type(), &DataType::Binary);
+        let mut rows = Vec::new();
+        for batch in reader.build().expect("output reader") {
+            let batch = batch.expect("read dictionary output");
+            let ids = typed_array::<Int64Array>(&batch, 0).expect("ids");
+            let keys = typed_array::<StringArray>(&batch, 1).expect("keys");
+            let values = typed_array::<BinaryArray>(&batch, 2).expect("binary values");
+            for row in 0..batch.num_rows() {
+                assert_eq!(keys.value(row), "keep");
+                rows.push((ids.value(row), values.value(row).to_vec()));
+            }
+        }
+        assert_eq!(rows, [(2, b"b".to_vec()), (4, b"y".to_vec())]);
+    }
+
+    #[test]
+    fn rejects_embedded_arrow_field_id_that_disagrees_with_the_physical_column() {
+        let schema = |id: i32| {
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false)
+                    .with_metadata(HashMap::from([(PARQUET_FIELD_ID_META_KEY.into(), id.to_string())])),
+            ]))
+        };
+        let physical = schema(1);
+        let mut properties = WriterProperties::builder().build();
+        add_encoded_arrow_schema_to_metadata(&schema(7), &mut properties);
+        let options = ArrowWriterOptions::new()
+            .with_properties(properties)
+            .with_skip_arrow_metadata(true);
+        let mut writer = ArrowWriter::try_new_with_options(Vec::new(), physical.clone(), options).expect("test writer");
+        let batch = RecordBatch::try_new(physical, vec![Arc::new(Int64Array::from(vec![10]))]).expect("test batch");
+        writer.write(&batch).expect("write input");
+        let data = writer.into_inner().expect("finish input");
+        let err = rewrite(vec![(A, data)], vec![], json!([])).expect_err("reject inconsistent field ID");
+        assert!(matches!(err, TableCatalogStoreError::Invalid(message) if message.contains("matching Parquet field IDs")));
     }
 
     #[test]
@@ -610,7 +915,7 @@ mod tests {
         let err = compact_parquet(
             vec![data_input(A, data_ids(vec![7]), 1)],
             vec![],
-            &schema,
+            Some(&projection(schema)),
             1024 * 1024,
             64 * 1024,
             16,
@@ -625,8 +930,16 @@ mod tests {
         )]));
         let data = parquet(vec![("id", 1, nested)]);
         let schema = json!({"fields":[{"id":1,"name":"id","type":{"type":"struct","fields":[]},"required":false}]});
-        let err = compact_parquet(vec![data_input(A, data, 1)], vec![], &schema, 1024 * 1024, 64 * 1024, 16, 512)
-            .expect_err("nested data must fail before publishing");
+        let err = compact_parquet(
+            vec![data_input(A, data, 1)],
+            vec![],
+            Some(&projection(schema)),
+            1024 * 1024,
+            64 * 1024,
+            16,
+            512,
+        )
+        .expect_err("nested data must fail before publishing");
         assert!(matches!(err, TableCatalogStoreError::Invalid(message) if message.contains("unsupported data type")));
     }
 
@@ -660,7 +973,7 @@ mod tests {
         let schema = json!({"fields":[{"id":1,"name":"id","type":"long","required":false}]});
         let mut delete = position_delete(vec![A], vec![1]);
         delete.applies_to.remove(B);
-        let err = compact_parquet(files, vec![delete], &schema, 1024 * 1024, 64 * 1024, 16, 512)
+        let err = compact_parquet(files, vec![delete], Some(&projection(schema)), 1024 * 1024, 64 * 1024, 16, 512)
             .expect_err("a data file without applicable deletes must still match its manifest");
         assert!(
             matches!(err, TableCatalogStoreError::Invalid(message) if message.contains(B) && message.contains("different record count"))
@@ -701,7 +1014,7 @@ mod tests {
         let err = compact_parquet(
             vec![data_input(A, file, 1024)],
             vec![delete],
-            &json!({"fields":[{"id":1,"type":"long","required":false}]}),
+            Some(&projection(json!({"fields":[{"id":1,"name":"id","type":"long","required":false}]}))),
             32 * 1024,
             32 * 1024,
             16,
