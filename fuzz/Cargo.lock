@@ -6062,6 +6062,7 @@ dependencies = [
  "rustfs-concurrency",
  "rustfs-ecstore",
  "rustfs-filemeta",
+ "rustfs-heal",
  "rustfs-heal-contracts",
  "rustfs-kms",
  "rustfs-lifecycle",
@@ -6087,7 +6088,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-core"
 version = "0.67.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=99271689c945141a48683028cd2a83f760c4edf5#99271689c945141a48683028cd2a83f760c4edf5"
+source = "git+https://github.com/rustfs/gateway.git?rev=07d95eb3a64ed70fb24ef12779955308a8f16463#07d95eb3a64ed70fb24ef12779955308a8f16463"
 dependencies = [
  "bytes",
  "futures-core",
@@ -6108,7 +6109,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-http"
 version = "0.1.4"
-source = "git+https://github.com/rustfs/gateway.git?rev=99271689c945141a48683028cd2a83f760c4edf5#99271689c945141a48683028cd2a83f760c4edf5"
+source = "git+https://github.com/rustfs/gateway.git?rev=07d95eb3a64ed70fb24ef12779955308a8f16463#07d95eb3a64ed70fb24ef12779955308a8f16463"
 dependencies = [
  "hmac 0.13.0",
  "http",
@@ -6128,7 +6129,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-sig"
 version = "0.18.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=99271689c945141a48683028cd2a83f760c4edf5#99271689c945141a48683028cd2a83f760c4edf5"
+source = "git+https://github.com/rustfs/gateway.git?rev=07d95eb3a64ed70fb24ef12779955308a8f16463#07d95eb3a64ed70fb24ef12779955308a8f16463"
 dependencies = [
  "http",
  "rustfs-gateway-http",
@@ -6140,7 +6141,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-stream"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=99271689c945141a48683028cd2a83f760c4edf5#99271689c945141a48683028cd2a83f760c4edf5"
+source = "git+https://github.com/rustfs/gateway.git?rev=07d95eb3a64ed70fb24ef12779955308a8f16463#07d95eb3a64ed70fb24ef12779955308a8f16463"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -6151,7 +6152,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-types"
 version = "0.44.0+aws.2026-10-02"
-source = "git+https://github.com/rustfs/gateway.git?rev=99271689c945141a48683028cd2a83f760c4edf5#99271689c945141a48683028cd2a83f760c4edf5"
+source = "git+https://github.com/rustfs/gateway.git?rev=07d95eb3a64ed70fb24ef12779955308a8f16463#07d95eb3a64ed70fb24ef12779955308a8f16463"
 dependencies = [
  "bytes",
  "crc-fast",
@@ -6173,9 +6174,43 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-xml"
 version = "0.4.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=99271689c945141a48683028cd2a83f760c4edf5#99271689c945141a48683028cd2a83f760c4edf5"
+source = "git+https://github.com/rustfs/gateway.git?rev=07d95eb3a64ed70fb24ef12779955308a8f16463#07d95eb3a64ed70fb24ef12779955308a8f16463"
 dependencies = [
  "quick-xml 0.41.0",
+]
+
+[[package]]
+name = "rustfs-heal"
+version = "1.1.0"
+dependencies = [
+ "async-trait",
+ "base64-simd",
+ "bytes",
+ "crc-fast",
+ "futures",
+ "hotpath",
+ "jiff",
+ "metrics",
+ "rustfs-common",
+ "rustfs-concurrency",
+ "rustfs-config",
+ "rustfs-ecstore",
+ "rustfs-heal-contracts",
+ "rustfs-io-metrics",
+ "rustfs-lock",
+ "rustfs-madmin",
+ "rustfs-rio",
+ "rustfs-storage-api",
+ "rustfs-utils",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

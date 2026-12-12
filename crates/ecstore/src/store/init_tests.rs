@@ -61,8 +61,8 @@ use crate::{
             recover_test_tier_delete_journal_pass_with_budget, recover_tier_delete_dispatch_manifests,
             recover_tier_delete_journal_entries, test_tier_delete_dispatch_manifest_checkpoint,
             test_tier_delete_dispatch_manifest_state, tier_delete_dispatch_manifest_operation_lock_held_for_test,
-            tier_delete_dispatch_manifest_recovery_count_for_test, tier_delete_dispatch_manifest_recovery_inflight_for_test,
-            tier_delete_journal_object_name,
+            tier_delete_dispatch_manifest_pending_count_for_test, tier_delete_dispatch_manifest_recovery_count_for_test,
+            tier_delete_dispatch_manifest_recovery_inflight_for_test, tier_delete_journal_object_name,
         },
         tier_free_version_recovery::recover_tier_free_versions,
         tier_sweeper::{Jentry, TierDeleteJournalState, TierDeleteSourceIdentity, transitioned_delete_journal_entry_for_source},
@@ -14760,6 +14760,171 @@ async fn aborted_dispatch_retry_defers_residual_scan_to_recovery() {
         .expect("bounded recovery should clean the retained Aborted manifest");
     assert_eq!(tier_delete_journal_count(store.clone()).await, 0);
     assert_eq!(tier_delete_dispatch_manifest_count(store).await, 0);
+}
+
+#[cfg(feature = "test-util")]
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
+async fn aborted_dispatch_follower_retry_drains_when_manifest_worker_slot_is_released() {
+    const WORKER_LIMIT: usize = 4;
+
+    let temp_dir = tempfile::tempdir().expect("create follower aborted retry store dir");
+    let mut follower_ctx = crate::runtime::instance::InstanceContext::new();
+    follower_ctx.suppress_tier_delete_journal_recovery_for_test();
+    let (ctx, store, shutdown) = without_storage_class_env(build_isolated_test_store_with_layout(
+        temp_dir.path(),
+        "follower-aborted-dispatch-retry",
+        &[(1, 4)],
+        CancellationToken::new(),
+        Some(Arc::new(follower_ctx)),
+    ))
+    .await;
+    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let tier_name = "FOLLOWER-ABORTED-DISPATCH-RETRY";
+    let backend = register_mock_tier(&ctx.tier_config_mgr(), tier_name).await;
+    let identity = TierConfigMgr::acquire_operation_lease(&ctx.tier_config_mgr(), tier_name)
+        .await
+        .expect("follower retry tier lease should resolve")
+        .backend_identity();
+
+    // An idle elected node has a different notification cell. This follower
+    // must make progress without a cluster sweep consuming its local wake.
+    let idle_leader_ctx = crate::runtime::instance::InstanceContext::new();
+    let leader_wakeup = idle_leader_ctx.wait_for_tier_delete_journal_recovery();
+    tokio::pin!(leader_wakeup);
+    assert!(futures::poll!(leader_wakeup.as_mut()).is_pending());
+
+    let mut busy_manifests = Vec::with_capacity(WORKER_LIMIT);
+    for index in 0..WORKER_LIMIT {
+        let bucket = format!("follower-busy-dispatch-{index}");
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("busy follower bucket should be created");
+        let incarnation = store
+            .bucket_incarnation_id(&bucket)
+            .await
+            .expect("busy follower bucket incarnation should resolve");
+        let (manifest_name, _) =
+            install_aborting_dispatch_fixture(store.clone(), &bucket, incarnation, "busy/", tier_name, identity, 1).await;
+        busy_manifests.push(manifest_name);
+    }
+
+    let bucket = "follower-pending-aborted-dispatch";
+    let prefix = "pending/";
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("pending follower bucket should be created");
+    let incarnation = store
+        .bucket_incarnation_id(bucket)
+        .await
+        .expect("pending follower bucket incarnation should resolve");
+    let entry = synthetic_v6_dispatch_entry(bucket, "pending/one.bin", tier_name, identity, &uuid::Uuid::new_v4().to_string());
+    let (pending_manifest, entries) = install_test_tier_delete_dispatch_fixture(
+        store.clone(),
+        bucket,
+        incarnation,
+        prefix,
+        vec![(entry, Some(TierDeleteJournalState::Prepared))],
+        TierDeleteDispatchManifestState::Aborted,
+    )
+    .await
+    .expect("pending Aborted follower fixture should persist");
+
+    let delete_hook = TierDeleteDispatchRollbackTestHook::install_pause_all_deletes();
+    let admitted = futures::stream::iter(busy_manifests.into_iter().map(|manifest_name| {
+        let store = store.clone();
+        async move {
+            recover_test_tier_delete_dispatch_manifest_with_page_budget(store, &manifest_name, Duration::from_millis(10)).await
+        }
+    }))
+    .buffer_unordered(WORKER_LIMIT)
+    .collect::<Vec<_>>()
+    .await;
+    tokio::time::timeout(Duration::from_secs(30), delete_hook.wait_until_delete_pause_count(WORKER_LIMIT))
+        .await
+        .expect("four real manifest workers must occupy the follower slots");
+    assert_eq!(admitted.len(), WORKER_LIMIT, "all four real manifest admissions must execute");
+    assert!(admitted.into_iter().all(|detached| detached));
+    assert_eq!(tier_delete_dispatch_manifest_recovery_count_for_test(&store), WORKER_LIMIT);
+    assert_eq!(delete_hook.max_in_flight(), WORKER_LIMIT);
+
+    let lifecycle_guard = store
+        .acquire_bucket_lifecycle_write_lock(bucket)
+        .await
+        .expect("pending follower retry should acquire its bucket fence");
+    let mut fence_opts = ObjectOptions::default();
+    fence_opts.add_bucket_lifecycle_lock_guard(&lifecycle_guard);
+    let bucket_fence = fence_opts
+        .bucket_lifecycle_lock_fence
+        .clone()
+        .expect("capture pending follower bucket fence");
+    let fleet_proof = acquire_tier_delete_journal_fleet_proof().expect("pending follower retry should have a fleet proof");
+    let read_hook = TierDeleteDispatchMemberReadTestHook::install_pause(TierDeleteDispatchMemberReadTestStage::Validation);
+    let error =
+        match prepare_tier_delete_dispatch(store.clone(), bucket, incarnation, prefix, entries, fleet_proof, &bucket_fence).await
+        {
+            Ok(_) => panic!("an Aborted follower retry must defer residual cleanup"),
+            Err(err) => err,
+        };
+    assert!(
+        error.to_string().contains("bounded recovery cleanup"),
+        "unexpected follower retry error: {error}"
+    );
+    assert_eq!(
+        read_hook.entry_count(),
+        0,
+        "the request must not scan journals under its bucket write fence"
+    );
+    assert_eq!(backend.remove_count().await, 0, "the request must not call the remote tier");
+    assert_eq!(tier_delete_dispatch_manifest_recovery_count_for_test(&store), WORKER_LIMIT);
+    let pending_before_release = tier_delete_dispatch_manifest_pending_count_for_test(&store);
+    assert!(!tier_delete_dispatch_manifest_recovery_inflight_for_test(&store, &pending_manifest));
+    assert!(
+        futures::poll!(leader_wakeup.as_mut()).is_pending(),
+        "a follower wake must not signal another context"
+    );
+    let follower_wakeup = ctx.wait_for_tier_delete_journal_recovery();
+    tokio::pin!(follower_wakeup);
+    assert!(
+        futures::poll!(follower_wakeup.as_mut()).is_ready(),
+        "the production request must issue its local wake"
+    );
+    drop(read_hook);
+    drop(lifecycle_guard);
+
+    // The queued name must be handed a released worker slot. Do not manually
+    // recover it or run a periodic scan, whose idle tick can be 300 seconds.
+    delete_hook.release_all_deletes();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let active = tier_delete_dispatch_manifest_recovery_count_for_test(&store);
+            assert!(active <= WORKER_LIMIT, "slot handoff must retain the physical-worker bound");
+            let pending_gone = matches!(com::read_config(store.clone(), &pending_manifest).await, Err(Error::ConfigNotFound));
+            if pending_gone && active == 0 && tier_delete_dispatch_manifest_pending_count_for_test(&store) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the follower's queued Aborted manifest must converge without a periodic sweep");
+    assert_eq!(pending_before_release, 1, "the saturated producer must retain one targeted retry");
+    assert!(
+        delete_hook.max_in_flight() <= WORKER_LIMIT,
+        "native delete concurrency must remain bounded"
+    );
+    assert_eq!(
+        delete_hook.delete_entry_count(),
+        WORKER_LIMIT + 1,
+        "all five exact journal deletions must run"
+    );
+    assert_eq!(tier_delete_journal_count(store.clone()).await, 0);
+    assert_eq!(tier_delete_dispatch_manifest_count(store).await, 0);
+    assert_eq!(backend.remove_count().await, 0, "aborted recovery must never delete a remote object");
+    assert!(futures::poll!(leader_wakeup.as_mut()).is_pending());
+    shutdown.cancel();
 }
 
 #[cfg(feature = "test-util")]

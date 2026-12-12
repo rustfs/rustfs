@@ -1,0 +1,23 @@
+# Policy for hotpath-recurring-benchmark.yml. Timing on hosted runners is
+# too noisy to judge. Docs: https://hotpath.rs/regression_policy
+
+[functions]
+min_percent_total = 2
+
+[functions.icount]
+judged = true
+min_percent_change = 2
+metrics = ["avg", "total"]
+min_calls = 1
+
+[functions.alloc]
+judged = true
+min_percent_change = 5
+metrics = ["avg", "total"]
+min_calls = 1
+
+[functions.timing]
+judged = false
+min_percent_change = 100
+metrics = ["avg", "total"]
+min_calls = 1

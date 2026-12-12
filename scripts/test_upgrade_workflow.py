@@ -113,8 +113,13 @@ sys.exit(17 if test == os.environ["FAILED_TEST"] else 0)
         matrix = re.findall(r"- version: (\S+)\s+asset: (\S+)\s+sha256: (\w+)", "\n".join(self.job))
         self.assertIn(pin, matrix)
         plan = json.loads((ROOT / ".config/release-validation-plan.json").read_text())
-        self.assertEqual(set(matrix), {(s["version"], s["artifact_name"], s["artifact_sha256"])
-                                       for s in plan["upgrade_sources"]["sources"]})
+        # rc.5 remains a hosted diagnostic, outside release certification.
+        retired_rc5 = ("1.0.0-rc.5", "rustfs-linux-x86_64-gnu-v1.0.0-rc.5.zip",
+                       "3ee8df71e8edcfada533be452c4135868f697bc515460ae97b027313eade7a3d")
+        self.assertIn(retired_rc5, matrix)
+        self.assertEqual(set(matrix) - {retired_rc5},
+                         {(s["version"], s["artifact_name"], s["artifact_sha256"])
+                          for s in plan["upgrade_sources"]["sources"]})
         legacy_mpu = "\n".join(self.steps["Run mixed-version MPU recovery"])
         self.assertIn("matrix.source.version != '1.0.5'", legacy_mpu)
         self.assertIn("mixed_version_failed_complete_requires_current_coordinator_for_abort", legacy_mpu)
