@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use bytes::Bytes;
-use rustfs_ecstore::api::disk::DiskError;
+use ecstore_disk::DiskError;
+use rustfs_ecstore::api::disk as ecstore_disk;
 use rustfs_ecstore::fuzz_exports::fuzz_object_quorum_from_meta;
 use rustfs_filemeta::FileInfo;
 use time::{Duration, OffsetDateTime};

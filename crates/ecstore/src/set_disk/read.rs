@@ -1274,12 +1274,8 @@ impl SetDisks {
         let condition_stopped = metadata_read.condition_stopped;
         let verified_inline_body = metadata_read.verified_inline_body.take();
         let (mut parts_metadata, mut errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
-        // If metadata reduction would actually fail with `ErasureReadQuorum` (503) —
-        // NOT when a healthy quorum already proved `FileNotFound` / 404 — and one or more
-        // remote disks were speculatively bypassed (`Offline`/`Returning` or host-timeout
-        // `PeerHealthState::is_degraded`), run one bounded on-demand recovery probe and
-        // retry only those bypassed slots before returning 503.
-        if Self::metadata_would_fail_read_quorum(&parts_metadata, &errs, self.default_parity_count) {
+        // Probe bypassed peers when the metadata replies need quorum rescue.
+        if Self::metadata_needs_quorum_rescue(&parts_metadata, &errs, self.default_parity_count) {
             self.rescue_bypassed_metadata_quorum_slots(
                 &disks,
                 &mut parts_metadata,
@@ -1527,16 +1523,17 @@ impl SetDisks {
         Ok(snapshot)
     }
 
-    /// Whether `object_quorum_from_meta` would fail with `DiskError::ErasureReadQuorum`
-    /// rather than succeeding or returning a definite non-quorum outcome (such as
-    /// `FileNotFound` / `FileVersionNotFound` / `VolumeNotFound` when healthy drives
-    /// already established absence quorum).
-    fn metadata_would_fail_read_quorum(
+    fn is_metadata_quorum_rescue_error(err: &DiskError) -> bool {
+        matches!(err, DiskError::Timeout | DiskError::FaultyDisk | DiskError::FaultyRemoteDisk)
+    }
+
+    /// Check quorum only when a reply could trigger a recovery probe.
+    fn metadata_needs_quorum_rescue(
         parts_metadata: &[FileInfo],
         errs: &[Option<DiskError>],
         default_parity_count: usize,
     ) -> bool {
-        if parts_metadata.len() <= 1 || Self::all_not_found_metadata(errs) {
+        if parts_metadata.len() <= 1 || !errs.iter().flatten().any(Self::is_metadata_quorum_rescue_error) {
             return false;
         }
         let expected_rquorum = if default_parity_count == 0 {
@@ -1545,8 +1542,7 @@ impl SetDisks {
             parts_metadata.len() / 2
         };
         match reduce_read_quorum_errs(errs, OBJECT_OP_IGNORED_ERRS, expected_rquorum) {
-            Some(DiskError::ErasureReadQuorum | DiskError::Timeout | DiskError::FaultyDisk | DiskError::FaultyRemoteDisk) => true,
-            Some(_) => false,
+            Some(err) => err == DiskError::ErasureReadQuorum || Self::is_metadata_quorum_rescue_error(&err),
             None => {
                 if default_parity_count == 0 {
                     return false;
@@ -1573,7 +1569,7 @@ impl SetDisks {
             .iter()
             .enumerate()
             .filter_map(|(idx, err)| {
-                if !matches!(err, Some(DiskError::Timeout | DiskError::FaultyDisk | DiskError::FaultyRemoteDisk)) {
+                if !err.as_ref().is_some_and(Self::is_metadata_quorum_rescue_error) {
                     return None;
                 }
                 let disk = disks.get(idx).and_then(Option::as_ref)?;
@@ -13617,7 +13613,7 @@ mod dangling_read_tests {
             *slot = Some(DiskError::FaultyDisk);
         }
         assert!(
-            !SetDisks::metadata_would_fail_read_quorum(&parts_4x4, &errs_4x4_404, 4),
+            !SetDisks::metadata_needs_quorum_rescue(&parts_4x4, &errs_4x4_404, 4),
             "4x4 single-node-down 404 must not trigger on-demand recovery probe"
         );
 
@@ -13634,7 +13630,7 @@ mod dangling_read_tests {
             Some(DiskError::FaultyDisk),
         ];
         assert!(
-            !SetDisks::metadata_would_fail_read_quorum(&parts_4x2, &errs_4x2_404, 4),
+            !SetDisks::metadata_needs_quorum_rescue(&parts_4x2, &errs_4x2_404, 4),
             "4x2 404 with absence quorum must not trigger on-demand recovery probe"
         );
 
@@ -13652,7 +13648,7 @@ mod dangling_read_tests {
             Some(DiskError::FileNotFound),
         ];
         assert!(
-            !SetDisks::metadata_would_fail_read_quorum(&parts_3x3_empty, &errs_3x3_404, 3),
+            !SetDisks::metadata_needs_quorum_rescue(&parts_3x3_empty, &errs_3x3_404, 3),
             "3x3 single-node-down 404 must not trigger on-demand recovery probe"
         );
 
@@ -13683,7 +13679,7 @@ mod dangling_read_tests {
             }
         }
         assert!(
-            !SetDisks::metadata_would_fail_read_quorum(&parts_3x3_ok, &errs_3x3_ok, 3),
+            !SetDisks::metadata_needs_quorum_rescue(&parts_3x3_ok, &errs_3x3_ok, 3),
             "3x3 healthy read quorum (6/9) must not trigger on-demand recovery probe"
         );
 
@@ -13693,8 +13689,17 @@ mod dangling_read_tests {
         parts_3x3_9887[0] = FileInfo::default();
         errs_3x3_9887[0] = Some(DiskError::FileNotFound);
         assert!(
-            SetDisks::metadata_would_fail_read_quorum(&parts_3x3_9887, &errs_3x3_9887, 3),
+            SetDisks::metadata_needs_quorum_rescue(&parts_3x3_9887, &errs_3x3_9887, 3),
             "3x3 EC:3 sub-quorum (5 healthy + 1 FileNotFound + 3 Timeout) must trigger quorum rescue"
+        );
+
+        let errs_3x3_missing: Vec<_> = errs_3x3_9887
+            .into_iter()
+            .map(|err| err.map(|_| DiskError::FileNotFound))
+            .collect();
+        assert!(
+            !SetDisks::metadata_needs_quorum_rescue(&parts_3x3_9887, &errs_3x3_missing, 3),
+            "sub-quorum metadata with only clean misses has no peer to probe"
         );
 
         // 6. Sub-half-quorum ErasureReadQuorum (3 healthy + 1 FileNotFound + 5 FaultyDisk) => MUST rescue.
@@ -13714,7 +13719,7 @@ mod dangling_read_tests {
             Some(DiskError::FaultyDisk),
         ];
         assert!(
-            SetDisks::metadata_would_fail_read_quorum(&parts_sub, &errs_sub, 3),
+            SetDisks::metadata_needs_quorum_rescue(&parts_sub, &errs_sub, 3),
             "sub-half-quorum ErasureReadQuorum with bypassed disks must trigger quorum rescue"
         );
 
@@ -13732,7 +13737,7 @@ mod dangling_read_tests {
             Some(DiskError::Timeout),
         ];
         assert!(
-            SetDisks::metadata_would_fail_read_quorum(&parts_sub, &errs_sub_timeout, 3),
+            SetDisks::metadata_needs_quorum_rescue(&parts_sub, &errs_sub_timeout, 3),
             "sub-half-quorum Timeout majority with bypassed disks must trigger quorum rescue"
         );
     }
