@@ -15,13 +15,14 @@
 use super::{
     Bytes, DATA_MOVEMENT_MULTIPART_PREFIX, DiskError, DiskStore, FileInfo, HashMap, HashSet, LOG_COMPONENT_ECSTORE,
     LOG_SUBSYSTEM_SET_DISK, OBJECT_OP_IGNORED_ERRS, ObjProps, OffsetDateTime, SLASH_SEPARATOR, SetDisks, Sha256,
-    TRANSITION_COMPLETE, Uuid, debug, disk, error, file_info_is_valid_for_metadata, hex, reduce_read_quorum_errs, warn,
+    TRANSITION_COMPLETE, Uuid, debug, disk, error, file_info_is_valid_for_metadata, hex, warn,
 };
 use crate::disk::DiskAPI;
 #[cfg(test)]
 use crate::disk::DiskOption;
 #[cfg(test)]
 use crate::disk::endpoint::Endpoint;
+use crate::disk::error_reduce::read_quorum_successes;
 #[cfg(test)]
 use crate::disk::new_disk;
 use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
@@ -32,6 +33,23 @@ use smallvec::SmallVec;
 
 const MAX_INCOMPLETE_OVERWRITE_ROLLBACK_STEPS: usize = 4;
 const EVENT_METADATA_QUORUM: &str = "metadata_quorum";
+
+pub(super) struct MetadataQuorum {
+    pub(super) read_quorum: i32,
+    pub(super) write_quorum: i32,
+    successful_replies: usize,
+}
+
+impl MetadataQuorum {
+    pub(super) fn require_read_quorum(&self, read_quorum: usize) -> disk::error::Result<()> {
+        // The initial vote established successful replies as the winner.
+        // Applying the layout's stricter threshold needs only their count.
+        if self.successful_replies < read_quorum {
+            return Err(DiskError::ErasureReadQuorum);
+        }
+        Ok(())
+    }
+}
 
 pub(super) enum MetadataQuorumFailure {
     Absent(DiskError),
@@ -741,6 +759,7 @@ impl SetDisks {
         default_parity_count: usize,
     ) -> disk::error::Result<(i32, i32)> {
         Self::evaluate_object_quorum(parts_metadata, errs, default_parity_count)
+            .map(|quorum| (quorum.read_quorum, quorum.write_quorum))
             .map_err(|failure| failure.into_logged_error(parts_metadata, errs))
     }
 
@@ -748,7 +767,7 @@ impl SetDisks {
         parts_metadata: &[FileInfo],
         errs: &[Option<DiskError>],
         default_parity_count: usize,
-    ) -> std::result::Result<(i32, i32), MetadataQuorumFailure> {
+    ) -> std::result::Result<MetadataQuorum, MetadataQuorumFailure> {
         if Self::all_not_found_metadata(errs) {
             // Preserve explicit-version absence from the disk replies before
             // the object/API error boundary assigns the S3 error code.
@@ -766,12 +785,15 @@ impl SetDisks {
             parts_metadata.len() / 2
         };
 
-        if let Some(err) = reduce_read_quorum_errs(errs, OBJECT_OP_IGNORED_ERRS, expected_rquorum) {
-            return Err(MetadataQuorumFailure::DiskReplies(err));
-        }
+        let successful_replies =
+            read_quorum_successes(errs, OBJECT_OP_IGNORED_ERRS, expected_rquorum).map_err(MetadataQuorumFailure::DiskReplies)?;
 
         if default_parity_count == 0 {
-            return Ok((parts_metadata.len() as i32, parts_metadata.len() as i32));
+            return Ok(MetadataQuorum {
+                read_quorum: parts_metadata.len() as i32,
+                write_quorum: parts_metadata.len() as i32,
+                successful_replies,
+            });
         }
 
         let parities = Self::list_object_parities(parts_metadata, errs);
@@ -782,7 +804,7 @@ impl SetDisks {
             // A consistent layout can require more replies than the initial
             // half-set probe. Reaching that probe alone is not corruption;
             // only invalid or conflicting healthy replies establish that.
-            let healthy_replies = errs.iter().filter(|err| err.is_none()).count();
+            let healthy_replies = successful_replies;
             let consistent_parity = parities
                 .iter()
                 .find(|&&parity| parity >= 0)
@@ -810,7 +832,11 @@ impl SetDisks {
             data_blocks
         };
 
-        Ok((data_blocks, write_quorum))
+        Ok(MetadataQuorum {
+            read_quorum: data_blocks,
+            write_quorum,
+            successful_replies,
+        })
     }
 
     #[tracing::instrument(level = "debug", skip(disks, parts_metadata))]
@@ -3258,6 +3284,39 @@ mod tests {
                 DiskError::FileCorrupt
             );
         }
+    }
+
+    #[test]
+    fn parity_selection_cannot_lower_the_full_read_reply_threshold() {
+        let parts: Vec<_> = (1..=8)
+            .map(|index| {
+                let mut info = FileInfo::new("bucket/object", 8, 0);
+                info.size = 1024;
+                info.erasure.index = index;
+                info
+            })
+            .collect();
+        let mut errs = [
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+        ];
+        let Ok(quorum) = SetDisks::evaluate_object_quorum(&parts, &errs, 2) else {
+            panic!("five live votes should select the zero-parity layout");
+        };
+        assert_eq!((quorum.read_quorum, quorum.write_quorum), (8, 8));
+        assert_eq!(quorum.require_read_quorum(8), Err(DiskError::ErasureReadQuorum));
+
+        errs.fill(None);
+        let Ok(quorum) = SetDisks::evaluate_object_quorum(&parts, &errs, 2) else {
+            panic!("eight live votes should select the zero-parity layout");
+        };
+        assert_eq!(quorum.require_read_quorum(8), Ok(()));
     }
 
     /// Too few healthy replies remains a genuine quorum condition where a
