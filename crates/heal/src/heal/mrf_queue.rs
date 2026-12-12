@@ -33,7 +33,7 @@ use crate::heal::storage_api::{
     ecstore_with_mrf_lifecycle_writer_fleet_proof,
 };
 use futures::stream::{FuturesUnordered, StreamExt};
-use metrics::{counter, gauge};
+use metrics::{counter, gauge, histogram};
 use rustfs_common::mrf_channel::{
     MRF_MAX_ATTEMPTS, MRF_MAX_DELETE_MARKER_BYTES, MrfDeleteMarkerPurge, MrfDeleteMarkerPurgeIdentity, MrfDurableAdmissionError,
     MrfDurableRepairAnchor, MrfDurableSubmission, MrfIngressResult, MrfIntent, MrfKind,
@@ -44,7 +44,7 @@ use sha2::Digest;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -1259,9 +1259,20 @@ async fn read_mrf_lifecycle_checkpoint(
 /// disk accepted it, so a total write failure keeps the runtime dirty and
 /// the next tick retries the persist.
 async fn write_journal(path: &str, data: &bytes::Bytes) -> bool {
-    let disks = journal_disks().await;
+    write_journal_to_disks(&journal_disks().await, path, data).await
+}
+
+async fn write_journal_to_disks(disks: &[DiskStore], path: &str, data: &bytes::Bytes) -> bool {
+    gauge!("rustfs_heal_mrf_journal_disks").set(metric_f64(disks.len()));
+    let path_label = if path == MRF_SCOPED_JOURNAL_PATH {
+        "scoped"
+    } else if path == MRF_JOURNAL_PATH {
+        "mirror"
+    } else {
+        "other"
+    };
     let results = journal_disk_io_bounded(
-        &disks,
+        disks,
         |disk| {
             let payload = data.clone();
             async move { disk.write_all(super::RUSTFS_META_BUCKET, path, payload).await }
@@ -1269,14 +1280,16 @@ async fn write_journal(path: &str, data: &bytes::Bytes) -> bool {
         Result::is_ok,
     )
     .await;
-    let mut any_persisted = false;
+    let mut persisted = 0_u64;
     for result in results {
         match result {
-            Ok(()) => any_persisted = true,
+            Ok(()) => persisted += 1,
             Err(err) => warn_mrf_journal_write(&err),
         }
     }
-    any_persisted
+    let logical_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX).saturating_mul(persisted);
+    counter!("rustfs_heal_mrf_journal_write_bytes_total", "path" => path_label).increment(logical_bytes);
+    persisted > 0
 }
 
 async fn delete_journal(path: &str) -> bool {
@@ -1909,37 +1922,76 @@ impl MrfRuntime {
     }
 
     async fn flush(&mut self) -> bool {
+        let flush_started = Instant::now();
         // A new snapshot or compatibility mirror must never replace an owner
         // whose lifecycle records this process could not read completely.
         if !self.replay_readable {
+            histogram!(
+                "rustfs_heal_mrf_flush_seconds",
+                "path" => "checkpoint",
+                "result" => "skipped"
+            )
+            .record(flush_started.elapsed().as_secs_f64());
             return false;
         }
         if self.partial_writes.pending_lifecycle_transition.is_some() {
-            return self.flush_pending_lifecycle(None).await;
+            let persisted = self.flush_pending_lifecycle(None).await;
+            let result = if persisted { "persisted" } else { "failed" };
+            histogram!(
+                "rustfs_heal_mrf_flush_seconds",
+                "path" => "pending_lifecycle",
+                "result" => result
+            )
+            .record(flush_started.elapsed().as_secs_f64());
+            return persisted;
         }
+        let snapshot_started = Instant::now();
         let MrfCheckpointRecords {
             authoritative,
             legacy,
             lifecycle,
         } = self.snapshot();
+        histogram!("rustfs_heal_mrf_flush_phase_seconds", "phase" => "snapshot").record(snapshot_started.elapsed().as_secs_f64());
+        histogram!("rustfs_heal_mrf_flush_component_bytes", "component" => "authoritative")
+            .record(metric_f64(authoritative.len()));
+        histogram!("rustfs_heal_mrf_flush_component_bytes", "component" => "legacy").record(metric_f64(legacy.len()));
         if lifecycle.len() != self.partial_writes.depth() {
+            histogram!(
+                "rustfs_heal_mrf_flush_seconds",
+                "path" => "checkpoint",
+                "result" => "skipped"
+            )
+            .record(flush_started.elapsed().as_secs_f64());
             return false;
         }
         let lifecycle_byte_limit = self.config.journal_max_bytes.saturating_mul(4);
         let lifecycle_checkpoint = if lifecycle.is_empty() {
             None
         } else {
-            let Some(checkpoint) = encode_mrf_lifecycle_checkpoint(
+            let lifecycle_started = Instant::now();
+            let checkpoint = encode_mrf_lifecycle_checkpoint(
                 self.lifecycle_format_version,
                 self.checkpoint_owner,
                 self.next_checkpoint_sequence,
                 lifecycle,
                 lifecycle_byte_limit,
-            ) else {
+            );
+            histogram!("rustfs_heal_mrf_flush_phase_seconds", "phase" => "lifecycle")
+                .record(lifecycle_started.elapsed().as_secs_f64());
+            let Some(checkpoint) = checkpoint else {
+                histogram!(
+                    "rustfs_heal_mrf_flush_seconds",
+                    "path" => "checkpoint",
+                    "result" => "skipped"
+                )
+                .record(flush_started.elapsed().as_secs_f64());
                 return false;
             };
             Some(bytes::Bytes::from(checkpoint))
         };
+        histogram!("rustfs_heal_mrf_flush_component_bytes", "component" => "lifecycle")
+            .record(metric_f64(lifecycle_checkpoint.as_ref().map_or(0, |bytes| bytes.len())));
+        let checkpoint_started = Instant::now();
         let (committed_persisted, committed_on_disk) = if authoritative.is_empty() {
             (true, false)
         } else {
@@ -1972,8 +2024,21 @@ impl MrfRuntime {
                 }
             }
         };
-        self.finish_flush(&authoritative, &legacy, committed_persisted, committed_on_disk)
-            .await
+        histogram!("rustfs_heal_mrf_flush_phase_seconds", "phase" => "checkpoint")
+            .record(checkpoint_started.elapsed().as_secs_f64());
+        let journal_started = Instant::now();
+        let persisted = self
+            .finish_flush(&authoritative, &legacy, committed_persisted, committed_on_disk)
+            .await;
+        histogram!("rustfs_heal_mrf_flush_phase_seconds", "phase" => "journal").record(journal_started.elapsed().as_secs_f64());
+        let result = if persisted { "persisted" } else { "failed" };
+        histogram!(
+            "rustfs_heal_mrf_flush_seconds",
+            "path" => "checkpoint",
+            "result" => result
+        )
+        .record(flush_started.elapsed().as_secs_f64());
+        persisted
     }
 
     async fn pending_lifecycle_commit_matches(
@@ -2978,6 +3043,7 @@ async fn run_mrf_consumer_with_stop(
                     }
                     return;
                 }
+                histogram!("rustfs_heal_mrf_durable_batch_size").record(metric_f64(received));
                 let mut responses = Vec::with_capacity(received);
                 for submission in durable_batch.drain(..) {
                     match runtime.admit_partial_write(submission.intent, submission.source_bucket_incarnation_id) {
@@ -2986,7 +3052,11 @@ async fn run_mrf_consumer_with_stop(
                     }
                 }
                 if !responses.is_empty() {
+                    let flush_started = Instant::now();
                     let persisted = runtime.flush().await;
+                    let result = if persisted { "persisted" } else { "failed" };
+                    histogram!("rustfs_heal_mrf_durable_flush_seconds", "result" => result)
+                        .record(flush_started.elapsed().as_secs_f64());
                     for response in responses {
                         let _ = response.send(if persisted { Ok(()) } else { Err(MrfDurableAdmissionError::Persistence) });
                     }
@@ -3414,6 +3484,7 @@ mod tests {
     #[cfg(feature = "dst")]
     mod dst_admission_tests;
     mod empty_events_tests;
+    mod flush_metrics_tests;
     mod lifecycle_replay_tests;
     mod lifecycle_v2_reader_tests;
     mod owned_shutdown_tests;
