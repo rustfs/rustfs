@@ -114,7 +114,7 @@
     }
   ],
   "upgrade_sources": {
-    "basis": "The four previous-release sources pinned in .github/workflows/e2e-upgrade.yml are exercised today (source.version / source.asset / source.sha256). No other N-1/N-2 compatibility is claimed, and these digests are not inferred from tags.",
+    "basis": "The release matrix retains the pinned 1.0.5, 1.0.1 and 1.0.0-beta.11 sources. 1.0.0-rc.5 compatibility is no longer required or certified. The hosted compatibility workflow may exercise additional legacy sources; these exact asset digests are not inferred from tags.",
     "sources": [
       {
         "version": "1.0.5",
@@ -127,12 +127,6 @@
         "role": "N-1",
         "artifact_name": "rustfs-linux-x86_64-gnu-v1.0.1.zip",
         "artifact_sha256": "9742e183cb0dfb0d48fa909797af572fe47b7f827569036baa4156e0d3958ee5"
-      },
-      {
-        "version": "1.0.0-rc.5",
-        "role": "N-2",
-        "artifact_name": "rustfs-linux-x86_64-gnu-v1.0.0-rc.5.zip",
-        "artifact_sha256": "3ee8df71e8edcfada533be452c4135868f697bc515460ae97b027313eade7a3d"
       },
       {
         "version": "1.0.0-beta.11",

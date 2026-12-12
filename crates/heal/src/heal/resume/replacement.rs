@@ -663,7 +663,11 @@ impl ResumeManager {
             drop(state);
             return self.save_state_strict().await;
         }
-        state.error_message = Some(error.to_string());
+        // A new explicit deadline cannot recreate the legacy re-arm signal.
+        state.error_message = Some(match error {
+            Error::TaskTimeout => "Automatic replacement execution timed out".to_string(),
+            _ => error.to_string(),
+        });
         // `max_retries` bounds rebuild attempts. Only a failure after the
         // target was formatted and the generation entered `Rebuilding` is one;
         // format fences, handoffs, and ownership or generation conflicts keep

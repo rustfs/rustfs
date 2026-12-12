@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) use rustfs_replication::resync::RESYNC_SCAN_INCOMPLETE_ERROR;
 pub(crate) use rustfs_replication::{DeleteRetryRecord, DeleteRetryTarget};
 
 use super::replication_error_boundary::{Error, Result};

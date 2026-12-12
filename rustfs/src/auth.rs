@@ -515,7 +515,21 @@ pub fn get_condition_values_with_client_info(
     remote_addr: Option<SocketAddr>,
     client_info: Option<&ClientInfo>,
 ) -> HashMap<String, Vec<String>> {
-    condition_values(header, cred, version_id, region, remote_addr, None, client_info)
+    let root = current_action_credentials().unwrap_or_default();
+    let principal = AuthzPrincipal::new(cred, &root.access_key);
+    condition_values(header, &principal, version_id, region, remote_addr, None, client_info)
+}
+
+/// Derive admin policy conditions using the root of the serving instance.
+pub(crate) fn get_scoped_admin_condition_values(
+    header: &HeaderMap,
+    cred: &Credentials,
+    remote_addr: Option<SocketAddr>,
+    client_info: Option<&ClientInfo>,
+    root_access_key: &str,
+) -> HashMap<String, Vec<String>> {
+    let principal = AuthzPrincipal::new(cred, root_access_key);
+    condition_values(header, &principal, None, None, remote_addr, None, client_info)
 }
 
 /// Get condition values for policy evaluation with optional query-string values.
@@ -538,7 +552,9 @@ pub fn get_condition_values_with_query(
     remote_addr: Option<SocketAddr>,
     query: Option<&str>,
 ) -> HashMap<String, Vec<String>> {
-    condition_values(header, cred, version_id, region, remote_addr, query, None)
+    let root = current_action_credentials().unwrap_or_default();
+    let principal = AuthzPrincipal::new(cred, &root.access_key);
+    condition_values(header, &principal, version_id, region, remote_addr, query, None)
 }
 
 /// The condition values the legacy edge evaluates policies with: what
@@ -546,15 +562,13 @@ pub fn get_condition_values_with_query(
 /// the secret headers [`facts::forward_secret_headers`] still copies in.
 fn condition_values(
     header: &HeaderMap,
-    cred: &Credentials,
+    principal: &AuthzPrincipal<'_>,
     version_id: Option<&str>,
     region: Option<rustfs_s3_types::Region>,
     remote_addr: Option<SocketAddr>,
     query: Option<&str>,
     client_info: Option<&ClientInfo>,
 ) -> HashMap<String, Vec<String>> {
-    let root = current_action_credentials().unwrap_or_default();
-    let principal = AuthzPrincipal::new(cred, &root.access_key);
     let target = AuthzTarget {
         action: Action::None,
         bucket: "",
@@ -564,7 +578,7 @@ fn condition_values(
     };
     let request_facts =
         AuthzFacts::from_request_parts(header, query, remote_addr, client_info, target, OffsetDateTime::now_utc());
-    let mut conditions = facts::build_conditions(&principal, &request_facts);
+    let mut conditions = facts::build_conditions(principal, &request_facts);
     facts::forward_secret_headers(header, &mut conditions);
     conditions
 }

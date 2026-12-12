@@ -1042,6 +1042,248 @@ async fn live_root_reads_strictly_from_server_context_and_ignores_global_signing
 }
 
 #[tokio::test]
+#[serial_test::serial]
+async fn scoped_iam_signature_lookup_does_not_accept_ambient_root_secret_for_same_key_user() {
+    let _ = rustfs_credentials::init_global_action_credentials(
+        Some("ambient-collision-root".to_owned()),
+        Some("ambient-collision-secret".to_owned()),
+    );
+    let ambient_root = rustfs_credentials::get_global_action_cred().expect("ambient root credentials");
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .prefix("storage_units_signature_isolation")
+        .disk_count(1)
+        .init_bucket_metadata(true)
+        .build()
+        .await;
+    use rustfs_iam::store::object::{IAM_CONFIG_PREFIX, ObjectStore};
+    use rustfs_iam::store::{Store as _, UserType};
+    use rustfs_policy::policy::Policy;
+    ObjectStore::new(env.ecstore.clone())
+        .save_iam_config(serde_json::json!({"version":1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+        .await
+        .expect("initialize isolated IAM format");
+    let iam = rustfs_iam::build_iam_sys(env.ecstore.clone())
+        .await
+        .expect("initialize isolated IAM");
+    let context = Arc::new(crate::runtime_sources::AppContext::with_default_interfaces(
+        env.ecstore.clone(),
+        iam.clone(),
+        Arc::new(rustfs_kms::KmsServiceManager::new()),
+    ));
+    const SCOPED_ROOT_KEY: &str = "scoped-collision-root";
+    const SCOPED_ROOT_SECRET: &str = "scoped-collision-root-secret";
+    const SCOPED_USER_SECRET: &str = "scoped-user-different-secret";
+    let scoped_root = rustfs_credentials::Credentials {
+        access_key: SCOPED_ROOT_KEY.to_owned(),
+        secret_key: SCOPED_ROOT_SECRET.to_owned(),
+        status: "on".to_owned(),
+        ..Default::default()
+    };
+    assert!(context.publish_action_credentials(scoped_root.clone()));
+    rustfs_iam::sys::with_scoped_root_credentials(Some(scoped_root), async {
+        iam.create_user(
+            &ambient_root.access_key,
+            &rustfs_madmin::AddOrUpdateUserReq {
+                secret_key: SCOPED_USER_SECRET.to_owned(),
+                policy: None,
+                status: rustfs_madmin::AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create same-key ordinary user in scoped server");
+    })
+    .await;
+    // A same-key user must not satisfy a policy restricted to Account principals.
+    iam.set_policy(
+        "storage-units-account-only",
+        Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"admin:ConfigUpdate","Condition":{"StringEquals":{"aws:principaltype":"Account"}}}]}"#,
+        )
+        .expect("parse conditional policy"),
+    )
+    .await
+    .expect("store conditional policy");
+    iam.policy_db_set(&ambient_root.access_key, UserType::Reg, false, "storage-units-account-only")
+        .await
+        .expect("attach conditional policy");
+    // A listener whose slot is not installed yet must not borrow a ready
+    // ambient IAM even when another instance in this process is serving.
+    let slot = ServerContextSlot::new();
+    let lookup = ServerIam {
+        server_ctx: slot.clone(),
+    };
+    crate::runtime_sources::with_test_global_app_context(context.clone(), async {
+        assert!(
+            crate::runtime_sources::current_app_context()
+                .expect("ambient context")
+                .iam()
+                .is_ready()
+        );
+        assert!(!lookup.is_ready(), "uninstalled slot must not report ambient IAM as ready");
+        assert!(matches!(
+            lookup.check_key(&ambient_root.access_key).await,
+            Err(IamError::IamSysNotInitialized)
+        ));
+    })
+    .await;
+    assert!(slot.install(context));
+    assert!(lookup.is_ready(), "the listener is usable after its own IAM is installed");
+    let (identity, valid) = lookup.check_key(&ambient_root.access_key).await.expect("scoped IAM lookup");
+    assert!(valid);
+    assert_eq!(
+        identity.expect("scoped user resolves").credentials.secret_key,
+        SCOPED_USER_SECRET,
+        "signature verification must use the scoped user's secret, not ambient root"
+    );
+
+    // The transport handoff cannot be used before admission, shared with
+    // another request, consumed twice, or repopulated after consumption.
+    let unsigned = || {
+        request(Method::PUT, "/minio/admin/v3/storage-units")
+            .body(Empty::<Bytes>::new())
+            .expect("valid static storage-unit request")
+    };
+    let mut wire = unsigned();
+    let mut independent_wire = unsigned();
+    super::control_plane::attach_head(&mut wire);
+    super::control_plane::attach_head(&mut independent_wire);
+    let head = wire
+        .extensions()
+        .get::<super::control_plane::ClaimedHead>()
+        .expect("attached head");
+    let independent_head = independent_wire
+        .extensions()
+        .get::<super::control_plane::ClaimedHead>()
+        .expect("independent head");
+    assert!(head.take_storage_units_update().is_err());
+    let authorized = crate::admin::operation::test_support::TestRequest::new(Method::PUT, "/minio/admin/v3/storage-units")
+        .extension(slot.clone())
+        .credentials(SCOPED_ROOT_KEY, SCOPED_ROOT_SECRET, None)
+        .build();
+    use crate::admin::handlers::storage_units::AuthorizedStorageUnitsUpdate;
+    let permit = AuthorizedStorageUnitsUpdate::authorize(authorized.envelope())
+        .await
+        .expect("root may update");
+    head.record_storage_units_update(permit).expect("record first authorization");
+    assert!(independent_head.take_storage_units_update().is_err());
+    assert!(head.take_storage_units_update().is_ok());
+    assert!(head.take_storage_units_update().is_err());
+    let permit = AuthorizedStorageUnitsUpdate::authorize(authorized.envelope())
+        .await
+        .expect("obtain second test permit");
+    assert!(head.record_storage_units_update(permit).is_err());
+
+    let permit = AuthorizedStorageUnitsUpdate::authorize(authorized.envelope())
+        .await
+        .expect("authorize before simulated topology cutover");
+    let replacement = Arc::new(crate::runtime_sources::AppContext::with_default_interfaces(
+        env.ecstore.clone(),
+        iam.clone(),
+        Arc::new(rustfs_kms::KmsServiceManager::new()),
+    ));
+    let previous = slot.swap_app_context(replacement).expect("swap serving context");
+    let error = permit
+        .apply(rustfs_s3_types::Body::from(r#"{"mode":"decimal"}"#), None)
+        .await
+        .expect_err("a permit must not write after the serving context changes");
+    assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::ServiceUnavailable);
+    slot.swap_app_context(previous).expect("restore serving fixture context");
+
+    let assembly = GatewayAssembly {
+        server_ctx: slot.clone(),
+        root_access_key: SCOPED_ROOT_KEY.to_owned(),
+        root_secret_key: SCOPED_ROOT_SECRET.to_owned(),
+        ..assembly()
+    };
+    let router = crate::admin::make_admin_router(false, slot).expect("production admin router");
+    let stack = GatewayStack::assemble_control_plane(assembly, Arc::new(router)).expect("control plane assembles");
+    for method in [Method::GET, Method::PUT] {
+        let path = "/rustfs/admin/v3/storage-units";
+        let (status, _, body) = answer(&stack, request(method.clone(), path)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "unsigned {method}: {body}");
+        let presigned = signed_request(Signed::Query, method.clone(), path, "", SCOPED_ROOT_KEY, SCOPED_ROOT_SECRET);
+        let (status, _, body) = answer_request(&stack, presigned).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "presigned {method}: {body}");
+    }
+    let request = signed_request(
+        Signed::Header,
+        Method::GET,
+        "/rustfs/admin/v3/storage-units",
+        "",
+        &ambient_root.access_key,
+        &ambient_root.secret_key,
+    );
+    let (status, _, body) = answer_request(&stack, request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("<Code>SignatureDoesNotMatch</Code>"), "{body}");
+
+    let own_request = signed_request(
+        Signed::Header,
+        Method::GET,
+        "/rustfs/admin/v3/storage-units",
+        "",
+        &ambient_root.access_key,
+        SCOPED_USER_SECRET,
+    );
+    let (own_status, _, own_body) = answer_request(&stack, own_request).await;
+    assert_eq!(own_status, StatusCode::OK, "{own_body}");
+    assert!(own_body.contains("\"mode\":\"binary\""), "{own_body}");
+    assert!(own_body.contains("\"can_update\":false"), "{own_body}");
+
+    let alias_read = signed_request(
+        Signed::Header,
+        Method::GET,
+        "/minio/admin/v3/storage-units",
+        "",
+        &ambient_root.access_key,
+        SCOPED_USER_SECRET,
+    );
+    let (alias_status, _, alias_body) = answer_request(&stack, alias_read).await;
+    assert_eq!(alias_status, StatusCode::OK, "{alias_body}");
+    assert!(alias_body.contains("\"mode\":\"binary\""), "{alias_body}");
+
+    let denied_payload = Bytes::from_static(br#"{"mode":"decimal"}"#);
+    let denied_write = signed_body_request(
+        Method::PUT,
+        "/rustfs/admin/v3/storage-units",
+        "",
+        &ambient_root.access_key,
+        SCOPED_USER_SECRET,
+        denied_payload.clone(),
+    );
+    let (unread, denied_bytes_read) = crate::server::gateway_handlers::test_support::CountedBody::new(denied_payload.len());
+    let denied_response = stack.call(denied_write.map(|_| unread)).await;
+    assert_eq!(denied_response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(denied_bytes_read.load(std::sync::atomic::Ordering::SeqCst), 0, "denied update read body");
+
+    let update = signed_body_request(
+        Method::PUT,
+        "/minio/admin/v3/storage-units",
+        "",
+        SCOPED_ROOT_KEY,
+        SCOPED_ROOT_SECRET,
+        Bytes::from_static(br#"{"mode":"decimal"}"#),
+    );
+    let (update_status, _, update_body) = answer_body_request(&stack, update).await;
+    assert_eq!(update_status, StatusCode::OK, "{update_body}");
+    assert!(update_body.contains("\"mode\":\"decimal\""), "{update_body}");
+    assert!(update_body.contains("\"can_update\":true"), "{update_body}");
+
+    let read_after_update = signed_request(
+        Signed::Header,
+        Method::GET,
+        "/rustfs/admin/v3/storage-units",
+        "",
+        &ambient_root.access_key,
+        SCOPED_USER_SECRET,
+    );
+    let (read_status, _, read_body) = answer_request(&stack, read_after_update).await;
+    assert_eq!(read_status, StatusCode::OK, "{read_body}");
+    assert!(read_body.contains("\"mode\":\"decimal\""), "{read_body}");
+    assert!(read_body.contains("\"can_update\":false"), "{read_body}");
+}
+
+#[tokio::test]
 async fn upload_ceilings_admit_5_gib_framed_upload_and_refuse_above_5_gib_before_body_read() {
     use crate::server::gateway_handlers::test_support::signed_streaming_trailer_request;
     use rustfs_gateway::{Handler, HandlerError, HandlerResult, Req, dto};

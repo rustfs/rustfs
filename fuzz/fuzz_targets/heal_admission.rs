@@ -138,7 +138,59 @@ thread_local! {
     });
 }
 
+#[cfg(feature = "core")]
+fn check_replacement_timeout_rearm(input: &[u8]) {
+    use rustfs_heal::heal::resume::{ReplacementPhase, ReplacementTargetIdentity, ResumeState};
+
+    let id = Uuid::from_u128(1).to_string();
+    let mut state = ResumeState::new(id.clone(), "erasure_set".into(), "pool_0_set_0".into(), vec![]);
+    state.replacement_generation = Some(id);
+    state.replacement_phase = ReplacementPhase::Rebuilding;
+    state.replacement_execution_protocol = 1;
+    state.replacement_targets = vec!["target-a".into()];
+    state.replacement_target_identities = vec![ReplacementTargetIdentity {
+        endpoint: "target-a".into(),
+        canonical_path: "/mount/a".into(),
+        physical_device_ids: vec!["device-a".into()],
+        filesystem_identity: "1:2:3".into(),
+    }];
+    state.max_retries = 3;
+    state.retry_count = 3;
+    state.error_message = Some("Heal task timeout".into());
+    assert!(state.legacy_replacement_timeout_can_rearm_for_test());
+
+    if let Some((&mutation, input)) = input.split_first() {
+        match mutation % 11 {
+            0 => {
+                let text = String::from_utf8_lossy(&input[..input.len().min(256)]);
+                if text == "Heal task timeout" {
+                    return;
+                }
+                state.error_message = Some(text.into_owned());
+            }
+            1 => state.replacement_phase = ReplacementPhase::Intent,
+            2 => state.replacement_phase = ReplacementPhase::Abandoned,
+            3 => state.completed = true,
+            4 => state.replacement_generation = Some(Uuid::from_u128(2).to_string()),
+            5 => state.replacement_execution_protocol = 0,
+            6 => state.retry_count = 2,
+            7 => state.max_retries = 0,
+            8 => state.replacement_target_identities[0].endpoint = "other-target".into(),
+            9 => {
+                state.replacement_targets.push(state.replacement_targets[0].clone());
+                state
+                    .replacement_target_identities
+                    .push(state.replacement_target_identities[0].clone());
+            }
+            _ => state.set_disk_id = "malformed-set".into(),
+        }
+        assert!(!state.legacy_replacement_timeout_can_rearm_for_test());
+    }
+}
+
 fuzz_target!(|input: &[u8]| {
+    #[cfg(feature = "core")]
+    check_replacement_timeout_rearm(input);
     check_durable_receipts(input, MrfVerifiedRepairDisposition::AuthoritativelyAbsent, None);
     check_durable_receipts(
         input,

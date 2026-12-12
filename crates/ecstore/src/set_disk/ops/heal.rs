@@ -916,19 +916,38 @@ impl SetDisks {
         version_id: &str,
         targets: &[String],
     ) -> disk::error::Result<bool> {
-        let disks = self.get_disks_internal().await;
-
-        let mut target_disks = Vec::with_capacity(targets.len());
-
-        for target in targets {
-            let Some(index) = self.set_endpoints.iter().position(|endpoint| endpoint.to_string() == *target) else {
-                return Ok(false);
-            };
-            let Some(disk) = disks.get(index).and_then(Option::as_ref) else {
-                return Ok(false);
-            };
-            target_disks.push(disk.clone());
+        if targets.is_empty() {
+            return Ok(true);
         }
+        let requested_version = if version_id.is_empty() {
+            None
+        } else {
+            let Ok(version) = Uuid::parse_str(version_id) else {
+                return Ok(false);
+            };
+            Some(version)
+        };
+
+        // Select only the admitted slots from a single live snapshot. Do not
+        // hold the topology lock over disk I/O or retain handles across reads.
+        let target_disks = {
+            let disks = self.disks.read().await;
+            let mut target_disks = smallvec::SmallVec::<[DiskStore; 1]>::new();
+            for target in targets {
+                let Some(index) = self
+                    .set_endpoints
+                    .iter()
+                    .position(|endpoint| endpoint.display_name() == target.as_str())
+                else {
+                    return Ok(false);
+                };
+                let Some(disk) = disks.get(index).and_then(Option::as_ref) else {
+                    return Ok(false);
+                };
+                target_disks.push(disk.clone());
+            }
+            target_disks
+        };
 
         let read_options = ReadOptions {
             incl_free_versions: false,
@@ -952,17 +971,11 @@ impl SetDisks {
                 if !file_info_is_valid_for_metadata(&file_info) {
                     return Ok(false);
                 }
-                if !version_id.is_empty() {
-                    let Ok(requested_version) = Uuid::parse_str(version_id) else {
-                        return Ok(false);
-                    };
-                    // Treat absent and nil UUID metadata as the same null slot.
-                    let actual_version = file_info.version_id.filter(|version_id| !version_id.is_nil());
-                    if (requested_version.is_nil() && actual_version.is_some())
-                        || (!requested_version.is_nil() && actual_version != Some(requested_version))
-                    {
-                        return Ok(false);
-                    }
+                // Treat absent and nil UUID metadata as the same null slot.
+                if requested_version.is_some_and(|version| {
+                    file_info.version_id.filter(|id| !id.is_nil()) != Some(version).filter(|id| !id.is_nil())
+                }) {
+                    return Ok(false);
                 }
                 if file_info.is_canonical_delete_marker() || file_info.is_remote() {
                     return Ok(true);

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use crate::http::{
     AMZ_BUCKET_REPLICATION_STATUS, AMZ_OBJECT_TAGGING, SSEC_ALGORITHM_HEADER, SSEC_KEY_HEADER, SSEC_KEY_MD5_HEADER,
-    SUFFIX_REPLICATION_RESET_STATUS, SUFFIX_REPLICATION_STATUS, get_consistent_internal_metadata, get_header_metadata,
+    SUFFIX_REPLICATION_STATUS, get_consistent_internal_metadata, legacy_reset_status,
 };
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
 use time::OffsetDateTime;
@@ -316,51 +316,33 @@ pub fn resync_target_for_object(
     reset_before_date: Option<OffsetDateTime>,
     status: ReplicationStatusType,
 ) -> ResyncTargetDecision {
-    let rs = object
+    // Without a reset, only an untracked version can need an existing-object copy.
+    if reset_id.is_empty() && !status.is_empty() {
+        return ResyncTargetDecision::default();
+    }
+
+    let stamp = object
         .user_defined
         .get(target_reset_header(arn).as_str())
-        .cloned()
-        .or_else(|| get_header_metadata(object.user_defined, SUFFIX_REPLICATION_RESET_STATUS));
-
-    let mut dec = ResyncTargetDecision::default();
-
+        .map(String::as_str)
+        .or_else(|| legacy_reset_status(object.user_defined));
     let mod_time = object.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH);
 
-    let Some(rs) = rs else {
-        let reset_before_date = reset_before_date.unwrap_or(OffsetDateTime::UNIX_EPOCH);
-        if !reset_id.is_empty() && mod_time <= reset_before_date {
-            dec.replicate = true;
-            return dec;
+    let replicate = match stamp {
+        None => {
+            status.is_empty() || (!reset_id.is_empty() && mod_time <= reset_before_date.unwrap_or(OffsetDateTime::UNIX_EPOCH))
         }
-
-        dec.replicate = status == ReplicationStatusType::Empty;
-
-        return dec;
+        Some(stamp) => {
+            !reset_id.is_empty()
+                && reset_before_date.is_some_and(|cutoff| mod_time <= cutoff)
+                && stamp.split_once(';').is_some_and(|(_, previous_id)| previous_id != reset_id)
+        }
     };
 
-    let Some(reset_before_date) = reset_before_date else {
-        return dec;
-    };
-
-    if reset_id.is_empty() {
-        return dec;
+    ResyncTargetDecision {
+        replicate,
+        ..Default::default()
     }
-
-    let parts: Vec<&str> = rs.splitn(2, ';').collect();
-
-    if parts.len() != 2 {
-        return dec;
-    }
-
-    let new_reset = parts[1] != reset_id;
-
-    if !new_reset && status == ReplicationStatusType::Completed {
-        return dec;
-    }
-
-    dec.replicate = new_reset && mod_time <= reset_before_date;
-
-    dec
 }
 
 #[cfg(test)]
@@ -814,6 +796,25 @@ mod tests {
             resync_target_for_object(&object, "arn:target", "new-reset", Some(reset_before), ReplicationStatusType::Completed);
 
         assert!(decision.replicate);
+    }
+
+    #[test]
+    fn resync_target_preserves_stamp_precedence_and_rejects_a_malformed_stamp() {
+        let arn = "arn:target";
+        let cutoff = OffsetDateTime::UNIX_EPOCH + Duration::seconds(30);
+        for (target_stamp, expected) in [(None, true), (Some("stamp;current"), false), (Some("malformed"), false)] {
+            let mut metadata = HashMap::from([("x-minio-replication-reset-status".to_owned(), "stamp;older".to_owned())]);
+            if let Some(stamp) = target_stamp {
+                metadata.insert(target_reset_header(arn), stamp.to_owned());
+            }
+
+            let object = ReplicationResyncTargetObject {
+                mod_time: Some(OffsetDateTime::UNIX_EPOCH),
+                user_defined: &metadata,
+            };
+            let decision = resync_target_for_object(&object, arn, "current", Some(cutoff), ReplicationStatusType::Failed);
+            assert_eq!(decision.replicate, expected, "per-target stamp {target_stamp:?}");
+        }
     }
 
     #[test]

@@ -802,8 +802,33 @@ impl ECStore {
         self.pools.iter().flat_map(|pool| pool.disk_set.iter().cloned()).collect()
     }
 
+    /// Maximum sets per pool that replicate scanner pause-backlog across every set.
+    /// Ultra-wide pools (`> 32` sets, e.g. 64..256 sets on 256-node / 4,096-drive
+    /// deployments) default to a deterministic 3-set spread cohort (`0`, `len/2`,
+    /// `len-1`) while dynamically expanding to full membership whenever a legacy
+    /// commit/stable proof references sets outside that cohort.
+    pub const SCANNER_PAUSE_BACKLOG_COHORT_POOL_THRESHOLD: usize = 32;
+
+    /// Deterministic bounded cohort for an ultra-wide pool (`> 32` sets).
+    /// Pools with up to 32 sets retain every set unchanged.
+    pub fn select_scanner_pause_backlog_cohort_sets(
+        disk_set: &[Arc<crate::set_disk::SetDisks>],
+    ) -> Vec<Arc<crate::set_disk::SetDisks>> {
+        if disk_set.len() <= Self::SCANNER_PAUSE_BACKLOG_COHORT_POOL_THRESHOLD {
+            return disk_set.to_vec();
+        }
+        let mid = disk_set.len() / 2;
+        let last = disk_set.len() - 1;
+        vec![
+            Arc::clone(&disk_set[0]),
+            Arc::clone(&disk_set[mid]),
+            Arc::clone(&disk_set[last]),
+        ]
+    }
+
     /// Retain every member named by existing pause-backlog commit proofs.
-    /// Shrinking this cohort requires a durable membership handoff first.
+    /// Callers may probe `select_scanner_pause_backlog_cohort_sets` first and
+    /// fall back to all sets whenever legacy membership is discovered.
     pub(crate) fn select_scanner_pause_backlog_pool_sets(
         disk_set: &[Arc<crate::set_disk::SetDisks>],
     ) -> Vec<Arc<crate::set_disk::SetDisks>> {
