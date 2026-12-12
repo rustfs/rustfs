@@ -642,6 +642,10 @@ pub(super) fn service_config(body_read_timeout: Duration, max_buffered_body_byte
         .without_deadline(HandlerDeadlineClass::Extended)
         .without_commit_progress_deadline();
     ServiceConfig::new(max_buffered_body_bytes)
+        .with_implicit_sigv4_payload_under(
+            rustfs_gateway_dialect_rustfs_admin::TABLE_CATALOG_PREFIXES,
+            &[rustfs_gateway::sig::SigService::S3, rustfs_gateway::sig::SigService::S3Tables],
+        )
         .with_upload_object_ceiling(MAX_SINGLE_PUT_OBJECT_SIZE)
         .with_handler_deadlines(handlers)
         .with_request_body_deadlines(body_deadlines(body_read_timeout))
