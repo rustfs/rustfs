@@ -461,6 +461,35 @@ fn native_put_projection_preserves_unvalidated_write_fields() {
 }
 
 #[test]
+fn checksum_scope_of_a_single_part_put_response() {
+    let put = || PutObjectWriteOutput {
+        e_tag: Some("900150983cd24fb0d6963f7d28e17f72".to_owned()),
+        ..Default::default()
+    };
+    let mut standard = put();
+    standard.checksum_crc32 = Some("NSRBwg==".to_owned());
+    let mut extended = put();
+    extended.headers.insert(
+        "x-amz-checksum-sha512",
+        HeaderValue::from_static("3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkpkqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw=="),
+    );
+    let mut unrelated = put();
+    unrelated
+        .headers
+        .insert("x-amz-meta-transport", HeaderValue::from_static("rdma"));
+    for (name, value, expected) in [
+        ("verified CRC32", standard, Some("FULL_OBJECT")),
+        ("verified SHA512", extended, Some("FULL_OBJECT")),
+        ("no checksum", put(), None),
+        ("unrelated response header", unrelated, None),
+    ] {
+        let response = native_output(value).unwrap();
+        let checksum_type = response.output().unwrap().checksum_type.as_ref().map(|value| value.as_str());
+        assert_eq!(checksum_type, expected, "{name}");
+    }
+}
+
+#[test]
 fn native_put_response_refuses_a_missing_etag() {
     let error = match native_output(PutObjectWriteOutput::default()) {
         Ok(_) => panic!("an absent ETag must not become an empty tag"),
