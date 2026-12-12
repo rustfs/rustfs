@@ -332,6 +332,7 @@ impl DefaultMultipartUsecase {
             key: object_key,
             upload_id,
             checksum_type: requested_checksum_type,
+            mpu_object_size,
             if_match,
             if_none_match,
             sse_customer_algorithm,
@@ -400,6 +401,8 @@ impl DefaultMultipartUsecase {
 
         let mut opts = get_complete_multipart_upload_opts_with_replication_authorization(headers, replication_authorized)
             .map_err(ApiError::from)?;
+        opts.expected_multipart_object_size = mpu_object_size;
+        opts.expected_multipart_checksum_type = requested_checksum_type.as_ref().map(|kind| kind.as_str().to_owned());
         origin.apply_bucket_guard(&envelope, &bucket, &mut opts)?;
         if origin.is_managed() {
             opts.preserve_delete_marker = true;
@@ -1092,8 +1095,15 @@ mod tests {
                 .await
                 .expect("write compressed multipart part");
             let staged_etag = staged_part.etag.expect("staged compressed part should have an ETag");
-            let input = completion_input(&bucket, object, &upload.upload_id, vec![completion_part(1, Some(&staged_etag))]);
-            Box::pin(usecase.execute_complete_multipart_upload(owned_envelope(Method::POST), input))
+            let complete = |size| {
+                let mut input =
+                    completion_input(&bucket, object, &upload.upload_id, vec![completion_part(1, Some(&staged_etag))]);
+                input.mpu_object_size = Some(size);
+                Box::pin(usecase.execute_complete_multipart_upload(owned_envelope(Method::POST), input))
+            };
+            let err = complete(128).await.expect_err("stored size is not the logical object size");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+            complete(actual_size)
                 .await
                 .expect("compressed multipart completion should succeed");
 
@@ -2480,5 +2490,24 @@ mod tests {
             .await
             .expect("matching composite checksum should complete");
         assert_eq!(output.checksum_sha256.as_deref(), Some(composite_sha256.as_str()));
+
+        for digest in [whole_sha256, format!("{}-1", composite_base.encoded)] {
+            let replay =
+                completion_with_header("x-amz-checksum-sha256", HeaderValue::from_str(&digest).expect("replay checksum"));
+            let error = usecase
+                .execute_complete_multipart_upload(replay, input())
+                .await
+                .expect_err("wrong digest or part count");
+            assert_eq!(error.code(), &S3ErrorCode::BadDigest);
+        }
+        let replay = completion_with_header(
+            "x-amz-checksum-sha256",
+            HeaderValue::from_str(&composite_sha256).expect("matching replay checksum"),
+        );
+        let replayed = usecase
+            .execute_complete_multipart_upload(replay, input())
+            .await
+            .expect("matching replay");
+        assert_eq!(replayed.e_tag, output.e_tag);
     }
 }
