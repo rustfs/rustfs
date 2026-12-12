@@ -2067,7 +2067,7 @@ impl Node for NodeService {
         &self,
         request: Request<RenameDataBatchRequest>,
     ) -> Result<Response<Self::RenameDataBatchStream>, Status> {
-        if !rustfs_utils::get_env_bool("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", false) {
+        if !rustfs_utils::get_env_bool("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", true) {
             // The feature gate is checked before authentication or mutation so
             // mixed-version clients may safely use call-level UNIMPLEMENTED.
             return Err(unimplemented_rpc("rename_data_batch"));
@@ -3894,14 +3894,16 @@ mod tests {
             assert_eq!(error.code(), tonic::Code::Unimplemented);
         })
         .await;
-        temp_env::async_with_vars([("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", Some("true"))], async {
-            let error = match make_server().rename_data_batch(request()).await {
-                Err(error) => error,
-                Ok(_) => panic!("unsigned batch must fail closed"),
-            };
-            assert_eq!(error.code(), tonic::Code::PermissionDenied);
-        })
-        .await;
+        for val in [None, Some("true")] {
+            temp_env::async_with_vars([("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", val)], async {
+                let error = match make_server().rename_data_batch(request()).await {
+                    Err(error) => error,
+                    Ok(_) => panic!("unsigned batch must fail closed"),
+                };
+                assert_eq!(error.code(), tonic::Code::PermissionDenied);
+            })
+            .await;
+        }
     }
 
     #[test]

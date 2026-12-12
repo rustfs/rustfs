@@ -2760,7 +2760,7 @@ impl RemoteDisk {
         let bulk_body_admission = peer_bulk_body_admission(&addr, bulk_body_concurrency_limit()?);
         let bulk_body_wait_timeout = bulk_body_wait_timeout();
         let rename_admission =
-            peer_rename_admission(&addr, rustfs_utils::get_env_bool(ENV_RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH, false));
+            peer_rename_admission(&addr, rustfs_utils::get_env_bool(ENV_RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH, true));
         let peer_health = peer_health_for_addr(&addr);
 
         let disk = Self {
@@ -5158,9 +5158,18 @@ impl RemoteDisk {
                             retried_dual_write = true;
                         }
                         Err(status) if (multipart_rename || pool_meta_cas) && status.code() == Code::Unimplemented => {
+                            rename_admission_guard.release_without_quarantine();
                             return Err(DiskError::UnsupportedDisk);
                         }
-                        Err(status) => return Err(status.into()),
+                        Err(status) => {
+                            if matches!(
+                                status.code(),
+                                Code::Unimplemented | Code::InvalidArgument | Code::PermissionDenied | Code::Unauthenticated
+                            ) {
+                                rename_admission_guard.release_without_quarantine();
+                            }
+                            return Err(status.into());
+                        }
                     }
                 };
                 rename_admission_guard.complete();
