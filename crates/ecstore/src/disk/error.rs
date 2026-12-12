@@ -137,6 +137,9 @@ pub enum DiskError {
     #[error("file is corrupted")]
     FileCorrupt,
 
+    #[error("Live object metadata and null delete markers disagree")]
+    MetadataGenerationSplit,
+
     #[error("short write")]
     ShortWrite,
 
@@ -777,6 +780,7 @@ impl Clone for DiskError {
             DiskError::VolumeAccessDenied => DiskError::VolumeAccessDenied,
             DiskError::FileAccessDenied => DiskError::FileAccessDenied,
             DiskError::FileCorrupt => DiskError::FileCorrupt,
+            DiskError::MetadataGenerationSplit => DiskError::MetadataGenerationSplit,
             DiskError::BitrotHashAlgoInvalid => DiskError::BitrotHashAlgoInvalid,
             DiskError::CrossDeviceLink => DiskError::CrossDeviceLink,
             DiskError::LessData => DiskError::LessData,
@@ -848,6 +852,7 @@ impl DiskError {
             DiskError::ConditionalDeleteConflict => 0x2C,
             DiskError::GuardedDeleteUnsupported => 0x2D,
             DiskError::DeleteRecoveryWorkLimit => 0x2E,
+            DiskError::MetadataGenerationSplit => 0x2F,
         }
     }
 
@@ -899,6 +904,7 @@ impl DiskError {
             0x2C => Some(DiskError::ConditionalDeleteConflict),
             0x2D => Some(DiskError::GuardedDeleteUnsupported),
             0x2E => Some(DiskError::DeleteRecoveryWorkLimit),
+            0x2F => Some(DiskError::MetadataGenerationSplit),
             _ => None,
         }
     }
@@ -1683,6 +1689,7 @@ mod tests {
             (DiskError::ConditionalDeleteConflict, 0x2C),
             (DiskError::GuardedDeleteUnsupported, 0x2D),
             (DiskError::DeleteRecoveryWorkLimit, 0x2E),
+            (DiskError::MetadataGenerationSplit, 0x2F),
         ] {
             assert_eq!(error.to_u32(), code);
             assert_eq!(DiskError::from_u32(code), Some(error.clone()));

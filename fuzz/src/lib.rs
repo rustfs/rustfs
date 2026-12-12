@@ -22,6 +22,8 @@ pub use http1_etag::fuzz_http1_etag;
 #[cfg(feature = "core")]
 mod delete_legacy_ambiguous;
 #[cfg(feature = "core")]
+mod delete_metadata_quorum;
+#[cfg(feature = "core")]
 mod extract_quota;
 #[cfg(feature = "core")]
 mod filemeta_version_history;
@@ -45,6 +47,8 @@ pub use core::{
 };
 #[cfg(feature = "core")]
 pub use delete_legacy_ambiguous::fuzz_delete_legacy_ambiguous;
+#[cfg(feature = "core")]
+pub use delete_metadata_quorum::fuzz_delete_metadata_quorum;
 #[cfg(feature = "core")]
 pub use extract_quota::fuzz_extract_quota;
 #[cfg(feature = "core")]

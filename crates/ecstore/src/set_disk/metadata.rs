@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use super::{
-    Bytes, DATA_MOVEMENT_MULTIPART_PREFIX, DiskError, DiskStore, FileInfo, HashMap, HashSet, OBJECT_OP_IGNORED_ERRS, ObjProps,
-    OffsetDateTime, SLASH_SEPARATOR, SetDisks, Sha256, TRANSITION_COMPLETE, Uuid, debug, disk, error,
-    file_info_is_valid_for_metadata, hex, reduce_read_quorum_errs, warn,
+    Bytes, DATA_MOVEMENT_MULTIPART_PREFIX, DiskError, DiskStore, FileInfo, HashMap, HashSet, LOG_COMPONENT_ECSTORE,
+    LOG_SUBSYSTEM_SET_DISK, OBJECT_OP_IGNORED_ERRS, ObjProps, OffsetDateTime, SLASH_SEPARATOR, SetDisks, Sha256,
+    TRANSITION_COMPLETE, Uuid, debug, disk, error, file_info_is_valid_for_metadata, hex, reduce_read_quorum_errs, warn,
 };
 use crate::disk::DiskAPI;
 #[cfg(test)]
@@ -31,6 +31,7 @@ use sha2::Digest;
 use smallvec::SmallVec;
 
 const MAX_INCOMPLETE_OVERWRITE_ROLLBACK_STEPS: usize = 4;
+const EVENT_METADATA_QUORUM: &str = "metadata_quorum";
 
 pub(super) struct IncompleteOverwriteSlotRollback {
     pub(super) slot_index: usize,
@@ -614,6 +615,37 @@ impl SetDisks {
         parities
     }
 
+    // The parity vote treats canonical markers as half-set layouts. Classify
+    // that mismatch only when all other evidence is a clean miss or a valid
+    // live null-version layout with one common parity.
+    fn has_null_generation_split(parts: &[FileInfo], errs: &[Option<DiskError>], parities: &[i32]) -> bool {
+        let mut marker_parity = None;
+        let mut live_parity = None;
+        for ((info, err), &parity) in parts.iter().zip(errs).zip(parities) {
+            match err {
+                Some(DiskError::FileNotFound | DiskError::FileVersionNotFound) => continue,
+                Some(_) => return false,
+                None => {}
+            }
+            if parity < 0 || info.version_id.is_some_and(|id| !id.is_nil()) {
+                return false;
+            }
+            if info.is_canonical_delete_marker() {
+                marker_parity = Some(parity);
+            } else if info.deleted
+                || info.size <= 0
+                || !info.transition_status.is_empty()
+                || info.erasure.data_blocks.checked_add(info.erasure.parity_blocks) != Some(parts.len())
+                || live_parity.is_some_and(|previous| previous != parity)
+            {
+                return false;
+            } else {
+                live_parity = Some(parity);
+            }
+        }
+        matches!((live_parity, marker_parity), (Some(live), Some(marker)) if live != marker)
+    }
+
     /// Identity carried by the first usable metadata reply. Quorum failures
     /// log it so a 503 can be correlated with the object that caused it.
     fn quorum_metadata_identity(parts_metadata: &[FileInfo]) -> (&str, &str, Option<Uuid>) {
@@ -679,6 +711,19 @@ impl SetDisks {
                 .find(|&&parity| parity >= 0)
                 .filter(|&&parity| parities.iter().filter(|&&candidate| candidate == parity).count() == healthy_replies);
             if healthy_replies >= expected_rquorum && consistent_parity.is_none() {
+                if Self::has_null_generation_split(parts_metadata, errs, &parities) {
+                    error!(
+                        event = EVENT_METADATA_QUORUM,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_SET_DISK,
+                        result = "metadata_generation_split",
+                        bucket,
+                        object,
+                        healthy_replies,
+                        "Live object metadata and null delete markers disagree"
+                    );
+                    return Err(DiskError::MetadataGenerationSplit);
+                }
                 error!(
                     bucket,
                     object,

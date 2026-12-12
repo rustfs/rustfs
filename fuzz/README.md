@@ -73,6 +73,8 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
   - Exercises concatenated compressed multipart streams, short reads, backpressure, and a persistent read error after the last frame is truncated.
 - `fuzz_delete_legacy_ambiguous`
   - Exercises ambiguous delete-recovery residue (`DeleteRecoveryJournal` / `FileMeta`), backup preservation, `blocked_delete_legacy_ambiguous` MRF parking, restart re-inspection, and keyed `heal_storage_repair_op` deduplication (`rustfs/rustfs#9669`).
+- `fuzz_delete_metadata_quorum`
+  - Exercises the production EC 12+4 metadata quorum reducer with mixed live objects and delete markers, sub-quorum inline objects, and malformed replies.
 - `fuzz_erasure_range_decode`
   - Exercises erasure-coded range reads, fail-closed quorum loss, and the verified prefix emitted before a late bitrot error.
 - `fuzz_extract_quota`

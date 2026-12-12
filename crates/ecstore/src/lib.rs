@@ -123,7 +123,7 @@ pub mod fuzz_exports {
         crate::disk::local::fuzz_decode_delete_log(data);
     }
     pub use crate::erasure::coding::{BitrotReader, BitrotWriter, ShardChunkRead, ShardSource, bitrot_verify};
-    pub use crate::set_disk::multipart_object_checksum_record;
+    pub use crate::set_disk::{fuzz_object_quorum_from_meta, multipart_object_checksum_record};
     pub use crate::store::list_objects::{
         FuzzParsedObjectMarker, fuzz_encode_listing_scan_marker, fuzz_escape_list_marker, fuzz_parse_object_marker,
     };
