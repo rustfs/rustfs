@@ -258,7 +258,7 @@ impl S3ErrorCode {
             }
             Self::EmptyRequestBody => "The request body cannot be empty.",
             Self::EntityTooLarge => "Your proposed upload exceeds the maximum allowed object size.",
-            Self::EntityTooSmall => "Your proposed upload is smaller than the minimum allowed object size.",
+            Self::EntityTooSmall => "Your proposed upload is smaller than the minimum allowed size",
             Self::EvaluatorBindingDoesNotExist => "A column name or a path provided does not exist in the SQL expression.",
             Self::EvaluatorInvalidArguments => {
                 "There is an incorrect number of arguments in the function call in the SQL expression."

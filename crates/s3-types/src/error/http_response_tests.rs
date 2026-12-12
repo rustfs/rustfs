@@ -57,12 +57,50 @@ async fn assert_response(owned: S3Error, legacy: LegacyError) {
 async fn named_and_custom_code_defaults_match_legacy() {
     for code in S3ErrorCode::NAMED {
         let (owned, legacy) = errors(code.as_str());
-        assert_response(owned, legacy).await;
+        match code.as_str() {
+            // Live AWS returned the EntityTooSmall message without "object" and
+            // without a trailing period on 2026-12-10 (issue #10209). Keep the
+            // legacy rendering for every other part of the response and pin the
+            // live message in its place.
+            "EntityTooSmall" => assert_live_entity_too_small_message(owned, legacy).await,
+            _ => assert_response(owned, legacy).await,
+        }
     }
     for name in ["", "TierNotFound", "Unknown&<Code>"] {
         let (owned, legacy) = errors(name);
         assert_response(owned, legacy).await;
     }
+}
+
+async fn assert_live_entity_too_small_message(owned: S3Error, legacy: LegacyError) {
+    const LIVE_MESSAGE: &str = "Your proposed upload is smaller than the minimum allowed size";
+
+    let legacy_message = legacy
+        .code()
+        .default_message()
+        .expect("legacy EntityTooSmall has a default message")
+        .to_owned();
+    let expected = legacy.to_http_response().expect("legacy response should render");
+    let expected_status = expected.status();
+    let expected_content_type = expected.headers().get(CONTENT_TYPE).cloned();
+    let expected = expected
+        .into_body()
+        .collect()
+        .await
+        .expect("read legacy error body")
+        .to_bytes();
+    let expected = String::from_utf8(expected.to_vec()).expect("legacy error body is UTF-8");
+    let expected = expected.replace(&legacy_message, LIVE_MESSAGE).into_bytes();
+
+    let actual = owned.to_http_response().expect("owned response should render");
+    assert_eq!(actual.status(), expected_status, "EntityTooSmall status stays legacy-equal");
+    assert_eq!(
+        actual.headers().get(CONTENT_TYPE),
+        expected_content_type.as_ref(),
+        "EntityTooSmall content type stays legacy-equal"
+    );
+    let actual = actual.into_body().collect().await.expect("read owned error body").to_bytes();
+    assert_eq!(&actual[..], expected.as_slice(), "EntityTooSmall body carries the live AWS message");
 }
 
 #[tokio::test]
