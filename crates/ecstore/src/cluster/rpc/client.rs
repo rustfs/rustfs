@@ -217,6 +217,7 @@ pub(crate) async fn node_service_time_out_client_for_class_with_msgpack_policy(
     addr: &str,
     interceptor: TonicInterceptor,
     class: ChannelClass,
+    payload: MsgpackPayload,
 ) -> Result<
     (
         NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>,
@@ -229,8 +230,11 @@ pub(crate) async fn node_service_time_out_client_for_class_with_msgpack_policy(
     let audience = interceptor.replay_scope_audience();
     let channel = get_internode_channel_for_class(addr, class).await?;
     let connection_state = channel.connection_state();
-    let policy =
-        prepare_msgpack_send_policy(audience.as_deref(), connection_state.as_ref().and_then(GrpcConnectionState::snapshot));
+    let policy = prepare_msgpack_send_policy(
+        audience.as_deref(),
+        connection_state.as_ref().and_then(GrpcConnectionState::snapshot),
+        payload,
+    );
     let interceptor = interceptor.with_connection_state(connection_state.clone());
     let max_message_size = rustfs_protos::internode_rpc_max_message_size();
     let channel = ReplayScopeChannel::new(
@@ -1101,12 +1105,31 @@ impl MsgpackSendPolicy {
     }
 }
 
-fn prepare_msgpack_send_policy(audience: Option<&str>, connection: Option<GrpcConnectionSnapshot>) -> MsgpackSendPolicy {
+/// What an eligible request carries. It decides whether a current peer proof alone may drop the
+/// request's JSON compatibility copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MsgpackPayload {
+    /// Metadata only: JSON is omitted only after the operator requests msgpack-only.
+    Metadata,
+    /// Inline object data. JSON encodes it as a decimal byte array (about 3.6 wire bytes per data
+    /// byte) beside its msgpack copy, so while `RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY` is enabled
+    /// on an affine connection, a peer that proved it decodes `_bin` first on this exact boot epoch and connection
+    /// generation receives it once. Unknown, unsupported, revoked and reconnecting peers keep the
+    /// dual write.
+    InlineObjectData,
+}
+
+fn prepare_msgpack_send_policy(
+    audience: Option<&str>,
+    connection: Option<GrpcConnectionSnapshot>,
+    payload: MsgpackPayload,
+) -> MsgpackSendPolicy {
     prepare_msgpack_send_policy_with_gates(
         audience,
         connection,
         rustfs_protos::internode_rpc_msgpack_only(),
-        rustfs_protos::internode_rpc_msgpack_peer_capability_enabled(),
+        (payload == MsgpackPayload::InlineObjectData && rustfs_protos::internode_rpc_inline_data_binary_enabled())
+            || rustfs_protos::internode_rpc_msgpack_peer_capability_enabled(),
     )
 }
 
@@ -3218,6 +3241,220 @@ mod tests {
         let disabled_policy = prepare_msgpack_send_policy_with_gates(Some(audience), Some(connection), false, false);
         assert!(!disabled_policy.omit_eligible_json());
         clear_peer_capability(audience);
+    }
+
+    /// Run one send-policy decision under a fresh recorder and return its `(decision, reason)` labels.
+    fn recorded_send_decision<T>(decide: impl FnOnce() -> T) -> (T, Vec<(String, String)>) {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshots = recorder.snapshotter();
+        let value = metrics::with_local_recorder(&recorder, decide);
+        let decisions = snapshots
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, _, _, value)| {
+                key.key().name() == "rustfs_system_network_internode_msgpack_send_decisions_total"
+                    && matches!(value, DebugValue::Counter(1))
+            })
+            .map(|(key, _, _, _)| {
+                let label = |name: &str| {
+                    key.key()
+                        .labels()
+                        .find(|label| label.key() == name)
+                        .map(|label| label.value().to_owned())
+                        .unwrap_or_default()
+                };
+                (label("decision"), label("reason"))
+            })
+            .collect();
+        (value, decisions)
+    }
+
+    fn decision(decision: &str, reason: &str) -> Vec<(String, String)> {
+        vec![(decision.to_owned(), reason.to_owned())]
+    }
+
+    #[test]
+    fn inline_object_data_requires_opt_in_and_a_current_peer_proof() {
+        for switch in [None, Some("true"), Some("false")] {
+            let enabled = switch == Some("true");
+            temp_env::with_vars(
+                [
+                    (rustfs_config::ENV_INTERNODE_RPC_MSGPACK_ONLY, None::<&str>),
+                    (rustfs_config::ENV_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED, None),
+                    (rustfs_config::ENV_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY, None),
+                    (rustfs_config::ENV_INTERNODE_RPC_INLINE_DATA_BINARY, switch),
+                ],
+                || {
+                    rustfs_protos::reset_internode_rpc_msgpack_only_cache();
+                    let audience = "msgpack-inline-payload-test:9000";
+                    let boot_epoch = Uuid::new_v4();
+                    let connection = GrpcConnectionSnapshot {
+                        channel_id: 31,
+                        generation: 301,
+                    };
+                    let prove = |capable: bool| {
+                        clear_peer_capability(audience);
+                        let unknown = PEER_REPLAY_STATES
+                            .lock()
+                            .expect("peer replay registry")
+                            .snapshot(audience, Some(connection));
+                        apply_peer_capabilities_response_for_connection(
+                            audience.to_string(),
+                            unknown,
+                            Ok(authenticated_peer_response(boot_epoch, true)),
+                            Some(Ok(authenticated_msgpack_response(boot_epoch, capable))),
+                            Some(connection),
+                        );
+                    };
+                    let inline = |connection| {
+                        recorded_send_decision(|| {
+                            prepare_msgpack_send_policy(Some(audience), connection, MsgpackPayload::InlineObjectData)
+                        })
+                    };
+                    // With the switch off an inline rename is decided exactly like metadata.
+                    let fallback = |reason| {
+                        if enabled {
+                            decision("dual_write", reason)
+                        } else {
+                            decision("dual_write", "not_requested")
+                        }
+                    };
+
+                    clear_peer_capability(audience);
+                    let (policy, recorded) = inline(Some(connection));
+                    assert!(!policy.omit_eligible_json(), "an unproven peer keeps JSON");
+                    assert_eq!(recorded, fallback("peer_unknown"));
+
+                    prove(false);
+                    let (policy, recorded) = inline(Some(connection));
+                    assert!(!policy.omit_eligible_json(), "a peer without the manifest keeps JSON");
+                    assert_eq!(recorded, fallback("peer_unknown"));
+
+                    prove(true);
+                    let (mut policy, recorded) = inline(Some(connection));
+                    assert_eq!(
+                        policy.omit_eligible_json(),
+                        enabled,
+                        "omitting JSON requires opt-in even with a current proof"
+                    );
+                    let mut request = tonic::Request::new(());
+                    policy.guard_request(&mut request);
+                    let guard = request.extensions().get::<ConnectionGenerationGuard>().cloned();
+                    if enabled {
+                        assert_eq!(recorded, decision("msgpack_only", "peer_capable"));
+                        let guard = guard.expect("the omission stays bound to the proven connection generation");
+                        // The proof is revoked between the decision and dispatch: the guard rejects
+                        // the request locally and the one retry rebuilds it as a dual write.
+                        PEER_REPLAY_STATES
+                            .lock()
+                            .expect("peer replay registry")
+                            .set_msgpack_capability(
+                                audience,
+                                Some(connection),
+                                PeerMsgpackCapability::Revoked {
+                                    connection_generation: connection.generation,
+                                },
+                            );
+                        let revoked = PEER_REPLAY_STATES
+                            .lock()
+                            .expect("peer replay registry")
+                            .snapshot(audience, Some(connection));
+                        validate_peer_capability_guard(&guard, revoked);
+                        let (retried, recorded) = recorded_send_decision(|| policy.retry_dual_write_after_local_rejection());
+                        assert!(retried, "a locally rejected inline send retries once");
+                        assert!(!policy.omit_eligible_json(), "the retry carries JSON");
+                        assert_eq!(recorded, decision("dual_write", "peer_revoked"));
+                        assert!(!policy.retry_dual_write_after_local_rejection(), "only one retry");
+                    } else {
+                        assert_eq!(recorded, decision("dual_write", "not_requested"));
+                        assert!(guard.is_none(), "a dual write carries no generation guard");
+                        assert!(!policy.retry_dual_write_after_local_rejection());
+                        PEER_REPLAY_STATES
+                            .lock()
+                            .expect("peer replay registry")
+                            .set_msgpack_capability(
+                                audience,
+                                Some(connection),
+                                PeerMsgpackCapability::Revoked {
+                                    connection_generation: connection.generation,
+                                },
+                            );
+                    }
+
+                    // A revoked proof on the current connection keeps JSON for later inline renames.
+                    let (policy, recorded) = inline(Some(connection));
+                    assert!(!policy.omit_eligible_json(), "a revoked peer keeps JSON");
+                    assert_eq!(recorded, fallback("peer_revoked"));
+
+                    prove(true);
+                    let replacement = GrpcConnectionSnapshot {
+                        channel_id: connection.channel_id,
+                        generation: connection.generation + 1,
+                    };
+                    let (policy, recorded) = inline(Some(replacement));
+                    assert!(!policy.omit_eligible_json(), "a reconnect needs a fresh proof");
+                    assert_eq!(recorded, fallback("peer_unknown"));
+                    let (policy, recorded) = inline(None);
+                    assert!(!policy.omit_eligible_json(), "an untracked connection keeps JSON");
+                    assert_eq!(recorded, fallback("peer_unknown"));
+                    let (policy, recorded) = recorded_send_decision(|| {
+                        prepare_msgpack_send_policy(Some(audience), Some(connection), MsgpackPayload::Metadata)
+                    });
+                    assert!(
+                        !policy.omit_eligible_json(),
+                        "metadata-only requests keep JSON until the operator requests msgpack-only"
+                    );
+                    assert_eq!(recorded, decision("dual_write", "not_requested"));
+
+                    clear_peer_capability(audience);
+                    rustfs_protos::reset_internode_rpc_msgpack_only_cache();
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn inline_data_switch_off_keeps_the_operator_peer_capability_mode() {
+        temp_env::with_vars(
+            [
+                (rustfs_config::ENV_INTERNODE_RPC_MSGPACK_ONLY, Some("true")),
+                (rustfs_config::ENV_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED, None),
+                (rustfs_config::ENV_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY, Some("true")),
+                (rustfs_config::ENV_INTERNODE_RPC_INLINE_DATA_BINARY, Some("false")),
+            ],
+            || {
+                rustfs_protos::reset_internode_rpc_msgpack_only_cache();
+                let audience = "msgpack-inline-operator-test:9000";
+                let boot_epoch = Uuid::new_v4();
+                let connection = GrpcConnectionSnapshot {
+                    channel_id: 41,
+                    generation: 401,
+                };
+                clear_peer_capability(audience);
+                let unknown = PEER_REPLAY_STATES
+                    .lock()
+                    .expect("peer replay registry")
+                    .snapshot(audience, Some(connection));
+                apply_peer_capabilities_response_for_connection(
+                    audience.to_string(),
+                    unknown,
+                    Ok(authenticated_peer_response(boot_epoch, true)),
+                    Some(Ok(authenticated_msgpack_response(boot_epoch, true))),
+                    Some(connection),
+                );
+                for payload in [MsgpackPayload::InlineObjectData, MsgpackPayload::Metadata] {
+                    let (policy, recorded) =
+                        recorded_send_decision(|| prepare_msgpack_send_policy(Some(audience), Some(connection), payload));
+                    assert!(policy.omit_eligible_json(), "{payload:?} follows the operator's per-peer mode");
+                    assert_eq!(recorded, decision("msgpack_only", "peer_capable"));
+                }
+                clear_peer_capability(audience);
+                rustfs_protos::reset_internode_rpc_msgpack_only_cache();
+            },
+        );
     }
 
     #[test]

@@ -30,6 +30,7 @@ P3_AFTER_ENV="${TMP_DIR}/p3-after/server-env.sh"
 
 rg -qx 'export RUSTFS_INTERNODE_RPC_MSGPACK_ONLY=false' "$BEFORE_ENV"
 rg -qx 'export RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED=false' "$BEFORE_ENV"
+rg -qx 'export RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY=false' "$BEFORE_ENV"
 rg -qx 'export RUSTFS_INTERNODE_RPC_MSGPACK_ONLY=true' "$REQUEST_ONLY_ENV"
 rg -qx 'export RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED=false' "$REQUEST_ONLY_ENV"
 rg -qx 'export RUSTFS_INTERNODE_RPC_MSGPACK_ONLY=true' "$CANARY_ENV"
@@ -39,6 +40,15 @@ rg -qx 'export RUSTFS_INTERNODE_RPC_MSGPACK_ONLY=true' "$AFTER_ENV"
 rg -qx 'export RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED=true' "$AFTER_ENV"
 rg -qx 'export RUSTFS_INTERNODE_RPC_MSGPACK_ONLY=false' "$ROLLBACK_ENV"
 rg -qx 'export RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED=false' "$ROLLBACK_ENV"
+rg -qx 'export RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY=false' "$ROLLBACK_ENV"
+# The operator-state phases unset the inline-data switch left by a baseline and keep its default.
+for phase_env in "$REQUEST_ONLY_ENV" "$CANARY_ENV" "$AFTER_ENV"; do
+  rg -qx 'unset RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY' "$phase_env"
+  if rg -q 'export RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY=' "$phase_env"; then
+    echo "${phase_env}: p2 operator phases must leave the inline-data switch at its default" >&2
+    exit 1
+  fi
+done
 "$RUNNER" --stage p0 --phase before --out-root "$TMP_DIR" --dry-run >/dev/null
 "$RUNNER" --stage p0 --phase after --out-root "$TMP_DIR" --dry-run >/dev/null
 "$RUNNER" --stage p1 --phase before --out-root "$TMP_DIR" --dry-run >/dev/null

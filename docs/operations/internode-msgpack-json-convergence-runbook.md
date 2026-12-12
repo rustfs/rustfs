@@ -1,9 +1,9 @@
 # Internode msgpack/JSON convergence runbook
 
 **Use this when:** operating or changing the staged retirement of the JSON compatibility fields on internode gRPC metadata RPCs, deciding whether a fleet may enable `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY`, or adding a new `*_bin` proto field.
-**Source of truth:** `crates/config/src/constants/internode.rs` (`ENV_INTERNODE_RPC_MSGPACK_ONLY`, `ENV_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED`, `ENV_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY` and their compile-time default-off asserts), `crates/protos/src/node.proto` (`*_bin` fields), `decode_msgpack_or_json` in `rustfs/src/storage/rpc/node_service/disk.rs` (server side) and `crates/ecstore/src/cluster/rpc/remote_disk.rs` (client side), `crates/io-metrics/src/internode_metrics.rs` (counters).
+**Source of truth:** `crates/config/src/constants/internode.rs` (`ENV_INTERNODE_RPC_MSGPACK_ONLY`, `ENV_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED`, `ENV_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY` and their compile-time default-off asserts; `ENV_INTERNODE_RPC_INLINE_DATA_BINARY` and its default-on assert), `crates/protos/src/node.proto` (`*_bin` fields), `decode_msgpack_or_json` in `rustfs/src/storage/rpc/node_service/disk.rs` (server side) and `crates/ecstore/src/cluster/rpc/remote_disk.rs` (client side), `crates/io-metrics/src/internode_metrics.rs` (counters).
 
-This is a cross-version change and proceeds by observation-gated stages, never in one step.
+All senders dual-write by default. Roll out changes in stages and check the metrics at each stage. [Inline-data renames](#inline-data-renames) have a separate opt-in.
 
 ## Background
 
@@ -16,7 +16,7 @@ Internode RPCs dual-encode each metadata value as a msgpack binary field (`*_bin
 | `rustfs_system_network_internode_msgpack_json_decode_total` | `direction`, `message`, `codec` | a msgpack or JSON decode succeeded |
 | `rustfs_system_network_internode_msgpack_json_fallback_total` | `direction`, `message` | a decode fell back to JSON because `_bin` was empty |
 | `rustfs_system_network_internode_msgpack_json_decode_error_total` | `direction`, `message`, `codec` | either codec failed to decode (`codec` = the failed codec) |
-| `rustfs_system_network_internode_msgpack_send_decisions_total` | `decision`, `reason` | an eligible RPC selected `msgpack_only` or `dual_write`; reasons are fixed to `manual_fleet`, `peer_capable`, `peer_unknown`, `peer_revoked`, or `not_requested` |
+| `rustfs_system_network_internode_msgpack_send_decisions_total` | `decision`, `reason` | An eligible RPC selected `msgpack_only` or `dual_write`. Reasons are `manual_fleet`, `peer_capable`, `peer_unknown`, `peer_revoked`, or `not_requested`. With all four flags unset, expect `not_requested`. |
 
 `direction="request"` is a server decoding a peer's request (`node_service/disk.rs`); `direction="response"` is a client decoding a peer's response (`cluster/rpc/remote_disk.rs`), including the list-level `ReadMultiple` / `BatchReadVersion` fallbacks. `message` is the value name (`FileInfo`, `RawFileInfo`, `ReadMultipleResp`, ...).
 
@@ -95,20 +95,30 @@ Still JSON-only:
 
 ## Stage 0 — Observe
 
-Run the fleet with both flags at their default (`false`) for at least one full observation window and evaluate the three gate rows above. All three must hold before Stage 1.
+Leave all four flags at their default (`false`) for at least one full observation window. Check the three gate rows above before Stage 1. All three must hold.
 
 ## Stage 1 — Stop writing JSON (env-gated)
 
-Flag semantics are defined in `crates/config/src/constants/internode.rs`; all three flags default off. `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY=true` requests msgpack-only, and JSON stops only when either fleet confirmation is true or the peer-capability gate is true and the exact current peer boot epoch plus physical connection generation has an authenticated capability proof. Unknown, unsupported, revoked, stale, or reconnecting peers continue dual-write. Decoders keep the JSON fallback in every state.
+Flag semantics are defined in `crates/config/src/constants/internode.rs`; the three msgpack-only flags default off. `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY=true` requests msgpack-only, and JSON stops only when either fleet confirmation is true or the peer-capability gate is true and the exact current peer boot epoch plus physical connection generation has an authenticated capability proof. Unknown, unsupported, revoked, stale, or reconnecting peers continue dual-write. Decoders keep the JSON fallback in every state.
 
-1. Rehearse `request-only`: `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY=true`, `..._FLEET_CONFIRMED=false`. Behaviour is unchanged (still dual-write) and safe with old peers; any fallback or decode-error increment still blocks.
+1. Rehearse `request-only` with `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY=true` and `..._FLEET_CONFIRMED=false`. Leave both per-peer switches unset. All requests still carry both encodings. Any fallback or decode-error increment still blocks.
 2. Canary: set both flags `true` on one node, restart that node only, and watch the fallback and decode-error counters for a soak period with real internode traffic.
 3. Fleet: if the counters stay zero, enable both flags fleet-wide with a rolling restart.
-4. Rollback: set either flag to `false` (or unset it) and restart; no wire format changed, so rollback is immediate.
+4. To roll back, unset the request flag and the independent inline-data switch, then restart the senders.
 
 An alternative per-peer canary keeps `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED=false`, sets `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY=true` and `RUSTFS_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY=true`, and confirms `reason="peer_capable"` only for proved peers while every `peer_unknown` or `peer_revoked` decision remains `dual_write`. Enable this mode only when one client HTTP/2 connection has stable affinity to one RustFS peer process; an L7 proxy that routes streams from one connection to different backend versions invalidates the connection-generation proof. A connection-generation change may rebuild one request as dual-write only when the retained local guard proves rejection before the first payload frame; remote status text, a dispatched request, or an ordinary transport error never authorizes that compatibility retry. Disable either the base request flag or peer-capability flag to roll back immediately.
 
-The benchmark driver pins these operator states as dry-run phases (`before`, `request-only`, `canary`, `after`, `rollback`); see [internode-grpc-benchmark-runbook.md](internode-grpc-benchmark-runbook.md).
+The benchmark driver pins `RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY=false` in `before` and `rollback` and unsets it in `request-only`, `canary` and `after`. See [the benchmark runbook](internode-grpc-benchmark-runbook.md).
+
+### Inline-data renames
+
+Set `RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY=true` on a sender and restart it to opt in for `RenameData` requests with non-empty inline data, including incarnation, quota-fence, pool-metadata and multipart variants. JSON encodes each inline byte in about 3.6 bytes. The sender can omit the JSON copy when it has a current capability proof for the peer’s boot epoch and connection generation. The same pre-dispatch guard and single local dual-write retry apply. Metadata-only requests are unaffected.
+
+- **Proof.** Receivers that carry the `msgpack-compat-manifest-v1` capability return it, bound to their boot epoch, on authenticated responses. Until a response on the current connection generation has carried it, the sender dual-writes. Any authenticated RPC asks for the proof while none is current, so after a peer restart or reconnect it normally arrives before the first inline-data rename. Released versions that predate the proof never return it and always receive both encodings.
+- **Affinity.** Confirm that every stream on one HTTP/2 connection reaches the same RustFS process before enabling this option. Keep it off behind an L7 proxy that can route streams to different backends. One backend could supply the proof and another backend running a version before 1.0.0-beta.9 could reject the empty `file_info` after dispatch. Repeated drive failures can cost write quorum.
+- **Metrics.** The inline switch alone can produce `peer_capable`, `peer_unknown` and `peer_revoked` decisions. Keep it off when measuring the general per-peer gate. The decision counter has no payload label.
+- **Affinity failure signature.** The decision counter cannot show a broken affinity: it is labelled by sending node, not by destination, and the sender correctly recorded `peer_capable` for the backend that proved. The rejection is the error a receiver before 1.0.0-beta.9 returns for an empty `file_info`, `decode FileInfo failed`. With default logging it appears when heal retries the object (`Heal object rename failed` on the healing node, with the destination endpoint and that error); with `RUSTFS_ISSUE3031_DIAG_ENABLE=true` the PUT path also logs the per-drive error. PUTs fail with write-quorum errors once too many drives reject. The fallback and decode-error counters stay at zero, because that receiver predates them.
+- **Rollback.** Set `RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY=false` and restart: inline-data renames dual-write again and record `not_requested`, unless the operator enabled the per-peer mode above, which then also covers them. `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY=true` with `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED=true` takes precedence over the switch and sends every eligible request msgpack only. The switch is read once per process and applies only to the node that sets it. Receivers and persisted data are unchanged, so no other step is needed.
 
 ### Per-peer mixed-version evidence gate
 
@@ -159,8 +169,8 @@ Only after Stage 1 has been stable fleet-wide for a full window with the counter
 
 | Stage | Wire format broken? | Rollback |
 | --- | --- | --- |
-| 0 Observe | no | n/a (metrics only) |
-| 1 msgpack-only send | no | unset the base request flag, or unset the selected fleet/peer gate, and restart |
+| 0 Observe | no | All four switches are off. No rollback needed. |
+| 1 msgpack-only send | no | Unset the request and inline-data flags and restart the senders. |
 | 2 remove fields | yes | redeploy the prior release; field numbers stay `reserved` |
 
 ## Related
