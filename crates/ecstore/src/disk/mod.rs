@@ -421,6 +421,26 @@ impl Disk {
         }
     }
 
+    /// Returns true when the volume contains only directories. Checks the volume
+    /// without removing anything. Unreadable or unverified volumes return an error.
+    pub async fn is_bucket_directory_empty(&self, volume: &str) -> Result<bool> {
+        crate::storage_api_contracts::bucket::StorageBucketId::try_new(volume.to_owned()).map_err(DiskError::other)?;
+        match self {
+            Self::Local(disk) => {
+                disk.track_disk_health_with_op(
+                    "inspect_bucket_empty",
+                    || async { disk.get_disk().is_bucket_directory_empty(volume).await },
+                    disk_store::get_max_timeout_duration(),
+                )
+                .await
+            }
+
+            Self::Remote(disk) => disk.is_bucket_directory_empty(volume).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.is_bucket_directory_empty(volume).await,
+        }
+    }
+
     /// A read-only probe; the physical delete repeats the same leaf checks.
     pub async fn is_plain_orphan_data_dir(&self, volume: &str, path: &str) -> Result<bool> {
         match self {
@@ -3690,6 +3710,7 @@ pub enum DeleteRecoveryRpcOperation {
         items: Vec<FinishPreparedDeleteBatchItem>,
         max_entries: Option<u32>,
     },
+    InspectBucketEmpty,
 }
 
 impl DeleteRecoveryRpcOperation {
@@ -3769,6 +3790,9 @@ pub enum DeleteRecoveryRpcReply {
         results: Vec<bool>,
         visited: u32,
         work_limit_exceeded: bool,
+    },
+    BucketEmpty {
+        empty: bool,
     },
 }
 
@@ -5384,6 +5408,22 @@ mod orphan_data_dir_protocol_tests {
             rustfs_protos::decode_delete_recovery_payload::<OlderOperation>(&encoded).is_err(),
             "an older peer must reject existence probing instead of reporting absence"
         );
+    }
+
+    #[test]
+    fn bucket_empty_probe_requires_an_explicit_reply() {
+        let operation = rmp_serde::to_vec_named(&DeleteRecoveryRpcOperation::InspectBucketEmpty).expect("encode bucket probe");
+        assert!(matches!(
+            rustfs_protos::decode_delete_recovery_payload::<DeleteRecoveryRpcOperation>(&operation).expect("decode bucket probe"),
+            DeleteRecoveryRpcOperation::InspectBucketEmpty
+        ));
+        for empty in [false, true] {
+            let reply = rmp_serde::to_vec_named(&DeleteRecoveryRpcReply::BucketEmpty { empty }).expect("encode bucket reply");
+            assert!(matches!(
+                rustfs_protos::decode_delete_recovery_payload::<DeleteRecoveryRpcReply>(&reply).expect("decode bucket reply"),
+                DeleteRecoveryRpcReply::BucketEmpty { empty: decoded } if decoded == empty
+            ));
+        }
     }
 
     #[test]

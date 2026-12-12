@@ -2661,6 +2661,10 @@ impl NodeService {
                     .has_delete_transaction_evidence(&request.volume, &object)
                     .await
                     .map(|present| DeleteRecoveryRpcReply::Evidence { present }),
+                DeleteRecoveryRpcOperation::InspectBucketEmpty => disk
+                    .is_bucket_directory_empty(&request.volume)
+                    .await
+                    .map(|empty| DeleteRecoveryRpcReply::BucketEmpty { empty }),
                 DeleteRecoveryRpcOperation::InspectOrphanDataDir { path } => disk
                     .is_plain_orphan_data_dir(&request.volume, &path)
                     .await
