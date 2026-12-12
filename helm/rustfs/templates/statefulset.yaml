@@ -270,6 +270,9 @@ spec:
               mountPath: /data
             {{- end }}
             {{- end }}
+        {{- with $.Values.extraContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- if or $tmpVolumeName $.Values.mtls.enabled $tlsEnabled $.Values.extraVolumes }}
       volumes:
         {{- with $tmpVolumeName }}

@@ -158,6 +158,9 @@ spec:
             - name: data
               mountPath: /data
             {{- end }}
+        {{- with .Values.extraContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       volumes:
       {{- with $tmpVolumeName }}
         - name: {{ . }}

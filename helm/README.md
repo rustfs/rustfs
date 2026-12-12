@@ -243,6 +243,7 @@ behavior.
 | priorityClassName | string | `""` |  |
 | enableServiceLinks | bool | `false` |  |
 | extraManifests | list | `[]` | List of additional k8s manifests. |
+| extraContainers | list | `[]` | Extra containers (sidecars) added to each RustFS pod in both standalone (Deployment) and distributed (StatefulSet) modes. Expose a sidecar port with `service.extraPorts` and route an ingress path to it with `servicePort`. |
 | fullnameOverride | string | `""` |  |
 | image.rustfs.pullPolicy | string | `"IfNotPresent"` |  |
 | image.rustfs.repository | string | `"rustfs/rustfs"` | RustFS docker image repository. |
@@ -326,6 +327,7 @@ uer. `ClusterIssuer` or `Issuer`. |
 | service.console.port | int | `9001` |  |
 | service.endpoint.nodePort | int | `32000` |  |
 | service.endpoint.port | int | `9000` |  |
+| service.extraPorts | list | `[]` | Extra ports added to the main Service, e.g. for a sidecar from `extraContainers`. An ingress path selects one by name with `servicePort`. |
 | serviceAccount.annotations | object | `{}` |  |
 | serviceAccount.automount | bool | `true` |  |
 | serviceAccount.create | bool | `true` |  |
