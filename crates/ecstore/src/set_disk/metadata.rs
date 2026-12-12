@@ -33,6 +33,83 @@ use smallvec::SmallVec;
 const MAX_INCOMPLETE_OVERWRITE_ROLLBACK_STEPS: usize = 4;
 const EVENT_METADATA_QUORUM: &str = "metadata_quorum";
 
+pub(super) enum MetadataQuorumFailure {
+    Absent(DiskError),
+    DiskReplies(DiskError),
+    Parity {
+        error: DiskError,
+        healthy_replies: usize,
+        expected_data_quorum: usize,
+    },
+}
+
+impl MetadataQuorumFailure {
+    /// Report the final decision after any read-side peer recovery.
+    pub(super) fn into_logged_error(self, parts_metadata: &[FileInfo], errs: &[Option<DiskError>]) -> DiskError {
+        match self {
+            Self::Absent(error) => error,
+            Self::DiskReplies(error) => {
+                let (bucket, object, version_id) = SetDisks::quorum_metadata_identity(parts_metadata);
+                debug!(
+                    bucket,
+                    object,
+                    version_id = ?version_id,
+                    error = ?error,
+                    ?errs,
+                    "object_quorum_from_meta: read quorum failed"
+                );
+                error
+            }
+            Self::Parity {
+                error,
+                healthy_replies,
+                expected_data_quorum,
+            } => {
+                let (bucket, object, version_id) = SetDisks::quorum_metadata_identity(parts_metadata);
+                match &error {
+                    DiskError::MetadataGenerationSplit => error!(
+                        event = EVENT_METADATA_QUORUM,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_SET_DISK,
+                        result = "metadata_generation_split",
+                        bucket,
+                        object,
+                        healthy_replies,
+                        "Live object metadata and null delete markers disagree"
+                    ),
+                    DiskError::FileCorrupt => error!(
+                        bucket,
+                        object,
+                        version_id = ?version_id,
+                        healthy_replies,
+                        ?errs,
+                        "object_quorum_from_meta: irreconcilable parity across healthy replies (corrupt metadata)"
+                    ),
+                    _ if healthy_replies < expected_data_quorum => debug!(
+                        bucket,
+                        object,
+                        version_id = ?version_id,
+                        healthy_replies,
+                        expected_data_quorum,
+                        ?errs,
+                        "object_quorum_from_meta: sub-quorum metadata replies (parity_blocks < 0)"
+                    ),
+                    _ => warn!(
+                        bucket,
+                        object,
+                        version_id = ?version_id,
+                        healthy_replies,
+                        expected_data_quorum,
+                        ?errs,
+                        "object_quorum_from_meta: parity_blocks < 0"
+                    ),
+                }
+                error
+            }
+        }
+    }
+}
+
 pub(super) struct IncompleteOverwriteSlotRollback {
     pub(super) slot_index: usize,
     pub(super) rollback_dir: Uuid,
@@ -663,14 +740,24 @@ impl SetDisks {
         errs: &[Option<DiskError>],
         default_parity_count: usize,
     ) -> disk::error::Result<(i32, i32)> {
+        Self::evaluate_object_quorum(parts_metadata, errs, default_parity_count)
+            .map_err(|failure| failure.into_logged_error(parts_metadata, errs))
+    }
+
+    pub(super) fn evaluate_object_quorum(
+        parts_metadata: &[FileInfo],
+        errs: &[Option<DiskError>],
+        default_parity_count: usize,
+    ) -> std::result::Result<(i32, i32), MetadataQuorumFailure> {
         if Self::all_not_found_metadata(errs) {
             // Preserve explicit-version absence from the disk replies before
             // the object/API error boundary assigns the S3 error code.
-            return Err(if errs.iter().any(|err| matches!(err, Some(DiskError::FileVersionNotFound))) {
+            let error = if errs.iter().any(|err| matches!(err, Some(DiskError::FileVersionNotFound))) {
                 DiskError::FileVersionNotFound
             } else {
                 DiskError::FileNotFound
-            });
+            };
+            return Err(MetadataQuorumFailure::Absent(error));
         }
 
         let expected_rquorum = if default_parity_count == 0 {
@@ -679,18 +766,8 @@ impl SetDisks {
             parts_metadata.len() / 2
         };
 
-        let (bucket, object, version_id) = Self::quorum_metadata_identity(parts_metadata);
-
         if let Some(err) = reduce_read_quorum_errs(errs, OBJECT_OP_IGNORED_ERRS, expected_rquorum) {
-            debug!(
-                bucket,
-                object,
-                version_id = ?version_id,
-                error = ?err,
-                ?errs,
-                "object_quorum_from_meta: read quorum failed"
-            );
-            return Err(err);
+            return Err(MetadataQuorumFailure::DiskReplies(err));
         }
 
         if default_parity_count == 0 {
@@ -710,53 +787,20 @@ impl SetDisks {
                 .iter()
                 .find(|&&parity| parity >= 0)
                 .filter(|&&parity| parities.iter().filter(|&&candidate| candidate == parity).count() == healthy_replies);
-            if healthy_replies >= expected_rquorum && consistent_parity.is_none() {
+            let error = if healthy_replies >= expected_rquorum && consistent_parity.is_none() {
                 if Self::has_null_generation_split(parts_metadata, errs, &parities) {
-                    error!(
-                        event = EVENT_METADATA_QUORUM,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_SET_DISK,
-                        result = "metadata_generation_split",
-                        bucket,
-                        object,
-                        healthy_replies,
-                        "Live object metadata and null delete markers disagree"
-                    );
-                    return Err(DiskError::MetadataGenerationSplit);
+                    DiskError::MetadataGenerationSplit
+                } else {
+                    DiskError::FileCorrupt
                 }
-                error!(
-                    bucket,
-                    object,
-                    version_id = ?version_id,
-                    healthy_replies,
-                    ?errs,
-                    "object_quorum_from_meta: irreconcilable parity across healthy replies (corrupt metadata)"
-                );
-                return Err(DiskError::FileCorrupt);
-            }
-            let expected_data_quorum = parts_metadata.len().saturating_sub(default_parity_count);
-            if healthy_replies < expected_data_quorum {
-                debug!(
-                    bucket,
-                    object,
-                    version_id = ?version_id,
-                    healthy_replies,
-                    expected_data_quorum,
-                    ?errs,
-                    "object_quorum_from_meta: sub-quorum metadata replies (parity_blocks < 0)"
-                );
             } else {
-                warn!(
-                    bucket,
-                    object,
-                    version_id = ?version_id,
-                    healthy_replies,
-                    expected_data_quorum,
-                    ?errs,
-                    "object_quorum_from_meta: parity_blocks < 0"
-                );
-            }
-            return Err(DiskError::ErasureReadQuorum);
+                DiskError::ErasureReadQuorum
+            };
+            return Err(MetadataQuorumFailure::Parity {
+                error,
+                healthy_replies,
+                expected_data_quorum: parts_metadata.len().saturating_sub(default_parity_count),
+            });
         }
 
         let data_blocks = parts_metadata.len() as i32 - parity_blocks;
