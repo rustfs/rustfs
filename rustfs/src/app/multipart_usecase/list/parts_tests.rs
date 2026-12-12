@@ -99,7 +99,8 @@ fn list_parts_resolves_real_owners_and_retains_storage_errors() {
             ("/impossible", None, None, 0, Some("NoSuchUpload")),
             ("malformed", None, None, 1, Some("NoSuchUpload")),
             ("/impossible", Some("-1"), Some(0), 0, Some("InvalidArgument")),
-            ("/impossible", None, Some(0), 0, Some("InvalidArgument")),
+            // max-parts=0 is accepted (AWS bounds), so the claim is resolved and refuses.
+            ("/impossible", None, Some(0), 0, Some("NoSuchUpload")),
         ] {
             let result = execute_counted(&usecase, envelope(), gateway_fields(&bucket, key, claim, marker, max), lookups).await;
             assert_eq!(

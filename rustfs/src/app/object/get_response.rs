@@ -20,9 +20,10 @@ use super::head::ResponseEtag;
 use bytes::Bytes;
 use futures::Stream;
 use rustfs_gateway_stream::{BoxPayloadStream, PayloadCaps, PayloadRead, PayloadStream, StreamError, TrailingHeaders};
-use rustfs_gateway_types::{ByteRange, dto};
+use rustfs_gateway_types::{ByteRange, Timestamp, TimestampFormat, dto};
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use time::OffsetDateTime;
 
 /// The legacy edge must not validate names before the use case's existing checks.
 /// No Debug implementation: the customer key is bearer material.
@@ -88,6 +89,37 @@ impl GetObjectFields {
             _ => Some(range),
         }
     }
+}
+
+/// Whether an `If-Range` validator still describes the representation a ranged read would serve.
+///
+/// Live S3 accepts a quoted entity tag — a `W/` prefix is ignored and the opaque value compared —
+/// or an HTTP-date in the IMF-fixdate, RFC 850 or asctime form. Anything else, including `*`, an
+/// unquoted tag, a malformed date and an empty value, drops the range so the whole object is
+/// served: a range answered from a representation the client did not hold is a spliced download.
+pub(crate) fn if_range_matches(value: &str, etag: Option<&str>, last_modified: Option<OffsetDateTime>) -> bool {
+    let value = value.trim();
+    if let Some(requested) = quoted_entity_tag(value) {
+        return etag.is_some_and(|etag| opaque_etag(etag) == requested);
+    }
+    let Ok(bound) = Timestamp::parse(value, TimestampFormat::HttpDate) else {
+        return false;
+    };
+    last_modified.is_some_and(|modified| modified.unix_timestamp() <= bound.secs())
+}
+
+/// The opaque value of a quoted entity tag, with an optional weak prefix ignored.
+fn quoted_entity_tag(value: &str) -> Option<&str> {
+    let tag = value.strip_prefix("W/\"").or_else(|| value.strip_prefix('"'))?;
+    tag.strip_suffix('"')
+}
+
+/// The opaque value of an object's entity tag, with an optional weak prefix and the quotes removed.
+fn opaque_etag(etag: &str) -> &str {
+    let etag = etag.strip_prefix("W/").unwrap_or(etag);
+    etag.strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(etag)
 }
 
 /// Body and ETag retain their native representation until the final edge.
@@ -162,5 +194,53 @@ where
         None => Poll::Ready(Ok(PayloadRead::Eof {
             trailers: TrailingHeaders::empty(),
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::if_range_matches;
+    use time::OffsetDateTime;
+
+    fn modified() -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("fixed timestamp")
+    }
+
+    #[test]
+    fn if_range_compares_the_opaque_entity_tag() {
+        let etag = Some("\"abc123\"");
+        assert!(if_range_matches("\"abc123\"", etag, None));
+        assert!(if_range_matches("W/\"abc123\"", etag, None), "a weak prefix is ignored");
+        assert!(!if_range_matches("\"other\"", etag, None));
+        assert!(!if_range_matches("\"abc123\"", None, None), "no entity tag to match");
+    }
+
+    #[test]
+    fn if_range_accepts_all_three_http_date_forms() {
+        let last_modified = Some(modified());
+        assert!(if_range_matches("Tue, 14 Nov 2023 22:13:20 GMT", None, last_modified));
+        assert!(if_range_matches("Tuesday, 14-Nov-23 22:13:20 GMT", None, last_modified));
+        assert!(if_range_matches("Tue Nov 14 22:13:20 2023", None, last_modified));
+        assert!(
+            if_range_matches("Tue, 14 Nov 2023 23:13:20 GMT", None, last_modified),
+            "a future date matches"
+        );
+        assert!(
+            !if_range_matches("Tue, 14 Nov 2023 21:13:20 GMT", None, last_modified),
+            "an older date drops the range"
+        );
+    }
+
+    #[test]
+    fn if_range_drops_the_range_for_unreadable_validators() {
+        let etag = Some("\"abc123\"");
+        let last_modified = Some(modified());
+        for value in ["", " ", "*", "abc123", "\"abc123", "not-a-date", "W/abc123"] {
+            assert!(!if_range_matches(value, etag, last_modified), "{value:?} must not match");
+        }
+        assert!(
+            !if_range_matches("Tue, 14 Nov 2023 22:13:20 GMT", None, None),
+            "no Last-Modified to match"
+        );
     }
 }

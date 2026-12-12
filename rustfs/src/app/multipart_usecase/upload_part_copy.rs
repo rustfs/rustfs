@@ -96,13 +96,59 @@ fn validate_upload_part_copy_source_key(src_key: &str) -> S3Result<()> {
     Ok(())
 }
 
-/// Returns InvalidRange error if CopySourceRange end exceeds the source object size.
-/// Used by execute_upload_part_copy to reject out-of-bounds ranges per S3 spec.
+const COPY_SOURCE_RANGE_FORM_MESSAGE: &str = "The x-amz-copy-source-range value must be of the form bytes=first-last where first and last are the zero-based offsets of the first and last bytes to copy";
+
+/// UploadPartCopy accepts only a closed `bytes=first-last` range. AWS rejects
+/// suffix, open-ended, reversed, multi and non-numeric forms with
+/// `InvalidArgument`, unlike GET/HEAD ranges which allow the open forms.
+fn parse_upload_part_copy_source_range(value: &str) -> S3Result<HTTPRangeSpec> {
+    fn offset(text: &str) -> Option<i64> {
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        text.parse::<i64>().ok()
+    }
+
+    let invalid = || S3Error::with_message(S3ErrorCode::InvalidArgument, COPY_SOURCE_RANGE_FORM_MESSAGE.to_string());
+    let Some(offsets) = value.strip_prefix("bytes=") else {
+        return Err(invalid());
+    };
+    let Some((first, last)) = offsets.split_once('-') else {
+        return Err(invalid());
+    };
+    if last.contains('-') {
+        return Err(invalid());
+    }
+    let (Some(start), Some(end)) = (offset(first), offset(last)) else {
+        return Err(invalid());
+    };
+    if start > end {
+        return Err(invalid());
+    }
+    Ok(HTTPRangeSpec {
+        is_suffix_length: false,
+        start,
+        end,
+    })
+}
+
+/// AWS distinguishes a first offset past the source (`InvalidRequest`) from an
+/// end offset at or past the source size (`InvalidArgument`: "Range specified is
+/// not valid for source object of size: N"). Live S3 confirmed both on 2026-12-08.
 fn validate_copy_source_range_not_exceeds(range_spec: &HTTPRangeSpec, object_size: i64) -> S3Result<()> {
+    if range_spec.is_suffix_length {
+        return Ok(());
+    }
+    if range_spec.start > object_size {
+        return Err(S3Error::with_message(
+            S3ErrorCode::InvalidRequest,
+            "The specified copy range is invalid for the source object size".to_string(),
+        ));
+    }
     if range_spec.end >= object_size {
         return Err(S3Error::with_message(
-            S3ErrorCode::InvalidRange,
-            "The requested range is not satisfiable".to_string(),
+            S3ErrorCode::InvalidArgument,
+            format!("Range specified is not valid for source object of size: {object_size}"),
         ));
     }
     Ok(())
@@ -237,7 +283,10 @@ impl DefaultMultipartUsecase {
             Some(range) => Some(range),
             None => crate::app::object::shared::optional_header_string(headers, "x-amz-copy-source-range")?,
         };
-        let rs = copy_source_range.as_deref().map(parse_copy_source_range).transpose()?;
+        let rs = copy_source_range
+            .as_deref()
+            .map(parse_upload_part_copy_source_range)
+            .transpose()?;
 
         let part_id = parse_upload_part_number(part_number)?;
 
@@ -791,7 +840,39 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_copy_source_range_not_exceeds_returns_invalid_range_when_range_exceeds() {
+    fn test_parse_upload_part_copy_source_range_accepts_closed_ranges() {
+        use super::parse_upload_part_copy_source_range;
+
+        let parsed = parse_upload_part_copy_source_range("bytes=0-1023").expect("closed range");
+        assert_eq!((parsed.is_suffix_length, parsed.start, parsed.end), (false, 0, 1023));
+
+        let parsed = parse_upload_part_copy_source_range("bytes=000-099").expect("leading zeros are decimal");
+        assert_eq!((parsed.start, parsed.end), (0, 99));
+    }
+
+    #[test]
+    fn test_parse_upload_part_copy_source_range_rejects_non_closed_forms() {
+        use super::{COPY_SOURCE_RANGE_FORM_MESSAGE, parse_upload_part_copy_source_range};
+
+        for value in [
+            "bytes=-10",
+            "bytes=50-",
+            "bytes=50-40",
+            "bytes=0-9,10-19",
+            "BYTES=0-9",
+            "bytes=0 - 9",
+            "bytes=abc",
+            "bytes=1-2-3",
+            "bytes=",
+        ] {
+            let err = parse_upload_part_copy_source_range(value).expect_err(value);
+            assert_eq!(err.code(), &S3ErrorCode::InvalidArgument, "{value}");
+            assert_eq!(err.message(), Some(COPY_SOURCE_RANGE_FORM_MESSAGE), "{value}");
+        }
+    }
+
+    #[test]
+    fn test_validate_copy_source_range_not_exceeds_returns_invalid_argument_when_end_exceeds() {
         use super::validate_copy_source_range_not_exceeds;
 
         let range_exceeds = HTTPRangeSpec {
@@ -800,8 +881,22 @@ mod tests {
             end: 21,
         };
         let err = validate_copy_source_range_not_exceeds(&range_exceeds, 5).unwrap_err();
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRange);
-        assert!(err.to_string().contains("not satisfiable"));
+        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+        assert_eq!(err.message(), Some("Range specified is not valid for source object of size: 5"));
+    }
+
+    #[test]
+    fn test_validate_copy_source_range_not_exceeds_returns_invalid_request_when_start_exceeds() {
+        use super::validate_copy_source_range_not_exceeds;
+
+        let range_exceeds = HTTPRangeSpec {
+            is_suffix_length: false,
+            start: 6,
+            end: 7,
+        };
+        let err = validate_copy_source_range_not_exceeds(&range_exceeds, 5).unwrap_err();
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(err.message(), Some("The specified copy range is invalid for the source object size"));
     }
 
     #[test]

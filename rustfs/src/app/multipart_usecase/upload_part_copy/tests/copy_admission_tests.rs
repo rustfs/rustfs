@@ -486,7 +486,8 @@ fn upload_part_copy_prelock_wait_revalidates_source_conditions_and_tracks_split_
         assert_eq!(manager.put_object_admission_snapshot().active, Some(0));
 
         // Next, verify a Copy queued behind a held permit whose bounded `CopySourceRange` exceeds
-        // the truncated 1 MiB source fails in-lock revalidation with `416 InvalidRange`!
+        // the truncated 1 MiB source fails in-lock revalidation with `400 InvalidArgument`,
+        // matching live S3's "Range specified is not valid for source object of size: N".
         let held_range = manager.admit_multipart_part(1024).await.expect("hold permit for range check");
         let range_usecase = usecase.clone();
         let range_bucket = bucket.clone();
@@ -522,7 +523,7 @@ fn upload_part_copy_prelock_wait_revalidates_source_conditions_and_tracks_split_
                 .err()
                 .expect("truncated source range must fail in-lock revalidation")
                 .code(),
-            &S3ErrorCode::InvalidRange
+            &S3ErrorCode::InvalidArgument
         );
         assert_eq!(manager.put_object_admission_snapshot().active, Some(0));
 

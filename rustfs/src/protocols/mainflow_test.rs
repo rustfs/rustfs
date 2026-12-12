@@ -338,9 +338,9 @@ fn protocol_multipart_lifecycle_refuses_invalid_parts_and_missing_uploads() {
             .await
             .expect("create upload");
         for (label, number, tag, expected) in [
-            ("empty", None, None, S3ErrorCode::InvalidRequest),
-            ("zero", Some(0), None, S3ErrorCode::InvalidPart),
-            ("negative", Some(-1), None, S3ErrorCode::InvalidPart),
+            ("empty", None, None, S3ErrorCode::MalformedXML),
+            ("zero", Some(0), None, S3ErrorCode::InvalidArgument),
+            ("negative", Some(-1), None, S3ErrorCode::InvalidArgument),
             ("too-large", Some(10001), None, S3ErrorCode::InvalidPart),
             ("missing-tag", Some(1), None, S3ErrorCode::InvalidPart),
             ("wrong-tag", Some(1), Some("wrong"), S3ErrorCode::InvalidPart),
