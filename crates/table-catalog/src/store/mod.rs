@@ -1104,6 +1104,11 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
             }))
     }
 
+    /// A negative answer is inconclusive, so callers must still check each object.
+    async fn try_confirm_objects_absent(&self, _bucket: &str, _objects: &[&str]) -> bool {
+        false
+    }
+
     async fn object_exists(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<bool>;
 
     #[allow(
@@ -2604,6 +2609,10 @@ where
             Err(err) if is_missing_storage_error(&err) => Ok(None),
             Err(err) => Err(storage_error_to_catalog("stat catalog object", err)),
         }
+    }
+
+    async fn try_confirm_objects_absent(&self, bucket: &str, objects: &[&str]) -> bool {
+        self.store.try_confirm_objects_absent(bucket, objects).await
     }
 
     async fn object_exists(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<bool> {

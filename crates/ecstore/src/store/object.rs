@@ -5622,6 +5622,49 @@ impl ECStore {
         info
     }
 
+    pub(super) async fn try_confirm_metadata_absent(&self, bucket: &str, objects: &[&str]) -> bool {
+        if bucket != RUSTFS_META_BUCKET
+            || !(2..=crate::disk::BATCH_READ_VERSION_MAX_ITEMS).contains(&objects.len())
+            || !self.single_pool()
+            || self.ctx.lock_manager().is_disabled()
+            || !crate::cluster::rpc::remote_disk::absence_batch_enabled()
+            || !self.ctx.is_dist_erasure().await
+        {
+            return false;
+        }
+
+        let mut keys = objects.to_vec();
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.len() != objects.len()
+            || keys
+                .iter()
+                .any(|key| key.ends_with('/') || check_object_args(bucket, key).is_err())
+        {
+            return false;
+        }
+        let pool = &self.pools[0];
+        let set = pool.get_disks_by_key(keys[0]);
+        if keys[1..].iter().any(|key| !Arc::ptr_eq(&set, &pool.get_disks_by_key(key))) {
+            return false;
+        }
+
+        // Lock distinct names in lexical order. Hold all read guards through
+        // the last disk response so the absence observations overlap.
+        let mut guards = Vec::with_capacity(keys.len());
+        for key in &keys {
+            let mut opts = ObjectOptions::default();
+            let Ok(Some(guard)) = self
+                .acquire_object_read_lock_if_needed("get_object_info", bucket, key, &mut opts)
+                .await
+            else {
+                return false;
+            };
+            guards.push(guard);
+        }
+        set.batch_confirms_absence(bucket, &keys).await && guards.iter().all(|guard| !guard.is_lock_lost())
+    }
+
     async fn get_object_info_snapshot(
         &self,
         bucket: &str,

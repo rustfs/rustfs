@@ -1530,6 +1530,37 @@ async fn restore_barrier_write_failure_cannot_publish_targets_before_retry() {
 }
 
 #[tokio::test]
+async fn catalog_control_batches_recheck_legacy_intent_after_the_read() {
+    let (backend, _, _) = backup_fixture().await;
+    let paths = TableCatalogObjectPaths::default();
+    let controls = vec![
+        paths.legacy_backing_migration_global_fence_path(),
+        paths.legacy_catalog_snapshot_path(),
+        paths.legacy_backing_migration_fence_path("analytics"),
+        paths.legacy_catalog_restore_intent_path("analytics"),
+    ];
+    let table = paths.table_entry_path("analytics", &Namespace::parse("sales").expect("namespace"), &"orders");
+    backend.state.lock().await.absence_batches = Some(Vec::new());
+    let pause = backend.pause_next_read(CATALOG_META_BUCKET, &table).await;
+    let store = ObjectTableCatalogStore::new(backend.clone());
+    let reader = tokio::spawn(async move { store.load_table("analytics", "sales", "orders").await });
+    tokio::time::timeout(TABLE_CATALOG_TEST_TIMEOUT, pause.wait_started())
+        .await
+        .expect("table read started");
+    backend
+        .seed_object(CATALOG_META_BUCKET, &controls[3], b"restore".to_vec())
+        .await;
+    pause.release();
+    let result = tokio::time::timeout(TABLE_CATALOG_TEST_TIMEOUT, reader)
+        .await
+        .expect("read resumed")
+        .expect("reader joined");
+    assert!(matches!(result, Err(TableCatalogStoreError::Unavailable(_))));
+    let state = backend.state.lock().await;
+    assert_eq!(state.absence_batches.as_deref(), Some([controls.clone(), controls].as_slice()));
+}
+
+#[tokio::test]
 async fn legacy_catalog_control_state_fails_closed_without_silent_object_fallback() {
     for legacy_path in ["bucket", "global", "intent", "snapshot"] {
         let (backend, backup, _) = backup_fixture().await;

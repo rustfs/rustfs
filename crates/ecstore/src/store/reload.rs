@@ -328,6 +328,13 @@ impl crate::storage_api_contracts::object::ObjectOperations for DynamicECStoreHa
         crate::storage_api_contracts::object::ObjectOperations::get_object_info(store.as_ref(), bucket, object, opts).await
     }
 
+    async fn try_confirm_objects_absent(&self, bucket: &str, objects: &[&str]) -> bool {
+        let Ok(store) = self.require_live() else {
+            return false;
+        };
+        crate::storage_api_contracts::object::ObjectOperations::try_confirm_objects_absent(store.as_ref(), bucket, objects).await
+    }
+
     async fn get_object_info_for_delete(
         &self,
         bucket: &str,
