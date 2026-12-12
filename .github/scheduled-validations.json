@@ -2073,6 +2073,32 @@
       "disposition": "Explicit immutable candidate stage",
       "monitor_reason": "Operator-requested release stage has no periodic freshness obligation.",
       "origin": "release-candidate-migration"
+    },
+    {
+      "workflow": ".github/workflows/hotpath-recurring-benchmark.yml",
+      "name": "hotpath-cloud recurring benchmark",
+      "roles": [
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [
+        "37 4 * * *"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 36,
+      "never_ran_grace_until": "2026-12-31T00:00:00Z",
+      "result_owner": "hotpath-recurring-benchmark.yml",
+      "disposition": "daily hotpath-cloud regression checks of the rustfs-ecstore erasure encode and decode Criterion benchmarks on ubuntu-24.04",
+      "failure_owner": "watchdog",
+      "origin": "added"
     }
   ]
 }

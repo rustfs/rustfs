@@ -1111,8 +1111,8 @@ async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned
 
     let (_env, stack) = Box::pin(build_typed_admin_fixture()).await;
 
-    // All 8 extension rows and all 12 native claimed routes are registered on the primary service,
-    // while the companion Object Lambda fallback service omits all 12 native claimed routes.
+    // All 8 extension rows and these 14 native claimed routes are registered on the primary service,
+    // while the companion Object Lambda fallback service omits native claimed routes.
     let fallback = stack.object_lambda_fallback.as_ref().expect("object lambda fallback");
     for row in extensions::control_plane::ROWS {
         assert!(stack.service.operations().any(|registered| registered == row.name), "{}", row.name);
@@ -1122,6 +1122,7 @@ async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned
         native_ops::delete_v3_bucket_etag_by_bucket::NAME,
         native_ops::delete_v3_target_by_target_type_by_target_name::NAME,
         native_ops::get_v3_bucket_etag_by_bucket::NAME,
+        native_ops::get_v3_storage_units::NAME,
         native_ops::get_v3_site_replication_remove_v2_capabilities::NAME,
         native_ops::get_v4_heal_mrf_cluster::NAME,
         native_ops::get_v4_heal_mrf_cluster_responsibilities::NAME,
@@ -1131,8 +1132,9 @@ async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned
         native_ops::put_v3_bucket_etag_by_bucket::NAME,
         native_ops::put_v3_site_replication_peer_remove_v2::NAME,
         native_ops::put_v3_site_replication_remove_v2::NAME,
+        native_ops::put_v3_storage_units::NAME,
     ];
-    assert_eq!(all_native_ops.len(), 12);
+    assert_eq!(all_native_ops.len(), 14);
     for mounted in all_native_ops {
         assert!(stack.service.operations().any(|registered| registered == mounted), "{mounted}");
         assert!(

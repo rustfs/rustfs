@@ -65,8 +65,12 @@ use rustfs_gateway_dialect_rustfs_admin::{
 use rustfs_gateway_stream::{ByteStream, PayloadCaps, PayloadRead, PayloadStream, StreamError, TrailingHeaders};
 use rustfs_s3_types::{Body, s3_error};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
+
+use crate::admin::handlers::storage_units::AuthorizedStorageUnitsUpdate;
+
+type StorageUnitsUpdateSlot = Arc<OnceLock<Mutex<Option<AuthorizedStorageUnitsUpdate>>>>;
 
 /// The router whose behaviour this host serves.
 const ROUTER: &str = "https://github.com/rustfs/rustfs/blob/main/rustfs/src/admin/router.rs";
@@ -348,7 +352,10 @@ fn assemble_object_lambda_fallback(
     router: Arc<S3Router<AdminOperation>>,
     host: Arc<Host>,
 ) -> Result<rustfs_gateway::S3Service, GatewayAssemblyError> {
-    let gate = Admission { router };
+    let gate = Admission {
+        router,
+        server_ctx: Arc::clone(&assembly.server_ctx),
+    };
     let authenticator = |authenticator: SigV4Authenticator| {
         authenticator
             .hand_caller_secret_to_handlers()
@@ -383,6 +390,7 @@ pub(super) fn assemble(
 ) -> Result<GatewayStack, GatewayAssemblyError> {
     let gate = Admission {
         router: Arc::clone(&router),
+        server_ctx: Arc::clone(&assembly.server_ctx),
     };
     // Admin handlers read the caller's secret as the legacy stack hands it to every custom route:
     // the MinIO alias seals bodies with it and Object Lambda presigns its source URL with it.
@@ -433,6 +441,29 @@ pub(super) struct ClaimedHead {
     /// Whether the request carried more than one `Authorization` line, which [`attach_head`]
     /// removed before the gateway read the request.
     pub(super) repeated_authorization: bool,
+    // Only a storage-unit PUT has a one-use permit, issued before body decoding.
+    storage_units_update: Option<StorageUnitsUpdateSlot>,
+}
+
+impl ClaimedHead {
+    pub(super) fn record_storage_units_update(&self, permit: AuthorizedStorageUnitsUpdate) -> rustfs_s3_types::S3Result<()> {
+        self.storage_units_update
+            .as_deref()
+            .ok_or_else(|| s3_error!(InternalError, "storage units admission was not attached"))?
+            .set(Mutex::new(Some(permit)))
+            .map_err(|_| s3_error!(InternalError, "storage units update was already admitted"))
+    }
+
+    pub(super) fn take_storage_units_update(&self) -> rustfs_s3_types::S3Result<AuthorizedStorageUnitsUpdate> {
+        self.storage_units_update
+            .as_deref()
+            .and_then(OnceLock::get)
+            .ok_or_else(|| s3_error!(AccessDenied, "storage units update was not admitted"))?
+            .lock()
+            .map_err(|_| s3_error!(InternalError, "storage units admission is unavailable"))?
+            .take()
+            .ok_or_else(|| s3_error!(AccessDenied, "storage units update was not admitted"))
+    }
 }
 
 /// Attaches the head of `request` for the access rule, before the gateway reads anything.
@@ -449,6 +480,9 @@ pub(super) fn attach_head<B>(request: &mut Request<B>) {
         uri: request.uri().clone(),
         headers: request.headers().clone(),
         repeated_authorization,
+        storage_units_update: (request.method() == Method::PUT
+            && matches!(request.uri().path(), "/rustfs/admin/v3/storage-units" | "/minio/admin/v3/storage-units"))
+        .then(|| Arc::new(OnceLock::new())),
     };
     if repeated_authorization {
         request.headers_mut().remove(http::header::AUTHORIZATION);
@@ -463,6 +497,7 @@ pub(super) fn attach_head<B>(request: &mut Request<B>) {
 /// anonymous one is refused.
 struct Admission {
     router: Arc<S3Router<AdminOperation>>,
+    server_ctx: Arc<ServerContextSlot>,
 }
 
 /// Whether this host has a handler for `operation`.
@@ -504,7 +539,7 @@ impl Admission {
                     .validate_notification_target_params(&head.method, &head.uri)
                     .map_err(handler_error)?;
             }
-            if let Err(error) = native_authority::authorize(context, request, head).await {
+            if let Err(error) = native_authority::authorize(context, request, head, &self.server_ctx).await {
                 if error.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied {
                     return Ok(Decision::Deny);
                 }
@@ -580,6 +615,19 @@ where
             .map_err(handler_error)?;
         if let Some(info) = request.context().transport_extensions().get::<ReqInfo>() {
             envelope.install_req_info(info.clone());
+        }
+        if O::NAME == rustfs_gateway_dialect_rustfs_admin::native::ops::put_v3_storage_units::NAME {
+            let head = request
+                .context()
+                .transport_extensions()
+                .get::<ClaimedHead>()
+                .ok_or_else(|| handler_error(s3_error!(InternalError, "storage units request head is unavailable")))?;
+            let update = head.take_storage_units_update().map_err(handler_error)?;
+            let response = update
+                .apply(request.into_input().into_admin_body(), envelope.headers().get("x-request-id"))
+                .await
+                .map_err(handler_error)?;
+            return respond(response, false);
         }
         // `Admission` ran `S3Router::admit` on this request before its body was read.
         let body = request.into_input().into_admin_body();

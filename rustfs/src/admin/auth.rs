@@ -15,7 +15,7 @@
 use crate::admin::operation::AdminRequest;
 use crate::admin::runtime_sources::AppContext;
 use crate::app::{RequestCredentials, RequestEnvelope};
-use crate::auth::get_condition_values_with_client_info;
+use crate::auth::{check_key_valid_with_context, get_condition_values_with_client_info, get_scoped_admin_condition_values};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use http::HeaderMap;
@@ -39,6 +39,7 @@ struct AuthContext<'a> {
     deny_only: bool,
     remote_addr: Option<std::net::SocketAddr>,
     client_info: Option<&'a ClientInfo>,
+    scoped_root_key: Option<String>,
 }
 
 /// Network and optional per-server context facts for an admin authorization check.
@@ -172,6 +173,13 @@ fn validate_admin_request_boxed<'a>(
             deny_only,
             remote_addr: origin.remote_addr,
             client_info: origin.client_info,
+            scoped_root_key: origin.server_context_envelope.and_then(|envelope| {
+                envelope.server_context().map(|_| {
+                    action_credentials_from_envelope(envelope)
+                        .map(|credentials| credentials.access_key)
+                        .unwrap_or_default()
+                })
+            }),
         };
 
         evaluate_admin_actions(iam_store, &ctx, &actions, resource.bucket, resource.object).await
@@ -247,6 +255,7 @@ impl SelfServiceMutation {
             deny_only: true,
             remote_addr: req.policy_source_addr(),
             client_info: req.client_info(),
+            scoped_root_key: None,
         };
         // Password rotation also honors the existing add-user self-rotation deny.
         // The ordinary multi-action admin gate is any-of; here every check must pass.
@@ -290,7 +299,10 @@ async fn check_admin_request_auth<S: Store>(
     bucket: &str,
     object: &str,
 ) -> S3Result<()> {
-    let conditions = get_condition_values_with_client_info(ctx.headers, ctx.cred, None, None, ctx.remote_addr, ctx.client_info);
+    let conditions = match ctx.scoped_root_key.as_deref() {
+        Some(root_key) => get_scoped_admin_condition_values(ctx.headers, ctx.cred, ctx.remote_addr, ctx.client_info, root_key),
+        None => get_condition_values_with_client_info(ctx.headers, ctx.cred, None, None, ctx.remote_addr, ctx.client_info),
+    };
 
     let allowed = iam_store
         .is_allowed(&Args {
@@ -364,6 +376,7 @@ fn validate_admin_action_with_bucket_object_for_iam_boxed<'a, S: Store>(
             deny_only: false,
             remote_addr: origin.remote_addr,
             client_info: origin.client_info,
+            scoped_root_key: None,
         };
         evaluate_admin_actions(iam_store, &ctx, &[action], resource.bucket, resource.object).await
     }
@@ -421,14 +434,24 @@ pub(crate) fn authenticate_envelope_credentials_with_context<'a>(
 ) -> BoxFuture<'a, S3Result<(Credentials, bool)>> {
     async move {
         let context = scoped_app_context_for_auth(envelope)?;
-        authenticate_request_facts_with_context(
-            credentials.access_key(),
-            credentials.session_token().unwrap_or_default(),
+        with_admin_root_credentials(
             context.as_deref(),
+            authenticate_request_facts_with_context(
+                credentials.access_key(),
+                credentials.session_token().unwrap_or_default(),
+                context.as_deref(),
+            ),
         )
         .await
     }
     .boxed()
+}
+
+async fn with_admin_root_credentials<F: std::future::Future>(context: Option<&AppContext>, operation: F) -> F::Output {
+    match context {
+        Some(context) => rustfs_iam::sys::with_scoped_root_credentials(context.action_credentials().get(), operation).await,
+        None => operation.await,
+    }
 }
 
 /// Validate an access key against an explicit application context while also
@@ -440,21 +463,7 @@ pub(crate) fn check_admin_key_valid_with_context<'a>(
     access_key: &'a str,
     ctx: Option<&'a AppContext>,
 ) -> BoxFuture<'a, S3Result<(Credentials, bool)>> {
-    async move {
-        use crate::auth::check_key_valid_with_context;
-
-        match ctx {
-            Some(context) => {
-                rustfs_iam::sys::with_scoped_root_credentials(
-                    context.action_credentials().get(),
-                    check_key_valid_with_context(session_token, access_key, Some(context)),
-                )
-                .await
-            }
-            None => check_key_valid_with_context(session_token, access_key, None).await,
-        }
-    }
-    .boxed()
+    with_admin_root_credentials(ctx, check_key_valid_with_context(session_token, access_key, ctx)).boxed()
 }
 
 fn authenticate_request_facts_with_context<'a>(
@@ -470,7 +479,7 @@ fn authenticate_request_facts_with_context<'a>(
             !session_token.is_empty()
         );
 
-        let result = check_admin_key_valid_with_context(session_token, access_key, ctx).await;
+        let result = check_key_valid_with_context(session_token, access_key, ctx).await;
 
         match &result {
             Ok((cred, is_owner)) => {
@@ -601,21 +610,39 @@ pub(crate) fn authorize_admin_envelope_with_context_and_scope<'a>(
         let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "get cred failed"));
         };
-
         let (cred, owner) = authenticate_envelope_credentials_with_context(input_cred, req).await?;
-        // Policy conditions see the verified proxy client, never the raw peer.
-        validate_admin_request_with_bucket_object(
-            req.headers(),
-            &cred,
-            owner,
-            false,
-            actions,
-            AdminRequestOrigin::with_server_context(req),
-            resource,
-        )
-        .await?;
-
+        authorize_authenticated_admin_envelope_with_context_and_scope(req, &cred, owner, actions, resource).await?;
         Ok(cred)
+    }
+    .boxed()
+}
+
+/// Evaluate a scoped policy for the caller already authenticated from this same
+/// envelope. In particular, an optional capability must not reinterpret a failure
+/// to authenticate as a policy denial or authenticate a second time.
+pub(crate) fn authorize_authenticated_admin_envelope_with_context_and_scope<'a>(
+    req: &'a RequestEnvelope,
+    cred: &'a Credentials,
+    owner: bool,
+    actions: Vec<Action>,
+    resource: AdminResourceScope<'a>,
+) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        let context = scoped_app_context_for_auth(req)?;
+        // Policy conditions see the verified proxy client, never the raw peer.
+        with_admin_root_credentials(
+            context.as_deref(),
+            validate_admin_request_with_bucket_object(
+                req.headers(),
+                cred,
+                owner,
+                false,
+                actions,
+                AdminRequestOrigin::with_server_context(req),
+                resource,
+            ),
+        )
+        .await
     }
     .boxed()
 }
@@ -877,11 +904,33 @@ mod tests {
             deny_only: false,
             remote_addr: None,
             client_info: None,
+            scoped_root_key: None,
         }
     }
 
     fn admin_action() -> Action {
         Action::AdminAction(AdminAction::ServerInfoAdminAction)
+    }
+
+    #[tokio::test]
+    async fn scoped_config_update_policy_uses_the_serving_root_for_principal_type() {
+        let headers = HeaderMap::new();
+        let cred = Credentials {
+            access_key: "other-server-root-key".to_owned(),
+            secret_key: "serving-instance-user-secret".to_owned(),
+            status: "on".to_owned(),
+            ..Default::default()
+        };
+        let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"admin:ConfigUpdate","Condition":{"StringEquals":{"aws:principaltype":"Account"}}}]}"#;
+        let iam = iam_sys_with_policy(&cred.access_key, policy);
+        let action = [Action::AdminAction(AdminAction::ConfigUpdateAdminAction)];
+        let mut context = ctx_for(&headers, &cred, false);
+        context.scoped_root_key = Some(cred.access_key.clone());
+        evaluate_admin_actions(iam.clone(), &context, &action, "", "")
+            .await
+            .expect("Account control");
+        context.scoped_root_key = Some("serving-instance-root".to_owned());
+        assert_access_denied(evaluate_admin_actions(iam, &context, &action, "", "").await);
     }
 
     fn assert_access_denied(res: S3Result<()>) {

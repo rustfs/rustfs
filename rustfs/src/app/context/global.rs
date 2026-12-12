@@ -490,7 +490,22 @@ pub fn replace_global_app_context(context: Arc<AppContext>) -> Option<Arc<AppCon
 
 /// Get global application context if it has been initialized.
 pub fn get_global_app_context() -> Option<Arc<AppContext>> {
+    #[cfg(test)]
+    if let Ok(context) = TEST_AMBIENT_APP_CONTEXT.try_with(Arc::clone) {
+        return Some(context);
+    }
     APP_CONTEXT_SINGLETON.load_full()
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_AMBIENT_APP_CONTEXT: Arc<AppContext>;
+}
+
+/// Supply an ambient context for a test probe without changing the process global.
+#[cfg(test)]
+pub(crate) async fn with_test_global_app_context<F: std::future::Future>(context: Arc<AppContext>, operation: F) -> F::Output {
+    TEST_AMBIENT_APP_CONTEXT.scope(context, operation).await
 }
 
 /// Test-only: initialize IAM around the given store, build a
