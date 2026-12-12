@@ -69,56 +69,53 @@ where
     }
 
     fn call(&mut self, req: HttpRequest<ReqBody>) -> Self::Future {
-        let Some(catalog_path) =
-            (req.method() != Method::HEAD && is_table_catalog_path(req.uri().path())).then(|| req.uri().path().to_string())
-        else {
+        if !is_table_catalog_path(req.uri().path()) {
             return futures::future::Either::Left(self.inner.call(req));
-        };
+        }
+        let catalog_path = req.uri().path().to_owned();
+        let is_head = req.method() == Method::HEAD;
         let inner_fut = self.inner.call(req);
 
         futures::future::Either::Right(Box::pin(async move {
             let response = inner_fut.await?;
-            if response.status().is_success() || !is_xml_response(response.headers()) {
+            if response.status().is_success() {
                 return Ok(response);
             }
 
-            let (parts, body) = response.into_parts();
-
-            let response = match body {
-                HybridBody::Rest { rest_body } if !is_xml_compat_body(&rest_body) => {
-                    Response::from_parts(parts, HybridBody::Rest { rest_body })
-                }
-                HybridBody::Rest { rest_body } => {
-                    let (rest_body, converted_status) = convert_iceberg_error_in_xml(rest_body, parts.status, &catalog_path)
-                        .await
-                        .map_err(Into::into)?;
-                    let mut parts = parts;
-                    if let Some(status) = converted_status {
-                        parts.status = status;
-                        parts.headers.remove(http::header::CONTENT_LENGTH);
-                        parts
-                            .headers
-                            .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                    }
-                    Response::from_parts(parts, HybridBody::Rest { rest_body })
-                }
-                HybridBody::Grpc {
-                    grpc_body,
-                    first_frame_started,
-                    body_started,
-                    first_frame_recorded,
-                } => Response::from_parts(
-                    parts,
-                    HybridBody::Grpc {
-                        grpc_body,
-                        first_frame_started,
-                        body_started,
-                        first_frame_recorded,
-                    },
-                ),
+            let (mut parts, body) = response.into_parts();
+            let HybridBody::Rest { rest_body } = body else {
+                return Ok(Response::from_parts(parts, body));
             };
-
-            Ok(response)
+            let (rest_body, converted_status) = if is_head {
+                // HEAD refusals carry the gateway error in extensions and have no XML body.
+                let status = parts
+                    .extensions
+                    .get::<rustfs_gateway::S3Error>()
+                    .and_then(|err| err.code())
+                    .filter(|code| is_iceberg_credential_error(code.as_str()))
+                    .map(|_| StatusCode::UNAUTHORIZED);
+                (rest_body, status)
+            } else if is_xml_response(&parts.headers) && is_xml_compat_body(&rest_body) {
+                convert_iceberg_error_in_xml(rest_body, parts.status, &catalog_path)
+                    .await
+                    .map_err(Into::into)?
+            } else {
+                (rest_body, None)
+            };
+            if let Some(status) = converted_status {
+                parts.status = status;
+                parts.headers.remove(http::header::CONTENT_LENGTH);
+                parts
+                    .headers
+                    .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                if status == StatusCode::UNAUTHORIZED {
+                    parts
+                        .headers
+                        .entry(http::header::WWW_AUTHENTICATE)
+                        .or_insert(HeaderValue::from_static("AWS4-HMAC-SHA256"));
+                }
+            }
+            Ok(Response::from_parts(parts, HybridBody::Rest { rest_body }))
         }))
     }
 }
@@ -165,8 +162,14 @@ where
     Ok((RestBody::from(Bytes::from(json)), Some(status)))
 }
 
+fn is_iceberg_credential_error(error_code: &str) -> bool {
+    matches!(error_code, "ExpiredToken" | "InvalidAccessKeyId")
+}
+
 fn iceberg_rest_status(status: StatusCode, error_code: &str) -> StatusCode {
-    if status == StatusCode::PRECONDITION_FAILED || error_code == "PreconditionFailed" {
+    if is_iceberg_credential_error(error_code) {
+        StatusCode::UNAUTHORIZED
+    } else if status == StatusCode::PRECONDITION_FAILED || error_code == "PreconditionFailed" {
         StatusCode::CONFLICT
     } else {
         status
@@ -179,7 +182,6 @@ fn iceberg_rest_error_type(error_code: &str, status: StatusCode, path: &str) -> 
     }
     match error_code {
         "AccessDenied" | "SignatureDoesNotMatch" => "ForbiddenException".to_string(),
-        "InvalidAccessKeyId" => "NotAuthorizedException".to_string(),
         "InvalidArgument" | "InvalidRequest" => "BadRequestException".to_string(),
         "PreconditionFailed" => "CommitFailedException".to_string(),
         _ => match status {
@@ -252,6 +254,100 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(headers.get(http::header::CONTENT_TYPE).unwrap(), "application/xml");
         assert_eq!(body.as_bytes(), input.as_ref());
+    }
+
+    #[tokio::test]
+    async fn iceberg_rest_error_compat_classifies_credentials_only_on_catalog_paths() {
+        for (code, s3_status, catalog_status, error_type, message) in [
+            (
+                "ExpiredToken",
+                StatusCode::BAD_REQUEST,
+                StatusCode::UNAUTHORIZED,
+                "NotAuthorizedException",
+                "Session expired",
+            ),
+            (
+                "InvalidAccessKeyId",
+                StatusCode::FORBIDDEN,
+                StatusCode::UNAUTHORIZED,
+                "NotAuthorizedException",
+                "Unknown access key",
+            ),
+            (
+                "AccessDenied",
+                StatusCode::FORBIDDEN,
+                StatusCode::FORBIDDEN,
+                "ForbiddenException",
+                "Permission denied",
+            ),
+            (
+                "InvalidArgument",
+                StatusCode::BAD_REQUEST,
+                StatusCode::BAD_REQUEST,
+                "BadRequestException",
+                "Invalid warehouse",
+            ),
+        ] {
+            let xml = Bytes::from(format!("<Error><Code>{code}</Code><Message>{message}</Message></Error>"));
+            for path in ["/iceberg/v1/config", "/_iceberg/v1/config", "/bucket/object"] {
+                let mut service = IcebergRestErrorCompatLayer.layer(FixedHybridResponse {
+                    status: s3_status,
+                    body: xml.clone(),
+                    content_type: "application/xml",
+                });
+                let response = service.call(Request::builder().uri(path).body(()).unwrap()).await.unwrap();
+                let (status, headers, body) = collect_hybrid_response(response).await;
+                if path == "/bucket/object" {
+                    assert_eq!(status, s3_status, "{code}");
+                    assert_eq!(headers[http::header::CONTENT_TYPE], "application/xml");
+                    assert_eq!(body.as_bytes(), xml.as_ref());
+                    assert!(!headers.contains_key(http::header::WWW_AUTHENTICATE));
+                    continue;
+                }
+                assert_eq!(status, catalog_status, "{path} {code}");
+                assert_eq!(headers[http::header::CONTENT_TYPE], "application/json");
+                assert_eq!(
+                    headers.get(http::header::WWW_AUTHENTICATE).map(HeaderValue::as_bytes),
+                    (catalog_status == StatusCode::UNAUTHORIZED).then_some(b"AWS4-HMAC-SHA256".as_slice())
+                );
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                    serde_json::json!({"error": {"code": catalog_status.as_u16(), "type": error_type, "message": message}})
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn iceberg_rest_error_compat_classifies_bodyless_head_refusals() {
+        use rustfs_gateway::{ErrorCode, ErrorContext, HandlerError, ResponseKind, S3Error, resolve};
+
+        for (code, expected) in [
+            (ErrorCode::EXPIRED_TOKEN, StatusCode::UNAUTHORIZED),
+            (ErrorCode::INVALID_ACCESS_KEY_ID, StatusCode::UNAUTHORIZED),
+            (ErrorCode::ACCESS_DENIED, StatusCode::FORBIDDEN),
+        ] {
+            let context = ErrorContext::ordinary(HandlerError::new(code, "HEAD refused")).unwrap();
+            let error = S3Error::from(resolve(context, ResponseKind::Head));
+            let inner = tower::service_fn(move |_: Request<()>| {
+                let response = Response::builder()
+                    .status(error.status())
+                    .extension(error.clone())
+                    .body(HybridBody::<Full<Bytes>, Full<Bytes>>::Rest {
+                        rest_body: Full::from(Bytes::new()),
+                    })
+                    .unwrap();
+                std::future::ready(Ok::<_, std::convert::Infallible>(response))
+            });
+            let request = Request::head("/iceberg/v1/warehouse/namespaces/ns").body(()).unwrap();
+            let response = IcebergRestErrorCompatLayer.layer(inner).call(request).await.unwrap();
+            assert_eq!(response.status(), expected);
+            assert_eq!(
+                response.headers().contains_key(http::header::WWW_AUTHENTICATE),
+                expected == StatusCode::UNAUTHORIZED
+            );
+            assert!(response.into_body().collect().await.unwrap().to_bytes().is_empty());
+        }
     }
 
     #[tokio::test]
