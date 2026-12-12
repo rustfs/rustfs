@@ -41,20 +41,22 @@ RustFS S3 Tables is an Iceberg REST Catalog and table-bucket implementation on t
 |---|---|---|
 | PyIceberg | Automated | Namespace and table create, append, exact-row reload/scan, metadata-location, refs, views, namespace properties, rename identity, maintenance, diagnostics, export, and credential negotiation against the object catalog. Optional vended credentials include an exact-prefix data-plane scope check. |
 | Spark Iceberg REST catalog | Manual/live harness | Pinned package inputs, catalog properties, atomic CTAS SQL through staged create, expected `row_count=2`, and a CI opt-in gate for create/refresh/count/cleanup. Live execution and commit-conflict probing remain manual unless enabled in the runner. |
-| Trino Iceberg REST catalog | Manual/live harness | Catalog properties and a read-only `SELECT COUNT(*)` against a PyIceberg- or Spark-created table. Write compatibility not claimed. |
+| Trino Iceberg REST catalog | Read-only by default, opt-in write smoke | Trino 477 with Iceberg v2 and Parquet on the object catalog. The write smoke covers single-table CREATE, INSERT, SELECT/reload, ADD COLUMN, concurrent appends, stale commits, write denials and PyIceberg cross-read on the selected REST prefix. Trino SQL DROP TABLE requests purge and returns HTTP 406. |
 | DuckDB Iceberg 1.5.5 | Automated | `duckdb_smoke.py` covers metadata-location read, single-table create/insert/update/delete/merge, schema evolution, snapshots, concurrent writers, drop, PyIceberg cross-read, and both signing profiles. Purge-on-drop and format v3 are verified fail-closed. Two-table mode runs without claiming cross-table atomicity. AWS `ENDPOINT_TYPE S3_TABLES`, staged-create client integration, and vended-credential integration are not claimed. |
 | StarRocks Iceberg REST catalog | Documented, not automated | External catalog read-path reference only. |
 | Databend | Manual/live harness | S3 stage read probe for table data files only; Iceberg REST integration not claimed. |
 | Snowflake Open Catalog / Iceberg integrations | Generated harness | Operator-adapted external volume/catalog SQL template only; live interop not claimed. |
 
+A separate Trino 477 live run against RustFS `9687da932` exercised single-table UPDATE, DELETE and MERGE on both REST prefixes. One MERGE matched an update and a delete and inserted an unmatched row. Trino and PyIceberg both returned the three expected rows. The repeatable Trino smoke covers the operations in the table above.
+
 ## Live Evidence And Operations Matrix
 
 | Area | Status | Claim |
 |---|---|---|
-| Live conformance evidence | Automated for PyIceberg and DuckDB | `engine_compatibility.py --print-live-evidence-schema` defines the evidence schema and promotion boundaries; both smoke scripts write validated evidence records via `--live-evidence-output`. |
+| Live conformance evidence | Automated for PyIceberg, DuckDB and the Trino write profile | `engine_compatibility.py --print-live-evidence-schema` defines the evidence schema and promotion boundaries; the smoke scripts write validated evidence records via `--live-evidence-output`. |
 | Production operations guide | Generated harness | `engine_compatibility.py --print-operations-guide` records commands, evidence, pass criteria, and fail-closed signals for conformance, object catalog backup/restore, maintenance, recovery, permissions, credential vending, and claim governance. |
 | Vendor compatibility gap audit | Generated harness | `engine_compatibility.py --print-vendor-audit` records provider URLs, path and warehouse shapes, auth models, validation categories, and not-claimed boundaries for the four vendor profiles. |
-| Client claim promotion | Automated for scoped clients | PyIceberg and DuckDB claims are bounded by their smoke entrypoints and recorded versions; Spark needs recorded live evidence; Trino stays read-only; Snowflake and vendor profiles stay reference-only. |
+| Client claim promotion | Automated for scoped clients | Trino read and write evidence have distinct claims. A write record covers its verified operations, version and REST prefix. PyIceberg and DuckDB claims follow their smoke entrypoints and recorded versions. Spark requires recorded live evidence. Snowflake and vendor profiles remain reference-only. |
 
 ## Catalog API Matrix
 
@@ -178,7 +180,7 @@ Do not promote a failure case from live probe or load test to an automated claim
 
 ## Unsupported Or Not Claimed
 
-Full AWS S3 Tables control-plane parity; full MinIO AIStor private extensions; full Cloudflare R2 Data Catalog or Alibaba OSS Tables interoperability; automatic maintenance execution and failed/expired-job recovery; active-active multi-region writes; multi-table transactions; no-long-term-data-credential bootstrap; online vendor SDK polling; external catalog policy mirroring; delete-file rewrite or row-level compaction execution; built-in SQL execution; Delta Lake or Hudi; end-to-end SQL row-level DML validation through Spark or Trino. DuckDB single-table UPDATE/DELETE/MERGE has its own automated smoke coverage as listed above; this does not establish other engines' DML compatibility.
+Full AWS S3 Tables control-plane parity; full MinIO AIStor private extensions; full Cloudflare R2 Data Catalog or Alibaba OSS Tables interoperability; automatic maintenance execution and failed/expired-job recovery; active-active multi-region writes; multi-table transactions; no-long-term-data-credential bootstrap; online vendor SDK polling; external catalog policy mirroring; delete-file rewrite or row-level compaction execution; built-in SQL execution; Delta Lake or Hudi; automated UPDATE/DELETE/MERGE coverage through Spark or Trino. DuckDB single-table UPDATE/DELETE/MERGE has its own automated smoke coverage as listed above; this does not establish other engines' DML compatibility.
 
 ## Verification
 
@@ -186,7 +188,7 @@ Commands for updating this matrix, release notes, or client claims are maintaine
 
 ## Release Claim Guidance
 
-Acceptable: "RustFS includes a core Iceberg REST Catalog-based S3 Tables implementation with PyIceberg and DuckDB smoke coverage, table-aware S3 data-plane policy checks, controlled maintenance, catalog recovery diagnostics, manual conformance input for Spark, Trino, Databend, and Snowflake, production-failure probe harnesses, disaster-recovery and scale/fault rehearsal probes, and a machine-readable operations evidence guide."
+Acceptable: "RustFS includes a core Iceberg REST Catalog-based S3 Tables implementation with PyIceberg, DuckDB and opt-in Trino smoke coverage, table-aware S3 data-plane policy checks, controlled maintenance, catalog recovery diagnostics, manual conformance input for Spark, Databend, and Snowflake, production-failure probe harnesses, disaster-recovery and scale/fault rehearsal probes, and a machine-readable operations evidence guide."
 
 Do not claim: "RustFS is fully compatible with AWS S3 Tables."
 

@@ -193,9 +193,9 @@ python3 scripts/table-catalog/engine_compatibility.py --print-live-evidence-sche
 
 Use these outputs when updating release notes, PR descriptions, or follow-up
 work items. They are intentionally conservative: PyIceberg and DuckDB have
-separate automated smoke entrypoints. Spark has a repeatable manual/live harness
+separate automated smoke entrypoints. Trino has a read-only probe and an opt-in single-table write smoke. Spark has a repeatable manual/live harness
 with pinned client package inputs, generated configuration, generated SQL,
-expected results, and a CI opt-in gate. Trino, Databend, and Snowflake have
+expected results, and a CI opt-in gate. Databend and Snowflake have
 generated manual probe inputs, but they remain opt-in and do not promote write
 or full vendor interoperability claims.
 
@@ -352,7 +352,7 @@ These extensions require a table-enabled warehouse and `admin:MigrateTableCatalo
 |---|---|---|
 | PyIceberg | Automated smoke target | create namespace, create table, append, reload, scan, metadata-location, refs, views, maintenance, diagnostics, optional catalog-vended table credentials with exact-prefix data-plane scope probe |
 | Spark Iceberg REST catalog | Manual/live harness | pinned Spark and Iceberg package inputs, configuration, SQL, run command, expected row count, and cleanup can be generated for a running RustFS endpoint; CI execution is opt-in |
-| Trino Iceberg REST catalog | Manual/live read probe | generated catalog properties and a read-only SELECT probe for a table created by PyIceberg or Spark; no write compatibility claim yet |
+| Trino Iceberg REST catalog | Read-only probe and opt-in write smoke | Trino 477 single-table create, append, reload, add column, concurrent writes, stale and denied requests, and independent PyIceberg scan on the selected object catalog prefix |
 | DuckDB Iceberg | Automated smoke target | metadata-location read plus generic REST Catalog single-table DDL, DML, schema evolution, snapshots, `/iceberg` and `/_iceberg` signing, fail-closed unsupported boundaries, endpoint-disabled non-atomic multi-table mode, concurrent writers, and PyIceberg cross-read |
 | StarRocks Iceberg REST catalog | Documented, not automated | external catalog read-path reference only |
 | Databend | Manual/live S3 stage probe | generated S3 stage read probe for table data files; Iceberg REST catalog integration is not claimed |
@@ -697,14 +697,54 @@ explicit live-conformance gate, do not claim Spark support beyond a manually
 verified run with the exact RustFS build, Spark version, Iceberg version, and
 expected output recorded.
 
+## Trino Write Smoke
+
+Use Trino 477 with a disposable warehouse enabled on the RustFS object catalog. The runner creates a fresh namespace and an Iceberg v2 Parquet table. The generated catalog is read-only by default. Select `--trino-profile write` explicitly for a writable Trino catalog. RustFS still authorizes each REST and S3 request with the configured identity.
+
+Generate three catalog files for each REST prefix. The writer needs catalog discovery, namespace create/read/drop, table create/read/commit/unregister, table location and metadata update permissions, plus S3 read/write access scoped to the test warehouse. Give the reader only catalog and object read permissions for that warehouse. Set the credential environment variables on every Trino node. Trino resolves the credential placeholders when it loads the files. The generator uses `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` by default.
+
+```bash
+export ENDPOINT=http://rustfs:9000 WAREHOUSE=trino-smoke REGION=us-east-1
+mkdir -p trino-catalog
+generate_catalog() {
+  python3 scripts/table-catalog/engine_compatibility.py --print-trino-config \
+    --endpoint "$ENDPOINT" --warehouse "$WAREHOUSE" --region "$REGION" "$@"
+}
+for name in ice compat; do
+  path=/iceberg
+  if [ "$name" = compat ]; then path=/_iceberg; fi
+  generate_catalog --rest-path "$path" --trino-profile write > "trino-catalog/$name.properties"
+  generate_catalog --rest-path "$path" > "trino-catalog/${name}_ro.properties"
+  generate_catalog --rest-path "$path" --trino-profile write --access-key '${ENV:RUSTFS_READER_ACCESS_KEY}' --secret-key '${ENV:RUSTFS_READER_SECRET_KEY}' > "trino-catalog/${name}_denied.properties"
+done
+```
+
+Install these files in Trino's `etc/catalog/` directory on each node and restart Trino. Set `TRINO_CATALOG_DIR` to the installed catalog directory, or a copy of the deployed files on the host running the smoke. The runner checks that the selected catalog names match the REST prefix and profiles before recording evidence. The `_ro` catalog checks Trino's read-only access control using the writer identity. The `_denied` catalog permits SQL writes at the connector and exercises RustFS's reader permissions.
+
+Install the Python clients and export the writer's `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` for the runner. Set `RUSTFS_BUILD` and `RUSTFS_GIT_SHA` to identify the deployed binary. Run each prefix with its matching catalogs and a separate evidence file.
+
+```bash
+python3 -m pip install 'trino==0.340.0' 'pyiceberg[pyarrow]==0.10.0' boto3
+for name in ice compat; do
+  path=/iceberg
+  if [ "$name" = compat ]; then path=/_iceberg; fi
+  python3 scripts/table-catalog/trino_smoke.py \
+    --trino-server http://127.0.0.1:8080 --catalog-dir "$TRINO_CATALOG_DIR" --catalog-name "$name" \
+    --read-only-catalog "${name}_ro" --denied-catalog "${name}_denied" \
+    --endpoint "$ENDPOINT" --warehouse "$WAREHOUSE" --region "$REGION" --rest-path "$path" \
+    --rustfs-build "$RUSTFS_BUILD" --git-sha "$RUSTFS_GIT_SHA" \
+    --live-evidence-output "trino-${name}.json" || exit 1
+done
+```
+
+The write smoke checks the complete rows, table UUID, schema and snapshot changes after INSERT and ADD COLUMN, independent PyIceberg reads, concurrent appends, a stale commit, and denied writes. It unregisters its table and checks that its catalog entries are gone. Unregistering leaves storage objects in the disposable warehouse. Trino 477 SQL `DROP TABLE` requests `purgeRequested=true` and RustFS returns HTTP 406.
+
 ## Additional Manual Engine Probes
 
 `--print-live-conformance` also generates conservative manual probe input for
 engines that are not run by default in RustFS CI:
 
-- Trino: catalog properties and a read-only `SELECT COUNT(*)` command for a
-  table already created by PyIceberg or Spark. Trino write compatibility is not
-  claimed.
+- Trino: catalog properties and a read-only `SELECT COUNT(*)` command for an existing table. The [Trino write smoke](#trino-write-smoke) records write evidence separately.
 - DuckDB: a legacy `httpfs` and `iceberg` read probe using an operator-supplied
   current Iceberg metadata location. The separate `duckdb_smoke.py` entrypoint
   owns the automated generic REST Catalog single-table read/write claim.
