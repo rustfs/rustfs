@@ -111,6 +111,7 @@ pub enum StorageErrorCode {
     GuardedDeleteUnsupported,
     DeleteRecoveryLegacyAmbiguous,
     DeleteRecoveryWorkLimit,
+    /// Coordinator-local storage diagnostic. Peer disk replies encode it as legacy corruption.
     MetadataGenerationSplit,
 }
 

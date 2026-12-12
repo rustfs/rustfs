@@ -376,6 +376,8 @@ Distributed ordinary object writes use a three-second renewable namespace lease.
 
 ---
 
+**Mixed null-generation metadata.** Each peer supplies validated metadata or a physical disk error. The coordinator evaluates the erasure-set replies, classifies a live/null-marker split when neither layout can establish quorum, and reports `MetadataGenerationSplit` as S3 `503 ServiceUnavailable`. The numeric split identifiers are internal diagnostics. The peer disk encoder uses the established `FileCorrupt` code (`0x1B`) if asked to encode a split, so a legacy decoder sees a hard failure. A missing read quorum supplies no evidence for deleting shards or rollback backups. Locked heal uses the same coordinator decision to preserve those bytes.
+
 ## 9. Healing
 
 Version-aware heal ([set_disk/ops/heal.rs](../../crates/ecstore/src/set_disk/ops/heal.rs)) reconstructs missing/corrupt shards and regenerates missing `xl.meta` from quorum. Key guards:
