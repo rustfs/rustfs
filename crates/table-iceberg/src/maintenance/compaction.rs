@@ -477,6 +477,7 @@ struct WorkerBarrier {
 tokio::task_local! { static COMPACTION_WORKER_BARRIER: Arc<WorkerBarrier>; }
 
 pub trait IcebergTableCompactionExt {
+    #[cfg(test)]
     fn commit_table_compaction<'a>(
         &'a self,
         table_bucket: &'a str,
@@ -499,10 +500,7 @@ pub trait IcebergTableCompactionExt {
 }
 
 impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCatalogStore<B> {
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
+    #[cfg(test)]
     fn commit_table_compaction<'a>(
         &'a self,
         table_bucket: &'a str,

@@ -1316,21 +1316,15 @@ pub struct TableCommitRecoveryReport {
     pub finalized_count: usize,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
 pub struct NamespaceMarker {
     pub version: u16,
     pub namespace: String,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl NamespaceMarker {
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
     pub fn new(namespace: &Namespace) -> Self {
         Self {
             version: TABLE_NAMESPACE_MARKER_VERSION,
@@ -1339,19 +1333,13 @@ impl NamespaceMarker {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn namespace_marker_json(namespace: &Namespace) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&NamespaceMarker::new(namespace))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
 pub struct TableMarker {
     pub version: u16,
     pub namespace: String,
@@ -1359,11 +1347,8 @@ pub struct TableMarker {
     pub metadata_location: Option<String>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl TableMarker {
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
     pub fn new(namespace: &Namespace, table: &IdentifierSegment) -> Self {
         Self {
             version: TABLE_RESOURCE_MARKER_VERSION,
@@ -1374,29 +1359,20 @@ impl TableMarker {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn table_marker_json(namespace: &Namespace, table: &IdentifierSegment) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&TableMarker::new(namespace, table))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
 pub struct TableMetadataPointer {
     pub version: u16,
     pub metadata_location: String,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl TableMetadataPointer {
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
     pub fn new(metadata_location: String) -> Self {
         Self {
             version: TABLE_METADATA_POINTER_VERSION,
@@ -1405,18 +1381,12 @@ impl TableMetadataPointer {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn table_metadata_pointer_json(metadata_location: String) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&TableMetadataPointer::new(metadata_location))
 }
 
-#[allow(
-    dead_code,
-    reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn parse_table_metadata_pointer(data: &[u8]) -> Result<TableMetadataPointer, serde_json::Error> {
     serde_json::from_slice(data)
 }

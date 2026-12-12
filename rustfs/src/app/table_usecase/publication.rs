@@ -889,10 +889,6 @@ where
         Ok(exists)
     }
 
-    async fn object_exists_unlocked(&self, bucket: &str, object: &str) -> crate::table_catalog::TableCatalogStoreResult<bool> {
-        self.object_exists(bucket, object).await
-    }
-
     async fn put_object(
         &self,
         bucket: &str,

@@ -3575,10 +3575,7 @@ where
         })
     }
 
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
+    #[cfg(any(test, feature = "test-support"))]
     fn write_table_entry(
         &self,
         entry: TableEntry,
@@ -5873,10 +5870,12 @@ where
             .await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     async fn create_table(&self, entry: TableEntry) -> TableCatalogStoreResult<()> {
         self.write_table_entry(entry, TableCatalogPutPrecondition::IfAbsent).await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     async fn register_table(&self, entry: TableEntry) -> TableCatalogStoreResult<()> {
         self.write_table_entry(entry, TableCatalogPutPrecondition::IfAbsent).await
     }
