@@ -142,17 +142,16 @@ const _: () = assert!(!DEFAULT_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY);
 /// msgpack copy. The omission needs the authenticated proof used by
 /// [`ENV_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY`]: the destination's exact boot epoch and physical
 /// connection generation, bound by the pre-dispatch generation guard. Unknown, unsupported, revoked,
-/// or reconnecting peers keep dual-writing. Defaults to `true`; set `false` and restart for a
-/// single-env rollback to dual-write for these requests. It is read once per process and applies
+/// or reconnecting peers keep dual-writing. Defaults to `false`. Enable only when each HTTP/2
+/// connection stays on one RustFS process. It is read once per process and applies
 /// only to the node that sets it. Metadata-only requests ignore this switch, and
 /// [`ENV_INTERNODE_RPC_MSGPACK_ONLY`] with [`ENV_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED`] takes
 /// precedence over it.
 pub const ENV_INTERNODE_RPC_INLINE_DATA_BINARY: &str = "RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY";
-pub const DEFAULT_INTERNODE_RPC_INLINE_DATA_BINARY: bool = true;
+pub const DEFAULT_INTERNODE_RPC_INLINE_DATA_BINARY: bool = false;
 
-// Compile-time invariant: inline-data renames reach proven peers once by default; `false` restores
-// the dual write.
-const _: () = assert!(DEFAULT_INTERNODE_RPC_INLINE_DATA_BINARY);
+// Peer capability alone cannot establish backend affinity.
+const _: () = assert!(!DEFAULT_INTERNODE_RPC_INLINE_DATA_BINARY);
 
 /// Require target-bound v2 signatures on every internode gRPC request, rejecting the legacy
 /// constant-target fallback instead of accepting it (<https://github.com/rustfs/backlog/issues/1327>).

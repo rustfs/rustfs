@@ -127,9 +127,7 @@ stage_env() {
       fi
       ;;
     p2)
-      # Inline-data renames drop JSON towards proven peers by default, so the dual-write baselines
-      # (before, rollback) also turn off RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY. The other phases
-      # pin operator states and leave it at its default; fleet confirmation takes precedence over it.
+      # Pin dual writes in the baselines. Other phases leave the independent inline opt-in unset.
       if [[ "${phase}" == "after" || "${phase}" == "canary" ]]; then
         # Only enable after the msgpack json-fallback counter has read zero across a window and
         # the fleet confirmation gate has passed.

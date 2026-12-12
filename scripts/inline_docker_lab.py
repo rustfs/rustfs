@@ -255,7 +255,7 @@ class DockerLab:
                 "RUSTFS_DURABILITY_MODE": "strict",
                 "RUSTFS_INTERNODE_RPC_MSGPACK_ONLY": msgpack_only,
                 "RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED": msgpack_only,
-                # json-compat also dual-writes inline-data renames, which otherwise skip JSON to proven peers.
+                # Pin inline-data behavior explicitly in both modes.
                 "RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY": msgpack_only,
             })
         spec["services"]["node1"]["ports"] = [{"target": 9000, "published": str(self.config["port"]),

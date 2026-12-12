@@ -3780,7 +3780,7 @@ pub fn internode_rpc_msgpack_peer_capability_enabled() -> bool {
 }
 
 /// Whether a `RenameData` request with inline object data may omit JSON for a peer with a current
-/// capability proof, independently of the msgpack-only flags (default on).
+/// capability proof, independently of the msgpack-only flags (default off).
 pub fn internode_rpc_inline_data_binary_enabled() -> bool {
     match INTERNODE_RPC_INLINE_DATA_BINARY_CACHE.load(Ordering::Acquire) {
         INTERNODE_RPC_MSGPACK_ONLY_CACHE_FALSE => return false,

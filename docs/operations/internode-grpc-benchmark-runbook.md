@@ -60,7 +60,7 @@ Run **before** at the baseline column and **after** at the enabled column, every
 | P1 isolation | `RUSTFS_INTERNODE_CHANNEL_ISOLATION` | `false` (default) | `true` |
 | P1 bulk pool | `RUSTFS_INTERNODE_BULK_CHANNELS` | unset | `2` |
 | P2 msgpack-only | `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY` + `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED` | both `false` (default) | per the convergence runbook |
-| P2 inline-data renames | `RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY` | `false`, so the baseline dual-writes every request (`before` and `rollback` set it) | unset (`DEFAULT_INTERNODE_RPC_INLINE_DATA_BINARY`, `true`) in `request-only`, `canary` and `after`, as operators run them; fleet confirmation takes precedence over it |
+| P2 inline-data renames | `RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY` | `false` (default), pinned in `before` and `rollback` | unset in `request-only`, `canary` and `after`. Enable separately only with confirmed connection affinity. Fleet confirmation takes precedence. |
 | P2 per-peer msgpack | `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY` + `RUSTFS_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY` | both `false` (default), with `RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY=false` | both `true`, fleet confirmation `false`, stable direct/affine peer connections only |
 | P3 prewarm | `RUSTFS_INTERNODE_PREWARM` | `false` (default) | `true` |
 | P3 offline bypass | `RUSTFS_INTERNODE_OFFLINE_BYPASS` | `false` (default) | `true` |

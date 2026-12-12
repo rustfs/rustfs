@@ -1112,8 +1112,8 @@ pub(crate) enum MsgpackPayload {
     /// Metadata only: JSON is omitted only after the operator requests msgpack-only.
     Metadata,
     /// Inline object data. JSON encodes it as a decimal byte array (about 3.6 wire bytes per data
-    /// byte) beside its msgpack copy, so while `RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY` is on (the
-    /// default) a peer that proved it decodes `_bin` first on this exact boot epoch and connection
+    /// byte) beside its msgpack copy, so while `RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY` is enabled
+    /// on an affine connection, a peer that proved it decodes `_bin` first on this exact boot epoch and connection
     /// generation receives it once. Unknown, unsupported, revoked and reconnecting peers keep the
     /// dual write.
     InlineObjectData,
@@ -3277,10 +3277,9 @@ mod tests {
     }
 
     #[test]
-    fn inline_object_data_drops_json_only_for_a_current_peer_proof_by_default() {
-        // Unset and explicit `true` are the same default; `false` restores today's dual write.
+    fn inline_object_data_requires_opt_in_and_a_current_peer_proof() {
         for switch in [None, Some("true"), Some("false")] {
-            let enabled = switch != Some("false");
+            let enabled = switch == Some("true");
             temp_env::with_vars(
                 [
                     (rustfs_config::ENV_INTERNODE_RPC_MSGPACK_ONLY, None::<&str>),
@@ -3336,7 +3335,11 @@ mod tests {
 
                     prove(true);
                     let (mut policy, recorded) = inline(Some(connection));
-                    assert_eq!(policy.omit_eligible_json(), enabled, "a proven peer receives inline data once");
+                    assert_eq!(
+                        policy.omit_eligible_json(),
+                        enabled,
+                        "omitting JSON requires opt-in even with a current proof"
+                    );
                     let mut request = tonic::Request::new(());
                     policy.guard_request(&mut request);
                     let guard = request.extensions().get::<ConnectionGenerationGuard>().cloned();
