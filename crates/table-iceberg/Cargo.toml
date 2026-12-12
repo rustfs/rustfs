@@ -99,6 +99,7 @@ uuid = { workspace = true, features = ["v4", "v5", "fast-rng", "macro-diagnostic
 zstd = { workspace = true }
 
 [dev-dependencies]
+proptest.workspace = true
 rustfs-credentials = { workspace = true }
 rustfs-table-catalog = { workspace = true, features = ["test-support"] }
 serial_test = { workspace = true }

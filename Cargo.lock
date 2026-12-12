@@ -12680,6 +12680,7 @@ dependencies = [
  "hotpath",
  "http",
  "parking_lot 0.13.0",
+ "proptest",
  "rand 0.10.4",
  "rustfs-credentials",
  "rustfs-io-metrics",

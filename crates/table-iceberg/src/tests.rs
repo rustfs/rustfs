@@ -18,6 +18,9 @@ use datafusion::{
 use std::assert_matches;
 use std::sync::Arc;
 
+#[path = "tests/delete_compaction.rs"]
+mod delete_compaction;
+
 #[path = "tests/dropped_table_history.rs"]
 mod dropped_table_history;
 
@@ -11636,12 +11639,17 @@ async fn compaction_plan_requires_current_snapshot_metadata() {
     );
 }
 
-#[tokio::test]
-#[serial_test::serial(table_compaction)]
-async fn compaction_commit_rewrites_small_data_files_and_advances_pointer() {
-    let backend = TestCatalogObjectBackend::default();
-    let store = ObjectTableCatalogStore::new(backend.clone());
-    let bucket = "analytics";
+struct SmallFileCompaction {
+    current: String,
+    data: [String; 3],
+    config: TableCompactionPlanningConfig,
+}
+
+async fn seed_small_file_compaction(
+    store: &ObjectTableCatalogStore<TestCatalogObjectBackend>,
+    bucket: &str,
+) -> SmallFileCompaction {
+    let backend = &store.backend;
     let namespace = Namespace::parse("sales").unwrap();
     let table = IdentifierSegment::parse("orders").unwrap();
     let metadata_dir = default_table_metadata_dir_path(&namespace, &table);
@@ -11659,7 +11667,7 @@ async fn compaction_commit_rewrites_small_data_files_and_advances_pointer() {
     let small_file_threshold_bytes = u64::try_from(left_parquet.len().max(right_parquet.len())).unwrap();
     let manifest_bytes = manifest_avro_bytes(&[(&left_data, 0), (&right_data, 0), (&retained_data, 0)]);
 
-    seed_table_for_metadata_maintenance(&store, bucket, &namespace, &table, current.clone()).await;
+    seed_table_for_metadata_maintenance(store, bucket, &namespace, &table, current.clone()).await;
     backend
         .seed_object(bucket, &manifest_list, manifest_list_avro_bytes(&[(&manifest, manifest_bytes.len())]))
         .await;
@@ -11703,26 +11711,119 @@ async fn compaction_commit_rewrites_small_data_files_and_advances_pointer() {
                 "refs": {
                     "main": {
                         "snapshot-id": 20,
-                        "type": "branch"
-                    }
+                        "type": "branch",
+                        "min-snapshots-to-keep": 3
+                    },
+                    "before": { "type": "tag", "snapshot-id": 20 }
                 }
             }))
             .unwrap(),
         )
         .await;
 
+    SmallFileCompaction {
+        current,
+        data: [left_data, right_data, retained_data],
+        config: TableCompactionPlanningConfig {
+            target_file_size_bytes: 64 * 1024,
+            small_file_threshold_bytes,
+            min_input_files: 2,
+            max_rewrite_bytes_per_job: 128 * 1024,
+        },
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(table_compaction)]
+async fn compaction_rejects_a_concurrent_catalog_commit_and_preserves_its_pointer() {
+    let backend = TestCatalogObjectBackend::default();
+    let store = ObjectTableCatalogStore::new(backend.clone());
+    let bucket = "analytics";
+    let SmallFileCompaction { current, data, config } = seed_small_file_compaction(&store, bucket).await;
+    let original = backend
+        .read_object(bucket, &current)
+        .await
+        .expect("read succeeds")
+        .expect("base metadata");
+    let mut metadata: serde_json::Value = serde_json::from_slice(&original.data).expect("valid metadata");
+    metadata["properties"] = serde_json::json!({ "owner": "concurrent-writer" });
+    let next = current.replace("00004.metadata.json", "concurrent.metadata.json");
+    backend
+        .seed_object(bucket, &next, serde_json::to_vec(&metadata).expect("serialize"))
+        .await;
+    let pause = backend.pause_next_read(bucket, &data[0]).await;
+    let compactor = ObjectTableCatalogStore::new(backend.clone());
+    let writing = tokio::spawn(async move { compactor.commit_table_compaction(bucket, "sales", "orders", config).await });
+    tokio::time::timeout(TABLE_CATALOG_TEST_TIMEOUT, pause.wait_started())
+        .await
+        .expect("compaction must capture its base");
+    let entry = store
+        .load_table(bucket, "sales", "orders")
+        .await
+        .expect("load succeeds")
+        .expect("existing table");
+    let winning = store
+        .commit_table(TableCommitRequest {
+            table_bucket: bucket.to_owned(),
+            namespace: "sales".to_owned(),
+            table: "orders".to_owned(),
+            expected_version_token: entry.version_token,
+            expected_metadata_location: current.clone(),
+            new_metadata_location: next.clone(),
+            commit_id: "concurrent".to_owned(),
+            idempotency_key: None,
+            operation: "set-properties".to_owned(),
+            requirements: Vec::new(),
+            writer: None,
+        })
+        .await;
+    pause.release();
+    let winning = winning.expect("concurrent writer commits");
+    let error = tokio::time::timeout(TABLE_CATALOG_TEST_TIMEOUT, writing)
+        .await
+        .expect("compaction finishes")
+        .expect("task joins")
+        .expect_err("stale compaction cannot publish");
+    assert_matches!(error, TableCatalogStoreError::Conflict(_));
+    let current_entry = store
+        .load_table(bucket, "sales", "orders")
+        .await
+        .expect("load succeeds")
+        .expect("existing table");
+    assert_eq!(current_entry.metadata_location, next);
+    assert_eq!(current_entry.version_token, winning.table.version_token);
+    assert_eq!(
+        backend
+            .read_object(bucket, &current)
+            .await
+            .expect("read succeeds")
+            .expect("base metadata")
+            .data,
+        original.data
+    );
+    for key in data {
+        assert!(
+            backend
+                .object_exists(bucket, &key)
+                .await
+                .expect("source object remains readable")
+        );
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(table_compaction)]
+async fn compaction_commit_rewrites_small_data_files_and_advances_pointer() {
+    let backend = TestCatalogObjectBackend::default();
+    let store = ObjectTableCatalogStore::new(backend.clone());
+    let bucket = "analytics";
+    let SmallFileCompaction {
+        current,
+        data: [left_data, right_data, retained_data],
+        config,
+    } = seed_small_file_compaction(&store, bucket).await;
     let report = store
-        .commit_table_compaction(
-            bucket,
-            "sales",
-            "orders",
-            TableCompactionPlanningConfig {
-                target_file_size_bytes: 64 * 1024,
-                small_file_threshold_bytes,
-                min_input_files: 2,
-                max_rewrite_bytes_per_job: 128 * 1024,
-            },
-        )
+        .commit_table_compaction(bucket, "sales", "orders", config)
         .await
         .expect("compaction rewrite should commit");
 
@@ -11768,6 +11869,12 @@ async fn compaction_commit_rewrites_small_data_files_and_advances_pointer() {
         .unwrap()
         .expect("compaction metadata should be written");
     let metadata = serde_json::from_slice::<serde_json::Value>(&metadata_object.data).unwrap();
+    assert_eq!(metadata["snapshots"][1]["parent-snapshot-id"], 20);
+    assert_eq!(metadata["snapshots"][1]["schema-id"], 0);
+    assert_eq!(metadata["snapshots"][1]["summary"]["operation"], "replace");
+    assert_eq!(metadata["refs"]["main"]["min-snapshots-to-keep"], 3);
+    assert_eq!(metadata["refs"]["before"]["snapshot-id"], 20);
+    assert_eq!(metadata["metadata-log"][0]["timestamp-ms"], 2000);
     assert_ne!(metadata.get("current-snapshot-id").and_then(serde_json::Value::as_i64), Some(20));
     assert_eq!(metadata.get("snapshots").and_then(serde_json::Value::as_array).unwrap().len(), 2);
     assert_eq!(
