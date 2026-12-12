@@ -2336,6 +2336,16 @@ impl RemoteDisk {
         .await
     }
 
+    pub(crate) async fn is_bucket_directory_empty(&self, volume: &str) -> Result<bool> {
+        match self
+            .recover_delete_transaction(volume, DeleteRecoveryRpcOperation::InspectBucketEmpty)
+            .await?
+        {
+            DeleteRecoveryRpcReply::BucketEmpty { empty } => Ok(empty),
+            _ => Err(DiskError::FileCorrupt),
+        }
+    }
+
     pub(crate) async fn is_plain_orphan_data_dir(&self, volume: &str, path: &str) -> Result<bool> {
         match self
             .recover_delete_transaction(volume, DeleteRecoveryRpcOperation::InspectOrphanDataDir { path: path.to_owned() })

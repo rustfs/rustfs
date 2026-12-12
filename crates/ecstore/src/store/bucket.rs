@@ -1234,7 +1234,18 @@ impl ECStore {
             if let Some(blocker) = bucket_delete_local_blocker(&self.ctx, bucket, &mut diagnostic_budget).await? {
                 return Err(blocker);
             }
+            // A local diagnostic scan can finish without evidence or omit remote disks.
+            // Require every configured set to confirm the absence of object files
+            // under the lifecycle lock before allowing catalog cleanup.
+            let mut sets = self.bucket_sets().peekable();
+            if sets.peek().is_none() {
+                return Err(Error::ErasureReadQuorum);
+            }
+            for (_, _, set) in sets {
+                set.ensure_no_bucket_files(bucket).await?;
+            }
             self.ensure_no_multipart_uploads_under_lifecycle(bucket, lifecycle).await?;
+            self.validate_bucket_incarnation_fence(&state.lifecycle, bucket)?;
 
             prepare(state.lifecycle.clone()).await?;
 
@@ -3195,10 +3206,22 @@ impl ECStore {
 
 #[cfg(test)]
 mod tests {
+    async fn with_expired_first_scan<T>(deletion: impl std::future::Future<Output = T>) -> T {
+        use crate::store::EXPIRE_FIRST_BUCKET_DELETE_SCAN;
+
+        EXPIRE_FIRST_BUCKET_DELETE_SCAN
+            .scope(std::cell::Cell::new(false), async {
+                let result = deletion.await;
+                assert!(EXPIRE_FIRST_BUCKET_DELETE_SCAN.with(std::cell::Cell::get), "expected a diagnostic scan");
+                result
+            })
+            .await
+    }
+
     #[tokio::test]
     #[serial]
     async fn managed_bucket_delete_removes_identity_and_allows_recreation() {
-        let (_dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
         metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
         let identity = managed_bucket_identity();
         let bucket = identity.storage_bucket_id().as_str();
@@ -3206,19 +3229,17 @@ mod tests {
             .make_managed_bucket(&identity, MANAGED_AES_CONFIG, &[], &MakeBucketOptions::default())
             .await
             .expect("managed bucket");
-        let called = Arc::new(AtomicBool::new(false));
-        let observed = called.clone();
-        let callback_store = store.clone();
-        let callback_identity = identity.clone();
-        store
-            .delete_managed_bucket_with_preparation(&identity, move |guard| async move {
-                callback_store.validate_bucket_incarnation_fence(&guard, callback_identity.storage_bucket_id().as_str())?;
-                observed.store(true, Ordering::SeqCst);
-                Ok(())
-            })
+        tokio::fs::create_dir_all(dirs.path().join("pool0-disk0").join(bucket).join("prefix/nested"))
             .await
-            .expect("delete exact empty bucket");
-        assert!(called.load(Ordering::SeqCst), "preparation must execute");
+            .expect("create empty directory remnant");
+        let called = AtomicUsize::new(0);
+        with_expired_first_scan(store.delete_managed_bucket_with_preparation(&identity, |guard| {
+            called.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(store.validate_bucket_incarnation_fence(&guard, bucket))
+        }))
+        .await
+        .expect("delete exact empty bucket after scan timeout");
+        assert_eq!(called.load(Ordering::SeqCst), 1, "empty bucket preparation count");
         store
             .ensure_bucket_volume_absent_on_all_sets(bucket)
             .await
@@ -3357,15 +3378,24 @@ mod tests {
                     .expect("stored object");
                 None
             };
-            let result = store
-                .delete_managed_bucket_with_preparation(&identity, |_| async { panic!("nonempty callback") })
-                .await;
+            let scenario = if multipart {
+                "unfinished multipart upload"
+            } else {
+                "stored object"
+            };
+            let called = AtomicUsize::new(0);
+            let result = with_expired_first_scan(store.delete_managed_bucket_with_preparation(&identity, |_| async {
+                called.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }))
+            .await;
+            assert_eq!(called.load(Ordering::SeqCst), 0, "{scenario}: preparation ran after scan timeout");
             assert!(
                 matches!(
                     result,
                     Err(StorageError::BucketNotEmpty(_)) | Err(StorageError::BucketNotEmptyWithDetails { .. })
                 ),
-                "nonempty delete: {result:?}"
+                "{scenario}: unexpected deletion result: {result:?}"
             );
             store
                 .get_bucket_metadata_from_disk(bucket)
@@ -3379,16 +3409,75 @@ mod tests {
                     .await
                     .expect("upload remained addressable");
             } else {
-                assert_eq!(
-                    store
-                        .get_object_info(bucket, "candidate", &ObjectOptions::default())
-                        .await
-                        .expect("retained object")
-                        .size,
-                    8
-                );
+                let mut reader = store
+                    .get_object_reader(bucket, "candidate", None, Default::default(), &ObjectOptions::default())
+                    .await
+                    .expect("open preserved object");
+                let mut body = Vec::new();
+                reader.stream.read_to_end(&mut body).await.expect("read preserved object");
+                assert_eq!(body, b"retained");
             }
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn managed_bucket_delete_accepts_missing_volume_on_an_online_disk_after_scan_timeout() {
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let identity = managed_bucket_identity();
+        let bucket = identity.storage_bucket_id().as_str();
+        store
+            .make_managed_bucket(&identity, &[], &[], &MakeBucketOptions::default())
+            .await
+            .expect("create empty managed bucket");
+        tokio::fs::remove_dir(dirs.path().join("pool0-disk0").join(bucket))
+            .await
+            .expect("one online disk lacks its bucket directory");
+        let called = AtomicUsize::new(0);
+        with_expired_first_scan(store.delete_managed_bucket_with_preparation(&identity, |_| {
+            called.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(()))
+        }))
+        .await
+        .expect("delete empty bucket present on the remaining disks");
+        assert_eq!(called.load(Ordering::SeqCst), 1, "preparation count");
+        store
+            .ensure_bucket_volume_absent_on_all_sets(bucket)
+            .await
+            .expect("bucket removed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn managed_bucket_delete_preserves_symlink_after_scan_timeout() {
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let identity = managed_bucket_identity();
+        let bucket = identity.storage_bucket_id().as_str();
+        store
+            .make_managed_bucket(&identity, &[], &[], &MakeBucketOptions::default())
+            .await
+            .expect("create managed bucket");
+        let target = dirs.path().join("empty-target");
+        tokio::fs::create_dir(&target)
+            .await
+            .expect("create empty directory outside bucket");
+        let link = dirs.path().join("pool0-disk0").join(bucket).join("link");
+        tokio::fs::symlink(&target, &link)
+            .await
+            .expect("create symlink inside bucket");
+        let result =
+            with_expired_first_scan(store.delete_managed_bucket_with_preparation(&identity, |_| async {
+                panic!("symlink must block catalog preparation")
+            }))
+            .await;
+        assert!(
+            matches!(result, Err(StorageError::BucketNotEmpty(ref name)) if name == bucket),
+            "{result:?}"
+        );
+        assert_eq!(tokio::fs::read_link(link).await.expect("preserved link"), target);
     }
 
     #[tokio::test]
@@ -4532,7 +4621,7 @@ mod tests {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, SystemTime};
     use time::OffsetDateTime;
     use tokio::io::AsyncReadExt;

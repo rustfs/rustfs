@@ -244,6 +244,26 @@ impl Debug for DstSimDisk {
 }
 
 impl DstSimDisk {
+    pub(crate) async fn is_bucket_directory_empty(&self, volume: &str) -> Result<bool> {
+        self.ensure_online()?;
+        match self.sim.stat(clean_rel(volume)).await {
+            Ok(st) if !st.is_dir => return Ok(false),
+            Ok(_) => {}
+            Err(SimErr::NotFound(_)) => return Ok(true),
+            Err(err) => return Err(map_sim_err(err)),
+        }
+        let mut directories = vec![String::new()];
+        while let Some(directory) = directories.pop() {
+            for entry in self.list_dir("", volume, &directory, -1).await? {
+                if !entry.ends_with('/') {
+                    return Ok(false);
+                }
+                directories.push(format!("{directory}{entry}"));
+            }
+        }
+        Ok(true)
+    }
+
     pub fn new(node_id: impl Into<String>, pool_idx: usize, set_idx: usize, disk_idx: usize, seed: u64) -> Self {
         let node = node_id.into();
         let derived_seed = seed
