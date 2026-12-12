@@ -196,6 +196,7 @@ impl Served for dto::UploadPartCopy {
                 .as_deref()
                 .ok_or_else(|| s3_error!(InternalError, "copy part result is missing its ETag"))?;
             Ok(Resp::new(dto::UploadPartCopyOutput {
+                bucket_key_enabled: output.bucket_key_enabled,
                 e_tag: dto_values::stored_etag(tag),
                 last_modified: output.last_modified.map(dto_values::timestamp),
                 copy_source_version_id: output.copy_source_version_id,
@@ -248,6 +249,7 @@ fn copy_input(
         specific_if_none_match: input.if_none_match.as_deref().is_some_and(|value| value.trim() != "*"),
         server_side_encryption: input.server_side_encryption.map(|value| value.as_str().to_owned()),
         ssekms_key_id: input.ssekms_key_id,
+        bucket_key_enabled: input.bucket_key_enabled,
         sse_customer_algorithm: input.sse_customer_algorithm,
         sse_customer_key: input.sse_customer_key.map(|value| value.expose_secret().to_owned()),
         sse_customer_key_md5: input.sse_customer_key_md5,
@@ -296,6 +298,7 @@ fn copy_output(output: CopyObjectWriteOutput) -> dto::CopyObjectOutput {
         copy_source_version_id: output.copy_source_version_id,
         version_id: output.version_id,
         server_side_encryption: output.server_side_encryption.map(dto::ServerSideEncryption::custom),
+        bucket_key_enabled: output.bucket_key_enabled,
         ssekms_key_id: output.ssekms_key_id,
         sse_customer_algorithm: output.sse_customer_algorithm,
         sse_customer_key_md5: output.sse_customer_key_md5,

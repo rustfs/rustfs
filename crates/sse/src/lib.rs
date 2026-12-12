@@ -79,8 +79,8 @@ mod tests;
 pub use crate::core::audit::KmsRequestAuditScope;
 pub use crate::core::keying::material::{DecryptionMaterial, EncryptionKeyKind, EncryptionMaterial, ManagedSealedKey};
 pub use crate::core::keying::metadata::{
-    ConflictingEncryptionMetadata, encryption_material_to_metadata, mark_encrypted_multipart_metadata,
-    normalize_encryption_metadata_case, stored_ssec_metadata, strip_managed_encryption_metadata,
+    BUCKET_KEY_HEADER, ConflictingEncryptionMetadata, encryption_material_to_metadata, mark_encrypted_multipart_metadata,
+    normalize_encryption_metadata_case, stored_bucket_key_enabled, stored_ssec_metadata, strip_managed_encryption_metadata,
 };
 pub use crate::core::read::{
     DecryptionRequest, authorize_sse_kms_object_read, classify_sse_read_response, classify_unrecorded_sse_response,
@@ -89,7 +89,9 @@ pub use crate::core::read::{
 pub use crate::core::request::SseKmsPrincipal;
 #[cfg(any(test, feature = "test-util"))]
 pub use crate::core::request::TestAuthorizationHooks;
-pub use crate::core::rewrap::{ObjectDekRewrapOutcome, rewrap_object_encryption_metadata};
+pub use crate::core::rewrap::{
+    ObjectDekRewrapOutcome, rewrap_object_encryption_metadata, rewrap_object_encryption_metadata_with_cache,
+};
 pub use crate::core::s3::authorization::authorize_sse_kms_multipart_write;
 pub use crate::core::s3::headers::{
     SseReadResponseHeaders, SsecParamsFromHeaders, build_ssec_read_headers, extract_server_side_encryption_from_headers,
@@ -98,7 +100,10 @@ pub use crate::core::s3::headers::{
 };
 pub use crate::core::s3::scheme::{DEFAULT_SSE_ALGORITHM, bucket_default_write_sse};
 pub use crate::core::s3::ssec::{ssec_invalid_request, validate_ssec_for_read};
-pub use crate::core::write::{EncryptionRequest, PrepareEncryptionRequest, sse_encryption, sse_prepare_encryption};
+pub use crate::core::write::{
+    EncryptionRequest, PrepareEncryptionRequest, sse_encryption, sse_encryption_with_bucket_key, sse_prepare_encryption,
+    sse_prepare_encryption_with_bucket_key,
+};
 pub use crate::error::{KMS_KEY_NOT_FOUND_ERROR_CODE, SseError, data_plane_kms_error};
 pub use crate::host::{BucketDefaultEncryption, BucketEncryption, KmsKeyAuthorizer, SseHost};
 pub use crate::kms::decrypt_kms_sealed_config;

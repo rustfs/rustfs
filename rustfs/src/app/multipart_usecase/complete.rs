@@ -782,6 +782,7 @@ impl DefaultMultipartUsecase {
         };
         let location = build_complete_multipart_location(headers, envelope.uri(), &bucket, &key);
         let output = CompleteMultipartUploadOutput {
+            bucket_key_enabled: rustfs_sse::stored_bucket_key_enabled(&obj_info.user_defined),
             bucket: Some(bucket_name),
             key: Some(object_key),
             e_tag: obj_info.etag.as_deref().map(stored_etag),
@@ -1130,6 +1131,7 @@ mod tests {
             sse_customer_key: None,
             sse_customer_key_md5: None,
             ssekms_key_id: None,
+            bucket_key_enabled: None,
             object_lock_legal_hold_status: None,
             object_lock_mode: None,
             object_lock_retain_until_date: None,
@@ -1212,6 +1214,7 @@ mod tests {
                 sse_customer_key: Some(customer_key.to_owned()),
                 sse_customer_key_md5: Some(customer_md5.to_owned()),
                 ssekms_key_id: None,
+                bucket_key_enabled: None,
                 object_lock_legal_hold_status: None,
                 object_lock_mode: None,
                 object_lock_retain_until_date: None,
@@ -1482,6 +1485,7 @@ mod tests {
                 sse_customer_key: None,
                 sse_customer_key_md5: None,
                 ssekms_key_id: None,
+                bucket_key_enabled: None,
                 object_lock_legal_hold_status: None,
                 object_lock_mode: None,
                 object_lock_retain_until_date: None,
@@ -1582,6 +1586,7 @@ mod tests {
             sse_customer_key: None,
             sse_customer_key_md5: None,
             ssekms_key_id: None,
+            bucket_key_enabled: None,
             object_lock_legal_hold_status: None,
             object_lock_mode: None,
             object_lock_retain_until_date: None,
@@ -2381,6 +2386,7 @@ mod tests {
             sse_customer_key: None,
             sse_customer_key_md5: None,
             ssekms_key_id: None,
+            bucket_key_enabled: None,
             object_lock_legal_hold_status: None,
             object_lock_mode: None,
             object_lock_retain_until_date: None,

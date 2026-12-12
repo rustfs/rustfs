@@ -299,6 +299,7 @@ fn open_copy_source<'a>(
             effective_tags
         };
 
+        let prepared_source = crate::storage::sse::bind_bucket_key_reader(prepared_source, copy_principal);
         let (gr, source_cancellation_guard) = open_prepared_copy_reader(move || prepared_source.into_reader_for_copy()).await?;
         Ok((gr, source_cancellation_guard, effective_tags))
     }
@@ -376,6 +377,7 @@ impl DefaultObjectUsecase {
             version_id: dest_version_id,
             server_side_encryption: requested_sse,
             ssekms_key_id: requested_kms_key_id,
+            bucket_key_enabled,
             sse_customer_algorithm,
             sse_customer_key,
             sse_customer_key_md5,
@@ -905,7 +907,7 @@ impl DefaultObjectUsecase {
             principal: copy_principal.as_ref(),
         };
 
-        if let Some(material) = make_boxed_future(|| sse_encryption(encryption_request)).await? {
+        if let Some(material) = make_boxed_future(|| crate::storage::sse::sse_encryption_with_bucket_key(encryption_request, bucket_key_enabled)).await? {
             effective_sse = Some(material.server_side_encryption.clone());
             effective_kms_key_id = material.response_kms_key_id();
 
@@ -1105,6 +1107,7 @@ impl DefaultObjectUsecase {
             }
         }
         let output = CopyObjectWriteOutput {
+            bucket_key_enabled: rustfs_sse::stored_bucket_key_enabled(&oi.user_defined),
             e_tag: oi.etag,
             last_modified: oi.mod_time,
             copy_source_version_id,

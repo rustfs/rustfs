@@ -42,6 +42,7 @@ pub(crate) struct UploadPartCopyWriteInput {
 }
 
 pub(crate) struct UploadPartCopyWriteOutput {
+    pub(crate) bucket_key_enabled: Option<bool>,
     pub(crate) e_tag: Option<String>,
     pub(crate) last_modified: Option<time::OffsetDateTime>,
     pub(crate) copy_source_version_id: Option<String>,
@@ -597,6 +598,7 @@ impl DefaultMultipartUsecase {
 
             let copy_stage_guard = copy_stage_guard.unwrap_or_else(start_copy_stage);
             let actual_size = length;
+            let prepared_source = crate::storage::sse::bind_bucket_key_reader(prepared_source, copy_principal.as_ref());
             let post_admission_result: S3Result<UploadPartCopyWriteOutput> = async {
                 let (src_reader, _source_cancellation) =
                     crate::app::object::open_prepared_copy_reader(move || prepared_source.into_reader_for_copy()).await?;
@@ -704,6 +706,7 @@ impl DefaultMultipartUsecase {
 
                 let mut reader = PutObjReader::new(reader);
 
+                let bucket_key_enabled = rustfs_sse::stored_bucket_key_enabled(&mp_info.user_defined);
                 dst_opts.user_defined = mp_info.user_defined;
 
                 let part_info = store
@@ -722,6 +725,7 @@ impl DefaultMultipartUsecase {
                 };
 
                 Ok(UploadPartCopyWriteOutput {
+                    bucket_key_enabled,
                     e_tag: part_info.etag,
                     last_modified: part_info.last_mod,
                     copy_source_version_id: resolved_src_version_id,

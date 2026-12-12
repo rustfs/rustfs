@@ -589,6 +589,7 @@ fn protocol_upload_copy_input_matches_original_codec() {
 
 fn output_facts(raw: Option<&str>) -> crate::app::multipart_usecase::UploadPartCopyWriteOutput {
     crate::app::multipart_usecase::UploadPartCopyWriteOutput {
+        bucket_key_enabled: None,
         e_tag: raw.map(str::to_owned),
         last_modified: Some(time::OffsetDateTime::from_unix_timestamp_nanos(1_700_000_000_123_456_789).expect("time")),
         copy_source_version_id: Some("null".into()),

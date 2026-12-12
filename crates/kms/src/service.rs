@@ -62,7 +62,7 @@ impl Drop for DataKey {
 
 /// Service for encrypting and decrypting S3 objects with KMS integration
 pub struct ObjectEncryptionService {
-    kms_manager: KmsManager,
+    pub(crate) kms_manager: KmsManager,
 }
 
 fn canonical_bucket_path(bucket: &str, object_key: &str) -> String {
@@ -77,7 +77,7 @@ fn canonical_bucket_path(bucket: &str, object_key: &str) -> String {
     }
 }
 
-fn request_encryption_context(context: &ObjectEncryptionContext) -> HashMap<String, String> {
+pub(crate) fn request_encryption_context(context: &ObjectEncryptionContext) -> HashMap<String, String> {
     if context.encryption_context.is_empty() {
         let mut enc_context = HashMap::with_capacity(1);
         enc_context.insert(context.bucket.clone(), canonical_bucket_path(&context.bucket, &context.object_key));

@@ -221,6 +221,7 @@ impl DefaultMultipartUsecase {
                 sse_customer_key,
                 sse_customer_key_md5,
                 ssekms_key_id,
+                bucket_key_enabled,
                 object_lock_legal_hold_status,
                 object_lock_mode,
                 object_lock_retain_until_date,
@@ -374,7 +375,7 @@ impl DefaultMultipartUsecase {
             let prepared_material = if ciphertext_passthrough || origin.unencrypted() {
                 None
             } else {
-                sse_prepare_encryption(encryption_request).await?
+                crate::storage::sse::sse_prepare_encryption_with_bucket_key(encryption_request, bucket_key_enabled).await?
             };
             if origin.is_managed() && !origin.unencrypted() && prepared_material.is_none() {
                 return Err(s3_error!(InternalError, "requested managed encryption material is unavailable"));
@@ -538,6 +539,9 @@ impl DefaultMultipartUsecase {
                 .map_err(ApiError::from)?;
 
             let mut response_headers = HeaderMap::new();
+            if rustfs_sse::stored_bucket_key_enabled(&opts.user_defined) == Some(true) {
+                response_headers.insert(rustfs_sse::BUCKET_KEY_HEADER, HeaderValue::from_static("true"));
+            }
             append_ec_block_size_response_headers(
                 &mut response_headers,
                 effective_ec_block_size,
@@ -609,6 +613,7 @@ mod tests {
                 sse_customer_key: None,
                 sse_customer_key_md5: None,
                 ssekms_key_id: None,
+                bucket_key_enabled: None,
                 object_lock_legal_hold_status: None,
                 object_lock_mode: None,
                 object_lock_retain_until_date: date,
@@ -666,6 +671,7 @@ mod tests {
             sse_customer_key: None,
             sse_customer_key_md5: None,
             ssekms_key_id: None,
+            bucket_key_enabled: None,
             object_lock_legal_hold_status: None,
             object_lock_mode: None,
             object_lock_retain_until_date: None,
@@ -746,6 +752,7 @@ mod tests {
             sse_customer_key: None,
             sse_customer_key_md5: None,
             ssekms_key_id: None,
+            bucket_key_enabled: None,
             object_lock_legal_hold_status: None,
             object_lock_mode: None,
             object_lock_retain_until_date: None,
@@ -835,6 +842,7 @@ mod tests {
                     sse_customer_key: None,
                     sse_customer_key_md5: None,
                     ssekms_key_id: Some(requested_key_id.to_owned()),
+                    bucket_key_enabled: None,
                     object_lock_legal_hold_status: None,
                     object_lock_mode: None,
                     object_lock_retain_until_date: None,
@@ -898,6 +906,7 @@ mod tests {
             sse_customer_key: None,
             sse_customer_key_md5: None,
             ssekms_key_id: None,
+            bucket_key_enabled: None,
             object_lock_legal_hold_status: None,
             object_lock_mode: None,
             object_lock_retain_until_date: retain_until,
@@ -949,6 +958,7 @@ mod tests {
                     sse_customer_key: None,
                     sse_customer_key_md5: None,
                     ssekms_key_id: None,
+                    bucket_key_enabled: None,
                     object_lock_legal_hold_status: None,
                     object_lock_mode: None,
                     object_lock_retain_until_date: None,
