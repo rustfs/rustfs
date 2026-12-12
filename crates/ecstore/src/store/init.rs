@@ -1572,6 +1572,10 @@ impl ECStore {
                 TransitionState::init(self.clone()).await;
                 crate::services::tier::tier::try_migrate_tiering_config(self.clone()).await;
 
+                // The authenticated peer handler can replay Commit as soon as
+                // local storage is initialized. AppContext installation is
+                // later, after this node's own replay returns.
+                self.ctx.publish_startup_tier_commit_store(self);
                 if let Err(err) = runtime_sources::init_tier_config_mgr(self.clone()).await {
                     info!("TierConfigMgr init error: {}", err);
                 }

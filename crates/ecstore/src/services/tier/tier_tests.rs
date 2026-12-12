@@ -3249,6 +3249,7 @@ async fn commit_tier_mutation_peers_uses_bounded_parallel_fanout() {
             ConcurrencyTrackingTierMutationPeer::boxed("peer-e", calls.clone(), active.clone(), max_active.clone()),
         ],
         "etag-new",
+        TierCommitMode::Live,
     )
     .await
     .expect("successful commit fanout should commit every peer");
@@ -3291,7 +3292,7 @@ async fn commit_tier_mutation_peers_collects_every_failure() {
         })
         .collect();
 
-    let err = commit_tier_mutation_peers(mutation_id, peers, "etag-new")
+    let err = commit_tier_mutation_peers(mutation_id, peers, "etag-new", TierCommitMode::Live)
         .await
         .expect_err("all peer commit failures must be reported");
 
@@ -4548,6 +4549,45 @@ async fn reload_handle_replays_committed_mutation_and_removes_intent_record() {
         reloaded.iter().all(|intent| intent.mutation_id != mutation_id),
         "committed intent should be removed after successful replay"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn committed_replay_reaches_ready_peer_behind_starting_wave_before_first_read() {
+    let store = Arc::new(CasConfigStore::default());
+    let mut persisted = empty_mgr();
+    persisted.tiers.insert("COLD-A".to_string(), build_rustfs_tier("COLD-A"));
+    persisted
+        .save_tiering_config_if_current(store.clone(), None)
+        .await
+        .expect("persist tier");
+    let mutation_id = uuid::Uuid::from_u128(0x3506);
+    let intent = committed_remove_intent("COLD-A", mutation_id, "etag-new");
+    crate::services::tier::tier_mutation_intent::save_tier_mutation_intent_record(store.clone(), &intent)
+        .await
+        .expect("persist committed intent");
+
+    let width = TIER_MUTATION_PEER_FANOUT_CONCURRENCY;
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let starting = Arc::new(BlockingCommitTierMutationPeer {
+        started: Arc::new(Notify::new()),
+        release: release.clone(),
+    });
+    let mut peers = vec![starting as Arc<dyn TierMutationPeer>; width];
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    peers.push(FakeTierMutationPeer::boxed("ready", calls.clone(), Ok(PeerTierMutationState::Committed)));
+    let handle = TierConfigMgr::new();
+    let reload = TIER_MUTATION_TEST_PEERS.scope(peers, TierConfigMgr::reload_handle_with(&handle, store));
+    let startup = async {
+        tokio::time::sleep(TIER_MUTATION_PEER_FANOUT_TIMEOUT * 3 / 4).await;
+        assert_eq!(lock_unpoisoned(&calls).as_slice(), &[format!("ready:commit:{mutation_id}:etag-new")]);
+        release.add_permits(width);
+    };
+    let (result, ()) = tokio::join!(reload, startup);
+    result.expect("all peers should commit within one fanout deadline");
+    assert_eq!(lock_unpoisoned(&calls).len(), 1, "do not retry a successful peer");
+    TierConfigMgr::acquire_operation_lease(&handle, "COLD-A")
+        .await
+        .expect("the first read should be unfenced");
 }
 
 #[test]

@@ -27387,6 +27387,67 @@ fn tier_mutation_peer_test_intent(mutation_id: uuid::Uuid, tier_name: &str, cand
 #[cfg(feature = "test-util")]
 #[tokio::test]
 #[serial_test::serial(storage_class_env)]
+async fn tier_commit_replay_waits_for_its_startup_store_and_checks_durable_proof() {
+    use crate::services::tier::tier_mutation_peer::TierMutationPeerError;
+
+    let temp_dir = tempfile::tempdir().expect("create startup Tier store dir");
+    let (ctx, store, shutdown) =
+        without_storage_class_env(build_isolated_test_store(temp_dir.path(), "tier-commit-startup", &[4])).await;
+    let manager = store.tier_config_mgr();
+    register_mock_tier(&manager, "COLD-A").await;
+    let digest = {
+        let candidate = manager.read().await;
+        candidate
+            .save_tiering_config(store.clone())
+            .await
+            .expect("persist candidate config");
+        tier_config_candidate_digest(&candidate).expect("derive candidate digest")
+    };
+    let etag = store
+        .get_object_info(
+            RUSTFS_META_BUCKET,
+            &format!("{}/{TIER_CONFIG_FILE}", com::CONFIG_PREFIX),
+            &ObjectOptions::default(),
+        )
+        .await
+        .expect("load Tier config info")
+        .etag
+        .expect("candidate config carries an ETag");
+    let mutation_id = uuid::Uuid::new_v4();
+    let intent = tier_mutation_peer_test_intent(mutation_id, "COLD-A", digest);
+    save_tier_mutation_intent_record(store.clone(), &intent)
+        .await
+        .expect("persist the prepared intent");
+
+    let bootstrap = crate::store::peer::BootstrapLocalTarget::new(ctx.clone());
+    let invalid = bootstrap.replay_tier_commit_at_startup(TIER_MUTATION_RPC_PROTOCOL_VERSION, mutation_id, b"wrong-etag");
+    tokio::pin!(invalid);
+    assert!(futures::poll!(&mut invalid).is_pending());
+    ctx.publish_startup_tier_commit_store(&store);
+    assert!(matches!(invalid.await, Some(Err(TierMutationPeerError::CommitProofMismatch))));
+    assert_eq!(
+        load_tier_mutation_intent_record(store.clone(), mutation_id)
+            .await
+            .expect("intent remains readable"),
+        intent
+    );
+
+    let replay = bootstrap
+        .replay_tier_commit_at_startup(TIER_MUTATION_RPC_PROTOCOL_VERSION, mutation_id, etag.as_bytes())
+        .await
+        .expect("the startup store is published")
+        .expect("the durable commit proof matches");
+    assert_eq!(replay.state, TierMutationPeerState::Committed);
+    let committed = load_tier_mutation_intent_record(store, mutation_id)
+        .await
+        .expect("committed intent is durable");
+    assert_eq!(committed.committed_config_etag.as_deref(), Some(etag.as_str()));
+    shutdown.cancel();
+}
+
+#[cfg(feature = "test-util")]
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
 async fn tier_config_initial_reload_lock_failure_keeps_recovery_worker() {
     use crate::storage_api_contracts::namespace::NamespaceLocking as _;
 

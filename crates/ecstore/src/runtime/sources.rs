@@ -936,7 +936,7 @@ pub(crate) async fn stage_prefix_local_disks_preserving_rpc_map(
 }
 
 pub(crate) async fn init_tier_config_mgr(store: Arc<ECStore>) -> Result<()> {
-    init_tier_config_mgr_handle(get_global_tier_config_mgr(), store).await
+    init_tier_config_mgr_handle(store.tier_config_mgr(), store).await
 }
 
 pub(crate) async fn init_tier_config_mgr_handle(handle: Arc<RwLock<TierConfigMgr>>, store: Arc<ECStore>) -> Result<()> {
