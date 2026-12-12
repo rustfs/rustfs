@@ -202,8 +202,6 @@ async fn publication_deadline_completed_recovery_cannot_exempt_a_new_transaction
     assert!(!publication.holds_table_bucket("analytics"));
 }
 
-// The durable-strong backing does not take part in the preparation deadline; it is retired separately,
-// so only the object backing is exercised here.
 #[tokio::test(start_paused = true)]
 async fn publication_deadline_create_queue_wait_cannot_restart_after_admission() {
     let (backend, store, _) = commit_fixture().await;
