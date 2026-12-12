@@ -98,6 +98,10 @@ impl ListBucketsIamAuthorization {
             .await
     }
 
+    pub(crate) fn denies_all_without_policy_evaluation(&self) -> bool {
+        self.prepared.denies_all_without_policy_evaluation()
+    }
+
     /// True when an explicit `Deny` statement covers `s3:ListAllMyBuckets`.
     ///
     /// `deny_only` evaluation reports whether no Deny matched, so its negation is the
@@ -108,7 +112,7 @@ impl ListBucketsIamAuthorization {
     /// missing grant, not proof that a Deny matched; the plugin owns its own decision
     /// and the per-bucket discovery fallback stays available to plugin deployments.
     pub(crate) async fn is_list_all_my_buckets_explicitly_denied(&self) -> bool {
-        if self.prepared.uses_policy_plugin() {
+        if self.denies_all_without_policy_evaluation() || self.prepared.uses_policy_plugin() {
             return false;
         }
         !self
@@ -161,7 +165,7 @@ impl ListBucketsIamAuthorization {
 /// Bucket policies may authorize a known bucket but do not make its name discoverable.
 pub(crate) async fn query_list_buckets_permission<R: AuthorizationRequest + ?Sized>(req: &R) -> S3Result<()> {
     let authorization = prepare_list_buckets_iam_authorization(req).await?;
-    if authorization.is_list_all_my_buckets_explicitly_denied().await {
+    if authorization.denies_all_without_policy_evaluation() || authorization.is_list_all_my_buckets_explicitly_denied().await {
         return Err(rustfs_s3_types::s3_error!(AccessDenied, "Access Denied"));
     }
     let all_known = authorization

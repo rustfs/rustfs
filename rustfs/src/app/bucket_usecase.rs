@@ -1084,6 +1084,10 @@ impl DefaultBucketUsecase {
             let deployment_region = list_buckets_deployment_region(self.global_region());
             validate_list_buckets_region(pagination.bucket_region.as_deref(), &deployment_region)?;
             let iam_authorization = prepare_list_buckets_iam_authorization(&envelope).await?;
+            if iam_authorization.denies_all_without_policy_evaluation() {
+                log_list_buckets_iam_implicit_deny(&envelope)?;
+                return Err(ApiError::access_denied().into());
+            }
             if iam_authorization.is_list_all_my_buckets_explicitly_denied().await {
                 log_list_buckets_iam_explicit_deny(&envelope)?;
                 return Err(ApiError::access_denied().into());
