@@ -47,6 +47,8 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const SOURCE_BINARY_ENV: &str = "RUSTFS_UPGRADE_SOURCE_BINARY";
 const G09_EVIDENCE_DIR_ENV: &str = "RUSTFS_SCANNER_HEAL_G09_EVIDENCE_DIR";
+const BETA11_SETS_TARGET: &str = concat!("rustfs_ecstore", "::core::sets");
+const BETA11_LOCKING_TARGET: &str = concat!("rustfs_ecstore", "::set_disk::ops::locking");
 const BETA11_COMMIT: &str = "1c8088d0b2af0a1afc8df128014b2176037a0622";
 const RC2_COMMIT: &str = "e9f53180273b32a9c2b0aa8b5a384047bc7e875c";
 const RC5_COMMIT: &str = "40a2470feb567201165a5b809b7598bb4b1f68f5";
@@ -1347,11 +1349,11 @@ fn beta11_reconnect_sweep_complete(log: &[u8], drives: &[&str]) -> bool {
         };
         let message = record["message"].as_str().unwrap_or_default();
         match record["target"].as_str() {
-            Some("rustfs_ecstore::core::sets") if message == "start monitor_and_connect_endpoints" => {
+            Some(BETA11_SETS_TARGET) if message == "start monitor_and_connect_endpoints" => {
                 monitor_started = true;
                 next = 0;
             }
-            Some("rustfs_ecstore::set_disk::ops::locking") if monitor_started => {
+            Some(BETA11_LOCKING_TARGET) if monitor_started => {
                 if message.starts_with("will renew disk,") {
                     next = 0;
                     continue;
@@ -2783,7 +2785,7 @@ async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts
     let reconnect = if beta11_rollback {
         cluster.set_env(
             "RUST_LOG",
-            "rustfs=warn,rustfs_notify=warn,rustfs_ecstore::core::sets=info,rustfs_ecstore::set_disk::ops::locking=info",
+            format!("rustfs=warn,rustfs_notify=warn,{BETA11_SETS_TARGET}=info,{BETA11_LOCKING_TARGET}=info"),
         );
         Some(capture_beta11_reconnect_offsets(&mut cluster, 0..MIXED_NODE_COUNT)?)
     } else {
@@ -4813,11 +4815,10 @@ mod tests {
     #[test]
     fn beta11_rollback_quiescence_requires_a_complete_reconnect_sweep() {
         let start = serde_json::json!({
-            "target": "rustfs_ecstore::core::sets",
+            "target": BETA11_SETS_TARGET,
             "message": "start monitor_and_connect_endpoints"
         });
-        let disk_event =
-            |message: &str| serde_json::json!({"target": "rustfs_ecstore::set_disk::ops::locking", "message": message});
+        let disk_event = |message: &str| serde_json::json!({"target": BETA11_LOCKING_TARGET, "message": message});
         let disk0 = disk_event(r#"Disk "/data/node0" is online"#);
         let disk1 = disk_event(r#"Disk "http://127.0.0.1:9001/data/node1" is online"#);
         let renewing = disk_event("will renew disk, opdisk: Some(disk)");
