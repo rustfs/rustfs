@@ -386,7 +386,8 @@ pub(super) async fn enqueue_coalesced_read_version(
         if batching == MetadataBatching::DeleteSource {
             tokio::spawn(flush_read_version_coalescer_pending(lane_key, disk, *opts, pending));
         } else {
-            flush_read_version_coalescer_pending(lane_key, disk, *opts, pending).await;
+            // Keep the batch RPC out of every per-drive GET and HEAD future.
+            Box::pin(flush_read_version_coalescer_pending(lane_key, disk, *opts, pending)).await;
         }
     }
 
