@@ -38,7 +38,7 @@ use crate::admin::storage_api::contract::bucket::{BucketOperations, BucketOption
 use crate::admin::storage_api::contract::list::ListOperations as _;
 use crate::admin::storage_api::error::StorageError;
 use crate::admin::storage_api::runtime::PeerRestClient;
-use crate::admin::utils::{extract_query_params, read_compatible_admin_body};
+use crate::admin::utils::{extract_query_params, read_compatible_admin_body, read_optional_compatible_admin_body};
 use crate::error::ApiError;
 use crate::server::ADMIN_PREFIX;
 use crate::storage::storage_api::lock_bucket_targets_metadata;
@@ -1372,10 +1372,12 @@ impl Operation for ReplicationDiffHandler {
         }
 
         // Optional prefix can be supplied either as a query parameter (MinIO
-        // clients) or, for RustFS clients, as a small JSON body.
+        // clients, which send no body) or, for RustFS clients, as a small JSON
+        // body.
         let mut prefix = queries.get("prefix").cloned().unwrap_or_default();
         let body =
-            read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, req.uri().path(), &cred.secret_key).await?;
+            read_optional_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, req.uri().path(), &cred.secret_key)
+                .await?;
         if prefix.is_empty() && !body.trim_ascii().is_empty() {
             match serde_json::from_slice::<ReplicationDiffRequest>(&body) {
                 Ok(parsed) => prefix = parsed.prefix,
