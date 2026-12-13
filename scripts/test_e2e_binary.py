@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import subprocess
@@ -25,7 +26,7 @@ class BinaryProvenanceTests(unittest.TestCase):
         (self.root / ".agents/skills").mkdir(parents=True)
         (self.root / ".agents/skills/SKILL.md").write_text("tracked instructions\n")
         (self.root / ".claude").mkdir()
-        (self.root / ".claude/skills").symlink_to("../.agents/skills", target_is_directory=True)
+        (self.root / ".claude/skills").symlink_to(Path("../.agents/skills"), target_is_directory=True)
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         for args in (["add", "."], ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"]):
             subprocess.run(["git", "-C", str(self.root), *args], check=True)
@@ -290,6 +291,18 @@ if os.environ.get("FAKE_BUILD_MUTATE"):
         static.mkdir(parents=True)
         (static / "linked-assets").symlink_to(destination, target_is_directory=True)
         self.assertNotEqual(self.run_code().returncode, 0)
+
+    def test_source_inventory_compares_directory_links_using_git_paths(self):
+        identity = runpy.run_path(str(self.root / "scripts/e2e_binary.py"))["source_identity"]
+        before = identity()
+        directory = self.root / ".agents/skills"
+        (directory / "SKILL.md").write_text("changed instructions")
+        self.assertNotEqual(identity(), before)
+        (directory / ".gitignore").write_text("hidden.rs\n")
+        identity()
+        (directory / "hidden.rs").write_text("unrecorded input")
+        with self.assertRaisesRegex(ValueError, r"unrecorded input: .*hidden\.rs$"):
+            identity()
 
     def test_directory_aliases_cannot_hide_unrecorded_inputs(self):
         self.build()
