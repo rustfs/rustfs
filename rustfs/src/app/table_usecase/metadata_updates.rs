@@ -1775,6 +1775,7 @@ where
                     apply_add_snapshot_update(&mut snapshot_state, update)?;
                 }
                 Some("remove-snapshots") => apply_remove_snapshots_update(&mut snapshot_state, update)?,
+                Some("upgrade-format-version") => apply_upgrade_format_version_update(&mut snapshot_state, update)?,
                 _ => {}
             }
         }

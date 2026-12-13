@@ -688,7 +688,16 @@ class PyIcebergSmokeConfigTest(unittest.TestCase):
                 events.append("scan")
                 return FakeArrowTable()
 
+        class FakeMetadata:
+            def __init__(self) -> None:
+                self.location = "s3://lake/tables/table-id"
+                self.format_version = 1
+                self.last_sequence_number = 0
+
         class FakeTransaction:
+            def __init__(self, table: "FakeTable") -> None:
+                self.table = table
+
             def __enter__(self) -> "FakeTransaction":
                 events.append("transaction")
                 return self
@@ -698,12 +707,15 @@ class PyIcebergSmokeConfigTest(unittest.TestCase):
 
             def upgrade_table_version(self, version: int) -> None:
                 events.append(f"upgrade:{version}")
+                self.table.metadata.format_version = version
 
             def append(self, rows: object) -> None:
                 events.append("transaction-append")
+                self.table.metadata.last_sequence_number += 1
 
         class FakeTable:
-            metadata = SimpleNamespace(location="s3://lake/tables/table-id", format_version=2, last_sequence_number=1)
+            def __init__(self) -> None:
+                self.metadata = FakeMetadata()
 
             def append(self, rows: object) -> None:
                 events.append("append")
@@ -712,27 +724,32 @@ class PyIcebergSmokeConfigTest(unittest.TestCase):
                 return FakeScan()
 
             def transaction(self) -> FakeTransaction:
-                return FakeTransaction()
+                return FakeTransaction(self)
 
         class FakeCatalog:
             def __init__(self) -> None:
-                self.tables: set[tuple[str, str]] = set()
+                self.tables: dict[tuple[str, str], FakeTable] = {}
 
             def create_table(self, identifier: tuple[str, str], *, schema: object, properties: object = None) -> FakeTable:
                 events.append(f"create:{'.'.join(identifier)}")
-                self.tables.add(identifier)
-                return FakeTable()
+                table = FakeTable()
+                self.tables[identifier] = table
+                return table
 
             def load_table(self, identifier: tuple[str, str]) -> FakeTable:
                 events.append(f"load:{'.'.join(identifier)}")
-                return FakeTable()
+                table = self.tables.get(identifier)
+                if table is None:
+                    table = FakeTable()
+                    self.tables[identifier] = table
+                return table
 
             def table_exists(self, identifier: tuple[str, str]) -> bool:
                 return identifier in self.tables
 
             def drop_table(self, identifier: tuple[str, str]) -> None:
                 events.append(f"drop:{'.'.join(identifier)}")
-                self.tables.discard(identifier)
+                self.tables.pop(identifier, None)
 
         deps = SimpleNamespace(pyarrow=FakePyArrow(), load_catalog=lambda *_args, **_kwargs: FakeCatalog())
         storage_credential = pyiceberg_smoke.StorageCredential(

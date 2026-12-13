@@ -1594,6 +1594,10 @@ def run_smoke(args: argparse.Namespace, deps: RuntimeDeps) -> SmokeResult:
 
     print(f"[3/10] loading PyIceberg REST catalog at {endpoint}{args.rest_path}")
     catalog = load_rest_catalog(args, deps)
+    # The combined upgrade probe writes a second table. Keep the catalog built
+    # from the configured credentials for it: a vended table scope only covers
+    # args.table and would deny the sibling table.
+    upgrade_catalog = catalog
     identifier = table_identifier(args)
 
     if args.replace:
@@ -1645,13 +1649,13 @@ def run_smoke(args: argparse.Namespace, deps: RuntimeDeps) -> SmokeResult:
         raise RuntimeError("scan returned different data after append")
     print("[9b/10] upgrading a v1 table and appending in one transaction")
     upgrade_identifier = (args.namespace, f"{args.table}-upgrade")
-    drop_table_if_present(catalog, upgrade_identifier)
-    upgrade_table = catalog.create_table(upgrade_identifier, schema=arrow_schema, properties={"format-version": "1"})
+    drop_table_if_present(upgrade_catalog, upgrade_identifier)
+    upgrade_table = upgrade_catalog.create_table(upgrade_identifier, schema=arrow_schema, properties={"format-version": "1"})
     try:
         with upgrade_table.transaction() as transaction:
             transaction.upgrade_table_version(2)
             transaction.append(rows)
-        upgraded = catalog.load_table(upgrade_identifier)
+        upgraded = upgrade_catalog.load_table(upgrade_identifier)
         upgraded_metadata = upgraded.metadata
         if upgraded_metadata.format_version != 2:
             raise RuntimeError(
@@ -1664,7 +1668,7 @@ def run_smoke(args: argparse.Namespace, deps: RuntimeDeps) -> SmokeResult:
         if upgraded.scan().to_arrow().num_rows != len(SMOKE_ROWS):
             raise RuntimeError("combined upgrade and append did not retain the appended rows")
     finally:
-        drop_table_if_present(catalog, upgrade_identifier)
+        drop_table_if_present(upgrade_catalog, upgrade_identifier)
     loaded_table_location = table_warehouse_location(loaded)
     loaded_metadata_location = table_metadata_location(loaded)
     table_response = None

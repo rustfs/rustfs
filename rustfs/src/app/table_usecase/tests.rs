@@ -4808,6 +4808,80 @@ async fn standard_commit_reuses_graph_orphan_with_distinct_commit_timestamps() {
 }
 
 #[tokio::test]
+async fn standard_commit_upgrades_to_v2_and_adds_a_snapshot_in_one_request() {
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+    let namespace = crate::table_catalog::Namespace::parse("analytics").unwrap();
+    ensure_table_bucket_entry(&store, "warehouse", true)
+        .await
+        .expect("table bucket entry should be seeded");
+    create_namespace_response(
+        &store,
+        "warehouse",
+        CreateNamespaceRequest {
+            namespace: vec!["analytics".to_string()],
+            properties: BTreeMap::new(),
+        },
+        true,
+    )
+    .await
+    .expect("namespace should be created");
+    let create_request: CreateTableRequest = serde_json::from_value(serde_json::json!({
+        "name": "events",
+        "schema": {
+            "type": "struct",
+            "schema-id": 0,
+            "fields": [{"id": 1, "name": "id", "required": true, "type": "long"}]
+        },
+        "properties": {"format-version": "1"}
+    }))
+    .expect("v1 create table request should parse");
+    let commit_backend = trusted_table_commit_backend(&backend);
+    create_table_response(&store, &commit_backend, "warehouse", &namespace, create_request, true)
+        .await
+        .expect("v1 table should be created");
+    let current = store
+        .load_table("warehouse", "analytics", "events")
+        .await
+        .expect("table should load")
+        .expect("table should exist");
+    assert_eq!(current.format_version, 1);
+    let manifest_list = format!("{}/metadata/snap-11.avro", current.warehouse_location);
+    let data_file = format!("{}/data/part-11.parquet", current.warehouse_location);
+    seed_test_snapshot_manifest(&backend, "warehouse", &manifest_list, 11, 1, &[(&data_file, 0, 1, 11, 1)]).await;
+    let snapshot_timestamp = current_time_millis() + 1;
+    let request: RestCommitTableRequest = serde_json::from_value(serde_json::json!({
+        "commit-id": "33333333-3333-4333-8333-333333333333",
+        "requirements": [{"type": "assert-table-uuid", "uuid": current.table_uuid}],
+        "updates": [
+            {"action": "upgrade-format-version", "format-version": 2},
+            {"action": "add-snapshot", "snapshot": {
+                "snapshot-id": 11, "sequence-number": 1, "timestamp-ms": snapshot_timestamp,
+                "manifest-list": manifest_list, "summary": {"operation": "append"}
+            }},
+            {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": 11}
+        ]
+    }))
+    .expect("combined commit request should parse");
+
+    let committed = standard_commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        request,
+    )
+    .await
+    .expect("a v1-to-v2 upgrade and snapshot add in one commit should be accepted");
+
+    assert_eq!(committed.metadata["format-version"], 2);
+    assert_eq!(committed.metadata["last-sequence-number"], 1);
+    assert_eq!(committed.metadata["snapshots"].as_array().expect("snapshots").len(), 1);
+    assert_eq!(committed.metadata["snapshots"][0]["sequence-number"], 1);
+}
+
+#[tokio::test]
 async fn standard_commit_rejects_mutated_retry_after_normal_metadata_orphan() {
     let (store, metadata_backend, namespace, current, request, _primary_location, fallback_location) =
         standard_commit_primary_fixture("original", "mutated").await;
