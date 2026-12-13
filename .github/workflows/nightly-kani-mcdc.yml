@@ -204,6 +204,13 @@ jobs:
           set -euo pipefail
           probe_dir="$(mktemp -d)"
           trap 'rm -rf "$probe_dir"' EXIT
+          # Use reclaimed runner space for the peak of the instrumented ecstore build.
+          sudo install -m 600 /dev/null "$probe_dir/swap"
+          sudo fallocate -l 12G "$probe_dir/swap"
+          sudo mkswap "$probe_dir/swap"
+          sudo swapon "$probe_dir/swap"
+          trap 'sudo swapoff "$probe_dir/swap" && rm -rf "$probe_dir"' EXIT
+          free -h
           probe_src='pub fn probe(a: bool, b: bool) -> bool { a && b }'
           cov_flags=()
           extra_rustflags=""
