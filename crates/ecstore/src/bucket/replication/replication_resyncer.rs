@@ -64,12 +64,12 @@ use super::replication_target_boundary::{
     ERR_REPLICATION_SSEC_PASSTHROUGH_UNSUPPORTED, EncryptedReplicaShape, HeadObjectSdkError, PutObjectOptions,
     PutObjectPartOptions, REPLICA_ORIGIN_INDETERMINATE, RemotePutObjectResponse, ReplicaCandidates, ReplicaEvidence,
     ReplicaIdentity, ReplicaLocation, ReplicaOriginIndeterminate, ReplicationTargetStore, S3ClientError,
-    SsecPassthroughCapability, SsecPassthroughGate, TargetClient, VersionIdentityCapability, is_replication_target_offline_error,
-    replication_action_for_target_head, replication_complete_multipart_options, replication_delete_marker_purge_remove_options,
-    replication_delete_remove_options, replication_force_delete_remove_options, replication_object_is_ssec_encrypted,
-    replication_put_object_header_size, replication_put_object_options_for_target, replication_source_etag_is_comparable,
-    replication_target_head_is_newer_null_version, resolve_read_api_version_id, ssec_passthrough_evidence_present,
-    ssec_passthrough_gate, version_identity_capability_from_put, version_identity_drifted,
+    SsecPassthroughCapability, SsecPassthroughGate, TargetClient, VersionIdentityCapability, delete_retry_target_matches,
+    is_replication_target_offline_error, replication_action_for_target_head, replication_complete_multipart_options,
+    replication_delete_marker_purge_remove_options, replication_delete_remove_options, replication_force_delete_remove_options,
+    replication_object_is_ssec_encrypted, replication_put_object_header_size, replication_put_object_options_for_target,
+    replication_source_etag_is_comparable, replication_target_head_is_newer_null_version, resolve_read_api_version_id,
+    ssec_passthrough_evidence_present, ssec_passthrough_gate, version_identity_capability_from_put, version_identity_drifted,
 };
 use super::replication_versioning_boundary::ReplicationVersioningStore;
 use super::runtime_boundary as runtime_sources;
@@ -2903,7 +2903,10 @@ async fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
         let authorization = if let Some(replay) = scoped.as_ref() {
             let fence = &replay.fence;
             let serialization = replay.serialization;
-            let Some(target) = fence.target(&tgt_entry.arn).filter(|target| target.matches(&tgt_client)) else {
+            let Some(target) = fence
+                .target(&tgt_entry.arn)
+                .filter(|target| delete_retry_target_matches(target, &tgt_client))
+            else {
                 let mut result = unavailable_delete_target_info(dobj, &tgt_entry.arn);
                 result.error = Some("target identity changed after the source delete".to_string());
                 rinfos.targets.push(result);
@@ -4115,7 +4118,7 @@ async fn replicate_delete_to_target_inner<'a>(
             false
         } else if tgt_client.is_site_replication_peer()
             || capability == VersionIdentityCapability::Adopts
-            || target.adopts_source_version()
+            || target.adopts_source_version
         {
             true
         } else {

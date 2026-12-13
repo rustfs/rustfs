@@ -18,6 +18,7 @@ use std::sync::Arc;
 pub(crate) use crate::bucket::bucket_target_sys::BucketTargetError;
 use crate::bucket::bucket_target_sys::BucketTargetSys;
 pub(super) use crate::bucket::bucket_target_sys::{REPLICA_ORIGIN_INDETERMINATE, ReplicaOriginIndeterminate};
+use crate::bucket::remote_s3_client::RemoteS3EndpointSpec;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use aws_sdk_s3::types::{ObjectLockLegalHoldStatus, ObjectLockRetentionMode};
 use http::HeaderMap;
@@ -33,6 +34,7 @@ use rustfs_utils::http::{
     is_internal_key, is_minio_header, is_object_encryption_marker, is_replication_stripped_encryption_key, is_rustfs_header,
     ssec_replication_transport_header,
 };
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -41,9 +43,7 @@ pub(crate) use crate::bucket::bucket_target_sys::{
     RemotePutObjectResponse, RemoveObjectOptions, ReplicaCandidates, ReplicaEvidence, ReplicaIdentity, ReplicaLocation,
     S3ClientError, TargetClient, resolve_read_api_version_id,
 };
-#[cfg(test)]
-pub(crate) use crate::bucket::target::BucketTarget;
-pub(crate) use crate::bucket::target::BucketTargets;
+pub(crate) use crate::bucket::target::{BucketTarget, BucketTargets};
 pub use rustfs_replication::SsecPassthroughCapability;
 pub use rustfs_replication::{ObjectLockIntegrity, object_lock_put_integrity};
 pub(crate) use rustfs_replication::{
@@ -55,6 +55,7 @@ use super::replication_config_store::ReplicationConfigStore;
 use super::replication_error_boundary::{Error, Result};
 use super::replication_filemeta_boundary::metadata_keys;
 use super::replication_filemeta_boundary::{ReplicationAction, ReplicationStatusType, ReplicationType};
+use super::replication_resync_boundary::DeleteRetryTarget;
 use super::replication_storage_boundary::ObjectInfo;
 use super::replication_tagging_boundary::ReplicationTagFilter;
 
@@ -164,6 +165,35 @@ pub(crate) fn replication_source_etag_is_comparable(user_defined: &HashMap<Strin
 /// customer-algorithm header and let the crate-owned policy decide.
 pub(crate) fn ssec_passthrough_evidence_present(head: &HeadObjectOutput) -> bool {
     rustfs_replication::ssec_passthrough_evidence_present(head.sse_customer_algorithm.as_deref())
+}
+
+/// Bind the configured destination to the same endpoint representation as its live client.
+pub(crate) fn configured_delete_retry_target(target: &BucketTarget) -> DeleteRetryTarget {
+    DeleteRetryTarget {
+        fingerprint: delete_retry_target_fingerprint(
+            &RemoteS3EndpointSpec::from(target).endpoint_url(),
+            &target.target_bucket,
+            target.deployment_id.trim(),
+            target.secure,
+        ),
+        adopts_source_version: !target.deployment_id.trim().is_empty(),
+    }
+}
+
+pub(crate) fn delete_retry_target_matches(recorded: &DeleteRetryTarget, target: &TargetClient) -> bool {
+    recorded.fingerprint
+        == delete_retry_target_fingerprint(&target.endpoint, &target.bucket, &target.site_peer_deployment_id, target.secure)
+}
+
+fn delete_retry_target_fingerprint(endpoint: &str, bucket: &str, deployment: &str, secure: bool) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update([u8::from(secure)]);
+    for part in [endpoint, bucket, deployment] {
+        digest.update(part.as_bytes());
+        // Endpoints, S3 names, and deployment IDs cannot contain NUL.
+        digest.update([0]);
+    }
+    digest.finalize().into()
 }
 
 pub(crate) struct ReplicationTargetStore;

@@ -13,7 +13,11 @@
 // limitations under the License.
 
 use byteorder::{ByteOrder, LittleEndian};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
+use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::{Result, ResyncStateError};
 
@@ -575,6 +579,96 @@ impl MrfV2Envelope {
         &self.payload
     }
 }
+/// Target identity and version addressing recorded at replica delete admission.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteRetryTarget {
+    pub fingerprint: [u8; 32],
+    pub adopts_source_version: bool,
+}
+
+/// Write-once journal record for a replica delete bound to the source bucket incarnation.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteRetryRecord {
+    pub incarnation: Uuid,
+    pub entry: MrfReplicateEntry,
+    pub targets: BTreeMap<String, DeleteRetryTarget>,
+}
+
+impl DeleteRetryRecord {
+    /// Captures admitted targets in stable order. Returns `None` if the operation
+    /// has no immutable version identity or original source timestamp.
+    pub fn from_admission(
+        incarnation: Uuid,
+        mut entry: MrfReplicateEntry,
+        targets: BTreeMap<String, DeleteRetryTarget>,
+    ) -> Option<Self> {
+        entry.delete_marker_mtime?;
+        entry.target_arns = targets.keys().cloned().collect();
+        let record = Self {
+            incarnation,
+            entry,
+            targets,
+        };
+        record.validated_version().ok()?;
+        Some(record)
+    }
+
+    /// Encodes the journal's raw named MessagePack record.
+    ///
+    /// # Errors
+    /// Returns an error if the record cannot be serialized.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        rmp_serde::to_vec_named(self).map_err(|error| ResyncStateError::Other(error.to_string()))
+    }
+
+    /// Decodes the journal's raw named MessagePack record.
+    ///
+    /// # Errors
+    /// Returns `CorruptedFormat` for invalid bytes or unexpected record fields.
+    pub fn decode(data: &[u8]) -> Result<Self> {
+        rmp_serde::from_slice(data).map_err(|_| ResyncStateError::CorruptedFormat)
+    }
+
+    /// Checks the identities bound when the source accepted the delete.
+    ///
+    /// # Errors
+    /// Returns `CorruptedFormat` for a mismatched operation, target list, or version.
+    pub fn validated_version(&self) -> Result<Uuid> {
+        let version = self.entry.version_id.or(self.entry.delete_marker_version_id);
+        let invalid_version = self.entry.version_id.is_some()
+            && self.entry.delete_marker_version_id.is_some()
+            && self.entry.version_id != self.entry.delete_marker_version_id;
+        if self.incarnation.is_nil()
+            || self.entry.op != MrfOpKind::Delete
+            || self.entry.force_delete
+            || self.entry.force_delete_id.is_some()
+            || self.targets.is_empty()
+            || !self.entry.target_arns.iter().eq(self.targets.keys())
+            || invalid_version
+        {
+            return Err(ResyncStateError::CorruptedFormat);
+        }
+        // A null version can be replaced under the same remote id. Scoped
+        // replay requires a unique, immutable version address.
+        version
+            .filter(|version| !version.is_nil())
+            .ok_or(ResyncStateError::CorruptedFormat)
+    }
+
+    /// Reads the original source timestamp used to identify the delete.
+    ///
+    /// # Errors
+    /// Returns `CorruptedFormat` for a missing or invalid timestamp.
+    pub fn source_time(&self) -> Result<OffsetDateTime> {
+        self.entry
+            .delete_marker_mtime
+            .and_then(|nanos| OffsetDateTime::from_unix_timestamp_nanos(nanos.into()).ok())
+            .ok_or(ResyncStateError::CorruptedFormat)
+    }
+}
+
 pub fn encode_mrf_file(entries: &[MrfReplicateEntry]) -> Result<Vec<u8>> {
     let payload = rmp_serde::to_vec_named(entries).map_err(|e| ResyncStateError::Other(e.to_string()))?;
     let mut data = Vec::with_capacity(4 + payload.len());
