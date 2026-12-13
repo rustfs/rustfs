@@ -8269,6 +8269,76 @@ mod tests {
         peer.stop().await;
     }
 
+    // A peer that stops closes its connections, and in Docker Swarm its address then stops
+    // answering new connections (rustfs#9586). Linux drops a SYN while the listener's accept queue
+    // is full, which reproduces that address here.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rename_dispatch_budget_bounds_the_redial_after_the_peer_closed_its_transport() {
+        runtime_sources::ensure_test_rpc_secret();
+        let peer = TestGrpcPeer::spawn(Bytes::new(), Bytes::new())
+            .await
+            .expect("bind rename peer");
+        peer.peer.serve_rename_data();
+        let disk = remote_disk_for_addr(&peer.addr).await;
+        let file_info = sample_rename_data_file_info();
+        disk.rename_data_observed("tmp", "source", &file_info, "bucket", "object", RenameDataGuards::default())
+            .await
+            .result
+            .expect("a rename over the cached channel should succeed");
+        let cached = rustfs_protos::get_internode_channel_for_class(&peer.addr, ChannelClass::Control)
+            .await
+            .expect("the rename cached its channel");
+        let transport = cached.connection_state().expect("cached channels are tracked");
+        let socket_addr: std::net::SocketAddr = peer.addr.trim_start_matches("http://").parse().expect("peer socket address");
+        peer.stop().await;
+        time::timeout(Duration::from_secs(5), async {
+            while !transport.transport_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the client should observe that the stopped peer closed its transport");
+
+        let socket = tokio::net::TcpSocket::new_v4().expect("blackhole socket");
+        socket.set_reuseaddr(true).expect("reuse the peer port");
+        socket.bind(socket_addr).expect("bind the peer port");
+        let blackhole = socket.listen(0).expect("listen without accepting");
+        let queued = tokio::net::TcpStream::connect(socket_addr)
+            .await
+            .expect("one connection fills the accept queue");
+        assert!(
+            time::timeout(Duration::from_millis(200), tokio::net::TcpStream::connect(socket_addr))
+                .await
+                .is_err(),
+            "a full accept queue must leave new connection attempts unanswered"
+        );
+
+        let (_quorum, deadline) = tokio::sync::watch::channel(Some(time::Instant::now() + Duration::from_millis(300)));
+        let observed = time::timeout(
+            Duration::from_secs(2),
+            disk.rename_data_observed(
+                "tmp",
+                "source",
+                &file_info,
+                "bucket",
+                "object",
+                RenameDataGuards {
+                    dispatch_deadline: Some(deadline),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("the rename waited past its dispatch deadline for a reconnect to a peer that does not answer");
+        assert!(
+            observed.rejected_before_publication(),
+            "the unresolved connection must expire before dispatch: {:?}",
+            observed.result
+        );
+        drop((queued, blackhole));
+    }
+
     #[tokio::test]
     async fn multipart_rename_old_peer_rejects_without_legacy_fallback() {
         runtime_sources::ensure_test_rpc_secret();

@@ -22,11 +22,11 @@ mod generated;
 pub mod heal_control;
 mod runtime_sources;
 
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioIo};
 use proto_gen::node_service::node_service_client::NodeServiceClient;
 use rustfs_common::{
     GrpcConnectionSnapshot, GrpcConnectionState, cache_connection_with_state, cached_connection_with_state,
-    remove_connection_with_log_level,
+    remove_connection_with_log_level, remove_tracked_connection_if_current,
 };
 #[cfg(test)]
 use rustfs_common::{cache_connection, evict_connection_with_log_level};
@@ -41,6 +41,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, RwLock};
 use tonic::{
     Request, Status,
@@ -3904,14 +3905,14 @@ impl<C> ConnectionGenerationConnector<C> {
     }
 }
 
-impl<C> Service<Uri> for ConnectionGenerationConnector<C>
+impl<C, T> Service<Uri> for ConnectionGenerationConnector<C>
 where
-    C: Service<Uri>,
+    C: Service<Uri, Response = TokioIo<T>>,
     C::Future: Send + 'static,
-    C::Response: Send + 'static,
     C::Error: Send + 'static,
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    type Response = C::Response;
+    type Response = TokioIo<TrackedTransport<T>>;
     type Error = C::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -3923,10 +3924,60 @@ where
         let future = self.inner.call(uri);
         let connection_state = self.connection_state.clone();
         Box::pin(async move {
-            let io = future.await?;
-            connection_state.record_connected();
-            Ok(io)
+            let io = future.await?.into_inner();
+            let generation = connection_state.record_connected().generation;
+            Ok(TokioIo::new(TrackedTransport {
+                io,
+                connection_state,
+                generation,
+            }))
         })
+    }
+}
+
+/// One physical transport of a tracked channel. The HTTP/2 client drops it when the connection
+/// ends, including when the peer closes it, and the drop marks that generation closed.
+struct TrackedTransport<T> {
+    io: T,
+    connection_state: GrpcConnectionState,
+    generation: u64,
+}
+
+impl<T> Drop for TrackedTransport<T> {
+    fn drop(&mut self) {
+        self.connection_state.record_closed(self.generation);
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for TrackedTransport<T> {
+    fn poll_read(mut self: Pin<&mut Self>, context: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(context, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for TrackedTransport<T> {
+    fn poll_write(mut self: Pin<&mut Self>, context: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(context, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(context, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(context)
     }
 }
 
@@ -4095,7 +4146,28 @@ fn bulk_cache_key(addr: &str, idx: usize) -> String {
     format!("{addr}\u{0}bulk\u{0}{idx}")
 }
 
+/// Return the cached channel unless the peer has closed its transport.
+///
+/// Tonic would reconnect such a channel inside the caller's next RPC. Every queued RPC then waits
+/// for its own connect attempt, after the caller has treated the RPC as dispatched. When a peer
+/// stops and stops answering connection attempts, a PUT can wait seconds for its rename to that
+/// peer although write quorum was reached (rustfs#9586). Retiring the channel makes the caller
+/// dial under its own pre-dispatch deadline instead, with concurrent callers sharing one dial.
 async fn cached_channel_for_tls_generation(dial_addr: &str, cache_key: &str) -> Option<InternodeChannel> {
+    let channel = cached_channel_for_current_tls_generation(dial_addr, cache_key).await?;
+    let Some(state) = channel.connection_state.as_ref().filter(|state| state.transport_closed()) else {
+        return Some(channel);
+    };
+    // Match the eviction lock order: TLS generation guard before the common connection cache.
+    let mut generations = TLS_GENERATION_CACHE.write().await;
+    if remove_tracked_connection_if_current(cache_key, state.channel_id()).await {
+        mark_channel_rebuild(cache_key, ChannelRebuildReason::TransportFailure);
+        generations.remove(cache_key);
+    }
+    None
+}
+
+async fn cached_channel_for_current_tls_generation(dial_addr: &str, cache_key: &str) -> Option<InternodeChannel> {
     if !dial_addr.starts_with(RUSTFS_HTTPS_PREFIX) {
         return cached_connection_with_state(cache_key)
             .await
@@ -6109,6 +6181,80 @@ mod tests {
             .expect("replacement reconnect server stops")
             .expect("replacement reconnect server task")
             .expect("replacement reconnect server result");
+        evict_cached_channel(&addr, ConnectionEvictionLogLevel::Debug).await;
+    }
+
+    #[tokio::test]
+    async fn cache_redials_a_channel_whose_peer_closed_its_transport() {
+        use tonic::codegen::tokio_stream::wrappers::TcpListenerStream;
+
+        async fn serve_until_shutdown(
+            listener: std::net::TcpListener,
+            shutdown: tokio::sync::oneshot::Receiver<()>,
+        ) -> Result<(), tonic::transport::Error> {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener from nonblocking socket");
+            tonic::transport::Server::builder()
+                .add_routes(tonic::service::Routes::default())
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = shutdown.await;
+                })
+                .await
+        }
+
+        let _test_guard = TLS02_TEST_LOCK.lock().await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closing peer");
+        listener.set_nonblocking(true).expect("nonblocking closing peer");
+        let first_listener = listener.try_clone().expect("clone first peer listener");
+        let second_listener = listener.try_clone().expect("clone second peer listener");
+        let addr = format!("http://{}", listener.local_addr().expect("closing peer address"));
+        drop(listener);
+
+        let (first_shutdown, first_stopped) = tokio::sync::oneshot::channel();
+        let first_server = tokio::spawn(serve_until_shutdown(first_listener, first_stopped));
+        let first = get_internode_channel_for_class(&addr, ChannelClass::Control)
+            .await
+            .expect("first cached channel");
+        let first_state = first.connection_state().expect("cached channels are tracked");
+        let status = NodeServiceClient::new(first.clone())
+            .ping(proto_gen::node_service::PingRequest::default())
+            .await
+            .expect_err("empty router response");
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+
+        first_shutdown.send(()).expect("stop first peer");
+        tokio::time::timeout(Duration::from_secs(3), first_server)
+            .await
+            .expect("first peer stops")
+            .expect("first peer task")
+            .expect("first peer result");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !first_state.transport_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the client should observe that the stopped peer closed its transport");
+
+        let (second_shutdown, second_stopped) = tokio::sync::oneshot::channel();
+        let second_server = tokio::spawn(serve_until_shutdown(second_listener, second_stopped));
+        let second = tokio::time::timeout(Duration::from_secs(3), get_internode_channel_for_class(&addr, ChannelClass::Control))
+            .await
+            .expect("the cache lookup completes")
+            .expect("replacement channel");
+        let second_state = second.connection_state().expect("cached channels are tracked");
+        assert_ne!(
+            second_state.channel_id(),
+            first_state.channel_id(),
+            "the cache returned a channel whose peer closed its transport; its next RPC would reconnect after dispatch"
+        );
+        assert!(!second_state.transport_closed(), "the replacement must hold an open transport");
+
+        second_shutdown.send(()).expect("stop second peer");
+        tokio::time::timeout(Duration::from_secs(3), second_server)
+            .await
+            .expect("second peer stops")
+            .expect("second peer task")
+            .expect("second peer result");
         evict_cached_channel(&addr, ConnectionEvictionLogLevel::Debug).await;
     }
 
