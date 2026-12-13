@@ -4294,6 +4294,108 @@ fn test_validate_add_preflight_topology_rejects_existing_peer_set_mismatch() {
     assert!(err.to_string().contains("different site replication peer set"));
 }
 
+/// A preflight answer from a site that already replicates with `peer_deployment_ids`.
+fn grouped_preflight_site(name: &str, peer_deployment_ids: &[&str]) -> SiteReplicationAddPreflightInfo {
+    let mut site = preflight_site(name, &format!("https://{name}.example.com"), &format!("{name}-dep"), 0);
+    site.enabled = true;
+    site.peer_deployment_ids = peer_deployment_ids.iter().map(|id| id.to_string()).collect();
+    site
+}
+
+fn local_group_member() -> PeerInfo {
+    PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    }
+}
+
+#[test]
+fn test_validate_add_preflight_topology_admits_growing_the_local_group() {
+    let group = ["local-dep", "member-dep"];
+    let infos = vec![
+        grouped_preflight_site("local", &group),
+        grouped_preflight_site("member", &group),
+        preflight_site("new", "https://new.example.com", "new-dep", 0),
+    ];
+
+    validate_add_preflight_topology(&infos, &local_group_member())
+        .expect("a request listing every current member plus a new site grows the group");
+}
+
+// A grow that reached some sites before it failed is finished by sending the same request again.
+#[test]
+fn test_validate_add_preflight_topology_admits_retrying_a_partial_grow() {
+    let grown = ["local-dep", "member-dep", "new-dep"];
+    let infos = vec![
+        grouped_preflight_site("local", &["local-dep", "member-dep"]),
+        grouped_preflight_site("member", &grown),
+        grouped_preflight_site("new", &grown),
+    ];
+
+    validate_add_preflight_topology(&infos, &local_group_member()).expect("the repeated request should be admitted");
+}
+
+#[test]
+fn test_validate_add_preflight_topology_rejects_grow_omitting_a_current_member() {
+    let group = ["local-dep", "member-dep", "left-out-dep"];
+    let infos = vec![
+        grouped_preflight_site("local", &group),
+        grouped_preflight_site("member", &group),
+        preflight_site("new", "https://new.example.com", "new-dep", 0),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_group_member())
+        .expect_err("a request that overlaps the current group only in part should fail");
+
+    assert!(err.to_string().contains("different site replication peer set"));
+}
+
+#[test]
+fn test_validate_add_preflight_topology_rejects_grow_with_site_of_another_group() {
+    let group = ["local-dep", "member-dep"];
+    let infos = vec![
+        grouped_preflight_site("local", &group),
+        grouped_preflight_site("member", &group),
+        grouped_preflight_site("new", &["new-dep", "elsewhere-dep"]),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_group_member())
+        .expect_err("a new site that replicates with another group should fail");
+
+    assert!(err.to_string().contains("site `https://new.example.com` is already"));
+}
+
+#[test]
+fn test_validate_add_preflight_topology_rejects_grow_when_member_disagrees_on_group() {
+    let infos = vec![
+        grouped_preflight_site("local", &["local-dep", "member-dep"]),
+        grouped_preflight_site("member", &["local-dep", "member-dep", "elsewhere-dep"]),
+        preflight_site("new", "https://new.example.com", "new-dep", 0),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_group_member())
+        .expect_err("a member holding another view of the group should fail");
+
+    assert!(err.to_string().contains("site `https://member.example.com` is already"));
+}
+
+// Only the group this site belongs to can be grown from here: a group the local site is not part
+// of stays closed, even when the request lists all of its members.
+#[test]
+fn test_validate_add_preflight_topology_rejects_joining_a_group_from_outside() {
+    let group = ["member-dep", "other-dep"];
+    let infos = vec![
+        preflight_site("local", "https://local.example.com", "local-dep", 0),
+        grouped_preflight_site("member", &group),
+        grouped_preflight_site("other", &group),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_group_member())
+        .expect_err("a group that does not include the local site should fail");
+
+    assert!(err.to_string().contains("different site replication peer set"));
+}
+
 // add_preflight_bucket_compat reads the build_sr_info wire form:
 // base64-encoded XML for both the versioning and the object-lock config.
 #[test]

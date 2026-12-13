@@ -1447,8 +1447,20 @@ fn validate_add_preflight_topology(infos: &[SiteReplicationAddPreflightInfo], lo
     }
 
     let requested: BTreeSet<String> = infos.iter().map(|info| info.deployment_id.clone()).collect();
+    // A request listing every member of the group this site replicates with, plus new sites, grows
+    // that group. Its members are not being admitted, so they may still report the group as it is
+    // now. Every other site that reports a peer set must report the requested one: a site of
+    // another group stays out, and so does a member whose view of the group differs from this
+    // site's. A group this site is not part of cannot be grown from here.
+    let local_group = infos
+        .iter()
+        .find(|info| info.deployment_id == local_peer.deployment_id && info.enabled)
+        .map(|info| &info.peer_deployment_ids)
+        .filter(|group| group.is_subset(&requested));
     for info in infos.iter().filter(|info| info.enabled) {
-        if !info.peer_deployment_ids.is_empty() && info.peer_deployment_ids != requested {
+        let in_local_group =
+            local_group.is_some_and(|group| *group == info.peer_deployment_ids && group.contains(&info.deployment_id));
+        if !info.peer_deployment_ids.is_empty() && info.peer_deployment_ids != requested && !in_local_group {
             return Err(s3_error!(
                 InvalidRequest,
                 "site `{}` is already configured with a different site replication peer set",
