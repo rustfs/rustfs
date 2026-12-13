@@ -407,6 +407,136 @@ fn the_gateway_stack_completes_every_upload() {
 }
 
 #[test]
+fn gateway_completion_checks_mpu_object_size() {
+    with_stack(super::GATEWAY, |server| async move {
+        let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        let bucket = "completion-size";
+        let key = "object";
+        client.create_bucket().bucket(bucket).send().await.expect("CreateBucket");
+        client
+            .put_object()
+            .bucket(bucket)
+            .key(key)
+            .body(ByteStream::from_static(b"old"))
+            .send()
+            .await
+            .expect("seed destination");
+        let (upload_id, etag) = one_part_upload(&client, bucket, key).await;
+        client
+            .upload_part()
+            .bucket(bucket)
+            .key(key)
+            .upload_id(&upload_id)
+            .part_number(2)
+            .body(ByteStream::from_static(b"ignored"))
+            .send()
+            .await
+            .expect("stage a part outside the completion manifest");
+        let complete = |size| {
+            client
+                .complete_multipart_upload()
+                .bucket(bucket)
+                .key(key)
+                .upload_id(&upload_id)
+                .mpu_object_size(size)
+                .multipart_upload(CompletedMultipartUpload::builder().parts(part(Some(1), &etag)).build())
+                .send()
+        };
+        let read = || async {
+            client
+                .get_object()
+                .bucket(bucket)
+                .key(key)
+                .send()
+                .await
+                .expect("GetObject")
+                .body
+                .collect()
+                .await
+                .expect("body")
+                .into_bytes()
+        };
+
+        for size in [0, 7, 9, 15] {
+            let err = complete(size).await.expect_err("wrong size must not publish the upload");
+            assert_eq!(err.code(), Some("InvalidRequest"));
+            assert_eq!(err.raw_response().map(|r| r.status().as_u16()), Some(400));
+            assert_eq!(read().await.as_ref(), b"old");
+        }
+        complete(8).await.expect("the staged part must still be available");
+        assert_eq!(read().await.as_ref(), b"one part");
+        let err = complete(7).await.expect_err("replay must check the size, too");
+        assert_eq!(err.code(), Some("InvalidRequest"));
+        complete(8).await.expect("matching replay");
+    });
+}
+
+#[test]
+fn gateway_completion_rechecks_checksum_claims_on_replay() {
+    use aws_sdk_s3::types::{ChecksumAlgorithm, ChecksumType};
+    with_stack(super::GATEWAY, |server| async move {
+        let bucket = "completion-checksum-replay";
+        let key = "object";
+        create_bucket_in_the_store(bucket).await;
+        let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        let upload = client
+            .create_multipart_upload()
+            .bucket(bucket)
+            .key(key)
+            .checksum_algorithm(ChecksumAlgorithm::Crc32)
+            .checksum_type(ChecksumType::FullObject)
+            .send()
+            .await
+            .expect("CreateMultipartUpload");
+        let id = upload.upload_id().expect("upload id");
+        let p = client
+            .upload_part()
+            .bucket(bucket)
+            .key(key)
+            .upload_id(id)
+            .part_number(1)
+            .checksum_algorithm(ChecksumAlgorithm::Crc32)
+            .body(ByteStream::from_static(b"part"))
+            .send()
+            .await
+            .expect("UploadPart");
+        let crc = p.checksum_crc32().expect("part CRC32");
+        let complete = |part_crc: &str, object_crc: &str, kind| {
+            let part = CompletedPart::builder()
+                .part_number(1)
+                .e_tag(p.e_tag().expect("part ETag"))
+                .checksum_crc32(part_crc)
+                .build();
+            client
+                .complete_multipart_upload()
+                .bucket(bucket)
+                .key(key)
+                .upload_id(id)
+                .checksum_type(kind)
+                .checksum_crc32(object_crc)
+                .multipart_upload(CompletedMultipartUpload::builder().parts(part).build())
+                .send()
+        };
+        for phase in ["active", "replay"] {
+            for (part_crc, object_crc, kind, code) in [
+                ("AAAAAA==", crc, ChecksumType::FullObject, "InvalidPart"),
+                (crc, "AAAAAA==", ChecksumType::FullObject, "BadDigest"),
+                (crc, crc, ChecksumType::Composite, "InvalidRequest"),
+            ] {
+                let err = complete(part_crc, object_crc, kind)
+                    .await
+                    .expect_err("contradictory checksum claim");
+                assert_eq!(err.code(), Some(code), "{phase}");
+            }
+            let output = complete(crc, crc, ChecksumType::FullObject)
+                .await
+                .expect("matching completion");
+            assert_eq!(output.checksum_crc32(), Some(crc));
+        }
+    });
+}
+
+#[test]
 fn gateway_completion_authorization_is_scoped_to_the_allowed_bucket() {
     super::with_stack(super::GATEWAY, |server| async move {
         const ALLOWED: &str = "e1-complete-allowed";

@@ -1326,6 +1326,10 @@ pub struct ObjectOptions {
     /// This transient flag is never derived from client input or stored on disk.
     #[doc(hidden)]
     pub strict_multipart_part_sizes: bool,
+    /// Expected logical bytes in the selected parts. Only applies to completion and its retries.
+    pub expected_multipart_object_size: Option<i64>,
+    /// Explicit checksum type on a completion, retained for retries after staging is gone.
+    pub expected_multipart_checksum_type: Option<String>,
     /// A genuine target write guard; loss fences alone do not authorize a borrowed write.
     #[doc(hidden)]
     pub write_lock_context: Option<WriteLockContext>,

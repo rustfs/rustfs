@@ -383,6 +383,79 @@ async fn the_listing_shows_every_stored_entity_tag(server: RustFSServer) {
 }
 
 #[test]
+fn gateway_lists_stored_object_checksums() {
+    use aws_sdk_s3::primitives::ByteStream;
+    use aws_sdk_s3::types::{ChecksumAlgorithm, ChecksumType};
+    with_stack(GATEWAY, |server| async move {
+        let bucket = "list-stored-checksums";
+        create_bucket_in_the_store(bucket).await;
+        let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        client
+            .put_object()
+            .bucket(bucket)
+            .key("single")
+            .body(ByteStream::from_static(b"data"))
+            .checksum_algorithm(ChecksumAlgorithm::Sha256)
+            .send()
+            .await
+            .expect("PutObject");
+        let first = client.list_objects().bucket(bucket).send().await.expect("ListObjects");
+        let second = client.list_objects_v2().bucket(bucket).send().await.expect("ListObjectsV2");
+        for page in [first.contents(), second.contents()] {
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].checksum_algorithm(), &[ChecksumAlgorithm::Sha256]);
+            assert_eq!(page[0].checksum_type(), Some(&ChecksumType::FullObject));
+        }
+        let versions = client
+            .list_object_versions()
+            .bucket(bucket)
+            .send()
+            .await
+            .expect("ListObjectVersions");
+        assert_eq!(versions.versions().len(), 1);
+        assert_eq!(versions.versions()[0].checksum_algorithm(), &[ChecksumAlgorithm::Sha256]);
+        assert_eq!(versions.versions()[0].checksum_type(), Some(&ChecksumType::FullObject));
+    });
+}
+
+#[test]
+fn gateway_lists_multipart_checksum_contracts() {
+    use aws_sdk_s3::types::{ChecksumAlgorithm, ChecksumType};
+    with_stack(GATEWAY, |server| async move {
+        let bucket = "list-upload-checksums";
+        create_bucket_in_the_store(bucket).await;
+        let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        for (key, algorithm, kind) in [
+            ("composite", ChecksumAlgorithm::Sha256, ChecksumType::Composite),
+            ("full", ChecksumAlgorithm::Crc32, ChecksumType::FullObject),
+        ] {
+            let upload = client
+                .create_multipart_upload()
+                .bucket(bucket)
+                .key(key)
+                .checksum_algorithm(algorithm.clone())
+                .checksum_type(kind.clone())
+                .send()
+                .await
+                .expect("CreateMultipartUpload");
+            let page = client
+                .list_multipart_uploads()
+                .bucket(bucket)
+                .prefix(key)
+                .send()
+                .await
+                .expect("ListMultipartUploads");
+            assert_eq!(page.delimiter(), None);
+            assert_eq!(page.uploads().len(), 1);
+            let listed = &page.uploads()[0];
+            assert_eq!(listed.upload_id(), upload.upload_id());
+            assert_eq!(listed.checksum_algorithm(), Some(&algorithm));
+            assert_eq!(listed.checksum_type(), Some(&kind));
+        }
+    });
+}
+
+#[test]
 fn the_gateway_stack_lists_every_stored_entity_tag() {
     with_stack(GATEWAY, the_listing_shows_every_stored_entity_tag);
 }
