@@ -4614,6 +4614,17 @@ struct CommittedPutOutcome {
     completion: Result<(ObjectInfo, Option<OldCurrentSize>)>,
 }
 
+pub(super) struct SinglePoolPutHead {
+    previous: Option<OffsetDateTime>,
+    pub(super) version_id: Option<Uuid>,
+}
+
+impl SinglePoolPutHead {
+    pub(super) fn commit_time(&self) -> Result<OffsetDateTime> {
+        SetDisks::next_version_commit_time(self.previous, OffsetDateTime::now_utc())
+    }
+}
+
 impl SetDisks {
     /// Failure cleanup stays awaited, but shares the same execution budget as
     /// successful PUT continuations when isolation is enabled.
@@ -4940,6 +4951,56 @@ impl SetDisks {
             return Err(StorageError::BucketNotFound(bucket.to_string()));
         }
         Ok(())
+    }
+
+    pub(crate) fn next_version_commit_time(previous: Option<OffsetDateTime>, now: OffsetDateTime) -> Result<OffsetDateTime> {
+        let next = match previous {
+            Some(previous) if previous >= now => previous
+                .checked_add(time::Duration::nanoseconds(1))
+                .ok_or_else(|| Error::other("object commit timestamp is exhausted"))?,
+            _ => now,
+        };
+        // xl.meta encodes modification time as signed nanoseconds since the epoch.
+        i64::try_from(next.unix_timestamp_nanos()).map_err(|_| Error::other("object commit timestamp exceeds xl.meta range"))?;
+        Ok(next)
+    }
+
+    pub(super) fn orders_single_pool_versions(bucket: &str, opts: &ObjectOptions, context: &WriteCommitContext) -> bool {
+        (opts.versioned || opts.version_suspended)
+            && opts.mod_time.is_none()
+            && opts.version_id.is_none()
+            && !opts.replication_request
+            && !opts.data_movement
+            && !opts.restore_copyback
+            && !is_meta_bucketname(bucket)
+            && (context.acquires_namespace() || context.has_borrowed_owner())
+    }
+
+    /// Under the namespace write lock, use one uncached head for both the
+    /// condition and the clock floor. A delete marker is absent for If-None-Match
+    /// but still orders the next write.
+    pub(super) async fn single_pool_put_predecessor(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+    ) -> Result<SinglePoolPutHead> {
+        let head = self.versioned_put_head(bucket, object).await;
+        let (previous, version) = match &head {
+            Ok(snapshot) => (snapshot.fi().mod_time, Some(snapshot.fi().version_id.unwrap_or_else(Uuid::nil))),
+            Err(err) if is_err_object_not_found(err) || is_err_version_not_found(err) => (None, None),
+            Err(err) => return Err(err.clone()),
+        };
+        if let Some(conditions) = &opts.http_preconditions {
+            let info = head.map(|h| h.into_object_info(bucket, object, true));
+            if let Some(err) = Self::evaluate_write_precondition(info, conditions, bucket, object, opts) {
+                return Err(err);
+            }
+        }
+        Ok(SinglePoolPutHead {
+            previous,
+            version_id: version,
+        })
     }
 
     /// `put_object` plus the destination key's previous current-version size,
@@ -5910,15 +5971,17 @@ impl SetDisks {
             let commit_ready_precondition_and_timestamp_started = rustfs_io_metrics::put_stage_timer();
 
             let opts = commit_opts.as_ref();
-            let put_predecessors = if let Some(store) = multipool_store {
-                Some(store.multipool_put_predecessors(bucket, object, opts).boxed().await?)
+            let (put_predecessors, local_head) = if let Some(store) = multipool_store {
+                (Some(store.multipool_put_predecessors(bucket, object, opts).boxed().await?), None)
+            } else if Self::orders_single_pool_versions(bucket, opts, &write_context) {
+                (None, Some(self.single_pool_put_predecessor(bucket, object, opts).boxed().await?))
             } else {
                 if opts.http_preconditions.is_some()
                     && let Some(err) = self.check_write_precondition(bucket, object, opts).await
                 {
                     return Err(err);
                 }
-                None
+                (None, None)
             };
 
             if bucket == RUSTFS_META_BUCKET
@@ -5983,10 +6046,10 @@ impl SetDisks {
             // the same object. Internal callers with an explicit timestamp keep
             // their supplied value.
             if opts.mod_time.is_none() {
-                let now = OffsetDateTime::now_utc();
-                let commit_time = Some(match &put_predecessors {
-                    Some(predecessors) => predecessors.commit_time(now)?,
-                    None => now,
+                let commit_time = Some(match (&put_predecessors, &local_head) {
+                    (Some(predecessors), _) => predecessors.commit_time(OffsetDateTime::now_utc())?,
+                    (None, Some(head)) => head.commit_time()?,
+                    (None, None) => OffsetDateTime::now_utc(),
                 });
                 for pfi in &mut parts_metadatas {
                     pfi.mod_time = commit_time;
@@ -6002,9 +6065,10 @@ impl SetDisks {
 
             if let Some(expected) = opts.expected_current_version_id.as_deref() {
                 let expected_version_lookup_started = rustfs_io_metrics::put_stage_timer();
-                let current_version = match &put_predecessors {
-                    Some(predecessors) => predecessors.current().and_then(|info| info.version_id),
-                    None => match self
+                let current_version = match (&put_predecessors, &local_head) {
+                    (Some(predecessors), _) => predecessors.current().and_then(|info| info.version_id),
+                    (None, Some(head)) => head.version_id,
+                    (None, None) => match self
                         .get_object_info(
                             bucket,
                             object,
