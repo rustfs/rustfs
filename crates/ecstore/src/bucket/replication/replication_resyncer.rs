@@ -66,8 +66,8 @@ use super::replication_target_boundary::{
     SsecPassthroughCapability, SsecPassthroughGate, TargetClient, VersionIdentityCapability, delete_retry_target_matches,
     is_replication_target_offline_error, replication_action_for_target_head, replication_complete_multipart_options,
     replication_delete_marker_purge_remove_options, replication_delete_remove_options, replication_destination_fingerprint,
-    replication_force_delete_remove_options, replication_object_is_ssec_encrypted, replication_put_object_header_size,
-    replication_put_object_options_for_target, replication_source_etag_is_comparable,
+    replication_force_delete_remove_options, replication_multipart_checksums, replication_object_is_ssec_encrypted,
+    replication_put_object_header_size, replication_put_object_options_for_target, replication_source_etag_is_comparable,
     replication_target_head_is_newer_null_version, resolve_read_api_version_id, ssec_passthrough_evidence_present,
     ssec_passthrough_gate, version_identity_capability_from_put, version_identity_drifted,
 };
@@ -91,10 +91,10 @@ use rmp_serde;
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
 use rustfs_s3_types::EventName;
 use rustfs_utils::http::{
-    AMZ_OBJECT_LOCK_LEGAL_HOLD, AMZ_OBJECT_LOCK_MODE, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER,
-    SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX, SUFFIX_REPLICATION_RESET_ARN_PREFIX, SUFFIX_REPLICATION_STATUS,
-    SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX, contains_key_str, get_consistent_str, insert_str, replication_target_versions,
-    strip_internal_prefix_preserving_case,
+    AMZ_CHECKSUM_ALGO, AMZ_OBJECT_LOCK_LEGAL_HOLD, AMZ_OBJECT_LOCK_MODE, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE,
+    AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER, SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX,
+    SUFFIX_REPLICATION_RESET_ARN_PREFIX, SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX,
+    contains_key_str, get_consistent_str, insert_str, replication_target_versions, strip_internal_prefix_preserving_case,
 };
 use rustfs_utils::{DEFAULT_SIP_HASH_KEY, get_env_usize, sip_hash};
 use std::borrow::Cow;
@@ -7305,6 +7305,13 @@ fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
 
         let full_stream = full_stream.map(|reader| SharedReplicationReader(Arc::new(StdMutex::new(reader))));
         let mut uploaded_parts: Vec<CompletedPart> = Vec::new();
+        // Parts carry a checksum exactly when CreateMultipartUpload announced
+        // the algorithm: the target then requires one for every part.
+        let part_checksums = put_opts
+            .user_metadata
+            .contains_key(AMZ_CHECKSUM_ALGO)
+            .then(|| replication_multipart_checksums(object_info))
+            .flatten();
 
         let mut header_size = replication_put_object_header_size(&put_opts);
         let mut offset: i64 = 0;
@@ -7351,6 +7358,18 @@ fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
                     part_info.actual_size.to_string(),
                 );
             }
+            let part_checksum = part_checksums
+                .as_ref()
+                .and_then(|checksums| Some((checksums.algorithm, checksums.parts.get(index)?.as_str())));
+            if let Some((algorithm, value)) = part_checksum
+                && let Some(header) = algorithm.key()
+            {
+                part_options.custom_header.insert(
+                    http::HeaderName::from_static(header),
+                    http::HeaderValue::from_str(value)
+                        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?,
+                );
+            }
 
             let object_part = cli
                 .put_object_part(
@@ -7367,12 +7386,18 @@ fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
 
             let etag = object_part.e_tag.unwrap_or_default();
 
-            uploaded_parts.push(
-                CompletedPart::builder()
-                    .part_number(part_plan.part_number)
-                    .e_tag(etag)
-                    .build(),
-            );
+            // S3 wants the checksum of every part listed again when the upload
+            // was created with a checksum algorithm.
+            let completed_part = CompletedPart::builder().part_number(part_plan.part_number).e_tag(etag);
+            let completed_part = match part_checksum {
+                Some((rustfs_rio::ChecksumType::CRC32, value)) => completed_part.checksum_crc32(value),
+                Some((rustfs_rio::ChecksumType::CRC32C, value)) => completed_part.checksum_crc32_c(value),
+                Some((rustfs_rio::ChecksumType::SHA1, value)) => completed_part.checksum_sha1(value),
+                Some((rustfs_rio::ChecksumType::SHA256, value)) => completed_part.checksum_sha256(value),
+                Some((rustfs_rio::ChecksumType::CRC64_NVME, value)) => completed_part.checksum_crc64_nvme(value),
+                _ => completed_part,
+            };
+            uploaded_parts.push(completed_part.build());
         }
 
         if let Some(mut reader) = full_stream {
@@ -12538,6 +12563,129 @@ mod tests {
             const MIB: i64 = 1024 * 1024;
             for etag_present in [true, false] {
                 run_compressed_transport([5 * MIB + MIB / 2, MIB / 2], etag_present, false, None).await;
+            }
+        }
+
+        /// The replica of a checksummed multipart object is rebuilt part by
+        /// part: CreateMultipartUpload announces the algorithm, every
+        /// UploadPart carries the checksum of its part and
+        /// CompleteMultipartUpload lists them. A target that is told none of
+        /// this stores a replica without a checksum.
+        #[tokio::test]
+        async fn multipart_transport_forwards_part_checksums() {
+            let part_bodies = [vec![0x35_u8; 3072], vec![0xa7_u8; 1024]];
+            let body = Bytes::from(part_bodies.concat());
+            let mut record_type = rustfs_rio::ChecksumType::SHA256;
+            record_type
+                .merge(rustfs_rio::ChecksumType::MULTIPART)
+                .merge(rustfs_rio::ChecksumType::INCLUDES_MULTIPART);
+            let mut combined = Vec::new();
+            let mut part_checksums = Vec::new();
+            for part in &part_bodies {
+                let checksum =
+                    rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::SHA256, part).expect("part checksum");
+                combined.extend_from_slice(checksum.raw.as_slice());
+                part_checksums.push(checksum.encoded);
+            }
+            let record = rustfs_rio::Checksum::new_from_data(record_type, &combined).expect("composite checksum");
+            let source = Arc::new(Source {
+                info: ObjectInfo {
+                    size: i64::try_from(body.len()).expect("stored size"),
+                    actual_size: i64::try_from(body.len()).expect("plaintext size"),
+                    etag: Some("0123456789abcdef0123456789abcdef-2".to_string()),
+                    version_id: Some(Uuid::new_v4()),
+                    checksum: Some(record.to_bytes(&combined)),
+                    parts: Arc::new(
+                        part_bodies
+                            .iter()
+                            .enumerate()
+                            .map(|(index, part)| ObjectPartInfo {
+                                number: index + 1,
+                                size: part.len(),
+                                actual_size: i64::try_from(part.len()).expect("part size"),
+                                ..Default::default()
+                            })
+                            .collect(),
+                    ),
+                    ..Default::default()
+                },
+                body: body.clone(),
+                ranges: StdMutex::new(Vec::new()),
+                full_reads: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let (target, journal, server) = start_transport_target().await;
+            let (put_opts, is_multipart) = replication_put_object_options("STANDARD", &source.info).expect("replication options");
+            assert!(is_multipart, "the fixture replicates over multipart");
+            let opts = ObjectOptions {
+                version_id: source.info.version_id.map(|id| id.to_string()),
+                ..Default::default()
+            };
+            let reader = source
+                .get_object_reader("source", "object", None, HeaderMap::new(), &opts)
+                .await
+                .expect("open replication source");
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                replicate_payload_to_target(
+                    ReplicationPayloadContext {
+                        storage: &source,
+                        tgt_client: &target,
+                        bucket: "source",
+                        object: "object",
+                        object_info: &source.info,
+                        obj_opts: &opts,
+                        arn: &target.arn,
+                        transfer_size: i64::try_from(body.len()).expect("plaintext size"),
+                        is_multipart,
+                        put_opts,
+                    },
+                    reader.stream,
+                ),
+            )
+            .await;
+            server.abort();
+            assert!(server.await.expect_err("fixture server is stopped").is_cancelled());
+            result
+                .expect("replication must finish")
+                .expect("a checksummed multipart object must replicate");
+
+            let requests = journal.lock().expect("request journal lock");
+            assert_eq!(requests.len(), 4, "initiate, two parts and complete without retries");
+            let header = |request: &RequestRecord, name: &str| {
+                request
+                    .headers
+                    .get(name)
+                    .map(|value| value.to_str().expect("header text").to_string())
+            };
+            let create = requests
+                .iter()
+                .find(|request| request.method == http::Method::POST && request.query.contains_key("uploads"))
+                .expect("CreateMultipartUpload");
+            assert_eq!(header(create, "x-amz-checksum-algorithm").as_deref(), Some("SHA256"));
+            assert_eq!(header(create, "x-amz-checksum-type").as_deref(), Some("COMPOSITE"));
+            assert_eq!(
+                header(create, "x-amz-checksum-sha256"),
+                None,
+                "the object value is the target's to compute from the parts"
+            );
+            let complete = requests
+                .iter()
+                .find(|request| request.method == http::Method::POST && request.query.contains_key("uploadId"))
+                .expect("CompleteMultipartUpload");
+            let complete_xml = std::str::from_utf8(&complete.body).expect("complete XML");
+            for (index, checksum) in part_checksums.iter().enumerate() {
+                let number = index + 1;
+                let part = requests
+                    .iter()
+                    .find(|request| request.query.get("partNumber") == Some(&number.to_string()))
+                    .expect("uploaded source part");
+                assert_eq!(part.body, part_bodies[index], "part {number} keeps its source boundary");
+                assert_eq!(header(part, "x-amz-checksum-sha256").as_ref(), Some(checksum), "part {number}");
+                assert_eq!(header(part, "x-amz-trailer"), None, "part {number} carries one checksum only");
+                assert!(
+                    complete_xml.contains(&format!("<ChecksumSHA256>{checksum}</ChecksumSHA256>")),
+                    "part {number} checksum missing from {complete_xml}"
+                );
             }
         }
 

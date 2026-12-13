@@ -3205,6 +3205,15 @@ impl TargetClient {
     ) -> BoxFuture<'a, Result<UploadPartOutput, S3ClientError>> {
         Box::pin(async move {
             let headers = opts.custom_header.clone();
+            // A forwarded part checksum is this part's integrity header; as in
+            // `put_object`, the SDK must not add its own beside it. The target
+            // was told the upload's algorithm and refuses a part that arrives
+            // with a different one.
+            let forwards_source_checksum = headers.keys().any(|name| name.as_str().starts_with("x-amz-checksum-"));
+            let mut config = self.timeouts.upload_override(size)?;
+            if forwards_source_checksum {
+                config = config.request_checksum_calculation(aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired);
+            }
 
             match self
                 .client
@@ -3225,7 +3234,7 @@ impl TargetClient {
                     }
                     Result::<_, aws_smithy_types::error::operation::BuildError>::Ok(req)
                 })
-                .config_override(self.timeouts.upload_override(size)?)
+                .config_override(config)
                 .send()
                 .await
             {
@@ -4168,6 +4177,43 @@ mod tests {
         assert!(
             recorded_header(without_forwarded, "x-amz-trailer").is_some(),
             "streaming mode must still apply to uploads without a forwarded checksum: {without_forwarded:?}"
+        );
+    }
+
+    /// The same rule for a multipart part: the target was told the upload's
+    /// algorithm and refuses a part whose checksum is a different one.
+    #[tokio::test]
+    async fn streaming_put_object_part_with_forwarded_checksum_sends_no_sdk_checksum() {
+        let (client, recorded) =
+            header_recording_target_client_with_checksums(Vec::new(), RequestChecksumCalculation::WhenSupported);
+        let mut forwarded = PutObjectPartOptions::default();
+        forwarded.custom_header.insert(
+            "x-amz-checksum-sha256",
+            HeaderValue::from_static("OoJ3yNhRwv3wwtZoGqEIPrPX9xwTnfLl+ka0wStN1g0="),
+        );
+        for opts in [&forwarded, &PutObjectPartOptions::default()] {
+            client
+                .put_object_part("target-bucket", "object", "upload", 1, 4, streaming_test_body(b"data"), opts)
+                .await
+                .expect("recorded put_object_part should succeed");
+        }
+        let recorded = recorded.lock().expect("recorded header lock should not be poisoned");
+        let with_forwarded = &recorded[0];
+        assert_eq!(
+            recorded_header(with_forwarded, "x-amz-checksum-sha256"),
+            Some("OoJ3yNhRwv3wwtZoGqEIPrPX9xwTnfLl+ka0wStN1g0=")
+        );
+        assert_eq!(
+            recorded_header(with_forwarded, "x-amz-trailer"),
+            None,
+            "the SDK must not add a trailer checksum"
+        );
+        assert_eq!(recorded_header(with_forwarded, "x-amz-sdk-checksum-algorithm"), None);
+        // Control: the same client still streams a trailer when nothing is forwarded.
+        let without_forwarded = &recorded[1];
+        assert!(
+            recorded_header(without_forwarded, "x-amz-trailer").is_some(),
+            "streaming mode must still apply to parts without a forwarded checksum: {without_forwarded:?}"
         );
     }
 
