@@ -2120,6 +2120,62 @@ mod tests {
         assert_eq!(filtered.prefix(), "photos/");
     }
 
+    // `mc replicate add bucket/logs/` always sends the prefix inside `<And>`
+    // next to an empty `<Filter><Prefix>` and an empty `<Tag>`: minio-go
+    // serializes every field of its filter. The empty `Filter.Prefix` must
+    // not hide `And.Prefix`, or the rule replicates the whole bucket.
+    #[test]
+    fn and_prefix_scopes_matching_next_to_an_empty_filter_prefix() {
+        let xml = br#"
+            <ReplicationConfiguration>
+              <Role></Role>
+              <Rule>
+                <ID>mc-prefix</ID>
+                <Status>Enabled</Status>
+                <Priority>1</Priority>
+                <DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication>
+                <DeleteReplication><Status>Enabled</Status></DeleteReplication>
+                <Destination><Bucket>arn:minio:replication::target:bucket</Bucket></Destination>
+                <Filter><Prefix></Prefix><And><Prefix>logs/</Prefix></And><Tag></Tag></Filter>
+                <ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication>
+              </Rule>
+            </ReplicationConfiguration>
+        "#;
+        let config = parse_replication(xml).expect("mc-shaped config should parse");
+        assert_eq!(validate_replication_config_structure(&config), Ok(()));
+        assert_eq!(config.rules[0].prefix(), "logs/");
+
+        let object = |name: &str, op_type| ObjectOpts {
+            name: name.to_string(),
+            op_type,
+            ..Default::default()
+        };
+        for op_type in [ReplicationType::Object, ReplicationType::Delete] {
+            assert!(config.replicate(&object("logs/inside.txt", op_type)), "{op_type:?} inside the prefix");
+            assert!(!config.replicate(&object("data/outside.txt", op_type)), "{op_type:?} outside the prefix");
+        }
+        assert_eq!(
+            config.filter_target_arns(&object("logs/inside.txt", ReplicationType::Object)),
+            vec!["arn:minio:replication::target:bucket".to_string()]
+        );
+        assert!(
+            config
+                .filter_target_arns(&object("data/outside.txt", ReplicationType::Object))
+                .is_empty()
+        );
+        assert!(config.has_active_rules("logs/inside.txt", true));
+        assert_eq!(
+            config.filter_force_delete_target_arns("logs/"),
+            vec!["arn:minio:replication::target:bucket".to_string()]
+        );
+        assert!(config.filter_force_delete_target_arns("data/").is_empty());
+
+        // A non-empty `Filter.Prefix` is still the one that applies.
+        let mut direct = config.rules[0].clone();
+        direct.filter.as_mut().expect("filter").prefix = Some("photos/".to_string());
+        assert_eq!(direct.prefix(), "photos/");
+    }
+
     #[test]
     fn force_delete_targets_use_overlapping_rules_and_highest_priority_switch() {
         let target_a = "arn:target:a";
