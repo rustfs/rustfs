@@ -76,7 +76,11 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
 use std::time::{Duration, Instant, SystemTime};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{
+    OffsetDateTime, UtcOffset,
+    format_description::{FormatItem, well_known::Rfc3339},
+    macros::format_description,
+};
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
 use tracing::error;
@@ -1870,6 +1874,11 @@ impl Default for PutObjectOptions {
     }
 }
 
+/// HTTP-date in its preferred IMF-fixdate form, e.g. `Wed, 21 Oct 2037 07:28:00 GMT`.
+/// The zone is literal, so format a UTC clock reading.
+const HTTP_DATE: &[FormatItem<'static>] =
+    format_description!("[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT");
+
 impl PutObjectOptions {
     #[allow(dead_code, reason = "optional If-Match condition for target uploads (backlog#1823)")]
     fn set_match_etag(&mut self, etag: &str) {
@@ -1935,7 +1944,11 @@ impl PutObjectOptions {
         }
 
         if self.expires.unix_timestamp() != 0 {
-            match self.expires.format(&Rfc3339) {
+            // `Expires` is an HTTP-date (RFC 9110 IMF-fixdate), unlike the
+            // RFC 3339 object-lock and replication timestamps below. A RustFS
+            // target rejects any other shape on PutObject, and a MinIO target
+            // stores it but then leaves the header out of its responses.
+            match self.expires.to_offset(UtcOffset::UTC).format(HTTP_DATE) {
                 Ok(expires) => Self::insert_checked(&mut header, "Expires", &expires),
                 Err(err) => warn!("skipping Expires header, format failed: {}", err),
             }
@@ -5555,6 +5568,37 @@ mod tests {
         assert!(
             PutObjectOptions::default().header().get(AMZ_OBJECT_TAGGING_LOWER).is_none(),
             "a tagless source must not send an empty x-amz-tagging header"
+        );
+    }
+
+    #[test]
+    fn put_object_headers_send_expires_as_http_date() {
+        // `Expires` is an HTTP-date on the wire. A RustFS target validates it
+        // on PutObject and answers `InvalidArgument` to an RFC 3339 value, so
+        // the object could never replicate; a MinIO target dropped the header.
+        // Both whole-object PUT and CreateMultipartUpload send this header map.
+        let opts = PutObjectOptions {
+            expires: time::macros::datetime!(2037-10-21 07:28:00 UTC),
+            ..Default::default()
+        };
+        assert_eq!(
+            opts.header().get("Expires").and_then(|value| value.to_str().ok()),
+            Some("Wed, 21 Oct 2037 07:28:00 GMT")
+        );
+
+        // The literal `GMT` zone is only true for a UTC clock reading.
+        let opts = PutObjectOptions {
+            expires: time::macros::datetime!(2037-10-21 15:28:00 +08:00),
+            ..Default::default()
+        };
+        assert_eq!(
+            opts.header().get("Expires").and_then(|value| value.to_str().ok()),
+            Some("Wed, 21 Oct 2037 07:28:00 GMT")
+        );
+
+        assert!(
+            PutObjectOptions::default().header().get("Expires").is_none(),
+            "an object without Expires must not send the header"
         );
     }
 
