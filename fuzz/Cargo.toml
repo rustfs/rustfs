@@ -39,7 +39,7 @@ arbitrary = { version = "1", features = ["derive"] }
 bytes = "1.12.2"
 http = "1.6.0"
 http-body-util = "0.1"
-hyper = { version = "=1.12.0" }
+hyper = { version = "=1.13.1" }
 hyper-util = { version = "0.1.21", features = ["server-auto", "tokio"] }
 jiff = { version = "1.0.2", features = ["serde"] }
 libfuzzer-sys = "0.4"

@@ -91,7 +91,8 @@ impl TestPki {
     }
 
     fn server_config(&self) -> rustls::ServerConfig {
-        rustls::ServerConfig::builder()
+        rustfs_tls_runtime::server_config_builder()
+            .expect("test TLS server provider")
             .with_no_client_auth()
             .with_single_cert(vec![self.server_der.clone()], PrivateKeyDer::Pkcs8(self.server_key.clone_key()))
             .expect("build server TLS")

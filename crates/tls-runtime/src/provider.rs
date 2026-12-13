@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use rustls::crypto::CryptoProvider;
+use rustls::{ClientConfig, ConfigBuilder, ServerConfig, WantsVerifier, crypto::CryptoProvider};
+use std::{io, sync::Arc};
 
 /// The outcome of ensuring the process-wide rustls provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,9 +62,44 @@ pub fn ensure_crypto_provider() -> Result<CryptoProviderStatus, CryptoProviderEr
     Ok(status)
 }
 
+/// Return the process-wide provider chosen by the host or RustFS startup.
+///
+/// # Errors
+/// Returns an error if the installed provider violates the FIPS policy.
+pub fn crypto_provider() -> Result<Arc<CryptoProvider>, CryptoProviderError> {
+    ensure_crypto_provider()?;
+    CryptoProvider::get_default()
+        .cloned()
+        .ok_or(CryptoProviderError { _private: () })
+}
+
+/// Build a TLS client using the process provider and the enabled safe protocol versions.
+///
+/// # Errors
+/// Returns an error for an incompatible provider or unsupported protocol versions.
+pub fn client_config_builder() -> io::Result<ConfigBuilder<ClientConfig, WantsVerifier>> {
+    ClientConfig::builder_with_provider(crypto_provider().map_err(io::Error::other)?)
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)
+}
+
+/// Build a TLS server using the process provider and the enabled safe protocol versions.
+///
+/// # Errors
+/// Returns an error for an incompatible provider or unsupported protocol versions.
+pub fn server_config_builder() -> io::Result<ConfigBuilder<ServerConfig, WantsVerifier>> {
+    ServerConfig::builder_with_provider(crypto_provider().map_err(io::Error::other)?)
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CryptoProviderStatus, default_crypto_provider, ensure_crypto_provider};
+    use super::{
+        CryptoProviderStatus, client_config_builder, crypto_provider, default_crypto_provider, ensure_crypto_provider,
+        server_config_builder,
+    };
+    use std::sync::Arc;
 
     #[test]
     fn provider_policy_isolated() {
@@ -81,8 +117,16 @@ mod tests {
                     let result = ensure_crypto_provider();
                     if cfg!(feature = "fips") {
                         assert!(result.is_err(), "FIPS mode must reject the installed provider");
+                        assert!(client_config_builder().is_err());
+                        assert!(server_config_builder().is_err());
                     } else {
                         assert_eq!(result.expect("reuse existing provider"), CryptoProviderStatus::AlreadyInstalled);
+                        let provider = crypto_provider().expect("existing provider");
+                        assert_eq!(provider.kx_groups.len(), 1);
+                        let client = client_config_builder().expect("client builder");
+                        let server = server_config_builder().expect("server builder");
+                        assert!(Arc::ptr_eq(client.crypto_provider(), &provider));
+                        assert!(Arc::ptr_eq(server.crypto_provider(), &provider));
                     }
                 }
                 _ => panic!("unknown provider scenario"),

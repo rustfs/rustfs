@@ -114,10 +114,15 @@ fn parse_loaded_compression_totals(log_dir: &Path) -> TestResult<Vec<LoadedCompr
         }
         let content = fs::read_to_string(&path)?;
         for line in content.lines() {
-            let Some(pos) = line.find("Loaded compression total info: ") else {
+            const PREFIX: &str = "Loaded compression total info: ";
+            if !line.contains(PREFIX) {
+                continue;
+            }
+            let event = serde_json::from_str::<serde_json::Value>(line).ok();
+            let message = event.as_ref().and_then(|value| value["message"].as_str()).unwrap_or(line);
+            let Some((_, rest)) = message.split_once(PREFIX) else {
                 continue;
             };
-            let rest = &line[pos + "Loaded compression total info: ".len()..];
             let mut original = None;
             let mut compressed = None;
             let mut operations = None;
@@ -157,6 +162,7 @@ async fn multi_node_otlp_graceful_restart_avoids_compression_json_lock_stampede(
             ("RUSTFS_OBS_ENDPOINT", collector.endpoint.as_str()),
             ("RUSTFS_OBS_METRIC_ENDPOINT", metric_ep.as_str()),
             ("RUSTFS_OBS_METER_INTERVAL", "2"),
+            ("RUSTFS_OBS_LOG_STDOUT_ENABLED", "true"),
         ],
     )
     .await?;

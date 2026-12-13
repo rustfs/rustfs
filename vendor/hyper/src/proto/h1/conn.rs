@@ -241,7 +241,7 @@ where
 
         let msg = match self.io.parse::<T>(
             cx,
-            ParseContext {
+            &mut ParseContext {
                 cached_headers: &mut self.state.cached_headers,
                 req_method: &mut self.state.method,
                 h1_parser_config: self.state.h1_parser_config.clone(),
@@ -279,7 +279,6 @@ where
         #[cfg(feature = "server")]
         {
             self.state.h1_header_read_timeout_running = false;
-            self.state.h1_header_read_timeout_fut = None;
         }
 
         // Note: don't deconstruct `msg` into local variables, it appears
@@ -412,8 +411,12 @@ where
                 // Write the 100 Continue if not already responded...
                 if let Writing::Init = self.state.writing {
                     trace!("automatically sending 100 Continue");
-                    let cont = b"HTTP/1.1 100 Continue\r\n\r\n";
-                    self.io.headers_buf().extend_from_slice(cont);
+                    let response = b"HTTP/1.1 100 Continue\r\n\r\n";
+                    if self.io.can_headers_buf() {
+                        self.io.headers_buf().extend_from_slice(response);
+                    } else {
+                        self.io.buffer(EncodedBuf::from_static(response));
+                    }
                 }
 
                 // And now recurse once in the Reading::Body state...
@@ -631,6 +634,12 @@ where
             }
         }
 
+        if self.state.upgrade.is_some()
+            && T::should_cancel_upgrade(&head, self.state.method.as_ref())
+        {
+            self.state.upgrade = None;
+        }
+
         self.enforce_version(&mut head);
 
         let buf = self.io.headers_buf();
@@ -707,7 +716,9 @@ where
                 // to do only speak HTTP/1.0 as well.
                 head.version = Version::HTTP_10;
             }
-            Version::HTTP_11 => {
+            // A 101 hands off the connection to another protocol, so disabled
+            // HTTP keep-alive must not add a close option to the upgrade response
+            Version::HTTP_11 if !T::is_switching_protocols(head) => {
                 if let KA::Disabled = self.state.keep_alive.status() {
                     match head.headers.entry(CONNECTION) {
                         Entry::Occupied(mut entry) => {
@@ -778,24 +789,25 @@ where
         }
     }
 
-    pub(crate) fn write_body_and_end(&mut self, chunk: B) {
+    pub(crate) fn write_body_and_end(&mut self, chunk: B) -> crate::Result<()> {
         debug_assert!(self.can_write_body() && self.can_buffer_body());
         // empty chunks should be discarded at Dispatcher level
         debug_assert!(chunk.remaining() != 0);
 
         let state = match &mut self.state.writing {
-            Writing::Body(encoder) => {
-                let can_keep_alive = encoder.encode_and_end(chunk, self.io.write_buf());
-                if can_keep_alive {
-                    Writing::KeepAlive
-                } else {
-                    Writing::Closed
+            Writing::Body(encoder) => match encoder.encode_and_end(chunk, self.io.write_buf()) {
+                Ok(true) => Writing::KeepAlive,
+                Ok(false) => Writing::Closed,
+                Err(not_eof) => {
+                    self.state.writing = Writing::Closed;
+                    return Err(crate::Error::new_body_write_aborted().with(not_eof));
                 }
-            }
+            },
             _ => unreachable!("write_body invalid state: {:?}", self.state.writing),
         };
 
         self.state.writing = state;
+        Ok(())
     }
 
     pub(crate) fn end_body(&mut self) -> crate::Result<()> {
@@ -1068,8 +1080,8 @@ impl KA {
         *self = KA::Disabled;
     }
 
-    fn status(&self) -> KA {
-        *self
+    fn status(self) -> KA {
+        self
     }
 }
 
@@ -1424,6 +1436,58 @@ mod tests {
                 !conn.can_read_body(),
                 "the complete body must return to head-reading state"
             );
+        });
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn conn_buffers_continue_in_headers_when_queue_is_empty() {
+        let io = tokio_test::io::Builder::new()
+            .read(b"POST / HTTP/1.1\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\na")
+            .write(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+            .build();
+        let mut conn = Conn::<_, Bytes, ServerTransaction>::new(Compat::new(io));
+        conn.set_write_strategy_queue();
+        conn.disable_date_header();
+
+        ready(poll_head(&mut conn)).unwrap().unwrap();
+        tokio_test::task::spawn(()).enter(|cx, _| {
+            let frame = ready(conn.poll_read_body(cx)).unwrap().unwrap();
+            assert_eq!(frame.into_data().unwrap(), "a");
+            assert!(conn.can_write_head());
+            conn.write_head(MessageHead::default(), None);
+            ready(conn.poll_flush(cx)).unwrap();
+        });
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn conn_writes_continue_after_queued_response_body() {
+        let io = tokio_test::io::Builder::new()
+            .read(
+                b"POST / HTTP/1.1\r\nContent-Length: 1\r\n\r\na\
+                    POST / HTTP/1.1\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\nb",
+            )
+            .write(b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nabcHTTP/1.1 100 Continue\r\n\r\n")
+            .build();
+        let mut conn = Conn::<_, Bytes, ServerTransaction>::new(Compat::new(io));
+        conn.set_write_strategy_queue();
+        conn.disable_date_header();
+
+        ready(poll_head(&mut conn)).unwrap().unwrap();
+        conn.write_head(MessageHead::default(), Some(BodyLength::Known(3)));
+        conn.write_body(Bytes::from_static(b"abc"));
+
+        tokio_test::task::spawn(()).enter(|cx, _| {
+            // Finish the first request after buffering its response, before flushing.
+            let frame = ready(conn.poll_read_body(cx)).unwrap().unwrap();
+            assert_eq!(frame.into_data().unwrap(), "a");
+            ready(conn.poll_read_head(cx)).unwrap().unwrap();
+            assert!(!conn.io.can_headers_buf());
+
+            let frame = ready(conn.poll_read_body(cx)).unwrap().unwrap();
+            assert_eq!(frame.into_data().unwrap(), "b");
+            ready(conn.poll_flush(cx)).unwrap();
         });
     }
 

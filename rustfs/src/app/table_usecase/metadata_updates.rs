@@ -1218,16 +1218,21 @@ pub(crate) fn apply_upgrade_format_version_update(metadata: &mut serde_json::Val
     if version < current {
         return Err(s3_error!(InvalidRequest, "format-version cannot be downgraded"));
     }
-    if current == 1
-        && version == 2
-        && let Some(snapshots) = metadata.get_mut("snapshots").and_then(serde_json::Value::as_array_mut)
-    {
-        for snapshot in snapshots {
-            snapshot
-                .as_object_mut()
-                .ok_or_else(|| s3_error!(InvalidRequest, "snapshot must be an object"))?
-                .entry("sequence-number".to_string())
-                .or_insert_with(|| serde_json::Value::from(0));
+    if current == 1 && version == 2 {
+        // Upgrading a v1 table establishes sequence number 0 for its existing
+        // snapshots. Later updates in the same commit, such as add-snapshot,
+        // validate against this watermark, so it must exist before they run.
+        metadata_object_mut(metadata)?
+            .entry("last-sequence-number".to_string())
+            .or_insert_with(|| serde_json::Value::from(0));
+        if let Some(snapshots) = metadata.get_mut("snapshots").and_then(serde_json::Value::as_array_mut) {
+            for snapshot in snapshots {
+                snapshot
+                    .as_object_mut()
+                    .ok_or_else(|| s3_error!(InvalidRequest, "snapshot must be an object"))?
+                    .entry("sequence-number".to_string())
+                    .or_insert_with(|| serde_json::Value::from(0));
+            }
         }
     }
     metadata_object_mut(metadata)?.insert("format-version".to_string(), serde_json::Value::from(version));

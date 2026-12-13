@@ -41,6 +41,7 @@
 //! rustfs /data
 //! ```
 
+use bytes::{Buf, Bytes};
 use http::Response;
 use rustfs_config::{
     DEFAULT_COMPRESS_ENABLE, DEFAULT_COMPRESS_EXTENSIONS, DEFAULT_COMPRESS_MIME_TYPES, DEFAULT_COMPRESS_MIN_SIZE,
@@ -48,7 +49,9 @@ use rustfs_config::{
 };
 use rustfs_utils::string::{has_pattern, has_string_suffix_in_slice};
 use std::str::FromStr;
+use tower_http::BoxError;
 use tower_http::compression::predicate::Predicate;
+use tower_http::compression::{Compression, CompressionBody, CompressionLayer};
 use tracing::debug;
 
 #[rustfmt::skip]
@@ -576,6 +579,151 @@ where
     }
 }
 
+// ── Response Body Size ──
+
+/// [`CompressionLayer`] with a response body no larger than the body it wraps.
+///
+/// tower-http's [`CompressionBody`] holds its largest encoder (Brotli, about 5.7 KiB) inline, so
+/// every response leaving `CompressionLayer` is that large even when it is not compressed, and each
+/// outer layer moves it by value. This layer runs the same `CompressionLayer` and then keeps the
+/// plain body when tower-http did not encode it, or boxes the compression body when it did. Which
+/// responses are compressed, and their status and headers, are unchanged.
+#[derive(Clone)]
+pub(crate) struct ResponseCompressionLayer {
+    inner: CompressionLayer<PathAwareHttpCompressionPredicate>,
+}
+
+impl ResponseCompressionLayer {
+    pub(crate) fn new(config: HttpCompressionConfig) -> Self {
+        Self {
+            inner: CompressionLayer::new().compress_when(PathAwareHttpCompressionPredicate::new(config)),
+        }
+    }
+}
+
+impl<S> Layer<S> for ResponseCompressionLayer {
+    type Service = ResponseCompressionService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ResponseCompressionService {
+            inner: self.inner.layer(inner),
+        }
+    }
+}
+
+/// Service of [`ResponseCompressionLayer`].
+#[derive(Clone)]
+pub(crate) struct ResponseCompressionService<S> {
+    inner: Compression<S, PathAwareHttpCompressionPredicate>,
+}
+
+impl<S, ReqBody, ResBody> Service<Request<ReqBody>> for ResponseCompressionService<S>
+where
+    S: Service<Request<ReqBody>, Response = Response<ResBody>>,
+    ResBody: Body,
+{
+    type Response = Response<ResponseCompressionBody<ResBody>>;
+    type Error = S::Error;
+    type Future =
+        ResponseCompressionFuture<<Compression<S, PathAwareHttpCompressionPredicate> as Service<Request<ReqBody>>>::Future>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
+        ResponseCompressionFuture {
+            inner: self.inner.call(req),
+        }
+    }
+}
+
+pin_project_lite::pin_project! {
+    /// Future of [`ResponseCompressionService`].
+    pub(crate) struct ResponseCompressionFuture<F> {
+        #[pin]
+        inner: F,
+    }
+}
+
+impl<F, B, E> Future for ResponseCompressionFuture<F>
+where
+    F: Future<Output = Result<Response<CompressionBody<B>>, E>>,
+    B: Body,
+{
+    type Output = Result<Response<ResponseCompressionBody<B>>, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let response = std::task::ready!(self.project().inner.poll(cx))?;
+        // tower-http sets `Content-Encoding` on every body it encodes, so a response without it
+        // carries the identity variant. A response the handler already encoded keeps the boxed
+        // compression body, which yields the same frames.
+        let encoded = response.headers().contains_key(http::header::CONTENT_ENCODING);
+        Poll::Ready(Ok(response.map(|body| {
+            if encoded {
+                ResponseCompressionBody::Encoded { inner: Box::pin(body) }
+            } else {
+                ResponseCompressionBody::Identity {
+                    inner: body.into_inner(),
+                }
+            }
+        })))
+    }
+}
+
+pin_project_lite::pin_project! {
+    /// Response body of [`ResponseCompressionService`]: the handler's body, or the boxed
+    /// compression body when the response carries `Content-Encoding`.
+    #[project = ResponseCompressionBodyProj]
+    pub(crate) enum ResponseCompressionBody<B>
+    where
+        B: Body,
+    {
+        Identity {
+            #[pin]
+            inner: B,
+        },
+        Encoded {
+            inner: Pin<Box<CompressionBody<B>>>,
+        },
+    }
+}
+
+impl<B> Body for ResponseCompressionBody<B>
+where
+    B: Body,
+    B::Error: Into<BoxError>,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        match self.project() {
+            // The same frames `CompressionBody` yields for its identity variant.
+            ResponseCompressionBodyProj::Identity { inner } => match std::task::ready!(inner.poll_frame(cx)) {
+                Some(Ok(frame)) => Poll::Ready(Some(Ok(frame.map_data(|mut data| data.copy_to_bytes(data.remaining()))))),
+                Some(Err(err)) => Poll::Ready(Some(Err(err.into()))),
+                None => Poll::Ready(None),
+            },
+            ResponseCompressionBodyProj::Encoded { inner } => inner.as_mut().poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Identity { inner } => inner.is_end_stream(),
+            Self::Encoded { inner } => inner.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        match self {
+            Self::Identity { inner } => inner.size_hint(),
+            Self::Encoded { inner } => inner.size_hint(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,5 +978,89 @@ mod tests {
         assert!(!PathCategory::InternodeRpc.should_evaluate_compression());
         assert!(!PathCategory::Probe.should_evaluate_compression());
         assert!(!PathCategory::StsQueryApi.should_evaluate_compression());
+    }
+
+    const TEXT_BODY_LEN: usize = 4096;
+
+    /// The real layer in front of a handler answering `text/plain`, compressed when the client
+    /// accepts gzip.
+    async fn call_text_service(accept_encoding: Option<&str>) -> Response<ResponseCompressionBody<http_body_util::Full<Bytes>>> {
+        let handler = tower::service_fn(|_request: Request<()>| async {
+            Ok::<_, std::convert::Infallible>(
+                Response::builder()
+                    .header(http::header::CONTENT_TYPE, "text/plain")
+                    .header(http::header::CONTENT_LENGTH, TEXT_BODY_LEN.to_string())
+                    .body(http_body_util::Full::new(Bytes::from(vec![b'a'; TEXT_BODY_LEN])))
+                    .expect("response"),
+            )
+        });
+        let mut service = tower::ServiceBuilder::new()
+            .layer(ResponseCompressionLayer::new(HttpCompressionConfig {
+                enabled: true,
+                extensions: Vec::new(),
+                mime_patterns: vec!["text/*".to_owned()],
+                min_size: 0,
+            }))
+            .layer(PathCategoryInjectionLayer)
+            .service(handler);
+        let mut request = Request::builder().uri("/bucket/object.txt");
+        if let Some(value) = accept_encoding {
+            request = request.header(http::header::ACCEPT_ENCODING, value);
+        }
+        service.call(request.body(()).expect("request")).await.expect("infallible")
+    }
+
+    #[tokio::test]
+    async fn response_compression_layer_sends_the_encoded_body_for_a_compressed_response() {
+        use http_body_util::BodyExt as _;
+        use std::io::Read as _;
+
+        let response = call_text_service(Some("gzip")).await;
+        assert_eq!(
+            response
+                .headers()
+                .get(http::header::CONTENT_ENCODING)
+                .map(|value| value.as_bytes()),
+            Some(&b"gzip"[..])
+        );
+        assert!(response.headers().get(http::header::CONTENT_LENGTH).is_none());
+        let encoded = response.into_body().collect().await.expect("body").to_bytes();
+        assert!(encoded.len() < TEXT_BODY_LEN, "the body was not encoded: {} bytes", encoded.len());
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(&encoded[..])
+            .read_to_end(&mut decoded)
+            .expect("gzip body");
+        assert_eq!(decoded, vec![b'a'; TEXT_BODY_LEN]);
+    }
+
+    #[tokio::test]
+    async fn response_compression_layer_passes_an_uncompressed_response_through_unchanged() {
+        use http_body_util::BodyExt as _;
+
+        let response = call_text_service(None).await;
+        assert!(response.headers().get(http::header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            response
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .map(|value| value.as_bytes()),
+            Some(TEXT_BODY_LEN.to_string().as_bytes())
+        );
+        let body = response.into_body();
+        assert_eq!(body.size_hint().exact(), Some(TEXT_BODY_LEN as u64));
+        assert!(matches!(body, ResponseCompressionBody::Identity { .. }));
+        let bytes = body.collect().await.expect("body").to_bytes();
+        assert_eq!(bytes, Bytes::from(vec![b'a'; TEXT_BODY_LEN]));
+    }
+
+    #[test]
+    fn response_compression_body_adds_at_most_a_pointer_to_the_body_it_wraps() {
+        type Inner = http_body_util::Full<Bytes>;
+        let wrapped = std::mem::size_of::<ResponseCompressionBody<Inner>>();
+        let inner = std::mem::size_of::<Inner>();
+        assert!(
+            wrapped <= inner + std::mem::size_of::<usize>(),
+            "ResponseCompressionBody is {wrapped} bytes around a {inner}-byte body"
+        );
     }
 }

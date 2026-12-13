@@ -587,12 +587,6 @@ where
     }
 }
 
-pub(crate) fn ensure_rustls_crypto_provider() {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    }
-}
-
 /// Env opt-in that re-enables loopback replication targets. Loopback (`127.0.0.1`,
 /// `::1`, `localhost`) is a classic SSRF vector and stays rejected by default, but
 /// single-host multi-instance dev setups and the e2e harness legitimately replicate
@@ -743,9 +737,8 @@ pub fn build_remote_endpoint_dns_resolver(url: &Url) -> Result<OutboundDnsResolv
 
 #[cfg(test)]
 pub(crate) fn build_insecure_aws_s3_http_client() -> SharedHttpClient {
-    ensure_rustls_crypto_provider();
-
-    let tls_config = rustls::ClientConfig::builder()
+    let tls_config = rustfs_tls_runtime::client_config_builder()
+        .expect("test TLS provider")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertVerifier))
         .with_no_client_auth();
@@ -764,10 +757,11 @@ pub(crate) fn build_insecure_aws_s3_http_client() -> SharedHttpClient {
     http_client_fn(move |_settings, _components| connector.clone())
 }
 
-fn build_insecure_aws_s3_http_client_with_resolver(dns_resolver: OutboundDnsResolver) -> SharedHttpClient {
-    ensure_rustls_crypto_provider();
-
-    let tls_config = rustls::ClientConfig::builder()
+fn build_insecure_aws_s3_http_client_with_resolver(
+    dns_resolver: OutboundDnsResolver,
+) -> Result<SharedHttpClient, RemoteS3ClientError> {
+    let tls_config = rustfs_tls_runtime::client_config_builder()
+        .map_err(|error| RemoteS3ClientError::InvalidEndpoint(format!("cannot configure TLS client: {error}")))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertVerifier))
         .with_no_client_auth();
@@ -785,7 +779,7 @@ fn build_insecure_aws_s3_http_client_with_resolver(dns_resolver: OutboundDnsReso
     let client = client_builder.build(https);
     let connector = SharedHttpConnector::new(TargetHyperHttpConnector { client });
 
-    http_client_fn(move |_settings, _components| connector.clone())
+    Ok(http_client_fn(move |_settings, _components| connector.clone()))
 }
 
 fn validate_ca_pem_bundle(ca_cert_pem: &[u8]) -> Result<(), String> {
@@ -961,7 +955,7 @@ async fn build_aws_s3_http_client_for_spec_with_resolver(
     }
 
     if spec.skip_tls_verify {
-        return Ok(build_insecure_aws_s3_http_client_with_resolver(dns_resolver));
+        return build_insecure_aws_s3_http_client_with_resolver(dns_resolver);
     }
 
     if let Some(ca_cert_pem) = spec.custom_ca_pem() {

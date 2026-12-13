@@ -773,22 +773,22 @@ impl PartialWrites {
         &self,
         mut digest_for: impl FnMut(&MrfIntent) -> Option<[u8; 32]>,
     ) -> Vec<ResponsibilityCheckpoint> {
-        self.entries
-            .values()
-            .filter_map(|entry| {
-                Some(ResponsibilityCheckpoint {
-                    intent_digest: digest_for(&entry.intent)?,
-                    responsibility_id: entry.responsibility_id,
-                    source_bucket_incarnation_id: entry.source_bucket_incarnation_id,
-                    last_operator_acceptance: entry.last_operator_acceptance.clone(),
-                    state: match entry.state {
-                        ResponsibilityState::BlockedDeleteGenerationConflict { .. }
-                        | ResponsibilityState::BlockedDeleteLegacyAmbiguous { .. } => ResponsibilityState::Active {},
-                        _ => entry.state.clone(),
-                    },
-                })
+        let entries = self.entries.values().filter_map(|entry| {
+            Some(ResponsibilityCheckpoint {
+                intent_digest: digest_for(&entry.intent)?,
+                responsibility_id: entry.responsibility_id,
+                source_bucket_incarnation_id: entry.source_bucket_incarnation_id,
+                last_operator_acceptance: entry.last_operator_acceptance.clone(),
+                state: match entry.state {
+                    ResponsibilityState::BlockedDeleteGenerationConflict { .. }
+                    | ResponsibilityState::BlockedDeleteLegacyAmbiguous { .. } => ResponsibilityState::Active {},
+                    _ => entry.state.clone(),
+                },
             })
-            .collect()
+        });
+        let mut records = Vec::with_capacity(self.entries.len());
+        records.extend(entries);
+        records
     }
 
     pub(super) fn restore_state(&mut self, intent: &MrfIntent, record: &ResponsibilityCheckpoint) -> bool {

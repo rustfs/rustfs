@@ -29,7 +29,7 @@ workspace = true
 
 [features]
 default = ["gcs"]
-fips = ["rustls/fips", "rustfs-signer/fips", "rustfs-utils/fips"]
+fips = ["rustls/fips", "rustfs-signer/fips", "rustfs-tls-runtime/fips", "rustfs-utils/fips"]
 gcs = ["dep:google-cloud-auth", "dep:faster-hex"]
 # Test seams for dependents (such as `rustfs` integration/unit tests). Never enable in a release build.
 test-util = []
@@ -40,6 +40,8 @@ test-util = []
 # through `OdmStorageHost` and `BackfillStorage`.
 rustfs-signer = { workspace = true }
 rustfs-storage-api = { workspace = true }
+rustfs-tls-runtime = { workspace = true }
+
 rustfs-utils = { workspace = true, features = ["egress", "http"] }
 
 async-trait = { workspace = true }

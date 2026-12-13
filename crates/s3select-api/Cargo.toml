@@ -59,7 +59,8 @@ async-trait.workspace = true
 arc-swap.workspace = true
 bytes = { workspace = true, features = ["serde"] }
 base64-simd.workspace = true
-flatbuffers.workspace = true
+# Arrow IPC 59 passes its FlatBuffers verifier types across the crate boundary.
+flatbuffers = "=25.12.19"
 chrono = { workspace = true, features = ["serde"] }
 jiff = { workspace = true, features = ["serde"] }
 crc-fast.workspace = true
