@@ -15,7 +15,7 @@
 use super::replication_bandwidth_boundary;
 use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt as _, legacy_role_target_arn};
 use super::replication_config_store::ReplicationConfigStore;
-use super::replication_delete_retry::{DeleteRetryFence, DeleteRetryTarget};
+use super::replication_delete_retry::DeleteRetryFence;
 use super::replication_error_boundary::{Error, Result, is_err_object_not_found, is_err_version_not_found};
 use super::replication_event_sink::{EventArgs, send_event, send_local_event};
 #[cfg(test)]
@@ -46,9 +46,9 @@ use super::replication_resync_boundary::ResyncStatusType;
 #[cfg(test)]
 use super::replication_resync_boundary::should_count_head_proxy_failure;
 use super::replication_resync_boundary::{
-    BucketReplicationResyncStatus, ResyncOpts, TargetReplicationResyncStatus, decode_resync_file, encode_resync_file,
-    is_version_id_mismatch, resync_state_accepts_update, resync_status_duration, sanitize_resync_error_detail,
-    should_auto_resume_resync,
+    BucketReplicationResyncStatus, DeleteRetryTarget, ResyncOpts, TargetReplicationResyncStatus, decode_resync_file,
+    encode_resync_file, is_version_id_mismatch, resync_state_accepts_update, resync_status_duration,
+    sanitize_resync_error_detail, should_auto_resume_resync,
 };
 #[cfg(test)]
 use super::replication_resync_boundary::{RESYNC_META_FORMAT, RESYNC_META_VERSION, WIRE_ZERO_TIME_UNIX};
