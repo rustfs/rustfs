@@ -142,8 +142,7 @@ impl Served for dto::SelectObjectContent {
         let mut answered = DefaultObjectUsecase::with_context(context)
             .execute_select_object_content(envelope, input)
             .await?;
-        // RUSTFS_COMPAT_TODO(select-event-type): Remove when the pinned Gateway includes
-        // rustfs/gateway#1761. Its typed encoder will own this header and reject duplicates.
+        // RUSTFS_COMPAT_TODO(select-event-type): Label typed streams. Remove after upgrading to rustfs/gateway#1761.
         if answered.output.payload.is_some() {
             answered.headers.insert(
                 http::header::CONTENT_TYPE,

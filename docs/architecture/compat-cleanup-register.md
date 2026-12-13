@@ -11,6 +11,8 @@
 
 ## Open Items
 
+- `select-event-type` The release branch pins Gateway e6379732, which omits Content-Type on typed Select streams. Remove the adapter header when the pin includes [rustfs/gateway#1761](https://github.com/rustfs/gateway/pull/1761). The new encoder sets it and rejects a second writer. Keep the embedded Select wire test.
+
 - `http-opaque-response-headers` HTTP response encoding. Preserve UTF-8 lifecycle rule IDs in x-amz-expiration and UTF-8 Content-Type parameters while the gateway string encoder accepts only ASCII. Remove the RustFS projection after the gateway emits the original opaque bytes in these response headers.
 
 - `metrics-024-recorder` dependency constraint bridge. The workspace still resolves metrics 0.24 for Metrique and its metrics utility. The local crate re-exports metrics 0.25 so all producers share the same recorder. Remove the crate and workspace Cargo patch after every resolved consumer accepts metrics 0.25 directly.
