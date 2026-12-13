@@ -4942,6 +4942,42 @@ impl SetDisks {
         Ok(())
     }
 
+    pub(crate) fn next_version_commit_time(previous: Option<OffsetDateTime>, now: OffsetDateTime) -> Result<OffsetDateTime> {
+        let next = match previous {
+            Some(previous) if previous >= now => previous
+                .checked_add(time::Duration::nanoseconds(1))
+                .ok_or_else(|| Error::other("object commit timestamp is exhausted"))?,
+            _ => now,
+        };
+        // xl.meta encodes modification time as signed nanoseconds since the epoch.
+        i64::try_from(next.unix_timestamp_nanos()).map_err(|_| Error::other("object commit timestamp exceeds xl.meta range"))?;
+        Ok(next)
+    }
+
+    /// Under the namespace write lock, use one uncached head for both the
+    /// condition and the clock floor. A delete marker is absent for If-None-Match
+    /// but still orders the next write.
+    async fn single_pool_put_commit(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+    ) -> Result<(OffsetDateTime, Option<Uuid>)> {
+        let head = self.versioned_put_head(bucket, object).await;
+        let (previous, version) = match &head {
+            Ok(snapshot) => (snapshot.fi().mod_time, Some(snapshot.fi().version_id.unwrap_or_else(Uuid::nil))),
+            Err(err) if is_err_object_not_found(err) || is_err_version_not_found(err) => (None, None),
+            Err(err) => return Err(err.clone()),
+        };
+        if let Some(conditions) = &opts.http_preconditions {
+            let info = head.map(|h| h.into_object_info(bucket, object, true));
+            if let Some(err) = Self::evaluate_write_precondition(info, conditions, bucket, object, opts) {
+                return Err(err);
+            }
+        }
+        Ok((Self::next_version_commit_time(previous, OffsetDateTime::now_utc())?, version))
+    }
+
     /// `put_object` plus the destination key's previous current-version size,
     /// quorum-reduced from the dst `xl.meta` copies `rename_data` reads while
     /// committing (rustfs/backlog#1009). `None` means unknown (mixed-version
@@ -5910,15 +5946,24 @@ impl SetDisks {
             let commit_ready_precondition_and_timestamp_started = rustfs_io_metrics::put_stage_timer();
 
             let opts = commit_opts.as_ref();
-            let put_predecessors = if let Some(store) = multipool_store {
-                Some(store.multipool_put_predecessors(bucket, object, opts).boxed().await?)
+            let (put_predecessors, local_commit) = if let Some(store) = multipool_store {
+                (Some(store.multipool_put_predecessors(bucket, object, opts).boxed().await?), None)
+            } else if (opts.versioned || opts.version_suspended)
+                && opts.mod_time.is_none()
+                && opts.version_id.is_none()
+                && !opts.replication_request
+                && !opts.data_movement
+                && !is_meta_bucketname(bucket)
+                && (write_context.acquires_namespace() || write_context.has_borrowed_owner())
+            {
+                (None, Some(self.single_pool_put_commit(bucket, object, opts).boxed().await?))
             } else {
                 if opts.http_preconditions.is_some()
                     && let Some(err) = self.check_write_precondition(bucket, object, opts).await
                 {
                     return Err(err);
                 }
-                None
+                (None, None)
             };
 
             if bucket == RUSTFS_META_BUCKET
@@ -5983,10 +6028,9 @@ impl SetDisks {
             // the same object. Internal callers with an explicit timestamp keep
             // their supplied value.
             if opts.mod_time.is_none() {
-                let now = OffsetDateTime::now_utc();
                 let commit_time = Some(match &put_predecessors {
-                    Some(predecessors) => predecessors.commit_time(now)?,
-                    None => now,
+                    Some(predecessors) => predecessors.commit_time(OffsetDateTime::now_utc())?,
+                    None => local_commit.map_or_else(OffsetDateTime::now_utc, |(time, _)| time),
                 });
                 for pfi in &mut parts_metadatas {
                     pfi.mod_time = commit_time;
@@ -6002,9 +6046,10 @@ impl SetDisks {
 
             if let Some(expected) = opts.expected_current_version_id.as_deref() {
                 let expected_version_lookup_started = rustfs_io_metrics::put_stage_timer();
-                let current_version = match &put_predecessors {
-                    Some(predecessors) => predecessors.current().and_then(|info| info.version_id),
-                    None => match self
+                let current_version = match (&put_predecessors, local_commit) {
+                    (Some(predecessors), _) => predecessors.current().and_then(|info| info.version_id),
+                    (None, Some((_, version))) => version,
+                    (None, None) => match self
                         .get_object_info(
                             bucket,
                             object,

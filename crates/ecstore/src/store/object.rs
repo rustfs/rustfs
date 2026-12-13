@@ -114,15 +114,7 @@ impl PutPredecessors {
     }
 
     pub(crate) fn commit_time(&self, now: OffsetDateTime) -> Result<OffsetDateTime> {
-        let next = match self.current().and_then(|info| info.mod_time) {
-            Some(previous) if previous >= now => previous
-                .checked_add(time::Duration::nanoseconds(1))
-                .ok_or_else(|| Error::other("object commit timestamp is exhausted"))?,
-            _ => now,
-        };
-        // xl.meta encodes modification time as signed nanoseconds since the epoch.
-        i64::try_from(next.unix_timestamp_nanos()).map_err(|_| Error::other("object commit timestamp exceeds xl.meta range"))?;
-        Ok(next)
+        SetDisks::next_version_commit_time(self.current().and_then(|info| info.mod_time), now)
     }
 
     pub(crate) fn usage_receipt(&self) -> Result<crate::data_usage::PutUsageReceipt> {
@@ -11968,6 +11960,150 @@ mod tests {
                 .etag,
             latest.etag
         );
+    }
+
+    #[tokio::test]
+    async fn single_pool_put_after_a_future_delete_marker_is_the_current_version() {
+        use crate::storage_api_contracts::object::HTTPPreconditions;
+        use tokio::io::AsyncReadExt;
+
+        let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+        let (_dirs, set) = make_local_set_disks_with_ctx(8, 4, Arc::clone(&ctx)).await;
+        let store = Arc::new(new_prepared_reader_test_store_with_ctx(&[set], ctx).await);
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+        let bucket = "single-pool-version-order";
+        let key = "doc.bin";
+        store
+            .handle_make_bucket(
+                bucket,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create a versioned bucket");
+        let versioned = ObjectOptions {
+            versioned: true,
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        let initial = store
+            .put_object(bucket, key, &mut PutObjReader::from_vec(vec![1; 32768]), &versioned)
+            .await
+            .expect("write the first version");
+        let future = OffsetDateTime::now_utc() + time::Duration::days(1);
+        let marker = store
+            .delete_object(
+                bucket,
+                key,
+                ObjectOptions {
+                    mod_time: Some(future),
+                    ..versioned.clone()
+                },
+            )
+            .await
+            .expect("simulate a delete from a coordinator whose clock is ahead");
+        assert!(marker.delete_marker);
+        assert_eq!(marker.mod_time, Some(future));
+        let guarded = ObjectOptions {
+            http_preconditions: Some(HTTPPreconditions {
+                if_none_match: Some("*".into()),
+                ..Default::default()
+            }),
+            ..versioned.clone()
+        };
+        let mut previous = future;
+        for byte in [2, 3] {
+            let created = store
+                .put_object(bucket, key, &mut PutObjReader::from_vec(vec![byte; 16384]), &versioned)
+                .await
+                .expect("commit a normal versioned PUT");
+            let latest = store
+                .get_object_info(bucket, key, &ObjectOptions::default())
+                .await
+                .expect("the new version must be visible without a version ID");
+            assert!(!latest.delete_marker, "a prior delete marker must not hide an acknowledged PUT");
+            assert_eq!(latest.version_id, created.version_id);
+            assert_eq!(latest.etag, created.etag);
+            let mut reader = store
+                .get_object_reader(bucket, key, None, HeaderMap::new(), &ObjectOptions::default())
+                .await
+                .expect("open the latest version");
+            let mut bytes = Vec::new();
+            reader.stream.read_to_end(&mut bytes).await.expect("read its body");
+            assert_eq!(bytes, vec![byte; 16384]);
+            drop(reader);
+            assert!(created.mod_time.expect("generated commit time") > previous);
+            previous = latest.mod_time.expect("latest version timestamp");
+        }
+        let err = store
+            .put_object(bucket, key, &mut PutObjReader::from_vec(vec![4]), &guarded)
+            .await
+            .expect_err("the current live version must reject If-None-Match:*");
+        assert_eq!(err, StorageError::PreconditionFailed);
+
+        let conditional_key = "conditional.bin";
+        let marker = store
+            .delete_object(
+                bucket,
+                conditional_key,
+                ObjectOptions {
+                    mod_time: Some(future),
+                    ..versioned.clone()
+                },
+            )
+            .await
+            .expect("seed a marker for the conditional PUT");
+        assert!(marker.delete_marker);
+        let conditional = store
+            .put_object(bucket, conditional_key, &mut PutObjReader::from_vec(vec![4]), &guarded)
+            .await
+            .expect("a delete marker permits If-None-Match:*");
+        assert!(conditional.mod_time > marker.mod_time);
+        assert_eq!(
+            store
+                .get_object_info(bucket, conditional_key, &versioned)
+                .await
+                .expect("read the conditional create")
+                .version_id,
+            conditional.version_id
+        );
+
+        let backdated = future - time::Duration::hours(1);
+        let imported = store
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(vec![5]),
+                &ObjectOptions {
+                    mod_time: Some(backdated),
+                    ..versioned.clone()
+                },
+            )
+            .await
+            .expect("import a version with an explicit timestamp");
+        assert_eq!(imported.mod_time, Some(backdated));
+        assert_eq!(
+            store
+                .get_object_info(bucket, key, &versioned)
+                .await
+                .expect("current head")
+                .mod_time,
+            Some(previous)
+        );
+        let historical = store
+            .get_object_info(
+                bucket,
+                key,
+                &ObjectOptions {
+                    version_id: Some(initial.version_id.expect("original version ID").to_string()),
+                    ..versioned
+                },
+            )
+            .await
+            .expect("the original version must remain addressable");
+        assert_eq!(historical.etag, initial.etag);
     }
 
     #[tokio::test]
