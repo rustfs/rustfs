@@ -1767,6 +1767,7 @@ where
         let mut snapshot_state = current_metadata.clone();
         for update in updates {
             match update.get("action").and_then(serde_json::Value::as_str) {
+                Some("upgrade-format-version") => apply_upgrade_format_version_update(&mut snapshot_state, update)?,
                 Some("add-snapshot") => {
                     let snapshot = update
                         .get("snapshot")

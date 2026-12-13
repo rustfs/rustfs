@@ -3426,6 +3426,47 @@ fn format_upgrade_and_add_snapshot_in_one_commit_advance_the_sequence_watermark(
 }
 
 #[tokio::test]
+async fn format_upgrade_and_append_share_the_new_sequence_counter() {
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let mut entry = table_entry_for_credentials();
+    entry.format_version = 1;
+    let mut v1 = test_table_metadata_json(&entry.table_uuid, &entry.warehouse_location);
+    v1["format-version"] = serde_json::json!(1);
+    v1.as_object_mut().expect("table metadata").remove("last-sequence-number");
+
+    let manifest = format!("{}/metadata/snap-11.avro", entry.warehouse_location);
+    let data = format!("{}/data/part-1.parquet", entry.warehouse_location);
+    seed_test_snapshot_manifest(&backend, "warehouse", &manifest, 11, 1, &[(&data, 0, 1, 11, 1)]).await;
+    let mut updates = [
+        serde_json::json!({"action": "upgrade-format-version", "format-version": 2}),
+        serde_json::json!({
+            "action": "add-snapshot",
+            "snapshot": {
+                "snapshot-id": 11,
+                "sequence-number": 1,
+                "timestamp-ms": 2234,
+                "manifest-list": manifest,
+                "summary": {"operation": "append"}
+            }
+        }),
+        serde_json::json!({"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 11, "type": "branch"}),
+    ];
+    let updated = apply_table_commit_updates_at(v1.clone(), &updates, "metadata/00001.metadata.json", 3000)
+        .expect("a v1 table can upgrade and append in a single commit");
+    assert_eq!(updated["format-version"], 2);
+    assert_eq!(updated["last-sequence-number"], 1);
+    assert_eq!(updated["current-snapshot-id"], 11);
+    validate_table_snapshot_commit_conflicts(&backend, "warehouse", &entry, &v1, &updates)
+        .await
+        .expect("file conflict validation must see the same upgrade");
+
+    updates[1]["snapshot"]["sequence-number"] = serde_json::json!(0);
+    let error = apply_table_commit_updates_at(v1, &updates, "metadata/00001.metadata.json", 3000)
+        .expect_err("a new snapshot must advance the sequence after an upgrade");
+    assert_eq!(error.message(), Some("snapshot sequence number must advance"));
+}
+
+#[tokio::test]
 async fn create_table_response_writes_initial_metadata_for_standard_request() {
     let store = TestTableCatalogStore::default();
     let metadata_backend = TestTableCatalogObjectBackend::content_addressed();
