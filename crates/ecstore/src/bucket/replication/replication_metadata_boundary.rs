@@ -14,7 +14,11 @@
 
 use std::sync::Arc;
 
-use crate::bucket::{metadata::BucketMetadata, metadata_sys};
+pub(crate) use crate::bucket::metadata::{BucketMetadata, load_bucket_metadata_parse_with_presence};
+use crate::bucket::metadata_sys;
+pub(crate) use crate::bucket::metadata_sys::{
+    capture_commit_metadata_snapshot_for_options_in, get_cached_bucket_incarnation_id_in,
+};
 use crate::disk::{BUCKET_META_PREFIX, RUSTFS_META_BUCKET};
 use crate::runtime::instance::InstanceContext;
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;

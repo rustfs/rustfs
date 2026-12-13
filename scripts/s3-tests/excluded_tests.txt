@@ -322,3 +322,10 @@ test_list_objects_restore_status
 # BucketAlreadyExists for a second account. The deployment-level behavior is covered by
 # crates/e2e_test/src/create_bucket_region_test.rs.
 test_bucket_create_exists_nonowner
+
+# Assert behaviour live S3 does not have
+# test_multipart_resend_first_finishes_last completes one upload with two entries for
+# PartNumber 1. Live S3 (us-east-1, 2026-12-09) rejects duplicate part numbers with 400
+# InvalidPartOrder, and RustFS now matches it (rustfs/rustfs#10187), so the test's
+# success expectation cannot hold on an AWS-compatible server.
+test_multipart_resend_first_finishes_last

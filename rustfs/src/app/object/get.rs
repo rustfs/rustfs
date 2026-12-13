@@ -12827,9 +12827,16 @@ mod tests {
         assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
     }
 
-    #[tokio::test]
+    #[test]
     #[serial_test::serial]
-    async fn get_object_denies_unauthorized_sse_kms_before_dek_unwrap() {
+    fn get_object_denies_unauthorized_sse_kms_before_dek_unwrap() {
+        crate::app::gating_test_env::run_large_stack_test(
+            "get-object-kms-authorization",
+            verify_get_object_kms_authorization_before_dek_unwrap,
+        );
+    }
+
+    async fn verify_get_object_kms_authorization_before_dek_unwrap() {
         use crate::app::storage_api::test::ReqInfo;
         use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
         use crate::app::storage_api::test::sse::{

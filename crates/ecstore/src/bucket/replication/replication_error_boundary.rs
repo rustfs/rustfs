@@ -12,4 +12,4 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(crate) use crate::error::{Error, Result, is_err_object_not_found, is_err_version_not_found};
+pub(crate) use crate::error::{Error, Result, is_err_object_not_found, is_err_strict_volume_not_found, is_err_version_not_found};

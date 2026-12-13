@@ -7668,9 +7668,13 @@ mod tests {
         shutdown.cancel();
     }
 
-    #[tokio::test]
+    #[test]
     #[serial_test::serial(storage_class_env)]
-    async fn existing_multipart_uploads_remain_readable_and_fenced_during_rebalance() {
+    fn existing_multipart_uploads_remain_readable_and_fenced_during_rebalance() {
+        run_large_stack_async_test("multipart-rebalance-existing", multipart_rebalance_case);
+    }
+
+    async fn multipart_rebalance_case() {
         use crate::storage_api_contracts::multipart::{CompletePart, MultipartAbortAuthorization, MultipartOwner, PartInfo};
 
         struct RejectAbort;
