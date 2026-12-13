@@ -67,9 +67,7 @@ impl ConfigSys {
         let sc_kvs = cfg
             .get_value(STORAGE_CLASS_SUB_SYS, rustfs_config::DEFAULT_DELIMITER)
             .unwrap_or_default();
-        let set_drive_counts = crate::storage_api_contracts::admin::StorageAdminApi::set_drive_counts(api.as_ref());
-        let resolved_sc = storageclass::lookup_config_for_pools(&sc_kvs, &set_drive_counts)?;
-        api.enforce_and_persist_erasure_policy_lock(&resolved_sc).await?;
+        api.init_startup_erasure_policy(&sc_kvs).await?;
 
         lookup_configs(&mut cfg, api).await?;
 

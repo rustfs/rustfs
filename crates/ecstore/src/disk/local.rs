@@ -4372,6 +4372,23 @@ pub struct FormatInfo {
     pub(crate) slot_cohort: Option<CachedSlotCohort>,
 }
 
+/// Inspect a local disk without creating its system directory or replaying a bootstrap intent.
+pub(crate) fn existing_local_format(path: &Path) -> std::io::Result<Option<FormatV3>> {
+    let root = os::PublicationRoot::new(path)?;
+    let base = root.path();
+    let parent = base.join(RUSTFS_META_BUCKET);
+    let pinned = os::pin_multipart_source_directory(&parent, base, &root)?;
+    let Some(format) = read_format_control_record(&parent, super::FORMAT_CONFIG_FILE, base, &root, &pinned)? else {
+        return Ok(None);
+    };
+    for name in [super::FORMAT_BOOTSTRAP_FILE, super::FORMAT_BOOTSTRAP_DONE_FILE] {
+        if read_format_control_record(&parent, name, base, &root, &pinned)?.is_some_and(|record| record != format) {
+            return Err(DiskError::CorruptedFormat.into());
+        }
+    }
+    Ok(Some(format))
+}
+
 fn read_format_control_record(
     parent: &Path,
     name: &str,

@@ -17,13 +17,17 @@ use crate::core::pools::{
     PoolMetaReplicaState, PoolMetaWriteState, local_decommission_queue_prefix, persist_pool_meta_identity_for_attested_pools,
     persist_pool_meta_identity_for_startup, pool_meta_has_active_decommission,
 };
+use crate::disk::format::{FormatBackend, FormatV3};
 use crate::erasure::coding::encode::init_encode_queue_budget;
+use crate::layout::{disks_layout::DisksLayout, endpoints::SetupType};
 use crate::runtime::instance::InstanceContext;
 use crate::runtime::sources as runtime_sources;
 use crate::storage_api_contracts::{namespace::NamespaceLocking as _, object::EcstoreObjectIO};
 use rustfs_config::server_config::KVS;
 use rustfs_credentials::{RPC_SECRET_REQUIRED_OPERATOR_MESSAGE, try_get_rpc_token};
+use std::collections::HashSet;
 use std::future::Future;
+use std::path::Path;
 use tracing::{Instrument as _, debug, error, info, warn};
 
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
@@ -533,6 +537,95 @@ async fn resume_rebalance_after_init(store: Arc<ECStore>, rx: CancellationToken)
     }
 }
 
+fn mixed_width_error(detail: &str) -> Error {
+    Error::InvalidArgument(
+        "pool".to_owned(),
+        "topology".to_owned(),
+        format!("erasure stripe width mismatch: a mixed-width restart requires an unchanged deployment ({detail})"),
+    )
+}
+
+/// Unlike ordinary quorum recovery, a restart exception requires every disk in its original slot.
+fn verify_mixed_width_formats<'a>(
+    formats: &'a [Option<FormatV3>],
+    set_count: usize,
+    width: usize,
+    disk_ids: &mut HashSet<Uuid>,
+) -> Result<&'a FormatV3> {
+    let Some(Some(reference)) = formats.first() else {
+        return Err(mixed_width_error("missing disk format"));
+    };
+    if width < 2
+        || reference.format != FormatBackend::Erasure
+        || reference.erasure.sets.len() != set_count
+        || formats.iter().any(Option::is_none)
+        || init_format::check_format_erasure_values(formats, width).is_err()
+        || !init_format::formats_match_reference_slots(formats, reference, 0)
+        || !reference.erasure.sets.iter().flatten().all(|id| disk_ids.insert(*id))
+    {
+        return Err(mixed_width_error("incomplete or conflicting disk identities"));
+    }
+    Ok(reference)
+}
+
+/// Before cross-pool width inheritance, each ellipsis was expanded independently.
+/// A fresh 4+8 still gets 4+2x4. Only persisted 4+8 disks select the old layout.
+async fn existing_mixed_width_layout(volumes: &[String]) -> Result<Option<(DisksLayout, Vec<FormatV3>)>> {
+    if volumes.len() < 2 || !volumes.iter().all(|volume| Path::new(volume).is_absolute()) {
+        return Ok(None);
+    }
+    let current = DisksLayout::from_volumes(volumes)?;
+    if current.legacy {
+        return Ok(None);
+    }
+    let mut layout = DisksLayout::default();
+    for volume in volumes {
+        let pool = DisksLayout::from_volumes(std::slice::from_ref(volume))?;
+        layout.pools.extend(pool.pools);
+    }
+    let widths: Vec<_> = (0..layout.pools.len()).map(|i| layout.get_drives_per_set(i)).collect();
+    let Some(divergent) = widths.iter().position(|width| *width != widths[0]) else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || {
+        let read_pool = |i: usize| {
+            layout.pools[i]
+                .iter()
+                .flatten()
+                .map(|path| crate::disk::local::existing_local_format(Path::new(path)).ok().flatten())
+                .collect::<Vec<_>>()
+        };
+        let mut probe = read_pool(divergent);
+        // A missing or damaged disk must not make a healthy uniform cluster change
+        // layout. The ordinary path retains its existing quorum and repair rules.
+        let witnessed = probe
+            .iter()
+            .flatten()
+            .any(|fm| fm.erasure.sets.first().is_some_and(|set| set.len() == widths[divergent]));
+        if !witnessed {
+            return Ok(None);
+        }
+        let mut ids = HashSet::new();
+        let mut references = Vec::with_capacity(widths.len());
+        for (i, &width) in widths.iter().enumerate() {
+            let formats = if i == divergent {
+                std::mem::take(&mut probe)
+            } else {
+                read_pool(i)
+            };
+            let reference = verify_mixed_width_formats(&formats, layout.get_set_count(i), width, &mut ids)?;
+            if references.first().is_some_and(|first: &FormatV3| first.id != reference.id) {
+                return Err(mixed_width_error("different deployment IDs"));
+            }
+            references.push(reference.clone());
+        }
+        storageclass::lookup_config_for_pools(&KVS::new(), &widths)?;
+        Ok(Some((layout, references)))
+    })
+    .await
+    .map_err(Error::other)?
+}
+
 fn validate_uniform_pool_stripe_and_parity_raw(pools: &[(&str, usize)], config: &storageclass::Config) -> Result<()> {
     let Some(&(first_cmd_line, expected_width)) = pools.first() else {
         return Err(Error::other("storage topology requires at least one pool"));
@@ -603,6 +696,23 @@ impl ECStore {
     /// Shutdown token owned by this store instance.
     pub fn background_cancel_token(&self) -> Option<CancellationToken> {
         self.ctx.background_cancel_token()
+    }
+
+    /// Restore the independent widths used by older local deployments. A restart
+    /// still goes through ordinary endpoint parsing and filesystem protection.
+    /// Returns `None` for ordinary startup. A matching format is only a candidate:
+    /// the store must verify every open disk and the committed pool metadata again.
+    ///
+    /// # Errors
+    /// Rejects incomplete or conflicting layouts and invalid storage classes.
+    pub async fn existing_mixed_width_restart(
+        address: &str,
+        volumes: &[String],
+    ) -> Result<Option<(EndpointServerPools, SetupType)>> {
+        let Some((layout, _)) = existing_mixed_width_layout(volumes).await? else {
+            return Ok(None);
+        };
+        Ok(Some(EndpointServerPools::create_server_endpoints(address, &layout).await?))
     }
 
     /// Validate pool stripe-width uniformity and process storage-class overrides
@@ -690,6 +800,30 @@ impl ECStore {
     /// `RRS` EC) once established on this instance.
     pub fn locked_erasure_policy(&self) -> Option<storageclass::ClusterErasurePolicyLock> {
         self.ctx.locked_erasure_policy()
+    }
+
+    pub(crate) async fn init_startup_erasure_policy(self: &Arc<Self>, kvs: &KVS) -> Result<()> {
+        let widths: Vec<_> = self.pools.iter().map(|pool| pool.set_drive_count()).collect();
+        let resolved = storageclass::lookup_config_for_pools(kvs, &widths)?;
+        if widths.windows(2).all(|pair| pair[0] == pair[1]) {
+            self.enforce_and_persist_erasure_policy_lock(&resolved).await?;
+            return Ok(());
+        }
+
+        // One W/M lock cannot represent a verified legacy mixed layout. Never
+        // replace an existing lock or let overrides change a pool's persisted EC.
+        match crate::config::com::read_config_preserve_empty(self.clone(), storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE).await {
+            Err(Error::ConfigNotFound) => {}
+            Err(err) => return Err(err),
+            Ok(_) => return Err(mixed_width_error("cluster erasure policy is locked")),
+        }
+        let persisted = storageclass::lookup_config_for_pools_without_env(kvs, &widths)?;
+        for class in [storageclass::STANDARD, storageclass::RRS] {
+            if resolved.parities_for_sc(class) != persisted.parities_for_sc(class) {
+                return Err(mixed_width_error("storage class override changes persisted EC parity"));
+            }
+        }
+        Ok(())
     }
 
     /// Verify the cluster's active stripe width (`W`) and resolved `STANDARD` /
@@ -888,8 +1022,42 @@ impl ECStore {
         // The values stored on SetDisks remain pure per-pool topology defaults;
         // payload writes use the runtime storage-class snapshot published later
         // from config before the store is marked ready.
-        let default_pool_parities = resolve_startup_pool_defaults(&endpoint_pools)?;
-        {
+        let widths = startup_pool_drive_counts(&endpoint_pools);
+        let mixed_width = widths.windows(2).any(|pair| pair[0] != pair[1]);
+        let (default_pool_parities, restart_formats) = if mixed_width {
+            if instance_ctx.active_store_ptr() != 0 || instance_ctx.locked_erasure_policy().is_some() {
+                return Err(mixed_width_error("not a cold restart"));
+            }
+            let volumes: Vec<_> = endpoint_pools.as_ref().iter().map(|pool| pool.cmd_line.clone()).collect();
+            let Some((layout, references)) = existing_mixed_width_layout(&volumes).await? else {
+                return Err(mixed_width_error("no existing local layout"));
+            };
+            if let (Some(id), Some(first)) = (instance_ctx.deployment_id(), references.first())
+                && first.id != id
+            {
+                return Err(mixed_width_error("different deployment ID"));
+            }
+            for (i, pool) in endpoint_pools.as_ref().iter().enumerate() {
+                if pool.set_count != layout.get_set_count(i)
+                    || pool.drives_per_set != layout.get_drives_per_set(i)
+                    || pool
+                        .endpoints
+                        .as_ref()
+                        .iter()
+                        .any(|ep| !ep.is_local || ep.get_type() != EndpointType::Path)
+                    || !pool
+                        .endpoints
+                        .as_ref()
+                        .iter()
+                        .map(Endpoint::get_file_path)
+                        .eq(layout.pools[i].iter().flatten().cloned())
+                {
+                    return Err(mixed_width_error("configured endpoints changed"));
+                }
+            }
+            (widths.into_iter().map(ec_drives_no_config).collect::<Result<Vec<_>>>()?, references)
+        } else {
+            let defaults = resolve_startup_pool_defaults(&endpoint_pools)?;
             let startup_storage_class = Self::validate_storage_class_with_kvs(&endpoint_pools, None)?;
             if let Some(first_pool) = endpoint_pools.as_ref().first()
                 && let Some(policy) =
@@ -897,7 +1065,8 @@ impl ECStore {
             {
                 instance_ctx.set_locked_erasure_policy(policy);
             }
-        }
+            (defaults, Vec::new())
+        };
 
         preflight_startup_rpc_secret(&endpoint_pools)?;
         instance_ctx.bind_multipart_proof_topology(&endpoint_pools)?;
@@ -966,7 +1135,27 @@ impl ECStore {
 
             check_disk_fatal_errs(&errs)?;
 
-            let loaded_format = {
+            let loaded_format = if let Some(reference) = restart_formats.get(i) {
+                // Never initialize, migrate, or resume a bootstrap plan under the restart exception.
+                let (formats, _) = init_format::load_format_erasure_all(&disks, false).await;
+                if formats.iter().any(Option::is_none) || !init_format::formats_match_reference_slots(&formats, reference, 0) {
+                    return Err(mixed_width_error("disk identities changed while opening the pool"));
+                }
+                let members = vec![true; disks.len()];
+                init_format::retain_format_quorum_members(
+                    &instance_ctx,
+                    &mut disks,
+                    reference,
+                    &members,
+                    None,
+                    pool_eps.drives_per_set,
+                )
+                .await?;
+                Ok(init_format::LoadedFormat {
+                    format: reference.clone(),
+                    pool_meta_bootstrap_authority: crate::core::pools::PoolMetaBootstrapAuthority::None,
+                })
+            } else {
                 let mut times = 0_u32;
                 let mut interval = 1;
                 loop {
@@ -1068,7 +1257,7 @@ impl ECStore {
             let fm = loaded_format.format;
             let on_disk_stripe_width = fm.erasure.sets.first().map_or(0, Vec::len);
             if let Some(expected_width) = expected_on_disk_stripe_width {
-                if on_disk_stripe_width != expected_width {
+                if !mixed_width && on_disk_stripe_width != expected_width {
                     return Err(Error::InvalidArgument(
                         "pool".to_owned(),
                         "topology".to_owned(),
@@ -1252,6 +1441,10 @@ impl ECStore {
             let mut startup_write_state = self.pool_meta_save_gate.write().await;
             #[cfg(feature = "e2e-test-hooks")]
             let startup_attempt = uuid::Uuid::new_v4();
+            let mixed_width = self
+                .pools
+                .windows(2)
+                .any(|pair| pair[0].set_drive_count != pair[1].set_drive_count);
             // A committed snapshot needs only a shared namespace fence. A writer
             // transition releases this reader and re-reads every observation below
             // under the existing exclusive fence before applying side effects.
@@ -1268,6 +1461,15 @@ impl ECStore {
                 match load.await {
                     Ok((meta, replicas)) => {
                         let topology_update = meta.validate(self.pools.clone())?;
+                        if mixed_width
+                            && (topology_update
+                                || replicas.needs_repair
+                                || !replicas.repair_write_safe
+                                || startup_write_state.ensure_startup_identity_initialized().is_err()
+                                || startup_write_state.ensure_write_safe("mixed-width restart").is_err())
+                        {
+                            return Err(mixed_width_error("pool metadata changed or requires repair"));
+                        }
                         let requires_writer = should_persist_pool_meta
                             && (topology_update
                                 || (replicas.needs_repair && replicas.repair_write_safe)
@@ -1286,6 +1488,7 @@ impl ECStore {
                             return Ok((meta, replicas));
                         }
                     }
+                    Err(_) if mixed_width => return Err(mixed_width_error("cannot verify committed pool metadata")),
                     Err(err)
                         if should_persist_pool_meta
                             && err
@@ -1306,6 +1509,9 @@ impl ECStore {
                     Err(err) => return Err(err),
                 }
                 drop(reader);
+            }
+            if mixed_width {
+                return Err(mixed_width_error("pool metadata is not committed"));
             }
             let startup_pool_meta_guard = if should_persist_pool_meta {
                 let pool = self

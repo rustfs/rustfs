@@ -574,7 +574,6 @@ pub fn lookup_config(kvs: &KVS, set_drive_count: usize) -> Result<Config> {
     lookup_config_for_pools(kvs, &[set_drive_count])
 }
 
-#[cfg(test)]
 pub(crate) fn lookup_config_for_pools_without_env(kvs: &KVS, set_drive_counts: &[usize]) -> Result<Config> {
     lookup_config_for_pools_with_env(kvs, set_drive_counts, StorageClassEnvOverrides::default())
 }

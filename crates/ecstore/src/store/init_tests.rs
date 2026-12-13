@@ -2710,6 +2710,242 @@ fn endpoint_pools_with_drive_counts(counts: &[usize]) -> EndpointServerPools {
     )
 }
 
+fn legacy_local_pools(root: &std::path::Path, widths: &[usize], id: Uuid) -> EndpointServerPools {
+    use crate::disk::{FORMAT_CONFIG_FILE, RUSTFS_META_BUCKET, format::FormatV3};
+
+    let mut pools = Vec::new();
+    for (pool_index, &width) in widths.iter().enumerate() {
+        let path = root.join(format!("pool{pool_index}"));
+        let mut format = FormatV3::new(1, width);
+        format.id = id;
+        let mut endpoints = Vec::new();
+        for disk_index in 0..width {
+            let disk = path.join(format!("disk{disk_index}"));
+            let meta = disk.join(RUSTFS_META_BUCKET);
+            std::fs::create_dir_all(&meta).expect("create legacy disk");
+            format.erasure.this = format.erasure.sets[0][disk_index];
+            std::fs::write(meta.join(FORMAT_CONFIG_FILE), format.to_json().expect("encode format")).expect("seed format");
+            let mut endpoint = Endpoint::try_from(disk.to_str().expect("local path")).expect("parse endpoint");
+            endpoint.set_pool_index(pool_index);
+            endpoint.set_set_index(0);
+            endpoint.set_disk_index(disk_index);
+            endpoints.push(endpoint);
+        }
+        pools.push(PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: width,
+            endpoints: Endpoints::from(endpoints),
+            cmd_line: format!("{}/disk{{0...{}}}", path.display(), width - 1),
+            platform: "test".to_owned(),
+        });
+    }
+    EndpointServerPools(pools)
+}
+
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
+async fn mixed_width_restart_requires_all_original_disk_slots() {
+    use crate::disk::{FORMAT_CONFIG_FILE, RUSTFS_META_BUCKET, format::FormatV3};
+
+    let directory = tempfile::tempdir().expect("legacy local deployment");
+    let id = Uuid::new_v4();
+    let endpoints = legacy_local_pools(directory.path(), &[4, 8], id);
+    let volumes = endpoints.0.iter().map(|pool| pool.cmd_line.clone()).collect::<Vec<_>>();
+    let current = super::DisksLayout::from_volumes(&volumes).expect("anchored layout");
+    assert_eq!((current.get_set_count(1), current.get_drives_per_set(1)), (2, 4));
+    let (legacy, references) = super::existing_mixed_width_layout(&volumes)
+        .await
+        .expect("read disks")
+        .expect("legacy layout");
+    assert_eq!((legacy.get_set_count(1), legacy.get_drives_per_set(1)), (1, 8));
+    let path = |i: usize| {
+        directory
+            .path()
+            .join(format!("pool1/disk{i}"))
+            .join(RUSTFS_META_BUCKET)
+            .join(FORMAT_CONFIG_FILE)
+    };
+    let bytes = std::fs::read(path(0)).expect("read original slot");
+    std::fs::remove_file(path(0)).expect("simulate a new disk");
+    assert!(super::existing_mixed_width_layout(&volumes).await.is_err());
+    assert!(!path(0).exists(), "a partial layout cannot initialize a missing disk");
+    std::fs::copy(path(1), path(0)).expect("substitute another disk from this pool");
+    assert!(super::existing_mixed_width_layout(&volumes).await.is_err());
+    std::fs::write(path(0), bytes).expect("restore disk");
+    let intent = path(0).with_file_name(crate::disk::FORMAT_BOOTSTRAP_FILE);
+    std::fs::copy(path(1), &intent).expect("seed conflicting bootstrap intent");
+    assert!(super::existing_mixed_width_layout(&volumes).await.is_err());
+    std::fs::remove_file(intent).expect("remove conflicting fixture");
+
+    let write_pool = |mut format: FormatV3| {
+        for i in 0..8 {
+            format.erasure.this = format.erasure.sets.iter().flatten().nth(i).copied().expect("slot");
+            std::fs::write(path(i), format.to_json().expect("encode disk")).expect("replace disk");
+        }
+    };
+    let mut foreign = references[1].clone();
+    foreign.id = Uuid::new_v4();
+    write_pool(foreign);
+    assert!(super::existing_mixed_width_layout(&volumes).await.is_err());
+    let mut duplicate = references[1].clone();
+    duplicate.erasure.sets[0][0] = references[0].erasure.sets[0][0];
+    write_pool(duplicate);
+    assert!(super::existing_mixed_width_layout(&volumes).await.is_err());
+    let mut uniform = FormatV3::new(2, 4);
+    uniform.id = id;
+    write_pool(uniform);
+    assert!(
+        super::existing_mixed_width_layout(&volumes)
+            .await
+            .expect("uniform restart")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
+async fn mixed_width_restart_requires_committed_pool_metadata_and_preserves_formats() {
+    use crate::core::sets::Sets;
+    use crate::disk::{DiskOption, FORMAT_CONFIG_FILE, RUSTFS_META_BUCKET};
+    use crate::runtime::instance::InstanceContext;
+    use crate::store::{ECStore, init_format, init_local_disks_with_instance_ctx};
+
+    let directory = tempfile::tempdir().expect("legacy local deployment");
+    let id = Uuid::new_v4();
+    let endpoints = legacy_local_pools(directory.path(), &[4, 6], id);
+    let volumes = endpoints.0.iter().map(|pool| pool.cmd_line.clone()).collect::<Vec<_>>();
+    assert!(ECStore::validate_startup_storage_class_for_volumes(&volumes).is_err());
+    assert!(ECStore::validate_storage_class_with_overrides(&endpoints, None, None).is_err());
+    let snapshot = || {
+        endpoints
+            .0
+            .iter()
+            .flat_map(|p| p.endpoints.as_ref())
+            .map(|ep| {
+                std::fs::read(
+                    std::path::Path::new(&ep.get_file_path())
+                        .join(RUSTFS_META_BUCKET)
+                        .join(FORMAT_CONFIG_FILE),
+                )
+                .expect("read disk")
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = snapshot();
+    crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+    let open = async |token| {
+        let ctx = Arc::new(InstanceContext::new());
+        init_local_disks_with_instance_ctx(&ctx, endpoints.clone())
+            .await
+            .expect("register local disks");
+        ECStore::new_with_instance_ctx("127.0.0.1:0".parse().expect("address"), endpoints.clone(), token, ctx).await
+    };
+    let error = without_storage_class_env(open(CancellationToken::new()))
+        .await
+        .expect_err("formats alone cannot authorize a restart");
+    assert!(error.to_string().contains("pool metadata"), "{error}");
+    assert_eq!(before, snapshot());
+    for name in [POOL_META_NAME, POOL_META_IDENTITY_NAME] {
+        assert!(
+            !directory
+                .path()
+                .join("pool0/disk0")
+                .join(RUSTFS_META_BUCKET)
+                .join(name)
+                .exists()
+        );
+    }
+
+    // Seed committed pre-uniformity pool metadata without using the new deployment path.
+    let ctx = Arc::new(InstanceContext::new());
+    init_local_disks_with_instance_ctx(&ctx, endpoints.clone())
+        .await
+        .expect("register local disks");
+    let mut pools = Vec::new();
+    for (i, pool) in endpoints.0.iter().enumerate() {
+        let (mut disks, errors) = init_format::init_disks(
+            &ctx,
+            &pool.endpoints,
+            &DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await;
+        assert!(errors.iter().all(Option::is_none), "{errors:?}");
+        let (formats, _) = init_format::load_format_erasure_all(&disks, false).await;
+        let reference = formats[0].as_ref().expect("legacy format");
+        let width = pool.drives_per_set;
+        init_format::retain_format_quorum_members(&ctx, &mut disks, reference, &vec![true; width], None, width)
+            .await
+            .expect("bind slots");
+        pools.push(
+            Sets::new_with_instance_ctx(
+                disks,
+                pool,
+                reference,
+                i,
+                init_format::ec_drives_no_config(width).expect("parity"),
+                ctx.clone(),
+            )
+            .await
+            .expect("open legacy pool"),
+        );
+    }
+    let mut state = PoolMetaWriteState::for_startup(id, true);
+    establish_pool_meta_bootstrap_identity_if_proven(pools.clone(), &mut state, true)
+        .await
+        .expect("seed cluster identity");
+    let (_, replicas) = load_pool_meta_for_startup(pools.clone(), &mut state)
+        .await
+        .expect("read pending cluster identity");
+    let metadata = PoolMeta::new(&pools, &PoolMeta::default()).expect("original pool topology");
+    persist_pool_meta_for_startup_if_safe(&metadata, pools, replicas, &mut state, true, true)
+        .await
+        .expect("commit legacy pool identity");
+    drop(ctx);
+
+    let token = CancellationToken::new();
+    let store = without_storage_class_env(open(token.clone()))
+        .await
+        .expect("restart intact existing pools");
+    assert_eq!(store.id, id);
+    assert_eq!(store.pools.iter().map(|p| p.set_drive_count).collect::<Vec<_>>(), [4, 6]);
+    let kvs = KVS::new();
+    without_storage_class_env(store.init_startup_erasure_policy(&kvs))
+        .await
+        .expect("use persisted per-pool EC");
+    assert!(store.locked_erasure_policy().is_none());
+    let lock = crate::config::storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE;
+    assert!(matches!(
+        crate::config::com::read_config_preserve_empty(store.clone(), lock).await,
+        Err(Error::ConfigNotFound)
+    ));
+    let error = temp_env::async_with_vars(
+        [(crate::config::storageclass::STANDARD_ENV, Some("EC:2"))],
+        store.init_startup_erasure_policy(&kvs),
+    )
+    .await
+    .expect_err("a uniform override changes parity on pool 1");
+    assert!(error.to_string().contains("persisted EC parity"), "{error}");
+    crate::config::com::save_config(store.clone(), lock, b"existing lock".to_vec())
+        .await
+        .expect("seed incompatible lock");
+    let error = without_storage_class_env(store.init_startup_erasure_policy(&kvs))
+        .await
+        .expect_err("cannot bypass a lock");
+    assert!(error.to_string().contains("policy is locked"), "{error}");
+    assert_eq!(
+        crate::config::com::read_config_preserve_empty(store.clone(), lock)
+            .await
+            .expect("lock is still readable"),
+        b"existing lock"
+    );
+    assert_eq!(before, snapshot());
+    token.cancel();
+}
+
 #[test]
 fn startup_pool_defaults_enforce_uniform_stripe_width_across_pools() {
     let defaults = resolve_startup_pool_defaults_with(&endpoint_pools_with_drive_counts(&[4, 4]), |pools| {

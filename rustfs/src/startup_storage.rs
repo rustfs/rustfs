@@ -64,55 +64,63 @@ pub(crate) fn init_startup_storage_foundation<'a>(
             volume_count = volumes.len(),
             "Starting endpoint parsing"
         );
-        ECStore::validate_startup_storage_class_for_volumes(volumes)
-            .inspect_err(|err| {
-                error!(
-                    target: "rustfs::main::run",
-                    event = EVENT_STARTUP_STORAGE_STAGE,
-                    component = LOG_COMPONENT_MAIN,
-                    subsystem = LOG_SUBSYSTEM_STORAGE,
-                    stage = "storage_class_validation",
-                    state = "failed",
-                    error = %err,
-                    "Storage-class validation failed"
-                );
-            })
-            .map_err(Error::other)?;
-        let (endpoint_pools, setup_type) = EndpointServerPools::from_volumes(server_address, volumes.to_vec())
+        let (endpoint_pools, setup_type) = if let Some(existing) = ECStore::existing_mixed_width_restart(server_address, volumes)
             .await
-            .inspect_err(|err| {
-                error!(
-                    target: "rustfs::main::run",
-                    event = EVENT_STARTUP_STORAGE_STAGE,
-                    component = LOG_COMPONENT_MAIN,
-                    subsystem = LOG_SUBSYSTEM_STORAGE,
-                    stage = "endpoint_parsing",
-                    state = "failed",
-                    error = ?err,
-                    "Endpoint parsing failed"
-                );
-            })
-            .map_err(|err| {
-                if err.kind() == ErrorKind::TimedOut {
-                    Error::new(ErrorKind::TimedOut, StartupEndpointDiscoveryTimeout(err))
-                } else {
-                    Error::other(err)
-                }
-            })?;
-        ECStore::validate_startup_storage_class(&endpoint_pools)
-            .inspect_err(|err| {
-                error!(
-                    target: "rustfs::main::run",
-                    event = EVENT_STARTUP_STORAGE_STAGE,
-                    component = LOG_COMPONENT_MAIN,
-                    subsystem = LOG_SUBSYSTEM_STORAGE,
-                    stage = "storage_class_validation",
-                    state = "failed",
-                    error = %err,
-                    "Storage-class validation failed"
-                );
-            })
-            .map_err(Error::other)?;
+            .map_err(Error::other)?
+        {
+            existing
+        } else {
+            ECStore::validate_startup_storage_class_for_volumes(volumes)
+                .inspect_err(|err| {
+                    error!(
+                        target: "rustfs::main::run",
+                        event = EVENT_STARTUP_STORAGE_STAGE,
+                        component = LOG_COMPONENT_MAIN,
+                        subsystem = LOG_SUBSYSTEM_STORAGE,
+                        stage = "storage_class_validation",
+                        state = "failed",
+                        error = %err,
+                        "Storage-class validation failed"
+                    );
+                })
+                .map_err(Error::other)?;
+            let (endpoint_pools, setup_type) = EndpointServerPools::from_volumes(server_address, volumes.to_vec())
+                .await
+                .inspect_err(|err| {
+                    error!(
+                        target: "rustfs::main::run",
+                        event = EVENT_STARTUP_STORAGE_STAGE,
+                        component = LOG_COMPONENT_MAIN,
+                        subsystem = LOG_SUBSYSTEM_STORAGE,
+                        stage = "endpoint_parsing",
+                        state = "failed",
+                        error = ?err,
+                        "Endpoint parsing failed"
+                    );
+                })
+                .map_err(|err| {
+                    if err.kind() == ErrorKind::TimedOut {
+                        Error::new(ErrorKind::TimedOut, StartupEndpointDiscoveryTimeout(err))
+                    } else {
+                        Error::other(err)
+                    }
+                })?;
+            ECStore::validate_startup_storage_class(&endpoint_pools)
+                .inspect_err(|err| {
+                    error!(
+                        target: "rustfs::main::run",
+                        event = EVENT_STARTUP_STORAGE_STAGE,
+                        component = LOG_COMPONENT_MAIN,
+                        subsystem = LOG_SUBSYSTEM_STORAGE,
+                        stage = "storage_class_validation",
+                        state = "failed",
+                        error = %err,
+                        "Storage-class validation failed"
+                    );
+                })
+                .map_err(Error::other)?;
+            (endpoint_pools, setup_type)
+        };
         enforce_unsupported_fs_policy(&endpoint_pools)?;
 
         instance_ctx.set_endpoints(endpoint_pools.clone());
@@ -158,24 +166,33 @@ pub(crate) fn init_embedded_startup_storage_foundation<'a>(
     instance_ctx: &'a Arc<InstanceContext>,
 ) -> BoxFuture<'a, Result<EndpointServerPools>> {
     async move {
-        ECStore::validate_startup_storage_class_for_volumes(volumes)
-            .inspect_err(|err| {
-                error!(
-                    target: "rustfs::main::run",
-                    event = EVENT_STARTUP_STORAGE_STAGE,
-                    component = LOG_COMPONENT_MAIN,
-                    subsystem = LOG_SUBSYSTEM_STORAGE,
-                    stage = "storage_class_validation",
-                    state = "failed",
-                    error = %err,
-                    "Storage-class validation failed"
-                );
-            })
-            .map_err(Error::other)?;
-        let (endpoint_pools, setup_type) = EndpointServerPools::from_volumes(server_address, volumes.to_vec())
+        let (endpoint_pools, setup_type) = if let Some(existing) = ECStore::existing_mixed_width_restart(server_address, volumes)
             .await
-            .map_err(|err| Error::other(format!("endpoints: {err}")))?;
-        ECStore::validate_startup_storage_class(&endpoint_pools).map_err(|err| Error::other(format!("storage class: {err}")))?;
+            .map_err(Error::other)?
+        {
+            existing
+        } else {
+            ECStore::validate_startup_storage_class_for_volumes(volumes)
+                .inspect_err(|err| {
+                    error!(
+                        target: "rustfs::main::run",
+                        event = EVENT_STARTUP_STORAGE_STAGE,
+                        component = LOG_COMPONENT_MAIN,
+                        subsystem = LOG_SUBSYSTEM_STORAGE,
+                        stage = "storage_class_validation",
+                        state = "failed",
+                        error = %err,
+                        "Storage-class validation failed"
+                    );
+                })
+                .map_err(Error::other)?;
+            let (endpoint_pools, setup_type) = EndpointServerPools::from_volumes(server_address, volumes.to_vec())
+                .await
+                .map_err(|err| Error::other(format!("endpoints: {err}")))?;
+            ECStore::validate_startup_storage_class(&endpoint_pools)
+                .map_err(|err| Error::other(format!("storage class: {err}")))?;
+            (endpoint_pools, setup_type)
+        };
         enforce_unsupported_fs_policy(&endpoint_pools).map_err(|err| Error::other(format!("unsupported fs guard: {err}")))?;
 
         instance_ctx.set_endpoints(endpoint_pools.clone());
