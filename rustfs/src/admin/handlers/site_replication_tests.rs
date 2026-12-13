@@ -3877,6 +3877,65 @@ fn test_validate_add_preflight_topology_rejects_idp_mismatch() {
 // case) must be admitted when their bucket sets are merge-safe, instead
 // of the historical unconditional "only one site may hold data" rejection
 // that made `replicate remove` a one-way door.
+fn preflight_site_reporting_idp(name: &str, deployment_id: &str, idp_body: &str) -> SiteReplicationAddPreflightInfo {
+    let settings: IDPSettings = serde_json::from_str(idp_body).expect("peer IDP settings should deserialize");
+    let mut site = preflight_site(name, &format!("https://{name}.example.com"), deployment_id, 0);
+    site.idp_settings = idp_settings_value(&settings).expect("IDP settings should convert to a comparable value");
+    site
+}
+
+// A MinIO site reports its IDP settings in madmin-go's shape: every field
+// present, and the nil OpenID role map as null. A RustFS site without
+// providers must still be allowed to form a group with it.
+#[test]
+fn test_validate_add_preflight_topology_accepts_minio_peer_without_idp() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let mut local = preflight_site("local", "https://local.example.com", "local-dep", 0);
+    local.idp_settings = idp_settings_value(&IDPSettings::default()).expect("local IDP settings should convert");
+    let remote = preflight_site_reporting_idp(
+        "minio",
+        "minio-dep",
+        r#"{"LDAP":{"IsLDAPEnabled":false,"LDAPUserDNSearchBase":"","LDAPUserDNSearchFilter":"","LDAPGroupSearchBase":"","LDAPGroupSearchFilter":""},"OpenID":{"Enabled":false,"Region":"","Roles":null,"ClaimProvider":{"ClaimName":"","ClaimUserinfoEnabled":false,"RolePolicy":"","ClientID":"","HashedClientSecret":""}}}"#,
+    );
+    let infos = vec![local, remote];
+
+    validate_add_preflight_topology(&infos, &local_peer).expect("a MinIO peer without an IDP matches a RustFS site without one");
+}
+
+// Tolerating the null role map must not hide a real difference: a MinIO
+// peer with LDAP or OpenID configured is still rejected by a site without.
+#[test]
+fn test_validate_add_preflight_topology_rejects_minio_peer_with_different_idp() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let mut local = preflight_site("local", "https://local.example.com", "local-dep", 0);
+    local.idp_settings = idp_settings_value(&IDPSettings::default()).expect("local IDP settings should convert");
+
+    let ldap_peer = preflight_site_reporting_idp(
+        "minio-ldap",
+        "minio-ldap-dep",
+        r#"{"LDAP":{"IsLDAPEnabled":true,"LDAPUserDNSearchBase":"dc=example,dc=com","LDAPUserDNSearchFilter":"(uid=%s)","LDAPGroupSearchBase":"","LDAPGroupSearchFilter":""},"OpenID":{"Enabled":false,"Region":"","Roles":null,"ClaimProvider":{"ClaimName":"","ClaimUserinfoEnabled":false,"RolePolicy":"","ClientID":"","HashedClientSecret":""}}}"#,
+    );
+    let err = validate_add_preflight_topology(&[local.clone(), ldap_peer], &local_peer).expect_err("LDAP mismatch should fail");
+    assert!(err.to_string().contains("IDP settings mismatch"), "{err}");
+    assert!(err.to_string().contains("LDAP.IsLDAPEnabled"), "{err}");
+
+    let openid_peer = preflight_site_reporting_idp(
+        "minio-openid",
+        "minio-openid-dep",
+        r#"{"LDAP":{"IsLDAPEnabled":false,"LDAPUserDNSearchBase":"","LDAPUserDNSearchFilter":"","LDAPGroupSearchBase":"","LDAPGroupSearchFilter":""},"OpenID":{"Enabled":true,"Region":"us-east-1","Roles":{"arn:minio:iam:::role/corp":{"ClaimName":"","ClaimUserinfoEnabled":false,"RolePolicy":"readwrite","ClientID":"client-b","HashedClientSecret":"hash-b"}},"ClaimProvider":{"ClaimName":"","ClaimUserinfoEnabled":false,"RolePolicy":"","ClientID":"","HashedClientSecret":""}}}"#,
+    );
+    let err = validate_add_preflight_topology(&[local, openid_peer], &local_peer).expect_err("OpenID mismatch should fail");
+    assert!(err.to_string().contains("IDP settings mismatch"), "{err}");
+    assert!(err.to_string().contains("OpenID."), "{err}");
+    assert!(!err.to_string().contains("hash-b"), "{err}");
+}
+
 #[test]
 fn test_validate_add_preflight_topology_accepts_compatible_non_empty_sites() {
     let local_peer = PeerInfo {

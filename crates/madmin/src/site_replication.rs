@@ -571,7 +571,14 @@ pub struct OpenIDSettings {
     pub enabled: bool,
     #[serde(rename = "Region", default, skip_serializing_if = "String::is_empty")]
     pub region: String,
-    #[serde(rename = "Roles", default, skip_serializing_if = "BTreeMap::is_empty")]
+    // madmin-go leaves this map nil when no role-policy provider is
+    // configured, so MinIO reports it as null.
+    #[serde(
+        rename = "Roles",
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub roles: BTreeMap<String, OpenIDProviderSettings>,
     #[serde(rename = "ClaimProvider", default)]
     pub claim_provider: OpenIDProviderSettings,
@@ -1453,7 +1460,7 @@ pub struct SiteNetPerfResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{PeerInfo, PeerSite, SRCredInfo, SRIAMItem, SRInfo, SRPolicyMapping, SRResyncOpStatus};
+    use super::{IDPSettings, PeerInfo, PeerSite, SRCredInfo, SRIAMItem, SRInfo, SRPolicyMapping, SRResyncOpStatus};
     use serde_json::{Value, json};
 
     const TEST_CA_CERT: &str = "-----BEGIN CERTIFICATE-----\ntest-ca\n-----END CERTIFICATE-----";
@@ -1853,6 +1860,63 @@ mod tests {
 
         assert_eq!(info.deployment_id, "minio-deploy-1");
         assert!(info.state.peers.is_empty());
+    }
+
+    // Captured verbatim from the site-replication peer IDP settings endpoint
+    // of a MinIO RELEASE.2025-09-07T16-13-09Z site with no identity provider
+    // configured.
+    const MINIO_IDP_SETTINGS_WITHOUT_PROVIDERS: &str = r#"{"LDAP":{"IsLDAPEnabled":false,"LDAPUserDNSearchBase":"","LDAPUserDNSearchFilter":"","LDAPGroupSearchBase":"","LDAPGroupSearchFilter":""},"OpenID":{"Enabled":false,"Region":"","Roles":null,"ClaimProvider":{"ClaimName":"","ClaimUserinfoEnabled":false,"RolePolicy":"","ClientID":"","HashedClientSecret":""}}}"#;
+
+    #[test]
+    fn idp_settings_deserialize_minio_nil_roles_as_empty() {
+        // Go json.Marshal emits the nil OpenID role map as null.
+        let settings: IDPSettings =
+            serde_json::from_str(MINIO_IDP_SETTINGS_WITHOUT_PROVIDERS).expect("MinIO IDP settings JSON should deserialize");
+
+        assert!(!settings.ldap.is_ldap_enabled);
+        assert!(!settings.open_id.enabled);
+        assert!(settings.open_id.roles.is_empty());
+        assert_eq!(
+            serde_json::to_value(&settings).expect("IDP settings should serialize"),
+            serde_json::to_value(IDPSettings::default()).expect("default IDP settings should serialize"),
+            "a MinIO site without providers must report the same settings as a RustFS site without providers"
+        );
+    }
+
+    #[test]
+    fn idp_settings_keep_minio_role_providers() {
+        let settings: IDPSettings = serde_json::from_value(json!({
+            "LDAP": {"IsLDAPEnabled": false},
+            "OpenID": {
+                "Enabled": true,
+                "Region": "us-east-1",
+                "Roles": {
+                    "arn:minio:iam:::role/corp": {
+                        "ClaimName": "",
+                        "ClaimUserinfoEnabled": false,
+                        "RolePolicy": "readwrite",
+                        "ClientID": "client-b",
+                        "HashedClientSecret": "hash-b"
+                    }
+                },
+                "ClaimProvider": {
+                    "ClaimName": "",
+                    "ClaimUserinfoEnabled": false,
+                    "RolePolicy": "",
+                    "ClientID": "",
+                    "HashedClientSecret": ""
+                }
+            }
+        }))
+        .expect("MinIO IDP settings JSON with a role provider should deserialize");
+
+        let provider = settings
+            .open_id
+            .roles
+            .get("arn:minio:iam:::role/corp")
+            .expect("role provider must survive deserialization");
+        assert_eq!(provider.client_id, "client-b");
+        assert_eq!(provider.role_policy, "readwrite");
     }
 
     #[test]
