@@ -1068,7 +1068,8 @@ fn advance_data_usage_last_update(data_usage_info: &mut DataUsageInfo) {
     let previous = data_usage_info.snapshot_identity();
     let now = SystemTime::now();
     data_usage_info.last_update = Some(match data_usage_info.last_update {
-        Some(last_update) if last_update >= now => last_update.checked_add(Duration::from_nanos(1)).unwrap_or(now),
+        // Persist a distinct revision even on Windows, where SystemTime has 100 ns ticks.
+        Some(last_update) if last_update >= now => last_update.checked_add(Duration::from_nanos(100)).unwrap_or(now),
         _ => now,
     });
     let current = data_usage_info.snapshot_identity();
@@ -6853,7 +6854,7 @@ mod tests {
             .expect("unknown usage mutation should remain cached")
             .usage_updated_at;
 
-        let mut first_snapshot = data_usage_info_for_test(bucket, 10, 420, mutation_update + Duration::from_nanos(1));
+        let mut first_snapshot = data_usage_info_for_test(bucket, 10, 420, mutation_update + Duration::from_micros(1));
         first_snapshot.scanner_epoch = Some(7);
         first_snapshot.scanner_cycle = Some(10);
         first_snapshot.usage_snapshot_converged = Some(true);
@@ -6882,7 +6883,7 @@ mod tests {
             "reloading the same scanner generation must not clear unknown mutation evidence"
         );
 
-        let mut successor = data_usage_info_for_test(bucket, 11, 462, mutation_update + Duration::from_nanos(2));
+        let mut successor = data_usage_info_for_test(bucket, 11, 462, mutation_update + Duration::from_micros(2));
         successor.scanner_epoch = Some(7);
         successor.scanner_cycle = Some(11);
         replace_bucket_usage_memory_from_info(&successor).await;
@@ -6917,7 +6918,7 @@ mod tests {
             .expect("unknown usage mutation should remain cached")
             .usage_updated_at;
 
-        let mut first_snapshot = data_usage_info_for_test(bucket, 10, 420, first_mutation_update + Duration::from_nanos(1));
+        let mut first_snapshot = data_usage_info_for_test(bucket, 10, 420, first_mutation_update + Duration::from_micros(1));
         first_snapshot.scanner_epoch = Some(7);
         first_snapshot.scanner_cycle = Some(10);
         replace_bucket_usage_memory_from_info(&first_snapshot).await;
@@ -6929,7 +6930,7 @@ mod tests {
             .get(bucket)
             .expect("second unknown usage mutation should remain cached")
             .usage_updated_at;
-        let mut next_snapshot = data_usage_info_for_test(bucket, 11, 462, second_mutation_update + Duration::from_nanos(1));
+        let mut next_snapshot = data_usage_info_for_test(bucket, 11, 462, second_mutation_update + Duration::from_micros(1));
         next_snapshot.scanner_epoch = Some(7);
         next_snapshot.scanner_cycle = Some(11);
         replace_bucket_usage_memory_from_info(&next_snapshot).await;
@@ -6941,7 +6942,7 @@ mod tests {
             "a mutation after the first observation must require another scanner generation"
         );
 
-        let mut final_snapshot = data_usage_info_for_test(bucket, 12, 504, second_mutation_update + Duration::from_nanos(2));
+        let mut final_snapshot = data_usage_info_for_test(bucket, 12, 504, second_mutation_update + Duration::from_micros(2));
         final_snapshot.scanner_epoch = Some(7);
         final_snapshot.scanner_cycle = Some(12);
         replace_bucket_usage_memory_from_info(&final_snapshot).await;
@@ -7478,7 +7479,8 @@ mod tests {
 
     #[tokio::test]
     async fn remove_bucket_usage_skips_noop_rewrite_when_bucket_absent() {
-        let last_update = SystemTime::now() - Duration::from_secs(10);
+        // Force cleanup to advance all three persisted revisions despite clock skew.
+        let last_update = SystemTime::now() + Duration::from_secs(10);
         let snapshot = data_usage_info_for_test("bucket-b", 3, 126, last_update);
         let encoded = serde_json::to_vec(&snapshot).expect("usage snapshot should encode");
         let store = Arc::new(UsageCasStore {
@@ -8038,7 +8040,7 @@ mod tests {
             .usage_updated_at;
 
         let complete_empty = DataUsageInfo {
-            last_update: Some(mutation_update + Duration::from_nanos(1)),
+            last_update: Some(mutation_update + Duration::from_micros(1)),
             usage_snapshot_complete: true,
             ..Default::default()
         };

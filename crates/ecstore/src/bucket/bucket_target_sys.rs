@@ -4014,7 +4014,9 @@ mod tests {
             ),
         };
 
-        assert!(provider.resolve_at(expiration - Duration::from_nanos(1)).is_ok());
+        let before_expiration = expiration - Duration::from_nanos(100);
+        assert!(before_expiration < expiration);
+        assert!(provider.resolve_at(before_expiration).is_ok());
         let err = provider
             .resolve_at(expiration)
             .expect_err("expired credentials must not be returned");
