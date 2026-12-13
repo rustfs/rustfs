@@ -399,17 +399,19 @@ enum DanglingRead {
     SkipDanglingVersions,
     ReportNotFound,
     RequireAbsenceQuorum,
+    /// A new version must follow the latest committed head, or prove absence.
+    VersionedPut,
 }
 
 impl DanglingRead {
     fn skips_dangling_versions(self) -> bool {
-        matches!(self, Self::SkipDanglingVersions | Self::ReportNotFound)
+        matches!(self, Self::SkipDanglingVersions | Self::ReportNotFound | Self::VersionedPut)
     }
 }
 
-/// Foreground not-found permits ignored disk errors. A remote fallback needs
+/// Foreground not-found permits ignored disk errors. A fallback or a new version needs
 /// enough definite absence replies to rule out locally committed metadata.
-fn has_replication_proxy_absence_quorum(errors: &[Option<DiskError>], read_quorum: usize) -> bool {
+fn has_metadata_absence_quorum(errors: &[Option<DiskError>], read_quorum: usize) -> bool {
     SetDisks::all_not_found_metadata(errors)
         && errors
             .iter()
@@ -428,18 +430,15 @@ fn has_replication_proxy_absence_quorum(errors: &[Option<DiskError>], read_quoru
 fn replication_proxy_needs_definite_absence_from_a_read_quorum() {
     let missing = Some(DiskError::FileVersionNotFound);
     let offline = Some(DiskError::DiskNotFound);
-    assert!(has_replication_proxy_absence_quorum(
+    assert!(has_metadata_absence_quorum(
         &[missing.clone(), missing.clone(), missing.clone(), offline.clone()],
         3
     ));
-    assert!(!has_replication_proxy_absence_quorum(
+    assert!(!has_metadata_absence_quorum(
         &[missing.clone(), offline.clone(), offline.clone(), offline],
         3
     ));
-    assert!(!has_replication_proxy_absence_quorum(
-        &[missing.clone(), missing.clone(), missing, None],
-        3
-    ));
+    assert!(!has_metadata_absence_quorum(&[missing.clone(), missing.clone(), missing, None], 3));
 }
 
 /// Read-only form of MinIO's GET-path dangling check: once
@@ -935,6 +934,27 @@ impl SetDisks {
         .await
     }
 
+    pub(in crate::set_disk) async fn versioned_put_head(&self, bucket: &str, object: &str) -> Result<GetObjectFileInfo> {
+        let lookup = ObjectOptions {
+            no_lock: true,
+            metadata_cache_safe: false,
+            suppress_read_repair: true,
+            versioned: true,
+            ..Default::default()
+        };
+        self.get_object_fileinfo_gated_inner(
+            bucket,
+            object,
+            &lookup,
+            false,
+            false,
+            MetadataReadPurpose::FullLayout,
+            DanglingRead::VersionedPut,
+        )
+        .await
+        .map_err(|err| to_object_err(err, vec![bucket, object]))
+    }
+
     pub(crate) fn get_object_info_for_replication_proxy<'a>(
         &'a self,
         bucket: &'a str,
@@ -1079,8 +1099,15 @@ impl SetDisks {
             include_part_checksums: true,
             ..opts.clone()
         };
-        self.read_latest_past_dangling_versions(bucket, object, &opts, read_data, MetadataReadPurpose::FullLayout, disks)
-            .await
+        self.read_latest_past_dangling_versions(
+            bucket,
+            object,
+            &opts,
+            read_data,
+            (MetadataReadPurpose::FullLayout, DanglingRead::SkipDanglingVersions),
+            disks,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1251,12 +1278,12 @@ impl SetDisks {
         #[cfg(not(feature = "diagnostic-read-version-caller"))]
         let metadata_read_result = metadata_read.await;
         let check_absence = |error: DiskError, complete_errors: Option<&[Option<DiskError>]>| {
-            if dangling_read == DanglingRead::RequireAbsenceQuorum
+            if matches!(dangling_read, DanglingRead::RequireAbsenceQuorum | DanglingRead::VersionedPut)
                 && matches!(
                     error,
                     DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound
                 )
-                && !complete_errors.is_some_and(|errors| has_replication_proxy_absence_quorum(errors, self.default_read_quorum()))
+                && !complete_errors.is_some_and(|errors| has_metadata_absence_quorum(errors, self.default_read_quorum()))
             {
                 DiskError::ErasureReadQuorum
             } else {
@@ -1302,7 +1329,9 @@ impl SetDisks {
         // Like MinIO, check for a dangling object after either metadata quorum
         // reduction fails; only a read-quorum failure is reclassified.
         let dangling_not_found = |err: &DiskError| {
-            if dangling_read == DanglingRead::ReportNotFound && *err == DiskError::ErasureReadQuorum {
+            if (dangling_read == DanglingRead::ReportNotFound || (dangling_read == DanglingRead::VersionedPut && !vid.is_empty()))
+                && *err == DiskError::ErasureReadQuorum
+            {
                 dangling_read_not_found(bucket, vid, &parts_metadata, &errs, metadata_fanout_complete)
             } else {
                 None
@@ -1310,7 +1339,7 @@ impl SetDisks {
         };
         let quorum = match quorum.map_err(|failure| {
             let err = failure.into_logged_error(&parts_metadata, &errs);
-            check_local_absence(dangling_not_found(&err).unwrap_or(err))
+            dangling_not_found(&err).unwrap_or_else(|| check_local_absence(err))
         }) {
             Ok(v) => v,
             Err(raw_err) => {
@@ -1320,7 +1349,7 @@ impl SetDisks {
                     && metadata_fanout_complete
                     && !is_meta_bucket
                     && let Some(snapshot) = self
-                        .read_latest_past_dangling_versions(bucket, object, opts, read_data, purpose, &disks)
+                        .read_latest_past_dangling_versions(bucket, object, opts, read_data, (purpose, dangling_read), &disks)
                         .await
                 {
                     rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, "reached");
@@ -1376,7 +1405,7 @@ impl SetDisks {
                         && metadata_fanout_complete
                         && !is_meta_bucket
                         && let Some(snapshot) = self
-                            .read_latest_past_dangling_versions(bucket, object, opts, read_data, purpose, &disks)
+                            .read_latest_past_dangling_versions(bucket, object, opts, read_data, (purpose, dangling_read), &disks)
                             .await
                     {
                         rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, "reached");
@@ -1399,9 +1428,15 @@ impl SetDisks {
                 super::metadata::SubWriteQuorumOverwriteEvidence::Witnessed => {
                     if vid.is_empty()
                         && dangling_read.skips_dangling_versions()
-                        && let Some(snapshot) =
-                            Box::pin(self.read_latest_past_dangling_versions(bucket, object, opts, read_data, purpose, &disks))
-                                .await
+                        && let Some(snapshot) = Box::pin(self.read_latest_past_dangling_versions(
+                            bucket,
+                            object,
+                            opts,
+                            read_data,
+                            (purpose, dangling_read),
+                            &disks,
+                        ))
+                        .await
                     {
                         rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, "reached");
                         record_get_stage_duration_if_enabled(
@@ -1656,7 +1691,7 @@ impl SetDisks {
         object: &'a str,
         opts: &'a ObjectOptions,
         read_data: bool,
-        purpose: MetadataReadPurpose,
+        (purpose, parent): (MetadataReadPurpose, DanglingRead),
         disks: &'a [Option<DiskStore>],
     ) -> futures::future::BoxFuture<'a, Option<GetObjectFileInfo>> {
         async move {
@@ -1773,7 +1808,13 @@ impl SetDisks {
                         read_data,
                         false,
                         purpose,
-                        DanglingRead::ReportNotFound,
+                        // Rechecking a candidate must not turn a transient loss
+                        // of votes into proof that this version never committed.
+                        if parent == DanglingRead::VersionedPut {
+                            DanglingRead::VersionedPut
+                        } else {
+                            DanglingRead::ReportNotFound
+                        },
                     )
                     .boxed()
                     .await
@@ -13142,6 +13183,44 @@ mod dangling_read_tests {
             .expect("versioned PUT should assign a version id");
         drop_version_from(set, bucket, object, v2, 3..DRIVES).await;
         (v1, v2)
+    }
+
+    #[tokio::test]
+    async fn versioned_put_requires_a_proven_head_or_absence() {
+        let bucket = "versioned-put-head";
+        let object = "torn/latest";
+        let (dirs, set) = dangling_test_set(bucket).await;
+        let (committed, _) = put_committed_below_dangling(&set, bucket, object).await;
+        let prior = set
+            .versioned_put_head(bucket, object)
+            .await
+            .expect("resolve the committed version");
+        assert_eq!(prior.fi().version_id, Some(committed));
+
+        let offline = set.disks.write().await[5].take().expect("drive five starts online");
+        let Err(err) = set.versioned_put_head(bucket, object).await else {
+            panic!("one offline drive could carry the missing vote for the newer version");
+        };
+        assert!(is_read_quorum_error(&err), "keep an uncertain predecessor: {err:?}");
+        set.disks.write().await[5] = Some(offline);
+        let created = put(&set, bucket, object, b"version three", true).await;
+        let latest = head(&set, bucket, object, None).await.expect("read the new version");
+        assert_eq!(latest.version_id, created.version_id);
+
+        put(&set, bucket, "torn/first", b"incomplete first write", true).await;
+        remove_object_from(&dirs, bucket, "torn/first", &[3, 4, 5]).await;
+        let Err(err) = set.versioned_put_head(bucket, "torn/first").await else {
+            panic!("a torn first version has no committed predecessor to select");
+        };
+        assert!(is_read_quorum_error(&err), "keep torn writes distinct from absence: {err:?}");
+
+        for disk in &mut set.disks.write().await[1..] {
+            *disk = None;
+        }
+        let Err(err) = set.versioned_put_head(bucket, "missing").await else {
+            panic!("one missing reply is not evidence of absence");
+        };
+        assert!(is_read_quorum_error(&err), "require a read quorum of definite misses: {err:?}");
     }
 
     /// Each drive's copy of `version_id`, or `None` where the drive lacks it.

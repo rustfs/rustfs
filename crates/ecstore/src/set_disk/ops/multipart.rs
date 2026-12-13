@@ -5873,9 +5873,17 @@ impl SetDisks {
                     .await?,
             );
         }
+        let order_single_pool = routing.is_none()
+            && Self::orders_single_pool_versions(bucket, opts, &write_context)
+            && !opts.is_inbound_multipart_replica();
+        let mut conditional_local_head = None;
         let conditional_current = match multipool_store {
             Some(store) if opts.http_preconditions.is_some() => store.read_current_for_put(bucket, object, opts).boxed().await?,
             Some(_) => None,
+            None if order_single_pool && opts.http_preconditions.is_some() => {
+                conditional_local_head = Some(self.single_pool_put_predecessor(bucket, object, opts).boxed().await?);
+                None
+            }
             None => {
                 if opts.http_preconditions.is_some()
                     && let Some(err) = self.check_write_precondition(bucket, object, opts).await
@@ -6663,10 +6671,46 @@ impl SetDisks {
         fi.size = object_size as i64;
         fi.mod_time = opts.mod_time;
         if fi.mod_time.is_none() {
-            let now = OffsetDateTime::now_utc();
             fi.mod_time = Some(match &predecessors {
-                Some(predecessors) => predecessors.commit_time(now)?,
-                None => now,
+                Some(predecessors) => predecessors.commit_time(OffsetDateTime::now_utc())?,
+                None if order_single_pool => {
+                    // Replay returns above without assigning a new time. The namespace
+                    // lock still protects any head read for a conditional completion.
+                    let head = match conditional_local_head {
+                        Some(head) => head,
+                        None => self.single_pool_put_predecessor(bucket, object, opts).boxed().await?,
+                    };
+                    // Only Create may have named a historical UUID. A legacy upload
+                    // can also lack the generation marker, so check that exact slot.
+                    // A suspended completion always publishes the current null slot.
+                    let historical = if opts.versioned
+                        && generated_version.is_none()
+                        && let Some(id) = source_condition.lineage.original_version_id.filter(|id| !id.is_nil())
+                        && head.version_id != Some(id)
+                    {
+                        let target = ObjectOptions {
+                            version_id: Some(id.to_string()),
+                            versioned: true,
+                            no_lock: true,
+                            metadata_cache_safe: false,
+                            suppress_read_repair: true,
+                            ..Default::default()
+                        };
+                        match self.get_object_info(bucket, object, &target).boxed().await {
+                            Ok(_) | Err(StorageError::MethodNotAllowed) => true,
+                            Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => false,
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        false
+                    };
+                    if historical {
+                        OffsetDateTime::now_utc()
+                    } else {
+                        head.commit_time()?
+                    }
+                }
+                None => OffsetDateTime::now_utc(),
             });
         }
 
