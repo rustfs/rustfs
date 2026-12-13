@@ -1683,14 +1683,12 @@ async fn run_conditional_generation_change(conditional: bool) {
     }
     let input = get_object_input(&bucket, object, None);
     let envelope = get_envelope(headers, http::Extensions::new());
-    let request = tokio::spawn(async move { get_object_gateway(&usecase, envelope, input).await });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while coordinator.global_waiter_count_for_test() != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("real GET must join the reserved cold-fill session");
+    let mut request = tokio::spawn(async move { get_object_gateway(&usecase, envelope, input).await });
+    tokio::select! {
+        () = producer.wait_for_waiter_for_test() => {}
+        _ = &mut request => panic!("real GET completed before joining the reserved cold-fill session"),
+    }
+    assert_eq!(coordinator.global_waiter_count_for_test(), 1);
 
     // The conditional case removes the new shards from every fixture disk.
     // A quorum acknowledgement can arrive before the final disk publishes them.
