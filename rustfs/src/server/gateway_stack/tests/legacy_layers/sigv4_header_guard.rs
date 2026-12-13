@@ -33,28 +33,42 @@ fn layer_document(message: &str) -> String {
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code><Message>{message}</Message></Error>")
 }
 
-/// `body` without the two things the gateway's document adds to the layer's: a line feed after the
-/// declaration and the request's `<RequestId>`, which every gateway error document names.
-fn without_the_gateway_additions(body: &str) -> String {
-    let body = body.replacen("?>\n<Error>", "?><Error>", 1);
-    match (body.find("<RequestId>"), body.find("</RequestId>")) {
-        (Some(start), Some(end)) => format!("{}{}", &body[..start], &body[end + "</RequestId>".len()..]),
-        _ => body,
-    }
+enum ErrorWriter {
+    Gateway,
+    Rustfs,
 }
 
 fn assert_refused_as_the_layer_refuses(answer: &Observed, message: &str, label: &str) {
+    assert_refusal(answer, message, label, ErrorWriter::Gateway);
+}
+
+fn assert_refusal(answer: &Observed, message: &str, label: &str, writer: ErrorWriter) {
     assert_eq!(answer.status, StatusCode::FORBIDDEN, "{label}: {}", answer.body);
-    assert_eq!(without_the_gateway_additions(&answer.body), layer_document(message), "{label}");
-    let request_id = answer
-        .headers
-        .get("x-amz-request-id")
-        .and_then(|id| id.to_str().ok())
-        .expect("a request id header");
-    assert!(
-        answer.body.contains(&format!("<RequestId>{request_id}</RequestId>")),
-        "{label}: {}",
-        answer.body
+    let id = |name: &str| {
+        let mut values = answer.headers.get_all(name).iter();
+        let value = values
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .expect("an ASCII identifier");
+        assert!(!value.is_empty() && values.next().is_none(), "{label}: expected one non-empty {name}");
+        value
+    };
+    let request_id = id("x-amz-request-id");
+    let host_element = match writer {
+        ErrorWriter::Gateway => format!("<HostId>{}</HostId>", id("x-amz-id-2")),
+        // The extension response is written by RustFS before the Gateway sees the request.
+        ErrorWriter::Rustfs => {
+            assert!(!answer.headers.contains_key("x-amz-id-2"), "{label}");
+            String::new()
+        }
+    };
+    assert_eq!(
+        answer.body,
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessDenied</Code><Message>{message}</Message>\
+             <RequestId>{request_id}</RequestId>{host_element}</Error>"
+        ),
+        "{label}"
     );
     assert_eq!(
         answer.headers.get(http::header::CONTENT_TYPE),
@@ -262,11 +276,11 @@ async fn unsigned_extension_headers_are_refused_before_the_handler_on_sigv4_and_
     for (name, value) in extension_headers {
         // SigV4 header-signed PUT with an unsigned extension header.
         let answer = observe(&stack, with_header(header_signed_put(HeaderMap::new()), name, value)).await;
-        assert_refused_as_the_layer_refuses(&answer, UNSIGNED, &format!("sigv4 header {name}"));
+        assert_refusal(&answer, UNSIGNED, &format!("sigv4 header {name}"), ErrorWriter::Rustfs);
 
         // SigV4 presigned PUT with an unsigned extension header.
         let answer = observe(&stack, with_header(presigned_put(HeaderMap::new()), name, value)).await;
-        assert_refused_as_the_layer_refuses(&answer, UNSIGNED, &format!("sigv4 presigned {name}"));
+        assert_refusal(&answer, UNSIGNED, &format!("sigv4 presigned {name}"), ErrorWriter::Rustfs);
 
         // SigV4 presigned DELETE with an unsigned extension header.
         let presigned_delete = signed_request_with_headers(
@@ -279,7 +293,7 @@ async fn unsigned_extension_headers_are_refused_before_the_handler_on_sigv4_and_
             HeaderMap::new(),
         );
         let answer = observe(&stack, with_header(presigned_delete, name, value)).await;
-        assert_refused_as_the_layer_refuses(&answer, UNSIGNED, &format!("sigv4 presigned delete {name}"));
+        assert_refusal(&answer, UNSIGNED, &format!("sigv4 presigned delete {name}"), ErrorWriter::Rustfs);
 
         // SigV2 header-signed request with an extension header.
         let v2_header = with_header(
@@ -288,7 +302,7 @@ async fn unsigned_extension_headers_are_refused_before_the_handler_on_sigv4_and_
             value,
         );
         let answer = observe(&stack, v2_header).await;
-        assert_refused_as_the_layer_refuses(&answer, UNSIGNED, &format!("sigv2 header {name}"));
+        assert_refusal(&answer, UNSIGNED, &format!("sigv2 header {name}"), ErrorWriter::Rustfs);
 
         // SigV2 presigned URL (including with appended SigV4 signed-headers query) with an extension header.
         let v2_presigned = request(
@@ -299,7 +313,7 @@ async fn unsigned_extension_headers_are_refused_before_the_handler_on_sigv4_and_
         .body(http_body_util::Empty::<Bytes>::new())
         .expect("sigv2 presigned request");
         let answer = observe(&stack, v2_presigned).await;
-        assert_refused_as_the_layer_refuses(&answer, UNSIGNED, &format!("sigv2 presigned {name}"));
+        assert_refusal(&answer, UNSIGNED, &format!("sigv2 presigned {name}"), ErrorWriter::Rustfs);
     }
     assert_eq!(probe.calls(), 0, "no handler may run when extension headers are unsigned");
 }
