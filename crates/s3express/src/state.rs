@@ -69,8 +69,40 @@ mod tuple_key_map {
 
 /// Maximum single append / put request size per AWS S3 Express One Zone specification (5 GiB).
 pub const MAX_SINGLE_APPEND_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// Minimum non-final multipart upload part size per AWS S3 / S3 Express specification (5 MiB).
+pub const MIN_MPU_PART_SIZE: u64 = 5 * 1024 * 1024;
 /// Maximum cumulative parts per directory object (MPU parts + appends).
 pub const MAX_OBJECT_PARTS: u32 = 10_000;
+
+/// Precomputed raw CRC digests over a segment's plaintext bytes so non-inline (`> 64 KiB` or
+/// zero-plaintext-in-state.json) appends never fall back to hashing `&[]` when combining CRCs!
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrecomputedSegmentCrcs {
+    pub crc32: Vec<u8>,
+    pub crc32c: Vec<u8>,
+    pub crc64nvme: Vec<u8>,
+}
+
+impl PrecomputedSegmentCrcs {
+    #[must_use]
+    pub fn compute(data: &[u8]) -> Self {
+        Self {
+            crc32: ExpressChecksumAlgorithm::Crc32.compute_raw(data),
+            crc32c: ExpressChecksumAlgorithm::Crc32c.compute_raw(data),
+            crc64nvme: ExpressChecksumAlgorithm::Crc64Nvme.compute_raw(data),
+        }
+    }
+
+    #[must_use]
+    pub fn for_algorithm(&self, alg: ExpressChecksumAlgorithm) -> Option<&[u8]> {
+        match alg {
+            ExpressChecksumAlgorithm::Crc32 => Some(&self.crc32),
+            ExpressChecksumAlgorithm::Crc32c => Some(&self.crc32c),
+            ExpressChecksumAlgorithm::Crc64Nvme => Some(&self.crc64nvme),
+            ExpressChecksumAlgorithm::Sha1 | ExpressChecksumAlgorithm::Sha256 => None,
+        }
+    }
+}
 /// Threshold above which inline data promotes to an immutable physical segment.
 pub const INLINE_DATA_THRESHOLD_BYTES: usize = 64 * 1024;
 /// Default Rename idempotency token retention window (1 hour).
@@ -276,24 +308,97 @@ pub struct AccessPointScope {
 }
 
 impl AccessPointScope {
-    /// Enforce access point scope (permissions + prefixes) for an operation and optional key.
+    /// Validate permissions and prefixes on `CreateAccessPoint` / `PutAccessPointScope` per AWS S3 Express rules.
+    pub fn validate(&self) -> Result<(), ExpressError> {
+        const VALID_PERMISSIONS: &[&str] = &[
+            "GetObject",
+            "GetObjectAttributes",
+            "ListMultipartUploadParts",
+            "ListBucket",
+            "ListBucketMultipartUploads",
+            "PutObject",
+            "DeleteObject",
+            "AbortMultipartUpload",
+            "*",
+        ];
+        for p in &self.permissions {
+            if !VALID_PERMISSIONS.iter().any(|valid| valid.eq_ignore_ascii_case(p)) {
+                return Err(ExpressError::InvalidArgument(format!(
+                    "Unsupported access point scope permission '{p}'"
+                )));
+            }
+        }
+        for prefix in &self.prefixes {
+            if prefix.is_empty() {
+                return Err(ExpressError::InvalidArgument(
+                    "Access point scope prefix cannot be empty".into(),
+                ));
+            }
+            if prefix != "*" && !prefix.ends_with('/') && !prefix.ends_with("/*") {
+                return Err(ExpressError::InvalidArgument(format!(
+                    "Access point scope prefix '{prefix}' must end with '/' or '/*'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if `key` falls within the access point's allowed prefixes (or if `prefixes` is empty).
+    #[must_use]
+    pub fn matches_key(&self, key: &str) -> bool {
+        if self.prefixes.is_empty() {
+            return true;
+        }
+        self.prefixes.iter().any(|prefix| {
+            let clean = prefix.trim_end_matches('*');
+            if clean.is_empty() {
+                true
+            } else if clean.ends_with('/') {
+                key.starts_with(clean)
+            } else {
+                key == clean || key.starts_with(&format!("{clean}/"))
+            }
+        })
+    }
+
+    /// Returns `true` if a `ListObjectsV2` / `ListMultipartUploads` request `prefix` can overlap
+    /// with at least one allowed scope prefix (rejecting disjoint prefixes like `private/` when scoped to `public/`).
+    #[must_use]
+    pub fn allows_list_prefix(&self, req_prefix: &str) -> bool {
+        if self.prefixes.is_empty() || req_prefix.is_empty() {
+            return true;
+        }
+        self.prefixes.iter().any(|prefix| {
+            let clean = prefix.trim_end_matches('*');
+            clean.is_empty() || req_prefix.starts_with(clean) || clean.starts_with(req_prefix)
+        })
+    }
+
+    /// Enforce exact 1-to-1 AWS S3 Express access point scope (permissions + prefixes).
     pub fn check_access(&self, op_name: &str, key: Option<&str>) -> Result<(), ExpressError> {
-        let is_read = matches!(
-            op_name,
-            "GetObject" | "HeadObject" | "GetObjectAttributes" | "ListObjectsV2" | "ListParts" | "ListMultipartUploads" | "HeadBucket" | "CreateSession"
-        );
-        let is_write = matches!(
-            op_name,
-            "PutObject" | "DeleteObject" | "DeleteObjects" | "CopyObject" | "CreateMultipartUpload" | "UploadPart" | "UploadPartCopy" | "CompleteMultipartUpload" | "AbortMultipartUpload"
-        );
         if !self.permissions.is_empty() {
-            let allowed = self.permissions.iter().any(|p| {
-                (is_read && p.eq_ignore_ascii_case("GetObject"))
-                    || (is_read && p.eq_ignore_ascii_case("ListBucket"))
-                    || (is_write && p.eq_ignore_ascii_case("PutObject"))
-                    || (is_write && p.eq_ignore_ascii_case("DeleteObject"))
-                    || p == "*"
-            });
+            let has = |perm: &str| {
+                self.permissions
+                    .iter()
+                    .any(|p| p == "*" || p.eq_ignore_ascii_case(perm))
+            };
+            let allowed = match op_name {
+                "GetObject" | "HeadObject" => has("GetObject"),
+                "GetObjectAttributes" => has("GetObjectAttributes") || has("GetObject"),
+                "ListParts" => has("ListMultipartUploadParts") || has("GetObject"),
+                "ListObjectsV2" | "HeadBucket" => has("ListBucket"),
+                "ListMultipartUploads" => has("ListBucketMultipartUploads") || has("ListBucket"),
+                "PutObject"
+                | "CreateMultipartUpload"
+                | "UploadPart"
+                | "CompleteMultipartUpload"
+                | "CopyObject"
+                | "UploadPartCopy" => has("PutObject"),
+                "DeleteObject" | "DeleteObjects" => has("DeleteObject"),
+                "AbortMultipartUpload" => has("AbortMultipartUpload"),
+                "CreateSession" => !self.permissions.is_empty(),
+                _ => false,
+            };
             if !allowed {
                 return Err(ExpressError::AccessDenied(format!(
                     "Access point scope permissions do not allow '{op_name}'"
@@ -303,16 +408,11 @@ impl AccessPointScope {
         if !self.prefixes.is_empty()
             && let Some(k) = key
             && !k.is_empty()
+            && !self.matches_key(k)
         {
-            let matched = self.prefixes.iter().any(|prefix| {
-                let clean = prefix.trim_end_matches('*');
-                k.starts_with(clean)
-            });
-            if !matched {
-                return Err(ExpressError::AccessDenied(format!(
-                    "Object key '{k}' is outside access point scope prefixes"
-                )));
-            }
+            return Err(ExpressError::AccessDenied(format!(
+                "Object key '{k}' is outside access point scope prefixes"
+            )));
         }
         Ok(())
     }
@@ -457,6 +557,9 @@ pub enum ZonalCommand {
         checksum_algorithm: Option<ExpressChecksumAlgorithm>,
         checksum_type: Option<ExpressChecksumType>,
         segment_checksum_raw: Option<Vec<u8>>,
+        /// Precomputed raw CRCs over the plaintext payload for non-inline (`> 64 KiB`) automatic append combining.
+        #[serde(default)]
+        segment_precomputed_crcs: Option<PrecomputedSegmentCrcs>,
         /// When inline data was promoted to an immutable physical segment before append, pass promoted segment.
         promoted_base_segment: Option<PhysicalSegmentRef>,
         now_unix: i64,
@@ -496,6 +599,9 @@ pub enum ZonalCommand {
         bucket_instance_id: Uuid,
         upload_id: String,
         requested_parts: Vec<(u32, String)>,
+        /// Optional per-part expected checksums supplied in `<CompleteMultipartUpload><Part>` XML.
+        #[serde(default)]
+        requested_part_checksums: BTreeMap<u32, (ExpressChecksumAlgorithm, String)>,
         expected_mpu_object_size: Option<u64>,
         conditions: ObjectConditions,
         now_unix: i64,
@@ -867,6 +973,7 @@ impl ZonalStateMachine {
                 checksum_algorithm,
                 checksum_type,
                 segment_checksum_raw,
+                segment_precomputed_crcs,
                 promoted_base_segment,
                 now_unix,
             } => {
@@ -886,6 +993,7 @@ impl ZonalStateMachine {
                     checksum_algorithm,
                     checksum_type,
                     segment_checksum_raw,
+                    segment_precomputed_crcs.as_ref(),
                     promoted_base_segment,
                     now_unix,
                 )?;
@@ -980,6 +1088,7 @@ impl ZonalStateMachine {
                 bucket_instance_id,
                 upload_id,
                 requested_parts,
+                requested_part_checksums,
                 expected_mpu_object_size,
                 conditions,
                 now_unix,
@@ -989,6 +1098,7 @@ impl ZonalStateMachine {
                 bucket_instance_id,
                 &upload_id,
                 &requested_parts,
+                &requested_part_checksums,
                 expected_mpu_object_size,
                 &conditions,
                 now_unix,
@@ -1025,6 +1135,14 @@ impl ZonalStateMachine {
                     .ok_or_else(|| ExpressError::NoSuchBucket(record.bucket_name.clone()))?;
                 if b.state != DirectoryBucketState::Active || b.bucket_instance_id != record.bucket_instance_id {
                     return Err(ExpressError::NoSuchBucket(record.bucket_name.clone()));
+                }
+                if b.account_id != record.account_id {
+                    return Err(ExpressError::AccessDenied(
+                        "Cannot create an access point owned by a different account than the backing directory bucket".into(),
+                    ));
+                }
+                if let Some(ref scope) = record.scope {
+                    scope.validate()?;
                 }
                 let parsed = validate_directory_access_point_name(&record.name, Some(&b.zone_id))?;
                 let map_key = (record.account_id.clone(), parsed.full_name.clone());
@@ -1078,6 +1196,7 @@ impl ZonalStateMachine {
                 name,
                 scope,
             } => {
+                scope.validate()?;
                 let ap = self
                     .access_points
                     .get_mut(&(account_id, name.clone()))
@@ -1096,13 +1215,9 @@ impl ZonalStateMachine {
                 CommandResult::Empty
             }
             ZonalCommand::TagResource { resource_arn, tags } => {
-                let bucket_suffix = resource_arn.rsplit_once(":bucket/").map(|(_, name)| name);
-                let ap_suffix = resource_arn.rsplit_once(":accesspoint/").map(|(_, name)| name);
                 let mut found = false;
                 for b in self.buckets.values_mut() {
-                    if b.state == DirectoryBucketState::Active
-                        && (b.arn == resource_arn || bucket_suffix.is_some_and(|n| b.name == n))
-                    {
+                    if b.state == DirectoryBucketState::Active && b.arn == resource_arn {
                         for (k, v) in &tags {
                             b.tags.insert(k.clone(), v.clone());
                         }
@@ -1113,7 +1228,7 @@ impl ZonalStateMachine {
                 }
                 if !found {
                     for ap in self.access_points.values_mut() {
-                        if ap.arn == resource_arn || ap_suffix.is_some_and(|n| ap.name == n) {
+                        if ap.arn == resource_arn {
                             for (k, v) in &tags {
                                 ap.tags.insert(k.clone(), v.clone());
                             }
@@ -1133,13 +1248,9 @@ impl ZonalStateMachine {
                 resource_arn,
                 tag_keys,
             } => {
-                let bucket_suffix = resource_arn.rsplit_once(":bucket/").map(|(_, name)| name);
-                let ap_suffix = resource_arn.rsplit_once(":accesspoint/").map(|(_, name)| name);
                 let mut found = false;
                 for b in self.buckets.values_mut() {
-                    if b.state == DirectoryBucketState::Active
-                        && (b.arn == resource_arn || bucket_suffix.is_some_and(|n| b.name == n))
-                    {
+                    if b.state == DirectoryBucketState::Active && b.arn == resource_arn {
                         for k in &tag_keys {
                             b.tags.remove(k);
                         }
@@ -1150,7 +1261,7 @@ impl ZonalStateMachine {
                 }
                 if !found {
                     for ap in self.access_points.values_mut() {
-                        if ap.arn == resource_arn || ap_suffix.is_some_and(|n| ap.name == n) {
+                        if ap.arn == resource_arn {
                             for k in &tag_keys {
                                 ap.tags.remove(k);
                             }
@@ -1194,6 +1305,7 @@ impl ZonalStateMachine {
         checksum_algorithm: Option<ExpressChecksumAlgorithm>,
         checksum_type: Option<ExpressChecksumType>,
         segment_checksum_raw: Option<Vec<u8>>,
+        segment_precomputed_crcs: Option<&PrecomputedSegmentCrcs>,
         promoted_base_segment: Option<PhysicalSegmentRef>,
         now_unix: i64,
     ) -> Result<CommandResult, ExpressError> {
@@ -1341,19 +1453,47 @@ impl ZonalStateMachine {
                                 "Object has reached maximum cumulative part limit of {MAX_OBJECT_PARTS}"
                             )));
                         }
+
+                        // Guard against stale pre-lock segment AAD seal: never mutate `new_segment.segment_id`
+                        // or substitute a mismatched `object_id`, because AES-256-GCM AAD was bound to
+                        // `(bucket_instance_id, new_object_id, new_segment.segment_id, attempt_id)`.
+                        let expected_seg_id = u32::try_from(if promoted_base_segment.is_some() {
+                            1
+                        } else {
+                            cur.segments.len()
+                        })
+                        .unwrap_or(u32::MAX);
+                        if cur.object_id != new_object_id
+                            || (new_segment.encryption.is_some() && new_segment.segment_id != expected_seg_id)
+                        {
+                            return Err(ExpressError::Custom {
+                                status: 409,
+                                code: "RetryAppendSeal".into(),
+                                message: "Concurrent object mutation changed append encryption identity; retry seal".into(),
+                            });
+                        }
+
                         let new_checksum = match (&cur.checksum, checksum_algorithm, segment_checksum_raw) {
                             (Some(cur_cs), Some(alg), Some(raw)) => {
                                 Some(cur_cs.append_segment(alg, raw, new_segment.plain_len)?)
                             }
                             (Some(cur_cs), None, None) => {
-                                // Compute checksum automatically if inline bytes provided or keep existing when 0-len append
+                                // Combine precomputed CRC over actual plaintext (never fall back to `&[]` for plain_len > 0!)
                                 if new_segment.plain_len == 0 {
                                     Some(cur_cs.clone())
-                                } else {
-                                    let raw = cur_cs
-                                        .algorithm
-                                        .compute_raw(new_segment.inline_bytes.as_deref().unwrap_or(&[]));
+                                } else if let Some(raw) = segment_precomputed_crcs
+                                    .and_then(|crcs| crcs.for_algorithm(cur_cs.algorithm))
+                                {
+                                    Some(cur_cs.append_segment(cur_cs.algorithm, raw.to_vec(), new_segment.plain_len)?)
+                                } else if let Some(ref inline) = new_segment.inline_bytes {
+                                    let raw = cur_cs.algorithm.compute_raw(inline);
                                     Some(cur_cs.append_segment(cur_cs.algorithm, raw, new_segment.plain_len)?)
+                                } else {
+                                    return Err(ExpressError::InvalidDigest(format!(
+                                        "Missing {} digest for non-inline append of {} bytes",
+                                        cur_cs.algorithm.as_str(),
+                                        new_segment.plain_len
+                                    )));
                                 }
                             }
                             (None, Some(alg), Some(raw)) => {
@@ -1369,7 +1509,9 @@ impl ZonalStateMachine {
                         } else {
                             cur.segments.clone()
                         };
-                        new_segment.segment_id = u32::try_from(next_segments.len()).unwrap_or(u32::MAX);
+                        if new_segment.encryption.is_none() {
+                            new_segment.segment_id = expected_seg_id;
+                        }
                         new_segment.offset_in_object = cur.logical_size;
                         next_segments.push(new_segment.clone());
 
@@ -1434,6 +1576,8 @@ impl ZonalStateMachine {
 
         let fingerprint = compute_rename_fingerprint(source_key, dest_key, source_conditions, dest_conditions);
         let b = self.active_bucket_mut(bucket_name, Some(bucket_instance_id))?;
+        // Prune expired rename idempotency entries so state.json stays bounded
+        b.rename_idempotency.retain(|_, r| r.expires_at_unix > now_unix);
 
         // Step 1: Check persistent idempotency ledger BEFORE checking current object state!
         if let Some(tok) = client_token {
@@ -1573,6 +1717,7 @@ impl ZonalStateMachine {
         bucket_instance_id: Uuid,
         upload_id: &str,
         requested_parts: &[(u32, String)],
+        requested_part_checksums: &BTreeMap<u32, (ExpressChecksumAlgorithm, String)>,
         expected_mpu_object_size: Option<u64>,
         conditions: &ObjectConditions,
         now_unix: i64,
@@ -1589,7 +1734,8 @@ impl ZonalStateMachine {
             .ok_or_else(|| ExpressError::NoSuchUpload(upload_id.to_owned()))?;
         check_write_conditions(b.objects.get(&upload.key), conditions)?;
 
-        // Verify strictly ascending contiguous part numbers 1..=N and matching ETags!
+        // Verify strictly ascending contiguous part numbers 1..=N, 5 MiB non-final part minimum,
+        // matching ETags, and per-part checksums if supplied!
         let mut prev_num = 0u32;
         let mut total_size = 0u64;
         let mut segments = Vec::with_capacity(requested_parts.len());
@@ -1612,10 +1758,41 @@ impl ZonalStateMachine {
             let stored = upload.parts.get(part_num).ok_or_else(|| {
                 ExpressError::InvalidPart(format!("Part {part_num} not found for upload {upload_id}"))
             })?;
+            // Enforce AWS 5 MiB EntityTooSmall on every non-final part
+            if idx + 1 < requested_parts.len() && stored.size < MIN_MPU_PART_SIZE {
+                return Err(ExpressError::Custom {
+                    status: 400,
+                    code: "EntityTooSmall".into(),
+                    message: format!(
+                        "Your proposed upload part {part_num} ({} bytes) is smaller than the minimum allowed size of {MIN_MPU_PART_SIZE} bytes",
+                        stored.size
+                    ),
+                });
+            }
             if normalize_etag(&stored.etag) != normalize_etag(req_etag) {
                 return Err(ExpressError::InvalidPart(format!(
                     "ETag mismatch for part {part_num}"
                 )));
+            }
+            // Verify optional per-part checksum supplied in CompleteMultipartUpload XML
+            if let Some((req_alg, req_b64)) = requested_part_checksums.get(part_num) {
+                if upload.checksum_algorithm != Some(*req_alg) {
+                    return Err(ExpressError::InvalidRequest(format!(
+                        "Checksum algorithm {} for part {part_num} does not match upload checksum algorithm",
+                        req_alg.as_str()
+                    )));
+                }
+                let Some(ref stored_raw) = stored.checksum_raw else {
+                    return Err(ExpressError::InvalidPart(format!(
+                        "Part {part_num} has no stored checksum to validate"
+                    )));
+                };
+                let stored_b64 = base64_simd::STANDARD.encode_to_string(stored_raw);
+                if stored_b64 != req_b64.trim() {
+                    return Err(ExpressError::BadDigest(format!(
+                        "Checksum mismatch for part {part_num}"
+                    )));
+                }
             }
             // Preserve each part segment's immutable creation `segment_id` so AES-GCM AAD
             // verification on non-inline readback matches the identity sealed during UploadPart.
@@ -1707,7 +1884,9 @@ impl ZonalStateMachine {
 
     /// Snapshot-isolated `ListObjectsV2` on a directory bucket:
     /// - Validates delimiter (`/` only), prefix trailing `/` rule, and forbids `start-after`.
+    /// - Enforces optional Access Point prefix scope BEFORE grouping CommonPrefixes or paginating `max_keys`.
     /// - Merges active object keys AND in-progress MPU keys into `CommonPrefixes` (per AWS S3 Express spec).
+    /// - Returns `IsTruncated=false` with no token when `max_keys == 0` (per S3 specification).
     /// - Produces tamper-proof HMAC-signed continuation tokens bound to `(bucket_instance_id, params_hash, cursor)`.
     #[allow(clippy::too_many_arguments)]
     pub fn list_objects_v2(
@@ -1718,6 +1897,7 @@ impl ZonalStateMachine {
         start_after: Option<&str>,
         continuation_token: Option<&str>,
         max_keys: usize,
+        ap_scope: Option<&AccessPointScope>,
         token_mac_key: &[u8; 32],
         now_unix: i64,
     ) -> Result<DirectoryListPage, ExpressError> {
@@ -1729,6 +1909,14 @@ impl ZonalStateMachine {
             .ok_or_else(|| ExpressError::NoSuchBucket(bucket_name.to_owned()))?;
 
         let prefix_str = prefix.unwrap_or("");
+        if let Some(scope) = ap_scope
+            && !scope.allows_list_prefix(prefix_str)
+        {
+            return Err(ExpressError::AccessDenied(format!(
+                "ListObjectsV2 prefix '{prefix_str}' is outside access point scope prefixes"
+            )));
+        }
+
         let delim = delimiter.filter(|d| !d.is_empty());
         let params_hash = list_params_hash(b.bucket_instance_id, delim, prefix_str);
         let resume_after: Option<String> = if let Some(tok) = continuation_token {
@@ -1737,10 +1925,27 @@ impl ZonalStateMachine {
             None
         };
 
-        // Collect deduplicated entries: (sort_key, Option<DirectoryObjectEntry> for object vs None for CommonPrefix)
+        let limit = max_keys.min(1000);
+        if limit == 0 {
+            return Ok(DirectoryListPage {
+                contents: Vec::new(),
+                common_prefixes: Vec::new(),
+                is_truncated: false,
+                next_continuation_token: None,
+                key_count: 0,
+                snapshot_commit_index: self.applied_index,
+            });
+        }
+
+        // Collect deduplicated entries filtered by AP scope BEFORE CommonPrefixes grouping & pagination
         let mut items: BTreeMap<String, Option<DirectoryObjectEntry>> = BTreeMap::new();
         for (k, entry) in &b.objects {
             if !k.starts_with(prefix_str) {
+                continue;
+            }
+            if let Some(scope) = ap_scope
+                && !scope.matches_key(k)
+            {
                 continue;
             }
             if let Some(d) = delim {
@@ -1759,6 +1964,11 @@ impl ZonalStateMachine {
                 if !up.key.starts_with(prefix_str) {
                     continue;
                 }
+                if let Some(scope) = ap_scope
+                    && !scope.matches_key(&up.key)
+                {
+                    continue;
+                }
                 let tail = &up.key[prefix_str.len()..];
                 if let Some(pos) = tail.find(d) {
                     let cp = format!("{}{}", prefix_str, &tail[..pos + d.len()]);
@@ -1767,7 +1977,6 @@ impl ZonalStateMachine {
             }
         }
 
-        let limit = max_keys.min(1000);
         let mut contents = Vec::new();
         let mut common_prefixes = Vec::new();
         let mut last_returned: Option<String> = None;
@@ -2379,6 +2588,7 @@ mod tests {
                     checksum_algorithm: Some(ExpressChecksumAlgorithm::Crc64Nvme),
                     checksum_type: Some(ExpressChecksumType::FullObject),
                     segment_checksum_raw: Some(c1),
+                    segment_precomputed_crcs: None,
                     promoted_base_segment: None,
                     now_unix: 1001,
                 },
@@ -2409,6 +2619,7 @@ mod tests {
                     checksum_algorithm: Some(ExpressChecksumAlgorithm::Crc64Nvme),
                     checksum_type: Some(ExpressChecksumType::FullObject),
                     segment_checksum_raw: Some(ExpressChecksumAlgorithm::Crc64Nvme.compute_raw(b"dup")),
+                    segment_precomputed_crcs: None,
                     promoted_base_segment: None,
                     now_unix: 1002,
                 },
@@ -2437,6 +2648,7 @@ mod tests {
                     checksum_algorithm: Some(ExpressChecksumAlgorithm::Crc64Nvme),
                     checksum_type: Some(ExpressChecksumType::FullObject),
                     segment_checksum_raw: Some(ExpressChecksumAlgorithm::Crc64Nvme.compute_raw(d2)),
+                    segment_precomputed_crcs: None,
                     promoted_base_segment: None,
                     now_unix: 1003,
                 },
@@ -2574,8 +2786,8 @@ mod tests {
                 record: AccessPointRecord {
                     name: "ap1--use1-az4--xa-s3".into(),
                     alias: "ap1--use1-az4--xa-s3".into(),
-                    arn: "arn:aws:s3express:us-east-1:123456789012:accesspoint/ap1--use1-az4--xa-s3".into(),
-                    account_id: "123456789012".into(),
+                    arn: "arn:aws:s3express:us-east-1:111122223333:accesspoint/ap1--use1-az4--xa-s3".into(),
+                    account_id: "111122223333".into(),
                     region: "us-east-1".into(),
                     bucket_name: bkt,
                     bucket_instance_id: inst,

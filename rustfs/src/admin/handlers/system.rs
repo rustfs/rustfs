@@ -1086,24 +1086,49 @@ impl S3ExpressCapabilities {
                 .collect();
             (azs, zlist)
         } else {
-            let default_zone = std::env::var(rustfs_s3express::zones::ENV_RUSTFS_ZONE_ID)
+            let pool_count = crate::runtime_sources::current_object_store_handle()
+                .map(|s| s.pools.len().max(1))
+                .unwrap_or(1);
+            let zones_env = std::env::var(rustfs_s3express::zones::ENV_RUSTFS_ZONES)
                 .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "use1-az1".to_owned());
-            (
-                vec![default_zone.clone()],
-                vec![S3ExpressZonePoolCapability {
-                    zone_id: default_zone,
+                .unwrap_or_default();
+            let single_zone = std::env::var(rustfs_s3express::zones::ENV_RUSTFS_ZONE_ID)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let parsed = if !zones_env.trim().is_empty() {
+                rustfs_s3express::zones::ZoneTopologyRegistry::parse_zones_env(&zones_env, pool_count).unwrap_or_default()
+            } else if let Some(z) = single_zone {
+                rustfs_s3express::zones::ZoneTopologyRegistry::parse_zones_env(&z, pool_count).unwrap_or_default()
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            let mut by_zone: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
+            for (idx, z) in parsed {
+                by_zone.entry(z).or_default().push(idx);
+            }
+            let azs: Vec<String> = by_zone.keys().cloned().collect();
+            let zlist: Vec<S3ExpressZonePoolCapability> = by_zone
+                .into_iter()
+                .map(|(zone_id, pool_indices)| S3ExpressZonePoolCapability {
+                    zone_id,
                     pool_uuids: Vec::new(),
-                    pool_indices: vec![0],
-                }],
-            )
+                    pool_indices,
+                })
+                .collect();
+            (azs, zlist)
         };
+        let enabled = !available_zones.is_empty();
         Self {
             contract_version: 1,
-            status: CapabilityStatus::supported().with_reason("S3 Express One Zone directory buckets enabled"),
-            directory_read_v1: true,
-            directory_write_v1: true,
+            status: if enabled {
+                CapabilityStatus::supported().with_reason("S3 Express One Zone directory buckets enabled")
+            } else {
+                CapabilityStatus::unsupported()
+                    .with_reason("S3 Express One Zone requires RUSTFS_ZONES or RUSTFS_ZONE_ID pool-to-AZ configuration")
+            },
+            directory_read_v1: enabled,
+            directory_write_v1: enabled,
             available_zones,
             zones,
         }

@@ -25,7 +25,8 @@ use crate::app::{RequestEnvelope, dto_values, multipart_usecase::DefaultMultipar
 use crate::runtime_sources::AppContext;
 use crate::storage_api::server::http::access::access_owned::object_commit::{
     CopyObjectAuthorization, CopySourceObject, authorize_complete_multipart_upload, authorize_copy_object,
-    authorize_upload_part_copy, check_copy_source_owner,
+    authorize_copy_object_destination_for_directory_source, authorize_upload_part_copy,
+    authorize_upload_part_copy_destination_for_directory_source, check_copy_source_owner,
 };
 use futures::future::BoxFuture;
 use rustfs_gateway::{CopySourceForm, Req, Resp, dto};
@@ -88,10 +89,20 @@ impl Served for dto::CopyObject {
             let input = request.input();
             let source = copy_source(request)?;
             let app_ctx = server.app_context();
-            if let Some(CopySourceValue::Bucket { bucket: src_b, key: src_k, .. }) = &source
+            let version_id = request_version_id(envelope);
+            if let Some(CopySourceValue::Bucket { bucket: src_b, key: src_k, version_id: src_ver }) = &source
                 && let Some(src_target) =
                     crate::app::express_usecase::ExpressUsecase::resolve_directory_target(app_ctx.as_deref(), src_b).await
             {
+                if crate::auth::extract_s3_express_session_token(envelope.uri(), envelope.headers())
+                    .map_err(|msg| s3_error!(InvalidArgument, "{msg}"))?
+                    .is_some()
+                {
+                    return Err(s3_error!(
+                        AccessDenied,
+                        "S3 Express session tokens cannot authorize writes to a general-purpose bucket"
+                    ));
+                }
                 super::s3_express::authorize_directory_operation(
                     app_ctx.as_deref(),
                     envelope,
@@ -101,14 +112,25 @@ impl Served for dto::CopyObject {
                     None,
                 )
                 .await?;
-                return crate::storage_api::server::http::access::authorize_object_request(
-                    envelope,
-                    input.bucket.as_str(),
-                    input.key.as_str(),
-                    None,
-                    rustfs_policy::policy::action::Action::S3Action(rustfs_policy::policy::action::S3Action::PutObjectAction),
-                )
-                .await;
+                let facts = CopyObjectAuthorization {
+                    bucket: input.bucket.as_str(),
+                    key: input.key.as_str(),
+                    source: Some(CopySourceObject {
+                        bucket: src_b,
+                        key: src_k,
+                        version_id: src_ver.as_deref(),
+                    }),
+                    query_version: version_id.as_deref(),
+                    tagging: input.tagging.as_deref(),
+                    tagging_directive: input.tagging_directive.as_ref().map(|value| value.as_str()),
+                    retain_until: retain_until_with_offset(
+                        input.object_lock_retain_until_date.as_ref(),
+                        request.context().object_lock_retain_until_offset_seconds(),
+                    )?,
+                    legal_hold: input.object_lock_legal_hold_status.is_some(),
+                    retention: input.object_lock_mode.is_some() || input.object_lock_retain_until_date.is_some(),
+                };
+                return authorize_copy_object_destination_for_directory_source(envelope, &server, facts).await;
             }
             let source = match &source {
                 Some(CopySourceValue::Bucket { bucket, key, version_id }) => Some(CopySourceObject {
@@ -118,7 +140,6 @@ impl Served for dto::CopyObject {
                 }),
                 _ => None,
             };
-            let version_id = request_version_id(envelope);
             let facts = CopyObjectAuthorization {
                 bucket: input.bucket.as_str(),
                 key: input.key.as_str(),
@@ -202,10 +223,19 @@ impl Served for dto::UploadPartCopy {
             let input = request.input();
             let source = copy_source(request)?;
             let app_ctx = server.app_context();
-            if let Some(CopySourceValue::Bucket { bucket: src_b, key: src_k, .. }) = &source
+            if let Some(CopySourceValue::Bucket { bucket: src_b, key: src_k, version_id: src_ver }) = &source
                 && let Some(src_target) =
                     crate::app::express_usecase::ExpressUsecase::resolve_directory_target(app_ctx.as_deref(), src_b).await
             {
+                if crate::auth::extract_s3_express_session_token(envelope.uri(), envelope.headers())
+                    .map_err(|msg| s3_error!(InvalidArgument, "{msg}"))?
+                    .is_some()
+                {
+                    return Err(s3_error!(
+                        AccessDenied,
+                        "S3 Express session tokens cannot authorize writes to a general-purpose bucket"
+                    ));
+                }
                 super::s3_express::authorize_directory_operation(
                     app_ctx.as_deref(),
                     envelope,
@@ -215,14 +245,19 @@ impl Served for dto::UploadPartCopy {
                     None,
                 )
                 .await?;
-                return crate::storage_api::server::http::access::authorize_object_request(
+                authorize_upload_part_copy_destination_for_directory_source(
                     envelope,
+                    &server,
                     input.bucket.as_str(),
                     input.key.as_str(),
-                    None,
-                    rustfs_policy::policy::action::Action::S3Action(rustfs_policy::policy::action::S3Action::PutObjectAction),
+                    CopySourceObject {
+                        bucket: src_b,
+                        key: src_k,
+                        version_id: src_ver.as_deref(),
+                    },
                 )
-                .await;
+                .await?;
+                return check_copy_source_owner(envelope.headers());
             }
             let source = match &source {
                 Some(CopySourceValue::Bucket { bucket, key, version_id }) => Some(CopySourceObject {
@@ -250,21 +285,35 @@ impl Served for dto::UploadPartCopy {
                 key: ref src_k,
                 ..
             } = source
-                && let Some(dest_target) = crate::app::express_usecase::ExpressUsecase::resolve_directory_target(
+            {
+                if let Some(dest_target) = crate::app::express_usecase::ExpressUsecase::resolve_directory_target(
                     context.as_deref(),
                     request.input().bucket.as_str(),
                 )
                 .await
-            {
-                return super::s3_express::execute_upload_part_copy(
-                    context.as_deref(),
-                    envelope,
-                    &dest_target,
-                    src_b,
-                    src_k,
-                    request.into_input(),
-                )
-                .await;
+                {
+                    return super::s3_express::execute_upload_part_copy(
+                        context.as_deref(),
+                        envelope,
+                        &dest_target,
+                        src_b,
+                        src_k,
+                        request.into_input(),
+                    )
+                    .await;
+                }
+                if let Some(src_target) =
+                    crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), src_b).await
+                {
+                    return super::s3_express::execute_upload_part_copy_from_directory_to_general(
+                        context.as_deref(),
+                        envelope,
+                        &src_target,
+                        src_k,
+                        request.into_input(),
+                    )
+                    .await;
+                }
             }
             let input = request.into_input();
             let input = UploadPartCopyWriteInput {

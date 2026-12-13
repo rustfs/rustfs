@@ -244,6 +244,7 @@ impl Operation for AddCannedPolicy {
             );
             S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
         })?;
+        crate::app::express_usecase::revoke_express_iam_policy_cluster_wide(None).await;
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "policy".to_string(),
@@ -371,6 +372,7 @@ impl Operation for RemoveCannedPolicy {
             );
             S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
         })?;
+        crate::app::express_usecase::revoke_express_iam_policy_cluster_wide(None).await;
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "policy".to_string(),
@@ -509,6 +511,15 @@ impl Operation for SetPolicyForUserOrGroup {
                 );
                 S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
             })?;
+        if !query.is_group {
+            crate::app::express_usecase::revoke_express_principal_cluster_wide(None, &query.user_or_group).await;
+        } else if let Ok(desc) = iam_store.get_group_description(&query.user_or_group).await {
+            for member in desc.members {
+                crate::app::express_usecase::revoke_express_principal_cluster_wide(None, &member).await;
+            }
+        } else {
+            crate::app::express_usecase::revoke_express_iam_policy_cluster_wide(None).await;
+        }
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "policy-mapping".to_string(),
@@ -979,6 +990,15 @@ pub(crate) fn handle_builtin_policy_association(
                 );
                 S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
             })?;
+        if !is_group {
+            crate::app::express_usecase::revoke_express_principal_cluster_wide(None, &target_name).await;
+        } else if let Ok(desc) = iam_store.get_group_description(&target_name).await {
+            for member in desc.members {
+                crate::app::express_usecase::revoke_express_principal_cluster_wide(None, &member).await;
+            }
+        } else {
+            crate::app::express_usecase::revoke_express_iam_policy_cluster_wide(None).await;
+        }
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "policy-mapping".to_string(),

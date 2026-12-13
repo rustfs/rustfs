@@ -450,22 +450,56 @@ pub fn get_session_token<'a>(uri: &'a Uri, hds: &'a HeaderMap) -> Option<&'a str
     token
 }
 
-/// Extract an AWS S3 Express One Zone session token from `x-amz-s3session-token` header
-/// or `X-Amz-S3session-Token` presigned query parameter (strictly isolated from STS `x-amz-security-token`).
-pub fn get_s3_express_session_token(uri: &Uri, hds: &HeaderMap) -> Option<String> {
+/// Extract and strictly validate an AWS S3 Express One Zone session token from
+/// `x-amz-s3session-token` header or `X-Amz-S3session-Token` presigned query parameter
+/// (strictly isolated from STS `x-amz-security-token`).
+///
+/// Rejects duplicate headers, duplicate query parameters, empty or non-UTF-8 values,
+/// and simultaneous header + query tokens per `API_CONTRACT.md`.
+pub fn extract_s3_express_session_token(uri: &Uri, hds: &HeaderMap) -> Result<Option<String>, &'static str> {
     const AMZ_S3SESSION_TOKEN: http::HeaderName = http::HeaderName::from_static("x-amz-s3session-token");
-    if let Some(val) = hds
-        .get(&AMZ_S3SESSION_TOKEN)
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-    {
-        return Some(val.to_owned());
+
+    let mut header_token: Option<String> = None;
+    let mut header_count = 0usize;
+    for val in hds.get_all(&AMZ_S3SESSION_TOKEN) {
+        header_count += 1;
+        if header_count > 1 {
+            return Err("Duplicate x-amz-s3session-token header is not allowed");
+        }
+        let s = val.to_str().map_err(|_| "Non-UTF-8 x-amz-s3session-token header")?;
+        if s.is_empty() {
+            return Err("Empty x-amz-s3session-token header is not allowed");
+        }
+        header_token = Some(s.to_owned());
     }
-    uri.query().filter(|q| !q.is_empty()).and_then(|q| {
-        url::form_urlencoded::parse(q.as_bytes())
-            .find(|(k, v)| k.eq_ignore_ascii_case("x-amz-s3session-token") && !v.is_empty())
-            .map(|(_, v)| v.into_owned())
-    })
+
+    let mut query_token: Option<String> = None;
+    let mut query_count = 0usize;
+    if let Some(q) = uri.query().filter(|q| !q.is_empty()) {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            if k.eq_ignore_ascii_case("x-amz-s3session-token") {
+                query_count += 1;
+                if query_count > 1 {
+                    return Err("Duplicate X-Amz-S3session-Token query parameter is not allowed");
+                }
+                if v.is_empty() {
+                    return Err("Empty X-Amz-S3session-Token query parameter is not allowed");
+                }
+                query_token = Some(v.into_owned());
+            }
+        }
+    }
+
+    match (header_token, query_token) {
+        (Some(_), Some(_)) => Err("Conflicting x-amz-s3session-token in both header and query string"),
+        (Some(t), None) | (None, Some(t)) => Ok(Some(t)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Convenience wrapper returning `Some(token)` only when a valid unambiguous S3 Express token is present.
+pub fn get_s3_express_session_token(uri: &Uri, hds: &HeaderMap) -> Option<String> {
+    extract_s3_express_session_token(uri, hds).ok().flatten()
 }
 
 pub(crate) fn extract_string_list_claim(claims: &HashMap<String, Value>, claim_name: &str) -> Vec<String> {

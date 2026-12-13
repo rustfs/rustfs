@@ -205,8 +205,12 @@ impl CredentialProvider for IamCredentials {
                     }
                 };
                 let mut verified = engine.verify_session_for_gateway(token, Some(ctx.access_key_id), bucket, None);
-                if matches!(verified, Err(rustfs_s3express::ExpressError::NoSuchBucket(_))) {
-                    // Cross-node bucket/AP creation cache miss: sync once from ECStore and retry!
+                if matches!(
+                    verified,
+                    Err(rustfs_s3express::ExpressError::NoSuchBucket(_) | rustfs_s3express::ExpressError::InvalidToken(_))
+                ) {
+                    // Cross-node bucket/AP creation or delete+recreate (`inst_2 != inst_1`) cache miss:
+                    // sync once from ECStore and retry before negative-caching NotFound!
                     rustfs_s3express::sync_global_express_state().await;
                     if let Some(refreshed) = rustfs_s3express::global_express_engine() {
                         verified = refreshed.verify_session_for_gateway(token, Some(ctx.access_key_id), bucket, None);

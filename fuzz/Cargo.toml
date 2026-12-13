@@ -123,6 +123,10 @@ debug = "line-tables-only"
 opt-level = 3
 debug = "line-tables-only"
 
+[profile.release.package.rustfs-s3express]
+opt-level = 3
+debug = "line-tables-only"
+
 [profile.release.package.rustfs-s3select-api]
 opt-level = 3
 debug = "line-tables-only"

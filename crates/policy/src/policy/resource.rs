@@ -198,6 +198,48 @@ fn parse_express_arn(arn: &str) -> Option<(&str, &str, &str)> {
     Some((region, account, resource))
 }
 
+/// Builds the canonical S3 Express request resource ARN (or `"*"` for service-level listing actions).
+pub(crate) fn s3express_request_resource(bucket: &str, conditions: &HashMap<String, Vec<String>>) -> Option<String> {
+    if bucket == "*" || bucket.is_empty() {
+        return Some("*".to_owned());
+    }
+    if bucket.starts_with(S3_EXPRESS_PREFIX) {
+        parse_express_arn(bucket)?;
+        return Some(bucket.to_owned());
+    }
+    let region = conditions
+        .get("RequestedRegion")
+        .and_then(|v| v.first())
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("us-east-1");
+    let account = conditions
+        .get("RequestedAccountId")
+        .and_then(|v| v.first())
+        .map(String::as_str)
+        .unwrap_or("");
+    let arn = format!("{S3_EXPRESS_PREFIX}{region}:{account}:bucket/{bucket}");
+    parse_express_arn(&arn)?;
+    Some(arn)
+}
+
+async fn match_express_segment(
+    pattern: &str,
+    value: &str,
+    conditions: &HashMap<String, Vec<String>>,
+    resolver: Option<&dyn PolicyVariableResolver>,
+    unresolved_matches: bool,
+) -> bool {
+    if !pattern.contains("${") {
+        return wildcard::is_match(pattern, value);
+    }
+    if let Some(tokens) = resolve_resource_tokens(pattern, conditions, resolver, 0).await {
+        resource_tokens_match(&tokens, value, true)
+    } else {
+        unresolved_matches
+    }
+}
+
 fn vector_region_is_valid(region: &str, pattern: bool) -> bool {
     !region.is_empty()
         && region.bytes().all(|byte| {
@@ -494,8 +536,8 @@ impl Resource {
     #[inline]
     pub(crate) fn contains_variables(&self) -> bool {
         match self {
-            Resource::All | Resource::S3Vectors(_) | Resource::S3Express(_) => false,
-            Resource::S3(s) | Resource::Kms(s) => s.contains("${"),
+            Resource::All | Resource::S3Vectors(_) => false,
+            Resource::S3(s) | Resource::Kms(s) | Resource::S3Express(s) => s.contains("${"),
         }
     }
 
@@ -536,17 +578,14 @@ impl Resource {
                 let Some((reg_pat, acct_pat, res_pat)) = parse_express_arn(pattern) else {
                     return false;
                 };
-                if let Some((reg, acct, res)) = parse_express_arn(resource) {
-                    return wildcard::is_match(reg_pat, reg)
-                        && (acct_pat.is_empty() || acct.is_empty() || wildcard::is_match(acct_pat, acct))
-                        && wildcard::is_match(res_pat, res);
-                }
-                // Match bare bucket name against `bucket/<name>` resource patterns when invoked from bucket-name contexts.
-                if let Some(bucket_pat) = res_pat.strip_prefix("bucket/") {
-                    let target_bucket = resource.split_once('/').map_or(resource, |(b, _)| b);
-                    return wildcard::is_match(bucket_pat, target_bucket);
-                }
-                return false;
+                let Some((reg, acct, res)) = parse_express_arn(resource) else {
+                    return false;
+                };
+                let reg_ok = match_express_segment(reg_pat, reg, conditions, resolver, unresolved_matches).await;
+                let acct_ok = (acct_pat.is_empty() && acct.is_empty())
+                    || match_express_segment(acct_pat, acct, conditions, resolver, unresolved_matches).await;
+                let res_ok = match_express_segment(res_pat, res, conditions, resolver, unresolved_matches).await;
+                return reg_ok && acct_ok && res_ok;
             }
         };
 

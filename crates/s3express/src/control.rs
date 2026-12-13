@@ -31,6 +31,8 @@ use crate::ExpressError;
 use crate::state::{AccessPointRecord, AccessPointScope};
 use http::Method;
 use percent_encoding::percent_decode_str;
+use quick_xml::Reader;
+use quick_xml::events::Event;
 use std::collections::BTreeMap;
 
 /// S3 Control XML namespace.
@@ -190,17 +192,85 @@ pub struct CreateAccessPointXmlInput {
 }
 
 /// Parse `CreateAccessPoint` XML body (extracts `<Bucket>`, optional `<Scope>`, optional `<Tags>`).
+/// Uses a real streaming XML parser (`quick-xml`) so namespaces/attributes (`<Scope xmlns="...">`)
+/// are handled accurately and malformed/unclosed XML is rejected with `400 MalformedXML`.
 pub fn parse_create_access_point_xml(body: &[u8]) -> Result<CreateAccessPointXmlInput, ExpressError> {
     let text = std::str::from_utf8(body)
         .map_err(|_| ExpressError::MalformedXml("Invalid UTF-8 in CreateAccessPointRequest".into()))?;
-    let bucket = extract_xml_tag(text, "Bucket")
+    let mut reader = Reader::from_str(text);
+    reader.config_mut().trim_text(true);
+
+    let mut stack: Vec<String> = Vec::new();
+    let mut bucket: Option<String> = None;
+    let mut has_scope = false;
+    let mut permissions: Vec<String> = Vec::new();
+    let mut prefixes: Vec<String> = Vec::new();
+    let mut tags: BTreeMap<String, String> = BTreeMap::new();
+    let mut cur_tag_key: Option<String> = None;
+    let mut cur_tag_val: Option<String> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = local_xml_name(e.name().as_ref())?;
+                if local == "Scope" {
+                    has_scope = true;
+                } else if local == "Tag" {
+                    cur_tag_key = None;
+                    cur_tag_val = None;
+                }
+                stack.push(local);
+            }
+            Ok(Event::Empty(e)) => {
+                let local = local_xml_name(e.name().as_ref())?;
+                if local == "Scope" {
+                    has_scope = true;
+                }
+            }
+            Ok(Event::Text(e)) => {
+                let val = decode_xml_text(&e)?;
+                if let Some(current) = stack.last().map(String::as_str) {
+                    let parent = stack.len().checked_sub(2).and_then(|i| stack.get(i)).map(String::as_str);
+                    match (parent, current) {
+                        (_, "Bucket") if bucket.is_none() => bucket = Some(val),
+                        (Some("Permissions"), "Permission") | (Some("Scope"), "Permission") => permissions.push(val),
+                        (Some("Prefixes"), "Prefix") | (Some("Scope"), "Prefix") => prefixes.push(val),
+                        (Some("Tag"), "Key") => cur_tag_key = Some(val),
+                        (Some("Tag"), "Value") => cur_tag_val = Some(val),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = local_xml_name(e.name().as_ref())?;
+                let expected = stack.pop();
+                if expected.as_deref() != Some(local.as_str()) {
+                    return Err(ExpressError::MalformedXml(format!("Mismatched closing tag </{local}>")));
+                }
+                if local == "Tag"
+                    && let Some(k) = cur_tag_key.take()
+                {
+                    tags.insert(k, cur_tag_val.take().unwrap_or_default());
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(ExpressError::MalformedXml(format!("Malformed CreateAccessPoint XML: {err}"))),
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        return Err(ExpressError::MalformedXml("Unclosed XML elements in CreateAccessPointRequest".into()));
+    }
+    let bucket = bucket
+        .filter(|b| !b.is_empty())
         .ok_or_else(|| ExpressError::MalformedXml("Missing <Bucket> in CreateAccessPointRequest".into()))?;
-    let scope = if text.contains("<Scope>") {
-        Some(parse_access_point_scope_xml(body)?)
+    let scope = if has_scope {
+        let s = AccessPointScope { permissions, prefixes };
+        s.validate()?;
+        Some(s)
     } else {
         None
     };
-    let tags = parse_tags_xml(text);
     Ok(CreateAccessPointXmlInput { bucket, scope, tags })
 }
 
@@ -208,29 +278,163 @@ pub fn parse_create_access_point_xml(body: &[u8]) -> Result<CreateAccessPointXml
 pub fn parse_access_point_policy_xml(body: &[u8]) -> Result<String, ExpressError> {
     let text = std::str::from_utf8(body)
         .map_err(|_| ExpressError::MalformedXml("Invalid UTF-8 in PutAccessPointPolicyRequest".into()))?;
-    let raw = extract_xml_tag(text, "Policy")
-        .ok_or_else(|| ExpressError::MalformedXml("Missing <Policy> in PutAccessPointPolicyRequest".into()))?;
-    Ok(xml_unescape(&raw))
+    let mut reader = Reader::from_str(text);
+    reader.config_mut().trim_text(true);
+    let mut stack: Vec<String> = Vec::new();
+    let mut policy: Option<String> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => stack.push(local_xml_name(e.name().as_ref())?),
+            Ok(Event::Text(e)) => {
+                if stack.last().map(String::as_str) == Some("Policy") {
+                    let val = decode_xml_text(&e)?;
+                    policy.get_or_insert_with(String::new).push_str(&val);
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = local_xml_name(e.name().as_ref())?;
+                if stack.pop().as_deref() != Some(local.as_str()) {
+                    return Err(ExpressError::MalformedXml(format!("Mismatched closing tag </{local}>")));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(ExpressError::MalformedXml(format!("Malformed PutAccessPointPolicy XML: {err}"))),
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        return Err(ExpressError::MalformedXml("Unclosed XML elements in PutAccessPointPolicyRequest".into()));
+    }
+    policy
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| ExpressError::MalformedXml("Missing <Policy> in PutAccessPointPolicyRequest".into()))
 }
 
 /// Parse `PutAccessPointScope` XML body (`<Permissions><Permission>...</Permission></Permissions>`, `<Prefixes><Prefix>...</Prefix></Prefixes>`).
 pub fn parse_access_point_scope_xml(body: &[u8]) -> Result<AccessPointScope, ExpressError> {
     let text = std::str::from_utf8(body)
         .map_err(|_| ExpressError::MalformedXml("Invalid UTF-8 in PutAccessPointScopeRequest".into()))?;
-    let permissions = extract_all_xml_tags(text, "Permission");
-    let prefixes = extract_all_xml_tags(text, "Prefix");
-    Ok(AccessPointScope { permissions, prefixes })
+    let mut reader = Reader::from_str(text);
+    reader.config_mut().trim_text(true);
+    let mut stack: Vec<String> = Vec::new();
+    let mut saw_scope = false;
+    let mut permissions: Vec<String> = Vec::new();
+    let mut prefixes: Vec<String> = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = local_xml_name(e.name().as_ref())?;
+                if local == "Scope" {
+                    saw_scope = true;
+                }
+                stack.push(local);
+            }
+            Ok(Event::Empty(e)) => {
+                if local_xml_name(e.name().as_ref())? == "Scope" {
+                    saw_scope = true;
+                }
+            }
+            Ok(Event::Text(e)) => {
+                let val = decode_xml_text(&e)?;
+                if let Some(current) = stack.last().map(String::as_str) {
+                    match current {
+                        "Permission" => permissions.push(val),
+                        "Prefix" => prefixes.push(val),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = local_xml_name(e.name().as_ref())?;
+                if stack.pop().as_deref() != Some(local.as_str()) {
+                    return Err(ExpressError::MalformedXml(format!("Mismatched closing tag </{local}>")));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(ExpressError::MalformedXml(format!("Malformed PutAccessPointScope XML: {err}"))),
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        return Err(ExpressError::MalformedXml("Unclosed XML elements in PutAccessPointScopeRequest".into()));
+    }
+    if !saw_scope && permissions.is_empty() && prefixes.is_empty() {
+        return Err(ExpressError::MalformedXml("Missing <Scope> in PutAccessPointScopeRequest".into()));
+    }
+    let scope = AccessPointScope { permissions, prefixes };
+    scope.validate()?;
+    Ok(scope)
 }
 
 /// Parse `TagResource` XML body (`<Tags><Tag><Key>..</Key><Value>..</Value></Tag></Tags>`).
 pub fn parse_tag_resource_xml(body: &[u8]) -> Result<BTreeMap<String, String>, ExpressError> {
     let text = std::str::from_utf8(body)
         .map_err(|_| ExpressError::MalformedXml("Invalid UTF-8 in TagResourceRequest".into()))?;
-    let tags = parse_tags_xml(text);
+    let mut reader = Reader::from_str(text);
+    reader.config_mut().trim_text(true);
+    let mut stack: Vec<String> = Vec::new();
+    let mut tags: BTreeMap<String, String> = BTreeMap::new();
+    let mut cur_key: Option<String> = None;
+    let mut cur_val: Option<String> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = local_xml_name(e.name().as_ref())?;
+                if local == "Tag" {
+                    cur_key = None;
+                    cur_val = None;
+                }
+                stack.push(local);
+            }
+            Ok(Event::Text(e)) => {
+                let val = decode_xml_text(&e)?;
+                if let Some(current) = stack.last().map(String::as_str) {
+                    let parent = stack.len().checked_sub(2).and_then(|i| stack.get(i)).map(String::as_str);
+                    match (parent, current) {
+                        (Some("Tag"), "Key") => cur_key = Some(val),
+                        (Some("Tag"), "Value") => cur_val = Some(val),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = local_xml_name(e.name().as_ref())?;
+                if stack.pop().as_deref() != Some(local.as_str()) {
+                    return Err(ExpressError::MalformedXml(format!("Mismatched closing tag </{local}>")));
+                }
+                if local == "Tag"
+                    && let Some(k) = cur_key.take()
+                {
+                    tags.insert(k, cur_val.take().unwrap_or_default());
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(ExpressError::MalformedXml(format!("Malformed TagResource XML: {err}"))),
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        return Err(ExpressError::MalformedXml("Unclosed XML elements in TagResourceRequest".into()));
+    }
     if tags.is_empty() {
         return Err(ExpressError::MalformedXml("TagResourceRequest requires at least one <Tag>".into()));
     }
     Ok(tags)
+}
+
+fn decode_xml_text(e: &quick_xml::events::BytesText<'_>) -> Result<String, ExpressError> {
+    let raw = e.xml_content(quick_xml::XmlVersion::Implicit1_0);
+    quick_xml::escape::unescape(&raw)
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|err| ExpressError::MalformedXml(format!("Invalid XML entity: {err}")))
+}
+
+fn local_xml_name(raw: &str) -> Result<String, ExpressError> {
+    let local = raw.rsplit_once(':').map_or(raw, |(_, tail)| tail);
+    Ok(local.to_owned())
 }
 
 /// Render `CreateAccessPointResult` XML response.
@@ -345,61 +549,12 @@ fn parse_query_params(query: &str) -> BTreeMap<String, Vec<String>> {
     out
 }
 
-fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(xml[start..end].trim().to_owned())
-}
-
-fn extract_all_xml_tags(xml: &str, tag: &str) -> Vec<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(s) = rest.find(&open) {
-        let after_open = &rest[s + open.len()..];
-        let Some(e) = after_open.find(&close) else {
-            break;
-        };
-        out.push(xml_unescape(after_open[..e].trim()));
-        rest = &after_open[e + close.len()..];
-    }
-    out
-}
-
-fn parse_tags_xml(xml: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let mut rest = xml;
-    while let Some(s) = rest.find("<Tag>") {
-        let after = &rest[s + 5..];
-        let Some(e) = after.find("</Tag>") else {
-            break;
-        };
-        let block = &after[..e];
-        if let (Some(k), Some(v)) = (extract_xml_tag(block, "Key"), extract_xml_tag(block, "Value")) {
-            out.insert(xml_unescape(&k), xml_unescape(&v));
-        }
-        rest = &after[e + 6..];
-    }
-    out
-}
-
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
-}
-
-fn xml_unescape(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
 }
 
 #[cfg(test)]

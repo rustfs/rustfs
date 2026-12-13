@@ -16,7 +16,10 @@
 //! rotating signing key ring, hot in-memory verification cache, and cluster-wide monotonic
 //! revocation watermark with fail-closed freshness admission.
 
-use crate::{ExpressError, ops_matrix::is_allowed_in_read_only_session};
+use crate::{
+    ExpressError,
+    ops_matrix::{TARGET_ZONAL_OPS, is_allowed_in_read_only_session},
+};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use base64_simd::URL_SAFE_NO_PAD;
 use parking_lot::RwLock;
@@ -67,7 +70,14 @@ impl SessionMode {
     }
 
     /// Verify that `op_name` is permitted under this session mode.
+    /// Session tokens are STRICTLY restricted to zonal data-plane operations (never regional control-plane ops
+    /// and never `CreateSession`).
     pub fn check_operation(self, op_name: &str) -> Result<(), ExpressError> {
+        if !TARGET_ZONAL_OPS.contains(&op_name) || op_name == "CreateSession" {
+            return Err(ExpressError::AccessDenied(format!(
+                "Operation '{op_name}' cannot be authenticated with an S3 Express session token"
+            )));
+        }
         match self {
             Self::ReadWrite => Ok(()),
             Self::ReadOnly => {
@@ -93,7 +103,7 @@ pub struct SessionEncryptionSpec {
 }
 
 /// Authenticated Associated Data scope binding the sealed token cryptographically to the cluster,
-/// account, region, bucket instance, and AZ.
+/// account, region, bucket instance, AZ, and access point alias (or direct bucket).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedTokenAad {
     pub cluster_id: Uuid,
@@ -101,18 +111,20 @@ pub struct SealedTokenAad {
     pub region: String,
     pub bucket_instance_id: Uuid,
     pub zone_id: String,
+    pub access_point_alias: Option<String>,
 }
 
 impl SealedTokenAad {
     fn to_bytes(&self) -> Vec<u8> {
         format!(
-            "rustfs-s3express-v{}:{}:{}:{}:{}:{}",
+            "rustfs-s3express-v{}:{}:{}:{}:{}:{}:{}",
             SEALED_TOKEN_VERSION_V1,
             self.cluster_id,
             self.account_id,
             self.region,
             self.bucket_instance_id,
-            self.zone_id
+            self.zone_id,
+            self.access_point_alias.as_deref().unwrap_or("")
         )
         .into_bytes()
     }
@@ -126,6 +138,10 @@ pub struct SealedSessionPayload {
     pub temp_access_key_id: String,
     pub temp_secret_access_key: String,
     pub parent_principal: String,
+    /// Optional parent IAM username when issued for a service account or STS session,
+    /// so revoking the parent IAM user also immediately revokes child sessions.
+    #[serde(default)]
+    pub parent_user: Option<String>,
     pub parent_is_root: bool,
     pub account_id: String,
     pub region: String,
@@ -195,6 +211,7 @@ impl fmt::Debug for IssuedSession {
 #[derive(Debug, Clone)]
 pub struct IssueSessionRequest {
     pub parent_principal: String,
+    pub parent_user: Option<String>,
     pub parent_is_root: bool,
     pub parent_expiration_unix: Option<i64>,
     pub account_id: String,
@@ -233,8 +250,14 @@ pub struct RevocationWatermark {
     pub global_epoch: u64,
     /// Per-principal minimum valid revocation epoch (user disabled, key rotated, explicit Deny added).
     pub principal_min_epoch: BTreeMap<String, u64>,
-    /// Per-bucket-instance revocation (bucket deleted or policy hardened).
+    /// Per-bucket-instance revocation (bucket deleted).
     pub revoked_bucket_instances: BTreeMap<Uuid, u64>,
+    /// Per-bucket-instance minimum valid policy epoch (bumped on PutBucketPolicy / DeleteBucketPolicy).
+    #[serde(default)]
+    pub bucket_min_policy_epoch: BTreeMap<Uuid, u64>,
+    /// Cluster-wide IAM policy minimum valid revocation epoch (bumped when canned IAM policies change).
+    #[serde(default)]
+    pub iam_min_epoch: u64,
     /// Per-access-point minimum valid scope version (scope narrowed or AP deleted).
     pub access_point_min_scope: BTreeMap<String, u64>,
     /// Minimum valid signing key ID (old rotated-out keys rejected).
@@ -366,6 +389,27 @@ impl SessionManager {
         epoch
     }
 
+    /// Invalidate all existing sessions for `bucket_instance_id` issued prior to `min_policy_epoch`
+    /// (invoked on `PutBucketPolicy` / `DeleteBucketPolicy`).
+    pub fn bump_bucket_policy_epoch(&self, bucket_instance_id: Uuid, min_policy_epoch: u64) -> u64 {
+        let mut rev = self.revocation.write();
+        rev.global_epoch = rev.global_epoch.saturating_add(1);
+        let cur = rev.bucket_min_policy_epoch.entry(bucket_instance_id).or_insert(0);
+        *cur = (*cur).max(min_policy_epoch);
+        self.verify_cache.write().clear();
+        rev.global_epoch
+    }
+
+    /// Invalidate all existing non-root sessions cluster-wide after a canned IAM policy mutation.
+    pub fn bump_iam_policy_epoch(&self) -> u64 {
+        let mut rev = self.revocation.write();
+        rev.global_epoch = rev.global_epoch.saturating_add(1);
+        let epoch = rev.global_epoch;
+        rev.iam_min_epoch = rev.iam_min_epoch.max(epoch);
+        self.verify_cache.write().clear();
+        epoch
+    }
+
     /// Revoke all sessions bound to an access point with `scope_version < min_scope_version`.
     pub fn bump_access_point_scope(&self, ap_alias: &str, min_scope_version: u64) -> u64 {
         let mut rev = self.revocation.write();
@@ -398,6 +442,10 @@ impl SessionManager {
             rev.min_valid_key_id = incoming.min_valid_key_id;
             changed = true;
         }
+        if incoming.iam_min_epoch > rev.iam_min_epoch {
+            rev.iam_min_epoch = incoming.iam_min_epoch;
+            changed = true;
+        }
         for (p, &ep) in &incoming.principal_min_epoch {
             let entry = rev.principal_min_epoch.entry(p.clone()).or_insert(0);
             if ep > *entry {
@@ -409,6 +457,13 @@ impl SessionManager {
             let entry = rev.revoked_bucket_instances.entry(inst).or_insert(0);
             if ep > *entry {
                 *entry = ep;
+                changed = true;
+            }
+        }
+        for (&inst, &pe) in &incoming.bucket_min_policy_epoch {
+            let entry = rev.bucket_min_policy_epoch.entry(inst).or_insert(0);
+            if pe > *entry {
+                *entry = pe;
                 changed = true;
             }
         }
@@ -485,13 +540,14 @@ impl SessionManager {
             temp_access_key_id: temp_access_key_id.clone(),
             temp_secret_access_key: temp_secret_access_key.clone(),
             parent_principal: req.parent_principal,
+            parent_user: req.parent_user,
             parent_is_root: req.parent_is_root,
             account_id: req.account_id.clone(),
             region: req.region.clone(),
             bucket_instance_id: req.bucket_instance_id,
             bucket_name: req.bucket_name,
             zone_id: req.zone_id.clone(),
-            access_point_alias: req.access_point_alias,
+            access_point_alias: req.access_point_alias.clone(),
             scope_version: req.scope_version,
             mode: req.mode,
             encryption: req.encryption.clone(),
@@ -510,6 +566,7 @@ impl SessionManager {
             region: req.region,
             bucket_instance_id: req.bucket_instance_id,
             zone_id: req.zone_id,
+            access_point_alias: req.access_point_alias,
         };
         let aad_bytes = aad.to_bytes();
 
@@ -582,6 +639,7 @@ impl SessionManager {
                 && cached.zone_id == expected_aad.zone_id
                 && cached.account_id == expected_aad.account_id
                 && cached.region == expected_aad.region
+                && cached.access_point_alias == expected_aad.access_point_alias
             {
                 self.validate_payload_live(&cached, expected_access_key_id, now)?;
                 self.cache_hit_count.fetch_add(1, Ordering::Relaxed);
@@ -589,7 +647,7 @@ impl SessionManager {
             }
             self.rejected_count.fetch_add(1, Ordering::Relaxed);
             return Err(ExpressError::InvalidToken(
-                "S3 Express session token scope does not match target bucket or Availability Zone".into(),
+                "S3 Express session token scope does not match target bucket, access point, or Availability Zone".into(),
             ));
         }
 
@@ -630,7 +688,7 @@ impl SessionManager {
                 && now > until
             {
                 self.rejected_count.fetch_add(1, Ordering::Relaxed);
-                return Err(ExpressError::ExpiredToken("Session sealing key grace window expired".into()));
+                return Err(ExpressError::InvalidToken("Session sealing key grace window expired".into()));
             }
             entry.raw_key
         };
@@ -716,9 +774,15 @@ impl SessionManager {
                 let mut ciphertext = raw[5 + NONCE_LEN..].to_vec();
                 let raw_key = {
                     let keys = self.keys.read();
-                    keys.get(&key_id)
-                        .ok_or_else(|| ExpressError::InvalidToken("Unknown signing key".into()))?
-                        .raw_key
+                    let entry = keys
+                        .get(&key_id)
+                        .ok_or_else(|| ExpressError::InvalidToken("Unknown signing key".into()))?;
+                    if let Some(until) = entry.verify_until_unix
+                        && now > until
+                    {
+                        return Err(ExpressError::InvalidToken("Session sealing key grace window expired".into()));
+                    }
+                    entry.raw_key
                 };
                 let aad_bytes = expected_aad.to_bytes();
                 let unbound = UnboundKey::new(&AES_256_GCM, &raw_key)
@@ -729,18 +793,34 @@ impl SessionManager {
                     .map_err(|_| ExpressError::InvalidToken("Session authentication failed".into()))?;
                 let payload: SealedSessionPayload = serde_json::from_slice(plaintext)
                     .map_err(|_| ExpressError::InvalidToken("Corrupt session payload".into()))?;
+                if payload.version != SEALED_TOKEN_VERSION_V1 || payload.key_id != key_id {
+                    return Err(ExpressError::InvalidToken("Session token header/payload mismatch".into()));
+                }
                 if let Some(ak) = expected_access_key_id
                     && payload.temp_access_key_id != ak
                 {
                     return Err(ExpressError::InvalidToken("AccessKeyId mismatch".into()));
                 }
                 let rev = self.revocation.read();
+                let parent_revoked = payload.parent_user.as_deref().is_some_and(|pu| {
+                    rev.principal_min_epoch
+                        .get(pu)
+                        .is_some_and(|&min_ep| payload.revocation_epoch < min_ep)
+                });
+                let policy_revoked = rev
+                    .bucket_min_policy_epoch
+                    .get(&payload.bucket_instance_id)
+                    .is_some_and(|&min_pe| payload.policy_epoch < min_pe);
+                let iam_revoked = !payload.parent_is_root && payload.revocation_epoch < rev.iam_min_epoch;
                 if payload.key_id < rev.min_valid_key_id
                     || rev.revoked_bucket_instances.contains_key(&payload.bucket_instance_id)
                     || rev
                         .principal_min_epoch
                         .get(&payload.parent_principal)
                         .is_some_and(|&min_ep| payload.revocation_epoch < min_ep)
+                    || parent_revoked
+                    || policy_revoked
+                    || iam_revoked
                 {
                     return Err(ExpressError::AccessDenied("Session revoked".into()));
                 }
@@ -779,11 +859,25 @@ impl SessionManager {
         let rev = self.revocation.read();
         if payload.key_id < rev.min_valid_key_id {
             self.rejected_count.fetch_add(1, Ordering::Relaxed);
-            return Err(ExpressError::ExpiredToken("Session key has been revoked".into()));
+            return Err(ExpressError::InvalidToken("Session key has been revoked".into()));
         }
         if rev.revoked_bucket_instances.contains_key(&payload.bucket_instance_id) {
             self.rejected_count.fetch_add(1, Ordering::Relaxed);
             return Err(ExpressError::AccessDenied("Directory bucket instance has been revoked".into()));
+        }
+        if let Some(&min_pe) = rev.bucket_min_policy_epoch.get(&payload.bucket_instance_id)
+            && payload.policy_epoch < min_pe
+        {
+            self.rejected_count.fetch_add(1, Ordering::Relaxed);
+            return Err(ExpressError::AccessDenied(
+                "Session has been revoked due to directory bucket policy update".into(),
+            ));
+        }
+        if !payload.parent_is_root && payload.revocation_epoch < rev.iam_min_epoch {
+            self.rejected_count.fetch_add(1, Ordering::Relaxed);
+            return Err(ExpressError::AccessDenied(
+                "Session has been revoked due to IAM policy update".into(),
+            ));
         }
         if let Some(&min_epoch) = rev.principal_min_epoch.get(&payload.parent_principal)
             && payload.revocation_epoch < min_epoch
@@ -791,6 +885,15 @@ impl SessionManager {
             self.rejected_count.fetch_add(1, Ordering::Relaxed);
             return Err(ExpressError::AccessDenied(
                 "Session has been revoked due to principal or policy update".into(),
+            ));
+        }
+        if let Some(ref parent_user) = payload.parent_user
+            && let Some(&min_epoch) = rev.principal_min_epoch.get(parent_user)
+            && payload.revocation_epoch < min_epoch
+        {
+            self.rejected_count.fetch_add(1, Ordering::Relaxed);
+            return Err(ExpressError::AccessDenied(
+                "Session has been revoked due to parent user revocation".into(),
             ));
         }
         if let Some(ref ap) = payload.access_point_alias
@@ -821,6 +924,7 @@ mod tests {
         let issued = mgr
             .issue(IssueSessionRequest {
                 parent_principal: "alice".into(),
+                parent_user: None,
                 parent_is_root: false,
                 parent_expiration_unix: Some(now + 120), // caps 300s to 120s
                 account_id: "123456789012".into(),
@@ -850,6 +954,7 @@ mod tests {
             region: "us-east-1".into(),
             bucket_instance_id,
             zone_id: "use1-az4".into(),
+            access_point_alias: None,
         };
 
         // Valid verification + cache hit
@@ -881,6 +986,7 @@ mod tests {
         let issued2 = mgr
             .issue(IssueSessionRequest {
                 parent_principal: "alice".into(),
+                parent_user: None,
                 parent_is_root: false,
                 parent_expiration_unix: None,
                 account_id: "123456789012".into(),
@@ -900,5 +1006,31 @@ mod tests {
         assert!(mgr.verify(&issued2.session_token, None, &aad, Some(now + 130)).is_ok());
         mgr.revoke_principal("alice");
         assert!(mgr.verify(&issued2.session_token, None, &aad, Some(now + 131)).is_err());
+    }
+
+    #[test]
+    fn session_mode_rejects_non_zonal_and_create_session() {
+        for forbidden in [
+            "CreateSession",
+            "CreateBucket",
+            "DeleteBucket",
+            "ListDirectoryBuckets",
+            "PutBucketPolicy",
+            "GetBucketPolicy",
+            "PutBucketEncryption",
+            "CreateAccessPoint",
+        ] {
+            assert!(
+                SessionMode::ReadWrite.check_operation(forbidden).is_err(),
+                "ReadWrite session must refuse non-zonal op {forbidden}"
+            );
+            assert!(
+                SessionMode::ReadOnly.check_operation(forbidden).is_err(),
+                "ReadOnly session must refuse non-zonal op {forbidden}"
+            );
+        }
+        assert!(SessionMode::ReadWrite.check_operation("PutObject").is_ok());
+        assert!(SessionMode::ReadOnly.check_operation("GetObject").is_ok());
+        assert!(SessionMode::ReadOnly.check_operation("PutObject").is_err());
     }
 }

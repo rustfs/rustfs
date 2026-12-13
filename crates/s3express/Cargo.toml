@@ -39,6 +39,7 @@ faster-hex.workspace = true
 http.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
+quick-xml.workspace = true
 rand.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

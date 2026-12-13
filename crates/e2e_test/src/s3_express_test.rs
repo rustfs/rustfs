@@ -352,6 +352,71 @@ async fn test_s3_express_full_lifecycle_e2e() -> Result<(), Box<dyn std::error::
         .await;
     assert_eq!(ro_put.status, 403, "ReadOnly PutObject must be 403: {}", ro_put.text());
 
+    // Zonal session token MUST be refused on regional control-plane ops and CreateSession
+    let sess_list_dir = client
+        .signed_request(
+            Method::GET,
+            &regional_host,
+            "/",
+            &[],
+            &[],
+            b"",
+            "s3express",
+            &rw_ak,
+            &rw_sk,
+            Some(&rw_tok),
+        )
+        .await;
+    assert!(
+        sess_list_dir.status == 400 || sess_list_dir.status == 403,
+        "Zonal session on ListDirectoryBuckets must be rejected: {} {}",
+        sess_list_dir.status,
+        sess_list_dir.text()
+    );
+    let sess_recreate = client
+        .signed_request(
+            Method::GET,
+            &zonal_host,
+            "/",
+            &[("session", "")],
+            &[],
+            b"",
+            "s3express",
+            &rw_ak,
+            &rw_sk,
+            Some(&rw_tok),
+        )
+        .await;
+    assert!(
+        sess_recreate.status == 400 || sess_recreate.status == 403,
+        "Zonal session on CreateSession must be rejected: {} {}",
+        sess_recreate.status,
+        sess_recreate.text()
+    );
+
+    // New general-purpose CreateBucket with reserved Express suffix MUST be rejected (400 InvalidBucketName)
+    let gp_reserved = client
+        .signed_request(
+            Method::PUT,
+            "127.0.0.1",
+            &format!("/bad-gp--{AZ_ID}--x-s3"),
+            &[],
+            &[],
+            b"",
+            "s3",
+            DEFAULT_ACCESS_KEY,
+            DEFAULT_SECRET_KEY,
+            None,
+        )
+        .await;
+    assert_eq!(
+        gp_reserved.status,
+        400,
+        "New GP bucket with reserved --x-s3 suffix must fail 400: {}",
+        gp_reserved.text()
+    );
+    assert!(gp_reserved.text().contains("InvalidBucketName"));
+
     // ------------------------------------------------------------------
     // E2E-06: PutObject Append (WriteOffsetBytes) + Cross-Segment Range GET + InvalidWriteOffset
     // ------------------------------------------------------------------
@@ -601,6 +666,241 @@ async fn test_s3_express_full_lifecycle_e2e() -> Result<(), Box<dyn std::error::
         .await;
     assert_eq!(ap_rename.status, 501, "RenameObject via AP must be 501: {}", ap_rename.text());
 
+    // AP-scoped session token MUST NOT replay against the direct directory bucket host (AAD binding)
+    let ap_replay = client
+        .signed_request(
+            Method::GET,
+            &zonal_host,
+            "/scoped/ok.txt",
+            &[],
+            &[],
+            b"",
+            "s3express",
+            &ap_ak,
+            &ap_sk,
+            Some(&ap_tok),
+        )
+        .await;
+    assert!(
+        ap_replay.status == 400 || ap_replay.status == 403,
+        "AP session token replayed against direct bucket must be rejected: {} {}",
+        ap_replay.status,
+        ap_replay.text()
+    );
+
+    // ------------------------------------------------------------------
+    // E2E-06b: Large (>64 KiB) Non-Inline Append + Cross-Segment Range + ListObjectsV2 max-keys=0
+    // ------------------------------------------------------------------
+    let chunk_a = vec![b'A'; 96 * 1024];
+    let chunk_b = vec![b'B'; 96 * 1024];
+    let lg0 = client
+        .signed_request(
+            Method::PUT,
+            &zonal_host,
+            "/large/stream.bin",
+            &[],
+            &[("x-amz-write-offset-bytes", "0"), ("x-amz-checksum-algorithm", "CRC32C")],
+            &chunk_a,
+            "s3express",
+            &rw_ak,
+            &rw_sk,
+            Some(&rw_tok),
+        )
+        .await;
+    assert_eq!(lg0.status, 200, "Large append seg0 failed: {}", lg0.text());
+    let lg1 = client
+        .signed_request(
+            Method::PUT,
+            &zonal_host,
+            "/large/stream.bin",
+            &[],
+            &[
+                ("x-amz-write-offset-bytes", &(96 * 1024).to_string()),
+                ("x-amz-checksum-algorithm", "CRC32C"),
+            ],
+            &chunk_b,
+            "s3express",
+            &rw_ak,
+            &rw_sk,
+            Some(&rw_tok),
+        )
+        .await;
+    assert_eq!(lg1.status, 200, "Large append seg1 failed: {}", lg1.text());
+    assert_eq!(lg1.header("x-amz-object-size"), Some("196608"));
+
+    let lg_range = client
+        .signed_request(
+            Method::GET,
+            &zonal_host,
+            "/large/stream.bin",
+            &[],
+            &[("range", "bytes=98300-98307")],
+            b"",
+            "s3express",
+            &ro_ak,
+            &ro_sk,
+            Some(&ro_tok),
+        )
+        .await;
+    assert_eq!(lg_range.status, 206);
+    assert_eq!(lg_range.body, b"AAAABBBB");
+
+    // ListObjectsV2 max-keys=0 must return IsTruncated=false and zero Contents
+    let list_zero = client
+        .signed_request(
+            Method::GET,
+            &zonal_host,
+            "/",
+            &[("list-type", "2"), ("max-keys", "0")],
+            &[],
+            b"",
+            "s3express",
+            &ro_ak,
+            &ro_sk,
+            Some(&ro_tok),
+        )
+        .await;
+    assert_eq!(list_zero.status, 200, "ListObjectsV2 max-keys=0 failed: {}", list_zero.text());
+    assert!(list_zero.text().contains("<IsTruncated>false</IsTruncated>"));
+    assert!(!list_zero.text().contains("<Contents>"));
+
+    // ------------------------------------------------------------------
+    // E2E-09b: MPU 5 MiB non-final part enforcement (EntityTooSmall)
+    // ------------------------------------------------------------------
+    let mpu_init = client
+        .signed_request(
+            Method::POST,
+            &zonal_host,
+            "/mpu/small-check.bin",
+            &[("uploads", "")],
+            &[],
+            b"",
+            "s3express",
+            &rw_ak,
+            &rw_sk,
+            Some(&rw_tok),
+        )
+        .await;
+    assert_eq!(mpu_init.status, 200, "CreateMultipartUpload failed: {}", mpu_init.text());
+    let mpu_id = xml_extract(&mpu_init.text(), "UploadId").expect("UploadId");
+    let up1 = client
+        .signed_request(
+            Method::PUT,
+            &zonal_host,
+            "/mpu/small-check.bin",
+            &[("partNumber", "1"), ("uploadId", &mpu_id)],
+            &[],
+            &vec![b'x'; 1024],
+            "s3express",
+            &rw_ak,
+            &rw_sk,
+            Some(&rw_tok),
+        )
+        .await;
+    assert_eq!(up1.status, 200);
+    let etag1 = up1.header("etag").expect("part1 etag").to_owned();
+    let up2 = client
+        .signed_request(
+            Method::PUT,
+            &zonal_host,
+            "/mpu/small-check.bin",
+            &[("partNumber", "2"), ("uploadId", &mpu_id)],
+            &[],
+            &vec![b'y'; 1024],
+            "s3express",
+            &rw_ak,
+            &rw_sk,
+            Some(&rw_tok),
+        )
+        .await;
+    assert_eq!(up2.status, 200);
+    let etag2 = up2.header("etag").expect("part2 etag").to_owned();
+    let comp_xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{etag2}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let comp_small = client
+        .signed_request(
+            Method::POST,
+            &zonal_host,
+            "/mpu/small-check.bin",
+            &[("uploadId", &mpu_id)],
+            &[("content-type", "application/xml")],
+            comp_xml.as_bytes(),
+            "s3express",
+            &rw_ak,
+            &rw_sk,
+            Some(&rw_tok),
+        )
+        .await;
+    assert_eq!(
+        comp_small.status,
+        400,
+        "Non-final MPU part < 5 MiB must fail 400 EntityTooSmall: {}",
+        comp_small.text()
+    );
+    assert!(comp_small.text().contains("EntityTooSmall"));
+    let abort_mpu = client
+        .signed_request(
+            Method::DELETE,
+            &zonal_host,
+            "/mpu/small-check.bin",
+            &[("uploadId", &mpu_id)],
+            &[],
+            b"",
+            "s3express",
+            &rw_ak,
+            &rw_sk,
+            Some(&rw_tok),
+        )
+        .await;
+    assert_eq!(abort_mpu.status, 204);
+
+    // ------------------------------------------------------------------
+    // E2E-11: Server Restart Durability (directory bucket + >64 KiB non-inline object + AP survive restart)
+    // ------------------------------------------------------------------
+    env.restart_server_preserving_data(
+        vec![],
+        &[("RUSTFS_ZONE_ID", AZ_ID), ("RUSTFS_ACCOUNT_ID", ACCOUNT_ID)],
+    )
+    .await?;
+    let post_sess = client
+        .signed_request(
+            Method::GET,
+            &zonal_host,
+            "/",
+            &[("session", "")],
+            &[("x-amz-create-session-mode", "ReadWrite")],
+            b"",
+            "s3express",
+            DEFAULT_ACCESS_KEY,
+            DEFAULT_SECRET_KEY,
+            None,
+        )
+        .await;
+    assert_eq!(post_sess.status, 200, "Post-restart CreateSession failed: {}", post_sess.text());
+    let post_xml = post_sess.text();
+    let rw_ak = xml_extract(&post_xml, "AccessKeyId").expect("Post-restart AK");
+    let rw_sk = xml_extract(&post_xml, "SecretAccessKey").expect("Post-restart SK");
+    let rw_tok = xml_extract(&post_xml, "SessionToken").expect("Post-restart Token");
+    let post_get = client
+        .signed_request(
+            Method::GET,
+            &zonal_host,
+            "/large/stream.bin",
+            &[],
+            &[],
+            b"",
+            "s3express",
+            &rw_ak,
+            &rw_sk,
+            Some(&rw_tok),
+        )
+        .await;
+    assert_eq!(post_get.status, 200, "Post-restart GetObject failed: {}", post_get.text());
+    assert_eq!(post_get.body.len(), 192 * 1024);
+    assert_eq!(&post_get.body[..96 * 1024], chunk_a.as_slice());
+    assert_eq!(&post_get.body[96 * 1024..], chunk_b.as_slice());
+
     // ------------------------------------------------------------------
     // E2E-10: Unsupported Operations Matrix (501 NotImplemented with zero side effects)
     // ------------------------------------------------------------------
@@ -655,7 +955,11 @@ async fn test_s3_express_full_lifecycle_e2e() -> Result<(), Box<dyn std::error::
         .await;
     assert_eq!(del_mismatch.status, 412, "DeleteObject wrong size must be 412: {}", del_mismatch.text());
 
-    for (key, sz) in [("/dir/renamed.bin", "14"), ("/scoped/ok.txt", "11")] {
+    for (key, sz) in [
+        ("/dir/renamed.bin", "14"),
+        ("/scoped/ok.txt", "11"),
+        ("/large/stream.bin", "196608"),
+    ] {
         let del_ok = client
             .signed_request(
                 Method::DELETE,

@@ -40,7 +40,9 @@ pub struct PoolIdentityRecord {
     pub topology_epoch: u64,
     pub format_version: u32,
     pub decommissioned: bool,
-    pub available_bytes: u64,
+    /// Known free capacity in bytes (`Some(0)` means pool is 100% full; `None` means telemetry unavailable).
+    #[serde(default)]
+    pub available_bytes: Option<u64>,
 }
 
 /// Immutable per-request execution scope passed across storage, lock, heal, rebalance, and decommission paths.
@@ -216,8 +218,15 @@ impl ZoneTopologyRegistry {
         zones.into_iter().collect()
     }
 
+    /// Return the live ECStore pool index for `pool_uuid`, if registered.
+    #[must_use]
+    pub fn pool_index_for_uuid(&self, pool_uuid: Uuid) -> Option<usize> {
+        self.pools.get(&pool_uuid).map(|p| p.pool_index)
+    }
+
     /// Select an active pool in `zone_id` with sufficient free bytes (`required_bytes`),
-    /// strictly refusing any cross-AZ fallback (even if another AZ has abundant free space).
+    /// strictly refusing any cross-AZ fallback (even if another AZ has abundant free space)
+    /// and rejecting pools whose reported capacity is `Some(0)` or `< required_bytes`.
     pub fn select_write_pool_in_zone(&mut self, zone_id: &str, required_bytes: u64) -> Result<Uuid, ExpressError> {
         let mut candidates: Vec<&PoolIdentityRecord> = self
             .pools
@@ -229,12 +238,23 @@ impl ZoneTopologyRegistry {
                 "No active storage pools configured for Availability Zone '{zone_id}'"
             )));
         }
-        candidates.sort_by(|a, b| b.available_bytes.cmp(&a.available_bytes));
+        // Prefer pools with highest known available capacity; treat unknown (`None`) below known sufficient capacity
+        // and above known full (`Some(0)`).
+        candidates.sort_by(|a, b| match (a.available_bytes, b.available_bytes) {
+            (Some(av), Some(bv)) => bv.cmp(&av),
+            (Some(av), None) if av >= required_bytes => std::cmp::Ordering::Less,
+            (None, Some(bv)) if bv >= required_bytes => std::cmp::Ordering::Greater,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, None) => a.pool_index.cmp(&b.pool_index),
+        });
         let best = candidates[0];
-        if required_bytes > 0 && best.available_bytes > 0 && best.available_bytes < required_bytes {
+        if required_bytes > 0
+            && let Some(avail) = best.available_bytes
+            && avail < required_bytes
+        {
             return Err(ExpressError::ServiceUnavailable(format!(
-                "Insufficient capacity in Availability Zone '{zone_id}': need {required_bytes} bytes, max pool free {}",
-                best.available_bytes
+                "Insufficient capacity in Availability Zone '{zone_id}': need {required_bytes} bytes, max pool free {avail}"
             )));
         }
         Ok(best.pool_uuid)
@@ -242,7 +262,7 @@ impl ZoneTopologyRegistry {
 
     /// Validate whether `pool_uuid` can be safely decommissioned:
     /// - If the pool belongs to an AZ carrying directory buckets, there MUST remain at least one
-    ///   other active pool in the SAME AZ with enough capacity. Never falls back to another AZ.
+    ///   other active pool in the SAME AZ with free capacity (never falling back to another AZ).
     pub fn can_decommission_pool(&self, pool_uuid: Uuid, has_directory_buckets_in_zone: bool) -> Result<Vec<Uuid>, ExpressError> {
         let pool = self
             .pools
@@ -251,22 +271,29 @@ impl ZoneTopologyRegistry {
         let Some(ref zone) = pool.zone_id else {
             return Ok(Vec::new());
         };
-        let remaining: Vec<Uuid> = self
+        let remaining: Vec<&PoolIdentityRecord> = self
             .pools
             .values()
             .filter(|p| p.pool_uuid != pool_uuid && !p.decommissioned && p.zone_id.as_deref() == Some(zone.as_str()))
-            .map(|p| p.pool_uuid)
             .collect();
-        if has_directory_buckets_in_zone && remaining.is_empty() {
-            return Err(ExpressError::InvalidRequest(format!(
-                "Cannot decommission last active pool {pool_uuid} in Availability Zone '{zone}' while directory buckets exist"
-            )));
+        if has_directory_buckets_in_zone {
+            if remaining.is_empty() {
+                return Err(ExpressError::InvalidRequest(format!(
+                    "Cannot decommission last active pool {pool_uuid} in Availability Zone '{zone}' while directory buckets exist"
+                )));
+            }
+            let any_has_capacity = remaining.iter().any(|p| p.available_bytes.is_none_or(|b| b > 0));
+            if !any_has_capacity {
+                return Err(ExpressError::ServiceUnavailable(format!(
+                    "Cannot decommission pool {pool_uuid}: remaining pools in Availability Zone '{zone}' have 0 available bytes"
+                )));
+            }
         }
-        Ok(remaining)
+        Ok(remaining.into_iter().map(|p| p.pool_uuid).collect())
     }
 
     /// Update pool free capacity telemetry.
-    pub fn set_pool_available_bytes(&mut self, pool_uuid: Uuid, available_bytes: u64) {
+    pub fn set_pool_available_bytes(&mut self, pool_uuid: Uuid, available_bytes: Option<u64>) {
         if let Some(p) = self.pools.get_mut(&pool_uuid) {
             p.available_bytes = available_bytes;
         }
@@ -349,7 +376,7 @@ mod tests {
             topology_epoch: 1,
             format_version: 1,
             decommissioned: false,
-            available_bytes: 1000,
+            available_bytes: Some(1000),
         })
         .unwrap();
         reg.register_pool(PoolIdentityRecord {
@@ -361,12 +388,15 @@ mod tests {
             topology_epoch: 1,
             format_version: 1,
             decommissioned: false,
-            available_bytes: 9_000_000,
+            available_bytes: Some(9_000_000),
         })
         .unwrap();
 
         // Even though Pool 0 (B1) has huge capacity, AZ-A cannot fall back to B1!
         assert!(reg.select_write_pool_in_zone("use1-az4", 5000).is_err());
+        // Full pool (Some(0)) must also be rejected!
+        reg.set_pool_available_bytes(p_a1, Some(0));
+        assert!(reg.select_write_pool_in_zone("use1-az4", 1).is_err());
         assert!(reg.can_decommission_pool(p_a1, true).is_err());
         assert!(reg.assert_pool_in_zone(p_b1, "use1-az4").is_err());
         assert_eq!(reg.cross_az_blocked_count, 1);

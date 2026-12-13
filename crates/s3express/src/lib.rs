@@ -28,7 +28,10 @@ use consensus::{LocalOnlyReplicator, PeerReplicator, RecoveryReport, ZonalCommit
 use encryption::DirectoryEncryptionEngine;
 use parking_lot::RwLock;
 use session::{IssueSessionRequest, IssuedSession, SealedSessionPayload, SealedTokenAad, SessionManager};
-use state::{CommandResult, DirectoryBucketRecord, DirectoryListPage, ZonalCommand, ZonalStateMachine};
+use state::{
+    ActiveReadLease, CommandResult, DirectoryBucketRecord, DirectoryListPage, ZonalCommand, ZonalStateMachine,
+};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
@@ -208,6 +211,9 @@ pub struct ExpressEngine {
     pub account_id: String,
     pub commit_log: ZonalCommitLog,
     pub state: RwLock<ZonalStateMachine>,
+    /// Node-local in-flight read leases kept outside `ZonalStateMachine` so `sync_from_ecstore`
+    /// never overwrites active local read protection while segments are being read (I-09).
+    pub local_read_leases: RwLock<HashMap<Uuid, ActiveReadLease>>,
     pub sessions: SessionManager,
     pub encryption: DirectoryEncryptionEngine,
     pub zones: RwLock<ZoneTopologyRegistry>,
@@ -286,6 +292,7 @@ impl ExpressEngine {
                 account_id,
                 commit_log,
                 state: RwLock::new(sm),
+                local_read_leases: RwLock::new(HashMap::new()),
                 sessions: SessionManager::new(cluster_id, sealing_key),
                 encryption: DirectoryEncryptionEngine::new(enc_key),
                 zones: RwLock::new(ZoneTopologyRegistry {
@@ -313,6 +320,7 @@ impl ExpressEngine {
                 Arc::new(LocalOnlyReplicator),
             ),
             state: RwLock::new(ZonalStateMachine::default()),
+            local_read_leases: RwLock::new(HashMap::new()),
             sessions: SessionManager::new(cluster_id, sealing_key),
             encryption: DirectoryEncryptionEngine::new(enc_key),
             zones: RwLock::new(ZoneTopologyRegistry {
@@ -370,6 +378,123 @@ impl ExpressEngine {
         self.sessions.issue(req)
     }
 
+    /// Acquire a node-local read lease protecting `(bucket_instance_id, object_id, content_gen)`
+    /// against concurrent GC reclamation even across `sync_from_ecstore` state refreshes.
+    pub fn acquire_local_read_lease(
+        &self,
+        bucket_instance_id: Uuid,
+        object_id: Uuid,
+        content_gen: u64,
+        ttl_secs: i64,
+        now_unix: i64,
+    ) -> Uuid {
+        let lease_id = Uuid::new_v4();
+        let mut leases = self.local_read_leases.write();
+        leases.retain(|_, l| l.expires_at_unix > now_unix);
+        leases.insert(
+            lease_id,
+            ActiveReadLease {
+                lease_id,
+                bucket_instance_id,
+                object_id,
+                content_gen,
+                expires_at_unix: now_unix.saturating_add(ttl_secs.max(1)),
+            },
+        );
+        lease_id
+    }
+
+    pub fn release_local_read_lease(&self, lease_id: Uuid) {
+        self.local_read_leases.write().remove(&lease_id);
+    }
+
+    #[must_use]
+    pub fn has_active_local_read_lease(
+        &self,
+        bucket_instance_id: Uuid,
+        object_id: Uuid,
+        content_gen: u64,
+        now_unix: i64,
+    ) -> bool {
+        self.local_read_leases.read().values().any(|l| {
+            l.expires_at_unix > now_unix
+                && l.bucket_instance_id == bucket_instance_id
+                && l.object_id == object_id
+                && l.content_gen == content_gen
+        })
+    }
+
+    /// Encode an HMAC-authenticated cursor for `ListDirectoryBuckets` pagination.
+    #[must_use]
+    pub fn encode_directory_buckets_cursor(&self, account_id: &str, last_bucket: &str) -> String {
+        let payload = format!("{account_id}:{last_bucket}");
+        let mac = hmac_sha256(&self.cursor_mac_key, payload.as_bytes());
+        let mut raw = Vec::with_capacity(32 + last_bucket.len());
+        raw.extend_from_slice(&mac);
+        raw.extend_from_slice(last_bucket.as_bytes());
+        base64_simd::URL_SAFE_NO_PAD.encode_to_string(&raw)
+    }
+
+    /// Verify and decode an HMAC-authenticated cursor for `ListDirectoryBuckets` pagination.
+    pub fn decode_directory_buckets_cursor(&self, account_id: &str, token: &str) -> Result<String, ExpressError> {
+        let raw = base64_simd::URL_SAFE_NO_PAD
+            .decode_to_vec(token.as_bytes())
+            .map_err(|_| ExpressError::InvalidArgument("Invalid ListDirectoryBuckets continuation-token".into()))?;
+        if raw.len() <= 32 {
+            return Err(ExpressError::InvalidArgument("Malformed ListDirectoryBuckets continuation-token".into()));
+        }
+        let (mac_bytes, name_bytes) = raw.split_at(32);
+        let last_bucket = std::str::from_utf8(name_bytes)
+            .map_err(|_| ExpressError::InvalidArgument("Invalid UTF-8 in continuation-token".into()))?;
+        let expected = hmac_sha256(&self.cursor_mac_key, format!("{account_id}:{last_bucket}").as_bytes());
+        let mut diff = 0u8;
+        for (a, b) in mac_bytes.iter().zip(expected.iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return Err(ExpressError::InvalidArgument(
+                "Invalid or tampered ListDirectoryBuckets continuation-token".into(),
+            ));
+        }
+        Ok(last_bucket.to_owned())
+    }
+
+    /// Resolve AAD scope strictly for an active directory bucket or an access point attached to an active bucket.
+    fn resolve_active_token_aad(&self, bucket_or_ap: &str) -> Result<SealedTokenAad, ExpressError> {
+        let sm = self.state.read();
+        if let Some(ap_key) = sm.access_point_aliases.get(bucket_or_ap)
+            && let Some(ap) = sm.access_points.get(ap_key)
+        {
+            let backing_active = sm.buckets.get(&ap.bucket_name).is_some_and(|b| {
+                b.state == state::DirectoryBucketState::Active && b.bucket_instance_id == ap.bucket_instance_id
+            });
+            if !backing_active {
+                return Err(ExpressError::NoSuchBucket(bucket_or_ap.to_owned()));
+            }
+            return Ok(SealedTokenAad {
+                cluster_id: self.cluster_id,
+                account_id: ap.account_id.clone(),
+                region: ap.region.clone(),
+                bucket_instance_id: ap.bucket_instance_id,
+                zone_id: ap.zone_id.clone(),
+                access_point_alias: Some(ap.alias.clone()),
+            });
+        }
+        if let Some(b) = sm.buckets.get(bucket_or_ap)
+            && b.state == state::DirectoryBucketState::Active
+        {
+            return Ok(SealedTokenAad {
+                cluster_id: self.cluster_id,
+                account_id: b.account_id.clone(),
+                region: b.region.clone(),
+                bucket_instance_id: b.bucket_instance_id,
+                zone_id: b.zone_id.clone(),
+                access_point_alias: None,
+            });
+        }
+        Err(ExpressError::NoSuchBucket(bucket_or_ap.to_owned()))
+    }
+
     /// Verify a sealed S3 Express session token for a bucket (or access point alias).
     pub fn verify_session(
         &self,
@@ -378,35 +503,7 @@ impl ExpressEngine {
         bucket_or_ap: &str,
         now_unix: Option<i64>,
     ) -> Result<Arc<SealedSessionPayload>, ExpressError> {
-        let (bucket_instance_id, zone_id, account_id, region) = {
-            let sm = self.state.read();
-            if let Some(ap_key) = sm.access_point_aliases.get(bucket_or_ap)
-                && let Some(ap) = sm.access_points.get(ap_key)
-            {
-                (
-                    ap.bucket_instance_id,
-                    ap.zone_id.clone(),
-                    ap.account_id.clone(),
-                    ap.region.clone(),
-                )
-            } else if let Some(b) = sm.buckets.get(bucket_or_ap) {
-                (
-                    b.bucket_instance_id,
-                    b.zone_id.clone(),
-                    b.account_id.clone(),
-                    b.region.clone(),
-                )
-            } else {
-                return Err(ExpressError::NoSuchBucket(bucket_or_ap.to_owned()));
-            }
-        };
-        let aad = SealedTokenAad {
-            cluster_id: self.cluster_id,
-            account_id,
-            region,
-            bucket_instance_id,
-            zone_id,
-        };
+        let aad = self.resolve_active_token_aad(bucket_or_ap)?;
         self.sessions.verify(session_token, expected_access_key_id, &aad, now_unix)
     }
 
@@ -419,40 +516,12 @@ impl ExpressEngine {
         bucket_or_ap: &str,
         now_unix: Option<i64>,
     ) -> Result<Arc<SealedSessionPayload>, ExpressError> {
-        let (bucket_instance_id, zone_id, account_id, region) = {
-            let sm = self.state.read();
-            if let Some(ap_key) = sm.access_point_aliases.get(bucket_or_ap)
-                && let Some(ap) = sm.access_points.get(ap_key)
-            {
-                (
-                    ap.bucket_instance_id,
-                    ap.zone_id.clone(),
-                    ap.account_id.clone(),
-                    ap.region.clone(),
-                )
-            } else if let Some(b) = sm.buckets.get(bucket_or_ap) {
-                (
-                    b.bucket_instance_id,
-                    b.zone_id.clone(),
-                    b.account_id.clone(),
-                    b.region.clone(),
-                )
-            } else {
-                return Err(ExpressError::NoSuchBucket(bucket_or_ap.to_owned()));
-            }
-        };
-        let aad = SealedTokenAad {
-            cluster_id: self.cluster_id,
-            account_id,
-            region,
-            bucket_instance_id,
-            zone_id,
-        };
+        let aad = self.resolve_active_token_aad(bucket_or_ap)?;
         self.sessions
             .verify_for_gateway_auth(session_token, expected_access_key_id, &aad, now_unix)
     }
 
-    /// Snapshot-isolated `ListObjectsV2` with linearizable read barrier.
+    /// Snapshot-isolated `ListObjectsV2` with linearizable read barrier and optional Access Point scope filtering.
     #[allow(clippy::too_many_arguments)]
     pub fn list_objects_v2(
         &self,
@@ -462,6 +531,7 @@ impl ExpressEngine {
         start_after: Option<&str>,
         continuation_token: Option<&str>,
         max_keys: usize,
+        ap_scope: Option<&state::AccessPointScope>,
         now_unix: i64,
     ) -> Result<DirectoryListPage, ExpressError> {
         let _ = self.commit_log.read_barrier()?;
@@ -472,6 +542,7 @@ impl ExpressEngine {
             start_after,
             continuation_token,
             max_keys,
+            ap_scope,
             &self.cursor_mac_key,
             now_unix,
         )
@@ -573,6 +644,7 @@ mod tests {
             checksum_algorithm: None,
             checksum_type: None,
             segment_checksum_raw: None,
+            segment_precomputed_crcs: None,
             promoted_base_segment: None,
             now_unix: 1001,
         };

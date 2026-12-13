@@ -141,6 +141,89 @@ pub fn validate_bucket_encryption_update(
     }
 }
 
+/// Validate per-object / per-MPU / CopyObject encryption headers against bucket encryption config,
+/// lifetime-bound KMS key, and active session encryption parameters.
+pub fn resolve_and_validate_write_encryption(
+    bucket_encryption: &DirectoryBucketEncryptionConfig,
+    lifetime_bound_kms_key: Option<&str>,
+    session_encryption: Option<&crate::session::SessionEncryptionSpec>,
+    requested_sse: Option<DirectorySseAlgorithm>,
+    requested_kms_key_id: Option<&str>,
+    requested_bucket_key: Option<bool>,
+) -> Result<(DirectorySseAlgorithm, Option<String>, bool), ExpressError> {
+    if requested_sse == Some(DirectorySseAlgorithm::Aes256) && requested_kms_key_id.is_some() {
+        return Err(ExpressError::InvalidArgument(
+            "x-amz-server-side-encryption-aws-kms-key-id cannot be specified with AES256".into(),
+        ));
+    }
+
+    let eff_alg = requested_sse.unwrap_or(bucket_encryption.algorithm);
+    let eff_kms = match eff_alg {
+        DirectorySseAlgorithm::Aes256 => {
+            if requested_kms_key_id.is_some() {
+                return Err(ExpressError::InvalidArgument(
+                    "x-amz-server-side-encryption-aws-kms-key-id cannot be specified with AES256".into(),
+                ));
+            }
+            None
+        }
+        DirectorySseAlgorithm::AwsKms => {
+            let validated_req = requested_kms_key_id.map(validate_directory_kms_key_id).transpose()?;
+            let bound = lifetime_bound_kms_key.or(bucket_encryption.kms_master_key_id.as_deref());
+            match (validated_req, bound) {
+                (Some(req_k), Some(b_k)) if req_k != b_k => {
+                    return Err(ExpressError::EncryptionTypeMismatch(format!(
+                        "Requested KMS key '{req_k}' does not match directory bucket's bound KMS key '{b_k}'"
+                    )));
+                }
+                (Some(req_k), Some(_)) => Some(req_k),
+                (Some(_), None) => {
+                    return Err(ExpressError::EncryptionTypeMismatch(
+                        "Cannot specify aws:kms on a directory bucket without a configured KMS key".into(),
+                    ));
+                }
+                (None, Some(b_k)) => Some(b_k.to_owned()),
+                (None, None) => {
+                    return Err(ExpressError::InvalidArgument(
+                        "KMSMasterKeyID is required for aws:kms on directory buckets".into(),
+                    ));
+                }
+            }
+        }
+    };
+
+    if eff_alg == DirectorySseAlgorithm::AwsKms && requested_bucket_key == Some(false) {
+        return Err(ExpressError::InvalidArgument(
+            "BucketKeyEnabled cannot be false for aws:kms on directory buckets".into(),
+        ));
+    }
+    let eff_bkey = match eff_alg {
+        DirectorySseAlgorithm::AwsKms => true,
+        DirectorySseAlgorithm::Aes256 => requested_bucket_key.unwrap_or(false),
+    };
+
+    // Enforce session-bound encryption consistency when request carries an Express session
+    if let Some(sess_enc) = session_encryption {
+        if let Some(ref sess_alg_str) = sess_enc.server_side_encryption
+            && let Ok(sess_alg) = DirectorySseAlgorithm::parse_header(sess_alg_str)
+            && requested_sse.is_some_and(|r| r != sess_alg)
+        {
+            return Err(ExpressError::EncryptionTypeMismatch(
+                "Request encryption algorithm conflicts with S3 Express session encryption".into(),
+            ));
+        }
+        if let (Some(req_k), Some(sess_k)) = (eff_kms.as_deref(), sess_enc.kms_key_id.as_deref())
+            && req_k != sess_k
+        {
+            return Err(ExpressError::EncryptionTypeMismatch(
+                "Request KMS key ID conflicts with S3 Express session KMS key ID".into(),
+            ));
+        }
+    }
+
+    Ok((eff_alg, eff_kms, eff_bkey))
+}
+
 /// Immutable per-segment encryption identity decoupled from public object key name so
 /// zero-copy `RenameObject` and `AppendObject` never invalidate ciphertext or AAD!
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -198,6 +281,9 @@ struct CachedKeyMaterial {
     expires_at_unix: i64,
 }
 
+/// Maximum cached decrypted bucket keys before eviction.
+const MAX_DECRYPT_CACHE_ENTRIES: usize = 4096;
+
 /// Encryption & authorization-gated decrypt cache for directory buckets.
 pub struct DirectoryEncryptionEngine {
     master_s3_key: [u8; 32],
@@ -249,10 +335,10 @@ impl DirectoryEncryptionEngine {
             .retain(|k, _| k.bucket_instance_id != bucket_instance_id);
     }
 
-    /// Derive a unique per-attempt 256-bit segment key (guaranteed unique across retries/crashes via `attempt_id`).
-    fn derive_segment_key(
+    /// Derive a bucket-scoped wrapping key for SSE-KMS (or SSE-S3 master-derived bucket key).
+    fn derive_bucket_key(
         &self,
-        identity: &DirectoryEncryptionIdentity,
+        bucket_instance_id: Uuid,
         algorithm: DirectorySseAlgorithm,
         kms_key_id: Option<&str>,
     ) -> Result<[u8; 32], ExpressError> {
@@ -264,18 +350,30 @@ impl DirectoryEncryptionEngine {
             )));
         }
         let mut hasher = Sha256::new();
-        hasher.update(b"rustfs-dir-seg-key-v1:");
+        hasher.update(b"rustfs-dir-bkt-key-v1:");
         hasher.update(self.master_s3_key);
         hasher.update(algorithm.as_str().as_bytes());
         if let Some(kid) = kms_key_id {
             hasher.update(b":kms:");
             hasher.update(kid.as_bytes());
         }
+        hasher.update(bucket_instance_id.as_bytes());
+        Ok(hasher.finalize().into())
+    }
+
+    /// Derive a unique per-attempt 256-bit segment key from a bucket-scoped key material.
+    fn derive_segment_key_from_bucket_key(
+        bucket_key: &[u8; 32],
+        identity: &DirectoryEncryptionIdentity,
+    ) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"rustfs-dir-seg-key-v2:");
+        hasher.update(bucket_key);
         hasher.update(identity.bucket_instance_id.as_bytes());
         hasher.update(identity.object_id.as_bytes());
         hasher.update(identity.segment_id.to_be_bytes());
         hasher.update(identity.attempt_id.as_bytes());
-        Ok(hasher.finalize().into())
+        hasher.finalize().into()
     }
 
     /// Seal a segment payload with unique random nonce and immutable `DirectoryEncryptionIdentity` AAD.
@@ -287,12 +385,15 @@ impl DirectoryEncryptionEngine {
         bucket_key_enabled: bool,
         plaintext: &[u8],
     ) -> Result<(Vec<u8>, DirectoryObjectEncryptionMeta), ExpressError> {
-        let key_bytes = self.derive_segment_key(identity, algorithm, kms_key_id)?;
+        let mut bucket_key = self.derive_bucket_key(identity.bucket_instance_id, algorithm, kms_key_id)?;
+        let mut key_bytes = Self::derive_segment_key_from_bucket_key(&bucket_key, identity);
+        bucket_key.zeroize();
         let mut nonce_bytes = [0u8; NONCE_LEN];
         rand::rng().fill_bytes(&mut nonce_bytes);
 
         let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
             .map_err(|_| ExpressError::InternalError("Failed to initialize AES-256-GCM key".into()))?;
+        key_bytes.zeroize();
         let key = LessSafeKey::new(unbound);
         let aad_bytes = identity.aad_bytes();
         let mut buf = plaintext.to_vec();
@@ -325,7 +426,7 @@ impl DirectoryEncryptionEngine {
         now_unix: i64,
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, ExpressError> {
-        let key_bytes = if meta.algorithm == DirectorySseAlgorithm::AwsKms {
+        let mut bucket_key = if meta.algorithm == DirectorySseAlgorithm::AwsKms {
             let kid = meta.kms_key_id.as_deref().ok_or_else(|| {
                 ExpressError::InternalError("Encrypted SSE-KMS segment missing kms_key_id".into())
             })?;
@@ -342,31 +443,38 @@ impl DirectoryEncryptionEngine {
                 policy_epoch,
                 key_version,
             };
-            let _bucket_key_material = {
+            // Fast read-lock lookup before taking write lock on miss
+            if let Some(cached) = self.decrypt_cache.read().get(&cache_key)
+                && now_unix < cached.expires_at_unix
+            {
+                cached.key
+            } else {
+                let derived = self.derive_bucket_key(identity.bucket_instance_id, meta.algorithm, Some(kid))?;
                 let mut cache = self.decrypt_cache.write();
-                if let Some(entry) = cache.get(&cache_key)
-                    && now_unix < entry.expires_at_unix
-                {
-                    entry.key
-                } else {
-                    let derived = self.derive_segment_key(identity, meta.algorithm, Some(kid))?;
-                    cache.insert(
-                        cache_key,
-                        CachedKeyMaterial {
-                            key: derived,
-                            expires_at_unix: now_unix.saturating_add(300),
-                        },
-                    );
-                    derived
+                if cache.len() >= MAX_DECRYPT_CACHE_ENTRIES {
+                    cache.retain(|_, v| now_unix < v.expires_at_unix);
+                    if cache.len() >= MAX_DECRYPT_CACHE_ENTRIES {
+                        cache.clear();
+                    }
                 }
-            };
-            self.derive_segment_key(identity, meta.algorithm, Some(kid))?
+                cache.insert(
+                    cache_key,
+                    CachedKeyMaterial {
+                        key: derived,
+                        expires_at_unix: now_unix.saturating_add(300),
+                    },
+                );
+                derived
+            }
         } else {
-            self.derive_segment_key(identity, meta.algorithm, None)?
+            self.derive_bucket_key(identity.bucket_instance_id, meta.algorithm, None)?
         };
 
+        let mut key_bytes = Self::derive_segment_key_from_bucket_key(&bucket_key, identity);
+        bucket_key.zeroize();
         let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
             .map_err(|_| ExpressError::InternalError("Failed to init decrypt key".into()))?;
+        key_bytes.zeroize();
         let key = LessSafeKey::new(unbound);
         let aad_bytes = identity.aad_bytes();
         let mut buf = ciphertext.to_vec();

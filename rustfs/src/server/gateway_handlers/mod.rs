@@ -103,6 +103,21 @@ impl GatewayBackend {
                     request.context().express_endpoint(),
                 )
                 .await
+            } else if request.context().express_endpoint().is_some()
+                && !matches!(O::NAME, "CreateBucket" | "ListDirectoryBuckets")
+            {
+                let b = request.context().bucket().map(|b| b.as_str()).unwrap_or("");
+                if rustfs_s3express::naming::has_reserved_directory_suffix(b) {
+                    Err(rustfs_s3_types::s3_error!(
+                        NoSuchBucket,
+                        "The specified directory bucket does not exist"
+                    ))
+                } else {
+                    Err(rustfs_s3_types::s3_error!(
+                        InvalidRequest,
+                        "General-purpose buckets and operations cannot be served over an S3 Express One Zone endpoint"
+                    ))
+                }
             } else {
                 O::authorize(&mut envelope, &request).await
             };

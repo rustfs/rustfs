@@ -792,6 +792,7 @@ impl Operation for UpdateServiceAccount {
             .update_service_account(&access_key, opts)
             .await
             .map_err(|e| map_service_account_lookup_error(e, "update service account failed"))?;
+        crate::app::express_usecase::revoke_express_principal_cluster_wide(None, &access_key).await;
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "service-account".to_string(),
@@ -1566,8 +1567,9 @@ impl Operation for DeleteServiceAccount {
             Some(deleted_at)
         };
 
-        if let Some(deleted_at) = deleted_at
-            && let Err(err) = site_replication_iam_change_hook(SRIAMItem {
+        if let Some(deleted_at) = deleted_at {
+            crate::app::express_usecase::revoke_express_principal_cluster_wide(None, &query.access_key).await;
+            if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
                 r#type: "service-account".to_string(),
                 svc_acc_change: Some(SRSvcAccChange {
                     delete: Some(SRSvcAccDelete {
@@ -1582,17 +1584,18 @@ impl Operation for DeleteServiceAccount {
                 ..Default::default()
             })
             .await
-        {
-            warn!(
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SERVICE_ACCOUNT,
-                event = EVENT_ADMIN_SERVICE_ACCOUNT_STATE,
-                access_key = %query.access_key,
-                action = "delete",
-                result = "site_replication_hook_failed",
-                error = ?err,
-                "admin service account state"
-            );
+            {
+                warn!(
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_SERVICE_ACCOUNT,
+                    event = EVENT_ADMIN_SERVICE_ACCOUNT_STATE,
+                    access_key = %query.access_key,
+                    action = "delete",
+                    result = "site_replication_hook_failed",
+                    error = ?err,
+                    "admin service account state"
+                );
+            }
         }
 
         let mut header = HeaderMap::new();

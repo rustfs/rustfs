@@ -20,8 +20,10 @@
 //! credentials (`s3` or `s3control` service scope) and enforces `s3express:*` IAM policies.
 
 use super::http::{EdgeBody, EdgeError};
+use crate::shared_types::NativeTlsTransport;
 use crate::app::express_usecase::{
-    ExpressUsecase, distributed_commit, get_or_init_express_engine, publish_revocation_watermark, sync_from_ecstore,
+    ExpressUsecase, configured_account_id, distributed_commit, get_or_init_express_engine, publish_revocation_watermark,
+    sync_from_ecstore,
 };
 use crate::runtime_sources::{
     ServerContextSlot, current_action_credentials, current_iam_handle, current_object_store_handle_for_context,
@@ -29,6 +31,7 @@ use crate::runtime_sources::{
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rustfs_gateway::Body;
 use rustfs_policy::policy::Args;
 use rustfs_policy::policy::action::{Action, S3ExpressAction};
@@ -39,6 +42,7 @@ use rustfs_s3express::control::{
     render_get_access_point_policy_xml, render_get_access_point_scope_xml, render_get_access_point_xml,
     render_list_directory_access_points_xml, render_list_tags_xml,
 };
+use rustfs_s3express::naming::{directory_access_point_arn, directory_bucket_arn};
 use rustfs_s3express::state::ZonalCommand;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -46,8 +50,21 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use time::{OffsetDateTime, PrimitiveDateTime, format_description::BorrowedFormatItem, macros::format_description};
 use tower::Service;
 use uuid::Uuid;
+
+/// Maximum permitted S3 Control XML request body size (2 MiB).
+const MAX_CONTROL_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum permitted AWS SigV4 clock skew (15 minutes).
+const MAX_SIGV4_CLOCK_SKEW_SECS: i64 = 15 * 60;
+const AMZ_DATE_FORMAT: &[BorrowedFormatItem<'static>] = format_description!("[year][month][day]T[hour][minute][second]Z");
+/// RFC-3986 unreserved characters (`A-Z a-z 0-9 - _ . ~`) left unencoded in SigV4 canonical query.
+const AWS_RFC3986_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 
 /// Tower middleware intercepting `/v20180820/{accesspoint,accesspointfordirectory,tags}/...`
 /// for S3 Express One Zone Directory Bucket S3 Control APIs.
@@ -93,13 +110,16 @@ struct VerifiedControlCaller {
     is_owner: bool,
     claims: HashMap<String, serde_json::Value>,
     groups: Option<Vec<String>>,
+    is_https: bool,
 }
 
-async fn authenticate_and_authorize_s3_control(
+/// Pre-body authentication preflight: validates `Authorization` header syntax, `x-amz-account-id`,
+/// `x-amz-date` clock skew (`±15 min`), signed headers (`host` + present `x-amz-*`), and live credentials
+/// (including STS `x-amz-security-token`) BEFORE buffering any request body bytes!
+async fn preflight_s3_control_auth(
     parts: &http::request::Parts,
-    body_bytes: &[u8],
-    route: &S3ControlRoute,
-) -> Result<VerifiedControlCaller, ExpressError> {
+    expected_region: &str,
+) -> Result<(SigV4Parts, String, VerifiedControlCaller, String), ExpressError> {
     let auth_header = parts
         .headers
         .get(header::AUTHORIZATION)
@@ -107,70 +127,118 @@ async fn authenticate_and_authorize_s3_control(
         .ok_or_else(|| ExpressError::AccessDenied("Missing AWS SigV4 Authorization header".into()))?;
     let sig_params = parse_sigv4_header(auth_header)?;
 
-    // Accept `s3` or `s3control` signing services on S3 Control routes
     if !matches!(sig_params.service.as_str(), "s3" | "s3control" | "s3express") {
         return Err(ExpressError::AccessDenied(format!(
             "Invalid SigV4 signing service '{}' for S3 Control",
             sig_params.service
         )));
     }
-
-    // Resolve credentials from live root or IAM
-    let (secret_key, caller) = resolve_control_credentials(&sig_params.access_key).await?;
-
-    // Verify AWS SigV4 HMAC-SHA256 cryptographic signature!
-    verify_sigv4_signature(parts, body_bytes, &sig_params, &secret_key)?;
-
-    // Enforce `s3express:*` IAM authorization for non-owner callers
-    if !caller.is_owner {
-        let action = Action::try_from(route.iam_action())
-            .unwrap_or(Action::S3ExpressAction(S3ExpressAction::AllActions));
-        if let Some(iam) = current_iam_handle() {
-            let mut conditions: HashMap<String, Vec<String>> = HashMap::new();
-            conditions.insert("SecureTransport".into(), vec!["false".into()]);
-            let args = Args {
-                account: &caller.access_key,
-                groups: &caller.groups,
-                action,
-                bucket: "",
-                conditions: &conditions,
-                is_owner: false,
-                object: "",
-                claims: &caller.claims,
-                deny_only: false,
-            };
-            if !iam.is_allowed(&args).await {
-                return Err(ExpressError::AccessDenied(format!(
-                    "Caller '{}' is not authorized for {}",
-                    caller.access_key,
-                    route.iam_action()
-                )));
-            }
-        } else {
-            return Err(ExpressError::AccessDenied("IAM subsystem unavailable".into()));
-        }
+    if !expected_region.is_empty() && !sig_params.region.eq_ignore_ascii_case(expected_region) {
+        return Err(ExpressError::Custom {
+            status: 400,
+            code: "AuthorizationHeaderMalformed".into(),
+            message: format!(
+                "The authorization header is malformed; the region '{}' is wrong; expecting '{expected_region}'",
+                sig_params.region
+            ),
+        });
     }
 
-    Ok(caller)
+    // Require valid x-amz-account-id matching this server's configured account ID
+    let expected_account = configured_account_id();
+    let account_id = parts
+        .headers
+        .get("x-amz-account-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ExpressError::InvalidRequest("Missing required x-amz-account-id header".into()))?
+        .to_owned();
+    if account_id != expected_account {
+        return Err(ExpressError::AccessDenied(format!(
+            "x-amz-account-id '{account_id}' does not match this account"
+        )));
+    }
+
+    // Enforce x-amz-date format, date_stamp match, and ±15 min replay/clock-skew bound
+    verify_amz_date_and_signed_headers(parts, &sig_params)?;
+
+    // Resolve credentials from live root or IAM (enforcing STS x-amz-security-token & root STS parent)
+    let (secret_key, caller) = resolve_control_credentials(parts, &sig_params.access_key).await?;
+    Ok((sig_params, secret_key, caller, account_id))
 }
 
-async fn resolve_control_credentials(access_key: &str) -> Result<(String, VerifiedControlCaller), ExpressError> {
-    if let Some(root) = current_action_credentials()
+async fn authorize_s3_control_resource(
+    caller: &VerifiedControlCaller,
+    action_str: &str,
+    resource_arn: &str,
+    region: &str,
+    account_id: &str,
+) -> Result<(), ExpressError> {
+    if caller.is_owner {
+        return Ok(());
+    }
+    let action = Action::try_from(action_str).unwrap_or(Action::S3ExpressAction(S3ExpressAction::AllActions));
+    let iam = current_iam_handle().ok_or_else(|| ExpressError::AccessDenied("IAM subsystem unavailable".into()))?;
+    let mut conditions: HashMap<String, Vec<String>> = HashMap::new();
+    conditions.insert("SecureTransport".into(), vec![caller.is_https.to_string()]);
+    conditions.insert("RequestedRegion".into(), vec![region.to_owned()]);
+    conditions.insert("RequestedAccountId".into(), vec![account_id.to_owned()]);
+    let args = Args {
+        account: &caller.access_key,
+        groups: &caller.groups,
+        action,
+        bucket: resource_arn,
+        conditions: &conditions,
+        is_owner: false,
+        object: "",
+        claims: &caller.claims,
+        deny_only: false,
+    };
+    if !iam.is_allowed(&args).await {
+        return Err(ExpressError::AccessDenied(format!(
+            "Caller '{}' is not authorized for {action_str} on '{resource_arn}'",
+            caller.access_key
+        )));
+    }
+    Ok(())
+}
+
+async fn resolve_control_credentials(
+    parts: &http::request::Parts,
+    access_key: &str,
+) -> Result<(String, VerifiedControlCaller), ExpressError> {
+    let is_https = parts.uri.scheme_str() == Some("https")
+        || parts.extensions.get::<NativeTlsTransport>().is_some_and(|tls| tls.0);
+    let presented_sts_token = parts
+        .headers
+        .get("x-amz-security-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let root_cred = current_action_credentials();
+
+    if let Some(ref root) = root_cred
         && root.access_key == access_key
     {
+        if presented_sts_token.is_some() {
+            return Err(ExpressError::InvalidToken(
+                "Root static credentials cannot be paired with x-amz-security-token".into(),
+            ));
+        }
         return Ok((
-            root.secret_key,
+            root.secret_key.clone(),
             VerifiedControlCaller {
                 access_key: access_key.to_owned(),
                 is_owner: true,
                 claims: HashMap::new(),
                 groups: None,
+                is_https,
             },
         ));
     }
 
-    let iam = current_iam_handle()
-        .ok_or_else(|| ExpressError::AccessDenied("IAM service unavailable".into()))?;
+    let iam = current_iam_handle().ok_or_else(|| ExpressError::AccessDenied("IAM service unavailable".into()))?;
     let (user_opt, ok) = iam
         .check_key(access_key)
         .await
@@ -182,17 +250,111 @@ async fn resolve_control_credentials(access_key: &str) -> Result<(String, Verifi
     if !user.credentials.is_valid() || user.credentials.is_expired() {
         return Err(ExpressError::ExpiredToken("Caller credentials are expired or invalid".into()));
     }
-    let secret = user.credentials.secret_key.clone();
+
+    // Strictly verify STS x-amz-security-token on temporary credentials!
+    if user.credentials.is_temp() {
+        let Some(tok) = presented_sts_token else {
+            return Err(ExpressError::InvalidToken(
+                "Missing required x-amz-security-token for temporary STS credentials".into(),
+            ));
+        };
+        if user.credentials.session_token.is_empty()
+            || !constant_time_eq(tok.as_bytes(), user.credentials.session_token.as_bytes())
+        {
+            return Err(ExpressError::InvalidToken("Invalid STS x-amz-security-token".into()));
+        }
+    } else if presented_sts_token.is_some() {
+        return Err(ExpressError::InvalidToken(
+            "Unexpected x-amz-security-token for non-temporary IAM credentials".into(),
+        ));
+    }
+
     let claims = user.credentials.claims.clone().unwrap_or_default();
+    let is_owner = root_cred.as_ref().is_some_and(|root| {
+        !user.credentials.parent_user.is_empty()
+            && user.credentials.parent_user == root.access_key
+            && !rustfs_iam::sys::is_rustfs_oidc_claims(&claims)
+            && !claims.contains_key("x-rustfs-internal-federated-policy")
+    });
+    let secret = user.credentials.secret_key.clone();
     Ok((
         secret,
         VerifiedControlCaller {
             access_key: access_key.to_owned(),
-            is_owner: false,
+            is_owner,
             claims,
             groups: user.credentials.groups.clone(),
+            is_https,
         },
     ))
+}
+
+fn verify_amz_date_and_signed_headers(parts: &http::request::Parts, sig: &SigV4Parts) -> Result<(), ExpressError> {
+    let amz_date = parts
+        .headers
+        .get("x-amz-date")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .ok_or_else(|| ExpressError::AccessDenied("Missing x-amz-date header".into()))?;
+    if amz_date.len() != 16 || !amz_date.starts_with(&sig.date_stamp) {
+        return Err(ExpressError::Custom {
+            status: 403,
+            code: "SignatureDoesNotMatch".into(),
+            message: "x-amz-date does not match SigV4 Credential date scope".into(),
+        });
+    }
+    let parsed = PrimitiveDateTime::parse(amz_date, AMZ_DATE_FORMAT)
+        .map_err(|_| ExpressError::AccessDenied("Malformed x-amz-date header".into()))?
+        .assume_utc();
+    let skew = (OffsetDateTime::now_utc() - parsed).whole_seconds().abs();
+    if skew > MAX_SIGV4_CLOCK_SKEW_SECS {
+        return Err(ExpressError::Custom {
+            status: 403,
+            code: "RequestTimeTooSkewed".into(),
+            message: "The difference between the request time and the current time is too large".into(),
+        });
+    }
+
+    // Require `host`, `x-amz-date`, and every present auth/tenant/payload `x-amz-*` header to be signed!
+    for required in ["host", "x-amz-date"] {
+        if !sig.signed_headers.iter().any(|h| h == required) {
+            return Err(ExpressError::AccessDenied(format!(
+                "SigV4 SignedHeaders must include '{required}'"
+            )));
+        }
+    }
+    for present_must_sign in ["x-amz-account-id", "x-amz-security-token", "x-amz-content-sha256"] {
+        if parts.headers.contains_key(present_must_sign)
+            && !sig.signed_headers.iter().any(|h| h == present_must_sign)
+        {
+            return Err(ExpressError::AccessDenied(format!(
+                "SigV4 SignedHeaders must include present header '{present_must_sign}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn rfc3986_encode(raw: &str) -> String {
+    let decoded = percent_decode_str(raw).decode_utf8_lossy();
+    utf8_percent_encode(&decoded, AWS_RFC3986_SET).to_string()
+}
+
+fn collapse_header_whitespace(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = false;
+    for ch in raw.trim().chars() {
+        if ch == ' ' || ch == '\t' {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out
 }
 
 struct SigV4Parts {
@@ -268,7 +430,7 @@ fn verify_sigv4_signature(
         None => body_hash,
     };
 
-    // Canonical query string (sorted by key then value)
+    // Canonical query string (RFC 3986 percent-encoded, sorted by key then value)
     let mut query_pairs: Vec<(String, String)> = parts
         .uri
         .query()
@@ -277,7 +439,7 @@ fn verify_sigv4_signature(
         .filter(|s| !s.is_empty())
         .map(|pair| {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            (k.to_owned(), v.to_owned())
+            (rfc3986_encode(k), rfc3986_encode(v))
         })
         .collect();
     query_pairs.sort();
@@ -294,7 +456,7 @@ fn verify_sigv4_signature(
             .get_all(hname.as_str())
             .iter()
             .filter_map(|v| v.to_str().ok())
-            .map(|s| s.trim().to_owned())
+            .map(collapse_header_whitespace)
             .collect();
         if vals.is_empty() && hname == "host"
             && let Some(auth) = parts.uri.authority()
@@ -364,40 +526,19 @@ where
         Err(err) => return xml_error_response(&err, &request_id),
     };
 
-    let body_bytes = match body.collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(e) => {
-            return xml_error_response(
-                &ExpressError::InvalidRequest(format!("Failed reading S3 Control request body: {e}")),
-                &request_id,
-            );
-        }
-    };
-    if body_bytes.len() > 2 * 1024 * 1024 {
+    // Reject oversized Content-Length BEFORE auth/body read
+    if let Some(cl) = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        && cl > MAX_CONTROL_BODY_BYTES
+    {
         return xml_error_response(
             &ExpressError::EntityTooLarge("S3 Control request body exceeds 2 MiB limit".into()),
             &request_id,
         );
     }
-
-    let _caller = match authenticate_and_authorize_s3_control(&parts, &body_bytes, &route).await {
-        Ok(c) => c,
-        Err(err) => return xml_error_response(&err, &request_id),
-    };
-
-    let account_id = parts
-        .headers
-        .get("x-amz-account-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            std::env::var("RUSTFS_ACCOUNT_ID")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "123456789012".to_owned())
-        });
 
     let app_ctx = server_ctx.app_context();
     let ctx_ref = app_ctx.as_deref();
@@ -414,13 +555,106 @@ where
         Ok(e) => e,
         Err(err) => return xml_error_response(&err, &request_id),
     };
-    let _ = sync_from_ecstore(&store, &engine).await;
+
+    // Pre-body auth preflight (prevents unauthenticated OOM DoS!)
+    let (sig_params, secret_key, caller, account_id) = match preflight_s3_control_auth(&parts, &engine.region).await {
+        Ok(v) => v,
+        Err(err) => return xml_error_response(&err, &request_id),
+    };
+
+    // Stream-bounded body read (strictly capped at 2 MiB even under chunked transfer encoding!)
+    tokio::pin!(body);
+    let mut raw_body = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        match frame_res {
+            Ok(frame) => {
+                if let Ok(data) = frame.into_data() {
+                    if raw_body.len().saturating_add(data.len()) > MAX_CONTROL_BODY_BYTES {
+                        return xml_error_response(
+                            &ExpressError::EntityTooLarge("S3 Control request body exceeds 2 MiB limit".into()),
+                            &request_id,
+                        );
+                    }
+                    raw_body.extend_from_slice(&data);
+                }
+            }
+            Err(e) => {
+                return xml_error_response(
+                    &ExpressError::InvalidRequest(format!("Failed reading S3 Control request body: {e}")),
+                    &request_id,
+                );
+            }
+        }
+    }
+    let body_bytes = Bytes::from(raw_body);
+
+    if let Err(err) = verify_sigv4_signature(&parts, &body_bytes, &sig_params, &secret_key) {
+        return xml_error_response(&err, &request_id);
+    }
+
+    if let Err(err) = sync_from_ecstore(&store, &engine).await {
+        return xml_error_response(&err, &request_id);
+    }
+
+    // Resource-scoped `s3express:*` IAM authorization against exact canonical target ARN!
+    let target_resource_arn = match &route {
+        S3ControlRoute::CreateAccessPoint { name }
+        | S3ControlRoute::GetAccessPoint { name }
+        | S3ControlRoute::DeleteAccessPoint { name }
+        | S3ControlRoute::PutAccessPointPolicy { name }
+        | S3ControlRoute::GetAccessPointPolicy { name }
+        | S3ControlRoute::DeleteAccessPointPolicy { name }
+        | S3ControlRoute::PutAccessPointScope { name }
+        | S3ControlRoute::GetAccessPointScope { name }
+        | S3ControlRoute::DeleteAccessPointScope { name } => {
+            directory_access_point_arn(&engine.region, &account_id, name)
+        }
+        S3ControlRoute::ListAccessPointsForDirectoryBuckets { directory_bucket, .. } => match directory_bucket {
+            Some(b) => directory_bucket_arn(&engine.region, &account_id, b),
+            None => "*".to_owned(),
+        },
+        S3ControlRoute::TagResource { resource_arn }
+        | S3ControlRoute::UntagResource { resource_arn, .. }
+        | S3ControlRoute::ListTagsForResource { resource_arn } => resource_arn.clone(),
+    };
+    if let Err(err) =
+        authorize_s3_control_resource(&caller, route.iam_action(), &target_resource_arn, &engine.region, &account_id).await
+    {
+        return xml_error_response(&err, &request_id);
+    }
 
     let result: Result<(StatusCode, Option<String>), ExpressError> = match route {
         S3ControlRoute::CreateAccessPoint { name } => match parse_create_access_point_xml(&body_bytes) {
-            Ok(inp) => ExpressUsecase::create_access_point(ctx_ref, &account_id, &name, &inp.bucket, inp.scope, inp.tags)
+            Ok(inp) => {
+                // Also enforce s3express:CreateAccessPoint on the backing bucket ARN and s3express:TagResource if tags supplied
+                let bucket_arn = directory_bucket_arn(&engine.region, &account_id, &inp.bucket);
+                if let Err(e) = authorize_s3_control_resource(
+                    &caller,
+                    "s3express:CreateAccessPoint",
+                    &bucket_arn,
+                    &engine.region,
+                    &account_id,
+                )
                 .await
-                .map(|(arn, alias)| (StatusCode::OK, Some(render_create_access_point_xml(&arn, &alias)))),
+                {
+                    Err(e)
+                } else if !inp.tags.is_empty()
+                    && let Err(e) = authorize_s3_control_resource(
+                        &caller,
+                        "s3express:TagResource",
+                        &target_resource_arn,
+                        &engine.region,
+                        &account_id,
+                    )
+                    .await
+                {
+                    Err(e)
+                } else {
+                    ExpressUsecase::create_access_point(ctx_ref, &account_id, &name, &inp.bucket, inp.scope, inp.tags)
+                        .await
+                        .map(|(arn, alias)| (StatusCode::OK, Some(render_create_access_point_xml(&arn, &alias))))
+                }
+            }
             Err(e) => Err(e),
         },
         S3ControlRoute::GetAccessPoint { name } => {
@@ -450,7 +684,9 @@ where
                 && let Some(a) = alias
             {
                 engine.sessions.bump_access_point_scope(&a, u64::MAX);
-                publish_revocation_watermark(&store, &engine).await;
+                if let Err(err) = publish_revocation_watermark(&store, &engine).await {
+                    return xml_error_response(&err, &request_id);
+                }
             }
             res.map(|_| (StatusCode::OK, None))
         }
@@ -500,7 +736,9 @@ where
                         .map(|ap| (ap.alias.clone(), ap.scope_version));
                     if let Some((alias, scope_ver)) = bump {
                         engine.sessions.bump_access_point_scope(&alias, scope_ver);
-                        publish_revocation_watermark(&store, &engine).await;
+                        if let Err(err) = publish_revocation_watermark(&store, &engine).await {
+                            return xml_error_response(&err, &request_id);
+                        }
                     }
                 }
                 res.map(|_| (StatusCode::OK, None))
@@ -538,7 +776,9 @@ where
                     .map(|ap| (ap.alias.clone(), ap.scope_version));
                 if let Some((alias, scope_ver)) = bump {
                     engine.sessions.bump_access_point_scope(&alias, scope_ver);
-                    publish_revocation_watermark(&store, &engine).await;
+                    if let Err(err) = publish_revocation_watermark(&store, &engine).await {
+                        return xml_error_response(&err, &request_id);
+                    }
                 }
             }
             res.map(|_| (StatusCode::OK, None))
@@ -564,7 +804,9 @@ where
                         .map(|ap| (ap.alias.clone(), ap.scope_version));
                     if let Some((alias, scope_ver)) = bump {
                         engine.sessions.bump_access_point_scope(&alias, scope_ver);
-                        publish_revocation_watermark(&store, &engine).await;
+                        if let Err(err) = publish_revocation_watermark(&store, &engine).await {
+                            return xml_error_response(&err, &request_id);
+                        }
                     }
                 }
                 res.map(|_| (StatusCode::OK, None))
@@ -602,7 +844,9 @@ where
                     .map(|ap| (ap.alias.clone(), ap.scope_version));
                 if let Some((alias, scope_ver)) = bump {
                     engine.sessions.bump_access_point_scope(&alias, scope_ver);
-                    publish_revocation_watermark(&store, &engine).await;
+                    if let Err(err) = publish_revocation_watermark(&store, &engine).await {
+                        return xml_error_response(&err, &request_id);
+                    }
                 }
             }
             res.map(|_| (StatusCode::OK, None))
@@ -620,17 +864,15 @@ where
         }
         S3ControlRoute::ListTagsForResource { resource_arn } => {
             let sm = engine.state.read();
-            let bucket_suffix = resource_arn.rsplit_once(":bucket/").map(|(_, name)| name);
-            let ap_suffix = resource_arn.rsplit_once(":accesspoint/").map(|(_, name)| name);
             let tags = sm
                 .buckets
                 .values()
-                .find(|b| b.arn == resource_arn || bucket_suffix.is_some_and(|n| b.name == n))
+                .find(|b| b.state == rustfs_s3express::state::DirectoryBucketState::Active && b.arn == resource_arn)
                 .map(|b| b.tags.clone())
                 .or_else(|| {
                     sm.access_points
                         .values()
-                        .find(|ap| ap.arn == resource_arn || ap_suffix.is_some_and(|n| ap.name == n))
+                        .find(|ap| ap.arn == resource_arn)
                         .map(|ap| ap.tags.clone())
                 });
             match tags {

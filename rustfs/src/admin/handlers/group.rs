@@ -389,6 +389,11 @@ impl Operation for SetGroupStatus {
         } else {
             return Err(s3_error!(InvalidArgument, "status is required"));
         };
+        if let Ok(desc) = iam_store.get_group_description(&query.group).await {
+            for member in desc.members {
+                crate::app::express_usecase::revoke_express_principal_cluster_wide(None, &member).await;
+            }
+        }
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "group-info".to_string(),
@@ -596,6 +601,9 @@ impl Operation for UpdateGroupMembers {
                     iam_error_to_s3_error(e)
                 })?
         };
+        for member in &args.members {
+            crate::app::express_usecase::revoke_express_principal_cluster_wide(None, member).await;
+        }
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "group-info".to_string(),

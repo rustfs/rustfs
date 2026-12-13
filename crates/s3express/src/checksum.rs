@@ -233,10 +233,14 @@ impl ObjectChecksumState {
         if raw_digest.len() != algorithm.raw_len() {
             return Err(ExpressError::InvalidDigest("Checksum digest length mismatch".into()));
         }
+        let stored_digest = match checksum_type {
+            ExpressChecksumType::FullObject => raw_digest.clone(),
+            ExpressChecksumType::Composite => algorithm.compute_composite(std::slice::from_ref(&raw_digest))?,
+        };
         Ok(Self {
             algorithm,
             checksum_type,
-            raw_digest: raw_digest.clone(),
+            raw_digest: stored_digest,
             part_count: 1,
             part_digests: vec![raw_digest],
         })

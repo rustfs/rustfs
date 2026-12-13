@@ -369,6 +369,8 @@ impl ZonalCommitLog {
     }
 
     /// Accept a replicated entry from the zonal leader on a follower node.
+    /// Enforces monotonic term and strict log continuity (`record.index == last_index + 1`),
+    /// advancing `last_index` WITHOUT advancing `commit_index` until `advance_commit_index` is called.
     pub fn append_replicated_entry(&self, record: &LogRecord) -> Result<(), ExpressError> {
         let mut inner = self.inner.lock();
         if record.term < inner.term {
@@ -379,6 +381,13 @@ impl ZonalCommitLog {
         }
         if record.index <= inner.commit_index {
             return Ok(());
+        }
+        if record.index != inner.last_index.saturating_add(1) {
+            return Err(ExpressError::ServiceUnavailable(format!(
+                "Log gap rejected on follower: got index {}, expected {}",
+                record.index,
+                inner.last_index.saturating_add(1)
+            )));
         }
         if let Some(ref mut file) = inner.file {
             let encoded = encode_wal_record(record)?;
@@ -391,8 +400,16 @@ impl ZonalCommitLog {
         }
         inner.term = record.term;
         inner.last_index = record.index;
-        inner.commit_index = record.index;
         Ok(())
+    }
+
+    /// Advance a follower's `commit_index` once the leader confirms quorum commitment.
+    pub fn advance_commit_index(&self, leader_commit: u64) {
+        let mut inner = self.inner.lock();
+        let bounded = leader_commit.min(inner.last_index);
+        if bounded > inner.commit_index {
+            inner.commit_index = bounded;
+        }
     }
 
     /// Write an atomic CRC32C-verified snapshot (write temp -> fsync -> atomic rename -> parent dir fsync)

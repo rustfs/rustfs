@@ -152,7 +152,7 @@ pub fn parse_directory_bucket_az(name: &str) -> Option<&str> {
 /// Returns `true` if `name` carries the reserved `--x-s3` suffix (used to block new general-purpose collisions).
 #[must_use]
 pub fn has_reserved_directory_suffix(name: &str) -> bool {
-    name.ends_with(DIRECTORY_BUCKET_SUFFIX)
+    name.ends_with(DIRECTORY_BUCKET_SUFFIX) || name.ends_with(DIRECTORY_ACCESS_POINT_SUFFIX)
 }
 
 /// Validate a directory bucket access point name/alias (`<base>--<az-id>--xa-s3`).
@@ -306,11 +306,11 @@ pub fn validate_rename_key(key: &str, label: &str) -> Result<(), ExpressError> {
 
 /// Parse `x-amz-rename-source` header into the raw logical key within the same directory bucket.
 ///
-/// Handles:
-/// - optional leading `/`
-/// - optional `<bucket>/` prefix when provided by SDKs
-/// - single percent-decoding preserving consecutive slashes, spaces, `+`, and UTF-8 bytes
-pub fn parse_rename_source(raw_header: &str, current_bucket: &str) -> Result<String, ExpressError> {
+/// Per AWS `RenameObject` specification, `x-amz-rename-source` contains ONLY the percent-encoded
+/// source key within the target directory bucket (with an optional leading `/`).
+/// Preserves consecutive slashes, spaces, `+`, UTF-8 bytes, and keys that happen to begin with
+/// `<current_bucket>/`.
+pub fn parse_rename_source(raw_header: &str, _current_bucket: &str) -> Result<String, ExpressError> {
     if raw_header.is_empty() {
         return Err(ExpressError::InvalidArgument("x-amz-rename-source must not be empty".into()));
     }
@@ -322,15 +322,10 @@ pub fn parse_rename_source(raw_header: &str, current_bucket: &str) -> Result<Str
             "versionId is not supported for directory bucket RenameObject".into(),
         ));
     }
-    let decoded = percent_encoding::percent_decode_str(without_leading)
+    let key = percent_encoding::percent_decode_str(without_leading)
         .decode_utf8()
-        .map_err(|_| ExpressError::InvalidArgument("x-amz-rename-source contains invalid UTF-8".into()))?;
-    // If client supplied `<bucket>/<key>`, verify bucket matches current_bucket.
-    let key = if let Some(rest) = decoded.strip_prefix(current_bucket).and_then(|s| s.strip_prefix('/')) {
-        rest.to_owned()
-    } else {
-        decoded.into_owned()
-    };
+        .map_err(|_| ExpressError::InvalidArgument("x-amz-rename-source contains invalid UTF-8".into()))?
+        .into_owned();
     validate_rename_key(&key, "source")?;
     Ok(key)
 }
@@ -391,6 +386,9 @@ mod tests {
 
         let k = parse_rename_source("/a//b%20c+d%25e", "bkt--use1-az4--x-s3").unwrap();
         assert_eq!(k, "a//b c+d%e");
+        // Key literally starting with `<current_bucket>/` must NOT be stripped!
+        let k_same = parse_rename_source("/bkt--use1-az4--x-s3/report.parquet", "bkt--use1-az4--x-s3").unwrap();
+        assert_eq!(k_same, "bkt--use1-az4--x-s3/report.parquet");
         assert!(parse_rename_source("folder/", "bkt--use1-az4--x-s3").is_err());
     }
 }
