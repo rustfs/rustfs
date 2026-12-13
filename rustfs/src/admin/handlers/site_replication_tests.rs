@@ -650,6 +650,61 @@ async fn durable_iam_state_apply_iam_item_serializes_a_concurrent_older_grant_an
     clear_seeded_state().await;
 }
 
+/// A user item as a MinIO peer marshals it: every change slot present, the unused ones null.
+fn minio_user_item(access_key: &str, user_req: serde_json::Value, updated_at: OffsetDateTime) -> SRIAMItem {
+    let updated_at = updated_at
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("format updatedAt");
+    serde_json::from_value(serde_json::json!({
+        "type": "iam-user",
+        "name": "",
+        "policy": null,
+        "policyMapping": null,
+        "groupInfo": null,
+        "credentialChange": null,
+        "serviceAccountChange": null,
+        "stsCredential": null,
+        "iamUser": { "accessKey": access_key, "isDeleteReq": false, "userReq": user_req },
+        "externalUser": null,
+        "updatedAt": updated_at
+    }))
+    .expect("a MinIO user item must deserialize")
+}
+
+/// MinIO replicates `mc admin user disable` and `enable` as a user item whose request carries the
+/// status alone (`secretKey` is marshalled with `omitempty`). The member changes the account
+/// status and keeps the secret key it already holds.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_apply_minio_status_only_user_item_keeps_the_secret_key() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let access_key = "sr-minio-status-account";
+    let secret_key = "minio-status-secret-123";
+    let created_at = OffsetDateTime::now_utc() - time::Duration::hours(2);
+    apply_iam_item(minio_user_item(
+        access_key,
+        serde_json::json!({ "secretKey": secret_key, "status": "enabled" }),
+        created_at,
+    ))
+    .await
+    .expect("create");
+
+    for (minutes, status, stored) in [(10, "disabled", "off"), (20, "enabled", "on")] {
+        let changed_at = created_at + time::Duration::minutes(minutes);
+        apply_iam_item(minio_user_item(access_key, serde_json::json!({ "status": status }), changed_at))
+            .await
+            .unwrap_or_else(|err| panic!("the `{status}` change must apply: {err:?}"));
+        let identity = iam.get_user(access_key).await.expect("user");
+        assert_eq!(identity.credentials.status, stored, "{status}");
+        assert_eq!(identity.credentials.secret_key, secret_key, "`{status}` must not touch the secret key");
+        assert_eq!(identity.update_at, Some(changed_at), "{status}");
+    }
+
+    clear_seeded_state().await;
+}
+
 /// Review finding on rustfs#7195: a replicated delete followed by the
 /// delayed delivery of the older create must not resurrect the entity,
 /// and the mark that fences it is committed by the same transaction that

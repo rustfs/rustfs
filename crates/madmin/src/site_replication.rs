@@ -274,10 +274,38 @@ pub struct SRIAMUser {
     pub access_key: String,
     #[serde(rename = "isDeleteReq", default)]
     pub is_delete_req: bool,
-    #[serde(rename = "userReq", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "userReq",
+        default,
+        deserialize_with = "deserialize_peer_user_req",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub user_req: Option<crate::AddOrUpdateUserReq>,
     #[serde(rename = "apiVersion", skip_serializing_if = "Option::is_none")]
     pub api_version: Option<String>,
+}
+
+/// Reads the user request of a peer's user item. MinIO omits an empty `secretKey`, which is how
+/// it replicates a status-only change; the `add-user` request body keeps requiring the key.
+fn deserialize_peer_user_req<'de, D>(deserializer: D) -> Result<Option<crate::AddOrUpdateUserReq>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct PeerUserReq {
+        #[serde(rename = "secretKey", default)]
+        secret_key: String,
+        #[serde(default)]
+        policy: Option<String>,
+        status: crate::AccountStatus,
+    }
+
+    let user_req = Option::<PeerUserReq>::deserialize(deserializer)?;
+    Ok(user_req.map(|req| crate::AddOrUpdateUserReq {
+        secret_key: req.secret_key,
+        policy: req.policy,
+        status: req.status,
+    }))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1621,6 +1649,68 @@ mod tests {
                 "{stored}"
             );
         }
+    }
+
+    /// MinIO marshals the user request with `secretKey,omitempty`, so the status change that
+    /// `set-user-status` replicates carries the status alone, and a delete carries a null request.
+    #[test]
+    fn sr_iam_user_accepts_minio_status_only_user_request() {
+        let minio_user_item = |user: Value| {
+            json!({
+                "type": "iam-user",
+                "name": "",
+                "policy": null,
+                "policyMapping": null,
+                "groupInfo": null,
+                "credentialChange": null,
+                "serviceAccountChange": null,
+                "stsCredential": null,
+                "iamUser": user,
+                "externalUser": null,
+                "updatedAt": "2026-12-13T19:26:55.123456Z"
+            })
+        };
+        for (status, expected) in [
+            ("disabled", crate::AccountStatus::Disabled),
+            ("enabled", crate::AccountStatus::Enabled),
+        ] {
+            let item: SRIAMItem = serde_json::from_value(minio_user_item(json!({
+                "accessKey": "existing-user",
+                "isDeleteReq": false,
+                "userReq": { "status": status }
+            })))
+            .unwrap_or_else(|err| panic!("a status-only `{status}` change must deserialize: {err}"));
+            let user_req = item.iam_user.and_then(|user| user.user_req).expect("the user request");
+            assert_eq!(user_req.status, expected, "{status}");
+            assert!(user_req.secret_key.is_empty(), "{status}");
+            assert_eq!(user_req.policy, None, "{status}");
+        }
+
+        let delete: SRIAMItem = serde_json::from_value(minio_user_item(json!({
+            "accessKey": "existing-user",
+            "isDeleteReq": true,
+            "userReq": null
+        })))
+        .expect("a delete must deserialize");
+        let user = delete.iam_user.expect("the user change");
+        assert!(user.is_delete_req);
+        assert!(user.user_req.is_none());
+
+        let missing: super::SRIAMUser =
+            serde_json::from_value(json!({ "accessKey": "existing-user", "isDeleteReq": true })).expect("no request at all");
+        assert!(missing.user_req.is_none());
+
+        let err = serde_json::from_value::<super::SRIAMUser>(json!({ "accessKey": "existing-user", "userReq": {} }))
+            .expect_err("a user request without a status is malformed");
+        assert!(err.to_string().contains("status"), "{err}");
+    }
+
+    /// The tolerance is the peer item's alone: an `add-user` body without a secret key stays malformed.
+    #[test]
+    fn add_user_request_body_still_requires_a_secret_key() {
+        let err = serde_json::from_value::<crate::AddOrUpdateUserReq>(json!({ "status": "enabled" }))
+            .expect_err("an add-user body without a secret key is malformed");
+        assert!(err.to_string().contains("secretKey"), "{err}");
     }
 
     #[test]
