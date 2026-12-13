@@ -3746,7 +3746,12 @@ impl ECStore {
         object: &str,
     ) -> Result<ObjectLockDiagGuard> {
         let diag_enabled = is_object_lock_diag_enabled();
-        let ns_lock = self.handle_new_ns_lock(bucket, object).await?;
+        let mut ns_lock = self.handle_new_ns_lock(bucket, object).await?;
+        // Multi-pool PUT takes the fixed domain before extending to the physical sets.
+        // Order it at the same voter as a single-key DeleteObjects window.
+        if op == "put_object_commit" && !self.single_pool() {
+            ns_lock.order_object_writes();
+        }
         let acquire_start = Instant::now();
         #[cfg(any(test, feature = "test-util"))]
         if matches!(op, "delete_object" | "delete_objects") {
@@ -15940,6 +15945,55 @@ mod tests {
         crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
         dirs.extend(second_dirs);
         (dirs, store)
+    }
+
+    #[tokio::test]
+    async fn multipool_put_and_singleton_bulk_delete_wait_for_the_same_first_vote() {
+        let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+        let (_dirs, set) = make_local_set_disks_with_ctx(4, 2, Arc::clone(&ctx)).await;
+        let mut store = new_prepared_reader_test_store_with_ctx(&[Arc::clone(&set), set], ctx).await;
+        store.ctx.update_erasure_type(SetupType::DistErasure).await;
+        let voters = [
+            Arc::new(rustfs_lock::FastObjectLockManager::new()),
+            Arc::new(rustfs_lock::FastObjectLockManager::new()),
+        ];
+        let pool = Arc::make_mut(&mut store.pools[0]);
+        Arc::make_mut(&mut pool.disk_set[0]).lockers = voters
+            .iter()
+            .map(|voter| {
+                let manager = rustfs_lock::GlobalLockManager::Enabled(Arc::clone(voter));
+                Arc::new(rustfs_lock::LocalClient::with_manager(Arc::new(manager))) as Arc<dyn rustfs_lock::LockClient>
+            })
+            .collect();
+        let bucket = "hotkey-delete";
+        let object = "target/0000";
+        let key = rustfs_lock::ObjectKey::new(bucket, object);
+        let entries = vec![
+            ObjectToDelete {
+                object_name: object.to_owned(),
+                ..Default::default()
+            };
+            16
+        ];
+        let mut opts = ObjectOptions::default();
+
+        // With two mandatory voters, neither contender may hold the second vote while the first is busy.
+        let anchor = voters[0].acquire_write_lock(key.clone(), "holder").await.unwrap();
+        let mut put = Box::pin(store.acquire_object_write_lock("put_object_commit", bucket, object));
+        let mut delete = Box::pin(store.acquire_delete_objects_write_locks(bucket, &entries, &mut opts));
+        tokio::select! {
+            _ = &mut put => panic!("PUT finished without both votes"),
+            _ = &mut delete => panic!("DELETE finished without both votes"),
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        assert_eq!(voters[1].get_metrics().shard_metrics.total_acquisitions(), 0);
+        drop(anchor);
+        let ((), ()) = tokio::join!(async { drop(put.await.expect("PUT should reach quorum")) }, async {
+            let (guards, failures) = delete.await.unwrap();
+            assert!(failures.is_empty());
+            assert_eq!(guards.len(), 1);
+        });
+        assert_eq!(voters[1].get_metrics().shard_metrics.total_acquisitions(), 2);
     }
 
     #[tokio::test]
