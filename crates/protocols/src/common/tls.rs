@@ -6,8 +6,7 @@ use std::{io, path::Path, sync::Arc};
 
 /// Shared listener TLS policy: a configured client CA always requires client authentication.
 pub(crate) fn server_config(resolver: Arc<dyn ResolvesServerCert>, ca_file: Option<&str>) -> io::Result<ServerConfig> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let builder = ServerConfig::builder();
+    let builder = rustfs_tls_runtime::server_config_builder()?;
     let builder = if let Some(ca_file) = ca_file {
         builder.with_client_cert_verifier(rustfs_tls_runtime::build_webpki_client_verifier_from_ca_file(Path::new(ca_file))?)
     } else {
@@ -73,7 +72,9 @@ mod tests {
         for (client_issuer, allowed) in [(None, false), (Some(&unrelated), false), (Some(&trusted), true)] {
             let mut roots = RootCertStore::empty();
             roots.add(trusted.der().clone()).expect("trust server CA");
-            let builder = ClientConfig::builder().with_root_certificates(roots);
+            let builder = rustfs_tls_runtime::client_config_builder()
+                .expect("test TLS client provider")
+                .with_root_certificates(roots);
             let client = if let Some(issuer) = client_issuer {
                 let key = KeyPair::generate().expect("client key");
                 let mut params = CertificateParams::new(Vec::new()).expect("client names");
@@ -92,7 +93,10 @@ mod tests {
         roots.add(trusted.der().clone()).expect("trust server CA");
         handshake(
             server_config(resolver.clone(), None).expect("ordinary TLS"),
-            ClientConfig::builder().with_root_certificates(roots).with_no_client_auth(),
+            rustfs_tls_runtime::client_config_builder()
+                .expect("test TLS client provider")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
         )
         .expect("no CA preserves ordinary TLS");
         for bad in [

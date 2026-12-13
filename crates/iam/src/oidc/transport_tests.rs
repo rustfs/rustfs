@@ -252,14 +252,20 @@ async fn oidc_https_discovery_tunnels_through_private_proxy_hostname_without_all
         .expect("generate OIDC TLS certificate for proxied IdP");
     let cert_pem = certified.cert.pem();
     let server_config = Arc::new(
-        rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![certified.cert.der().clone()],
-                rustls_pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
-                    .expect("convert proxied IdP TLS private key"),
-            )
-            .expect("build proxied IdP TLS server config"),
+        rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .expect("installed test TLS provider"),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("test TLS protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certified.cert.der().clone()],
+            rustls_pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+                .expect("convert proxied IdP TLS private key"),
+        )
+        .expect("build proxied IdP TLS server config"),
     );
 
     let listener = match StdTcpListener::bind("127.0.0.1:0") {

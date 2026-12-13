@@ -1,10 +1,10 @@
 # RustFS patches to Hyper
 
-This directory contains the published Hyper 1.12.0 source. The released source corresponds to upstream commit `7f67699ce32d717081deb7018b4da7d679277ac0` and crates.io SHA-256 `2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c`.
+This directory contains the published Hyper 1.13.1 source. The released source corresponds to upstream commit `16ac4b5f42b0933d95ae9782c635d5d4c7173afc` and crates.io SHA-256 `0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c`.
 
 ## HTTP/2 Expect support
 
-The four-file backport of [hyperium/hyper#4217](https://github.com/hyperium/hyper/pull/4217), commit `6d363f774910ac069a830783c23e409c59371fb1`, sends one HTTP/2 100 Continue response when the service first waits for request body data. A final response without reading the body takes precedence. Non-Expect traffic uses the existing path without a new allocation.
+The four-file backport of [hyperium/hyper#4217](https://github.com/hyperium/hyper/pull/4217), commit `2a18786785880ae79b66864457ce1f36e7c9e0c2`, sends one HTTP/2 100 Continue response when the service first waits for request body data. A final response without reading the body takes precedence. Non-Expect traffic uses the existing path without a new allocation.
 
 Regression coverage is in `rustfs/tests/http_expect_continue.rs`. See [RustFS #9460](https://github.com/rustfs/rustfs/issues/9460).
 

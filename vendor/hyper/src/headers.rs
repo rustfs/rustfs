@@ -69,7 +69,7 @@ pub(super) fn content_length_parse(value: &HeaderValue) -> Option<u64> {
 
 #[cfg(all(feature = "server", any(feature = "http1", feature = "http2")))]
 pub(super) fn expect_continue(value: &HeaderValue) -> bool {
-    // According to https://datatracker.ietf.org/doc/html/rfc2616#section-14.20
+    // According to https://datatracker.ietf.org/doc/html/rfc9110#section-10.1.1
     // Comparison of expectation values is case-insensitive for unquoted tokens
     // (including the 100-continue token)
     value.as_bytes().eq_ignore_ascii_case(b"100-continue")

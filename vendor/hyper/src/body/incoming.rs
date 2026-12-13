@@ -209,14 +209,7 @@ impl Body for Incoming {
                             return Poll::Ready(Some(Ok(Frame::data(bytes))));
                         }
                         Some(Err(e)) => {
-                            if let Some(h2::Reason::NO_ERROR) = e.reason() {
-                                // As mentioned in RFC 7540 Section 8.1, a RST_STREAM with NO_ERROR
-                                // indicates an early response, and should cause the body reading
-                                // to stop, but not fail it:
-                                return Poll::Ready(None);
-                            } else {
-                                return Poll::Ready(Some(Err(crate::Error::new_body(e))));
-                            }
+                            return Poll::Ready(Some(Err(crate::Error::new_body(e))));
                         }
                         None => {
                             *data_done = true;
@@ -231,16 +224,7 @@ impl Body for Incoming {
                         ping.record_non_data();
                         Poll::Ready(Ok(t.map(Frame::trailers)).transpose())
                     }
-                    Err(e) => {
-                        if let Some(h2::Reason::NO_ERROR) = e.reason() {
-                            // Same as above, a RST_STREAM with NO_ERROR indicates an early
-                            // response, and should cause reading the trailers to stop, but
-                            // not fail it:
-                            Poll::Ready(None)
-                        } else {
-                            Poll::Ready(Some(Err(crate::Error::new_h2(e))))
-                        }
-                    }
+                    Err(e) => Poll::Ready(Some(Err(crate::Error::new_h2(e)))),
                 }
             }
 
@@ -269,9 +253,17 @@ impl Body for Incoming {
         match &self.kind {
             Kind::Empty => true,
             #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
-            Kind::Chan { content_length, .. } => *content_length == DecodedLength::ZERO,
+            Kind::Chan {
+                content_length,
+                rx: _,
+            } => *content_length == DecodedLength::ZERO,
             #[cfg(all(feature = "http2", any(feature = "client", feature = "server")))]
-            Kind::H2 { recv: h2, .. } => h2.is_end_stream(),
+            Kind::H2 {
+                recv: h2,
+                content_length: _,
+                data_done: _,
+                ping: _,
+            } => h2.is_end_stream(),
             #[cfg(all(feature = "http2", feature = "server"))]
             Kind::ExpectContinue(expect) => expect.body.is_end_stream(),
             #[cfg(feature = "ffi")]
@@ -295,9 +287,17 @@ impl Body for Incoming {
         match &self.kind {
             Kind::Empty => SizeHint::with_exact(0),
             #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
-            Kind::Chan { content_length, .. } => opt_len(*content_length),
+            Kind::Chan {
+                content_length,
+                rx: _,
+            } => opt_len(*content_length),
             #[cfg(all(feature = "http2", any(feature = "client", feature = "server")))]
-            Kind::H2 { content_length, .. } => opt_len(*content_length),
+            Kind::H2 {
+                content_length,
+                data_done: _,
+                ping: _,
+                recv: _,
+            } => opt_len(*content_length),
             #[cfg(all(feature = "http2", feature = "server"))]
             Kind::ExpectContinue(expect) => expect.body.size_hint(),
             #[cfg(feature = "ffi")]
@@ -431,18 +431,18 @@ mod tests {
     #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
     #[test]
     fn size_hint() {
-        fn eq(body: Incoming, b: SizeHint, note: &str) {
+        fn eq(body: &Incoming, b: SizeHint, note: &str) {
             let a = body.size_hint();
             assert_eq!(a.lower(), b.lower(), "lower for {:?}", note);
             assert_eq!(a.upper(), b.upper(), "upper for {:?}", note);
         }
 
-        eq(Incoming::empty(), SizeHint::with_exact(0), "empty");
+        eq(&Incoming::empty(), SizeHint::with_exact(0), "empty");
 
-        eq(Incoming::channel().1, SizeHint::new(), "channel");
+        eq(&Incoming::channel().1, SizeHint::new(), "channel");
 
         eq(
-            Incoming::new_channel(DecodedLength::new(4), /*wanter =*/ false).1,
+            &Incoming::new_channel(DecodedLength::new(4), /*wanter =*/ false).1,
             SizeHint::with_exact(4),
             "channel with length",
         );

@@ -462,7 +462,7 @@ pub fn table_probe_sql(schema: &str, table: &str) -> String {
 /// When `tls_client_cert` and `tls_client_key` are both set the connection
 /// uses mTLS authentication; otherwise no client cert is sent.
 pub fn build_tls_config(args: &PostgresArgs) -> Result<rustls::ClientConfig, TargetError> {
-    super::ensure_rustls_provider_installed()?;
+    let builder = rustfs_tls_runtime::client_config_builder().map_err(|error| TargetError::Configuration(error.to_string()))?;
 
     let mut root_store = rustls::RootCertStore::empty();
 
@@ -491,7 +491,7 @@ pub fn build_tls_config(args: &PostgresArgs) -> Result<rustls::ClientConfig, Tar
         }
     }
 
-    let builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
+    let builder = builder.with_root_certificates(root_store);
 
     let client_config = if !args.tls_client_cert.is_empty() && !args.tls_client_key.is_empty() {
         let certs = load_certs(&args.tls_client_cert)

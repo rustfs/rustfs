@@ -200,7 +200,7 @@ pub fn build_webpki_client_verifier_from_ca_file(ca_path: &std::path::Path) -> i
             .map_err(|e| Error::other(format!("Invalid client CA cert: {e}")))?;
     }
 
-    let verifier = WebPkiClientVerifier::builder(Arc::new(store))
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(store), crate::crypto_provider().map_err(Error::other)?)
         .build()
         .map_err(|e| Error::other(format!("Build client cert verifier failed: {e}")))?;
 

@@ -1045,7 +1045,8 @@ async fn spawn_recording_tls_server(
     identity: &TestTlsIdentity,
     response: &'static [u8],
 ) -> (String, tokio::task::JoinHandle<Option<String>>) {
-    let config = rustls::ServerConfig::builder()
+    let config = rustfs_tls_runtime::server_config_builder()
+        .expect("test TLS server provider")
         .with_no_client_auth()
         .with_single_cert(vec![identity.cert_der.clone()], identity.key_der.clone_key())
         .expect("build recording TLS server config");

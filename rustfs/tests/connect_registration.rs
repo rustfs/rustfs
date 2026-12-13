@@ -173,14 +173,18 @@ impl TestPki {
     fn server_config(&self, require_client: bool) -> rustls::ServerConfig {
         let mut roots = RootCertStore::empty();
         roots.add(self.root_der.clone()).expect("add client root");
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots));
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            rustfs_tls_runtime::crypto_provider().expect("test TLS provider"),
+        );
         let verifier = if require_client {
             verifier.build()
         } else {
             verifier.allow_unauthenticated().build()
         }
         .expect("build client verifier");
-        rustls::ServerConfig::builder()
+        rustfs_tls_runtime::server_config_builder()
+            .expect("test TLS server provider")
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![self.server_der.clone()], PrivateKeyDer::Pkcs8(self.server_key.clone_key()))
             .expect("build server TLS")

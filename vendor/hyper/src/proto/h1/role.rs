@@ -230,7 +230,7 @@ impl Http1Transaction for Server {
         };
         subject = RequestLine(method, uri);
 
-        // According to https://tools.ietf.org/html/rfc7230#section-3.3.3
+        // According to https://tools.ietf.org/html/rfc9112#section-6.3
         // 1. (irrelevant to Request)
         // 2. (irrelevant to Request)
         // 3. Transfer-Encoding: chunked has a chunked body.
@@ -273,7 +273,7 @@ impl Http1Transaction for Server {
 
             match name {
                 header::TRANSFER_ENCODING => {
-                    // https://tools.ietf.org/html/rfc7230#section-3.3.3
+                    // https://tools.ietf.org/html/rfc9112#section-6.3
                     // If Transfer-Encoding header is present, and 'chunked' is
                     // not the final encoding, and this is a Request, then it is
                     // malformed. A server should respond with 400 Bad Request.
@@ -402,7 +402,7 @@ impl Http1Transaction for Server {
             (Ok(()), true)
         } else if msg.req_method == &Some(Method::CONNECT) && msg.head.subject.is_success() {
             // Sending content-length or transfer-encoding header on 2xx response
-            // to CONNECT is forbidden in RFC 7231.
+            // to CONNECT is forbidden in RFC 9110.
             wrote_len = true;
             (Ok(()), true)
         } else if msg.head.subject.is_informational() {
@@ -473,7 +473,7 @@ impl Http1Transaction for Server {
         };
         let encoder = if let Some(orig_headers) = orig_headers {
             Self::encode_headers_with_original_case(
-                msg,
+                &mut msg,
                 dst,
                 is_last,
                 orig_len,
@@ -481,7 +481,7 @@ impl Http1Transaction for Server {
                 orig_headers,
             )?
         } else {
-            Self::encode_headers_with_lower_case(msg, dst, is_last, orig_len, wrote_len)?
+            Self::encode_headers_with_lower_case(&mut msg, dst, is_last, orig_len, wrote_len)?
         };
 
         ret.map(|()| encoder)
@@ -490,10 +490,9 @@ impl Http1Transaction for Server {
     fn on_error(err: &crate::Error) -> Option<MessageHead<Self::Outgoing>> {
         use crate::error::Kind;
         let status = match *err.kind() {
-            Kind::Parse(Parse::Method)
-            | Kind::Parse(Parse::Header(_))
-            | Kind::Parse(Parse::Uri)
-            | Kind::Parse(Parse::Version) => StatusCode::BAD_REQUEST,
+            Kind::Parse(Parse::Method | Parse::Header(_) | Parse::Uri | Parse::Version) => {
+                StatusCode::BAD_REQUEST
+            }
             Kind::Parse(Parse::TooLarge) => StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
             Kind::Parse(Parse::UriTooLong) => StatusCode::URI_TOO_LONG,
             _ => return None,
@@ -505,6 +504,18 @@ impl Http1Transaction for Server {
             ..Default::default()
         };
         Some(msg)
+    }
+
+    fn is_switching_protocols(head: &MessageHead<Self::Outgoing>) -> bool {
+        head.subject == StatusCode::SWITCHING_PROTOCOLS
+    }
+
+    fn should_cancel_upgrade(
+        head: &MessageHead<Self::Outgoing>,
+        req_method: Option<&Method>,
+    ) -> bool {
+        head.subject != StatusCode::SWITCHING_PROTOCOLS
+            && !(req_method == Some(&Method::CONNECT) && head.subject.is_success())
     }
 
     fn is_server() -> bool {
@@ -546,7 +557,7 @@ impl Server {
     }
 
     fn encode_headers_with_lower_case(
-        msg: Encode<'_, StatusCode>,
+        msg: &mut Encode<'_, StatusCode>,
         dst: &mut Vec<u8>,
         is_last: bool,
         orig_len: usize,
@@ -593,7 +604,7 @@ impl Server {
     #[cold]
     #[inline(never)]
     fn encode_headers_with_original_case(
-        msg: Encode<'_, StatusCode>,
+        msg: &mut Encode<'_, StatusCode>,
         dst: &mut Vec<u8>,
         is_last: bool,
         orig_len: usize,
@@ -663,7 +674,7 @@ impl Server {
 
     #[inline]
     fn encode_headers<W>(
-        msg: Encode<'_, StatusCode>,
+        msg: &mut Encode<'_, StatusCode>,
         dst: &mut Vec<u8>,
         mut is_last: bool,
         orig_len: usize,
@@ -1165,6 +1176,13 @@ impl Http1Transaction for Client {
                 headers.append(name, value);
             }
 
+            // https://tools.ietf.org/html/rfc9112#section-6.3
+            // Transfer-Encoding overrides Content-Length; drop the latter so
+            // the exposed headers match the server-side decoder.
+            if headers.contains_key(header::TRANSFER_ENCODING) {
+                headers.remove(header::CONTENT_LENGTH);
+            }
+
             let mut extensions = http::Extensions::default();
 
             if let Some(header_case_map) = header_case_map {
@@ -1284,7 +1302,7 @@ impl Client {
         inc: &MessageHead<StatusCode>,
         method: &mut Option<Method>,
     ) -> Result<Option<(DecodedLength, bool)>, Parse> {
-        // According to https://tools.ietf.org/html/rfc7230#section-3.3.3
+        // According to https://tools.ietf.org/html/rfc9112#section-6.3
         // 1. HEAD responses, and Status 1xx, 204, and 304 cannot have a body.
         // 2. Status 2xx to a CONNECT cannot have a body.
         // 3. Transfer-Encoding: chunked has a chunked body.
@@ -1320,7 +1338,7 @@ impl Client {
         }
 
         if inc.headers.contains_key(header::TRANSFER_ENCODING) {
-            // https://tools.ietf.org/html/rfc7230#section-3.3.3
+            // https://tools.ietf.org/html/rfc9112#section-6.3
             // If Transfer-Encoding header is present, and 'chunked' is
             // not the final encoding, and this is a Request, then it is
             // malformed. A server should respond with 400 Bad Request.
@@ -1352,7 +1370,8 @@ impl Client {
         };
 
         // HTTP/1.0 doesn't know about chunked
-        let can_chunked = head.version == Version::HTTP_11;
+        // HTTP/2 requests are serialized as HTTP/1.1.
+        let can_chunked = matches!(head.version, Version::HTTP_11 | Version::HTTP_2);
         let headers = &mut head.headers;
 
         // If the user already set specific headers, we should respect them, regardless
@@ -2410,19 +2429,30 @@ mod tests {
             DecodedLength::CLOSE_DELIMITED
         );
 
-        // transfer-encoding and content-length = chunked
-        assert_eq!(
-            parse(
-                "\
-                 HTTP/1.1 200 OK\r\n\
-                 content-length: 10\r\n\
-                 transfer-encoding: chunked\r\n\
-                 \r\n\
-                 "
-            )
-            .decode,
-            DecodedLength::CHUNKED
+        // transfer-encoding and content-length = chunked; Content-Length is dropped
+        let msg = parse(
+            "\
+             HTTP/1.1 200 OK\r\n\
+             content-length: 100000\r\n\
+             transfer-encoding: chunked\r\n\
+             \r\n\
+             ",
         );
+        assert_eq!(msg.decode, DecodedLength::CHUNKED);
+        assert!(!msg.head.headers.contains_key(header::CONTENT_LENGTH));
+        assert!(msg.head.headers.contains_key(header::TRANSFER_ENCODING));
+
+        let msg = parse(
+            "\
+             HTTP/1.1 200 OK\r\n\
+             transfer-encoding: chunked\r\n\
+             content-length: 100000\r\n\
+             \r\n\
+             ",
+        );
+        assert_eq!(msg.decode, DecodedLength::CHUNKED);
+        assert!(!msg.head.headers.contains_key(header::CONTENT_LENGTH));
+        assert!(msg.head.headers.contains_key(header::TRANSFER_ENCODING));
 
         // HEAD can have content-length, but not body
         assert_eq!(

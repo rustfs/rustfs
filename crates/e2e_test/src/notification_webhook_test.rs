@@ -226,9 +226,15 @@ fn spawn_https_event_collector(ca_path: &Path) -> Result<HttpsEventCollector, Bo
     let cert_chain = vec![cert.der().clone()];
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
     let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(cert_chain, key_der)?,
+        ServerConfig::builder_with_provider(
+            rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .expect("installed test TLS provider"),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("test TLS protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(cert_chain, key_der)?,
     );
 
     let running = Arc::new(AtomicBool::new(true));

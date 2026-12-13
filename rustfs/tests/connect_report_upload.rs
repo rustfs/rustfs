@@ -89,17 +89,22 @@ impl TestPki {
     fn agent_server_config(&self) -> rustls::ServerConfig {
         let mut roots = RootCertStore::empty();
         roots.add(self.root_der.clone()).expect("add client root");
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .expect("client verifier");
-        rustls::ServerConfig::builder()
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            rustfs_tls_runtime::crypto_provider().expect("test TLS provider"),
+        )
+        .build()
+        .expect("client verifier");
+        rustfs_tls_runtime::server_config_builder()
+            .expect("test TLS server provider")
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![self.server_der.clone()], PrivateKeyDer::Pkcs8(self.server_key.clone_key()))
             .expect("agent TLS")
     }
 
     fn object_server_config(&self) -> rustls::ServerConfig {
-        rustls::ServerConfig::builder()
+        rustfs_tls_runtime::server_config_builder()
+            .expect("test TLS server provider")
             .with_no_client_auth()
             .with_single_cert(vec![self.server_der.clone()], PrivateKeyDer::Pkcs8(self.server_key.clone_key()))
             .expect("object TLS")

@@ -3279,8 +3279,8 @@ mod tests {
         EXPIRED_REMOTE_TARGET_CREDENTIALS, RemoteS3RetryPolicy, RemoteTargetCredentialsProvider,
         build_aws_s3_http_client_for_spec, build_aws_s3_http_client_from_target_ca_pem,
         build_aws_s3_http_client_with_trust_store, build_insecure_aws_s3_http_client, compose_replication_trust_store,
-        ensure_rustls_crypto_provider, load_tls_path_ca_bundles, remote_sdk_credentials,
-        replication_request_checksum_calculation, validate_remote_endpoint_inner, validate_target_ca_pem,
+        load_tls_path_ca_bundles, remote_sdk_credentials, replication_request_checksum_calculation,
+        validate_remote_endpoint_inner, validate_target_ca_pem,
     };
     use aws_credential_types::Credentials as SdkCredentials;
     use aws_sdk_s3::Config as S3Config;
@@ -4089,13 +4089,13 @@ mod tests {
     fn spawn_https_server(cert: &rcgen::CertifiedKey<rcgen::KeyPair>, requests: usize) -> (u16, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
 
-        ensure_rustls_crypto_provider();
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("test TLS listener should bind");
         let port = listener
             .local_addr()
             .expect("test TLS listener should have an address")
             .port();
-        let server_config = rustls::ServerConfig::builder()
+        let server_config = rustfs_tls_runtime::server_config_builder()
+            .expect("test TLS server provider")
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.cert.der().clone()],

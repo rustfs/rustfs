@@ -91,10 +91,16 @@ impl ServerCertVerifier for AcceptAnyServerCertVerifier {
 
 fn tls_client_config() -> Arc<ClientConfig> {
     Arc::new(
-        ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertVerifier))
-            .with_no_client_auth(),
+        ClientConfig::builder_with_provider(
+            rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .expect("installed test TLS provider"),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("test TLS protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertVerifier))
+        .with_no_client_auth(),
     )
 }
 

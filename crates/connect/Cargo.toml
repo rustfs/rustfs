@@ -28,7 +28,7 @@ categories.workspace = true
 workspace = true
 
 [features]
-fips = ["rustls/fips", "rustfs-signer/fips", "rustfs-utils/fips"]
+fips = ["rustls/fips", "rustfs-signer/fips", "rustfs-tls-runtime/fips", "rustfs-utils/fips"]
 # Shortens Connect credentials only in debug E2E builds.
 connect-e2e-short-credentials = []
 # Builds with an optional build-time public enrollment root for E2E testing.
@@ -46,6 +46,8 @@ rustfs-io-metrics = { workspace = true }
 rustfs-lock = { workspace = true }
 rustfs-s3-ops = { workspace = true }
 rustfs-signer = { workspace = true }
+rustfs-tls-runtime = { workspace = true }
+
 rustfs-utils = { workspace = true, features = ["hash"] }
 
 base64-simd = { workspace = true }
