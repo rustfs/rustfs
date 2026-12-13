@@ -1143,6 +1143,16 @@ mod import_expansion_tests {
         writer.finish().expect("finish test archive").into_inner()
     }
 
+    fn build_zip_with_compression(entries: &[(&str, &[u8])], method: zip::CompressionMethod) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(method);
+        for (name, payload) in entries {
+            writer.start_file(*name, options).expect("start test archive entry");
+            writer.write_all(payload).expect("write test archive entry");
+        }
+        writer.finish().expect("finish test archive").into_inner()
+    }
+
     #[test]
     fn import_member_read_enforces_per_member_and_shared_archive_budgets() {
         let oversized = vec![b'a'; 1024];
@@ -1188,6 +1198,26 @@ mod import_expansion_tests {
             .expect("member exactly matching both limits must be accepted");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].1.len(), EXPANDED_SIZE);
+    }
+
+    #[test]
+    fn bucket_metadata_import_archive_reads_supported_compression_methods_byte_for_byte() {
+        let path = format!("demo/{BUCKET_VERSIONING_CONFIG}");
+        let versioning = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+        for method in [
+            zip::CompressionMethod::Bzip2,
+            zip::CompressionMethod::Stored,
+            zip::CompressionMethod::Deflated,
+        ] {
+            let archive = build_zip_with_compression(&[(&path, versioning)], method);
+            let entries = read_bucket_metadata_import_archive(
+                &archive,
+                MAX_BUCKET_METADATA_IMPORT_MEMBER_SIZE,
+                MAX_BUCKET_METADATA_IMPORT_EXPANDED_SIZE,
+            )
+            .expect("bucket metadata import should decode supported ZIP compression methods");
+            assert_eq!(entries, vec![(path.clone(), versioning.to_vec())], "compression {method:?}");
+        }
     }
 
     #[test]
