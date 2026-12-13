@@ -214,11 +214,11 @@ jobs:
           fi
 
           cargo +nightly llvm-cov clean --workspace
-          cargo +nightly llvm-cov --no-clean --no-report ${cov_flags[@]+"${cov_flags[@]}"} -p rustfs-utils --features path,hash,http,string --lib
-          cargo +nightly llvm-cov --no-clean --no-report ${cov_flags[@]+"${cov_flags[@]}"} -p rustfs-filemeta --lib
-          cargo +nightly llvm-cov --no-clean --no-report ${cov_flags[@]+"${cov_flags[@]}"} -p rustfs-checksums --lib
-          cargo +nightly llvm-cov --no-clean --no-report ${cov_flags[@]+"${cov_flags[@]}"} -p rustfs-policy --lib
-          cargo +nightly llvm-cov --no-clean --no-report ${cov_flags[@]+"${cov_flags[@]}"} -p rustfs-ecstore --lib -- metadata_quorum:: error_reduce:: erasure_shard_size_and_range_offset_invariants
+          cargo +nightly llvm-cov --no-report ${cov_flags[@]+"${cov_flags[@]}"} -p rustfs-utils --features path,hash,http,string --lib
+          cargo +nightly llvm-cov --no-report ${cov_flags[@]+"${cov_flags[@]}"} -p rustfs-filemeta --lib
+          cargo +nightly llvm-cov --no-report ${cov_flags[@]+"${cov_flags[@]}"} -p rustfs-checksums --lib
+          cargo +nightly llvm-cov --no-report ${cov_flags[@]+"${cov_flags[@]}"} -p rustfs-policy --lib
+          cargo +nightly llvm-cov --no-report ${cov_flags[@]+"${cov_flags[@]}"} -p rustfs-ecstore --lib -- metadata_quorum:: error_reduce:: erasure_shard_size_and_range_offset_invariants
 
       - name: Generate JSON and HTML coverage reports
         env:
