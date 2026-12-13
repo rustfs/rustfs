@@ -108,6 +108,9 @@ async fn list_parts_wire(server: RustFSServer, legacy: bool) {
         (None, None, &[1, 3, 10][..], None),
         (Some("10000"), Some(2), &[][..], None),
         (Some("2147483647"), Some(2), &[][..], None),
+        (None, Some(0), &[][..], None),
+        (None, Some(1001), &[1, 3, 10][..], None),
+        (None, Some(i32::MAX), &[1, 3, 10][..], None),
     ] {
         let page = list()
             .set_part_number_marker(marker.map(str::to_owned))
@@ -118,7 +121,7 @@ async fn list_parts_wire(server: RustFSServer, legacy: bool) {
         assert_eq!(page.bucket(), Some(BUCKET));
         assert_eq!(page.key(), Some(KEY));
         assert!(page.upload_id() == Some(id));
-        assert_eq!(page.max_parts(), Some(max.unwrap_or(1000)));
+        assert_eq!(page.max_parts(), Some(max.map_or(1000, |value| value.min(1000))));
         assert_eq!(page.part_number_marker(), Some(marker.unwrap_or("0")));
         assert_eq!(page.is_truncated(), Some(next.is_some()));
         assert_eq!(page.next_part_number_marker(), next);
@@ -171,7 +174,11 @@ async fn list_parts_wire(server: RustFSServer, legacy: bool) {
     assert_eq!(list().send().await.expect("original session").parts().len(), 3);
 
     for (marker, max, message) in [
-        (Some("-1"), None, "part-number-marker must be non-negative"),
+        (
+            Some("-1"),
+            None,
+            "Argument part-number-marker must be an integer between 0 and 2147483647",
+        ),
         (Some("invalid"), None, "invalid query: part-number-marker: invalid"),
         (Some(""), None, "invalid query: part-number-marker: "),
         (Some("2147483648"), None, "invalid query: part-number-marker: 2147483648"),
@@ -179,14 +186,16 @@ async fn list_parts_wire(server: RustFSServer, legacy: bool) {
             None,
             Some(-1),
             if legacy {
-                "max-parts must be between 1 and 1000"
+                "Argument max-parts must be an integer between 0 and 2147483647"
             } else {
                 "the request carries a value this member cannot hold"
             },
         ),
-        (None, Some(0), "max-parts must be between 1 and 1000"),
-        (None, Some(1001), "max-parts must be between 1 and 1000"),
-        (Some("-1"), Some(0), "part-number-marker must be non-negative"),
+        (
+            Some("-1"),
+            Some(0),
+            "Argument part-number-marker must be an integer between 0 and 2147483647",
+        ),
     ] {
         let err = client
             .list_parts()
@@ -336,7 +345,7 @@ async fn list_parts_iam(server: RustFSServer) {
         .send()
         .await
         .expect_err("post-authorization refusal");
-    assert_eq!(refusal(&error), (Some("InvalidArgument".to_owned()), Some(400)));
+    assert_eq!(refusal(&error), (Some("NoSuchUpload".to_owned()), Some(404)));
     let counted = counted_since(&before);
     assert_eq!(handled() - before_handled, 1, "one handled call after authorization");
     assert_eq!(counted.values().copied().sum::<u64>(), 1, "{counted:?}");

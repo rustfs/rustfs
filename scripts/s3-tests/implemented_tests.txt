@@ -32,7 +32,7 @@
 # - CORS: Bucket-level CORS configuration, preflight, origin matching
 # - HTTP: 100-continue, multipart abort, tagging in POST Object
 # - DeleteObject: Proper NoSuchBucket for deleted buckets
-# - Multipart Copy: InvalidRange when CopySourceRange exceeds source size
+# - Multipart Copy: InvalidArgument (400) when CopySourceRange exceeds source size
 #
 
 test_basic_key_count

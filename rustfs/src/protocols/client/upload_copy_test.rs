@@ -191,7 +191,11 @@ fn protocol_upload_copy_original_refusal_order() {
                     500,
                 ),
                 1 => ("InvalidArgument", "Invalid version id specified in copy source", 400),
-                2 => ("InvalidArgument", "Invalid range format", 400),
+                2 => (
+                    "InvalidArgument",
+                    "The x-amz-copy-source-range value must be of the form bytes=first-last where first and last are the zero-based offsets of the first and last bytes to copy",
+                    400,
+                ),
                 3 => ("InvalidArgument", "partNumber must be between 1 and 10000", 400),
                 4 => (
                     "NoSuchUpload",
@@ -199,7 +203,7 @@ fn protocol_upload_copy_original_refusal_order() {
                     404,
                 ),
                 5 | 6 => ("PreconditionFailed", "At least one of the preconditions you specified did not hold.", 412),
-                7 => ("InvalidRange", "The requested range is not satisfiable", 416),
+                7 => ("InvalidRequest", "The specified copy range is invalid for the source object size", 400),
                 11 | 12 => (
                     "NotImplemented",
                     "A header you provided implies functionality that is not implemented.",
