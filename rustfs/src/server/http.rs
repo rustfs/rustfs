@@ -25,7 +25,7 @@ use crate::server::gateway_stack::{GatewayAssembly, GatewayStack, keystone_provi
 use crate::server::stack::S3StackService;
 use crate::server::{
     Http12ShutdownOutcome, ReadinessGateLayer, RemoteAddr, ShutdownHandle,
-    compress::{HttpCompressionConfig, PathAwareHttpCompressionPredicate, PathCategoryInjectionLayer},
+    compress::{HttpCompressionConfig, PathCategoryInjectionLayer, ResponseCompressionLayer},
     hybrid::hybrid,
     layer::{
         ConditionalCorsLayer, ExternalRequestContextLayer, PublicHealthEndpointLayer, RedirectLayer, RequestContextLayer,
@@ -107,7 +107,6 @@ use tower::{Service, ServiceBuilder};
 use tower_http::add_extension::AddExtensionLayer;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::classify::ServerErrorsFailureClass;
-use tower_http::compression::CompressionLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
 
@@ -2329,7 +2328,7 @@ macro_rules! external_service_stack {
                     }),
             )
             .layer(RequestLoggingLayer)
-            .layer(CompressionLayer::new().compress_when(PathAwareHttpCompressionPredicate::new(compression_config.clone())))
+            .layer(ResponseCompressionLayer::new(compression_config.clone()))
             .option_layer(compression_config.enabled.then_some(PathCategoryInjectionLayer))
             .layer(IcebergRestErrorCompatLayer)
             .layer(PostObjectLocationFixLayer::new(vh_domain_hosts.clone(), connection_is_tls))
@@ -3466,7 +3465,7 @@ fn build_tcp_internode_stack(
                     }),
             )
             .layer(PropagateRequestIdLayer::x_request_id())
-            .layer(CompressionLayer::new().compress_when(PathAwareHttpCompressionPredicate::new(compression_config)))
+            .layer(ResponseCompressionLayer::new(compression_config))
             .option_layer(compression_enabled.then_some(PathCategoryInjectionLayer))
             // The internode lane only serves `/rustfs/rpc/...` gRPC requests.
             // Keep safety/observability layers above, but leave S3/REST
@@ -3615,7 +3614,7 @@ fn process_connection(
             // 13. InFlightLayer                           — RAII in-flight request gauge guard
             // 14. TraceLayer                              — request span creation + metrics
             // 15. RequestLoggingLayer                     — single completion event per request
-            // 16. CompressionLayer                        — response compression predicate (whitelist, path-aware)
+            // 16. ResponseCompressionLayer                — response compression predicate (whitelist, path-aware)
             // 17. PathCategoryInjectionLayer              — conditional, injects path category when compression is enabled
             // 18. IcebergRestErrorCompatLayer             — Iceberg REST JSON error compatibility
             // 19. PostObjectLocationFixLayer              — absolute, encoded POST Object Location
@@ -11737,7 +11736,7 @@ mod tests {
         "InFlightService",                     // in-flight gauge guard
         "Trace",                               //
         "RequestLoggingService",               //
-        "Compression",                         //
+        "ResponseCompressionService",          //
         "PathCategoryInjectionService",        // optional
         "IcebergRestErrorCompatService",       // legacy_compat
         "PostObjectLocationFixService",        // POST Object Location encoding
@@ -11846,7 +11845,7 @@ mod tests {
         ("InFlightService", MatrixVerdict::Keep),
         ("Trace", MatrixVerdict::Keep),
         ("RequestLoggingService", MatrixVerdict::Keep),
-        ("Compression", MatrixVerdict::Keep),
+        ("ResponseCompressionService", MatrixVerdict::Keep),
         ("PathCategoryInjectionService", MatrixVerdict::Keep),
         ("IcebergRestErrorCompatService", MatrixVerdict::KeepRetainedCompat),
         ("PostObjectLocationFixService", MatrixVerdict::Keep),
