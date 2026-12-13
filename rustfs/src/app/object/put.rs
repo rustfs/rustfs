@@ -1372,7 +1372,7 @@ impl DefaultObjectUsecase {
         self.execute_put_object_inner(envelope, input).boxed().await
     }
 
-    async fn replication_put_may_bypass_governance(envelope: &mut RequestEnvelope) -> S3Result<bool> {
+    pub(super) async fn replication_put_may_bypass_governance(envelope: &mut RequestEnvelope) -> S3Result<bool> {
         let suppress_denial_log = std::mem::replace(&mut req_info_mut(envelope)?.suppress_denial_log, true);
         let auth_res = authorize_request(envelope, Action::S3Action(S3Action::BypassGovernanceRetentionAction)).await;
         req_info_mut(envelope)?.suppress_denial_log = suppress_denial_log;
