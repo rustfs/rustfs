@@ -25,7 +25,6 @@ use rustfs_storage_api::bucket::{BucketOperations, BucketOptions};
 use rustfs_storage_api::object::{HTTPRangeSpec, NamespaceLocking, ObjectIO};
 use rustfs_s3_types::{S3Error, S3ErrorCode};
 use rustfs_s3express::checksum::{ExpressChecksumAlgorithm, ExpressChecksumType};
-use rustfs_s3express::consensus::{LocalOnlyReplicator, ZonalConsensusMode};
 use rustfs_s3express::encryption::{
     DirectoryBucketEncryptionConfig, DirectoryEncryptionIdentity, DirectorySseAlgorithm,
 };
@@ -47,11 +46,13 @@ use rustfs_s3express::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 use tracing::{debug, warn};
 use uuid::Uuid;
+
+static LOCAL_EXPRESS_COMMIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 const EXPRESS_STATE_META_KEY: &str = "s3express/state.json";
 const EXPRESS_REVOCATION_META_KEY: &str = "s3express/revocation.json";
@@ -182,26 +183,12 @@ pub(crate) async fn get_or_init_express_engine(context: Option<&AppContext>) -> 
     }
     let seed = seed_hasher.finalize();
 
-    // Open local crash-safe WAL under a temporary/persistent metadata path
-    let wal_dir = std::env::var("RUSTFS_EXPRESS_WAL_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir().join(format!("rustfs-s3express-wal-{cluster_id}")));
+    // Back the in-memory replica directly by the cluster-replicated erasure-coded ECStore
+    // `.rustfs.sys/s3express/` state so every node (including newly hot-expanded pools and
+    // restarted nodes) always converges on the single authoritative cluster state without
+    // stale node-local WAL divergence.
     let account_id = configured_account_id();
-    let engine = match ExpressEngine::open(
-        cluster_id,
-        region.clone(),
-        account_id.clone(),
-        &seed,
-        &wal_dir,
-        ZonalConsensusMode::SingleNodeFunctional,
-        Arc::new(LocalOnlyReplicator),
-    ) {
-        Ok((eng, _report)) => Arc::new(eng),
-        Err(err) => {
-            warn!(error = %err, "Falling back to in-memory WAL for S3 Express engine");
-            Arc::new(ExpressEngine::in_memory(cluster_id, region, account_id, &seed))
-        }
-    };
+    let engine = Arc::new(ExpressEngine::in_memory(cluster_id, region, account_id, &seed));
 
     refresh_pools_into_registry(&store, &engine);
     let _ = sync_from_ecstore(&store, &engine).await;
@@ -259,20 +246,62 @@ fn deterministic_pool_uuid(cluster_id: Uuid, pool_idx: usize) -> Uuid {
 /// Pull latest committed zonal state & revocation watermark from ECStore `.rustfs.sys`
 /// so cross-node reads and post-expansion/post-restart lookups are 100% consistent.
 pub(crate) async fn sync_from_ecstore(store: &Arc<ECStore>, engine: &ExpressEngine) -> Result<(), ExpressError> {
-    if let Ok(bytes) = read_meta_bytes(store, EXPRESS_STATE_META_KEY).await
+    if let Ok(Some(bytes)) = read_meta_bytes_optional(store, EXPRESS_STATE_META_KEY).await
         && let Ok(remote_sm) = serde_json::from_slice::<ZonalStateMachine>(&bytes)
     {
         let mut local = engine.state.write();
         if remote_sm.applied_index > local.applied_index {
+            let idx = remote_sm.applied_index;
             *local = remote_sm;
+            engine.commit_log.sync_index(idx);
         }
     }
-    if let Ok(rev_bytes) = read_meta_bytes(store, EXPRESS_REVOCATION_META_KEY).await
+    if let Ok(Some(rev_bytes)) = read_meta_bytes_optional(store, EXPRESS_REVOCATION_META_KEY).await
         && let Ok(remote_rev) = serde_json::from_slice::<RevocationWatermark>(&rev_bytes)
     {
         engine.sessions.merge_revocation_watermark(&remote_rev);
     }
     Ok(())
+}
+
+/// Authoritative ECStore synchronization invoked strictly under the cluster-wide write lock.
+async fn sync_from_ecstore_authoritative(store: &Arc<ECStore>, engine: &ExpressEngine) -> Result<(), ExpressError> {
+    if let Some(bytes) = read_meta_bytes_optional(store, EXPRESS_STATE_META_KEY).await? {
+        let remote_sm = serde_json::from_slice::<ZonalStateMachine>(&bytes)
+            .map_err(|e| ExpressError::InternalError(format!("Failed to decode zonal state: {e}")))?;
+        let idx = remote_sm.applied_index;
+        *engine.state.write() = remote_sm;
+        engine.commit_log.sync_index(idx);
+    }
+    if let Ok(Some(rev_bytes)) = read_meta_bytes_optional(store, EXPRESS_REVOCATION_META_KEY).await
+        && let Ok(remote_rev) = serde_json::from_slice::<RevocationWatermark>(&rev_bytes)
+    {
+        engine.sessions.merge_revocation_watermark(&remote_rev);
+    }
+    Ok(())
+}
+
+/// Extend active directory buckets' `allowed_pool_uuids` with any newly hot-expanded pools
+/// belonging to the bucket's exact Availability Zone (cross-AZ pools remain strictly excluded).
+fn sync_same_az_expanded_pools(store: &Arc<ECStore>, engine: &ExpressEngine) {
+    refresh_pools_into_registry(store, engine);
+    let zones = engine.zones.read();
+    let mut sm = engine.state.write();
+    for b in sm.buckets.values_mut() {
+        if b.state == rustfs_s3express::state::DirectoryBucketState::Active {
+            let zone_pools = zones.active_pools_in_zone(&b.zone_id);
+            if !zone_pools.is_empty() {
+                for pool_uuid in zone_pools {
+                    if !b.allowed_pool_uuids.contains(&pool_uuid) {
+                        b.allowed_pool_uuids.push(pool_uuid);
+                    }
+                }
+                if zones.topology_epoch > b.topology_epoch {
+                    b.topology_epoch = zones.topology_epoch;
+                }
+            }
+        }
+    }
 }
 
 /// Persist current zonal state & revocation watermark to ECStore `.rustfs.sys`.
@@ -290,22 +319,40 @@ async fn persist_state_to_ecstore(store: &Arc<ECStore>, engine: &ExpressEngine) 
     Ok(())
 }
 
-/// Acquire cluster-wide distributed lock, sync latest ECStore state, durably commit `cmd`,
-/// persist to ECStore `.rustfs.sys`, and release lock.
+/// Acquire node-local + cluster-wide distributed lock, sync authoritative ECStore state,
+/// refresh same-AZ expanded pools, commit `cmd` at a strictly monotonic index, and persist.
 pub(crate) async fn distributed_commit(
     store: &Arc<ECStore>,
     engine: &ExpressEngine,
     cmd: ZonalCommand,
 ) -> Result<CommandResult, ExpressError> {
-    let _lock_guard = match store.new_ns_lock(RUSTFS_META_BUCKET, EXPRESS_LOCK_OBJECT).await {
-        Ok(lock) => lock.get_write_lock(Duration::from_secs(30)).await.ok(),
-        Err(_) => None,
-    };
+    let _local_guard = LOCAL_EXPRESS_COMMIT_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
 
-    let _ = sync_from_ecstore(store, engine).await;
+    let ns_lock = store
+        .new_ns_lock(RUSTFS_META_BUCKET, EXPRESS_LOCK_OBJECT)
+        .await
+        .map_err(|e| ExpressError::ServiceUnavailable(format!("Failed to create Express commit lock: {e}")))?;
+    let _dist_guard = ns_lock
+        .get_write_lock_with_contended_hint(Duration::from_secs(30), true)
+        .await
+        .map_err(|e| {
+            warn!(error = %e, "Failed to acquire cluster-wide S3 Express commit lock");
+            ExpressError::ServiceUnavailable(format!("S3 Express commit lock contention timeout: {e}"))
+        })?;
+
+    sync_from_ecstore_authoritative(store, engine).await?;
+    sync_same_az_expanded_pools(store, engine);
+
     let result = engine.commit(cmd);
-    if result.is_ok() {
-        persist_state_to_ecstore(store, engine).await?;
+    if result.is_ok()
+        && let Err(err) = persist_state_to_ecstore(store, engine).await
+    {
+        // Invalidate local replica watermark so an unpersisted mutation can never mask cluster state
+        engine.state.write().applied_index = 0;
+        return Err(err);
     }
     result
 }
@@ -865,6 +912,7 @@ impl ExpressUsecase {
             ZonalCommand::PutObjectOrAppend {
                 bucket_name: bucket_name.to_owned(),
                 bucket_instance_id: bucket.bucket_instance_id,
+                object_id: target_object_id,
                 key: key.to_owned(),
                 write_offset_bytes,
                 expected_conditions: conditions,
@@ -1516,4 +1564,35 @@ async fn read_meta_bytes(store: &Arc<ECStore>, key: &str) -> Result<Vec<u8>, Exp
         .await
         .map_err(|e| ExpressError::InternalError(format!("ECStore meta stream '{key}' failed: {e}")))?;
     Ok(out)
+}
+
+async fn read_meta_bytes_optional(store: &Arc<ECStore>, key: &str) -> Result<Option<Vec<u8>>, ExpressError> {
+    match store
+        .get_object_reader(RUSTFS_META_BUCKET, key, None, HeaderMap::new(), &ObjectOptions::default())
+        .await
+    {
+        Ok(mut reader) => {
+            let mut out = Vec::new();
+            reader
+                .stream
+                .read_to_end(&mut out)
+                .await
+                .map_err(|e| ExpressError::InternalError(format!("ECStore meta stream '{key}' failed: {e}")))?;
+            Ok(Some(out))
+        }
+        Err(err) => {
+            let msg = err.to_string().to_ascii_lowercase();
+            if msg.contains("not found")
+                || msg.contains("no such")
+                || msg.contains("does not exist")
+                || msg.contains("volume not found")
+            {
+                Ok(None)
+            } else {
+                Err(ExpressError::ServiceUnavailable(format!(
+                    "ECStore authoritative meta read '{key}' failed: {err}"
+                )))
+            }
+        }
+    }
 }

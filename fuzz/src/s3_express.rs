@@ -217,6 +217,7 @@ pub fn fuzz_express_append_meta(data: &[u8]) {
             ZonalCommand::PutObjectOrAppend {
                 bucket_name: bkt.clone(),
                 bucket_instance_id: inst,
+                object_id: Uuid::from_u128(42),
                 key: "k".into(),
                 write_offset_bytes: Some(off),
                 expected_conditions: ObjectConditions::default(),

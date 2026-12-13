@@ -274,6 +274,19 @@ impl ZonalCommitLog {
         self.inner.lock().commit_index
     }
 
+    /// Advance local log watermarks to at least `target_index` after synchronizing state
+    /// from an external cluster-authoritative store (e.g., ECStore quorum metadata),
+    /// ensuring subsequent proposals always receive strictly monotonic cluster-wide indices.
+    pub fn sync_index(&self, target_index: u64) {
+        let mut inner = self.inner.lock();
+        if target_index > inner.last_index {
+            inner.last_index = target_index;
+        }
+        if target_index > inner.commit_index {
+            inner.commit_index = target_index;
+        }
+    }
+
     /// Return current Raft term.
     #[must_use]
     pub fn current_term(&self) -> u64 {

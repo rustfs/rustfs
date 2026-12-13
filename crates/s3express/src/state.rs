@@ -442,6 +442,9 @@ pub enum ZonalCommand {
     PutObjectOrAppend {
         bucket_name: String,
         bucket_instance_id: Uuid,
+        /// Deterministic object ID for new objects (must match segment encryption AAD `object_id`).
+        #[serde(default = "Uuid::new_v4")]
+        object_id: Uuid,
         key: String,
         write_offset_bytes: Option<u64>,
         expected_conditions: ObjectConditions,
@@ -851,6 +854,7 @@ impl ZonalStateMachine {
             ZonalCommand::PutObjectOrAppend {
                 bucket_name,
                 bucket_instance_id,
+                object_id,
                 key,
                 write_offset_bytes,
                 expected_conditions,
@@ -869,6 +873,7 @@ impl ZonalStateMachine {
                 let res = self.apply_put_or_append(
                     &bucket_name,
                     bucket_instance_id,
+                    object_id,
                     key,
                     write_offset_bytes,
                     &expected_conditions,
@@ -951,9 +956,10 @@ impl ZonalStateMachine {
                     }
                     let etag = part.etag.clone();
                     let obj_id = up.object_id;
+                    let gc_tx_id = part.segment.attempt_id;
                     if let Some(old_part) = up.parts.insert(part.part_number, part) {
                         gc_cand = Some(GcCandidate {
-                            tx_id: Uuid::new_v4(),
+                            tx_id: gc_tx_id,
                             bucket_instance_id,
                             object_id: obj_id,
                             content_gen: 0,
@@ -1175,6 +1181,7 @@ impl ZonalStateMachine {
         &mut self,
         bucket_name: &str,
         bucket_instance_id: Uuid,
+        new_object_id: Uuid,
         key: String,
         write_offset_bytes: Option<u64>,
         conditions: &ObjectConditions,
@@ -1209,8 +1216,8 @@ impl ZonalStateMachine {
 
         match write_offset_bytes {
             None => {
-                // Standard PutObject (creates new object_id; overwrites previous object safely via deferred GC)
-                let object_id = Uuid::new_v4();
+                // Standard PutObject (uses deterministic new_object_id matching segment AAD; overwrites via deferred GC)
+                let object_id = new_object_id;
                 new_segment.segment_id = 0;
                 new_segment.offset_in_object = 0;
                 let checksum = match (checksum_algorithm, segment_checksum_raw) {
@@ -1243,7 +1250,7 @@ impl ZonalStateMachine {
                     segments: vec![new_segment.clone()],
                 };
                 let old_gc = b.objects.insert(key, entry).map(|old| GcCandidate {
-                    tx_id: Uuid::new_v4(),
+                    tx_id: new_segment.attempt_id,
                     bucket_instance_id,
                     object_id: old.object_id,
                     content_gen: old.content_gen,
@@ -1271,7 +1278,7 @@ impl ZonalStateMachine {
                                 "Cannot append to non-existent key '{key}' at non-zero offset {offset}"
                             )));
                         }
-                        let object_id = Uuid::new_v4();
+                        let object_id = new_object_id;
                         new_segment.segment_id = 0;
                         new_segment.offset_in_object = 0;
                         let checksum = match (checksum_algorithm, segment_checksum_raw) {
@@ -1610,9 +1617,9 @@ impl ZonalStateMachine {
                     "ETag mismatch for part {part_num}"
                 )));
             }
-            // AWS minimum part size 5 MiB for all non-final parts when >1 parts (relaxed only in tiny test override if size > 0, check strictly? Wait: AWS allows 5 MiB minimum on non-last parts — keep strict AWS check only when enforced, wait: S3 Express & standard S3 enforce 5 MiB except last part, UNLESS tests upload small MPU parts? Wait: check existing RustFS MPU min part size! RustFS standard S3 enforces 5 MiB; let's check!)
+            // Preserve each part segment's immutable creation `segment_id` so AES-GCM AAD
+            // verification on non-inline readback matches the identity sealed during UploadPart.
             let mut seg = stored.segment.clone();
-            seg.segment_id = u32::try_from(idx).unwrap_or(u32::MAX);
             seg.offset_in_object = total_size;
             total_size = total_size.saturating_add(stored.size);
             etag_hasher.update(stored.etag.as_bytes());
@@ -2359,6 +2366,7 @@ mod tests {
                 ZonalCommand::PutObjectOrAppend {
                     bucket_name: bkt.clone(),
                     bucket_instance_id: inst,
+                    object_id: Uuid::from_u128(1001),
                     key: "dir/a.log".into(),
                     write_offset_bytes: Some(0),
                     expected_conditions: ObjectConditions::default(),
@@ -2388,6 +2396,7 @@ mod tests {
                 ZonalCommand::PutObjectOrAppend {
                     bucket_name: bkt.clone(),
                     bucket_instance_id: inst,
+                    object_id: Uuid::from_u128(1001),
                     key: "dir/a.log".into(),
                     write_offset_bytes: Some(0),
                     expected_conditions: ObjectConditions::default(),
@@ -2415,6 +2424,7 @@ mod tests {
                 ZonalCommand::PutObjectOrAppend {
                     bucket_name: bkt.clone(),
                     bucket_instance_id: inst,
+                    object_id: Uuid::from_u128(1001),
                     key: "dir/a.log".into(),
                     write_offset_bytes: Some(6),
                     expected_conditions: ObjectConditions::default(),

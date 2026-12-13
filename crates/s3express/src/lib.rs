@@ -330,13 +330,7 @@ impl ExpressEngine {
 
         // Serialize state mutation + WAL proposal under write lock so validation & commit are linearizable!
         let mut sm = self.state.write();
-        // Validate on a shadow/check path or apply after WAL? To ensure a rejected command never
-        // pollutes the WAL, validate against current state by cloning only the command check?
-        // Better: validate cleanly before WAL propose by checking preconditions via dry-run apply on
-        // invalid commands — wait: for large states, cloning state would be O(N)! Instead, persist WAL
-        // and apply atomically, rolling back only on validation error (since WAL replay ignores Err!).
-        // Even better: only write WAL after checking bucket/offset/condition preconditions, OR let
-        // replay deterministically skip Err commands. Let's check preconditions cleanly & propose!
+        self.commit_log.sync_index(sm.applied_index);
         let rec = self.commit_log.propose(payload)?;
         let res = sm.apply(rec.index, cmd)?;
 
@@ -481,5 +475,153 @@ impl ExpressEngine {
             &self.cursor_mac_key,
             now_unix,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encryption::{DirectoryEncryptionIdentity, DirectorySseAlgorithm};
+    use crate::state::{ObjectConditions, PhysicalSegmentRef, ZonalCommand};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn multi_node_replica_sync_is_strictly_monotonic_and_replay_preserves_etag_and_aad() {
+        let cluster_id = Uuid::new_v4();
+        let seed = [0x42u8; 32];
+        let pool_0 = Uuid::new_v4();
+        let bucket_inst = Uuid::new_v4();
+        let bkt = "multi--use1-az1--x-s3".to_owned();
+
+        // Replica A and Replica B start independently (simulating two cluster nodes)
+        let dir_a = tempfile::tempdir().unwrap();
+        let (eng_a, _) = ExpressEngine::open(
+            cluster_id,
+            "us-east-1".into(),
+            "123456789012".into(),
+            &seed,
+            dir_a.path(),
+            ZonalConsensusMode::SingleNodeFunctional,
+            Arc::new(LocalOnlyReplicator),
+        )
+        .unwrap();
+        let eng_b = ExpressEngine::in_memory(cluster_id, "us-east-1".into(), "123456789012".into(), &seed);
+
+        // Node A creates directory bucket (applied_index = 1)
+        eng_a
+            .commit(ZonalCommand::CreateDirectoryBucket {
+                bucket_name: bkt.clone(),
+                bucket_instance_id: bucket_inst,
+                account_id: "123456789012".into(),
+                region: "us-east-1".into(),
+                zone_id: "use1-az1".into(),
+                primary_pool_uuid: pool_0,
+                allowed_pool_uuids: vec![pool_0],
+                topology_epoch: 1,
+                tags: BTreeMap::new(),
+                now_unix: 1000,
+            })
+            .unwrap();
+        assert_eq!(eng_a.state.read().applied_index, 1);
+
+        // Node B syncs state from ECStore JSON and commits a non-inline (>16 KiB) object
+        let bytes_1 = serde_json::to_vec(&*eng_a.state.read()).unwrap();
+        let remote_1: ZonalStateMachine = serde_json::from_slice(&bytes_1).unwrap();
+        eng_b.commit_log.sync_index(remote_1.applied_index);
+        *eng_b.state.write() = remote_1;
+
+        let obj_id = Uuid::new_v4();
+        let attempt_id = Uuid::new_v4();
+        let large_plain = vec![0xABu8; 32 * 1024];
+        let enc_id = DirectoryEncryptionIdentity {
+            bucket_instance_id: bucket_inst,
+            object_id: obj_id,
+            segment_id: 0,
+            attempt_id,
+            format_version: DirectoryEncryptionIdentity::FORMAT_V1,
+        };
+        let (ct, enc_meta) = eng_b
+            .encryption
+            .seal_segment(&enc_id, DirectorySseAlgorithm::Aes256, None, true, &large_plain)
+            .unwrap();
+
+        let put_cmd = ZonalCommand::PutObjectOrAppend {
+            bucket_name: bkt.clone(),
+            bucket_instance_id: bucket_inst,
+            object_id: obj_id,
+            key: "large.bin".into(),
+            write_offset_bytes: Some(0),
+            expected_conditions: ObjectConditions::default(),
+            new_segment: PhysicalSegmentRef {
+                segment_id: 0,
+                attempt_id,
+                pool_uuid: pool_0,
+                set_idx: 0,
+                physical_key: "seg-0".into(),
+                layout_gen: 1,
+                offset_in_object: 0,
+                plain_len: large_plain.len() as u64,
+                sha256_hex: "00".repeat(32),
+                encryption: Some(enc_meta),
+                inline_bytes: None,
+            },
+            content_type: "application/octet-stream".into(),
+            user_metadata: BTreeMap::new(),
+            encryption_algorithm: DirectorySseAlgorithm::Aes256,
+            kms_key_id: None,
+            bucket_key_enabled: true,
+            checksum_algorithm: None,
+            checksum_type: None,
+            segment_checksum_raw: None,
+            promoted_base_segment: None,
+            now_unix: 1001,
+        };
+        let CommandResult::ObjectCommitted {
+            object_id: committed_oid,
+            etag: etag_b,
+            ..
+        } = eng_b.commit(put_cmd.clone()).unwrap()
+        else {
+            panic!("expected ObjectCommitted");
+        };
+        assert_eq!(committed_oid, obj_id, "committed object_id must match encryption AAD object_id");
+        assert_eq!(eng_b.state.read().applied_index, 2, "Node B commit MUST advance applied_index to 2");
+
+        // Node A adopts Node B's state (2 > 1) and opens the non-inline encrypted segment cleanly
+        let bytes_2 = serde_json::to_vec(&*eng_b.state.read()).unwrap();
+        let remote_2: ZonalStateMachine = serde_json::from_slice(&bytes_2).unwrap();
+        assert!(remote_2.applied_index > eng_a.state.read().applied_index);
+        let obj = remote_2.buckets[&bkt].objects["large.bin"].clone();
+        let seg = &obj.segments[0];
+        let verify_id = DirectoryEncryptionIdentity {
+            bucket_instance_id: bucket_inst,
+            object_id: obj.object_id,
+            segment_id: seg.segment_id,
+            attempt_id: seg.attempt_id,
+            format_version: seg.encryption.as_ref().unwrap().format_version,
+        };
+        let opened = eng_a
+            .encryption
+            .open_segment(&verify_id, seg.encryption.as_ref().unwrap(), "root", 1, 1001, &ct)
+            .unwrap();
+        assert_eq!(opened, large_plain);
+
+        // Deterministic WAL replay on Node A preserves exact object_id & ETag across restart
+        let CommandResult::ObjectCommitted { etag: etag_a1, .. } = eng_a.commit(put_cmd).unwrap() else {
+            panic!("expected ObjectCommitted");
+        };
+        assert_eq!(etag_a1, etag_b);
+        drop(eng_a);
+        let (reopened, _) = ExpressEngine::open(
+            cluster_id,
+            "us-east-1".into(),
+            "123456789012".into(),
+            &seed,
+            dir_a.path(),
+            ZonalConsensusMode::SingleNodeFunctional,
+            Arc::new(LocalOnlyReplicator),
+        )
+        .unwrap();
+        assert_eq!(reopened.state.read().buckets[&bkt].objects["large.bin"].etag, etag_a1);
     }
 }
