@@ -511,6 +511,14 @@ struct E2eBinaryReceipt {
     features: Vec<String>,
 }
 
+fn receipt_path_matches(recorded: &Path, canonical: &Path) -> std::io::Result<bool> {
+    if cfg!(windows) {
+        // Python may remove the extended-length prefix that Rust's canonicalize adds.
+        return Ok(recorded.is_absolute() && recorded.canonicalize()? == canonical);
+    }
+    Ok(recorded == canonical)
+}
+
 fn verify_e2e_binary_receipt(
     receipt_path: &Path,
     workspace: &Path,
@@ -528,8 +536,8 @@ fn verify_e2e_binary_receipt(
     // The runner hashes source and binary before/after the entire suite. Each
     // nextest process checks only this invocation's path, features, and file stat.
     if receipt.schema != 1
-        || receipt.workspace != workspace.canonicalize()?
-        || receipt.binary != binary
+        || !receipt_path_matches(&receipt.workspace, &workspace.canonicalize()?)?
+        || !receipt_path_matches(&receipt.binary, &binary)?
         || !metadata.is_file()
         || receipt.size != metadata.len()
         || receipt.modified_ns != modified_ns
@@ -2486,12 +2494,18 @@ mod tests {
         let receipt = directory.join("receipt.json");
         stdfs::write(&binary, "server").expect("write fixture binary");
         let metadata = binary.metadata().expect("stat fixture binary");
+        let modified_ns = metadata
+            .modified()
+            .expect("modified time")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("positive timestamp")
+            .as_nanos();
         let record = serde_json::json!({
             "schema": 1,
             "workspace": directory.canonicalize().expect("canonical workspace"),
             "binary": binary.canonicalize().expect("canonical binary"),
             "size": metadata.len(),
-            "modified_ns": metadata.modified().expect("modified time").duration_since(std::time::UNIX_EPOCH).expect("positive timestamp").as_nanos(),
+            "modified_ns": modified_ns,
             "features": ["default", "full", "ftps", "webdav", "sftp"]
         });
         stdfs::write(&receipt, serde_json::to_vec(&record).expect("serialize receipt")).expect("write receipt");
@@ -2503,9 +2517,49 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidInput
         );
+        #[cfg(windows)]
+        {
+            let mut win32 = record.clone();
+            for field in ["workspace", "binary"] {
+                let canonical = record[field].as_str().expect("UTF-8 fixture path");
+                let ordinary = if let Some(unc) = canonical.strip_prefix(r"\\?\UNC\") {
+                    format!(r"\\{unc}")
+                } else {
+                    canonical
+                        .strip_prefix(r"\\?\")
+                        .expect("extended-length fixture path")
+                        .to_owned()
+                };
+                assert_ne!(ordinary, canonical);
+                win32[field] = serde_json::json!(ordinary);
+            }
+            stdfs::write(&receipt, serde_json::to_vec(&win32).expect("serialize Win32 receipt")).expect("write Win32 receipt");
+            verify_e2e_binary_receipt(&receipt, &directory, &binary, Some("sftp"))
+                .expect("accept the Win32 spellings in a Python receipt");
+        }
         let other = directory.join("old-server");
         stdfs::write(&other, "server").expect("write alternate binary");
         assert!(verify_e2e_binary_receipt(&receipt, &directory, &other, None).is_err());
+        for (field, value) in [
+            ("schema", serde_json::json!(2)),
+            ("workspace", serde_json::json!(std::env::temp_dir())),
+            ("binary", serde_json::json!(&other)),
+            ("binary", serde_json::json!("rustfs")),
+            ("size", serde_json::json!(metadata.len() + 1)),
+            ("modified_ns", serde_json::json!(modified_ns + 1)),
+        ] {
+            let mut invalid = record.clone();
+            invalid[field] = value;
+            stdfs::write(&receipt, serde_json::to_vec(&invalid).expect("serialize invalid receipt"))
+                .expect("write invalid receipt");
+            assert_eq!(
+                verify_e2e_binary_receipt(&receipt, &directory, &binary, None)
+                    .expect_err(field)
+                    .kind(),
+                ErrorKind::InvalidData
+            );
+        }
+        stdfs::write(&receipt, serde_json::to_vec(&record).expect("serialize receipt")).expect("restore receipt");
         stdfs::write(&binary, "different server").expect("replace fixture binary");
         assert!(verify_e2e_binary_receipt(&receipt, &directory, &binary, None).is_err());
         stdfs::remove_file(&receipt).expect("remove expired receipt");
