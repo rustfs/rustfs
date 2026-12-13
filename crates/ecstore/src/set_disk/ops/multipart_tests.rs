@@ -9334,6 +9334,124 @@ async fn concurrent_complete_multipart_upload_returns_one_object() {
 }
 
 #[tokio::test]
+async fn single_pool_multipart_completion_follows_future_marker_and_live_version() {
+    use crate::storage_api_contracts::object::HTTPPreconditions;
+
+    let (_dirs, disks, set) = hermetic_set_disks(8).await;
+    let bucket = "multipart-version-order";
+    let key = "doc.bin";
+    make_bucket_on_all(&disks, bucket).await;
+    let versioned = ObjectOptions {
+        versioned: true,
+        write_completion: crate::object_api::WriteCompletion::TailDrained,
+        ..Default::default()
+    };
+    let future = OffsetDateTime::now_utc() + time::Duration::days(1);
+    let marker = set
+        .delete_object(
+            bucket,
+            key,
+            ObjectOptions {
+                mod_time: Some(future),
+                ..versioned.clone()
+            },
+        )
+        .await
+        .expect("create a future delete marker");
+    assert!(marker.delete_marker);
+    assert_eq!(marker.mod_time, Some(future));
+
+    let mut previous = future;
+    for (byte, opts) in [
+        (
+            1,
+            ObjectOptions {
+                http_preconditions: Some(HTTPPreconditions {
+                    if_none_match: Some("*".into()),
+                    ..Default::default()
+                }),
+                ..versioned.clone()
+            },
+        ),
+        (2, versioned.clone()),
+        (
+            3,
+            ObjectOptions {
+                versioned: false,
+                version_suspended: true,
+                ..versioned.clone()
+            },
+        ),
+    ] {
+        let create = if opts.version_suspended { &opts } else { &versioned };
+        let (upload, parts) = stage_upload_with_create_opts(&set, bucket, key, &[byte; 4096], create).await;
+        let completed = set
+            .clone()
+            .complete_multipart_upload(bucket, key, &upload, parts, &opts)
+            .await
+            .expect("publish a multipart version");
+        let head = set
+            .get_object_info(bucket, key, &versioned)
+            .await
+            .expect("read the current version");
+        assert!(!head.delete_marker, "the earlier marker must not hide a completed upload");
+        assert_eq!(head.version_id, completed.version_id);
+        assert_eq!(head.etag, completed.etag);
+        assert_eq!(head.version_id.expect("published version").is_nil(), opts.version_suspended);
+        assert!(completed.mod_time.expect("generated timestamp") > previous);
+        previous = head.mod_time.expect("current timestamp");
+    }
+}
+
+#[tokio::test]
+async fn single_pool_multipart_preserves_the_order_of_an_explicit_historical_target() {
+    let (_dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "multipart-historical-order";
+    let key = "doc.bin";
+    make_bucket_on_all(&disks, bucket).await;
+    let versioned = ObjectOptions {
+        versioned: true,
+        write_completion: crate::object_api::WriteCompletion::TailDrained,
+        ..Default::default()
+    };
+    let first = set
+        .put_object(bucket, key, &mut PutObjReader::from_vec(vec![1]), &versioned)
+        .await
+        .expect("create the historical version");
+    let current = set
+        .put_object(
+            bucket,
+            key,
+            &mut PutObjReader::from_vec(vec![2]),
+            &ObjectOptions {
+                mod_time: Some(OffsetDateTime::now_utc() + time::Duration::days(1)),
+                ..versioned.clone()
+            },
+        )
+        .await
+        .expect("publish a newer version from a fast clock");
+    let target = ObjectOptions {
+        version_id: Some(first.version_id.expect("first version").to_string()),
+        ..versioned.clone()
+    };
+    let (upload, parts) = stage_upload_with_create_opts(&set, bucket, key, &[3; 4096], &target).await;
+    let completed = set
+        .clone()
+        .complete_multipart_upload(bucket, key, &upload, parts, &versioned)
+        .await
+        .expect("only Create specifies the historical target");
+    assert_eq!(completed.version_id, first.version_id);
+    let history = set
+        .get_object_info(bucket, key, &target)
+        .await
+        .expect("read the replaced version");
+    assert_eq!(history.etag, completed.etag);
+    let head = set.get_object_info(bucket, key, &versioned).await.expect("current version");
+    assert_eq!(head.version_id, current.version_id);
+    assert_eq!(head.etag, current.etag);
+}
+
+#[tokio::test]
 async fn versioned_complete_retry_returns_the_completed_version() {
     let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
     let bucket = "multipart-complete-versioned";
