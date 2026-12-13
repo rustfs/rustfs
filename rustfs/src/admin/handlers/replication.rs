@@ -308,8 +308,20 @@ fn reject_site_replication_peer_connection_update(
     ))
 }
 
+/// MinIO's error code for a locked source bucket whose replication destination
+/// has no Object Lock; clients written against MinIO match on it.
+const REPLICATION_DESTINATION_MISSING_LOCK_CODE: &str = "ReplicationDestinationMissingLockError";
+
 fn map_bucket_target_error(err: BucketTargetError) -> S3Error {
     match err {
+        BucketTargetError::BucketRemoteTargetObjectLockNotEnabled { bucket } => {
+            let mut error = S3Error::with_message(
+                S3ErrorCode::Custom(REPLICATION_DESTINATION_MISSING_LOCK_CODE.into()),
+                format!("The replication destination bucket does not have object locking enabled: {bucket}"),
+            );
+            error.set_status_code(StatusCode::BAD_REQUEST);
+            error
+        }
         BucketTargetError::BucketRemoteTargetNotFound { .. }
         | BucketTargetError::BucketRemoteArnTypeInvalid { .. }
         | BucketTargetError::BucketRemoteAlreadyExists { .. }
@@ -3123,7 +3135,7 @@ mod tests {
 mod target_repair_tests {
     use super::*;
     use crate::admin::runtime_sources::publish_test_app_context;
-    use crate::admin::storage_api::bucket::metadata::BUCKET_VERSIONING_CONFIG;
+    use crate::admin::storage_api::bucket::metadata::{BUCKET_VERSIONING_CONFIG, OBJECT_LOCK_CONFIG};
     use crate::admin::storage_api::bucket::target::BucketTargets;
     use http::Extensions;
     use http_body_util::BodyExt as _;
@@ -3147,6 +3159,14 @@ mod target_repair_tests {
         endpoint: String,
         task: tokio::task::JoinHandle<()>,
         next_request: Arc<std::sync::Mutex<Option<RequestPause>>>,
+    }
+
+    /// How the remote bucket answers a GetObjectLockConfiguration request.
+    #[derive(Clone, Copy)]
+    enum RemoteObjectLock {
+        Enabled,
+        NotConfigured,
+        AccessDenied,
     }
 
     struct RequestPause {
@@ -3178,7 +3198,17 @@ mod target_repair_tests {
     }
 
     impl RemoteTargetServer {
+        /// A remote bucket that must never be asked for its Object Lock
+        /// configuration: such a request fails the validation that sent it.
         async fn start() -> Self {
+            Self::start_answering(None).await
+        }
+
+        async fn start_with_object_lock(object_lock: RemoteObjectLock) -> Self {
+            Self::start_answering(Some(object_lock)).await
+        }
+
+        async fn start_answering(object_lock: Option<RemoteObjectLock>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind remote target");
             let endpoint = listener.local_addr().expect("remote target address").to_string();
             let next_request = Arc::new(std::sync::Mutex::new(None::<RequestPause>));
@@ -3202,15 +3232,34 @@ mod target_repair_tests {
                         pause.reached.send(()).expect("notify request arrival");
                         pause.release.await.expect("release remote response");
                     }
-                    let body = if first_line.starts_with("HEAD /") {
-                        ""
+                    let (status, body) = if first_line.starts_with("HEAD /") {
+                        ("200 OK", "")
                     } else if first_line.starts_with("GET /") && first_line.contains("versioning") {
-                        "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>Enabled</Status></VersioningConfiguration>"
+                        (
+                            "200 OK",
+                            "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>Enabled</Status></VersioningConfiguration>",
+                        )
+                    } else if first_line.starts_with("GET /") && first_line.contains("object-lock") {
+                        match object_lock {
+                            Some(RemoteObjectLock::Enabled) => (
+                                "200 OK",
+                                "<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>",
+                            ),
+                            Some(RemoteObjectLock::NotConfigured) => (
+                                "404 Not Found",
+                                "<Error><Code>ObjectLockConfigurationNotFoundError</Code><Message>Object Lock configuration does not exist for this bucket</Message></Error>",
+                            ),
+                            Some(RemoteObjectLock::AccessDenied) => (
+                                "403 Forbidden",
+                                "<Error><Code>AccessDenied</Code><Message>Access Denied.</Message></Error>",
+                            ),
+                            None => panic!("unexpected remote target request: {first_line}"),
+                        }
                     } else {
                         panic!("unexpected remote target request: {first_line}");
                     };
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     socket
@@ -3599,6 +3648,97 @@ mod target_repair_tests {
                         .await
                         .expect("read rejected versioning repair bytes"),
                     before
+                );
+            }),
+        )
+        .await;
+    }
+
+    /// A source bucket with Object Lock replicates retention and legal holds,
+    /// which only a target bucket with Object Lock keeps. A target is refused
+    /// only when it confirms it has none; an unlocked source asks nothing.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn target_validation_requires_object_lock_on_the_target_of_a_locked_source() {
+        async fn validate(object_lock: RemoteObjectLock) -> Result<(), BucketTargetError> {
+            let server = RemoteTargetServer::start_with_object_lock(object_lock).await;
+            BucketTargetSys::get().validate_target(BUCKET, &server.target()).await
+        }
+
+        temp_env::async_with_vars(
+            TARGET_REPAIR_ENV,
+            Box::pin(async {
+                let (_temp, _env) = test_env().await;
+
+                validate(RemoteObjectLock::NotConfigured)
+                    .await
+                    .expect("unlocked source, unlocked target");
+                validate(RemoteObjectLock::Enabled)
+                    .await
+                    .expect("unlocked source, locked target");
+                validate(RemoteObjectLock::AccessDenied)
+                    .await
+                    .expect("unlocked source never reads the target's Object Lock configuration");
+
+                metadata_sys::update(
+                    BUCKET,
+                    OBJECT_LOCK_CONFIG,
+                    b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>".to_vec(),
+                )
+                .await
+                .expect("enable Object Lock on the source");
+
+                validate(RemoteObjectLock::Enabled)
+                    .await
+                    .expect("locked source, locked target");
+
+                let missing = validate(RemoteObjectLock::NotConfigured)
+                    .await
+                    .expect_err("locked source, unlocked target");
+                assert!(
+                    matches!(&missing, BucketTargetError::BucketRemoteTargetObjectLockNotEnabled { bucket } if bucket == "remote"),
+                    "{missing}"
+                );
+                let missing = map_bucket_target_error(missing);
+                assert_eq!(missing.code(), &S3ErrorCode::Custom(REPLICATION_DESTINATION_MISSING_LOCK_CODE.into()));
+                assert_eq!(missing.status_code(), Some(StatusCode::BAD_REQUEST));
+                assert!(
+                    missing
+                        .message()
+                        .is_some_and(|message| message
+                            .starts_with("The replication destination bucket does not have object locking enabled")),
+                    "{missing:?}"
+                );
+
+                // An unanswered probe is not a confirmed absence: credentials
+                // scoped to replication may lack the read permission, and the
+                // target is accepted as it was before the check existed.
+                validate(RemoteObjectLock::AccessDenied)
+                    .await
+                    .expect("locked source, unreadable target Object Lock configuration");
+
+                // The handler refuses the same pair and registers nothing.
+                let server = RemoteTargetServer::start_with_object_lock(RemoteObjectLock::NotConfigured).await;
+                let refused = repair(&server.target(), "")
+                    .await
+                    .expect_err("set-remote-target must refuse an unlocked target for a locked source");
+                assert_eq!(refused.code(), &S3ErrorCode::Custom(REPLICATION_DESTINATION_MISSING_LOCK_CODE.into()));
+                assert!(
+                    metadata_sys::get_config_from_disk(BUCKET)
+                        .await
+                        .expect("read source metadata")
+                        .bucket_target_config
+                        .is_none_or(|targets| targets.targets.is_empty()),
+                    "a refused target must not be persisted"
+                );
+
+                let server = RemoteTargetServer::start_with_object_lock(RemoteObjectLock::AccessDenied).await;
+                let arn = repair(&server.target(), "")
+                    .await
+                    .expect("set-remote-target must register a target whose Object Lock configuration is unreadable");
+                assert!(
+                    persisted_targets().await.targets.iter().any(|target| target.arn == arn),
+                    "the accepted target must be persisted"
                 );
             }),
         )
