@@ -586,7 +586,13 @@ fn persisted_usage_fields(usage: &Value) -> TestResult<Value> {
     let mut fields = usage.as_object().ok_or("usage comparison requires an object")?.clone();
     // Admin fills these from live storage statistics; all other fields must
     // still match the persisted scanner snapshot. Leave both raw receipts intact.
-    for field in ["total_capacity", "total_free_capacity", "total_used_capacity"] {
+    for field in [
+        "total_capacity",
+        "total_free_capacity",
+        "total_used_capacity",
+        "total_capacity_status",
+        "used_free_capacity_status",
+    ] {
         fields.remove(field);
     }
     Ok(Value::Object(fields))
@@ -1824,20 +1830,20 @@ async fn hot_window_with_old_followers(
     {
         return Err(format!("root observation lacks a verified durable publication receipt: {root}").into());
     }
-    let mixed_physical_root = if mixed {
-        let physical = run.authoritative_root()?;
-        assert_physical_root(&root, &physical)?;
-        let usage: DataUsageInfo = serde_json::from_value(physical["usage"].clone())?;
-        if usage.usage_snapshot_converged != Some(false)
-            || usage.usage_snapshot_pending_buckets != vec![hot.clone()]
-            || !run.usage_matches(&usage, &[&cold_a, &cold_b])
-        {
-            return Err("mixed-version physical root did not certify cold and retain only hot".into());
-        }
-        physical
-    } else {
-        Value::Null
-    };
+    let physical = run.authoritative_root()?;
+    assert_physical_root(&root, &physical)?;
+    let persisted: DataUsageInfo = serde_json::from_value(physical["usage"].clone())?;
+    if !persisted.is_complete_bucket_usage_snapshot()
+        || persisted.usage_snapshot_converged != Some(false)
+        || persisted.usage_snapshot_observational
+        || persisted.usage_snapshot_partial
+        || persisted.usage_snapshot_pending_buckets != vec![hot.clone()]
+        || persisted.usage_snapshot_pending_bucket_count != 1
+        || !run.usage_matches(&persisted, &[&cold_a, &cold_b])
+    {
+        return Err("physical root did not certify cold and retain only hot".into());
+    }
+    let mixed_physical_root = if mixed { physical } else { Value::Null };
     let completed_at_root = hot_writer.completed();
     hot_writer.wait_for_completed(completed_at_root + producers.len()).await?;
     let hot_stream = hot_writer.finish().await?;
@@ -2132,10 +2138,18 @@ async fn hot_window_with_old_followers(
     )
     .await?;
     let usage: DataUsageInfo = serde_json::from_value(run.admin_json(leader, "/rustfs/admin/v3/datausageinfo").await?)?;
-    if !usage.is_complete_bucket_usage_snapshot()
+    // Admin may project a hot observation without certifying it in the durable root.
+    let expected_view = if let Some(observation) = persisted.usage_snapshot_bucket_observations.get(&hot) {
+        usage.usage_snapshot_admin_projection
+            && usage.usage_snapshot_observational
+            && usage.usage_snapshot_partial
+            && !usage.usage_snapshot_complete
+            && usage.buckets_usage.get(&hot) == Some(&observation.usage)
+    } else {
+        usage.is_complete_bucket_usage_snapshot() && !usage.usage_snapshot_observational && !usage.usage_snapshot_partial
+    };
+    if !expected_view
         || usage.usage_snapshot_converged != Some(false)
-        || usage.usage_snapshot_observational
-        || usage.usage_snapshot_partial
         || usage.usage_snapshot_bootstrap_pending
         || usage.usage_snapshot_pending_buckets != vec![hot.clone()]
         || usage.usage_snapshot_pending_bucket_count != 1
