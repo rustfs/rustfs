@@ -1643,6 +1643,28 @@ def run_smoke(args: argparse.Namespace, deps: RuntimeDeps) -> SmokeResult:
         raise RuntimeError(f"expected 2 rows after append, got {scanned.num_rows}")
     if sorted(scanned.to_pylist(), key=lambda row: row["id"]) != SMOKE_ROWS:
         raise RuntimeError("scan returned different data after append")
+    print("[9b/10] upgrading a v1 table and appending in one transaction")
+    upgrade_identifier = (args.namespace, f"{args.table}-upgrade")
+    drop_table_if_present(catalog, upgrade_identifier)
+    upgrade_table = catalog.create_table(upgrade_identifier, schema=arrow_schema, properties={"format-version": "1"})
+    try:
+        with upgrade_table.transaction() as transaction:
+            transaction.upgrade_table_version(2)
+            transaction.append(rows)
+        upgraded = catalog.load_table(upgrade_identifier)
+        upgraded_metadata = upgraded.metadata
+        if upgraded_metadata.format_version != 2:
+            raise RuntimeError(
+                f"combined upgrade produced format-version {upgraded_metadata.format_version}, expected 2"
+            )
+        if upgraded_metadata.last_sequence_number != 1:
+            raise RuntimeError(
+                f"combined upgrade produced last-sequence-number {upgraded_metadata.last_sequence_number}, expected 1"
+            )
+        if upgraded.scan().to_arrow().num_rows != len(SMOKE_ROWS):
+            raise RuntimeError("combined upgrade and append did not retain the appended rows")
+    finally:
+        drop_table_if_present(catalog, upgrade_identifier)
     loaded_table_location = table_warehouse_location(loaded)
     loaded_metadata_location = table_metadata_location(loaded)
     table_response = None

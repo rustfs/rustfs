@@ -3364,6 +3364,7 @@ fn format_upgrade_assigns_v1_snapshot_sequences_and_rejects_v3() {
         .expect("upgraded metadata fields should synchronize");
 
     assert_eq!(metadata["snapshots"][0]["sequence-number"], 0);
+    assert_eq!(metadata["last-sequence-number"], 0, "the upgrade establishes the v2 sequence watermark");
     assert_eq!(metadata["partition-specs"][0]["fields"][0]["field-id"], 1000);
     assert_eq!(metadata["last-partition-id"], 1000);
     crate::table_catalog::validate_supported_table_metadata(&metadata).expect("upgraded metadata should satisfy the v2 contract");
@@ -3374,6 +3375,54 @@ fn format_upgrade_assigns_v1_snapshot_sequences_and_rejects_v3() {
     )
     .expect_err("format version 3 is not supported");
     assert_eq!(error.status_code(), Some(StatusCode::NOT_ACCEPTABLE));
+}
+
+#[test]
+fn format_upgrade_and_add_snapshot_in_one_commit_advance_the_sequence_watermark() {
+    let metadata = serde_json::json!({
+        "format-version": 1,
+        "table-uuid": "table-uuid",
+        "location": "s3://warehouse/tables/table-id",
+        "last-updated-ms": 1,
+        "last-column-id": 1,
+        "schema": {
+            "type": "struct",
+            "schema-id": 0,
+            "fields": [{"id": 1, "name": "id", "required": true, "type": "long"}]
+        },
+        "partition-spec": [{"source-id": 1, "name": "id", "transform": "identity"}],
+        "snapshots": [{
+            "snapshot-id": 10,
+            "timestamp-ms": 1,
+            "manifests": ["s3://warehouse/tables/table-id/metadata/manifest-10.avro"],
+            "summary": {"operation": "append"}
+        }]
+    });
+    let updates = serde_json::json!([
+        {"action": "upgrade-format-version", "format-version": 2},
+        {"action": "add-snapshot", "snapshot": {
+            "snapshot-id": 11,
+            "sequence-number": 1,
+            "timestamp-ms": 2,
+            "manifest-list": "s3://warehouse/tables/table-id/metadata/snap-11.avro",
+            "summary": {"operation": "append"}
+        }}
+    ]);
+
+    let updated = apply_table_updates_at(
+        metadata,
+        updates.as_array().expect("updates are an array"),
+        TableMetadataUpdateMode::Existing {
+            previous_metadata_location: "s3://warehouse/tables/table-id/metadata/previous.json",
+        },
+        2,
+    )
+    .expect("a v1-to-v2 upgrade and add-snapshot in one commit must succeed");
+
+    assert_eq!(updated["format-version"], 2);
+    assert_eq!(updated["last-sequence-number"], 1, "the new snapshot advances the watermark");
+    assert_eq!(updated["snapshots"].as_array().expect("snapshots").len(), 2);
+    assert_eq!(updated["snapshots"][1]["snapshot-id"], 11);
 }
 
 #[tokio::test]
