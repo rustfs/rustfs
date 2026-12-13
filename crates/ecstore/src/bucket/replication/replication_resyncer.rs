@@ -790,6 +790,19 @@ enum ReplicaWrite {
     Replay,
 }
 
+// After a successful marker lookup, only a saved baseline or a per-write
+// id can distinguish a replica from user metadata containing the public UUID.
+fn has_replica_write_record(history: Option<&str>) -> bool {
+    !matches!(history, None | Some("unknown"))
+}
+
+fn replica_write_unsettled(info: &ObjectInfo, arn: &str) -> bool {
+    matches!(
+        info.target_replication_status(arn),
+        ReplicationStatusType::Pending | ReplicationStatusType::Failed
+    )
+}
+
 fn replica_lookup_error(error: &HeadObjectSdkError) -> String {
     if std::error::Error::source(error.as_ref()).is_some_and(|cause| cause.is::<ReplicaOriginIndeterminate>()) {
         return REPLICA_ORIGIN_INDETERMINATE.to_string();
@@ -862,6 +875,11 @@ fn replica_head_fallback<'a>(
                         .and_then(|result| {
                             result
                                 .map(|(assigned, head)| {
+                                    if !has_replica_write_record(history) {
+                                        return Err(Box::new(SdkError::construction_failure(
+                                            ReplicaOriginIndeterminate::IncompleteHistory,
+                                        )));
+                                    }
                                     let located = LocatedReplica {
                                         head,
                                         version_id: Some(assigned),
@@ -4482,12 +4500,7 @@ fn resolve_purge_replica<'a>(
             if contains_key_str(&source.info.user_defined, &suffix) && history.is_none() {
                 return PurgeReplicaResolution::LedgerCorrupt;
             }
-            if history.is_some()
-                || matches!(
-                    source.info.target_replication_status(&tgt_client.arn),
-                    ReplicationStatusType::Pending | ReplicationStatusType::Failed
-                )
-            {
+            if history.is_some() || replica_write_unsettled(&source.info, &tgt_client.arn) {
                 if addressing == VersionIdentityCapability::Unknown
                     && target_has_exact_source_version(tgt_client, object, version).await
                 {
@@ -4504,9 +4517,7 @@ fn resolve_purge_replica<'a>(
                     .replica_with_source_version(object, version, identity, history, claimed)
                     .await
                 {
-                    // Without a recorded write, the public source UUID in
-                    // user metadata cannot authorize deleting a version.
-                    Ok(Some(_)) if history.is_none() || history == Some("unknown") => PurgeReplicaResolution::Ambiguous,
+                    Ok(Some(_)) if !has_replica_write_record(history) => PurgeReplicaResolution::Ambiguous,
                     Ok(Some((assigned, head))) => {
                         let located = LocatedReplica {
                             head,
@@ -5189,6 +5200,18 @@ pub(crate) enum ReplicationAttemptOrigin {
     ManualResync,
 }
 
+// A retry can be the first worker to see an available client. Give any
+// future PUT its own durable id, but never treat today's target contents
+// as a snapshot taken before the original attempt.
+fn stage_replica_replay_marker(source: &ObjectInfo, arn: &str, suffix: &str, metadata: &mut HashMap<String, String>) {
+    if replica_write_unsettled(source, arn)
+        && (!contains_key_str(&source.user_defined, suffix)
+            || get_consistent_str(&source.user_defined, suffix) == Some("unknown"))
+    {
+        insert_str(metadata, suffix, format!("2:{}:unknown", Uuid::new_v4()));
+    }
+}
+
 /// Persist the baseline before any target opens a source reader. Separate
 /// metadata commits could block behind a sibling's long-running GET.
 /// A Pending operation admitted from queue overflow may still be a first PUT.
@@ -5202,9 +5225,7 @@ async fn prepare_replica_origins<S: ReplicationStorage>(
     let Some(version) = roi.version_id.filter(|id| !id.is_nil()) else {
         return Ok(writes);
     };
-    if !matches!(roi.op_type, ReplicationType::Object | ReplicationType::Heal)
-        || !clients.iter().any(|target| target.uses_replica_source_version_marker())
-    {
+    if !clients.iter().any(|target| target.uses_replica_source_version_marker()) {
         return Ok(writes);
     }
     let read_opts = ObjectOptions {
@@ -5216,6 +5237,9 @@ async fn prepare_replica_origins<S: ReplicationStorage>(
         ..Default::default()
     };
     let source = storage.get_object_info(&roi.bucket, &roi.name, &read_opts).await?;
+    if metadata_requires_existing_target(roi.op_type, &source) {
+        return Ok(writes);
+    }
     let mut lookups = Vec::new();
     let mut metadata = HashMap::new();
     for client in clients {
@@ -5224,16 +5248,17 @@ async fn prepare_replica_origins<S: ReplicationStorage>(
         }
         let suffix = client.replica_history_suffix(version);
         let deferred = get_consistent_str(&source.user_defined, &suffix) == Some(REPLICA_WRITE_DEFERRED);
-        // Heal may race the original queue for a deferred first write.
-        // Keep pre-upgrade Heal records without history on their original path.
+        // A metadata update or Heal can be the first request to deliver
+        // the object. Only a deferred target is known to have seen no PUT.
         if !deferred
-            && (roi.op_type == ReplicationType::Heal
+            && (roi.op_type != ReplicationType::Object
                 || contains_key_str(&source.user_defined, &suffix)
                 || !matches!(
                     source.target_replication_status(&client.arn),
                     ReplicationStatusType::Pending | ReplicationStatusType::Empty
                 ))
         {
+            stage_replica_replay_marker(&source, &client.arn, &suffix, &mut metadata);
             continue;
         }
         let (capability, expired) = client.ssec_passthrough_capability();
@@ -6677,15 +6702,16 @@ fn resolve_replicate_all_action<'a>(
                         version_id: roi.version_id,
                         identity,
                         ledger_version_id: ledger_version_id.as_deref(),
-                        // A metadata mutation can set PENDING after a committed
-                        // PUT loses its response. The write record survives that
-                        // transition and identifies the version to mutate.
+                        // An unavailable client can leave a failed target with no
+                        // write record. Heal must not adopt an unrelated version by
+                        // content while that target's transfer is still unsettled.
                         origin_replay_object: roi
                             .version_id
                             .filter(|id| !id.is_nil() && write != ReplicaWrite::Initial)
                             .and_then(|version| {
-                                contains_key_str(&object_info.user_defined, &tgt_client.replica_history_suffix(version))
-                                    .then_some(&object_info)
+                                (contains_key_str(&object_info.user_defined, &tgt_client.replica_history_suffix(version))
+                                    || replica_write_unsettled(&object_info, &tgt_client.arn))
+                                .then_some(&object_info)
                             }),
                     },
                     // A Heal worker can be the first to visit a reconnected target.
@@ -9737,6 +9763,118 @@ mod tests {
         let done = replicate_delete_to_target(&delete, target, source).await;
         assert_eq!(done.version_purge_status, VersionPurgeStatusType::Complete, "{:?}", done.error);
         assert_eq!(server.join().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn replica_head_fallback_requires_a_recorded_write_before_claiming_a_source_marker() {
+        for (status, record, marked) in [
+            ("PENDING", None, false),
+            ("FAILED", None, true),
+            ("FAILED", Some("unknown"), true),
+        ] {
+            let (roi, mut info) = drifted_roi_and_object();
+            let version = roi.version_id.unwrap();
+            let (endpoint, server) = spawn_scripted_target_server(3, move |line| {
+                if line.starts_with("HEAD ") && line.contains(&version.to_string()) {
+                    empty_response("404 Not Found")
+                } else if line.starts_with("HEAD ") {
+                    let head =
+                        computed_etag_head_response(DRIFTED_ASSIGNED_VERSION_ID, 4).replace(COMPUTED_REPLICA_ETAG, DRIFTED_ETAG);
+                    if marked {
+                        head.replace(
+                            "Connection:",
+                            &format!("x-amz-meta-rustfs-replication-source-version: {version}\r\nConnection:"),
+                        )
+                    } else {
+                        head
+                    }
+                } else if line.starts_with("GET ") && line.contains("versions") {
+                    list_versions_response(&[DRIFTED_ASSIGNED_VERSION_ID])
+                } else {
+                    panic!("unexpected target mutation: {line}");
+                }
+            });
+            let target = test_target_client(endpoint);
+            target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+            info.replication_status_internal = Some(format!("{}={status};", target.arn));
+            if let Some(value) = record {
+                insert_str(
+                    Arc::make_mut(&mut info.user_defined),
+                    &target.replica_history_suffix(version),
+                    value.to_owned(),
+                );
+            }
+            let mut rinfo = replicate_all_target_info(&roi, &target);
+            let action = resolve_heal_action(&target, &roi, info, &mut rinfo).await;
+            assert!(action.is_none());
+            assert_eq!(rinfo.error.as_deref(), Some(REPLICA_ORIGIN_INDETERMINATE));
+            assert!(
+                rinfo.target_version_id.is_none(),
+                "an unrecorded public source id must never populate the version ledger"
+            );
+            assert_eq!(server.join().unwrap().len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn heal_redrive_recognizes_a_lost_reply_after_an_unrecorded_attempt() {
+        for op_type in [
+            ReplicationType::Heal,
+            ReplicationType::Metadata,
+            ReplicationType::ExistingObject,
+        ] {
+            let (mut roi, mut info) = drifted_roi_and_object();
+            roi.op_type = op_type;
+            let version = roi.version_id.unwrap();
+            let committed = Arc::new(std::sync::OnceLock::<String>::new());
+            let observed = committed.clone();
+            let (endpoint, server) = spawn_scripted_target_server(6, move |line| {
+                if line.starts_with("GET ") && line.contains("versions") {
+                    return if observed.get().is_some() {
+                        list_versions_response(&[DRIFTED_ASSIGNED_VERSION_ID])
+                    } else {
+                        list_versions_response(&[])
+                    };
+                }
+                assert!(line.starts_with("HEAD "), "unexpected target mutation: {line}");
+                if !line.contains(&version.to_string())
+                    && let Some(marker) = observed.get()
+                {
+                    return computed_etag_head_response(DRIFTED_ASSIGNED_VERSION_ID, 4)
+                        .replace(COMPUTED_REPLICA_ETAG, DRIFTED_ETAG)
+                        .replace(
+                            "Connection:",
+                            &format!("x-amz-meta-rustfs-replication-source-version: {marker}\r\nConnection:"),
+                        );
+                }
+                empty_response("404 Not Found")
+            });
+            let target = test_target_client(endpoint);
+            target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+            let suffix = target.replica_history_suffix(version);
+            info.replication_status_internal = Some(format!("{}=FAILED;", target.arn));
+            let mut metadata = HashMap::new();
+            stage_replica_replay_marker(&info, &target.arn, &suffix, &mut metadata);
+            info.user_defined = Arc::new(metadata);
+            let mut rinfo = replicate_all_target_info(&roi, &target);
+            let action = resolve_heal_action(&target, &roi, info.clone(), &mut rinfo).await;
+            assert!(matches!(action, Some((ReplicationAction::All, _))));
+            let (opts, _) = replication_put_object_options_for_target(&target, &info).unwrap();
+            let marker = opts.custom_header["x-amz-meta-rustfs-replication-source-version"]
+                .to_str()
+                .unwrap();
+            assert_ne!(Uuid::parse_str(marker).unwrap(), version);
+            committed.set(marker.to_owned()).unwrap();
+
+            let mut changes = HashMap::new();
+            stage_replica_replay_marker(&info, &target.arn, &suffix, &mut changes);
+            assert!(changes.is_empty(), "retry must reuse the original write id");
+            let mut retry = replicate_all_target_info(&roi, &target);
+            let action = resolve_heal_action(&target, &roi, info, &mut retry).await;
+            assert!(matches!(action, Some((ReplicationAction::None, _))), "{:?}", retry.error);
+            assert_eq!(retry.target_version_id.as_deref(), Some(DRIFTED_ASSIGNED_VERSION_ID));
+            assert_eq!(server.join().unwrap().len(), 6);
+        }
     }
 
     #[tokio::test]
