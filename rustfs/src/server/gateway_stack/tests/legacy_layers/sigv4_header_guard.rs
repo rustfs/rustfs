@@ -28,33 +28,26 @@ const UNSIGNED: &str = "There were headers present in the request which were not
 const UNSUPPORTED: &str = "Unsupported SigV4 authorization algorithm";
 const INVALID: &str = "Invalid SigV4 authorization header";
 
-/// The document the layer writes, byte for byte.
-fn layer_document(message: &str) -> String {
-    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code><Message>{message}</Message></Error>")
-}
-
-/// `body` without the two things the gateway's document adds to the layer's: a line feed after the
-/// declaration and the request's `<RequestId>`, which every gateway error document names.
-fn without_the_gateway_additions(body: &str) -> String {
-    let body = body.replacen("?>\n<Error>", "?><Error>", 1);
-    match (body.find("<RequestId>"), body.find("</RequestId>")) {
-        (Some(start), Some(end)) => format!("{}{}", &body[..start], &body[end + "</RequestId>".len()..]),
-        _ => body,
-    }
-}
-
 fn assert_refused_as_the_layer_refuses(answer: &Observed, message: &str, label: &str) {
     assert_eq!(answer.status, StatusCode::FORBIDDEN, "{label}: {}", answer.body);
-    assert_eq!(without_the_gateway_additions(&answer.body), layer_document(message), "{label}");
-    let request_id = answer
-        .headers
-        .get("x-amz-request-id")
-        .and_then(|id| id.to_str().ok())
-        .expect("a request id header");
-    assert!(
-        answer.body.contains(&format!("<RequestId>{request_id}</RequestId>")),
-        "{label}: {}",
-        answer.body
+    let id = |name: &str| {
+        let mut values = answer.headers.get_all(name).iter();
+        let value = values
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .expect("an ASCII identifier");
+        assert!(!value.is_empty() && values.next().is_none(), "{label}: expected one non-empty {name}");
+        value
+    };
+    let request_id = id("x-amz-request-id");
+    let host_id = id("x-amz-id-2");
+    assert_eq!(
+        answer.body,
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessDenied</Code><Message>{message}</Message>\
+             <RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>"
+        ),
+        "{label}"
     );
     assert_eq!(
         answer.headers.get(http::header::CONTENT_TYPE),
@@ -232,7 +225,7 @@ async fn the_envelope_headers_and_a_non_sigv4_scheme_are_not_the_guard_s() {
         .headers_mut()
         .insert("x-amz-decoded-content-length", HeaderValue::from_static("0"));
     let answer = observe(&stack, request).await;
-    assert_ne!(answer.body, layer_document(UNSIGNED), "{}", answer.body);
+    assert!(!answer.body.contains(&format!("<Message>{UNSIGNED}</Message>")), "{}", answer.body);
     // SigV2 signs every `x-amz-*` header itself, so the guard has nothing to read in it.
     let v2 = with_header(
         with_authorization(header_signed_put(HeaderMap::new()), &format!("AWS {ROOT_ACCESS_KEY}:c2lnbmF0dXJl")),
