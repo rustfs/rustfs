@@ -97,10 +97,15 @@ impl ServerCertVerifier for AcceptAnyServerCertVerifier {
 /// Assumes the process-wide rustls crypto provider has already been installed
 /// (done once at the top of [`test_ftps_core_operations`]).
 fn ftps_connect_secure() -> Result<RustlsFtpStream> {
-    let config = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertVerifier))
-        .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(
+        rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .context("missing FTPS test TLS provider")?,
+    )
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertVerifier))
+    .with_no_client_auth();
 
     let tls_connector = RustlsConnector::from(Arc::new(config));
 

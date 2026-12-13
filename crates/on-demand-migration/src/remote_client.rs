@@ -440,12 +440,6 @@ where
     }
 }
 
-fn ensure_rustls_crypto_provider() {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    }
-}
-
 #[derive(Clone, Debug)]
 struct OutboundSmithyDnsResolver(OutboundDnsResolver);
 
@@ -482,10 +476,11 @@ impl Service<HyperDnsName> for OutboundHyperDnsResolver {
     }
 }
 
-fn build_insecure_aws_s3_http_client_with_resolver(dns_resolver: OutboundDnsResolver) -> SharedHttpClient {
-    ensure_rustls_crypto_provider();
-
-    let tls_config = rustls::ClientConfig::builder()
+fn build_insecure_aws_s3_http_client_with_resolver(
+    dns_resolver: OutboundDnsResolver,
+) -> Result<SharedHttpClient, RemoteS3ClientError> {
+    let tls_config = rustfs_tls_runtime::client_config_builder()
+        .map_err(|error| RemoteS3ClientError::InvalidEndpoint(format!("cannot configure TLS client: {error}")))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertVerifier))
         .with_no_client_auth();
@@ -503,7 +498,7 @@ fn build_insecure_aws_s3_http_client_with_resolver(dns_resolver: OutboundDnsReso
     let client = client_builder.build(https);
     let connector = SharedHttpConnector::new(TargetHyperHttpConnector { client });
 
-    http_client_fn(move |_settings, _components| connector.clone())
+    Ok(http_client_fn(move |_settings, _components| connector.clone()))
 }
 
 fn build_aws_s3_http_client_with_trust_store_and_resolver(
@@ -530,7 +525,7 @@ fn standalone_build_aws_s3_http_client(
     }
 
     if spec.skip_tls_verify {
-        return Ok(build_insecure_aws_s3_http_client_with_resolver(dns_resolver));
+        return build_insecure_aws_s3_http_client_with_resolver(dns_resolver);
     }
 
     if let Some(ca_cert_pem) = spec.custom_ca_pem() {

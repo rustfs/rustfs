@@ -1285,7 +1285,7 @@ mod tests {
     #[tokio::test]
     async fn tls_failure_has_stable_health_reason() {
         use rustls::{
-            ServerConfig, ServerConnection, StreamOwned,
+            ServerConnection, StreamOwned,
             pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
         };
         use std::io::Read;
@@ -1298,7 +1298,8 @@ mod tests {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("cert should generate");
         let server_config = Arc::new(
-            ServerConfig::builder()
+            rustfs_tls_runtime::server_config_builder()
+                .expect("test TLS server provider")
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![cert.der().clone()],
@@ -1453,7 +1454,7 @@ mod tests {
     #[tokio::test]
     async fn test_webhook_client_reaches_https_origin_with_custom_ca() {
         use rustls::{
-            ServerConfig, ServerConnection, StreamOwned,
+            ServerConnection, StreamOwned,
             pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
         };
         use std::io::{Read, Write};
@@ -1474,7 +1475,8 @@ mod tests {
         let cert_chain = vec![cert.der().clone()];
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
         let server_config = Arc::new(
-            ServerConfig::builder()
+            rustfs_tls_runtime::server_config_builder()
+                .expect("test TLS server provider")
                 .with_no_client_auth()
                 .with_single_cert(cert_chain, key_der)
                 .expect("server cert should be valid"),

@@ -440,9 +440,12 @@ fn validate_credential_at(
             midpoint.try_into().map_err(|_| CredentialValidationError::Validity)?,
         ))
     };
-    let verifier = WebPkiClientVerifier::builder(Arc::new(roots.clone()))
-        .build()
-        .map_err(|_| CredentialValidationError::Chain)?;
+    let verifier = WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots.clone()),
+        rustfs_tls_runtime::crypto_provider().map_err(|_| CredentialValidationError::Chain)?,
+    )
+    .build()
+    .map_err(|_| CredentialValidationError::Chain)?;
     verifier
         .verify_client_cert(&leaves[0], &chain[1..], verify_unix)
         .map_err(|_| CredentialValidationError::Chain)?;

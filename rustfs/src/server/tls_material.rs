@@ -167,9 +167,12 @@ fn snapshot_client_verifier(
             .add(cert.map_err(|e| TlsMaterialError::Parse(e.to_string()))?)
             .map_err(|e| TlsMaterialError::Parse(e.to_string()))?;
     }
-    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-        .build()
-        .map_err(|e| TlsMaterialError::Parse(e.to_string()))?;
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        rustfs_tls_runtime::crypto_provider().map_err(|e| TlsMaterialError::Io(e.to_string()))?,
+    )
+    .build()
+    .map_err(|e| TlsMaterialError::Parse(e.to_string()))?;
     #[cfg(test)]
     TLS_PREPARE_COUNTS.with(|counts| {
         let (roots, keys) = counts.get();
@@ -204,7 +207,7 @@ impl PreparedServerTls {
         let Some(server) = server else {
             return Ok(None);
         };
-        let provider = rustls::ServerConfig::builder().crypto_provider().clone();
+        let provider = rustfs_tls_runtime::crypto_provider().map_err(|e| TlsMaterialError::Io(e.to_string()))?;
         let (resolver, validity): (Arc<dyn rustls::server::ResolvesServerCert>, _) = match server {
             RuntimeServerTlsMaterial::SingleCert { certs, key } => {
                 let validity = certificate_validities(std::iter::once(certs.as_slice()))?;
@@ -1732,7 +1735,8 @@ mod tests {
             }
             for (name, selector) in [("default.local", "default"), ("sni.example", "sni.example")] {
                 let expected = cert_key_pairs[selector].0[0].clone();
-                let client_tls = rustls::ClientConfig::builder()
+                let client_tls = rustfs_tls_runtime::client_config_builder()
+                    .expect("test TLS client provider")
                     .with_root_certificates(roots.clone())
                     .with_client_auth_cert(
                         vec![client_cert.der().clone()],

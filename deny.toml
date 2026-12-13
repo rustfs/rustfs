@@ -25,7 +25,7 @@ ignore = [
     # migrates its internal time model to jiff. The advisory reports no safe
     # upgrade for any chrono release. Tracked in `.config/advisory-exceptions.toml`.
     # owner: rustfs-maintainers  review: 2026-11
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; temporary exception during jiff migration" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; the workspace pin must match the exact version approved in .config/advisory-exceptions.toml during the jiff migration" },
     # `chrono-tz` is retained by a narrow compatibility path during the same
     # migration and has no safe upstream upgrade. Tracked in `.config/advisory-exceptions.toml`.
     # owner: rustfs-maintainers  review: 2026-11

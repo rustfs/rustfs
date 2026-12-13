@@ -204,7 +204,8 @@ async fn spawn_test_tls_server_with_response(response: &'static [u8]) -> (String
     let ca_pem = certified.cert.pem();
     let private_key =
         rustls_pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der()).expect("convert TLS server private key");
-    let config = rustls::ServerConfig::builder()
+    let config = rustfs_tls_runtime::server_config_builder()
+        .expect("test TLS server provider")
         .with_no_client_auth()
         .with_single_cert(vec![certified.cert.der().clone()], private_key)
         .expect("build TLS server config");
@@ -247,7 +248,8 @@ async fn tls_test_server_delivers_response_and_closes_cleanly() {
     roots
         .add(rustls_pki_types::CertificateDer::from_pem_slice(ca_pem.as_bytes()).expect("parse test CA"))
         .expect("trust test CA");
-    let config = rustls::ClientConfig::builder()
+    let config = rustfs_tls_runtime::client_config_builder()
+        .expect("test TLS client provider")
         .with_root_certificates(roots)
         .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));

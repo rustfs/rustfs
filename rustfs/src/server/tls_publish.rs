@@ -1297,7 +1297,8 @@ mod tests {
                 let mut roots = rustls::RootCertStore::empty();
                 roots.add(original.cert.der().clone()).expect("bootstrap anchor");
                 roots.add(renewed.cert.der().clone()).expect("renewal anchor");
-                let config = rustls::ClientConfig::builder()
+                let config = rustfs_tls_runtime::client_config_builder()
+                    .expect("test TLS client provider")
                     .with_root_certificates(roots)
                     .with_no_client_auth();
                 let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));

@@ -2491,7 +2491,7 @@ mod tests {
     #[tokio::test]
     async fn object_lambda_client_preserves_hostname_for_tls_sni() {
         use rustls::{
-            ServerConfig, ServerConnection, StreamOwned,
+            ServerConnection, StreamOwned,
             pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
         };
         use std::io::{Read, Write};
@@ -2507,7 +2507,8 @@ mod tests {
         let ca_path = temp_dir.path().join("object-lambda-ca.pem");
         std::fs::write(&ca_path, cert.pem()).expect("write object lambda CA");
         let server_config = Arc::new(
-            ServerConfig::builder()
+            rustfs_tls_runtime::server_config_builder()
+                .expect("test TLS server provider")
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![cert.der().clone()],
