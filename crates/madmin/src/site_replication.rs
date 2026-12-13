@@ -1453,7 +1453,7 @@ pub struct SiteNetPerfResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{PeerInfo, PeerSite, SRCredInfo, SRInfo, SRPolicyMapping, SRResyncOpStatus};
+    use super::{PeerInfo, PeerSite, SRCredInfo, SRIAMItem, SRInfo, SRPolicyMapping, SRResyncOpStatus};
     use serde_json::{Value, json};
 
     const TEST_CA_CERT: &str = "-----BEGIN CERTIFICATE-----\ntest-ca\n-----END CERTIFICATE-----";
@@ -1581,6 +1581,39 @@ mod tests {
         .expect("SRCredInfo with iamUserType -1 must deserialize");
         assert_eq!(cred.iam_user_type, -1);
         assert_eq!(cred.access_key, "replicated-user");
+    }
+
+    /// MinIO replays an existing user to a peer joining the group with the status its credential
+    /// store holds, `on` or `off`, where a fresh `add-user` carries `enabled` or `disabled`.
+    #[test]
+    fn sr_iam_user_accepts_minio_stored_account_status() {
+        for (stored, expected) in [("on", crate::AccountStatus::Enabled), ("off", crate::AccountStatus::Disabled)] {
+            let item: SRIAMItem = serde_json::from_value(json!({
+                "type": "iam-user",
+                "name": "",
+                "policy": null,
+                "policyMapping": null,
+                "groupInfo": null,
+                "credentialChange": null,
+                "serviceAccountChange": null,
+                "stsCredential": null,
+                "iamUser": {
+                    "accessKey": "existing-user",
+                    "isDeleteReq": false,
+                    "userReq": { "secretKey": "existing-user-secret", "status": stored }
+                },
+                "externalUser": null,
+                "updatedAt": "2026-12-13T19:26:55.123456Z"
+            }))
+            .unwrap_or_else(|err| panic!("an existing user replayed as `{stored}` must deserialize: {err}"));
+            let user_req = item.iam_user.and_then(|user| user.user_req).expect("the user request");
+            assert_eq!(user_req.status, expected, "{stored}");
+            assert_eq!(
+                serde_json::to_value(&user_req.status).expect("status serializes"),
+                json!(expected.as_ref()),
+                "{stored}"
+            );
+        }
     }
 
     #[test]
