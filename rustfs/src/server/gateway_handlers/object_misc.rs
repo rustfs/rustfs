@@ -139,9 +139,16 @@ impl Served for dto::SelectObjectContent {
 
     async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
         let input = crate::app::select_request::select_input_from_gateway(request.into_input());
-        let answered = DefaultObjectUsecase::with_context(context)
+        let mut answered = DefaultObjectUsecase::with_context(context)
             .execute_select_object_content(envelope, input)
             .await?;
+        // RUSTFS_COMPAT_TODO(select-event-type): Label typed streams. Remove after upgrading to rustfs/gateway#1761.
+        if answered.output.payload.is_some() {
+            answered.headers.insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static(rustfs_gateway::EVENT_STREAM_CONTENT_TYPE),
+            );
+        }
         Ok(resp::<Self>(answered))
     }
 }
