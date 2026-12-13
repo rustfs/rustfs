@@ -104,9 +104,14 @@ impl Served for dto::HeadBucket {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
-            let output = DefaultBucketUsecase::with_context(context)
-                .execute_head_bucket(request.into_input())
-                .await?;
+            let input = request.into_input();
+            if let Some(target) =
+                crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), input.bucket.as_str())
+                    .await
+            {
+                return super::s3_express::execute_head_bucket(context.as_deref(), &target).await;
+            }
+            let output = DefaultBucketUsecase::with_context(context).execute_head_bucket(input).await?;
             Ok(Resp::new(output))
         })
     }
@@ -118,6 +123,9 @@ impl Served for dto::CreateBucket {
     fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
         Box::pin(async move {
             let input = request.input();
+            if super::s3_express::is_directory_create_request(input) {
+                return super::s3_express::authorize_create_directory_bucket(envelope, input).await;
+            }
             let location_constraint = requested_location_constraint(input).map(str::to_owned);
             let object_lock_enabled = input.object_lock_enabled_for_bucket.is_some_and(|enabled| enabled);
             authorize_create_bucket(envelope, input.bucket.as_str(), location_constraint, object_lock_enabled).await
@@ -130,7 +138,17 @@ impl Served for dto::CreateBucket {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            let express_ep = request.context().express_endpoint().cloned();
             let input = request.into_input();
+            if super::s3_express::is_directory_create_request(&input) {
+                return super::s3_express::execute_create_directory_bucket(context.as_deref(), express_ep.as_ref(), input).await;
+            }
+            if crate::app::express_usecase::ExpressUsecase::is_directory_bucket(context.as_deref(), input.bucket.as_str()).await {
+                return Err(s3_error!(
+                    BucketAlreadyExists,
+                    "Bucket name is already owned by an active S3 Express directory bucket"
+                ));
+            }
             let served_in_default_region = context.as_ref().is_some_and(|context| {
                 context
                     .region()
@@ -212,8 +230,15 @@ impl Served for dto::DeleteBucket {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             reject_unsupported_delete_bucket_query(request.context().raw_query())?;
+            let input = request.into_input();
+            if let Some(target) =
+                crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), input.bucket.as_str())
+                    .await
+            {
+                return super::s3_express::execute_delete_bucket(context.as_deref(), &target).await;
+            }
             let output = DefaultBucketUsecase::with_context(context)
-                .execute_delete_bucket(envelope, request.into_input())
+                .execute_delete_bucket(envelope, input)
                 .await?;
             Ok(Resp::new(output))
         })

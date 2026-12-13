@@ -891,7 +891,7 @@ impl BucketMetadata {
                 )
                 .map_err(Error::other)?;
             }
-            BucketKind::General | BucketKind::Table => {
+            BucketKind::General | BucketKind::Table | BucketKind::Directory => {
                 if canonical_vector_id
                     || record.binding.is_some()
                     || (record.kind == BucketKind::Table) != self.table_bucket_enabled()

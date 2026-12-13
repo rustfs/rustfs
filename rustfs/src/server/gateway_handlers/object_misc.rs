@@ -62,6 +62,14 @@ impl Served for dto::DeleteObject {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            if let Some(target) = crate::app::express_usecase::ExpressUsecase::resolve_directory_target(
+                context.as_deref(),
+                request.input().bucket.as_str(),
+            )
+            .await
+            {
+                return super::s3_express::execute_delete_object(context.as_deref(), &target, request.into_input()).await;
+            }
             if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
                 return bucket_engine::delete_object(&bound, request.into_input()).await;
             }
@@ -188,6 +196,14 @@ impl Served for dto::DeleteObjects {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            if let Some(target) = crate::app::express_usecase::ExpressUsecase::resolve_directory_target(
+                context.as_deref(),
+                request.input().bucket.as_str(),
+            )
+            .await
+            {
+                return super::s3_express::execute_delete_objects(context.as_deref(), &target, request).await;
+            }
             let input = delete_batch_input(&request)?;
             let output = DefaultObjectUsecase::with_context(context)
                 .execute_delete_objects(envelope, input)

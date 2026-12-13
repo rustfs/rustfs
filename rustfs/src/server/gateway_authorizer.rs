@@ -152,6 +152,20 @@ impl EarlyAuthorizer {
             Ok(prepared) => prepared,
             Err(decision) => return decision,
         };
+        // S3 Express directory bucket / access-point requests and requests carrying an
+        // `x-amz-s3session-token` are evaluated by the Express session & op-matrix gate in
+        // `GatewayBackend::serve` without looking up ephemeral session keys in IAM or running
+        // general-purpose ECStore bucket generation checks.
+        let app_ctx = self.server_ctx.app_context();
+        let has_express_token =
+            crate::auth::get_s3_express_session_token(prepared.envelope.uri(), prepared.envelope.headers()).is_some();
+        if has_express_token
+            || crate::app::express_usecase::ExpressUsecase::resolve_directory_target(app_ctx.as_deref(), bucket)
+                .await
+                .is_some()
+        {
+            return Decision::Allow;
+        }
         if let Err(decision) = install_caller(&mut prepared, &self.server_ctx).await {
             return decision;
         }
@@ -915,6 +929,17 @@ fn authorization_row(operation: &str) -> Option<Row> {
         | dto::PutObjectRetention::NAME
         | dto::CopyObject::NAME
         | dto::UploadPartCopy::NAME
+        | dto::CreateSession::NAME
+        | dto::ListDirectoryBuckets::NAME
+        | dto::RenameObject::NAME
+        | dto::PutBucketInventoryConfiguration::NAME
+        | dto::GetBucketInventoryConfiguration::NAME
+        | dto::ListBucketInventoryConfigurations::NAME
+        | dto::DeleteBucketInventoryConfiguration::NAME
+        | dto::PutBucketMetricsConfiguration::NAME
+        | dto::GetBucketMetricsConfiguration::NAME
+        | dto::ListBucketMetricsConfigurations::NAME
+        | dto::DeleteBucketMetricsConfiguration::NAME
         // The action is the one the bound engine declares for the named operation.
         | BucketEngineOperation::NAME => Row::Remainder,
         dto::PutObject::NAME => Row::Partial(Eval::PutObject),
@@ -1170,6 +1195,17 @@ mod tests {
             dto::PutObjectRetention::NAME,
             dto::CopyObject::NAME,
             dto::UploadPartCopy::NAME,
+            dto::CreateSession::NAME,
+            dto::ListDirectoryBuckets::NAME,
+            dto::RenameObject::NAME,
+            dto::PutBucketInventoryConfiguration::NAME,
+            dto::GetBucketInventoryConfiguration::NAME,
+            dto::ListBucketInventoryConfigurations::NAME,
+            dto::DeleteBucketInventoryConfiguration::NAME,
+            dto::PutBucketMetricsConfiguration::NAME,
+            dto::GetBucketMetricsConfiguration::NAME,
+            dto::ListBucketMetricsConfigurations::NAME,
+            dto::DeleteBucketMetricsConfiguration::NAME,
             BucketEngineOperation::NAME,
             dto::PutObject::NAME,
             dto::DeleteObject::NAME,

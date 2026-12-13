@@ -61,8 +61,15 @@ impl Served for dto::CompleteMultipartUpload {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            let input = request.into_input();
+            if let Some(target) =
+                crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), input.bucket.as_str())
+                    .await
+            {
+                return super::s3_express::execute_complete_multipart_upload(context.as_deref(), &target, input).await;
+            }
             let output = DefaultMultipartUsecase::with_context(context)
-                .execute_complete_multipart_upload(envelope, request.into_input())
+                .execute_complete_multipart_upload(envelope, input)
                 .await?;
             Ok(Resp::new(output))
         })
@@ -80,6 +87,29 @@ impl Served for dto::CopyObject {
                 .ok_or_else(|| s3_error!(InternalError, "server context is not initialized"))?;
             let input = request.input();
             let source = copy_source(request)?;
+            let app_ctx = server.app_context();
+            if let Some(CopySourceValue::Bucket { bucket: src_b, key: src_k, .. }) = &source
+                && let Some(src_target) =
+                    crate::app::express_usecase::ExpressUsecase::resolve_directory_target(app_ctx.as_deref(), src_b).await
+            {
+                super::s3_express::authorize_directory_operation(
+                    app_ctx.as_deref(),
+                    envelope,
+                    &src_target,
+                    "GetObject",
+                    Some(src_k),
+                    None,
+                )
+                .await?;
+                return crate::storage_api::server::http::access::authorize_object_request(
+                    envelope,
+                    input.bucket.as_str(),
+                    input.key.as_str(),
+                    None,
+                    rustfs_policy::policy::action::Action::S3Action(rustfs_policy::policy::action::S3Action::PutObjectAction),
+                )
+                .await;
+            }
             let source = match &source {
                 Some(CopySourceValue::Bucket { bucket, key, version_id }) => Some(CopySourceObject {
                     bucket,
@@ -115,6 +145,41 @@ impl Served for dto::CopyObject {
         Box::pin(async move {
             let source = copy_source(&request)?;
             refuse_engine_copy_source(source.as_ref(), Self::NAME)?;
+            if let Some(CopySourceValue::Bucket {
+                bucket: src_b,
+                key: src_k,
+                ..
+            }) = &source
+            {
+                if let Some(dest_target) = crate::app::express_usecase::ExpressUsecase::resolve_directory_target(
+                    context.as_deref(),
+                    request.input().bucket.as_str(),
+                )
+                .await
+                {
+                    return super::s3_express::execute_copy_object(
+                        context.as_deref(),
+                        envelope,
+                        &dest_target,
+                        src_b,
+                        src_k,
+                        request.into_input(),
+                    )
+                    .await;
+                }
+                if let Some(src_target) =
+                    crate::app::express_usecase::ExpressUsecase::resolve_directory_target(context.as_deref(), src_b).await
+                {
+                    return super::s3_express::execute_copy_from_directory_to_general(
+                        context.as_deref(),
+                        envelope,
+                        &src_target,
+                        src_k,
+                        request.into_input(),
+                    )
+                    .await;
+                }
+            }
             let retain_until_offset = request.context().object_lock_retain_until_offset_seconds();
             let input = copy_input(request.into_input(), source, request_version_id(&envelope), retain_until_offset)?;
             let output = DefaultObjectUsecase::with_context(context)
@@ -134,7 +199,31 @@ impl Served for dto::UploadPartCopy {
                 .server_context()
                 .cloned()
                 .ok_or_else(|| s3_error!(InternalError, "server context is not initialized"))?;
+            let input = request.input();
             let source = copy_source(request)?;
+            let app_ctx = server.app_context();
+            if let Some(CopySourceValue::Bucket { bucket: src_b, key: src_k, .. }) = &source
+                && let Some(src_target) =
+                    crate::app::express_usecase::ExpressUsecase::resolve_directory_target(app_ctx.as_deref(), src_b).await
+            {
+                super::s3_express::authorize_directory_operation(
+                    app_ctx.as_deref(),
+                    envelope,
+                    &src_target,
+                    "GetObject",
+                    Some(src_k),
+                    None,
+                )
+                .await?;
+                return crate::storage_api::server::http::access::authorize_object_request(
+                    envelope,
+                    input.bucket.as_str(),
+                    input.key.as_str(),
+                    None,
+                    rustfs_policy::policy::action::Action::S3Action(rustfs_policy::policy::action::S3Action::PutObjectAction),
+                )
+                .await;
+            }
             let source = match &source {
                 Some(CopySourceValue::Bucket { bucket, key, version_id }) => Some(CopySourceObject {
                     bucket,
@@ -143,7 +232,6 @@ impl Served for dto::UploadPartCopy {
                 }),
                 _ => None,
             };
-            let input = request.input();
             authorize_upload_part_copy(envelope, &server, input.bucket.as_str(), input.key.as_str(), source).await?;
             check_copy_source_owner(envelope.headers())
         })
@@ -157,6 +245,27 @@ impl Served for dto::UploadPartCopy {
         Box::pin(async move {
             let source = copy_source(&request)?.ok_or_else(|| s3_error!(NotImplemented))?;
             refuse_engine_copy_source(Some(&source), Self::NAME)?;
+            if let CopySourceValue::Bucket {
+                bucket: ref src_b,
+                key: ref src_k,
+                ..
+            } = source
+                && let Some(dest_target) = crate::app::express_usecase::ExpressUsecase::resolve_directory_target(
+                    context.as_deref(),
+                    request.input().bucket.as_str(),
+                )
+                .await
+            {
+                return super::s3_express::execute_upload_part_copy(
+                    context.as_deref(),
+                    envelope,
+                    &dest_target,
+                    src_b,
+                    src_k,
+                    request.into_input(),
+                )
+                .await;
+            }
             let input = request.into_input();
             let input = UploadPartCopyWriteInput {
                 target: UploadPartTarget::Gateway {

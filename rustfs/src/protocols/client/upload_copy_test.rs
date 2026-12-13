@@ -665,6 +665,7 @@ fn protocol_upload_copy_output_matches_original_composed_codec() {
                     checksum_xxhash64: None,
                     checksum_xxhash3: None,
                     checksum_xxhash128: None,
+                    version_id: None,
                 };
                 assert_eq!(format!("{output:?}"), format!("{expected:?}"), "{raw:?}");
                 assert_eq!(output.ssekms_key_id, expected.ssekms_key_id);

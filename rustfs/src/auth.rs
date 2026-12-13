@@ -450,6 +450,24 @@ pub fn get_session_token<'a>(uri: &'a Uri, hds: &'a HeaderMap) -> Option<&'a str
     token
 }
 
+/// Extract an AWS S3 Express One Zone session token from `x-amz-s3session-token` header
+/// or `X-Amz-S3session-Token` presigned query parameter (strictly isolated from STS `x-amz-security-token`).
+pub fn get_s3_express_session_token(uri: &Uri, hds: &HeaderMap) -> Option<String> {
+    const AMZ_S3SESSION_TOKEN: http::HeaderName = http::HeaderName::from_static("x-amz-s3session-token");
+    if let Some(val) = hds
+        .get(&AMZ_S3SESSION_TOKEN)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(val.to_owned());
+    }
+    uri.query().filter(|q| !q.is_empty()).and_then(|q| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .find(|(k, v)| k.eq_ignore_ascii_case("x-amz-s3session-token") && !v.is_empty())
+            .map(|(_, v)| v.into_owned())
+    })
+}
+
 pub(crate) fn extract_string_list_claim(claims: &HashMap<String, Value>, claim_name: &str) -> Vec<String> {
     match get_claim_case_insensitive(claims, claim_name) {
         ClaimLookup::Found(Value::Array(values)) => values.iter().filter_map(|v| v.as_str().map(ToOwned::to_owned)).collect(),

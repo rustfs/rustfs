@@ -1,0 +1,2844 @@
+// Copyright 2026 RustFS Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! S3 Express One Zone (Directory Buckets) gateway handlers and authorization bridge.
+//!
+//! Responsible for:
+//! - Registering the 11 S3 Express operations not served by general-purpose S3 handlers
+//!   (`CreateSession`, `ListDirectoryBuckets`, `RenameObject`, 4 Inventory, 4 Metrics).
+//! - Session-token admission (`x-amz-s3session-token`), `SessionMode` (ReadOnly 6-op) enforcement,
+//!   Access Point scope enforcement, and `s3express:*` IAM authorization.
+//! - Directory-bucket execution helpers invoked by the 27 shared gateway handlers without altering
+//!   general-purpose bucket semantics.
+
+use super::{OpRow, Served, row};
+use crate::app::dto_values;
+use crate::app::express_usecase::{DirectoryTarget, ExpressUsecase, express_err_to_s3_error, now_unix_secs};
+use crate::app::RequestEnvelope;
+use crate::runtime_sources::{AppContext, ServerContextSlot, current_iam_handle, current_object_store_handle_for_context};
+use crate::storage_api::server::http::access::ReqInfo;
+use bytes::Bytes;
+use futures::future::BoxFuture;
+use http::{HeaderMap, HeaderName, HeaderValue};
+use http_body_util::BodyExt;
+use rustfs_gateway::{ExpressEndpointKind, Req, Resp, dto};
+use rustfs_gateway_stream::ByteStream;
+use rustfs_gateway_types::{BucketName, ETag, ObjectKey, OpaqueString, RecordedUpload, Timestamp, UploadIdClaim, resolve_upload};
+use rustfs_policy::policy::Args;
+use rustfs_policy::policy::action::{Action, S3ExpressAction};
+use rustfs_s3_ops::S3Operation;
+use rustfs_s3_types::{S3Result, s3_error};
+use rustfs_s3express::ExpressError;
+use rustfs_s3express::checksum::{ExpressChecksumAlgorithm, ExpressChecksumType, ObjectChecksumState};
+use rustfs_s3express::encryption::{DirectoryBucketEncryptionConfig, DirectorySseAlgorithm};
+use rustfs_s3express::naming::{STORAGE_CLASS_EXPRESS_ONEZONE, validate_directory_bucket_name};
+use rustfs_s3express::ops_matrix::{CALLER_IAM_ONLY_OPS, DirectoryOpDisposition, enforce_directory_op_allowed};
+use rustfs_s3express::session::{SealedSessionPayload, SessionEncryptionSpec, SessionMode};
+use rustfs_s3express::state::{
+    CommandResult, DirectoryLifecycleConfig, DirectoryLifecycleRule, DirectoryObjectEntry, InventoryConfiguration,
+    MetricsConfiguration, ObjectConditions,
+};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+fn unix_ts(secs: i64) -> Timestamp {
+    let dt = time::OffsetDateTime::from_unix_timestamp(secs).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    dto_values::timestamp(dt)
+}
+
+fn norm_etag(s: &str) -> &str {
+    s.trim().trim_matches('"')
+}
+
+fn parse_checksum_type(raw: &str) -> S3Result<ExpressChecksumType> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "FULL_OBJECT" => Ok(ExpressChecksumType::FullObject),
+        "COMPOSITE" => Ok(ExpressChecksumType::Composite),
+        other => Err(s3_error!(InvalidArgument, "Unsupported checksum type '{other}'")),
+    }
+}
+
+fn checksum_type_str(ct: ExpressChecksumType) -> &'static str {
+    match ct {
+        ExpressChecksumType::FullObject => "FULL_OBJECT",
+        ExpressChecksumType::Composite => "COMPOSITE",
+    }
+}
+
+/// Maximum buffered body bytes for a single Express PutObject / UploadPart (5 GiB AWS limit; capped safely in memory).
+const MAX_SINGLE_PUT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// The 11 S3 Express One Zone operations not present in general-purpose handler families.
+pub(super) const ROWS: &[OpRow] = &[
+    row::<dto::CreateSession>(),
+    row::<dto::ListDirectoryBuckets>(),
+    row::<dto::RenameObject>(),
+    row::<dto::PutBucketInventoryConfiguration>(),
+    row::<dto::GetBucketInventoryConfiguration>(),
+    row::<dto::ListBucketInventoryConfigurations>(),
+    row::<dto::DeleteBucketInventoryConfiguration>(),
+    row::<dto::PutBucketMetricsConfiguration>(),
+    row::<dto::GetBucketMetricsConfiguration>(),
+    row::<dto::ListBucketMetricsConfigurations>(),
+    row::<dto::DeleteBucketMetricsConfiguration>(),
+];
+
+// ============================================================================
+// Session Admission & Directory Bucket Authorization
+// ============================================================================
+
+/// Attempt to admit a request carrying an `x-amz-s3session-token` (header or presigned query).
+/// Returns `Ok(Some((ReqInfo, Arc<SealedSessionPayload>)))` when an Express session token is present
+/// and valid, `Ok(None)` when no Express session token is present, or `Err(S3Error)` on any failure
+/// (never falling back to IAM user lookup!).
+pub(super) async fn try_admit_express_session(
+    server_ctx: &Arc<ServerContextSlot>,
+    envelope: &RequestEnvelope,
+    access_key: Option<&str>,
+    target_bucket: Option<&str>,
+    operation: &str,
+    key: Option<&str>,
+) -> S3Result<Option<(ReqInfo, Arc<SealedSessionPayload>)>> {
+    let Some(token) = crate::auth::get_s3_express_session_token(envelope.uri(), envelope.headers()) else {
+        return Ok(None);
+    };
+    let app_ctx = server_ctx.app_context();
+    let ctx_ref = app_ctx.as_deref();
+    let bucket_or_ap = target_bucket
+        .ok_or_else(|| s3_error!(AccessDenied, "S3 Express session tokens require a target directory bucket"))?;
+
+    // Reject STS + S3 Express token conflict on the same request
+    if crate::auth::get_session_token(envelope.uri(), envelope.headers()).is_some() {
+        return Err(s3_error!(
+            InvalidRequest,
+            "Cannot supply both x-amz-security-token and x-amz-s3session-token"
+        ));
+    }
+
+    // Operations explicitly requiring caller IAM credentials (not Express session tokens)
+    if CALLER_IAM_ONLY_OPS.contains(&operation) && operation == "CreateSession" {
+        return Err(s3_error!(
+            AccessDenied,
+            "CreateSession cannot be authenticated with an S3 Express session token"
+        ));
+    }
+
+    let payload = ExpressUsecase::verify_session_token(ctx_ref, &token, access_key, bucket_or_ap)
+        .await
+        .map_err(express_err_to_s3_error)?;
+
+    // Enforce ReadOnly 6-operation restriction
+    payload
+        .mode
+        .check_operation(operation)
+        .map_err(express_err_to_s3_error)?;
+
+    // Enforce Access Point binding, scope version, and prefix/permission scope
+    if let Some(ref ap_alias) = payload.access_point_alias {
+        enforce_directory_op_allowed(operation, true).map_err(express_err_to_s3_error)?;
+        let ap = ExpressUsecase::resolve_access_point_by_alias(ctx_ref, ap_alias)
+            .await
+            .ok_or_else(|| s3_error!(AccessDenied, "Directory access point no longer exists"))?;
+        if ap.scope_version != payload.scope_version {
+            return Err(s3_error!(
+                AccessDenied,
+                "S3 Express session was invalidated by an access point scope or policy update"
+            ));
+        }
+        if let Some(ref scope) = ap.scope {
+            scope
+                .check_access(operation, key)
+                .map_err(express_err_to_s3_error)?;
+        }
+    }
+
+    // Build synthetic ReqInfo reflecting parent principal (without IAM lookup of temp access key!)
+    let mut cred = rustfs_credentials::Credentials::default();
+    cred.access_key = payload.parent_principal.clone();
+    cred.parent_user = payload.parent_principal.clone();
+    let region = app_ctx
+        .as_deref()
+        .and_then(|c| c.region_ref().get())
+        .or_else(crate::runtime_sources::current_region);
+    let info = ReqInfo {
+        cred: Some(cred),
+        is_owner: payload.parent_is_root,
+        region,
+        request_context: envelope.request_context().cloned(),
+        bucket: Some(payload.bucket_name.clone()),
+        object: key.map(str::to_owned),
+        ..Default::default()
+    };
+    Ok(Some((info, payload)))
+}
+
+/// Query subresources belonging to unsupported/unclassified S3 operations that might otherwise
+/// fall through legacy routing into generic PutObject/GetObject/DeleteObject handlers on a directory bucket.
+const UNSUPPORTED_DIRECTORY_SUBRESOURCES: &[&str] = &[
+    "annotations",
+    "part",
+    "abac",
+    "metadataConfiguration",
+    "metadataTable",
+    "metadataAnnotationTable",
+    "metadataInventoryTable",
+    "metadataJournalTable",
+    "defaultStorageClass",
+    "select",
+    "restore",
+    "torrent",
+    "acl",
+    "tagging",
+    "legal-hold",
+    "retention",
+    "accelerate",
+    "analytics",
+    "cors",
+    "intelligent-tiering",
+    "logging",
+    "notification",
+    "object-lock",
+    "ownershipControls",
+    "policyStatus",
+    "publicAccessBlock",
+    "replication",
+    "requestPayment",
+    "versioning",
+    "versions",
+    "website",
+];
+
+fn reject_unsupported_directory_subresources(uri: &http::Uri) -> S3Result<()> {
+    if let Some(query) = uri.query() {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+            if UNSUPPORTED_DIRECTORY_SUBRESOURCES.contains(&key) {
+                return Err(s3_error!(
+                    NotImplemented,
+                    "Subresource '{}' is not supported on S3 Express One Zone directory buckets",
+                    key
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extract requested AWS region from an Express Host header (`s3express-control.<region>.*`)
+/// or from the SigV4 `Authorization` credential scope (`Credential=ak/date/<region>/...`).
+fn extract_requested_express_region(envelope: &RequestEnvelope) -> Option<String> {
+    if let Some(host_val) = envelope.headers().get(http::header::HOST).and_then(|v| v.to_str().ok()) {
+        let host = host_val.split(':').next().unwrap_or(host_val).trim();
+        let labels: Vec<&str> = host.split('.').collect();
+        for (i, label) in labels.iter().enumerate() {
+            if label.eq_ignore_ascii_case("s3express-control")
+                && let Some(reg) = labels.get(i + 1)
+                && !reg.is_empty()
+            {
+                return Some((*reg).to_ascii_lowercase());
+            }
+        }
+    }
+    if let Some(auth) = envelope.headers().get(http::header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        && let Some(idx) = auth.find("Credential=")
+    {
+        let rest = &auth[idx + "Credential=".len()..];
+        let cred = rest.split(',').next().unwrap_or(rest).trim();
+        let mut segs = cred.split('/');
+        let _ak = segs.next();
+        let _date = segs.next();
+        if let Some(reg) = segs.next()
+            && !reg.is_empty()
+        {
+            return Some(reg.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Gate and authorize any operation targeting an active directory bucket or directory AP alias.
+pub(super) async fn authorize_directory_operation(
+    app_context: Option<&AppContext>,
+    envelope: &mut RequestEnvelope,
+    target: &DirectoryTarget,
+    operation: &str,
+    key: Option<&str>,
+    express_endpoint: Option<&ExpressEndpointKind>,
+) -> S3Result<()> {
+    // 0. Reject unsupported subresource query parameters that legacy routing may not classify separately
+    reject_unsupported_directory_subresources(envelope.uri())?;
+
+    // 1. Enforce authoritative 128-op classification matrix (66 unsupported + 11 unclassified + AP 17-op gate)
+    let disp = enforce_directory_op_allowed(operation, target.via_access_point).map_err(express_err_to_s3_error)?;
+
+    // 2. Enforce endpoint-class & AZ consistency when an explicit Express endpoint host is present
+    let bucket_rec = ExpressUsecase::get_active_bucket(app_context, &target.bucket_name)
+        .await
+        .map_err(express_err_to_s3_error)?;
+    if let Some(ep) = express_endpoint {
+        match (disp, ep) {
+            (DirectoryOpDisposition::TargetRegional, ExpressEndpointKind::ZonalData { .. } | ExpressEndpointKind::AccessPoint { .. }) => {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "Regional directory bucket operation '{}' must be sent to the regional control endpoint",
+                    operation
+                ));
+            }
+            (DirectoryOpDisposition::TargetZonal, ExpressEndpointKind::RegionalControl) => {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "Zonal directory bucket operation '{}' must be sent to the zonal endpoint",
+                    operation
+                ));
+            }
+            (_, ExpressEndpointKind::ZonalData { zone_id } | ExpressEndpointKind::AccessPoint { zone_id, .. })
+                if zone_id != &bucket_rec.zone_id =>
+            {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "Endpoint Availability Zone '{}' does not match bucket Availability Zone '{}'",
+                    zone_id,
+                    bucket_rec.zone_id
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Enforce AP scope when addressed via an access point alias (even with caller IAM creds!)
+    if let Some(ref ap) = target.ap_record
+        && let Some(ref scope) = ap.scope
+    {
+        scope
+            .check_access(operation, key)
+            .map_err(express_err_to_s3_error)?;
+    }
+
+    // 4. If authenticated with a verified S3 Express session token, access::admit already verified
+    //    session signature, expiry, revocation watermark, bucket/AP binding, mode, and AP scope.
+    let has_express_session = crate::auth::get_s3_express_session_token(envelope.uri(), envelope.headers()).is_some();
+    if has_express_session {
+        return Ok(());
+    }
+
+    // 5. Caller IAM authorization for regional control-plane & direct-IAM zonal operations
+    let action = express_action_for_operation(operation);
+    authorize_express_iam(
+        app_context,
+        envelope,
+        action,
+        &target.bucket_name,
+        key.unwrap_or(""),
+        Some(&bucket_rec.zone_id),
+        target.ap_record.as_ref().map(|ap| ap.arn.as_str()),
+        None,
+    )
+    .await
+}
+
+fn express_action_for_operation(operation: &str) -> Action {
+    let act = match operation {
+        "CreateBucket" => S3ExpressAction::CreateBucketAction,
+        "DeleteBucket" => S3ExpressAction::DeleteBucketAction,
+        "ListDirectoryBuckets" => S3ExpressAction::ListAllMyDirectoryBucketsAction,
+        "GetBucketPolicy" => S3ExpressAction::GetBucketPolicyAction,
+        "PutBucketPolicy" => S3ExpressAction::PutBucketPolicyAction,
+        "DeleteBucketPolicy" => S3ExpressAction::DeleteBucketPolicyAction,
+        "GetBucketEncryption" => S3ExpressAction::GetEncryptionConfigurationAction,
+        "PutBucketEncryption" | "DeleteBucketEncryption" => S3ExpressAction::PutEncryptionConfigurationAction,
+        "GetBucketLifecycleConfiguration" => S3ExpressAction::GetLifecycleConfigurationAction,
+        "PutBucketLifecycleConfiguration" | "DeleteBucketLifecycle" => S3ExpressAction::PutLifecycleConfigurationAction,
+        "GetBucketInventoryConfiguration" | "ListBucketInventoryConfigurations" => {
+            S3ExpressAction::GetBucketInventoryConfigurationAction
+        }
+        "PutBucketInventoryConfiguration" | "DeleteBucketInventoryConfiguration" => {
+            S3ExpressAction::PutBucketInventoryConfigurationAction
+        }
+        "GetBucketMetricsConfiguration" | "ListBucketMetricsConfigurations" => {
+            S3ExpressAction::GetBucketMetricsConfigurationAction
+        }
+        "PutBucketMetricsConfiguration" | "DeleteBucketMetricsConfiguration" => {
+            S3ExpressAction::PutBucketMetricsConfigurationAction
+        }
+        // All zonal data-plane ops + HeadBucket + CreateSession map to s3express:CreateSession
+        _ => S3ExpressAction::CreateSessionAction,
+    };
+    Action::S3ExpressAction(act)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn authorize_express_iam(
+    app_context: Option<&AppContext>,
+    envelope: &RequestEnvelope,
+    action: Action,
+    bucket: &str,
+    object: &str,
+    zone_id: Option<&str>,
+    ap_arn: Option<&str>,
+    session_mode: Option<&str>,
+) -> S3Result<()> {
+    let Some(info) = envelope.req_info() else {
+        return Err(s3_error!(AccessDenied, "Missing caller identity"));
+    };
+    if info.is_owner {
+        return Ok(());
+    }
+    let Some(cred) = info.cred.as_ref() else {
+        return Err(s3_error!(AccessDenied, "Anonymous access is not allowed on S3 Express directory buckets"));
+    };
+    let Some(iam) = current_iam_handle() else {
+        return Err(s3_error!(AccessDenied, "IAM subsystem unavailable"));
+    };
+
+    let mut conditions: HashMap<String, Vec<String>> = HashMap::new();
+    conditions.insert("SecureTransport".into(), vec!["false".into()]);
+    if let Some(z) = zone_id {
+        conditions.insert("s3express:LocationName".into(), vec![z.to_owned()]);
+    }
+    if let Some(arn) = ap_arn {
+        conditions.insert("s3express:AccessPointArn".into(), vec![arn.to_owned()]);
+    }
+    if let Some(m) = session_mode {
+        conditions.insert("s3express:SessionMode".into(), vec![m.to_owned()]);
+    }
+    let claims = cred.claims.clone().unwrap_or_default();
+    let args = Args {
+        account: &cred.access_key,
+        groups: &cred.groups,
+        action,
+        bucket,
+        conditions: &conditions,
+        is_owner: false,
+        object,
+        claims: &claims,
+        deny_only: false,
+    };
+    if iam.is_allowed(&args).await {
+        return Ok(());
+    }
+
+    // For zonal data operations (CreateSession), also evaluate bucket policy if present
+    if action == Action::S3ExpressAction(S3ExpressAction::CreateSessionAction)
+        && let Ok(bucket_rec) = ExpressUsecase::get_active_bucket(app_context, bucket).await
+        && let Some(ref policy_json) = bucket_rec.policy_json
+        && let Ok(policy) = serde_json::from_str::<rustfs_policy::policy::BucketPolicy>(policy_json)
+    {
+        let bp_args = rustfs_policy::policy::BucketPolicyArgs {
+            account: &cred.access_key,
+            groups: &cred.groups,
+            action,
+            bucket,
+            conditions: &conditions,
+            is_owner: false,
+            object,
+        };
+        if policy.is_allowed(&bp_args).await {
+            return Ok(());
+        }
+    }
+
+    Err(s3_error!(AccessDenied, "Access Denied"))
+}
+
+fn caller_principal(envelope: &RequestEnvelope) -> (String, bool, Option<i64>) {
+    match envelope.req_info() {
+        Some(info) => {
+            let principal = info
+                .cred
+                .as_ref()
+                .map(|c| c.access_key.clone())
+                .unwrap_or_else(|| "anonymous".to_owned());
+            let exp = info.cred.as_ref().and_then(|c| c.expiration.map(|t| t.unix_timestamp()));
+            (principal, info.is_owner, exp)
+        }
+        None => ("anonymous".to_owned(), false, None),
+    }
+}
+
+// ============================================================================
+// 11 Dedicated S3 Express Operations (`Served`)
+// ============================================================================
+
+impl Served for dto::CreateSession {
+    const METRIC: S3Operation = S3Operation::CreateSession;
+
+    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        // Authorized in GatewayBackend::serve (via authorize_directory_operation) and re-checked per mode in execute
+        Box::pin(async { Ok(()) })
+    }
+
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            let ctx_ref = context.as_deref();
+            let bucket_or_ap = input.bucket.as_str();
+            let (principal, is_root, parent_exp) = caller_principal(&envelope);
+
+            let requested_mode = input
+                .session_mode
+                .as_ref()
+                .map(|m| SessionMode::parse_header(m.as_str()))
+                .transpose()
+                .map_err(express_err_to_s3_error)?;
+
+            let target = ExpressUsecase::resolve_directory_target(ctx_ref, bucket_or_ap)
+                .await
+                .ok_or_else(|| s3_error!(NoSuchBucket, "Directory bucket '{bucket_or_ap}' not found"))?;
+            let bucket_rec = ExpressUsecase::get_active_bucket(ctx_ref, &target.bucket_name)
+                .await
+                .map_err(express_err_to_s3_error)?;
+
+            let ap_arn = target.ap_record.as_ref().map(|ap| ap.arn.as_str());
+            let can_rw = if is_root {
+                true
+            } else {
+                authorize_express_iam(
+                    ctx_ref,
+                    &envelope,
+                    Action::S3ExpressAction(S3ExpressAction::CreateSessionAction),
+                    &target.bucket_name,
+                    "",
+                    Some(&bucket_rec.zone_id),
+                    ap_arn,
+                    Some("ReadWrite"),
+                )
+                .await
+                .is_ok()
+            };
+            let can_ro = if is_root || can_rw {
+                true
+            } else {
+                authorize_express_iam(
+                    ctx_ref,
+                    &envelope,
+                    Action::S3ExpressAction(S3ExpressAction::CreateSessionAction),
+                    &target.bucket_name,
+                    "",
+                    Some(&bucket_rec.zone_id),
+                    ap_arn,
+                    Some("ReadOnly"),
+                )
+                .await
+                .is_ok()
+            };
+
+            let req_enc = SessionEncryptionSpec {
+                server_side_encryption: input.server_side_encryption.map(|v| v.as_str().to_owned()),
+                kms_key_id: input.ssekms_key_id,
+                kms_context: input.ssekms_encryption_context,
+                bucket_key_enabled: input.bucket_key_enabled,
+            };
+
+            let issued = ExpressUsecase::create_session(
+                ctx_ref,
+                bucket_or_ap,
+                &principal,
+                is_root,
+                parent_exp,
+                requested_mode,
+                can_rw,
+                can_ro,
+                req_enc,
+            )
+            .await
+            .map_err(express_err_to_s3_error)?;
+
+            let exp_ts = unix_ts(issued.expiration_unix);
+            let output = dto::CreateSessionOutput {
+                server_side_encryption: issued
+                    .encryption
+                    .server_side_encryption
+                    .map(dto::ServerSideEncryption::custom),
+                ssekms_key_id: issued.encryption.kms_key_id,
+                ssekms_encryption_context: issued.encryption.kms_context,
+                bucket_key_enabled: issued.encryption.bucket_key_enabled,
+                credentials: dto::SessionCredentials {
+                    access_key_id: issued.access_key_id,
+                    secret_access_key: issued.secret_access_key,
+                    session_token: issued.session_token,
+                    expiration: exp_ts,
+                },
+            };
+            Ok(Resp::new(output))
+        })
+    }
+}
+
+impl Served for dto::ListDirectoryBuckets {
+    const METRIC: S3Operation = S3Operation::ListDirectoryBuckets;
+
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let app_ctx = envelope.server_context().and_then(|s| s.app_context());
+            authorize_express_iam(
+                app_ctx.as_deref(),
+                envelope,
+                Action::S3ExpressAction(S3ExpressAction::ListAllMyDirectoryBucketsAction),
+                "",
+                "",
+                None,
+                None,
+                None,
+            )
+            .await
+        })
+    }
+
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            let max_buckets = match input.max_directory_buckets {
+                Some(n) if n <= 0 || n > 1000 => {
+                    return Err(s3_error!(
+                        InvalidArgument,
+                        "max-directory-buckets must be between 1 and 1000"
+                    ));
+                }
+                Some(n) => Some(n as usize),
+                None => None,
+            };
+            let requested_region = extract_requested_express_region(&envelope);
+            let (records, next_token) = ExpressUsecase::list_directory_buckets(
+                context.as_deref(),
+                input.continuation_token.as_deref(),
+                max_buckets,
+                requested_region.as_deref(),
+            )
+            .await
+            .map_err(express_err_to_s3_error)?;
+
+            let mut buckets = Vec::with_capacity(records.len());
+            for rec in records {
+                buckets.push(dto::Bucket {
+                    name: dto_values::stored_bucket_name(&rec.name)?,
+                    creation_date: unix_ts(rec.created_at_unix),
+                    bucket_region: Some(rec.region),
+                    bucket_arn: Some(rec.arn),
+                });
+            }
+            Ok(Resp::new(dto::ListDirectoryBucketsOutput {
+                buckets: Some(buckets),
+                continuation_token: next_token,
+            }))
+        })
+    }
+}
+
+impl Served for dto::RenameObject {
+    const METRIC: S3Operation = S3Operation::RenameObject;
+
+    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let resolved_source = request
+                .resources()
+                .source()
+                .resolve(request.read_proof())
+                .ok_or_else(|| s3_error!(AccessDenied, "RenameObject source was not authorized"))?;
+            let source_key = resolved_source.key().as_str().to_owned();
+            let input = request.into_input();
+            let ctx_ref = context.as_deref();
+            let target = ExpressUsecase::resolve_directory_target(ctx_ref, input.bucket.as_str())
+                .await
+                .ok_or_else(|| {
+                    s3_error!(
+                        NotImplemented,
+                        "RenameObject is only supported on S3 Express One Zone directory buckets"
+                    )
+                })?;
+            if target.via_access_point {
+                return Err(s3_error!(
+                    NotImplemented,
+                    "RenameObject is not supported via a directory bucket access point"
+                ));
+            }
+            let (principal, _, _) = caller_principal(&envelope);
+            let source_conditions = ObjectConditions {
+                if_match: input.source_if_match.map(|e| e.opaque_tag().to_owned()),
+                if_none_match: input.source_if_none_match.map(|e| e.opaque_tag().to_owned()),
+                if_modified_since_unix: input.source_if_modified_since.map(|t| t.secs()),
+                if_unmodified_since_unix: input.source_if_unmodified_since.map(|t| t.secs()),
+                ..Default::default()
+            };
+            let dest_conditions = ObjectConditions {
+                if_match: input.destination_if_match.map(|e| e.opaque_tag().to_owned()),
+                if_none_match: input.destination_if_none_match.map(|e| e.opaque_tag().to_owned()),
+                if_modified_since_unix: input.destination_if_modified_since.map(|t| t.secs()),
+                if_unmodified_since_unix: input.destination_if_unmodified_since.map(|t| t.secs()),
+                ..Default::default()
+            };
+            let client_token = match envelope.headers().get("x-amz-client-token") {
+                Some(hv) => {
+                    let raw = hv
+                        .to_str()
+                        .map_err(|_| s3_error!(InvalidArgument, "x-amz-client-token must contain valid ASCII"))?;
+                    Some(raw.to_owned())
+                }
+                None => input.client_token,
+            };
+            ExpressUsecase::rename_object(
+                ctx_ref,
+                &target.bucket_name,
+                &principal,
+                client_token,
+                source_key,
+                input.key.as_str().to_owned(),
+                source_conditions,
+                dest_conditions,
+            )
+            .await
+            .map_err(express_err_to_s3_error)?;
+            Ok(Resp::new(dto::RenameObjectOutput {}))
+        })
+    }
+}
+
+impl Served for dto::PutBucketInventoryConfiguration {
+    const METRIC: S3Operation = S3Operation::PutBucketInventoryConfiguration;
+
+    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        _envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            let ctx_ref = context.as_deref();
+            let target = ExpressUsecase::resolve_directory_target(ctx_ref, input.bucket.as_str())
+                .await
+                .ok_or_else(|| s3_error!(NotImplemented, "Inventory configuration requires a directory bucket"))?;
+            let cfg = input.inventory_configuration;
+            if cfg.id != input.id {
+                return Err(s3_error!(
+                    InvalidArgument,
+                    "Inventory configuration ID in query does not match XML Id"
+                ));
+            }
+            let record = InventoryConfiguration {
+                id: cfg.id,
+                enabled: cfg.is_enabled,
+                prefix: cfg.filter.map(|f| f.prefix),
+                destination_bucket: cfg.destination.s3bucket_destination.bucket,
+                destination_prefix: cfg.destination.s3bucket_destination.prefix,
+                format: cfg.destination.s3bucket_destination.format.as_str().to_owned(),
+                frequency: cfg.schedule.frequency.as_str().to_owned(),
+                raw_xml: String::new(),
+                version: 0,
+            };
+            ExpressUsecase::put_bucket_inventory(ctx_ref, &target.bucket_name, record)
+                .await
+                .map_err(express_err_to_s3_error)?;
+            Ok(Resp::new(dto::PutBucketInventoryConfigurationOutput {}))
+        })
+    }
+}
+
+fn inventory_record_to_dto(rec: &InventoryConfiguration) -> S3Result<dto::InventoryConfiguration> {
+    Ok(dto::InventoryConfiguration {
+        id: rec.id.clone(),
+        is_enabled: rec.enabled,
+        filter: rec.prefix.as_ref().map(|p| dto::InventoryFilter { prefix: p.clone() }),
+        destination: dto::InventoryDestination {
+            s3bucket_destination: dto::InventoryS3BucketDestination {
+                account_id: None,
+                bucket: rec.destination_bucket.clone(),
+                format: dto::Format::custom(rec.format.clone()),
+                prefix: rec.destination_prefix.clone(),
+                encryption: None,
+            },
+        },
+        included_object_versions: dto::IncludedObjectVersions::custom("Current".to_owned()),
+        optional_fields: None,
+        schedule: dto::InventorySchedule {
+            frequency: dto::Frequency::custom(rec.frequency.clone()),
+        },
+    })
+}
+
+impl Served for dto::GetBucketInventoryConfiguration {
+    const METRIC: S3Operation = S3Operation::GetBucketInventoryConfiguration;
+
+    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        _envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            let ctx_ref = context.as_deref();
+            let target = ExpressUsecase::resolve_directory_target(ctx_ref, input.bucket.as_str())
+                .await
+                .ok_or_else(|| s3_error!(NotImplemented, "Inventory configuration requires a directory bucket"))?;
+            let bucket = ExpressUsecase::get_active_bucket(ctx_ref, &target.bucket_name)
+                .await
+                .map_err(express_err_to_s3_error)?;
+            let rec = bucket.inventories.get(&input.id).ok_or_else(|| {
+                express_err_to_s3_error(ExpressError::NoSuchConfiguration(format!(
+                    "Inventory configuration '{}' not found",
+                    input.id
+                )))
+            })?;
+            Ok(Resp::new(dto::GetBucketInventoryConfigurationOutput {
+                inventory_configuration: Some(inventory_record_to_dto(rec)?),
+            }))
+        })
+    }
+}
+
+impl Served for dto::ListBucketInventoryConfigurations {
+    const METRIC: S3Operation = S3Operation::ListBucketInventoryConfigurations;
+
+    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        _envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            let ctx_ref = context.as_deref();
+            let target = ExpressUsecase::resolve_directory_target(ctx_ref, input.bucket.as_str())
+                .await
+                .ok_or_else(|| s3_error!(NotImplemented, "Inventory configuration requires a directory bucket"))?;
+            let bucket = ExpressUsecase::get_active_bucket(ctx_ref, &target.bucket_name)
+                .await
+                .map_err(express_err_to_s3_error)?;
+            let after = input.continuation_token.as_ref().map(|t| t.as_str());
+            let mut list = Vec::new();
+            for rec in bucket.inventories.values() {
+                if after.is_some_and(|tok| rec.id.as_str() <= tok) {
+                    continue;
+                }
+                list.push(inventory_record_to_dto(rec)?);
+            }
+            let is_truncated = list.len() > 100;
+            let next_token = if is_truncated {
+                list.truncate(100);
+                list.last().map(|c| OpaqueString::from(c.id.clone()))
+            } else {
+                None
+            };
+            Ok(Resp::new(dto::ListBucketInventoryConfigurationsOutput {
+                continuation_token: input.continuation_token,
+                inventory_configuration_list: list,
+                is_truncated: Some(is_truncated),
+                next_continuation_token: next_token,
+            }))
+        })
+    }
+}
+
+impl Served for dto::DeleteBucketInventoryConfiguration {
+    const METRIC: S3Operation = S3Operation::DeleteBucketInventoryConfiguration;
+
+    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        _envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            let ctx_ref = context.as_deref();
+            let target = ExpressUsecase::resolve_directory_target(ctx_ref, input.bucket.as_str())
+                .await
+                .ok_or_else(|| s3_error!(NotImplemented, "Inventory configuration requires a directory bucket"))?;
+            ExpressUsecase::delete_bucket_inventory(ctx_ref, &target.bucket_name, &input.id)
+                .await
+                .map_err(express_err_to_s3_error)?;
+            Ok(Resp::with_status(dto::DeleteBucketInventoryConfigurationOutput {}, 204))
+        })
+    }
+}
+
+impl Served for dto::PutBucketMetricsConfiguration {
+    const METRIC: S3Operation = S3Operation::PutBucketMetricsConfiguration;
+
+    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        _envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            let ctx_ref = context.as_deref();
+            let target = ExpressUsecase::resolve_directory_target(ctx_ref, input.bucket.as_str())
+                .await
+                .ok_or_else(|| s3_error!(NotImplemented, "Metrics configuration requires a directory bucket"))?;
+            let cfg = input.metrics_configuration;
+            if cfg.id != input.id {
+                return Err(s3_error!(
+                    InvalidArgument,
+                    "Metrics configuration ID in query does not match XML Id"
+                ));
+            }
+            let (prefix, access_point_arn) = match cfg.filter {
+                Some(dto::MetricsFilter::Prefix(p)) => (Some(p), None),
+                Some(dto::MetricsFilter::AccessPointArn(arn)) => (None, Some(arn)),
+                Some(dto::MetricsFilter::And(and)) => {
+                    if !and.tags.is_empty() {
+                        return Err(s3_error!(
+                            InvalidRequest,
+                            "Tag filters are not supported on directory bucket metrics configurations"
+                        ));
+                    }
+                    (and.prefix, and.access_point_arn)
+                }
+                Some(dto::MetricsFilter::Tag(_)) => {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "Tag filters are not supported on directory bucket metrics configurations"
+                    ));
+                }
+                _ => (None, None),
+            };
+            let record = MetricsConfiguration {
+                id: cfg.id,
+                prefix,
+                access_point_arn,
+                raw_xml: String::new(),
+                version: 0,
+            };
+            ExpressUsecase::put_bucket_metrics(ctx_ref, &target.bucket_name, record)
+                .await
+                .map_err(express_err_to_s3_error)?;
+            Ok(Resp::new(dto::PutBucketMetricsConfigurationOutput {}))
+        })
+    }
+}
+
+fn metrics_record_to_dto(rec: &MetricsConfiguration) -> dto::MetricsConfiguration {
+    let filter = match (&rec.prefix, &rec.access_point_arn) {
+        (Some(p), Some(arn)) => Some(dto::MetricsFilter::And(dto::MetricsAndOperator {
+            prefix: Some(p.clone()),
+            tags: Vec::new(),
+            access_point_arn: Some(arn.clone()),
+        })),
+        (Some(p), None) => Some(dto::MetricsFilter::Prefix(p.clone())),
+        (None, Some(arn)) => Some(dto::MetricsFilter::AccessPointArn(arn.clone())),
+        (None, None) => None,
+    };
+    dto::MetricsConfiguration {
+        id: rec.id.clone(),
+        filter,
+    }
+}
+
+impl Served for dto::GetBucketMetricsConfiguration {
+    const METRIC: S3Operation = S3Operation::GetBucketMetricsConfiguration;
+
+    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        _envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            let ctx_ref = context.as_deref();
+            let target = ExpressUsecase::resolve_directory_target(ctx_ref, input.bucket.as_str())
+                .await
+                .ok_or_else(|| s3_error!(NotImplemented, "Metrics configuration requires a directory bucket"))?;
+            let bucket = ExpressUsecase::get_active_bucket(ctx_ref, &target.bucket_name)
+                .await
+                .map_err(express_err_to_s3_error)?;
+            let rec = bucket.metrics_configs.get(&input.id).ok_or_else(|| {
+                express_err_to_s3_error(ExpressError::NoSuchConfiguration(format!(
+                    "Metrics configuration '{}' not found",
+                    input.id
+                )))
+            })?;
+            Ok(Resp::new(dto::GetBucketMetricsConfigurationOutput {
+                metrics_configuration: Some(metrics_record_to_dto(rec)),
+            }))
+        })
+    }
+}
+
+impl Served for dto::ListBucketMetricsConfigurations {
+    const METRIC: S3Operation = S3Operation::ListBucketMetricsConfigurations;
+
+    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        _envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            let ctx_ref = context.as_deref();
+            let target = ExpressUsecase::resolve_directory_target(ctx_ref, input.bucket.as_str())
+                .await
+                .ok_or_else(|| s3_error!(NotImplemented, "Metrics configuration requires a directory bucket"))?;
+            let bucket = ExpressUsecase::get_active_bucket(ctx_ref, &target.bucket_name)
+                .await
+                .map_err(express_err_to_s3_error)?;
+            let after = input.continuation_token.as_ref().map(|t| t.as_str());
+            let mut list = Vec::new();
+            for rec in bucket.metrics_configs.values() {
+                if after.is_some_and(|tok| rec.id.as_str() <= tok) {
+                    continue;
+                }
+                list.push(metrics_record_to_dto(rec));
+            }
+            let is_truncated = list.len() > 100;
+            let next_token = if is_truncated {
+                list.truncate(100);
+                list.last().map(|c| OpaqueString::from(c.id.clone()))
+            } else {
+                None
+            };
+            Ok(Resp::new(dto::ListBucketMetricsConfigurationsOutput {
+                is_truncated: Some(is_truncated),
+                continuation_token: input.continuation_token,
+                next_continuation_token: next_token,
+                metrics_configuration_list: list,
+            }))
+        })
+    }
+}
+
+impl Served for dto::DeleteBucketMetricsConfiguration {
+    const METRIC: S3Operation = S3Operation::DeleteBucketMetricsConfiguration;
+
+    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        _envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            let ctx_ref = context.as_deref();
+            let target = ExpressUsecase::resolve_directory_target(ctx_ref, input.bucket.as_str())
+                .await
+                .ok_or_else(|| s3_error!(NotImplemented, "Metrics configuration requires a directory bucket"))?;
+            ExpressUsecase::delete_bucket_metrics(ctx_ref, &target.bucket_name, &input.id)
+                .await
+                .map_err(express_err_to_s3_error)?;
+            Ok(Resp::with_status(dto::DeleteBucketMetricsConfigurationOutput {}, 204))
+        })
+    }
+}
+
+// ============================================================================
+// Shared Operations — Directory Bucket Execution Helpers (27 Ops)
+// ============================================================================
+
+/// Returns `true` when `CreateBucketInput` requests an S3 Express One Zone directory bucket.
+pub(super) fn is_directory_create_request(input: &dto::CreateBucketInput) -> bool {
+    let Some(ref cfg) = input.create_bucket_configuration else {
+        return false;
+    };
+    cfg.bucket
+        .as_ref()
+        .and_then(|b| b.r#type.as_ref())
+        .is_some_and(|t| t.as_str().eq_ignore_ascii_case("Directory"))
+        || cfg
+            .location
+            .as_ref()
+            .and_then(|l| l.r#type.as_ref())
+            .is_some_and(|t| t.as_str().eq_ignore_ascii_case("AvailabilityZone"))
+}
+
+pub(super) async fn authorize_create_directory_bucket(
+    envelope: &mut RequestEnvelope,
+    input: &dto::CreateBucketInput,
+) -> S3Result<()> {
+    let app_ctx = envelope.server_context().and_then(|s| s.app_context());
+    let zone_id = input
+        .create_bucket_configuration
+        .as_ref()
+        .and_then(|c| c.location.as_ref())
+        .and_then(|l| l.name.as_deref());
+    authorize_express_iam(
+        app_ctx.as_deref(),
+        envelope,
+        Action::S3ExpressAction(S3ExpressAction::CreateBucketAction),
+        input.bucket.as_str(),
+        "",
+        zone_id,
+        None,
+        None,
+    )
+    .await?;
+    let has_tags = input
+        .create_bucket_configuration
+        .as_ref()
+        .and_then(|c| c.tags.as_ref())
+        .is_some_and(|t| !t.is_empty());
+    if has_tags {
+        authorize_express_iam(
+            app_ctx.as_deref(),
+            envelope,
+            Action::S3ExpressAction(S3ExpressAction::TagResourceAction),
+            input.bucket.as_str(),
+            "",
+            zone_id,
+            None,
+            None,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn execute_create_directory_bucket(
+    context: Option<&AppContext>,
+    express_endpoint: Option<&ExpressEndpointKind>,
+    input: dto::CreateBucketInput,
+) -> S3Result<Resp<dto::CreateBucket>> {
+    if matches!(
+        express_endpoint,
+        Some(ExpressEndpointKind::ZonalData { .. } | ExpressEndpointKind::AccessPoint { .. })
+    ) {
+        return Err(s3_error!(
+            InvalidRequest,
+            "CreateBucket for directory buckets must be sent to the regional control endpoint"
+        ));
+    }
+    // Directory buckets reject ACLs, ObjectLock, and OwnershipControls headers
+    if input.acl.is_some()
+        || input.grant_full_control.is_some()
+        || input.grant_read.is_some()
+        || input.grant_read_acp.is_some()
+        || input.grant_write.is_some()
+        || input.grant_write_acp.is_some()
+        || input.object_lock_enabled_for_bucket == Some(true)
+        || input.object_ownership.is_some()
+    {
+        return Err(s3_error!(
+            InvalidRequest,
+            "ACLs, Object Lock, and Object Ownership headers are not supported for directory buckets"
+        ));
+    }
+
+    let cfg = input
+        .create_bucket_configuration
+        .ok_or_else(|| s3_error!(InvalidRequest, "Directory buckets require CreateBucketConfiguration"))?;
+    let loc = cfg
+        .location
+        .ok_or_else(|| s3_error!(InvalidRequest, "Directory buckets require Location with Type=AvailabilityZone"))?;
+    if !loc
+        .r#type
+        .as_ref()
+        .is_some_and(|t| t.as_str() == "AvailabilityZone")
+    {
+        return Err(s3_error!(
+            InvalidRequest,
+            "Directory bucket Location.Type must be AvailabilityZone"
+        ));
+    }
+    let location_name = loc
+        .name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| s3_error!(InvalidRequest, "Directory bucket Location.Name (AZ ID) is required"))?;
+
+    let binfo = cfg
+        .bucket
+        .ok_or_else(|| s3_error!(InvalidRequest, "Directory buckets require Bucket.Type=Directory"))?;
+    if !binfo.r#type.as_ref().is_some_and(|t| t.as_str() == "Directory") {
+        return Err(s3_error!(InvalidRequest, "Bucket.Type must be Directory"));
+    }
+    if !binfo
+        .data_redundancy
+        .as_ref()
+        .is_some_and(|d| d.as_str() == "SingleAvailabilityZone")
+    {
+        return Err(s3_error!(
+            InvalidRequest,
+            "Bucket.DataRedundancy must be SingleAvailabilityZone"
+        ));
+    }
+
+    validate_directory_bucket_name(input.bucket.as_str()).map_err(express_err_to_s3_error)?;
+    let mut tags = BTreeMap::new();
+    if let Some(tag_list) = cfg.tags {
+        for tag in tag_list {
+            if let (Some(k), Some(v)) = (tag.key, tag.value) {
+                tags.insert(k, v);
+            }
+        }
+    }
+
+    let (_instance_id, arn) =
+        ExpressUsecase::create_directory_bucket(context, input.bucket.as_str(), location_name, tags)
+            .await
+            .map_err(express_err_to_s3_error)?;
+
+    Ok(Resp::new(dto::CreateBucketOutput {
+        location: Some(format!("/{}", input.bucket.as_str())),
+        bucket_arn: Some(arn),
+    }))
+}
+
+pub(super) async fn execute_head_bucket(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+) -> S3Result<Resp<dto::HeadBucket>> {
+    let rec = ExpressUsecase::get_active_bucket(context, &target.bucket_name)
+        .await
+        .map_err(express_err_to_s3_error)?;
+    Ok(Resp::new(dto::HeadBucketOutput {
+        bucket_arn: Some(rec.arn),
+        bucket_location_type: Some(dto::BucketLocationType::custom("AvailabilityZone".to_owned())),
+        bucket_location_name: Some(rec.zone_id),
+        bucket_region: rec.region,
+        access_point_alias: Some(target.via_access_point),
+    }))
+}
+
+pub(super) async fn execute_delete_bucket(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+) -> S3Result<Resp<dto::DeleteBucket>> {
+    ExpressUsecase::delete_directory_bucket(context, &target.bucket_name)
+        .await
+        .map_err(express_err_to_s3_error)?;
+    Ok(Resp::with_status(dto::DeleteBucketOutput::default(), 204))
+}
+
+pub(super) async fn execute_put_bucket_policy(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+    policy_json: &str,
+) -> S3Result<Resp<dto::PutBucketPolicy>> {
+    // Validate JSON syntax before committing
+    let _: serde_json::Value = serde_json::from_str(policy_json)
+        .map_err(|e| s3_error!(MalformedPolicy, "Invalid bucket policy JSON: {e}"))?;
+    ExpressUsecase::put_bucket_policy(context, &target.bucket_name, policy_json.to_owned())
+        .await
+        .map_err(express_err_to_s3_error)?;
+    Ok(Resp::with_status(dto::PutBucketPolicyOutput::default(), 204))
+}
+
+pub(super) async fn execute_get_bucket_policy(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+) -> S3Result<Resp<dto::GetBucketPolicy>> {
+    let rec = ExpressUsecase::get_active_bucket(context, &target.bucket_name)
+        .await
+        .map_err(express_err_to_s3_error)?;
+    let policy = rec
+        .policy_json
+        .ok_or_else(|| s3_error!(NoSuchBucketPolicy, "The bucket policy does not exist"))?;
+    Ok(Resp::new(dto::GetBucketPolicyOutput { policy: Some(policy) }))
+}
+
+pub(super) async fn execute_delete_bucket_policy(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+) -> S3Result<Resp<dto::DeleteBucketPolicy>> {
+    ExpressUsecase::delete_bucket_policy(context, &target.bucket_name)
+        .await
+        .map_err(express_err_to_s3_error)?;
+    Ok(Resp::with_status(dto::DeleteBucketPolicyOutput::default(), 204))
+}
+
+pub(super) async fn execute_put_bucket_encryption(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+    cfg: dto::ServerSideEncryptionConfiguration,
+) -> S3Result<Resp<dto::PutBucketEncryption>> {
+    if cfg.rules.len() != 1 {
+        return Err(s3_error!(
+            MalformedXML,
+            "Directory bucket encryption requires exactly one Rule"
+        ));
+    }
+    let rule = &cfg.rules[0];
+    let default = rule
+        .apply_server_side_encryption_by_default
+        .as_ref()
+        .ok_or_else(|| s3_error!(MalformedXML, "Missing ApplyServerSideEncryptionByDefault"))?;
+    let alg = DirectorySseAlgorithm::parse_header(default.sse_algorithm.as_str()).map_err(express_err_to_s3_error)?;
+    let kms_key = match alg {
+        DirectorySseAlgorithm::Aes256 => {
+            if default.kms_master_key_id.is_some() {
+                return Err(s3_error!(
+                    InvalidArgument,
+                    "KMSMasterKeyID must not be set when SSEAlgorithm is AES256"
+                ));
+            }
+            None
+        }
+        DirectorySseAlgorithm::AwsKms => {
+            let key_id = default.kms_master_key_id.as_deref().ok_or_else(|| {
+                s3_error!(
+                    InvalidArgument,
+                    "Directory bucket SSE-KMS requires a customer-managed KMSMasterKeyID"
+                )
+            })?;
+            Some(
+                rustfs_s3express::encryption::validate_directory_kms_key_id(key_id)
+                    .map_err(express_err_to_s3_error)?,
+            )
+        }
+    };
+    let bucket_key_enabled = match alg {
+        DirectorySseAlgorithm::Aes256 => false,
+        DirectorySseAlgorithm::AwsKms => {
+            if rule.bucket_key_enabled == Some(false) {
+                return Err(s3_error!(
+                    InvalidArgument,
+                    "BucketKeyEnabled must be true for SSE-KMS on directory buckets"
+                ));
+            }
+            true
+        }
+    };
+    let enc_cfg = DirectoryBucketEncryptionConfig {
+        algorithm: alg,
+        kms_master_key_id: kms_key,
+        bucket_key_enabled,
+        version: 0,
+    };
+    ExpressUsecase::put_bucket_encryption(context, &target.bucket_name, enc_cfg)
+        .await
+        .map_err(express_err_to_s3_error)?;
+    Ok(Resp::new(dto::PutBucketEncryptionOutput::default()))
+}
+
+pub(super) async fn execute_get_bucket_encryption(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+) -> S3Result<Resp<dto::GetBucketEncryption>> {
+    let rec = ExpressUsecase::get_active_bucket(context, &target.bucket_name)
+        .await
+        .map_err(express_err_to_s3_error)?;
+    let rule = dto::ServerSideEncryptionRule {
+        apply_server_side_encryption_by_default: Some(dto::ServerSideEncryptionByDefault {
+            sse_algorithm: dto::SseAlgorithm::custom(rec.encryption.algorithm.as_str().to_owned()),
+            kms_master_key_id: rec.encryption.kms_master_key_id,
+        }),
+        bucket_key_enabled: Some(rec.encryption.bucket_key_enabled),
+        blocked_encryption_types: None,
+    };
+    Ok(Resp::new(dto::GetBucketEncryptionOutput {
+        server_side_encryption_configuration: Some(dto::ServerSideEncryptionConfiguration { rules: vec![rule] }),
+    }))
+}
+
+pub(super) async fn execute_delete_bucket_encryption(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+) -> S3Result<Resp<dto::DeleteBucketEncryption>> {
+    ExpressUsecase::delete_bucket_encryption(context, &target.bucket_name)
+        .await
+        .map_err(express_err_to_s3_error)?;
+    Ok(Resp::with_status(dto::DeleteBucketEncryptionOutput::default(), 204))
+}
+
+pub(super) async fn execute_put_bucket_lifecycle(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+    cfg: dto::BucketLifecycleConfiguration,
+) -> S3Result<Resp<dto::PutBucketLifecycleConfiguration>> {
+    let mut rules = Vec::with_capacity(cfg.rules.len());
+    for (idx, rule) in cfg.rules.into_iter().enumerate() {
+        // Directory buckets strictly forbid transitions, noncurrent versions, expired delete markers, and tag filters
+        if !rule.transitions.is_empty()
+            || !rule.noncurrent_version_transitions.is_empty()
+            || rule.noncurrent_version_expiration.is_some()
+            || rule.del_marker_expiration.is_some()
+        {
+            return Err(s3_error!(
+                InvalidRequest,
+                "Transitions and versioned lifecycle actions are not supported for directory buckets"
+            ));
+        }
+        let mut prefix = rule.prefix.unwrap_or_default();
+        let mut size_gt = None;
+        let mut size_lt = None;
+        if let Some(filter) = rule.filter {
+            if filter.tag.is_some() {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "Tag filters in lifecycle rules are not supported for directory buckets"
+                ));
+            }
+            if let Some(p) = filter.prefix {
+                prefix = p;
+            }
+            size_gt = filter.object_size_greater_than.and_then(|v| u64::try_from(v).ok());
+            size_lt = filter.object_size_less_than.and_then(|v| u64::try_from(v).ok());
+            if let Some(and) = filter.and {
+                if !and.tags.is_empty() {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "Tag filters in lifecycle rules are not supported for directory buckets"
+                    ));
+                }
+                if let Some(p) = and.prefix {
+                    prefix = p;
+                }
+                if let Some(v) = and.object_size_greater_than {
+                    size_gt = u64::try_from(v).ok();
+                }
+                if let Some(v) = and.object_size_less_than {
+                    size_lt = u64::try_from(v).ok();
+                }
+            }
+        }
+        let exp_days = match rule.expiration {
+            Some(exp) => {
+                if exp.date.is_some() || exp.expired_object_delete_marker.is_some() {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "Directory bucket lifecycle expiration only supports Days"
+                    ));
+                }
+                match exp.days {
+                    Some(d) if d > 0 => Some(d as u32),
+                    _ => {
+                        return Err(s3_error!(
+                            InvalidArgument,
+                            "Lifecycle Expiration.Days must be a positive integer"
+                        ));
+                    }
+                }
+            }
+            None => None,
+        };
+        let abort_days = match rule.abort_incomplete_multipart_upload {
+            Some(a) => match a.days_after_initiation {
+                Some(d) if d > 0 => Some(d as u32),
+                _ => {
+                    return Err(s3_error!(
+                        InvalidArgument,
+                        "AbortIncompleteMultipartUpload.DaysAfterInitiation must be positive"
+                    ));
+                }
+            },
+            None => None,
+        };
+        if exp_days.is_none() && abort_days.is_none() {
+            return Err(s3_error!(
+                InvalidRequest,
+                "Directory bucket lifecycle rule must specify Expiration.Days or AbortIncompleteMultipartUpload"
+            ));
+        }
+        rules.push(DirectoryLifecycleRule {
+            id: rule.id.unwrap_or_else(|| format!("rule-{idx}")),
+            prefix,
+            enabled: rule.status.as_str().eq_ignore_ascii_case("Enabled"),
+            expiration_days: exp_days,
+            abort_incomplete_multipart_days: abort_days,
+            object_size_greater_than: size_gt,
+            object_size_less_than: size_lt,
+        });
+    }
+
+    ExpressUsecase::put_bucket_lifecycle(
+        context,
+        &target.bucket_name,
+        DirectoryLifecycleConfig { version: 0, rules },
+    )
+    .await
+    .map_err(express_err_to_s3_error)?;
+    Ok(Resp::new(dto::PutBucketLifecycleConfigurationOutput::default()))
+}
+
+pub(super) async fn execute_get_bucket_lifecycle(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+) -> S3Result<Resp<dto::GetBucketLifecycleConfiguration>> {
+    let rec = ExpressUsecase::get_active_bucket(context, &target.bucket_name)
+        .await
+        .map_err(express_err_to_s3_error)?;
+    let lc = rec.lifecycle.ok_or_else(|| {
+        s3_error!(
+            NoSuchLifecycleConfiguration,
+            "The lifecycle configuration does not exist"
+        )
+    })?;
+    let rules = lc
+        .rules
+        .into_iter()
+        .map(|r| dto::LifecycleRule {
+            id: Some(r.id),
+            prefix: None,
+            filter: Some(dto::LifecycleRuleFilter {
+                prefix: Some(r.prefix),
+                tag: None,
+                object_size_greater_than: r.object_size_greater_than.map(|v| v as i64),
+                object_size_less_than: r.object_size_less_than.map(|v| v as i64),
+                and: None,
+            }),
+            status: dto::Status::custom(if r.enabled { "Enabled" } else { "Disabled" }.to_owned()),
+            expiration: r.expiration_days.map(|d| dto::LifecycleExpiration {
+                days: Some(d as i32),
+                date: None,
+                expired_object_delete_marker: None,
+                expired_object_all_versions: None,
+            }),
+            abort_incomplete_multipart_upload: r
+                .abort_incomplete_multipart_days
+                .map(|d| dto::AbortIncompleteMultipartUpload {
+                    days_after_initiation: Some(d as i32),
+                }),
+            ..Default::default()
+        })
+        .collect();
+    Ok(Resp::new(dto::GetBucketLifecycleConfigurationOutput {
+        rules,
+        transition_default_minimum_object_size: None,
+    }))
+}
+
+pub(super) async fn execute_delete_bucket_lifecycle(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+) -> S3Result<Resp<dto::DeleteBucketLifecycle>> {
+    ExpressUsecase::delete_bucket_lifecycle(context, &target.bucket_name)
+        .await
+        .map_err(express_err_to_s3_error)?;
+    Ok(Resp::with_status(dto::DeleteBucketLifecycleOutput::default(), 204))
+}
+
+async fn read_express_body(body: Option<ByteStream>, declared_len: Option<i64>) -> S3Result<(Vec<u8>, HeaderMap)> {
+    let mut trailers = HeaderMap::new();
+    let Some(stream) = body else {
+        return Ok((Vec::new(), trailers));
+    };
+    if let Some(len) = declared_len
+        && len < 0
+    {
+        return Err(s3_error!(InvalidArgument, "Content-Length cannot be negative"));
+    }
+    let mut out = Vec::with_capacity(declared_len.unwrap_or(0).clamp(0, 64 * 1024 * 1024) as usize);
+    let mut http_body = stream.into_body();
+    while let Some(frame_res) = http_body.frame().await {
+        let frame = frame_res.map_err(|e| s3_error!(IncompleteBody, "Failed reading request body: {e}"))?;
+        match frame.into_data() {
+            Ok(chunk) => {
+                if (out.len() as u64).saturating_add(chunk.len() as u64) > MAX_SINGLE_PUT_BYTES {
+                    return Err(s3_error!(EntityTooLarge, "Object exceeds 5 GiB single-request limit"));
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Err(frame) => {
+                if let Ok(tr) = frame.into_trailers() {
+                    for (k, v) in tr {
+                        if let Some(name) = k {
+                            trailers.append(name, v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((out, trailers))
+}
+
+fn extract_checksum_request(
+    headers: &HeaderMap,
+    trailers: &HeaderMap,
+    checksum_alg_header: Option<&str>,
+    checksum_type_header: Option<&str>,
+) -> S3Result<(
+    Option<ExpressChecksumAlgorithm>,
+    Option<ExpressChecksumType>,
+    Option<String>,
+)> {
+    let find_hdr = |name: &str| -> Option<String> {
+        headers
+            .get(name)
+            .or_else(|| trailers.get(name))
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let explicit_values = [
+        (ExpressChecksumAlgorithm::Crc64Nvme, find_hdr("x-amz-checksum-crc64nvme")),
+        (ExpressChecksumAlgorithm::Crc32c, find_hdr("x-amz-checksum-crc32c")),
+        (ExpressChecksumAlgorithm::Crc32, find_hdr("x-amz-checksum-crc32")),
+        (ExpressChecksumAlgorithm::Sha256, find_hdr("x-amz-checksum-sha256")),
+        (ExpressChecksumAlgorithm::Sha1, find_hdr("x-amz-checksum-sha1")),
+    ];
+    let mut chosen_alg = checksum_alg_header
+        .map(ExpressChecksumAlgorithm::parse_header)
+        .transpose()
+        .map_err(express_err_to_s3_error)?;
+    let mut expected_val = None;
+    for (alg, maybe_val) in explicit_values {
+        if let Some(val) = maybe_val {
+            if let Some(prev) = chosen_alg
+                && prev != alg
+            {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "Multiple conflicting checksum headers supplied"
+                ));
+            }
+            chosen_alg = Some(alg);
+            expected_val = Some(val);
+        }
+    }
+    let checksum_type = checksum_type_header
+        .or_else(|| headers.get("x-amz-checksum-type").and_then(|v| v.to_str().ok()))
+        .map(parse_checksum_type)
+        .transpose()?;
+
+    if chosen_alg == Some(ExpressChecksumAlgorithm::Crc64Nvme)
+        && checksum_type == Some(ExpressChecksumType::Composite)
+    {
+        return Err(s3_error!(
+            InvalidRequest,
+            "CRC64NVME checksums do not support COMPOSITE checksum type"
+        ));
+    }
+    Ok((chosen_alg, checksum_type, expected_val))
+}
+
+fn populate_checksum_headers(headers: &mut HeaderMap, cs: Option<&ObjectChecksumState>) {
+    if let Some(cs) = cs {
+        let val = cs.header_value();
+        if let Ok(hv) = HeaderValue::from_str(&val) {
+            headers.insert(HeaderName::from_static(cs.algorithm.header_name()), hv);
+        }
+        if let Ok(hv) = HeaderValue::from_str(checksum_type_str(cs.checksum_type)) {
+            headers.insert(HeaderName::from_static("x-amz-checksum-type"), hv);
+        }
+    }
+}
+
+fn populate_object_checksum_headers(headers: &mut HeaderMap, entry: &DirectoryObjectEntry) {
+    populate_checksum_headers(headers, entry.checksum.as_ref());
+}
+
+pub(super) async fn execute_put_object(
+    context: Option<&AppContext>,
+    envelope: RequestEnvelope,
+    target: &DirectoryTarget,
+    input: dto::PutObjectInput,
+) -> S3Result<Resp<dto::PutObject>> {
+    // Reject unsupported general-purpose features on directory buckets
+    if input.acl.is_some()
+        || input.grant_full_control.is_some()
+        || input.grant_read.is_some()
+        || input.grant_read_acp.is_some()
+        || input.grant_write_acp.is_some()
+        || input.object_lock_mode.is_some()
+        || input.object_lock_retain_until_date.is_some()
+        || input.object_lock_legal_hold_status.is_some()
+        || input.sse_customer_algorithm.is_some()
+        || input.sse_customer_key.is_some()
+        || input.tagging.as_deref().is_some_and(|t| !t.trim().is_empty())
+    {
+        return Err(s3_error!(
+            NotImplemented,
+            "ACLs, object tagging, object lock, and SSE-C are not supported for directory buckets"
+        ));
+    }
+    if let Some(ref sc) = input.storage_class
+        && sc.as_str() != STORAGE_CLASS_EXPRESS_ONEZONE
+    {
+        return Err(s3_error!(
+            InvalidStorageClass,
+            "Directory buckets only support EXPRESS_ONEZONE storage class"
+        ));
+    }
+
+    let write_offset_bytes = match input.write_offset_bytes {
+        Some(v) if v < 0 => {
+            return Err(s3_error!(
+                InvalidArgument,
+                "x-amz-write-offset-bytes must be non-negative"
+            ));
+        }
+        Some(v) => Some(v as u64),
+        None => None,
+    };
+
+    let requested_sse = input
+        .server_side_encryption
+        .as_ref()
+        .map(|s| DirectorySseAlgorithm::parse_header(s.as_str()))
+        .transpose()
+        .map_err(express_err_to_s3_error)?;
+
+    let (body, trailers) = read_express_body(input.body, Some(input.content_length)).await?;
+    let (checksum_alg, checksum_type, expected_checksum_b64) = extract_checksum_request(
+        envelope.headers(),
+        &trailers,
+        input.checksum_algorithm.as_ref().map(|a| a.as_str()),
+        None,
+    )?;
+
+    // Enforce session encryption compatibility if request used an Express session token
+    if let Some(tok) = crate::auth::get_s3_express_session_token(envelope.uri(), envelope.headers())
+        && let Ok(sess) = ExpressUsecase::verify_session_token(context, &tok, None, &target.bucket_name).await
+        && let (Some(req_alg), Some(sess_alg_str)) = (requested_sse, sess.encryption.server_side_encryption.as_deref())
+        && let Ok(sess_alg) = DirectorySseAlgorithm::parse_header(sess_alg_str)
+        && req_alg != sess_alg
+    {
+        return Err(express_err_to_s3_error(ExpressError::EncryptionTypeMismatch(
+            "PutObject encryption algorithm conflicts with S3 Express session encryption".into(),
+        )));
+    }
+
+    let conditions = ObjectConditions {
+        if_match: input.if_match,
+        if_none_match: input.if_none_match,
+        ..Default::default()
+    };
+    let content_type = input
+        .content_type
+        .unwrap_or_else(|| "application/octet-stream".to_owned());
+    let user_metadata: BTreeMap<String, String> = input.metadata.into_iter().collect();
+
+    let res = ExpressUsecase::put_or_append_object(
+        context,
+        &target.bucket_name,
+        input.key.as_str(),
+        write_offset_bytes,
+        conditions,
+        body,
+        content_type,
+        user_metadata,
+        requested_sse,
+        input.ssekms_key_id,
+        input.bucket_key_enabled,
+        checksum_alg,
+        checksum_type,
+        expected_checksum_b64.as_deref(),
+    )
+    .await
+    .map_err(express_err_to_s3_error)?;
+
+    match res {
+        CommandResult::ObjectCommitted {
+            etag,
+            logical_size,
+            checksum,
+            ..
+        } => {
+            let mut extra = HeaderMap::new();
+            populate_checksum_headers(&mut extra, checksum.as_ref());
+            let bucket_rec = ExpressUsecase::get_active_bucket(context, &target.bucket_name)
+                .await
+                .ok();
+            let eff_sse = requested_sse
+                .or_else(|| bucket_rec.as_ref().map(|b| b.encryption.algorithm))
+                .unwrap_or(DirectorySseAlgorithm::Aes256);
+            let output = dto::PutObjectOutput {
+                e_tag: dto_values::stored_etag(&etag),
+                size: Some(logical_size as i64),
+                server_side_encryption: Some(dto::ServerSideEncryption::custom(eff_sse.as_str().to_owned())),
+                ssekms_key_id: bucket_rec.and_then(|b| b.encryption.kms_master_key_id),
+                bucket_key_enabled: (eff_sse == DirectorySseAlgorithm::AwsKms).then_some(true),
+                ..Default::default()
+            };
+            Ok(Resp::new(output).with_extra_headers(extra))
+        }
+        _ => Err(s3_error!(InternalError, "Unexpected PutObject result")),
+    }
+}
+
+fn parse_http_byte_range(raw: &str, total_size: u64) -> S3Result<(u64, u64)> {
+    let spec = raw
+        .trim()
+        .strip_prefix("bytes=")
+        .ok_or_else(|| s3_error!(InvalidRange, "Only single bytes= ranges are supported"))?;
+    let (start_s, end_s) = spec
+        .split_once('-')
+        .ok_or_else(|| s3_error!(InvalidRange, "Malformed Range header"))?;
+    if total_size == 0 {
+        return Err(s3_error!(InvalidRange, "Requested range not satisfiable for empty object"));
+    }
+    if start_s.is_empty() {
+        let suffix: u64 = end_s
+            .parse()
+            .map_err(|_| s3_error!(InvalidRange, "Invalid suffix byte range"))?;
+        if suffix == 0 {
+            return Err(s3_error!(InvalidRange, "Zero-length suffix range"));
+        }
+        let start = total_size.saturating_sub(suffix);
+        Ok((start, total_size - 1))
+    } else {
+        let start: u64 = start_s
+            .parse()
+            .map_err(|_| s3_error!(InvalidRange, "Invalid range start"))?;
+        let end: u64 = if end_s.is_empty() {
+            total_size - 1
+        } else {
+            end_s
+                .parse::<u64>()
+                .map_err(|_| s3_error!(InvalidRange, "Invalid range end"))?
+                .min(total_size - 1)
+        };
+        if start >= total_size || start > end {
+            return Err(s3_error!(InvalidRange, "Requested range not satisfiable"));
+        }
+        Ok((start, end))
+    }
+}
+
+fn evaluate_read_preconditions(
+    entry: &DirectoryObjectEntry,
+    if_match: Option<&str>,
+    if_none_match: Option<&str>,
+    if_modified_since: Option<i64>,
+    if_unmodified_since: Option<i64>,
+) -> S3Result<Option<u16>> {
+    if let Some(im) = if_match {
+        if im.trim() != "*" && norm_etag(im) != norm_etag(&entry.etag) {
+            return Err(s3_error!(PreconditionFailed, "If-Match precondition failed"));
+        }
+    } else if let Some(ium) = if_unmodified_since
+        && entry.last_modified_unix > ium
+    {
+        return Err(s3_error!(PreconditionFailed, "If-Unmodified-Since precondition failed"));
+    }
+    if let Some(inm) = if_none_match {
+        if inm.trim() == "*" || norm_etag(inm) == norm_etag(&entry.etag) {
+            return Ok(Some(304));
+        }
+    } else if let Some(ims) = if_modified_since
+        && entry.last_modified_unix <= ims
+    {
+        return Ok(Some(304));
+    }
+    Ok(None)
+}
+
+pub(super) async fn execute_get_object(
+    context: Option<&AppContext>,
+    envelope: RequestEnvelope,
+    target: &DirectoryTarget,
+    input: dto::GetObjectInput,
+) -> S3Result<Resp<dto::GetObject>> {
+    if input.version_id.is_some() || input.sse_customer_algorithm.is_some() {
+        return Err(s3_error!(
+            NotImplemented,
+            "VersionId and SSE-C are not supported for directory buckets"
+        ));
+    }
+    let (principal, _, _) = caller_principal(&envelope);
+    let head_entry = ExpressUsecase::head_object(context, &target.bucket_name, input.key.as_str())
+        .await
+        .map_err(express_err_to_s3_error)?;
+
+    if let Some(304) = evaluate_read_preconditions(
+        &head_entry,
+        input.if_match.as_deref(),
+        input.if_none_match.as_deref(),
+        input.if_modified_since.as_ref().map(|t| t.secs()),
+        input.if_unmodified_since.as_ref().map(|t| t.secs()),
+    )? {
+        let mut hdrs = HeaderMap::new();
+        if let Ok(hv) = HeaderValue::from_str(&head_entry.etag) {
+            hdrs.insert(http::header::ETAG, hv);
+        }
+        return Ok(Resp::with_status(dto::GetObjectOutput::default(), 304).with_extra_headers(hdrs));
+    }
+
+    let range = input
+        .range
+        .as_ref()
+        .map(|r| parse_http_byte_range(r.as_str(), head_entry.logical_size))
+        .transpose()?;
+
+    let (entry, data) = ExpressUsecase::get_object(context, &target.bucket_name, input.key.as_str(), range, &principal)
+        .await
+        .map_err(express_err_to_s3_error)?;
+
+    let mut extra = HeaderMap::new();
+    if let Ok(hv) = HeaderValue::from_str(&entry.etag) {
+        extra.insert(http::header::ETAG, hv);
+    }
+    populate_object_checksum_headers(&mut extra, &entry);
+    for (k, v) in &entry.user_metadata {
+        if let Ok(hn) = HeaderName::from_bytes(format!("x-amz-meta-{k}").as_bytes())
+            && let Ok(hv) = HeaderValue::from_str(v)
+        {
+            extra.insert(hn, hv);
+        }
+    }
+
+    let content_range = range.map(|(s, e)| format!("bytes {s}-{e}/{}", entry.logical_size));
+    let status = if content_range.is_some() { 206 } else { 200 };
+    let data_len = data.len() as i64;
+    let output = dto::GetObjectOutput {
+        body: Some(ByteStream::from_bytes(Bytes::from(data))),
+        accept_ranges: Some("bytes".to_owned()),
+        last_modified: Some(unix_ts(entry.last_modified_unix)),
+        content_length: Some(data_len),
+        content_range,
+        content_type: Some(entry.content_type),
+        storage_class: Some(dto::StorageClass::custom(STORAGE_CLASS_EXPRESS_ONEZONE.to_owned())),
+        server_side_encryption: Some(dto::ServerSideEncryption::custom(
+            entry.encryption_algorithm.as_str().to_owned(),
+        )),
+        ssekms_key_id: entry.kms_key_id,
+        bucket_key_enabled: (entry.encryption_algorithm == DirectorySseAlgorithm::AwsKms)
+            .then_some(entry.bucket_key_enabled),
+        ..Default::default()
+    };
+    Ok(Resp::with_status(output, status).with_extra_headers(extra))
+}
+
+pub(super) async fn execute_head_object(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+    input: dto::HeadObjectInput,
+) -> S3Result<Resp<dto::HeadObject>> {
+    if input.version_id.is_some() || input.sse_customer_algorithm.is_some() {
+        return Err(s3_error!(
+            NotImplemented,
+            "VersionId and SSE-C are not supported for directory buckets"
+        ));
+    }
+    let entry = ExpressUsecase::head_object(context, &target.bucket_name, input.key.as_str())
+        .await
+        .map_err(express_err_to_s3_error)?;
+
+    if let Some(304) = evaluate_read_preconditions(
+        &entry,
+        input.if_match.as_deref(),
+        input.if_none_match.as_deref(),
+        input.if_modified_since.as_ref().map(|t| t.secs()),
+        input.if_unmodified_since.as_ref().map(|t| t.secs()),
+    )? {
+        let mut hdrs = HeaderMap::new();
+        if let Ok(hv) = HeaderValue::from_str(&entry.etag) {
+            hdrs.insert(http::header::ETAG, hv);
+        }
+        return Ok(Resp::with_status(dto::HeadObjectOutput::default(), 304).with_extra_headers(hdrs));
+    }
+
+    let mut extra = HeaderMap::new();
+    if let Ok(hv) = HeaderValue::from_str(&entry.etag) {
+        extra.insert(http::header::ETAG, hv);
+    }
+    populate_object_checksum_headers(&mut extra, &entry);
+    for (k, v) in &entry.user_metadata {
+        if let Ok(hn) = HeaderName::from_bytes(format!("x-amz-meta-{k}").as_bytes())
+            && let Ok(hv) = HeaderValue::from_str(v)
+        {
+            extra.insert(hn, hv);
+        }
+    }
+
+    let output = dto::HeadObjectOutput {
+        accept_ranges: Some("bytes".to_owned()),
+        last_modified: Some(unix_ts(entry.last_modified_unix)),
+        content_length: Some(entry.logical_size as i64),
+        content_type: Some(entry.content_type),
+        storage_class: Some(dto::StorageClass::custom(STORAGE_CLASS_EXPRESS_ONEZONE.to_owned())),
+        server_side_encryption: Some(dto::ServerSideEncryption::custom(
+            entry.encryption_algorithm.as_str().to_owned(),
+        )),
+        ssekms_key_id: entry.kms_key_id,
+        bucket_key_enabled: (entry.encryption_algorithm == DirectorySseAlgorithm::AwsKms)
+            .then_some(entry.bucket_key_enabled),
+        ..Default::default()
+    };
+    Ok(Resp::new(output).with_extra_headers(extra))
+}
+
+pub(super) async fn execute_get_object_attributes(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+    input: dto::GetObjectAttributesInput,
+) -> S3Result<Resp<dto::GetObjectAttributes>> {
+    if input.version_id.is_some() || input.sse_customer_algorithm.is_some() {
+        return Err(s3_error!(
+            NotImplemented,
+            "VersionId and SSE-C are not supported for directory buckets"
+        ));
+    }
+    let entry = ExpressUsecase::head_object(context, &target.bucket_name, input.key.as_str())
+        .await
+        .map_err(express_err_to_s3_error)?;
+    let wants = |attr: &str| input.object_attributes.iter().any(|a| a.as_str() == attr);
+
+    let checksum = if wants("Checksum") {
+        entry.checksum.as_ref().map(|cs_state| {
+            let mut cs = dto::Checksum::default();
+            let val = cs_state.header_value();
+            match cs_state.algorithm {
+                ExpressChecksumAlgorithm::Crc32 => cs.checksum_crc32 = Some(val),
+                ExpressChecksumAlgorithm::Crc32c => cs.checksum_crc32c = Some(val),
+                ExpressChecksumAlgorithm::Crc64Nvme => cs.checksum_crc64nvme = Some(val),
+                ExpressChecksumAlgorithm::Sha1 => cs.checksum_sha1 = Some(val),
+                ExpressChecksumAlgorithm::Sha256 => cs.checksum_sha256 = Some(val),
+            }
+            cs.checksum_type = Some(dto::ChecksumType::custom(
+                checksum_type_str(cs_state.checksum_type).to_owned(),
+            ));
+            cs
+        })
+    } else {
+        None
+    };
+
+    let object_parts = if wants("ObjectParts") {
+        let max_parts = input.max_parts.unwrap_or(1000).clamp(1, 1000) as usize;
+        let marker = input
+            .part_number_marker
+            .as_deref()
+            .and_then(|m| m.parse::<usize>().ok())
+            .unwrap_or(0);
+        let parts: Vec<dto::ObjectPart> = entry
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| idx + 1 > marker)
+            .take(max_parts)
+            .map(|(idx, seg)| dto::ObjectPart {
+                part_number: (idx + 1) as i32,
+                size: seg.plain_len as i64,
+                ..Default::default()
+            })
+            .collect();
+        let is_truncated = marker + parts.len() < entry.segments.len();
+        Some(dto::GetObjectAttributesParts {
+            is_truncated,
+            max_parts: max_parts as i32,
+            part_number_marker: Some(marker.to_string()),
+            next_part_number_marker: is_truncated.then(|| (marker + parts.len()).to_string()),
+            total_parts_count: entry.segments.len() as i32,
+            parts,
+        })
+    } else {
+        None
+    };
+
+    Ok(Resp::new(dto::GetObjectAttributesOutput {
+        e_tag: wants("ETag").then(|| ETag::from_stored(entry.etag.trim_matches('"').to_owned())),
+        last_modified: Some(unix_ts(entry.last_modified_unix)),
+        storage_class: wants("StorageClass").then(|| dto::StorageClass::custom(STORAGE_CLASS_EXPRESS_ONEZONE.to_owned())),
+        object_size: wants("ObjectSize").then_some(entry.logical_size as i64),
+        checksum,
+        object_parts,
+        ..Default::default()
+    }))
+}
+
+pub(super) async fn execute_delete_object(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+    input: dto::DeleteObjectInput,
+) -> S3Result<Resp<dto::DeleteObject>> {
+    if input.version_id.is_some() {
+        return Err(s3_error!(
+            NotImplemented,
+            "VersionId is not supported for directory buckets"
+        ));
+    }
+    let if_match_size = match input.if_match_size {
+        Some(v) if v < 0 => {
+            return Err(s3_error!(
+                InvalidArgument,
+                "x-amz-if-match-size must be non-negative"
+            ));
+        }
+        Some(v) => Some(v as u64),
+        None => None,
+    };
+    let conditions = ObjectConditions {
+        if_match: input.if_match,
+        if_match_size,
+        if_match_last_modified_time_unix: input.if_match_last_modified_time.map(|t| t.secs()),
+        ..Default::default()
+    };
+    ExpressUsecase::delete_object(context, &target.bucket_name, input.key.as_str(), conditions)
+        .await
+        .map_err(express_err_to_s3_error)?;
+    Ok(Resp::with_status(dto::DeleteObjectOutput::default(), 204))
+}
+
+pub(super) async fn execute_delete_objects(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+    request: Req<dto::DeleteObjects>,
+) -> S3Result<Resp<dto::DeleteObjects>> {
+    let quiet = request.input().delete.quiet.unwrap_or(false);
+    let entries: Vec<dto::ObjectIdentifier> = request
+        .resources()
+        .resolve_objects(request.read_proof())
+        .ok_or_else(|| s3_error!(InternalError, "DeleteObjects resources could not be resolved"))?
+        .cloned()
+        .collect();
+
+    if entries.is_empty() || entries.len() > 1000 {
+        return Err(s3_error!(
+            MalformedXML,
+            "DeleteObjects requires between 1 and 1000 Object elements"
+        ));
+    }
+    for obj in &entries {
+        if obj.key.as_str().trim().is_empty() {
+            return Err(s3_error!(
+                MalformedXML,
+                "DeleteObjects Object Key must not be blank or whitespace-only"
+            ));
+        }
+        if obj.version_id.is_some() {
+            return Err(s3_error!(
+                NotImplemented,
+                "VersionId is not supported on directory bucket DeleteObjects"
+            ));
+        }
+        if let Some(sz) = obj.size
+            && sz < 0
+        {
+            return Err(s3_error!(
+                MalformedXML,
+                "DeleteObjects Size condition must be non-negative"
+            ));
+        }
+    }
+
+    let mut deleted = Vec::new();
+    let mut errors = Vec::new();
+    for obj in entries {
+        let key_str = obj.key.as_str().to_owned();
+        // Enforce AP prefix scope per key
+        if let Some(ref ap) = target.ap_record
+            && let Some(ref scope) = ap.scope
+            && let Err(err) = scope.check_access("DeleteObject", Some(&key_str))
+        {
+            errors.push(dto::Error {
+                code: Some("AccessDenied".to_owned()),
+                key: dto::DeleteKeyEcho::new(key_str).ok(),
+                message: Some(err.to_string()),
+                version_id: None,
+            });
+            continue;
+        }
+        let conditions = ObjectConditions {
+            if_match: obj
+                .e_tag
+                .as_ref()
+                .and_then(|c| c.etag().map(|t| t.opaque_tag().to_owned())),
+            if_match_size: obj.size.map(|s| s as u64),
+            if_match_last_modified_time_unix: obj.last_modified_time.as_ref().map(|t| t.secs()),
+            ..Default::default()
+        };
+        match ExpressUsecase::delete_object(context, &target.bucket_name, &key_str, conditions).await {
+            Ok(_) => {
+                if !quiet {
+                    deleted.push(dto::DeletedObject {
+                        delete_marker: None,
+                        delete_marker_version_id: None,
+                        key: dto_values::stored_object_key(&key_str).ok(),
+                        version_id: None,
+                    });
+                }
+            }
+            Err(err) => {
+                errors.push(dto::Error {
+                    code: Some(err.aws_code().to_owned()),
+                    key: dto::DeleteKeyEcho::new(key_str).ok(),
+                    message: Some(err.to_string()),
+                    version_id: None,
+                });
+            }
+        }
+    }
+    Ok(Resp::new(dto::DeleteObjectsOutput {
+        deleted,
+        errors,
+        request_charged: None,
+    }))
+}
+
+pub(super) async fn execute_list_objects_v2(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+    input: dto::ListObjectsV2Input,
+) -> S3Result<Resp<dto::ListObjectsV2>> {
+    let max_keys = input.max_keys.unwrap_or(1000).clamp(0, 1000) as usize;
+    let page = ExpressUsecase::list_objects_v2(
+        context,
+        &target.bucket_name,
+        input.delimiter.as_deref(),
+        input.prefix.as_deref(),
+        input.start_after.as_deref(),
+        input.continuation_token.as_ref().map(|t| t.as_str()),
+        max_keys,
+    )
+    .await
+    .map_err(express_err_to_s3_error)?;
+
+    let mut contents = Vec::with_capacity(page.contents.len());
+    for (key, entry) in page.contents {
+        if let Some(ref ap) = target.ap_record
+            && let Some(ref scope) = ap.scope
+            && scope.check_access("ListObjectsV2", Some(&key)).is_err()
+        {
+            continue;
+        }
+        let checksum_algs = entry
+            .checksum
+            .as_ref()
+            .map(|cs| vec![dto::ChecksumAlgorithm::custom(cs.algorithm.as_str().to_owned())])
+            .unwrap_or_default();
+        contents.push(dto::Object {
+            key: dto_values::stored_object_key(&key)?,
+            last_modified: unix_ts(entry.last_modified_unix),
+            e_tag: Some(dto_values::stored_etag(&entry.etag)),
+            checksum_algorithm: checksum_algs,
+            checksum_type: entry
+                .checksum
+                .as_ref()
+                .map(|cs| dto::ChecksumType::custom(checksum_type_str(cs.checksum_type).to_owned())),
+            size: entry.logical_size as i64,
+            storage_class: dto::StorageClass::custom(STORAGE_CLASS_EXPRESS_ONEZONE.to_owned()),
+            owner: None,
+            restore_status: None,
+        });
+    }
+    let common_prefixes: Vec<dto::CommonPrefix> = page
+        .common_prefixes
+        .into_iter()
+        .map(|p| dto::CommonPrefix { prefix: p })
+        .collect();
+    let key_count = (contents.len() + common_prefixes.len()) as i32;
+    Ok(Resp::new(dto::ListObjectsV2Output {
+        is_truncated: page.is_truncated,
+        contents,
+        name: input.bucket,
+        prefix: input.prefix.unwrap_or_default(),
+        delimiter: input.delimiter,
+        max_keys: max_keys as i32,
+        common_prefixes,
+        encoding_type: input.encoding_type,
+        key_count,
+        continuation_token: input.continuation_token,
+        next_continuation_token: page.next_continuation_token.map(OpaqueString::from),
+        start_after: None,
+        request_charged: None,
+        rustfs_on_demand_migration_list: None,
+    }))
+}
+
+pub(super) async fn execute_create_multipart_upload(
+    context: Option<&AppContext>,
+    envelope: RequestEnvelope,
+    target: &DirectoryTarget,
+    input: dto::CreateMultipartUploadInput,
+) -> S3Result<Resp<dto::CreateMultipartUpload>> {
+    if input.acl.is_some()
+        || input.object_lock_mode.is_some()
+        || input.object_lock_legal_hold_status.is_some()
+        || input.sse_customer_algorithm.is_some()
+        || input.tagging.as_deref().is_some_and(|t| !t.trim().is_empty())
+    {
+        return Err(s3_error!(
+            NotImplemented,
+            "ACLs, tagging, object lock, and SSE-C are not supported for directory bucket multipart uploads"
+        ));
+    }
+    let requested_sse = input
+        .server_side_encryption
+        .as_ref()
+        .map(|s| DirectorySseAlgorithm::parse_header(s.as_str()))
+        .transpose()
+        .map_err(express_err_to_s3_error)?;
+    let (checksum_alg, checksum_type, _) = extract_checksum_request(
+        envelope.headers(),
+        &HeaderMap::new(),
+        input.checksum_algorithm.as_ref().map(|a| a.as_str()),
+        input.checksum_type.as_ref().map(|t| t.as_str()),
+    )?;
+    let content_type = input
+        .content_type
+        .unwrap_or_else(|| "application/octet-stream".to_owned());
+    let user_metadata: BTreeMap<String, String> = input.metadata.into_iter().collect();
+    let upload_id = ExpressUsecase::create_multipart_upload(
+        context,
+        &target.bucket_name,
+        input.key.as_str(),
+        content_type,
+        user_metadata,
+        requested_sse,
+        input.ssekms_key_id.clone(),
+        input.bucket_key_enabled,
+        checksum_alg,
+        checksum_type,
+    )
+    .await
+    .map_err(express_err_to_s3_error)?;
+
+    let bucket_rec = ExpressUsecase::get_active_bucket(context, &target.bucket_name).await.ok();
+    let eff_sse = requested_sse
+        .or_else(|| bucket_rec.as_ref().map(|b| b.encryption.algorithm))
+        .unwrap_or(DirectorySseAlgorithm::Aes256);
+
+    Ok(Resp::new(dto::CreateMultipartUploadOutput {
+        bucket: input.bucket,
+        key: input.key,
+        upload_id,
+        server_side_encryption: Some(dto::ServerSideEncryption::custom(eff_sse.as_str().to_owned())),
+        ssekms_key_id: input.ssekms_key_id.or_else(|| bucket_rec.and_then(|b| b.encryption.kms_master_key_id)),
+        bucket_key_enabled: (eff_sse == DirectorySseAlgorithm::AwsKms).then_some(true),
+        checksum_algorithm: checksum_alg.map(|a| dto::ChecksumAlgorithm::custom(a.as_str().to_owned())),
+        checksum_type: checksum_type.map(|t| dto::ChecksumType::custom(checksum_type_str(t).to_owned())),
+        ..Default::default()
+    }))
+}
+
+struct ExpressRecordedUpload {
+    bucket: String,
+    key: String,
+}
+
+impl RecordedUpload for ExpressRecordedUpload {
+    fn bucket(&self) -> &str {
+        &self.bucket
+    }
+
+    fn key(&self) -> &str {
+        &self.key
+    }
+}
+
+async fn resolve_express_upload_id(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+    request_bucket: &BucketName,
+    key: &ObjectKey,
+    claim: &UploadIdClaim,
+) -> S3Result<String> {
+    let rec = ExpressUsecase::get_active_bucket(context, &target.bucket_name)
+        .await
+        .map_err(express_err_to_s3_error)?;
+    let (resolved, _) = resolve_upload(claim, request_bucket, key, |id| {
+        rec.uploads.get(id).map(|u| ExpressRecordedUpload {
+            bucket: request_bucket.as_str().to_owned(),
+            key: u.key.clone(),
+        })
+    })
+    .map_err(|_| s3_error!(NoSuchUpload, "The specified multipart upload does not exist"))?;
+    Ok(resolved.id().to_owned())
+}
+
+pub(super) async fn execute_upload_part(
+    context: Option<&AppContext>,
+    envelope: RequestEnvelope,
+    target: &DirectoryTarget,
+    input: dto::UploadPartInput,
+) -> S3Result<Resp<dto::UploadPart>> {
+    if input.sse_customer_algorithm.is_some() {
+        return Err(s3_error!(NotImplemented, "SSE-C is not supported for directory buckets"));
+    }
+    let part_num = u32::try_from(input.part_number)
+        .ok()
+        .filter(|&n| (1..=10_000).contains(&n))
+        .ok_or_else(|| s3_error!(InvalidArgument, "Part number must be between 1 and 10000"))?;
+    let (body, trailers) = read_express_body(input.body, Some(input.content_length)).await?;
+    let (_, _, expected_cs) = extract_checksum_request(
+        envelope.headers(),
+        &trailers,
+        input.checksum_algorithm.as_ref().map(|a| a.as_str()),
+        None,
+    )?;
+    let upload_id = resolve_express_upload_id(context, target, &input.bucket, &input.key, &input.upload_id).await?;
+    let etag = ExpressUsecase::upload_part(
+        context,
+        &target.bucket_name,
+        &upload_id,
+        part_num,
+        body,
+        expected_cs.as_deref(),
+    )
+    .await
+    .map_err(express_err_to_s3_error)?;
+
+    Ok(Resp::new(dto::UploadPartOutput {
+        e_tag: dto_values::stored_etag(&etag),
+        ..Default::default()
+    }))
+}
+
+pub(super) async fn execute_complete_multipart_upload(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+    input: dto::CompleteMultipartUploadInput,
+) -> S3Result<Resp<dto::CompleteMultipartUpload>> {
+    let mp = input.multipart_upload;
+    let requested_parts: Vec<(u32, String)> = mp
+        .parts
+        .into_iter()
+        .map(|p| {
+            let num = u32::try_from(p.part_number)
+                .map_err(|_| s3_error!(InvalidPart, "Invalid part number"))?;
+            let etag = p
+                .e_tag
+                .map(|e| e.opaque_tag().to_owned())
+                .unwrap_or_default();
+            Ok((num, etag))
+        })
+        .collect::<S3Result<_>>()?;
+
+    let expected_size = match input.mpu_object_size {
+        Some(v) if v < 0 => return Err(s3_error!(InvalidArgument, "x-amz-mp-object-size must be non-negative")),
+        Some(v) => Some(v as u64),
+        None => None,
+    };
+    let conditions = ObjectConditions {
+        if_match: input.if_match,
+        if_none_match: input.if_none_match,
+        ..Default::default()
+    };
+
+    let upload_id = resolve_express_upload_id(context, target, &input.bucket, &input.key, &input.upload_id).await?;
+    let res = ExpressUsecase::complete_multipart_upload(
+        context,
+        &target.bucket_name,
+        &upload_id,
+        requested_parts,
+        expected_size,
+        conditions,
+    )
+    .await
+    .map_err(express_err_to_s3_error)?;
+
+    match res {
+        CommandResult::ObjectCommitted { etag, checksum, .. } => {
+            let mut out = dto::CompleteMultipartUploadOutput {
+                location: Some(format!("/{}/{}", input.bucket.as_str(), input.key.as_str())),
+                bucket: Some(input.bucket),
+                key: Some(input.key),
+                e_tag: Some(dto_values::stored_etag(&etag)),
+                checksum_type: checksum
+                    .as_ref()
+                    .map(|cs| dto::ChecksumType::custom(checksum_type_str(cs.checksum_type).to_owned())),
+                ..Default::default()
+            };
+            if let Some(cs) = checksum {
+                let val = cs.header_value();
+                match cs.algorithm {
+                    ExpressChecksumAlgorithm::Crc32 => out.checksum_crc32 = Some(val),
+                    ExpressChecksumAlgorithm::Crc32c => out.checksum_crc32c = Some(val),
+                    ExpressChecksumAlgorithm::Crc64Nvme => out.checksum_crc64nvme = Some(val),
+                    ExpressChecksumAlgorithm::Sha1 => out.checksum_sha1 = Some(val),
+                    ExpressChecksumAlgorithm::Sha256 => out.checksum_sha256 = Some(val),
+                }
+            }
+            Ok(Resp::new(out))
+        }
+        _ => Err(s3_error!(InternalError, "Unexpected CompleteMultipartUpload result")),
+    }
+}
+
+pub(super) async fn execute_abort_multipart_upload(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+    input: dto::AbortMultipartUploadInput,
+) -> S3Result<Resp<dto::AbortMultipartUpload>> {
+    let upload_id = resolve_express_upload_id(context, target, &input.bucket, &input.key, &input.upload_id).await?;
+    ExpressUsecase::abort_multipart_upload(context, &target.bucket_name, &upload_id)
+        .await
+        .map_err(express_err_to_s3_error)?;
+    Ok(Resp::with_status(dto::AbortMultipartUploadOutput::default(), 204))
+}
+
+pub(super) async fn execute_list_multipart_uploads(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+    input: dto::ListMultipartUploadsInput,
+) -> S3Result<Resp<dto::ListMultipartUploads>> {
+    let rec = ExpressUsecase::get_active_bucket(context, &target.bucket_name)
+        .await
+        .map_err(express_err_to_s3_error)?;
+    let prefix = input.prefix.as_deref().unwrap_or("");
+    let max_uploads = input.max_uploads.unwrap_or(1000).clamp(1, 1000) as usize;
+
+    let mut uploads: Vec<_> = rec
+        .uploads
+        .values()
+        .filter(|u| u.key.starts_with(prefix))
+        .filter(|u| {
+            input
+                .key_marker
+                .as_deref()
+                .is_none_or(|km| u.key.as_str() > km || (u.key.as_str() == km && input.upload_id_marker.as_deref().is_none_or(|um| u.upload_id.as_str() > um)))
+        })
+        .collect();
+    uploads.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.upload_id.cmp(&b.upload_id)));
+    let is_truncated = uploads.len() > max_uploads;
+    uploads.truncate(max_uploads);
+
+    let next_key_marker = is_truncated.then(|| uploads.last().map(|u| u.key.clone())).flatten();
+    let next_upload_id_marker = is_truncated
+        .then(|| uploads.last().map(|u| u.upload_id.clone()))
+        .flatten();
+
+    let mut out_uploads = Vec::with_capacity(uploads.len());
+    for u in uploads {
+        out_uploads.push(dto::MultipartUpload {
+            upload_id: Some(u.upload_id.clone()),
+            key: Some(dto_values::stored_object_key(&u.key)?),
+            initiated: Some(unix_ts(u.initiated_at_unix)),
+            storage_class: Some(dto::StorageClass::custom(STORAGE_CLASS_EXPRESS_ONEZONE.to_owned())),
+            owner: None,
+            initiator: None,
+            checksum_algorithm: u
+                .checksum_algorithm
+                .map(|a| dto::ChecksumAlgorithm::custom(a.as_str().to_owned())),
+            checksum_type: u
+                .checksum_type
+                .map(|t| dto::ChecksumType::custom(checksum_type_str(t).to_owned())),
+            version_id: None,
+        });
+    }
+
+    Ok(Resp::new(dto::ListMultipartUploadsOutput {
+        bucket: input.bucket,
+        key_marker: input.key_marker,
+        upload_id_marker: input.upload_id_marker,
+        next_key_marker,
+        prefix: Some(prefix.to_owned()),
+        delimiter: input.delimiter,
+        next_upload_id_marker,
+        max_uploads: max_uploads as i32,
+        is_truncated,
+        uploads: out_uploads,
+        common_prefixes: Vec::new(),
+        encoding_type: input.encoding_type,
+        request_charged: None,
+    }))
+}
+
+pub(super) async fn execute_list_parts(
+    context: Option<&AppContext>,
+    target: &DirectoryTarget,
+    input: dto::ListPartsInput,
+) -> S3Result<Resp<dto::ListParts>> {
+    let upload_id = resolve_express_upload_id(context, target, &input.bucket, &input.key, &input.upload_id).await?;
+    let rec = ExpressUsecase::get_active_bucket(context, &target.bucket_name)
+        .await
+        .map_err(express_err_to_s3_error)?;
+    let upload = rec
+        .uploads
+        .get(&upload_id)
+        .ok_or_else(|| s3_error!(NoSuchUpload, "Multipart upload '{}' not found", upload_id))?;
+    let marker = input
+        .part_number_marker
+        .as_deref()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let max_parts = input.max_parts.unwrap_or(1000).clamp(1, 1000) as usize;
+
+    let mut filtered: Vec<_> = upload
+        .parts
+        .values()
+        .filter(|p| p.part_number > marker)
+        .collect();
+    let is_truncated = filtered.len() > max_parts;
+    filtered.truncate(max_parts);
+    let next_marker = is_truncated
+        .then(|| filtered.last().map(|p| p.part_number.to_string()))
+        .flatten();
+
+    let parts: Vec<dto::Part> = filtered
+        .into_iter()
+        .map(|p| dto::Part {
+            e_tag: dto_values::stored_etag(&p.etag),
+            last_modified: Some(unix_ts(p.last_modified_unix)),
+            part_number: p.part_number as i32,
+            size: p.size as i64,
+            checksum_crc32: None,
+            checksum_crc32c: None,
+            checksum_crc64nvme: None,
+            checksum_sha1: None,
+            checksum_sha256: None,
+            checksum_sha512: None,
+            checksum_md5: None,
+            checksum_xxhash3: None,
+            checksum_xxhash64: None,
+            checksum_xxhash128: None,
+        })
+        .collect();
+
+    Ok(Resp::new(dto::ListPartsOutput {
+        bucket: input.bucket,
+        key: input.key,
+        upload_id,
+        part_number_marker: Some(marker.to_string()),
+        next_part_number_marker: next_marker,
+        max_parts: max_parts as i32,
+        is_truncated,
+        parts,
+        initiator: None,
+        owner: None,
+        storage_class: Some(dto::StorageClass::custom(STORAGE_CLASS_EXPRESS_ONEZONE.to_owned())),
+        checksum_algorithm: upload
+            .checksum_algorithm
+            .map(|a| dto::ChecksumAlgorithm::custom(a.as_str().to_owned())),
+        checksum_type: upload
+            .checksum_type
+            .map(|t| dto::ChecksumType::custom(checksum_type_str(t).to_owned())),
+        ..Default::default()
+    }))
+}
+
+pub(super) async fn execute_copy_object(
+    context: Option<&AppContext>,
+    envelope: RequestEnvelope,
+    dest_target: &DirectoryTarget,
+    source_bucket: &str,
+    source_key: &str,
+    input: dto::CopyObjectInput,
+) -> S3Result<Resp<dto::CopyObject>> {
+    let (principal, _, _) = caller_principal(&envelope);
+    let (bytes, src_etag, src_ct, src_meta, src_mtime) =
+        ExpressUsecase::read_copy_source_bytes(context, source_bucket, source_key, None, &principal)
+            .await
+            .map_err(express_err_to_s3_error)?;
+
+    // Evaluate copy-source conditions
+    if let Some(ref im) = input.copy_source_if_match
+        && im.trim() != "*"
+        && norm_etag(im) != norm_etag(&src_etag)
+    {
+        return Err(s3_error!(PreconditionFailed, "x-amz-copy-source-if-match failed"));
+    }
+    if let Some(ref inm) = input.copy_source_if_none_match
+        && (inm.trim() == "*" || norm_etag(inm) == norm_etag(&src_etag))
+    {
+        return Err(s3_error!(PreconditionFailed, "x-amz-copy-source-if-none-match failed"));
+    }
+    if let Some(ref ims) = input.copy_source_if_modified_since
+        && src_mtime <= ims.secs()
+    {
+        return Err(s3_error!(PreconditionFailed, "x-amz-copy-source-if-modified-since failed"));
+    }
+    if let Some(ref ium) = input.copy_source_if_unmodified_since
+        && src_mtime > ium.secs()
+    {
+        return Err(s3_error!(PreconditionFailed, "x-amz-copy-source-if-unmodified-since failed"));
+    }
+
+    let replace_meta = input
+        .metadata_directive
+        .as_ref()
+        .is_some_and(|d| d.as_str().eq_ignore_ascii_case("REPLACE"));
+    let user_metadata = if replace_meta {
+        input.metadata.into_iter().collect()
+    } else {
+        src_meta
+    };
+    let content_type = if replace_meta {
+        input
+            .content_type
+            .unwrap_or_else(|| "application/octet-stream".to_owned())
+    } else {
+        src_ct
+    };
+    let requested_sse = input
+        .server_side_encryption
+        .as_ref()
+        .map(|s| DirectorySseAlgorithm::parse_header(s.as_str()))
+        .transpose()
+        .map_err(express_err_to_s3_error)?;
+    let checksum_alg = input
+        .checksum_algorithm
+        .as_ref()
+        .map(|a| ExpressChecksumAlgorithm::parse_header(a.as_str()))
+        .transpose()
+        .map_err(express_err_to_s3_error)?;
+
+    let conditions = ObjectConditions {
+        if_match: input.if_match,
+        if_none_match: input.if_none_match,
+        ..Default::default()
+    };
+
+    let res = ExpressUsecase::put_or_append_object(
+        context,
+        &dest_target.bucket_name,
+        input.key.as_str(),
+        None,
+        conditions,
+        bytes,
+        content_type,
+        user_metadata,
+        requested_sse,
+        input.ssekms_key_id,
+        input.bucket_key_enabled,
+        checksum_alg,
+        None,
+        None,
+    )
+    .await
+    .map_err(express_err_to_s3_error)?;
+
+    match res {
+        CommandResult::ObjectCommitted { etag, .. } => Ok(Resp::new(dto::CopyObjectOutput {
+            e_tag: Some(dto_values::stored_etag(&etag)),
+            last_modified: Some(unix_ts(now_unix_secs())),
+            ..Default::default()
+        })),
+        _ => Err(s3_error!(InternalError, "Unexpected CopyObject result")),
+    }
+}
+
+pub(super) async fn execute_copy_from_directory_to_general(
+    context: Option<&AppContext>,
+    envelope: RequestEnvelope,
+    source_target: &DirectoryTarget,
+    source_key: &str,
+    input: dto::CopyObjectInput,
+) -> S3Result<Resp<dto::CopyObject>> {
+    use rustfs_ecstore::api::object::{ObjectOptions, PutObjReader};
+    use rustfs_storage_api::object::ObjectIO;
+
+    let (principal, _, _) = caller_principal(&envelope);
+    let (entry, bytes) =
+        ExpressUsecase::get_object(context, &source_target.bucket_name, source_key, None, &principal)
+            .await
+            .map_err(express_err_to_s3_error)?;
+    let store = current_object_store_handle_for_context(context)
+        .ok_or_else(|| s3_error!(ServiceUnavailable, "Object store not initialized"))?;
+    let mut user_defined = HashMap::new();
+    let replace = input
+        .metadata_directive
+        .as_ref()
+        .is_some_and(|d| d.as_str().eq_ignore_ascii_case("REPLACE"));
+    if replace {
+        if let Some(ct) = input.content_type {
+            user_defined.insert("content-type".to_owned(), ct);
+        }
+        for (k, v) in input.metadata {
+            user_defined.insert(format!("x-amz-meta-{k}"), v);
+        }
+    } else {
+        user_defined.insert("content-type".to_owned(), entry.content_type);
+        for (k, v) in entry.user_metadata {
+            user_defined.insert(format!("x-amz-meta-{k}"), v);
+        }
+    }
+    let opts = ObjectOptions {
+        user_defined,
+        ..Default::default()
+    };
+    let mut reader = PutObjReader::from_vec(bytes);
+    let info = store
+        .put_object(input.bucket.as_str(), input.key.as_str(), &mut reader, &opts)
+        .await
+        .map_err(|e| s3_error!(InternalError, "Copy from directory to general bucket failed: {e}"))?;
+    let mtime = info.mod_time.map(|t| t.unix_timestamp()).unwrap_or_else(now_unix_secs);
+    Ok(Resp::new(dto::CopyObjectOutput {
+        e_tag: info.etag.as_deref().map(dto_values::stored_etag),
+        last_modified: Some(unix_ts(mtime)),
+        ..Default::default()
+    }))
+}
+
+pub(super) async fn execute_upload_part_copy(
+    context: Option<&AppContext>,
+    envelope: RequestEnvelope,
+    dest_target: &DirectoryTarget,
+    source_bucket: &str,
+    source_key: &str,
+    input: dto::UploadPartCopyInput,
+) -> S3Result<Resp<dto::UploadPartCopy>> {
+    let part_num = u32::try_from(input.part_number)
+        .ok()
+        .filter(|&n| (1..=10_000).contains(&n))
+        .ok_or_else(|| s3_error!(InvalidArgument, "Part number must be between 1 and 10000"))?;
+    let (principal, _, _) = caller_principal(&envelope);
+    let range = if let Some(ref raw_range) = input.copy_source_range {
+        let spec = raw_range
+            .trim()
+            .strip_prefix("bytes=")
+            .ok_or_else(|| s3_error!(InvalidArgument, "Invalid x-amz-copy-source-range"))?;
+        let (s, e) = spec
+            .split_once('-')
+            .ok_or_else(|| s3_error!(InvalidArgument, "Invalid x-amz-copy-source-range"))?;
+        let start: u64 = s.parse().map_err(|_| s3_error!(InvalidArgument, "Invalid range start"))?;
+        let end: u64 = e.parse().map_err(|_| s3_error!(InvalidArgument, "Invalid range end"))?;
+        if start > end {
+            return Err(s3_error!(InvalidArgument, "Copy source range start > end"));
+        }
+        Some((start, end))
+    } else {
+        None
+    };
+
+    let (bytes, _, _, _, _) =
+        ExpressUsecase::read_copy_source_bytes(context, source_bucket, source_key, range, &principal)
+            .await
+            .map_err(express_err_to_s3_error)?;
+
+    let upload_id = resolve_express_upload_id(context, dest_target, &input.bucket, &input.key, &input.upload_id).await?;
+    let etag = ExpressUsecase::upload_part(
+        context,
+        &dest_target.bucket_name,
+        &upload_id,
+        part_num,
+        bytes,
+        None,
+    )
+    .await
+    .map_err(express_err_to_s3_error)?;
+
+    Ok(Resp::new(dto::UploadPartCopyOutput {
+        e_tag: dto_values::stored_etag(&etag),
+        last_modified: Some(unix_ts(now_unix_secs())),
+        ..Default::default()
+    }))
+}

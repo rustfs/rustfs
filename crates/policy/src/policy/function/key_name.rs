@@ -25,6 +25,7 @@ pub enum KeyName {
     Sts(StsKeyName),
     Svc(SvcKeyName),
     S3(S3KeyName),
+    S3Express(S3ExpressKeyName),
     S3Vectors(S3VectorsKeyName),
 }
 
@@ -33,6 +34,8 @@ impl TryFrom<&str> for KeyName {
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         Ok(if value.starts_with("s3:") {
             Self::S3(S3KeyName::try_from(value).map_err(|_| InvalidKeyName(value.into()))?)
+        } else if value.starts_with("s3express:") {
+            Self::S3Express(S3ExpressKeyName::try_from(value).map_err(|_| InvalidKeyName(value.into()))?)
         } else if value.starts_with("s3vectors:") {
             Self::S3Vectors(S3VectorsKeyName::try_from(value).map_err(|_| InvalidKeyName(value.into()))?)
         } else if value.starts_with("aws:") {
@@ -113,6 +116,7 @@ impl KeyName {
             KeyName::Sts(_) => "sts:".len(),
             KeyName::Svc(_) => "svc:".len(),
             KeyName::S3(_) => "s3:".len(),
+            KeyName::S3Express(_) => "s3express:".len(),
             KeyName::S3Vectors(_) => "s3vectors:".len(),
         }
     }
@@ -134,7 +138,13 @@ impl KeyName {
     /// `s3:LocationConstraint`, ...) are computed by the server.
     pub fn is_server_derived(&self) -> bool {
         match self {
-            KeyName::Aws(_) | KeyName::Jwt(_) | KeyName::Ldap(_) | KeyName::Sts(_) | KeyName::Svc(_) | KeyName::S3Vectors(_) => {
+            KeyName::Aws(_)
+            | KeyName::Jwt(_)
+            | KeyName::Ldap(_)
+            | KeyName::Sts(_)
+            | KeyName::Svc(_)
+            | KeyName::S3Express(_)
+            | KeyName::S3Vectors(_) => {
                 true
             }
             KeyName::S3(S3KeyName::S3IfMatch | S3KeyName::S3IfNoneMatch) => false,
@@ -167,9 +177,22 @@ impl From<&KeyName> for &'static str {
             KeyName::Sts(sts) => sts.into(),
             KeyName::Svc(svc) => svc.into(),
             KeyName::S3(s3) => s3.into(),
+            KeyName::S3Express(s3express) => s3express.into(),
             KeyName::S3Vectors(s3vectors) => s3vectors.into(),
         }
     }
+}
+
+/// S3 Express One Zone server-derived condition keys.
+#[derive(Clone, EnumString, Debug, IntoStaticStr, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "&str", into = "&str")]
+pub enum S3ExpressKeyName {
+    #[strum(serialize = "s3express:SessionMode")]
+    SessionMode,
+    #[strum(serialize = "s3express:LocationName")]
+    LocationName,
+    #[strum(serialize = "s3express:AccessPointArn")]
+    AccessPointArn,
 }
 
 /// S3 Vectors conditions populated from validated requests and resource metadata.

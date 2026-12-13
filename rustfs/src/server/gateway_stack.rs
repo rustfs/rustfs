@@ -188,6 +188,7 @@ impl GatewayStack {
         // servers, not only when optional protocol gateways (FTP/FTPS/WebDAV/SFTP) are enabled.
         rustfs_io_metrics::init_s3_metrics();
         rustfs_io_metrics::init_list_objects_metrics();
+        crate::app::express_usecase::install_express_sync_hook(Arc::clone(&assembly.server_ctx));
         let iam = Arc::new(ServerIam {
             server_ctx: Arc::clone(&assembly.server_ctx),
         });

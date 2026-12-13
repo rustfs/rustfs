@@ -178,9 +178,25 @@ pub enum Resource {
     Kms(String),
     /// A complete S3 Vectors ARN pattern, including region and the empty account.
     S3Vectors(String),
+    /// A complete S3 Express One Zone ARN pattern (`arn:aws:s3express:<region>:<account>:bucket/<name>` or `accesspoint/<name>`).
+    S3Express(String),
 }
 
 const S3_VECTORS_PREFIX: &str = "arn:aws:s3vectors:";
+const S3_EXPRESS_PREFIX: &str = "arn:aws:s3express:";
+
+fn parse_express_arn(arn: &str) -> Option<(&str, &str, &str)> {
+    let suffix = arn.strip_prefix(S3_EXPRESS_PREFIX)?;
+    let (region, rest) = suffix.split_once(':')?;
+    let (account, resource) = rest.split_once(':')?;
+    if region.is_empty() || resource.is_empty() {
+        return None;
+    }
+    if resource != "*" && !resource.starts_with("bucket/") && !resource.starts_with("accesspoint/") {
+        return None;
+    }
+    Some((region, account, resource))
+}
 
 fn vector_region_is_valid(region: &str, pattern: bool) -> bool {
     !region.is_empty()
@@ -478,7 +494,7 @@ impl Resource {
     #[inline]
     pub(crate) fn contains_variables(&self) -> bool {
         match self {
-            Resource::All | Resource::S3Vectors(_) => false,
+            Resource::All | Resource::S3Vectors(_) | Resource::S3Express(_) => false,
             Resource::S3(s) | Resource::Kms(s) => s.contains("${"),
         }
     }
@@ -515,6 +531,22 @@ impl Resource {
                     return false;
                 };
                 return wildcard::is_match(region_pattern, region) && wildcard::is_match(resource_pattern, resource);
+            }
+            Resource::S3Express(pattern) => {
+                let Some((reg_pat, acct_pat, res_pat)) = parse_express_arn(pattern) else {
+                    return false;
+                };
+                if let Some((reg, acct, res)) = parse_express_arn(resource) {
+                    return wildcard::is_match(reg_pat, reg)
+                        && (acct_pat.is_empty() || acct.is_empty() || wildcard::is_match(acct_pat, acct))
+                        && wildcard::is_match(res_pat, res);
+                }
+                // Match bare bucket name against `bucket/<name>` resource patterns when invoked from bucket-name contexts.
+                if let Some(bucket_pat) = res_pat.strip_prefix("bucket/") {
+                    let target_bucket = resource.split_once('/').map_or(resource, |(b, _)| b);
+                    return wildcard::is_match(bucket_pat, target_bucket);
+                }
+                return false;
             }
         };
 
@@ -620,6 +652,8 @@ impl TryFrom<&str> for Resource {
             Resource::Kms(suffix.into())
         } else if value.starts_with(S3_VECTORS_PREFIX) {
             Resource::S3Vectors(value.into())
+        } else if value.starts_with(S3_EXPRESS_PREFIX) {
+            Resource::S3Express(value.into())
         } else {
             return Err(IamError::InvalidResource("unknown".into(), value.into()).into());
         };
@@ -659,6 +693,11 @@ impl Validator for Resource {
                     return Err(IamError::InvalidResource("s3vectors".into(), pattern.into()).into());
                 }
             }
+            Self::S3Express(pattern) => {
+                if parse_express_arn(pattern).is_none() {
+                    return Err(IamError::InvalidResource("s3express".into(), pattern.into()).into());
+                }
+            }
         }
         Ok(())
     }
@@ -674,6 +713,7 @@ impl Serialize for Resource {
             Resource::S3(s) => serializer.serialize_str(&format!("{}{}", Self::S3_PREFIX, s)),
             Resource::Kms(s) => serializer.serialize_str(&format!("{}{}", Self::KMS_PREFIX, s)),
             Resource::S3Vectors(arn) => serializer.serialize_str(arn),
+            Resource::S3Express(arn) => serializer.serialize_str(arn),
         }
     }
 }

@@ -305,6 +305,7 @@ rustfs-rio = { workspace = true }
 rustfs-s3-client = { workspace = true }
 rustfs-s3-types = { workspace = true }
 rustfs-s3-ops = { workspace = true }
+rustfs-s3express = { workspace = true }
 rustfs-s3tables-protocol = { workspace = true }
 rustfs-site-replication = { workspace = true }
 rustfs-sse = { workspace = true }

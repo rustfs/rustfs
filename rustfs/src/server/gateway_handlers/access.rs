@@ -55,6 +55,8 @@ pub(super) fn admit<'a>(
         .map(RequestPrincipal::scheme)
         .is_some_and(|scheme| scheme.family() == SigFamily::V2);
     let operation = context.operation();
+    let target_bucket = context.bucket().map(|b| b.as_str().to_owned());
+    let target_key = context.key().map(|k| k.as_str().to_owned());
     let envelope = RequestEnvelope::from_gateway(context, server_ctx, signature);
     let early_handoff = context.transport_extensions().get::<EarlyAuthHandoff>().cloned();
     let keystone = context.header_token_principal().map(|_| {
@@ -73,7 +75,18 @@ pub(super) fn admit<'a>(
             let credentials = envelope.credentials();
             let access_key_ref = credentials.map(|cred| cred.access_key());
             let session_token_ref = credentials.and_then(|cred| cred.session_token()).unwrap_or_default();
-            if let Some(mut info) = early_handoff
+            if let Some((express_info, _payload)) = super::s3_express::try_admit_express_session(
+                server_ctx,
+                &envelope,
+                access_key_ref,
+                target_bucket.as_deref(),
+                operation,
+                target_key.as_deref(),
+            )
+            .await?
+            {
+                express_info
+            } else if let Some(mut info) = early_handoff
                 .as_ref()
                 .and_then(|handoff| handoff.take_caller(Arc::as_ptr(server_ctx) as usize, access_key_ref, session_token_ref))
             {

@@ -25,6 +25,7 @@ core = [
     "dep:rustfs-policy",
     "rustfs-replication",
     "dep:rustfs-rio",
+    "dep:rustfs-s3express",
     "dep:rustfs-security-governance",
     "dep:rustfs-signer",
     "dep:rustfs-sse",
@@ -55,6 +56,7 @@ rustfs-notify = { path = "../crates/notify", optional = true }
 rustfs-policy = { path = "../crates/policy", optional = true }
 rustfs-replication = { path = "../crates/replication", optional = true }
 rustfs-rio = { path = "../crates/rio", optional = true }
+rustfs-s3express = { path = "../crates/s3express", optional = true }
 rustfs-s3select-api = { path = "../crates/s3select-api", default-features = false, optional = true }
 rustfs-s3select-query = { path = "../crates/s3select-query", default-features = false, optional = true }
 rustfs-security-governance = { path = "../crates/security-governance", optional = true }
@@ -65,6 +67,7 @@ rustfs-utils = { path = "../crates/utils", features = ["compress", "path", "http
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.1"
+tempfile = "3"
 time = { version = "0.3.55", features = ["macros"] }
 tokio = { version = "1.54.1", features = ["rt", "io-util", "macros", "time"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
@@ -380,6 +383,46 @@ bench = false
 name = "bucket_resync_status"
 path = "fuzz_targets/bucket_resync_status.rs"
 required-features = ["rustfs-replication"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "express_binding"
+path = "fuzz_targets/express_binding.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "express_session"
+path = "fuzz_targets/express_session.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "express_append_meta"
+path = "fuzz_targets/express_append_meta.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "express_rename_journal"
+path = "fuzz_targets/express_rename_journal.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "express_listing"
+path = "fuzz_targets/express_listing.rs"
+required-features = ["core"]
 test = false
 doc = false
 bench = false

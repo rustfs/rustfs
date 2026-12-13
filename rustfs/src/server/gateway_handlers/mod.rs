@@ -51,6 +51,7 @@ mod object_write;
 #[cfg(test)]
 mod post_archive_diagnostic_tests;
 mod post_object;
+mod s3_express;
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -85,7 +86,26 @@ impl GatewayBackend {
             let mut envelope = access::admit(&self.server_ctx, request.context())
                 .await
                 .map_err(handler_error)?;
-            let authorized = O::authorize(&mut envelope, &request).await;
+            let app_context = self.server_ctx.app_context();
+            let dir_target = match request.context().bucket().map(|b| b.as_str()) {
+                Some(bucket) => {
+                    crate::app::express_usecase::ExpressUsecase::resolve_directory_target(app_context.as_deref(), bucket).await
+                }
+                None => None,
+            };
+            let authorized = if let Some(ref target) = dir_target {
+                s3_express::authorize_directory_operation(
+                    app_context.as_deref(),
+                    &mut envelope,
+                    target,
+                    O::NAME,
+                    request.context().key().map(|k| k.as_str()),
+                    request.context().express_endpoint(),
+                )
+                .await
+            } else {
+                O::authorize(&mut envelope, &request).await
+            };
             let deferred = request.sse().deferred_refusal().map(|refusal| refusal.error().clone());
             let extracts_archive = matches!(O::METRIC, S3Operation::PutObject)
                 && crate::app::object::is_put_object_extract_requested(envelope.headers());
@@ -93,7 +113,6 @@ impl GatewayBackend {
                 record_s3_op(O::METRIC);
                 // An engine-bound bucket never reaches a use case of the object layer it does not serve.
                 let admitted = bucket_engine::admit(O::NAME, request.context().bucket().map(|bucket| bucket.as_str()));
-                let app_context = self.server_ctx.app_context();
                 async move {
                     admitted?;
                     O::execute(app_context, envelope, request).await
@@ -211,6 +230,7 @@ pub(crate) static OPERATIONS: OperationTable = &[
     object_write::ROWS,
     object_commit::ROWS,
     object_misc::ROWS,
+    s3_express::ROWS,
 ];
 
 /// The rows of `table`.
@@ -402,6 +422,7 @@ mod tests {
         let encoded = rustfs_gateway::dto::HeadBucket::encode(
             rustfs_gateway::dto::HeadBucketOutput {
                 bucket_region: "eu-west-1".to_owned(),
+                ..Default::default()
             },
             &view,
             200,

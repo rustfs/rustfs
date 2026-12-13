@@ -277,6 +277,7 @@ fn list_multipart_uploads_output(
                 )),
                 owner: Some(owner.clone()),
                 initiator: Some(initiator.clone()),
+                version_id: None,
             });
         }
     }

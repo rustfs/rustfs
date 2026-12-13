@@ -176,6 +176,43 @@ impl ChecksumType {
         self.is(Self::CRC64_NVME) || self.is(Self::CRC32C) || self.is(Self::CRC32)
     }
 
+    /// Incrementally combine two CRC digests (`crc1`, `crc2`) given the exact plaintext byte
+    /// length `len2` of the second segment. Returns `None` for non-combinable algorithms
+    /// (SHA1/SHA256/SHA512/XXHash/MD5) or invalid digest widths.
+    pub fn combine_crc(self, crc1: &[u8], crc2: &[u8], len2: u64) -> Option<Vec<u8>> {
+        match self.base() {
+            Self::CRC32 => {
+                let a = u32::from_be_bytes(crc1.try_into().ok()?);
+                let b = u32::from_be_bytes(crc2.try_into().ok()?);
+                let out = crc_fast::checksum_combine(
+                    crc_fast::CrcAlgorithm::Crc32IsoHdlc,
+                    u64::from(a),
+                    u64::from(b),
+                    len2,
+                ) as u32;
+                Some(out.to_be_bytes().to_vec())
+            }
+            Self::CRC32C => {
+                let a = u32::from_be_bytes(crc1.try_into().ok()?);
+                let b = u32::from_be_bytes(crc2.try_into().ok()?);
+                let out = crc_fast::checksum_combine(
+                    crc_fast::CrcAlgorithm::Crc32Iscsi,
+                    u64::from(a),
+                    u64::from(b),
+                    len2,
+                ) as u32;
+                Some(out.to_be_bytes().to_vec())
+            }
+            Self::CRC64_NVME => {
+                let a = u64::from_be_bytes(crc1.try_into().ok()?);
+                let b = u64::from_be_bytes(crc2.try_into().ok()?);
+                let out = crc_fast::checksum_combine(crc_fast::CrcAlgorithm::Crc64Nvme, a, b, len2);
+                Some(out.to_be_bytes().to_vec())
+            }
+            _ => None,
+        }
+    }
+
     /// Create a hasher for this checksum type
     pub fn hasher(self) -> Option<Box<dyn ChecksumHasher>> {
         match self.base() {

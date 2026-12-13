@@ -92,6 +92,7 @@ fn build_resource(action: &Action, bucket: &str, object: &str, bucket_resource_o
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ActionFamily {
     S3,
+    S3Express,
     S3Vectors,
     Admin,
     Sts,
@@ -356,6 +357,7 @@ impl Statement {
         }
 
         let mut saw_s3 = false;
+        let mut saw_express = false;
         let mut saw_vectors = false;
         let mut saw_admin = false;
         let mut saw_sts = false;
@@ -364,6 +366,7 @@ impl Statement {
         for action in self.actions.iter() {
             match action {
                 Action::All | Action::S3Action(_) => saw_s3 = true,
+                Action::S3ExpressAction(_) => saw_express = true,
                 Action::S3VectorsAction(_) => saw_vectors = true,
                 Action::AdminAction(_) => saw_admin = true,
                 Action::StsAction(_) => saw_sts = true,
@@ -372,7 +375,12 @@ impl Statement {
             }
         }
 
-        let family_count = u8::from(saw_s3) + u8::from(saw_vectors) + u8::from(saw_admin) + u8::from(saw_sts) + u8::from(saw_kms);
+        let family_count = u8::from(saw_s3)
+            + u8::from(saw_express)
+            + u8::from(saw_vectors)
+            + u8::from(saw_admin)
+            + u8::from(saw_sts)
+            + u8::from(saw_kms);
 
         if family_count != 1 {
             return Some(ActionFamily::Mixed);
@@ -380,6 +388,9 @@ impl Statement {
 
         if saw_s3 {
             return Some(ActionFamily::S3);
+        }
+        if saw_express {
+            return Some(ActionFamily::S3Express);
         }
         if saw_vectors {
             return Some(ActionFamily::S3Vectors);
@@ -476,7 +487,7 @@ impl Statement {
                             && kms_resources.iter().any(|resource| match resource {
                                 Resource::All => true,
                                 Resource::Kms(pattern) => pattern == "*",
-                                Resource::S3(_) | Resource::S3Vectors(_) => false,
+                                Resource::S3(_) | Resource::S3Vectors(_) | Resource::S3Express(_) => false,
                             })
                     }
                 };

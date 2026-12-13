@@ -31,7 +31,10 @@
 
 use std::sync::Arc;
 
-use rustfs_gateway::{BoxFuture, CredentialLookup, CredentialProvider, Credentials, ProviderError, SessionBinding};
+use rustfs_gateway::{
+    BoxFuture, CredentialLookup, CredentialLookupContext, CredentialProvider, Credentials, ProviderError, SessionBinding,
+    SessionSurface,
+};
 use rustfs_iam::error::Error as IamError;
 use rustfs_iam::store::Store;
 use rustfs_iam::sys::IamSys;
@@ -43,6 +46,9 @@ use crate::root::{RootSource, is_usable_secret};
 /// The opaque issuer recorded in the [`rustfs_gateway::SessionBinding`] of every RustFS STS
 /// credential.
 pub const STS_SESSION_ISSUER: &str = "rustfs-sts";
+/// The opaque issuer recorded in the [`rustfs_gateway::SessionBinding`] of every RustFS S3 Express
+/// One Zone sealed session credential.
+pub const S3_EXPRESS_SESSION_ISSUER: &str = "rustfs-s3express";
 
 /// The narrow slice of IAM that a credential lookup needs.
 ///
@@ -173,6 +179,62 @@ fn to_gateway_credentials(access_key: &str, identity: &UserIdentity, valid: bool
 impl CredentialProvider for IamCredentials {
     fn lookup<'a>(&'a self, access_key_id: &'a str) -> BoxFuture<'a, Result<CredentialLookup, ProviderError>> {
         Box::pin(self.resolve(access_key_id))
+    }
+
+    fn lookup_with_context<'a>(
+        &'a self,
+        ctx: &'a CredentialLookupContext<'a>,
+    ) -> BoxFuture<'a, Result<CredentialLookup, ProviderError>> {
+        Box::pin(async move {
+            if ctx.session_surface == Some(SessionSurface::S3Express) {
+                // Never fall back to IAM user lookup for an S3 Express session token!
+                let Some(token) = ctx.session_token else {
+                    return Ok(CredentialLookup::NotFound);
+                };
+                let Some(bucket) = ctx.bucket else {
+                    return Ok(CredentialLookup::NotFound);
+                };
+                let engine = match rustfs_s3express::global_express_engine() {
+                    Some(e) => e,
+                    None => {
+                        rustfs_s3express::sync_global_express_state().await;
+                        match rustfs_s3express::global_express_engine() {
+                            Some(e) => e,
+                            None => return Ok(CredentialLookup::NotFound),
+                        }
+                    }
+                };
+                let mut verified = engine.verify_session_for_gateway(token, Some(ctx.access_key_id), bucket, None);
+                if matches!(verified, Err(rustfs_s3express::ExpressError::NoSuchBucket(_))) {
+                    // Cross-node bucket/AP creation cache miss: sync once from ECStore and retry!
+                    rustfs_s3express::sync_global_express_state().await;
+                    if let Some(refreshed) = rustfs_s3express::global_express_engine() {
+                        verified = refreshed.verify_session_for_gateway(token, Some(ctx.access_key_id), bucket, None);
+                    }
+                }
+                match verified {
+                    Ok(payload) => {
+                        if !is_usable_secret(payload.temp_secret_access_key.as_bytes()) {
+                            return Ok(CredentialLookup::NotFound);
+                        }
+                        let binding = SessionBinding::new(S3_EXPRESS_SESSION_ISSUER, payload.expires_at_unix)
+                            .map_err(|_| ProviderError::Backend)?;
+                        let creds = Credentials::new(ctx.access_key_id, payload.temp_secret_access_key.as_bytes())
+                            .map_err(|_| ProviderError::Backend)?
+                            .with_s3_express_session(token, binding)
+                            .map_err(|_| ProviderError::Backend)?;
+                        return Ok(CredentialLookup::Found(creds));
+                    }
+                    Err(rustfs_s3express::ExpressError::ServiceUnavailable(_)) => {
+                        return Err(ProviderError::Unavailable);
+                    }
+                    Err(_) => {
+                        return Ok(CredentialLookup::NotFound);
+                    }
+                }
+            }
+            self.resolve(ctx.access_key_id).await
+        })
     }
 }
 

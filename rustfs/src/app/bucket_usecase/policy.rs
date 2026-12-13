@@ -174,7 +174,7 @@ fn unconditional_denies_cover_resource(
             }
         }
         Resource::S3(_) => bucket_covered() && all_objects_covered(),
-        Resource::Kms(_) | Resource::S3Vectors(_) => true,
+        Resource::Kms(_) | Resource::S3Vectors(_) | Resource::S3Express(_) => true,
     }
 }
 

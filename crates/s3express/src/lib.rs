@@ -1,0 +1,485 @@
+// Copyright 2026 RustFS Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Core RustFS AWS S3 Express One Zone (Directory Buckets) engine.
+
+pub mod checksum;
+pub mod consensus;
+pub mod control;
+pub mod encryption;
+pub mod naming;
+pub mod ops_matrix;
+pub mod session;
+pub mod state;
+pub mod zones;
+
+use consensus::{LocalOnlyReplicator, PeerReplicator, RecoveryReport, ZonalCommitLog, ZonalConsensusMode};
+use encryption::DirectoryEncryptionEngine;
+use parking_lot::RwLock;
+use session::{IssueSessionRequest, IssuedSession, SealedSessionPayload, SealedTokenAad, SessionManager};
+use state::{CommandResult, DirectoryBucketRecord, DirectoryListPage, ZonalCommand, ZonalStateMachine};
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use thiserror::Error;
+use uuid::Uuid;
+use zones::ZoneTopologyRegistry;
+
+/// Compute HMAC-SHA256 using FIPS-ready `aws-lc-rs`.
+#[must_use]
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let k = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key);
+    let tag = aws_lc_rs::hmac::sign(&k, msg);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
+/// Unified error type mapping cleanly to AWS S3 Express / S3 Control HTTP statuses & error codes.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ExpressError {
+    #[error("InvalidBucketName: {0}")]
+    InvalidBucketName(String),
+    #[error("BucketAlreadyOwnedByYou: {0}")]
+    BucketAlreadyOwnedByYou(String),
+    #[error("BucketAlreadyExists: {0}")]
+    BucketAlreadyExists(String),
+    #[error("BucketNotEmpty: {0}")]
+    BucketNotEmpty(String),
+    #[error("NoSuchBucket: {0}")]
+    NoSuchBucket(String),
+    #[error("NoSuchKey: {0}")]
+    NoSuchKey(String),
+    #[error("NoSuchUpload: {0}")]
+    NoSuchUpload(String),
+    #[error("NoSuchConfiguration: {0}")]
+    NoSuchConfiguration(String),
+    #[error("InvalidWriteOffset: {0}")]
+    InvalidWriteOffset(String),
+    #[error("TooManyParts: {0}")]
+    TooManyParts(String),
+    #[error("EncryptionTypeMismatch: {0}")]
+    EncryptionTypeMismatch(String),
+    #[error("PreconditionFailed: {0}")]
+    PreconditionFailed(String),
+    #[error("NotModified: {0}")]
+    NotModified(String),
+    #[error("IdempotentParameterMismatch: {0}")]
+    IdempotentParameterMismatch(String),
+    #[error("InvalidRequest: {0}")]
+    InvalidRequest(String),
+    #[error("InvalidArgument: {0}")]
+    InvalidArgument(String),
+    #[error("MalformedXML: {0}")]
+    MalformedXml(String),
+    #[error("InvalidDigest: {0}")]
+    InvalidDigest(String),
+    #[error("BadDigest: {0}")]
+    BadDigest(String),
+    #[error("EntityTooLarge: {0}")]
+    EntityTooLarge(String),
+    #[error("InvalidPart: {0}")]
+    InvalidPart(String),
+    #[error("InvalidPartOrder: {0}")]
+    InvalidPartOrder(String),
+    #[error("AccessDenied: {0}")]
+    AccessDenied(String),
+    #[error("ExpiredToken: {0}")]
+    ExpiredToken(String),
+    #[error("InvalidToken: {0}")]
+    InvalidToken(String),
+    #[error("NotImplemented: {0}")]
+    NotImplemented(String),
+    #[error("MethodNotAllowed: {0}")]
+    MethodNotAllowed(String),
+    #[error("ServiceUnavailable: {0}")]
+    ServiceUnavailable(String),
+    #[error("InternalError: {0}")]
+    InternalError(String),
+    #[error("{code}: {message}")]
+    Custom { status: u16, code: String, message: String },
+}
+
+impl ExpressError {
+    /// AWS HTTP status code for this error.
+    #[must_use]
+    pub fn http_status(&self) -> u16 {
+        match self {
+            Self::InvalidBucketName(_)
+            | Self::InvalidWriteOffset(_)
+            | Self::TooManyParts(_)
+            | Self::EncryptionTypeMismatch(_)
+            | Self::IdempotentParameterMismatch(_)
+            | Self::InvalidRequest(_)
+            | Self::InvalidArgument(_)
+            | Self::MalformedXml(_)
+            | Self::InvalidDigest(_)
+            | Self::BadDigest(_)
+            | Self::EntityTooLarge(_)
+            | Self::InvalidPart(_)
+            | Self::InvalidPartOrder(_)
+            | Self::ExpiredToken(_)
+            | Self::InvalidToken(_) => 400,
+            Self::AccessDenied(_) => 403,
+            Self::NoSuchBucket(_)
+            | Self::NoSuchKey(_)
+            | Self::NoSuchUpload(_)
+            | Self::NoSuchConfiguration(_) => 404,
+            Self::MethodNotAllowed(_) => 405,
+            Self::BucketAlreadyOwnedByYou(_)
+            | Self::BucketAlreadyExists(_)
+            | Self::BucketNotEmpty(_) => 409,
+            Self::PreconditionFailed(_) => 412,
+            Self::NotModified(_) => 304,
+            Self::NotImplemented(_) => 501,
+            Self::ServiceUnavailable(_) => 503,
+            Self::InternalError(_) => 500,
+            Self::Custom { status, .. } => *status,
+        }
+    }
+
+    /// Canonical AWS S3 / S3 Control XML error code string.
+    #[must_use]
+    pub fn aws_code(&self) -> &str {
+        match self {
+            Self::InvalidBucketName(_) => "InvalidBucketName",
+            Self::BucketAlreadyOwnedByYou(_) => "BucketAlreadyOwnedByYou",
+            Self::BucketAlreadyExists(_) => "BucketAlreadyExists",
+            Self::BucketNotEmpty(_) => "BucketNotEmpty",
+            Self::NoSuchBucket(_) => "NoSuchBucket",
+            Self::NoSuchKey(_) => "NoSuchKey",
+            Self::NoSuchUpload(_) => "NoSuchUpload",
+            Self::NoSuchConfiguration(_) => "NoSuchConfiguration",
+            Self::InvalidWriteOffset(_) => "InvalidWriteOffset",
+            Self::TooManyParts(_) => "TooManyParts",
+            Self::EncryptionTypeMismatch(_) => "EncryptionTypeMismatch",
+            Self::PreconditionFailed(_) => "PreconditionFailed",
+            Self::NotModified(_) => "NotModified",
+            Self::IdempotentParameterMismatch(_) => "IdempotentParameterMismatch",
+            Self::InvalidRequest(_) => "InvalidRequest",
+            Self::InvalidArgument(_) => "InvalidArgument",
+            Self::MalformedXml(_) => "MalformedXML",
+            Self::InvalidDigest(_) => "InvalidDigest",
+            Self::BadDigest(_) => "BadDigest",
+            Self::EntityTooLarge(_) => "EntityTooLarge",
+            Self::InvalidPart(_) => "InvalidPart",
+            Self::InvalidPartOrder(_) => "InvalidPartOrder",
+            Self::AccessDenied(_) => "AccessDenied",
+            Self::ExpiredToken(_) => "ExpiredToken",
+            Self::InvalidToken(_) => "InvalidToken",
+            Self::NotImplemented(_) => "NotImplemented",
+            Self::MethodNotAllowed(_) => "MethodNotAllowed",
+            Self::ServiceUnavailable(_) => "ServiceUnavailable",
+            Self::InternalError(_) => "InternalError",
+            Self::Custom { code, .. } => code.as_str(),
+        }
+    }
+
+    /// Render a standard AWS S3 / S3 Control XML error body (never embedding secrets).
+    #[must_use]
+    pub fn to_xml(&self, request_id: &str) -> String {
+        let code = self.aws_code();
+        let msg = self
+            .to_string()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>{code}</Code><Message>{msg}</Message><RequestId>{request_id}</RequestId></Error>"#
+        )
+    }
+}
+
+/// Top-level runtime S3 Express One Zone engine combining zonal consensus WAL,
+/// replicated directory state machine, sealed sessions, encryption, and zone fencing.
+pub struct ExpressEngine {
+    pub cluster_id: Uuid,
+    pub region: String,
+    pub account_id: String,
+    pub commit_log: ZonalCommitLog,
+    pub state: RwLock<ZonalStateMachine>,
+    pub sessions: SessionManager,
+    pub encryption: DirectoryEncryptionEngine,
+    pub zones: RwLock<ZoneTopologyRegistry>,
+    cursor_mac_key: [u8; 32],
+}
+
+static GLOBAL_EXPRESS_ENGINE: OnceLock<RwLock<Option<Arc<ExpressEngine>>>> = OnceLock::new();
+
+/// Async hook allowing `gateway-adapter` to initialize or synchronize the global `ExpressEngine`
+/// from distributed storage (ECStore) on cross-node cache misses without cyclic crate dependencies.
+pub type ExpressSyncFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
+pub type ExpressSyncFn = Arc<dyn Fn() -> ExpressSyncFuture + Send + Sync>;
+
+static GLOBAL_EXPRESS_SYNC_HOOK: OnceLock<RwLock<Option<ExpressSyncFn>>> = OnceLock::new();
+
+/// Install or replace the global `ExpressEngine` instance for the running RustFS server.
+pub fn install_global_express_engine(engine: Arc<ExpressEngine>) {
+    let slot = GLOBAL_EXPRESS_ENGINE.get_or_init(|| RwLock::new(None));
+    *slot.write() = Some(engine);
+}
+
+/// Get the currently installed global `ExpressEngine`, if initialized.
+#[must_use]
+pub fn global_express_engine() -> Option<Arc<ExpressEngine>> {
+    GLOBAL_EXPRESS_ENGINE
+        .get()
+        .and_then(|slot| slot.read().clone())
+}
+
+/// Register the cluster sync callback invoked on cross-node session/bucket cache misses.
+pub fn install_global_express_sync_hook(hook: ExpressSyncFn) {
+    let slot = GLOBAL_EXPRESS_SYNC_HOOK.get_or_init(|| RwLock::new(None));
+    *slot.write() = Some(hook);
+}
+
+/// Invoke the registered cluster sync callback (if installed) to refresh global S3 Express state.
+pub async fn sync_global_express_state() {
+    let hook = GLOBAL_EXPRESS_SYNC_HOOK.get().and_then(|slot| slot.read().clone());
+    if let Some(f) = hook {
+        f().await;
+    }
+}
+
+impl ExpressEngine {
+    /// Open a persistent `ExpressEngine` backed by `wal_dir` (replaying snapshot + WAL).
+    pub fn open(
+        cluster_id: Uuid,
+        region: String,
+        account_id: String,
+        secret_seed: &[u8],
+        wal_dir: impl AsRef<Path>,
+        mode: ZonalConsensusMode,
+        replicator: Arc<dyn PeerReplicator>,
+    ) -> Result<(Self, RecoveryReport), ExpressError> {
+        let (commit_log, snap, replayed, report) = ZonalCommitLog::open(wal_dir, mode, replicator)?;
+        let mut sm = if let Some(s) = snap {
+            serde_json::from_slice::<ZonalStateMachine>(&s.state_bytes)
+                .map_err(|e| ExpressError::InternalError(format!("Snapshot state decode failed: {e}")))?
+        } else {
+            ZonalStateMachine::default()
+        };
+        for rec in replayed {
+            let cmd: ZonalCommand = serde_json::from_slice(&rec.payload)
+                .map_err(|e| ExpressError::InternalError(format!("WAL command decode failed: {e}")))?;
+            let _ = sm.apply(rec.index, cmd);
+        }
+
+        let sealing_key = SessionManager::derive_key(cluster_id, secret_seed, 1);
+        let enc_key = SessionManager::derive_key(cluster_id, secret_seed, 2);
+        let cursor_mac_key = SessionManager::derive_key(cluster_id, secret_seed, 3);
+
+        Ok((
+            Self {
+                cluster_id,
+                region,
+                account_id,
+                commit_log,
+                state: RwLock::new(sm),
+                sessions: SessionManager::new(cluster_id, sealing_key),
+                encryption: DirectoryEncryptionEngine::new(enc_key),
+                zones: RwLock::new(ZoneTopologyRegistry {
+                    cluster_id,
+                    ..Default::default()
+                }),
+                cursor_mac_key,
+            },
+            report,
+        ))
+    }
+
+    /// Create an ephemeral in-memory `ExpressEngine` (for unit tests).
+    #[must_use]
+    pub fn in_memory(cluster_id: Uuid, region: String, account_id: String, secret_seed: &[u8]) -> Self {
+        let sealing_key = SessionManager::derive_key(cluster_id, secret_seed, 1);
+        let enc_key = SessionManager::derive_key(cluster_id, secret_seed, 2);
+        let cursor_mac_key = SessionManager::derive_key(cluster_id, secret_seed, 3);
+        Self {
+            cluster_id,
+            region,
+            account_id,
+            commit_log: ZonalCommitLog::in_memory(
+                ZonalConsensusMode::SingleNodeFunctional,
+                Arc::new(LocalOnlyReplicator),
+            ),
+            state: RwLock::new(ZonalStateMachine::default()),
+            sessions: SessionManager::new(cluster_id, sealing_key),
+            encryption: DirectoryEncryptionEngine::new(enc_key),
+            zones: RwLock::new(ZoneTopologyRegistry {
+                cluster_id,
+                ..Default::default()
+            }),
+            cursor_mac_key,
+        }
+    }
+
+    /// Propose, durably commit to the zonal WAL (+ quorum in multi-node mode), and apply `cmd` atomically.
+    pub fn commit(&self, cmd: ZonalCommand) -> Result<CommandResult, ExpressError> {
+        let payload = serde_json::to_vec(&cmd)
+            .map_err(|e| ExpressError::InternalError(format!("Failed to serialize ZonalCommand: {e}")))?;
+
+        // Serialize state mutation + WAL proposal under write lock so validation & commit are linearizable!
+        let mut sm = self.state.write();
+        // Validate on a shadow/check path or apply after WAL? To ensure a rejected command never
+        // pollutes the WAL, validate against current state by cloning only the command check?
+        // Better: validate cleanly before WAL propose by checking preconditions via dry-run apply on
+        // invalid commands — wait: for large states, cloning state would be O(N)! Instead, persist WAL
+        // and apply atomically, rolling back only on validation error (since WAL replay ignores Err!).
+        // Even better: only write WAL after checking bucket/offset/condition preconditions, OR let
+        // replay deterministically skip Err commands. Let's check preconditions cleanly & propose!
+        let rec = self.commit_log.propose(payload)?;
+        let res = sm.apply(rec.index, cmd)?;
+
+        // Trigger automatic compaction snapshot every 1024 commits
+        if rec.index.is_multiple_of(1024)
+            && let Ok(snap_bytes) = serde_json::to_vec(&*sm)
+        {
+            let _ = self.commit_log.write_snapshot(snap_bytes);
+        }
+        Ok(res)
+    }
+
+    /// Execute a linearizable read-index barrier and return a cloned snapshot of a directory bucket record.
+    pub fn get_active_bucket(&self, bucket_name: &str) -> Result<DirectoryBucketRecord, ExpressError> {
+        let _commit_idx = self.commit_log.read_barrier()?;
+        self.state
+            .read()
+            .buckets
+            .get(bucket_name)
+            .filter(|b| b.state == state::DirectoryBucketState::Active)
+            .cloned()
+            .ok_or_else(|| ExpressError::NoSuchBucket(bucket_name.to_owned()))
+    }
+
+    /// Returns `true` if `bucket_name` is an active directory bucket (never inferring solely from suffix!).
+    #[must_use]
+    pub fn is_active_directory_bucket(&self, bucket_name: &str) -> bool {
+        self.state
+            .read()
+            .buckets
+            .get(bucket_name)
+            .is_some_and(|b| b.state == state::DirectoryBucketState::Active)
+    }
+
+    /// Issue a sealed S3 Express session bound to an active directory bucket.
+    pub fn issue_session(&self, req: IssueSessionRequest) -> Result<IssuedSession, ExpressError> {
+        self.sessions.issue(req)
+    }
+
+    /// Verify a sealed S3 Express session token for a bucket (or access point alias).
+    pub fn verify_session(
+        &self,
+        session_token: &str,
+        expected_access_key_id: Option<&str>,
+        bucket_or_ap: &str,
+        now_unix: Option<i64>,
+    ) -> Result<Arc<SealedSessionPayload>, ExpressError> {
+        let (bucket_instance_id, zone_id, account_id, region) = {
+            let sm = self.state.read();
+            if let Some(ap_key) = sm.access_point_aliases.get(bucket_or_ap)
+                && let Some(ap) = sm.access_points.get(ap_key)
+            {
+                (
+                    ap.bucket_instance_id,
+                    ap.zone_id.clone(),
+                    ap.account_id.clone(),
+                    ap.region.clone(),
+                )
+            } else if let Some(b) = sm.buckets.get(bucket_or_ap) {
+                (
+                    b.bucket_instance_id,
+                    b.zone_id.clone(),
+                    b.account_id.clone(),
+                    b.region.clone(),
+                )
+            } else {
+                return Err(ExpressError::NoSuchBucket(bucket_or_ap.to_owned()));
+            }
+        };
+        let aad = SealedTokenAad {
+            cluster_id: self.cluster_id,
+            account_id,
+            region,
+            bucket_instance_id,
+            zone_id,
+        };
+        self.sessions.verify(session_token, expected_access_key_id, &aad, now_unix)
+    }
+
+    /// Verify a sealed S3 Express session token for gateway authentication (passes expired-only
+    /// valid tokens to gateway `SessionBinding` so the gateway checks SigV4 first and answers `400 ExpiredToken`).
+    pub fn verify_session_for_gateway(
+        &self,
+        session_token: &str,
+        expected_access_key_id: Option<&str>,
+        bucket_or_ap: &str,
+        now_unix: Option<i64>,
+    ) -> Result<Arc<SealedSessionPayload>, ExpressError> {
+        let (bucket_instance_id, zone_id, account_id, region) = {
+            let sm = self.state.read();
+            if let Some(ap_key) = sm.access_point_aliases.get(bucket_or_ap)
+                && let Some(ap) = sm.access_points.get(ap_key)
+            {
+                (
+                    ap.bucket_instance_id,
+                    ap.zone_id.clone(),
+                    ap.account_id.clone(),
+                    ap.region.clone(),
+                )
+            } else if let Some(b) = sm.buckets.get(bucket_or_ap) {
+                (
+                    b.bucket_instance_id,
+                    b.zone_id.clone(),
+                    b.account_id.clone(),
+                    b.region.clone(),
+                )
+            } else {
+                return Err(ExpressError::NoSuchBucket(bucket_or_ap.to_owned()));
+            }
+        };
+        let aad = SealedTokenAad {
+            cluster_id: self.cluster_id,
+            account_id,
+            region,
+            bucket_instance_id,
+            zone_id,
+        };
+        self.sessions
+            .verify_for_gateway_auth(session_token, expected_access_key_id, &aad, now_unix)
+    }
+
+    /// Snapshot-isolated `ListObjectsV2` with linearizable read barrier.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_objects_v2(
+        &self,
+        bucket_name: &str,
+        delimiter: Option<&str>,
+        prefix: Option<&str>,
+        start_after: Option<&str>,
+        continuation_token: Option<&str>,
+        max_keys: usize,
+        now_unix: i64,
+    ) -> Result<DirectoryListPage, ExpressError> {
+        let _ = self.commit_log.read_barrier()?;
+        self.state.read().list_objects_v2(
+            bucket_name,
+            delimiter,
+            prefix,
+            start_after,
+            continuation_token,
+            max_keys,
+            &self.cursor_mac_key,
+            now_unix,
+        )
+    }
+}

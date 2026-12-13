@@ -749,6 +749,7 @@ pub struct RuntimeCapabilitiesResponse {
     pub diagnostic_probes: DiagnosticProbeCapabilities,
     pub inspect_archive: super::inspect_archive::InspectArchiveCapability,
     pub storage_classes: StorageClassCapabilities,
+    pub s3_express: S3ExpressCapabilities,
     pub site_replication_repair: SiteReplicationRepairCapabilities,
     pub cluster_snapshot_path: String,
     pub cluster_snapshot_summary: Option<CapabilityStatus>,
@@ -1053,6 +1054,62 @@ impl StorageClassCapabilities {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct S3ExpressZonePoolCapability {
+    pub zone_id: String,
+    pub pool_uuids: Vec<String>,
+    pub pool_indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct S3ExpressCapabilities {
+    pub contract_version: u32,
+    pub status: CapabilityStatus,
+    pub directory_read_v1: bool,
+    pub directory_write_v1: bool,
+    pub available_zones: Vec<String>,
+    pub zones: Vec<S3ExpressZonePoolCapability>,
+}
+
+impl S3ExpressCapabilities {
+    fn current() -> Self {
+        let (available_zones, zones) = if let Some(engine) = rustfs_s3express::global_express_engine() {
+            let reg = engine.zones.read();
+            let azs = reg.available_zones();
+            let zlist = azs
+                .iter()
+                .map(|z| S3ExpressZonePoolCapability {
+                    zone_id: z.clone(),
+                    pool_uuids: reg.active_pools_in_zone(z).into_iter().map(|u| u.to_string()).collect(),
+                    pool_indices: reg.active_pool_indices_in_zone(z),
+                })
+                .collect();
+            (azs, zlist)
+        } else {
+            let default_zone = std::env::var(rustfs_s3express::zones::ENV_RUSTFS_ZONE_ID)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "use1-az1".to_owned());
+            (
+                vec![default_zone.clone()],
+                vec![S3ExpressZonePoolCapability {
+                    zone_id: default_zone,
+                    pool_uuids: Vec::new(),
+                    pool_indices: vec![0],
+                }],
+            )
+        };
+        Self {
+            contract_version: 1,
+            status: CapabilityStatus::supported().with_reason("S3 Express One Zone directory buckets enabled"),
+            directory_read_v1: true,
+            directory_write_v1: true,
+            available_zones,
+            zones,
+        }
+    }
+}
+
 pub struct RuntimeCapabilitiesHandler {}
 
 pub(crate) fn build_runtime_capabilities_response()
@@ -1087,6 +1144,7 @@ pub(crate) fn build_runtime_capabilities_response()
             diagnostic_probes: DiagnosticProbeCapabilities::current(),
             inspect_archive: super::inspect_archive::InspectArchiveCapability::current(local_drive_count),
             storage_classes: StorageClassCapabilities::current(),
+            s3_express: S3ExpressCapabilities::current(),
             site_replication_repair: SiteReplicationRepairCapabilities::current(),
             cluster_snapshot_path: usecase.cluster_snapshot_route().to_string(),
             cluster_snapshot_summary: cluster_snapshot_discovery.summary,
