@@ -7671,6 +7671,11 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(storage_class_env)]
     async fn existing_multipart_uploads_remain_readable_and_fenced_during_rebalance() {
+        // Keep the multi-pool fixture off the default test thread's stack.
+        Box::pin(multipart_rebalance_case()).await;
+    }
+
+    async fn multipart_rebalance_case() {
         use crate::storage_api_contracts::multipart::{CompletePart, MultipartAbortAuthorization, MultipartOwner, PartInfo};
 
         struct RejectAbort;
