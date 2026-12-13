@@ -250,7 +250,7 @@ where
     /// This setting is configured in a [`SETTINGS_MAX_CONCURRENT_STREAMS` parameter][1] in a `SETTINGS` frame,
     /// and may change throughout the connection lifetime.
     ///
-    /// [1]: https://datatracker.ietf.org/doc/html/rfc7540#section-5.1.2
+    /// [1]: https://datatracker.ietf.org/doc/html/rfc9113#section-5.1.2
     pub fn current_max_send_streams(&self) -> usize {
         self.inner.1.current_max_send_streams()
     }
@@ -260,7 +260,7 @@ where
     /// This setting is configured in a [`SETTINGS_MAX_CONCURRENT_STREAMS` parameter][1] in a `SETTINGS` frame,
     /// and may change throughout the connection lifetime.
     ///
-    /// [1]: https://datatracker.ietf.org/doc/html/rfc7540#section-5.1.2
+    /// [1]: https://datatracker.ietf.org/doc/html/rfc9113#section-5.1.2
     pub fn current_max_recv_streams(&self) -> usize {
         self.inner.1.current_max_recv_streams()
     }
@@ -312,6 +312,11 @@ where
             timer: Time::Empty,
             h2_builder: proto::h2::client::Config::default(),
         }
+    }
+
+    /// Returns the executor this builder was created with.
+    pub fn executor(&self) -> &Ex {
+        &self.exec
     }
 
     /// Provide a timer to execute background HTTP2 tasks.

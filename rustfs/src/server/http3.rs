@@ -432,7 +432,7 @@ pub(super) mod tests {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
         let der = cert.cert.der().clone();
-        let mut tls = rustls::ServerConfig::builder()
+        let mut tls = rustfs_tls_runtime::server_config_builder()?
             .with_no_client_auth()
             .with_single_cert(vec![der.clone()], PrivateKeyDer::try_from(cert.signing_key.serialize_der())?)?;
         tls.alpn_protocols = vec![b"h3".to_vec()];
@@ -447,7 +447,7 @@ pub(super) mod tests {
         for cert in certs {
             roots.add(cert)?;
         }
-        let mut tls = rustls::ClientConfig::builder()
+        let mut tls = rustfs_tls_runtime::client_config_builder()?
             .with_root_certificates(roots)
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"h3".to_vec()];

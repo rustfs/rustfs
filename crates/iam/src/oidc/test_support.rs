@@ -359,14 +359,20 @@ where
     let certified =
         rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).expect("generate OIDC TLS test certificate");
     let cert_pem = certified.cert.pem();
-    let server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![certified.cert.der().clone()],
-            rustls_pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
-                .expect("convert OIDC TLS test private key"),
-        )
-        .expect("build OIDC TLS mock server config");
+    let server_config = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .expect("installed test TLS provider"),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("test TLS protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![certified.cert.der().clone()],
+        rustls_pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+            .expect("convert OIDC TLS test private key"),
+    )
+    .expect("build OIDC TLS mock server config");
 
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(listener) => listener,

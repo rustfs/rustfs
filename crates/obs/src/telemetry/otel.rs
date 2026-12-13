@@ -871,10 +871,16 @@ mod tests {
         let ca_pem = certified.cert.pem();
         let private_key = rustls_pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
             .expect("convert TLS server private key");
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certified.cert.der().clone()], private_key)
-            .expect("build TLS server config");
+        let config = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .expect("installed test TLS provider"),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("test TLS protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![certified.cert.der().clone()], private_key)
+        .expect("build TLS server config");
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind TLS test server");
         let endpoint = format!("https://{}", listener.local_addr().expect("read TLS test server address"));

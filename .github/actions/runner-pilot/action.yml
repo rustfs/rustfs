@@ -75,13 +75,13 @@ runs:
       if: inputs.workload != 'probe'
       uses: rustfs/setup-protoc@a3705324d8f9bf5b6c3573fb6cf8ae421db55dd6 # v3.0.1
       with:
-        version: "35.1"
+        version: "37.0"
         repo-token: ${{ github.token }}
     - name: Install the fixed flatbuffer compiler
       if: inputs.workload != 'probe'
       uses: Nugine/setup-flatc@698800de72a96bfb22cf60431dc21a2ff9a7e07b # v1
       with:
-        version: "25.12.19"
+        version: "26.12.11"
     - name: Install the requested exact Rust toolchain
       if: inputs.workload != 'probe'
       uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable

@@ -7314,7 +7314,8 @@ mod tests {
                 rustls::pki_types::CertificateDer::from_pem_file(directory.path().join(rustfs_config::RUSTFS_TLS_CERT))
                     .map_err(Error::other)?;
             roots.add(certificate).map_err(Error::other)?;
-            let mut config = rustls::ClientConfig::builder()
+            let mut config = rustfs_tls_runtime::client_config_builder()
+                .expect("test TLS client provider")
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             config.alpn_protocols = vec![b"h2".to_vec()];

@@ -522,7 +522,7 @@ dependencies = [
  "arrow-data",
  "arrow-schema",
  "arrow-select",
- "flatbuffers",
+ "flatbuffers 25.12.19",
  "lz4_flex",
  "zstd 0.13.4",
 ]
@@ -2201,9 +2201,9 @@ dependencies = [
 
 [[package]]
 name = "chrono"
-version = "0.4.46"
+version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
+checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
  "js-sys",
@@ -4274,7 +4274,7 @@ dependencies = [
  "bytes",
  "clap",
  "data-encoding",
- "flatbuffers",
+ "flatbuffers 26.12.11",
  "flate2",
  "futures",
  "hex-simd",
@@ -4617,6 +4617,16 @@ name = "flatbuffers"
 version = "25.12.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35f6839d7b3b98adde531effaf34f0c2badc6f4735d26fe74709d8e513a96ef3"
+dependencies = [
+ "bitflags 2.13.2",
+ "rustc_version",
+]
+
+[[package]]
+name = "flatbuffers"
+version = "26.12.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b0b29c95a6f9bbe80ede8bc6954f7d58185a9efa2b6de5d37f5fc4234c52a60"
 dependencies = [
  "bitflags 2.13.2",
  "rustc_version",
@@ -5637,7 +5647,7 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.12.0"
+version = "1.13.1"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -10661,7 +10671,7 @@ dependencies = [
  "datafusion",
  "ed25519-dalek",
  "faster-hex",
- "flatbuffers",
+ "flatbuffers 26.12.11",
  "flate2",
  "futures",
  "futures-lite",
@@ -10947,6 +10957,7 @@ dependencies = [
  "rustfs-mimalloc",
  "rustfs-s3-ops",
  "rustfs-signer",
+ "rustfs-tls-runtime",
  "rustfs-utils",
  "rustix",
  "rustls",
@@ -11097,7 +11108,7 @@ dependencies = [
  "bytesize",
  "criterion",
  "faster-hex",
- "flatbuffers",
+ "flatbuffers 26.12.11",
  "futures",
  "futures-util",
  "google-cloud-auth",
@@ -12010,6 +12021,7 @@ dependencies = [
  "reqwest",
  "rustfs-signer",
  "rustfs-storage-api",
+ "rustfs-tls-runtime",
  "rustfs-utils",
  "rustls",
  "rustls-pki-types",
@@ -12132,7 +12144,7 @@ dependencies = [
 name = "rustfs-protos"
 version = "1.1.0"
 dependencies = [
- "flatbuffers",
+ "flatbuffers 26.12.11",
  "hyper",
  "hyper-util",
  "prost 0.14.6",
@@ -12327,7 +12339,7 @@ dependencies = [
  "chrono",
  "crc-fast",
  "datafusion",
- "flatbuffers",
+ "flatbuffers 25.12.19",
  "flate2",
  "futures",
  "futures-core",
@@ -12997,9 +13009,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.48"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -14797,9 +14809,9 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tonic"
-version = "0.14.9"
+version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2cdfc673aabd30fe8fee92e65837b644c37c5d47f0f97ae6d5e0f1237d15e1b"
+checksum = "4afa42e3e9b8699a6306ba7dc44fb6f276300b0e1ea1a53f6e7a1571575c7673"
 dependencies = [
  "async-trait",
  "axum",
@@ -14842,9 +14854,9 @@ dependencies = [
 
 [[package]]
 name = "tonic-prost"
-version = "0.14.9"
+version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eba464054e2226f182a34489b8b079bf4c6e3e7ab5fd7fc30e024f24aa92a484"
+checksum = "661635665bad9a3fe07d971e82b445144a7821a2e30658a8ba42ac16a7018179"
 dependencies = [
  "bytes",
  "prost 0.14.6",
@@ -14853,9 +14865,9 @@ dependencies = [
 
 [[package]]
 name = "tonic-prost-build"
-version = "0.14.9"
+version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ea216ddc448e08e7839ab09e20e60b06b6a1c32745ccb212c0ebd161c199f1b"
+checksum = "9dd5b286cbca4792d6754dd3d65bd3f5ecf0c5166b5e25494bff9458a3f7c87d"
 dependencies = [
  "prettyplease 0.2.37",
  "proc-macro2",

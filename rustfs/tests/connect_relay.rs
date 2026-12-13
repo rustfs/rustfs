@@ -152,7 +152,8 @@ fn trusted(key: &SigningKey) -> TrustedReceiptSigner {
 async fn http_relay_preserves_session_origin_and_credentials_across_retry() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let certificate = generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-    let config = rustls::ServerConfig::builder()
+    let config = rustfs_tls_runtime::server_config_builder()
+        .expect("test TLS server provider")
         .with_no_client_auth()
         .with_single_cert(
             vec![certificate.cert.der().clone()],
