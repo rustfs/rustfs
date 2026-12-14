@@ -36,10 +36,13 @@ use std::time::Duration;
 const SECRET: &str = "s3-extension-secret";
 
 /// Every request shape the extension routes claim, with `{b}` standing for the bucket.
-const ROUTES: [(Method, &str); 10] = [
+const ROUTES: [(Method, &str); 13] = [
     (Method::PUT, "/{b}?replication-reset"),
+    (Method::PUT, "/{b}/?replication-reset"),
     (Method::GET, "/{b}?replication-reset-status"),
+    (Method::GET, "/{b}/?replication-reset-status"),
     (Method::GET, "/{b}?replication-metrics=2"),
+    (Method::GET, "/{b}/?replication-metrics=2"),
     (Method::GET, "/{b}?replication-metrics"),
     (Method::GET, "/{b}?replication-check"),
     (Method::GET, "/?events=s3:ObjectCreated:*"),
@@ -245,6 +248,8 @@ fn extension_routes_are_not_claimed_for_other_methods_or_sub_resources() {
         (Method::GET, "/demo-bucket?replication-metrics=3"),
         (Method::GET, "/demo-bucket?replication-check=1"),
         (Method::GET, "/demo-bucket/object?replication-metrics"),
+        (Method::GET, "/demo-bucket/object/?replication-metrics=2"),
+        (Method::GET, "/demo-bucket//?replication-reset-status"),
         (Method::GET, "/demo-bucket/object?events=s3:ObjectCreated:*"),
         (Method::PUT, "/?events=s3:ObjectCreated:*"),
         (Method::GET, "/demo-bucket?replication-status"),
@@ -343,6 +348,18 @@ fn extension_routes_authorize_each_route_with_its_own_action() {
         // The fully permitted caller reaches each handler's first decision.
         for (method, template, expected) in [
             (Method::PUT, "/{b}?replication-reset", S3ErrorCode::ReplicationConfigurationNotFoundError),
+            (Method::PUT, "/{b}/?replication-reset", S3ErrorCode::ReplicationConfigurationNotFoundError),
+            (
+                Method::GET,
+                "/{b}/?replication-reset-status",
+                S3ErrorCode::ReplicationConfigurationNotFoundError,
+            ),
+            (
+                Method::GET,
+                "/{b}/?replication-metrics=2",
+                S3ErrorCode::ReplicationConfigurationNotFoundError,
+            ),
+            (Method::GET, "/{b}/?replication-check", S3ErrorCode::InvalidRequest),
             (
                 Method::GET,
                 "/{b}?replication-reset-status",

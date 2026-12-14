@@ -49,16 +49,23 @@ pub(crate) async fn read_compatible_admin_body(
     path: &str,
     secret_key: &str,
 ) -> S3Result<Vec<u8>> {
+    let body = read_admin_body(input, max_len).await?;
+    decode_compatible_admin_body(body, path, secret_key).await
+}
+
+async fn read_admin_body(input: impl Into<rustfs_s3_types::Body>, max_len: usize) -> S3Result<bytes::Bytes> {
     // Callers pass an owned body. One length limit applies to every read.
     let mut input: rustfs_s3_types::Body = input.into();
-    let body = input.store_all_limited(max_len).await.map_err(|e| {
+    input.store_all_limited(max_len).await.map_err(|e| {
         if e.is::<rustfs_s3_types::BodyTooLarge>() {
             s3_error!(InvalidRequest, "failed to read request body: length limit exceeded")
         } else {
             s3_error!(InvalidRequest, "failed to read request body: {}", e)
         }
-    })?;
+    })
+}
 
+async fn decode_compatible_admin_body(body: bytes::Bytes, path: &str, secret_key: &str) -> S3Result<Vec<u8>> {
     if is_compat_admin_request(path) {
         let permit = ADMIN_DECRYPT_PERMITS.acquire();
         let permit = tokio::time::timeout(ADMIN_DECRYPT_WAIT, permit)
@@ -79,6 +86,24 @@ pub(crate) async fn read_compatible_admin_body(
     } else {
         Ok(body.to_vec())
     }
+}
+
+/// Reads the body of an admin endpoint whose body is optional.
+///
+/// MinIO's admin client sends such a request with no body at all, so an empty
+/// body on the MinIO-compatible path holds no encrypted payload: it is returned
+/// as-is. A body that holds bytes is decoded like any other compatible request.
+pub(crate) async fn read_optional_compatible_admin_body(
+    input: impl Into<rustfs_s3_types::Body>,
+    max_len: usize,
+    path: &str,
+    secret_key: &str,
+) -> S3Result<Vec<u8>> {
+    let body = read_admin_body(input, max_len).await?;
+    if body.is_empty() {
+        return Ok(Vec::new());
+    }
+    decode_compatible_admin_body(body, path, secret_key).await
 }
 
 pub(crate) fn encode_compatible_admin_payload(path: &str, secret_key: &str, data: Vec<u8>) -> S3Result<(Vec<u8>, &'static str)> {
@@ -221,6 +246,35 @@ mod tests {
                 .expect("decode payload");
 
         assert_eq!(decoded, payload);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(admin_decrypt)]
+    async fn optional_compat_body_is_not_decrypted_when_empty() {
+        let path = "/minio/admin/v3/replication/diff";
+
+        // What the MinIO admin client sends for a body-less POST.
+        let empty = read_optional_compatible_admin_body(Body::empty(), 1024, path, "secret")
+            .await
+            .expect("an empty body holds no payload to decrypt");
+        assert!(empty.is_empty());
+
+        let encrypted = encrypt_stream_io(b"secret", b"{}").expect("encrypt compatible request");
+        let decoded = read_optional_compatible_admin_body(Body::from(encrypted), 1024, path, "secret")
+            .await
+            .expect("a compatible payload is still decrypted");
+        assert_eq!(decoded, b"{}");
+
+        let error = read_optional_compatible_admin_body(Body::from(String::from("{}")), 1024, path, "secret")
+            .await
+            .expect_err("a body that holds bytes must still be a compatible payload");
+        assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
+
+        // A required body keeps rejecting an empty compatible request.
+        let required = read_compatible_admin_body(Body::empty(), 1024, path, "secret")
+            .await
+            .expect_err("an endpoint that requires a payload must not accept an empty one");
+        assert_eq!(required.code(), &S3ErrorCode::InvalidRequest);
     }
 
     #[tokio::test]

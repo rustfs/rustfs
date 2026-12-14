@@ -367,6 +367,8 @@ impl GatewayStack {
         if self.control_plane {
             control_plane::attach_head(&mut request);
         }
+        // Read after `attach_head`, which leaves a repeated `Authorization` anonymous.
+        let signed_empty_payload = self.control_plane && control_plane::signs_the_empty_payload_without_a_length(&request);
         let extensions = request.extensions_mut();
         extensions.remove::<KeystoneEstablished>();
         extensions.remove::<OwnedKeystoneIdentity>();
@@ -429,7 +431,11 @@ impl GatewayStack {
             // left unread in a detached task of its own, which takes the body away from
             // `EarlyResponseBodyService`, the drain the HTTP/1-2 shutdown accounting owns. The
             // adapter's connection verdict is kept.
-            let mut response = service.call(request).await;
+            let mut response = if signed_empty_payload {
+                service.call(request.map(control_plane::SignedEmptyBody::new)).await
+            } else {
+                service.call(request).await
+            };
             if track_plaintext_post_ssec && is_plaintext_ssec_refusal_response(&response) {
                 report_plaintext_ssec();
             }

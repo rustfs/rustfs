@@ -72,6 +72,7 @@ fn host_with_router(mut router: S3Router<AdminOperation>) -> GatewayStack {
         (Method::POST, "/"),
         (Method::GET, "/rustfs/admin/v3/object-zip-downloads/{file}"),
         (Method::GET, "/rustfs/admin/v3/oidc/providers"),
+        (Method::PUT, "/rustfs/admin/v3/site-replication/peer/bucket-ops"),
     ] {
         router.insert(method, path, AdminOperation(&PROBE)).expect("a probe route");
     }
@@ -412,7 +413,7 @@ where
 
 /// `request` carrying `size` bytes in a body that declares no length, and the count of the bytes
 /// read from it.
-fn unsized_body(request: Request<Empty<Bytes>>, size: usize) -> (Request<CountedBody>, Arc<std::sync::atomic::AtomicUsize>) {
+fn unsized_body<B>(request: Request<B>, size: usize) -> (Request<CountedBody>, Arc<std::sync::atomic::AtomicUsize>) {
     let (body, taken) = CountedBody::new(size);
     let (mut parts, _) = request.into_parts();
     parts
@@ -489,6 +490,45 @@ async fn a_signed_unsized_admin_body_is_refused_unread_as_legacy_refuses_it() {
         assert_eq!(taken.load(Ordering::SeqCst), 0, "{size}: the body was read");
         assert!(seen.is_empty(), "{size}: {seen:?}");
     }
+}
+
+/// A site-replication peer bucket operation as MinIO's admin client sends it, and every other
+/// body-less admin `PUT` or `POST` of that client: header-signed over the SHA-256 of the empty
+/// payload, in a chunked transfer of `size` bytes that states no `Content-Length`.
+fn minio_peer_bucket_op(size: usize) -> (Request<CountedBody>, Arc<std::sync::atomic::AtomicUsize>) {
+    let mut signed = signed_body_request(
+        Method::PUT,
+        "/minio/admin/v3/site-replication/peer/bucket-ops",
+        "api-version=1&bucket=peer-bucket&operation=make-with-versioning",
+        ROOT_ACCESS_KEY,
+        ROOT_SECRET_KEY,
+        Bytes::new(),
+    );
+    signed.headers_mut().remove(http::header::CONTENT_LENGTH);
+    unsized_body(signed, size)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_signed_unsized_admin_request_over_the_empty_payload_digest_reaches_the_handler() {
+    let (request, _) = minio_peer_bucket_op(0);
+    let ((status, body), seen) = served_body(request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].starts_with("PUT /minio/admin/v3/site-replication/peer/bucket-ops?"), "{seen:?}");
+    assert!(seen[0].contains(&format!("key={:?}", Some(ROOT_ACCESS_KEY))), "{seen:?}");
+    assert!(seen[0].ends_with("body=\"\""), "{seen:?}");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_signed_unsized_admin_body_holding_bytes_under_the_empty_payload_digest_is_refused_at_its_first_frame() {
+    let (request, taken) = minio_peer_bucket_op(2 * MIB);
+    let ((status, body), seen) = served_body(request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(refusal(&body).0, "IncompleteBody", "{body}");
+    assert_eq!(taken.load(Ordering::SeqCst), 64 * 1024, "more than the first frame was read");
+    assert!(seen.is_empty(), "{seen:?}");
 }
 
 #[tokio::test]

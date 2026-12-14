@@ -37,6 +37,7 @@ use crate::storage_api::server::http::access::{ReqInfo, VerifiedSignature};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Uri};
 use http_body::Body as _;
+use pin_project_lite::pin_project;
 use rustfs_gateway::sig::SigService;
 use rustfs_gateway::{
     Authorizer, AuthzRequest, BoxFuture, Decision, Handler, HandlerError, HandlerResult, InputAuthzRequest, InputDecisions,
@@ -64,6 +65,7 @@ use rustfs_gateway_dialect_rustfs_admin::{
 };
 use rustfs_gateway_stream::{ByteStream, PayloadCaps, PayloadRead, PayloadStream, StreamError, TrailingHeaders};
 use rustfs_s3_types::{Body, s3_error};
+use rustfs_utils::hash::EMPTY_STRING_SHA256_HASH;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
@@ -488,6 +490,79 @@ pub(super) fn attach_head<B>(request: &mut Request<B>) {
         request.headers_mut().remove(http::header::AUTHORIZATION);
     }
     request.extensions_mut().insert(head);
+}
+
+/// Whether `request`'s signature fixes its body at zero bytes although neither its head nor its
+/// transport states a length: an HTTP/1 SigV4 header signature over the SHA-256 of the empty
+/// payload, sent without `Content-Length`.
+///
+/// MinIO's admin client sends every body-less `PUT` and `POST` so, as a chunked transfer holding
+/// only the terminal chunk; a site-replication peer bucket operation is one. The RustFS profile
+/// refuses a signed buffered body whose length it cannot know before reading it, so
+/// [`GatewayStack::call`] hands such a request over as a [`SignedEmptyBody`], whose length is known.
+pub(super) fn signs_the_empty_payload_without_a_length<B: http_body::Body>(request: &Request<B>) -> bool {
+    let headers = request.headers();
+    if request.version() >= http::Version::HTTP_2
+        || headers.contains_key(http::header::CONTENT_LENGTH)
+        || request.body().size_hint().exact().is_some()
+    {
+        return false;
+    }
+    let header_signed = headers
+        .get(http::header::AUTHORIZATION)
+        .is_some_and(|authorization| authorization.as_bytes().starts_with(b"AWS4-HMAC-SHA256"));
+    let mut digests = headers.get_all("x-amz-content-sha256").iter();
+    header_signed
+        && matches!(
+            (digests.next(), digests.next()),
+            (Some(digest), None) if digest.as_bytes() == EMPTY_STRING_SHA256_HASH.as_bytes()
+        )
+}
+
+pin_project! {
+    /// A request body that [`signs_the_empty_payload_without_a_length`] holds for: it reports the
+    /// zero length the signature states, and fails on the first byte the transport carries beyond
+    /// it, so no byte the signature does not cover reaches the gateway.
+    pub(super) struct SignedEmptyBody<B> {
+        #[pin]
+        body: B,
+    }
+}
+
+impl<B> SignedEmptyBody<B> {
+    pub(super) fn new(body: B) -> Self {
+        Self { body }
+    }
+}
+
+impl<B> http_body::Body for SignedEmptyBody<B>
+where
+    B: http_body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    type Data = B::Data;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        use bytes::Buf as _;
+
+        match std::task::ready!(self.project().body.poll_frame(cx)) {
+            Some(Ok(frame)) if frame.data_ref().is_some_and(|data| data.has_remaining()) => Poll::Ready(Some(Err(
+                "the request body holds bytes although its signature is over the empty payload".into(),
+            ))),
+            Some(Ok(frame)) => Poll::Ready(Some(Ok(frame))),
+            Some(Err(error)) => Poll::Ready(Some(Err(error.into()))),
+            None => Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(0)
+    }
 }
 
 /// The host's authorizer: `S3Router::admit` decides every operation the host serves at the route
