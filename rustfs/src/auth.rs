@@ -1083,6 +1083,14 @@ fn is_signature_bound_header(name: &str) -> bool {
     name.starts_with("x-amz-") || is_extension_header(name)
 }
 
+/// A routing hint only. The S3 service still verifies the signature.
+pub(crate) fn has_s3_signature_markers(headers: &HeaderMap, query: Option<&str>) -> bool {
+    is_request_signature_v4(headers)
+        || is_request_signature_v4a(headers)
+        || is_request_signature_v2(headers)
+        || is_presigned_request_head(headers, query)
+}
+
 /// True when the request head carries SigV4 or SigV2 presigned query/header
 /// markers. Used as defense in depth so replication-only write headers cannot
 /// take effect on presigned URLs even if signed.
