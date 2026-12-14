@@ -28399,6 +28399,10 @@ mod put_object_tmp_cleanup_tests {
             let mut trackers = Vec::with_capacity(3);
             let mut puts = Vec::with_capacity(3);
             let mut paused_disks = Vec::with_capacity(3);
+            // Keep this schedule on the pre-timeout path while the other two
+            // writes publish metadata. The collector still drains real outcomes.
+            let grace = (completion == WriteCompletion::Quorum)
+                .then(|| rename_fanout_barrier::arm(&objects[0], 0, rename_fanout_barrier::PHASE_EARLY_ACK_TAIL_GRACE));
             let quorum_barrier = (completion == WriteCompletion::Quorum && cancel)
                 .then(|| PutObjectCommitBarrier::install(bucket, &objects[0], PutObjectCommitPause::AfterRenameQuorum));
             let handoff_barrier = (completion == WriteCompletion::Quorum && cancel)
@@ -28487,6 +28491,9 @@ mod put_object_tmp_cleanup_tests {
                 .await
                 .expect("cancelled Quorum continuation installs its tail owner");
             }
+            if let Some(timer) = &grace {
+                timer.wait_until_paused_before(deadline).await;
+            }
             let mut probe = Box::pin(set.acquire_write_lock_diag("seeded_pressure_owner_probe", bucket, &objects[0]));
             assert!(
                 futures::poll!(probe.as_mut()).is_pending(),
@@ -28530,6 +28537,7 @@ mod put_object_tmp_cleanup_tests {
                     .expect("next target writer acquires the namespace"),
             );
             assert_eq!(trackers[0].running(), 0, "target rename owner has drained");
+            drop(grace);
             assert!(
                 barriers[held_pressure]
                     .as_ref()
