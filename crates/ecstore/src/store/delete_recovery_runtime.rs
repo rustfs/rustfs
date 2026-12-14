@@ -22,6 +22,7 @@ use crate::disk::{DeleteTransactionId, Disk, DiskAPI, DiskStore, error::DiskErro
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use rand::RngExt as _;
 use rustfs_heal_contracts::heal_channel::HealOpts;
+use rustfs_madmin::heal_commands::DeleteRecoveryRuntimeStatus;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc, Mutex,
@@ -139,14 +140,29 @@ struct PendingHint {
 }
 
 struct RecoveryAttempt {
+    state: Arc<Mutex<HintState>>,
     key: Arc<DeleteRecoveryKey>,
     generation: Uuid,
     retry: Option<RetryBackoff>,
     observed_drive_return: Option<Uuid>,
 }
 
+impl Drop for RecoveryAttempt {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = state.in_flight.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                state.in_flight.remove(&self.key);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct HintState {
+    // Observation only. Scheduling remains local to each recovery worker.
+    in_flight: HashMap<Arc<DeleteRecoveryKey>, usize>,
     pending: HashMap<Arc<DeleteRecoveryKey>, PendingHint>,
     order: VecDeque<(Arc<DeleteRecoveryKey>, Uuid)>,
     // One marker per configured set observed returning by local inventory.
@@ -198,6 +214,7 @@ impl DeleteRecoveryHints {
     fn with_capacity(capacity: usize) -> Self {
         Self {
             state: Arc::new(Mutex::new(HintState {
+                in_flight: HashMap::new(),
                 pending: HashMap::new(),
                 order: VecDeque::new(),
                 drive_returns: HashMap::new(),
@@ -315,7 +332,9 @@ impl DeleteRecoveryHints {
                 let retry = entry.retry;
                 let observed_drive_return = state.drive_returns.get(&(key.pool, key.set)).copied();
                 state.pending.remove(&key);
+                *state.in_flight.entry(key.clone()).or_default() += 1;
                 return Some(RecoveryAttempt {
+                    state: self.state.clone(),
                     key,
                     generation,
                     retry,
@@ -362,7 +381,7 @@ impl DeleteRecoveryHints {
             }
             return;
         }
-        state.enqueue(self.capacity, attempt.key, Some(attempt.generation), retry);
+        state.enqueue(self.capacity, attempt.key.clone(), Some(attempt.generation), retry);
     }
 
     fn wake_quorum_waiters(&self, returning_sets: &HashSet<(usize, usize)>) {
@@ -389,6 +408,29 @@ impl DeleteRecoveryHints {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pending
             .contains_key(key)
+    }
+
+    fn status(&self, store: Uuid) -> Option<DeleteRecoveryRuntimeStatus> {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.started.contains(&store) {
+            return None;
+        }
+        // A foreground delete or a scan can queue the same key during recovery.
+        let mut status = DeleteRecoveryRuntimeStatus {
+            pending_keys: state.pending.len() + state.in_flight.keys().filter(|key| !state.pending.contains_key(*key)).count(),
+            in_flight: state.in_flight.len(),
+            rescan_pending: state.rescan.is_some(),
+            ..Default::default()
+        };
+        for retry in state.pending.values().filter_map(|hint| hint.retry) {
+            match retry.reason {
+                FailureReason::MissingQuorum => status.missing_quorum_waiters += 1,
+                FailureReason::Blocked => status.blocked += 1,
+                FailureReason::Corrupt => status.corrupt += 1,
+                FailureReason::Failed => status.failed += 1,
+            }
+        }
+        Some(status)
     }
 
     fn pending_len(&self) -> usize {
@@ -1184,6 +1226,14 @@ async fn run_recovery(store: &Arc<ECStore>, cancel: &CancellationToken) {
     }
 }
 
+impl ECStore {
+    /// Returns local hint counts for the current store, or `None` before its worker starts.
+    /// An empty queue does not certify that on-disk discovery has completed.
+    pub fn delete_recovery_status(&self) -> Option<DeleteRecoveryRuntimeStatus> {
+        self.ctx.delete_recovery_hints().status(self.id)
+    }
+}
+
 pub(super) fn start_delete_recovery(store: Arc<ECStore>, cancel: CancellationToken) {
     if !store.ctx.delete_recovery_hints().start(store.id) {
         return;
@@ -1241,6 +1291,58 @@ mod tests {
             object: object.to_owned(),
             incarnation: Some(Uuid::from_u128(1)),
         }
+    }
+
+    #[test]
+    fn delete_recovery_status_tracks_distinct_keys_through_retries_and_cancellation() {
+        let hints = DeleteRecoveryHints::with_capacity(4);
+        let store = Uuid::new_v4();
+        assert_eq!(hints.status(store), None);
+        assert!(hints.start(store));
+        let status = || hints.status(store).expect("running worker");
+        assert!(status().rescan_pending);
+        for name in ["missing", "blocked", "corrupt", "failed"] {
+            assert!(hints.register_discovered(key(name)));
+        }
+        let attempts = hints.take(4);
+        assert_eq!(status().in_flight, 4);
+        assert_eq!(status().pending_keys, 4);
+        assert!(hints.register_discovered(key("missing")));
+        assert_eq!(status().pending_keys, 4);
+        use FailureReason::{Blocked, Corrupt, Failed, MissingQuorum};
+        for (attempt, reason) in attempts.into_iter().zip([MissingQuorum, Blocked, Corrupt, Failed]) {
+            hints.requeue(attempt, Some(reason));
+        }
+        assert_eq!(
+            status(),
+            DeleteRecoveryRuntimeStatus {
+                pending_keys: 4,
+                in_flight: 0,
+                missing_quorum_waiters: 1,
+                blocked: 1,
+                corrupt: 1,
+                failed: 1,
+                rescan_pending: true,
+            }
+        );
+        hints.wake_quorum_waiters(&HashSet::from([(0, 0)]));
+        let active = hints.take(1);
+        assert_eq!(status().missing_quorum_waiters, 0);
+        assert_eq!(status().in_flight, 1);
+        // Overlapping worker generations can hold tickets for the same key.
+        assert!(hints.register_discovered(key("missing")));
+        let successor = hints.take(1);
+        assert_eq!(status().in_flight, 1);
+        drop(active);
+        assert_eq!(status().in_flight, 1);
+        assert_eq!(status().pending_keys, 4);
+        drop(successor);
+        assert_eq!(status().pending_keys, 3);
+        assert_eq!(status().in_flight, 0);
+        hints.ack_rescan(hints.rescan().expect("startup scan"));
+        assert!(!status().rescan_pending);
+        hints.reset_on_topology_reload(&HashMap::new());
+        assert_eq!(hints.status(store), None);
     }
 
     #[test]

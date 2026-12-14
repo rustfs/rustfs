@@ -29407,16 +29407,38 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn decommission_reconciles_rebalanced_source_back_to_preexisting_origin_with_zero_consumed_capacity() {
+        reconcile_rebalanced_origin(b"prod-rw-ok".to_vec(), ObjectOptions::default()).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn decommission_reconciles_rebalanced_copy_with_legacy_origin_without_actual_size_marker() {
+        // A plain beta.11 PUT recorded part sizes but no object-level actual-size.
+        // Use the no-transform replication writer to preserve that metadata layout.
+        let options = ObjectOptions {
+            replication_request: true,
+            shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+            user_defined: std::collections::HashMap::from([
+                ("content-type".to_owned(), "image/jpeg".to_owned()),
+                (rustfs_utils::http::AMZ_OBJECT_TAGGING.to_owned(), "kind=image&stage=seed".to_owned()),
+            ]),
+            ..Default::default()
+        };
+        reconcile_rebalanced_origin(vec![0x5a; 4 * 1024 * 1024], options).await;
+    }
+
+    async fn reconcile_rebalanced_origin(dup_body: Vec<u8>, options: ObjectOptions) {
         use crate::object_api::PutObjReader;
         use crate::storage_api_contracts::bucket::{BucketOperations as _, MakeBucketOptions};
         use crate::storage_api_contracts::object::ObjectIO as _;
+        use rustfs_utils::http::{SUFFIX_ACTUAL_SIZE, get_str};
         use tokio::io::AsyncReadExt as _;
 
         let (_temp_dirs, store, _other_store) =
             crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
         let bucket = "bkt-general";
         let dup_key = "iam-verify/post-upgrade-ep0.txt";
-        let dup_body = b"prod-rw-ok".to_vec();
+        let legacy = options.replication_request;
         let other_key = "iam-verify/other-object.txt";
         let other_body = b"second-obj".to_vec();
 
@@ -29432,13 +29454,17 @@ mod tests {
             &mut PutObjReader::from_vec(dup_body.clone()),
             &ObjectOptions {
                 expected_bucket_incarnation_id: Some(incarnation),
-                ..Default::default()
+                ..options
             },
         ))
         .await
         .expect("put original object on pool 0");
         assert!(!data_movement::is_owned_data_movement_target(&origin));
         assert!(origin.data_dir.is_some());
+        if legacy {
+            assert_eq!(get_str(&origin.user_defined, SUFFIX_ACTUAL_SIZE), None);
+            assert_eq!(origin.user_tags.as_str(), "kind=image&stage=seed");
+        }
 
         // 2. Simulate rebalance copying Pool 0 -> Pool 1 while source cleanup on Pool 0
         // was interrupted/deferred, leaving BOTH Pool 0 (origin) and Pool 1 (data-moved
@@ -29483,6 +29509,15 @@ mod tests {
         .expect("rebalance copy to pool 1");
         assert_eq!(rebalanced, data_movement::DataMovementCopy::Committed);
         *store.rebalance_meta.write().await = None;
+        if legacy {
+            let moved = store.pools[1]
+                .get_object_info(bucket, dup_key, &ObjectOptions::default())
+                .await
+                .expect("read rebalanced copy");
+            assert_eq!(get_str(&moved.user_defined, SUFFIX_ACTUAL_SIZE), Some(dup_body.len().to_string()));
+            assert_eq!(moved.logical_body_revision(), origin.data_dir);
+            assert_eq!(moved.user_tags, origin.user_tags);
+        }
 
         // Also seed a second object exclusively on Pool 1 to verify no pending intent blocks it.
         Box::pin(store.pools[1].put_object(
@@ -29548,6 +29583,7 @@ mod tests {
             pool0_reader.object_info.data_dir, origin.data_dir,
             "pool 0 must retain its original data_dir without being overwritten"
         );
+        assert_eq!(pool0_reader.object_info.user_tags, origin.user_tags);
         assert!(
             !data_movement::is_owned_data_movement_target(&pool0_reader.object_info),
             "pool 0 origin copy must remain an unmoved object"

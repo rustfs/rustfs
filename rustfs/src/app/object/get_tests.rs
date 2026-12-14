@@ -344,27 +344,11 @@ async fn cold_fill_closed_disk_admission_is_not_slow_down() {
 
 #[tokio::test]
 async fn finalize_get_object_response_injects_accept_ranges_header() {
-    let envelope = RequestEnvelope::from_parts(
-        crate::app::RequestHead {
-            method: Method::GET,
-            uri: http::Uri::from_static("/"),
-            headers: HeaderMap::new(),
-            credentials: None,
-            region: None,
-            service: None,
-        },
-        http::Extensions::new(),
-    );
-    let helper =
-        OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectAccessedGet, S3Operation::GetObject).suppress_event();
     let response = DefaultObjectUsecase::finalize_get_object_response(
-        helper,
         "bucket",
-        envelope.method(),
-        envelope.headers(),
-        None,
+        &Method::GET,
+        &HeaderMap::new(),
         Some(262_144),
-        String::new(),
         GetObjectOutputFacts::default(),
         Vec::new(),
     )
@@ -1683,14 +1667,12 @@ async fn run_conditional_generation_change(conditional: bool) {
     }
     let input = get_object_input(&bucket, object, None);
     let envelope = get_envelope(headers, http::Extensions::new());
-    let request = tokio::spawn(async move { get_object_gateway(&usecase, envelope, input).await });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while coordinator.global_waiter_count_for_test() != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("real GET must join the reserved cold-fill session");
+    let mut request = tokio::spawn(async move { get_object_gateway(&usecase, envelope, input).await });
+    tokio::select! {
+        () = producer.wait_for_waiter_for_test() => {}
+        _ = &mut request => panic!("real GET completed before joining the reserved cold-fill session"),
+    }
+    assert_eq!(coordinator.global_waiter_count_for_test(), 1);
 
     // The conditional case removes the new shards from every fixture disk.
     // A quorum acknowledgement can arrive before the final disk publishes them.
@@ -6189,8 +6171,7 @@ async fn build_get_object_output_context_returns_standard_headers() {
                 "test-bucket",
                 "path/raw",
                 false,
-                info.clone(),
-                Some(info),
+                info,
                 wrap_reader(tokio::io::empty()),
                 Some(Bytes::new()),
                 false,
