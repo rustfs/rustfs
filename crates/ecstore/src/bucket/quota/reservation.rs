@@ -26,7 +26,7 @@ use crate::storage_api_contracts::{list::ListOperations as _, object::ObjectOper
 use crate::store::ECStore;
 use futures::future::BoxFuture;
 use futures::{FutureExt as _, StreamExt, stream};
-use rustfs_lock::NamespaceLockGuard;
+use rustfs_lock::{LockType, NamespaceLockGuard};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
@@ -609,19 +609,17 @@ fn reserve_sharded(context: QuotaContext, old_size: u64, new_size: u64) -> BoxFu
         };
         let operation_lock_object = operation_lock_object(&data.shard_object, operation_id);
         let operation_lock = store.new_ns_lock(RUSTFS_META_BUCKET, &operation_lock_object).await?;
-        let operation_guard = operation_lock.get_write_lock(get_lock_acquire_timeout()).await?;
+        let timeout = get_lock_acquire_timeout();
+        let operation_guard = operation_lock.get_write_lock(timeout).await?;
 
         // The operation lock stays held across the shared-to-exclusive allocator retry.
         let mut exclusive = false;
         let mut retried = false;
         let mut orphan_probe = None::<(Vec<_>, Option<_>)>;
         loop {
-            let allocator_lock = store.new_ns_lock(RUSTFS_META_BUCKET, &data.allocator_object).await?;
-            let allocator_guard = Arc::new(if exclusive {
-                allocator_lock.get_write_lock(get_lock_acquire_timeout()).await?
-            } else {
-                allocator_lock.get_read_lock(get_lock_acquire_timeout()).await?
-            });
+            let kind = if exclusive { LockType::Exclusive } else { LockType::Shared };
+            let allocator_guard =
+                Arc::new(lock_ledger(&store, &data.allocator_object, "quota_allocator_admission", kind, timeout).await?);
             check_allocator_lock(&allocator_guard, &data.allocator_object)?;
             let check_guards = |shard_guard: &NamespaceLockGuard| {
                 if operation_guard.is_lock_lost()
@@ -654,8 +652,8 @@ fn reserve_sharded(context: QuotaContext, old_size: u64, new_size: u64) -> BoxFu
                 }
                 Err(err) => return Err(err),
             };
-            let shard_lock = store.new_ns_lock(RUSTFS_META_BUCKET, &data.shard_object).await?;
-            let shard_guard = Arc::new(shard_lock.get_write_lock(get_lock_acquire_timeout()).await?);
+            let shard_guard =
+                Arc::new(lock_ledger(&store, &data.shard_object, "quota_shard_admission", LockType::Exclusive, timeout).await?);
             check_guards(&shard_guard)?;
             let reaping = orphan_probe.is_some();
             if exclusive || reaping {
@@ -1644,6 +1642,25 @@ fn reconcile_control_object(ledger_object: &str, incarnation: Uuid) -> String {
     format!("{ledger_object}.reconcile/{incarnation}")
 }
 
+async fn lock_ledger(
+    store: &ECStore,
+    object: &str,
+    op: &'static str,
+    kind: LockType,
+    timeout: Duration,
+) -> Result<NamespaceLockGuard> {
+    let lock = store.new_ns_lock(RUSTFS_META_BUCKET, object).await?;
+    let mode = if kind == LockType::Shared { "read" } else { "write" };
+    let mut attempt =
+        crate::diagnostics::object_lock::ObjectLockAttempt::start(op, RUSTFS_META_BUCKET, object, None, &lock, mode, timeout);
+    let guard = match kind {
+        LockType::Shared => lock.get_read_lock(timeout).await,
+        LockType::Exclusive => lock.get_write_lock(timeout).await,
+    };
+    attempt.observe_acquisition(&guard);
+    Ok(guard?)
+}
+
 fn lock_v1_ledger<'a>(
     store: &'a Arc<ECStore>,
     ledger_object: &'a str,
@@ -1651,19 +1668,7 @@ fn lock_v1_ledger<'a>(
     timeout: Duration,
 ) -> BoxFuture<'a, Result<Arc<NamespaceLockGuard>>> {
     Box::pin(async move {
-        let lock = store.new_ns_lock(RUSTFS_META_BUCKET, ledger_object).await?;
-        let mut attempt = crate::diagnostics::object_lock::ObjectLockAttempt::start(
-            op,
-            RUSTFS_META_BUCKET,
-            ledger_object,
-            None,
-            &lock,
-            "write",
-            timeout,
-        );
-        let guard = lock.get_write_lock(timeout).await;
-        attempt.observe_acquisition(&guard);
-        let guard = Arc::new(guard?);
+        let guard = Arc::new(lock_ledger(store, ledger_object, op, LockType::Exclusive, timeout).await?);
         fence_namespace_mutations(store, RUSTFS_META_BUCKET, ledger_object, None).await?;
         Ok(guard)
     })
@@ -2822,6 +2827,7 @@ fn refill_sharded_credit<'a>(
     allocator_guard: &'a Arc<NamespaceLockGuard>,
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
+        let timeout = get_lock_acquire_timeout();
         let store = &data.store;
         let quota_limit = allocator.quota_limit;
         let mut available = quota_limit - allocator.issued_bytes()?;
@@ -2860,8 +2866,7 @@ fn refill_sharded_credit<'a>(
                     let load = &load;
                     async move {
                         let object = shard_object(&data.ledger_object, index, data.bucket_incarnation, data.quota_revision);
-                        let lock = store.new_ns_lock(RUSTFS_META_BUCKET, &object).await?;
-                        let guard = lock.get_read_lock(get_lock_acquire_timeout()).await?;
+                        let guard = lock_ledger(store, &object, "quota_donor_admission", LockType::Shared, timeout).await?;
                         check_allocator_lock(allocator_guard, &data.allocator_object)?;
                         let (shard, created) = load(&object, index, true).await?;
                         if guard.is_lock_lost() {
@@ -2917,8 +2922,8 @@ fn refill_sharded_credit<'a>(
                         usage: snapshot_usage,
                         ..
                     } = candidate;
-                    let lock = store.new_ns_lock(RUSTFS_META_BUCKET, &object).await?;
-                    let guard = Arc::new(lock.get_write_lock(get_lock_acquire_timeout()).await?);
+                    let guard =
+                        Arc::new(lock_ledger(store, &object, "quota_donor_admission", LockType::Exclusive, timeout).await?);
                     check_allocator_lock(allocator_guard, &data.allocator_object)?;
                     fence_namespace_mutations(store, RUSTFS_META_BUCKET, &object, None).await?;
                     check_allocator_lock(allocator_guard, &data.allocator_object)?;
@@ -3003,8 +3008,9 @@ fn refill_sharded_credit<'a>(
                             if available >= shortfall {
                                 break;
                             }
-                            let lock = store.new_ns_lock(RUSTFS_META_BUCKET, &object).await?;
-                            let guard = Arc::new(lock.get_write_lock(get_lock_acquire_timeout()).await?);
+                            let guard = Arc::new(
+                                lock_ledger(store, &object, "quota_donor_admission", LockType::Exclusive, timeout).await?,
+                            );
                             check_allocator_lock(allocator_guard, &data.allocator_object)?;
                             fence_namespace_mutations(store, RUSTFS_META_BUCKET, &object, None).await?;
                             check_allocator_lock(allocator_guard, &data.allocator_object)?;
@@ -5402,6 +5408,72 @@ mod tests {
 
     // Its writes read the process-wide usage snapshot cache through the
     // degraded-baseline fallback, which the data-usage cache tests rewrite.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sharded_quota_diagnostics_identify_the_contended_admission_lock() {
+        use crate::diagnostics::object_lock::tests::CapturedLockEvents;
+        let (_directories, job) = reconciliation_fixture(100).await;
+        let quota = super::super::BucketQuota::new_sharded(100);
+        job.store
+            .update_bucket_metadata_config(&job.bucket, "quota.json", serde_json::to_vec(&quota).expect("quota"))
+            .await
+            .expect("enable v2 quota");
+        let (_, incarnation, revision) = job
+            .store
+            .bucket_quota_and_incarnation_from_disk(&job.bucket)
+            .await
+            .expect("epoch");
+        let object = allocator_object(&ledger_object(&job.bucket), incarnation, revision);
+        let lock = job.store.new_ns_lock(RUSTFS_META_BUCKET, &object).await.expect("allocator");
+        let held = lock.get_write_lock(get_lock_acquire_timeout()).await.expect("hold allocator");
+
+        temp_env::async_with_vars(
+            [
+                (rustfs_config::ENV_OBJECT_LOCK_DIAG_ENABLE, Some("true")),
+                (rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1")),
+            ],
+            async {
+                let capture = CapturedLockEvents::default();
+                let _subscriber = tracing::subscriber::set_default(capture.subscriber());
+                let opts = ObjectOptions::default();
+                let reserve = || async {
+                    begin(&job.store.ctx, &job.bucket, "key", &opts, 0, 0)
+                        .await
+                        .expect("context")
+                        .reserve(0, 1)
+                        .await
+                };
+                let denied = reserve().await;
+                drop(held);
+                assert!(matches!(denied, Err(StorageError::Lock(rustfs_lock::error::LockError::Timeout { .. }))));
+                let rows = capture.rows();
+                assert!(
+                    rows.iter().any(|row| {
+                        let f = &row["fields"];
+                        f["op"] == "quota_allocator_admission"
+                            && f["mode"] == "read"
+                            && f["object"] == object
+                            && f["state"] == "failed"
+                            && f["failure"] == "timeout"
+                    }),
+                    "missing allocator timeout"
+                );
+                reserve().await.expect("reserve after release").abort().await;
+                let rows = capture.rows();
+                for op in ["quota_allocator_admission", "quota_shard_admission"] {
+                    assert!(
+                        rows.iter().any(|row| {
+                            let f = &row["fields"];
+                            f["op"] == op && f["mode"] == "write" && f["state"] == "acquired"
+                        }),
+                        "missing exclusive acquisition for {op}"
+                    );
+                }
+            },
+        )
+        .await;
+    }
+
     #[tokio::test]
     #[serial]
     async fn sharded_reservation_reloads_allocator_after_concurrent_refill() {
