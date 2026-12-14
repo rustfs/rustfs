@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::borrow::Cow;
+#[cfg(any(test, not(unix)))]
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -1061,7 +1062,7 @@ pub fn unix_direct_child_file_name<'a>(path: &'a Path, expected_parent: &Path) -
 
 /// Returns `true` if `path` contains a `..` component (parent directory traversal).
 fn contains_parent_dir_component(path: &str) -> bool {
-    path.split(['/', '\\']).any(|component| component == "..")
+    path.as_bytes().split(|b| matches!(b, b'/' | b'\\')).any(|part| part == b"..")
 }
 
 /// Validates that an archive entry path does not escape the target bucket.
@@ -1071,11 +1072,14 @@ fn contains_parent_dir_component(path: &str) -> bool {
 ///
 /// Returns `Ok(())` if the path is safe, or `Err(message)` describing the violation.
 pub fn validate_extract_relative_path(path: &str) -> Result<(), String> {
-    let p = Path::new(path);
-    if p.components()
-        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir | Component::ParentDir))
-        || contains_parent_dir_component(p.to_string_lossy().as_ref())
-    {
+    // On Unix the separator scan below already covers every parent component.
+    #[cfg(unix)]
+    let invalid = path.starts_with('/');
+    #[cfg(not(unix))]
+    let invalid = Path::new(path)
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir | Component::ParentDir));
+    if invalid || contains_parent_dir_component(path) {
         return Err("archive entry path must stay within the target bucket".to_string());
     }
     Ok(())
@@ -1747,6 +1751,13 @@ mod tests {
             super::path_verification::assert_unix_dotdot_matches_reference(&raw);
             super::path_verification::assert_canonical_ascii_path_invariants(&raw);
             super::path_verification::assert_validate_extract_relative_path_safety(&ascii_path);
+
+            let path = String::from_utf8_lossy(&raw);
+            let invalid = Path::new(path.as_ref())
+                .components()
+                .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir | Component::ParentDir))
+                || path.split(['/', '\\']).any(|part| part == "..");
+            prop_assert_eq!(validate_extract_relative_path(&path).is_err(), invalid);
         }
     }
 }
