@@ -540,16 +540,20 @@ impl Cluster {
         );
     }
 
-    async fn wait_calls(&mut self, peer: usize, calls: usize, completed: bool) {
+    async fn wait_calls(&mut self, peer: usize, before: &Snapshot, additional: usize, completed: bool) {
+        // A cancelled RPC can enter the service without completing. Compare like counters.
+        let count = |state: &Snapshot| {
+            if completed {
+                state.completed_batches
+            } else {
+                state.batch_calls
+            }
+        };
+        let target = count(before) + additional;
         tokio::time::timeout(DEADLINE, async {
             loop {
                 let state = self.peers[peer].command(Control::Snapshot).await;
-                let count = if completed {
-                    state.completed_batches
-                } else {
-                    state.batch_calls
-                };
-                if count >= calls {
+                if count(&state) >= target {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -599,7 +603,7 @@ async fn healthy_and_contended(cluster: &mut Cluster) {
         .await;
     assert_grants(&results, 1000);
     for (index, state) in before.iter().enumerate() {
-        cluster.wait_calls(index, state.batch_calls + 1, false).await;
+        cluster.wait_calls(index, state, 1, false).await;
     }
     let after = cluster.states().await;
     for (before, after) in before.iter().zip(&after) {
@@ -662,7 +666,7 @@ async fn release_within_budget(cluster: &mut Cluster, wait_for_retry: bool) {
         .position(|state| state.leases_by_owner.contains_key("release-holder"))
         .expect("distributed holder has a remote lease");
     cluster
-        .wait_calls(conflicted, before[conflicted].batch_calls + if wait_for_retry { 2 } else { 1 }, false)
+        .wait_calls(conflicted, &before[conflicted], if wait_for_retry { 2 } else { 1 }, false)
         .await;
     assert!(!pending.is_finished(), "contender cannot succeed while holder owns a quorum");
     drop(held);
@@ -740,7 +744,7 @@ async fn ambiguous_peer_subset_retry(cluster: &mut Cluster, terminal: bool) {
     } else {
         // Local + the first remote are the two usable grants. Their next
         // acquire can start only after the old partial grants were released.
-        cluster.wait_calls(0, before[0].batch_calls + 2, false).await;
+        cluster.wait_calls(0, &before[0], 2, false).await;
         assert!(!pending.is_finished(), "the fourth peer remains legally held during retry");
         drop(held);
         let results = tokio::time::timeout(DEADLINE, pending)
@@ -750,7 +754,7 @@ async fn ambiguous_peer_subset_retry(cluster: &mut Cluster, terminal: bool) {
         assert_grants(&results, 1);
         results
     };
-    cluster.wait_calls(2, before[2].batch_calls + 1, false).await;
+    cluster.wait_calls(2, &before[2], 1, false).await;
     let after = cluster.states().await;
     assert_eq!(
         after[2].batch_calls - before[2].batch_calls,
@@ -802,7 +806,7 @@ async fn local_contention_with_degraded_remote(cluster: &mut Cluster) {
     });
     // Wait for a second real no-grant round instead of using a sleep to
     // presume that the first local wait has finished.
-    cluster.wait_calls(0, before[0].completed_batches + 2, true).await;
+    cluster.wait_calls(0, &before[0], 2, true).await;
     assert!(started.elapsed() > Duration::from_secs(1), "the holder outlives one peer wait window");
     assert!(!pending.is_finished(), "a live local quorum still excludes the contender");
     assert!(!held.is_lock_lost());
@@ -848,7 +852,7 @@ async fn overlapping_batches_survive_repeated_cancellation(cluster: &mut Cluster
                 .await
         });
         for (peer, state) in before.iter().enumerate().skip(1) {
-            cluster.wait_calls(peer, state.completed_batches + 1, true).await;
+            cluster.wait_calls(peer, state, 1, true).await;
         }
         assert!(!first.is_finished(), "two held replies prevent a completed quorum");
         let locks = Arc::clone(&cluster.locks);
@@ -858,7 +862,7 @@ async fn overlapping_batches_survive_repeated_cancellation(cluster: &mut Cluster
                 .await
         });
         for (peer, state) in before.iter().enumerate() {
-            cluster.wait_calls(peer, state.batch_calls + 2, false).await;
+            cluster.wait_calls(peer, state, 2, false).await;
         }
         assert!(!second.is_finished(), "overlapping acquisition reaches the same held peers");
         first.abort();
@@ -920,8 +924,8 @@ async fn pending_third_vote(cluster: &mut Cluster, ambiguous_fourth: bool) {
             .acquire_guard_batch(&resources, "third-vote-contender", DEADLINE, TTL)
             .await
     });
-    cluster.wait_calls(1, before[1].batch_calls + 1, false).await;
-    cluster.wait_calls(2, before[2].batch_calls + 1, ambiguous_fourth).await;
+    cluster.wait_calls(1, &before[1], 1, false).await;
+    cluster.wait_calls(2, &before[2], 1, ambiguous_fourth).await;
     assert!(!pending.is_finished(), "two votes plus a pending third must remain pending");
     cluster.peers[1].command(Control::Configure(Fault::default())).await;
     let results = tokio::time::timeout(Duration::from_secs(2), pending)
@@ -958,7 +962,7 @@ async fn late_rpc_cleanup(cluster: &mut Cluster) {
             .acquire_locks_batch_until(&[request], tokio::time::Instant::now() + Duration::from_secs(1))
             .await
     });
-    cluster.wait_calls(2, before.completed_batches + 1, true).await;
+    cluster.wait_calls(2, &before, 1, true).await;
     let outcomes = tokio::time::timeout(Duration::from_secs(2), pending)
         .await
         .expect("remote total deadline")
@@ -1018,7 +1022,7 @@ async fn queued_rpc_deadline_never_reaches_backend(cluster: &mut Cluster) {
             .acquire_locks_batch_until(&[first], tokio::time::Instant::now() + DEADLINE)
             .await
     });
-    cluster.wait_calls(peer, before.completed_batches + 1, true).await;
+    cluster.wait_calls(peer, &before, 1, true).await;
     let held = cluster.peers[peer].command(Control::Snapshot).await;
     assert_eq!(held.leases_by_owner.get("queue-permit-holder"), Some(&1));
     assert_eq!(held.active_batches, 1, "the first response still occupies the channel permit");
@@ -1185,7 +1189,7 @@ async fn wire_compatibility_and_unknowns(cluster: &mut Cluster) {
     );
     assert!(!held.is_lock_lost(), "uncertain cleanup must not release the legal legacy holder");
     for (peer, state) in before.iter().enumerate() {
-        cluster.wait_calls(peer, state.batch_calls + 1, false).await;
+        cluster.wait_calls(peer, state, 1, false).await;
     }
     let after = cluster.states().await;
     for (before, after) in before.iter().zip(&after) {
@@ -1218,7 +1222,7 @@ async fn wire_compatibility_and_unknowns(cluster: &mut Cluster) {
             .acquire_guard_batch(&resources, "unknown-wire-owner", DEADLINE, TTL)
             .await;
         assert_grants(&results, 32);
-        cluster.wait_calls(2, before.batch_calls + 1, false).await;
+        cluster.wait_calls(2, &before, 1, false).await;
         let after = cluster.peers[2].command(Control::Snapshot).await;
         assert_eq!(
             after.batch_calls - before.batch_calls,
