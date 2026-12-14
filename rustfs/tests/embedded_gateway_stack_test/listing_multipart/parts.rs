@@ -86,7 +86,7 @@ async fn list_parts_wire(server: RustFSServer, legacy: bool) {
     let list = || client.list_parts().bucket(BUCKET).key(KEY).upload_id(id);
     let empty = list().send().await.expect("empty upload");
     assert!(empty.parts().is_empty());
-    assert_eq!(empty.next_part_number_marker(), None);
+    assert_eq!(empty.next_part_number_marker(), Some("0"));
 
     for (number, tag, logical_size) in [(10, "plain10", 9), (1, "a&b", 7), (3, "plain3", 8)] {
         let data = HashReader::from_stream(Cursor::new(b"part".to_vec()), 4, logical_size, None, None, false).unwrap();
@@ -99,18 +99,18 @@ async fn list_parts_wire(server: RustFSServer, legacy: bool) {
             .await
             .expect("stage a real part with distinct wire fields");
     }
-    for (marker, max, expected, next) in [
-        (None, Some(1), &[1][..], Some("1")),
-        (Some("1"), Some(2), &[3, 10][..], None),
-        (Some("2"), Some(1), &[3][..], Some("3")),
-        (Some("3"), Some(2), &[10][..], None),
-        (Some("0"), Some(1000), &[1, 3, 10][..], None),
-        (None, None, &[1, 3, 10][..], None),
-        (Some("10000"), Some(2), &[][..], None),
-        (Some("2147483647"), Some(2), &[][..], None),
-        (None, Some(0), &[][..], None),
-        (None, Some(1001), &[1, 3, 10][..], None),
-        (None, Some(i32::MAX), &[1, 3, 10][..], None),
+    for (marker, max, expected, truncated, next) in [
+        (None, Some(1), &[1][..], true, Some("1")),
+        (Some("1"), Some(2), &[3, 10][..], false, Some("10")),
+        (Some("2"), Some(1), &[3][..], true, Some("3")),
+        (Some("3"), Some(2), &[10][..], false, Some("10")),
+        (Some("0"), Some(1000), &[1, 3, 10][..], false, Some("10")),
+        (None, None, &[1, 3, 10][..], false, Some("10")),
+        (Some("10000"), Some(2), &[][..], false, Some("0")),
+        (Some("2147483647"), Some(2), &[][..], false, Some("0")),
+        (None, Some(0), &[][..], false, Some("0")),
+        (None, Some(1001), &[1, 3, 10][..], false, Some("10")),
+        (None, Some(i32::MAX), &[1, 3, 10][..], false, Some("10")),
     ] {
         let page = list()
             .set_part_number_marker(marker.map(str::to_owned))
@@ -123,7 +123,7 @@ async fn list_parts_wire(server: RustFSServer, legacy: bool) {
         assert!(page.upload_id() == Some(id));
         assert_eq!(page.max_parts(), Some(max.map_or(1000, |value| value.min(1000))));
         assert_eq!(page.part_number_marker(), Some(marker.unwrap_or("0")));
-        assert_eq!(page.is_truncated(), Some(next.is_some()));
+        assert_eq!(page.is_truncated(), Some(truncated));
         assert_eq!(page.next_part_number_marker(), next);
         assert_eq!(page.storage_class().map(|class| class.as_str()), Some("STANDARD"));
         let owner = page.owner().expect("response owner");
