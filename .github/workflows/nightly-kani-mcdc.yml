@@ -97,7 +97,20 @@ jobs:
           cat > kani-solver/cvc5 <<'EOF'
           #!/bin/bash
           case " $* " in *" --version "*|*" --help "*) exec "${0%/*}/cvc5-bin" "$@" ;; esac
-          exec "${0%/*}/cvc5-bin" --solve-bv-as-int=sum "$@"
+          set -euo pipefail
+          if [[ ${KANI_ERASURE:-} != 1 ]]; then
+            exec "${0%/*}/cvc5-bin" --solve-bv-as-int=sum "$@"
+          fi
+          # Division and alignment benefit from different reductions. Retry only an
+          # inconclusive query, preserving both counterexamples and solver errors.
+          out=$(mktemp)
+          trap 'rm -f "$out"' EXIT
+          for strategy in '--arith-rewrite-equalities --ite-simp --simp-with-care' '--ext-rew-prep=agg --repeat-simp' '' '--ite-simp --simp-with-care' '--decision=internal'; do
+            read -ra flags <<< "--solve-bv-as-int=sum $strategy"
+            "${0%/*}/cvc5-bin" --tlimit-per=12000 "${flags[@]}" "$@" > "$out"
+            head -n 1 "$out" | grep -qx unknown || break
+          done
+          cat "$out"
           EOF
           chmod +x kani-solver/cvc5{,-bin}
           echo "$RUNNER_TEMP/kani-solver" >> "$GITHUB_PATH"
@@ -149,7 +162,7 @@ jobs:
               2>&1 | tee -a artifacts/kani/rustfs-utils.log
           )
           run_kani_pkg rustfs-filemeta
-          run_kani_pkg rustfs-ecstore
+          KANI_ERASURE=1 run_kani_pkg rustfs-ecstore -Z unstable-options --cbmc-args --symex-cache-dereferences --reachability-slice-fb
 
       - name: Verify non-empty Kani execution and write summary
         run: |
@@ -162,7 +175,7 @@ jobs:
           expected_packages = [
               ("rustfs-utils", 4),
               ("rustfs-filemeta", 6),
-              ("rustfs-ecstore", 2),
+              ("rustfs-ecstore", 9),
           ]
           pattern = re.compile(
               r"Complete - (\d+) successfully verified harnesses, (\d+) failures, (\d+) total\."
