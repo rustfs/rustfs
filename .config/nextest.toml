@@ -587,6 +587,7 @@ filter = """
 package(rustfs-ecstore) & (
     test(=set_disk::ops::multipart::same_name_object_namespace_lock_tests::same_name_key_writes_succeed_on_unversioned_versioned_and_hard_quota_buckets)
     | test(=set_disk::ops::multipart::same_name_object_namespace_lock_tests::same_name_object_write_lock_does_not_block_other_keys_on_versioned_bucket)
+    | test(=set_disk::hot_key_commit_tests::preferred_voter_offline_set_disks_hot_and_cold_control_commits_and_stage_trace)
 )
 """
 setup = 'ecstore-namespace-lock-tmpdir'

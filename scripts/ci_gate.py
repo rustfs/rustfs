@@ -72,7 +72,9 @@ PRODUCTION_DST_WIRING_LIST_COMMAND = "python3 scripts/check_test_wiring.py --che
 PRODUCTION_DST_EVIDENCE_COMMAND = "python3 scripts/ci_test_artifact.py evidence artifacts/production-dst/test-listing.json target/nextest/ci/junit.xml"
 PRODUCTION_DST_WIRING_JUNIT_COMMAND = "python3 scripts/check_test_wiring.py --check-production-dst artifacts/production-dst/test-listing.json target/nextest/ci/junit.xml"
 OPTIONAL_JOBS = ("e2e-full",)
-NON_VALIDATION_JOBS = {"required-checks", "cancel-closed-pr-runs", "alert-on-failure"}
+NON_VALIDATION_JOBS = {
+    "required-checks", "cancel-closed-pr-runs", "alert-on-failure", "publish-production-dst-report",
+}
 
 
 def documentation_path(path: str) -> bool:

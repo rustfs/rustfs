@@ -6266,6 +6266,8 @@ async fn audited_replica_multi_pool_repairs_preserve_exact_version() {
     let checksum = Checksum::new_from_data(ChecksumType::CRC32, &payload).expect("CRC32 of original bytes");
     let mut seed = ObjectOptions {
         versioned: true,
+        // The fixture reads disk zero directly after the put.
+        write_completion: crate::object_api::WriteCompletion::TailDrained,
         user_defined: HashMap::from([
             (REPLICATION_STATUS.to_owned(), "REPLICA".to_owned()),
             ("crc32".to_owned(), checksum.encoded.clone()),

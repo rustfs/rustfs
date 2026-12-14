@@ -172,8 +172,8 @@ mod tests {
     }
 
     /// 4-node x 4-drive cluster (one 16-drive set), #8828 shape:
-    /// 1. PUT objects while the storage class is EC:8, so each is 8+8.
-    /// 2. Restart with the EC:4 default, as after a storage-class change.
+    /// 1. With EC:4 and one node offline, adaptive parity writes 8+8 objects.
+    /// 2. Restart all nodes with the same immutable EC:4 storage class.
     /// 3. Stop two nodes (8 drives). Each object keeps eight data shards, so
     ///    GET succeeds and ListObjectsV2 must list every key: the listing
     ///    quorum is half of the eight drives it can ask.
@@ -187,26 +187,38 @@ mod tests {
         let mut cluster = RustFSTestClusterEnvironment::with_topology(ClusterTopology::single_pool_multidrive(4, 4)).await?;
         cluster.set_env("RUSTFS_HEAL_ENABLED", "false");
         cluster.set_env("RUSTFS_SCANNER_ENABLED", "false");
-        cluster.set_env("RUSTFS_STORAGE_CLASS_STANDARD", "EC:8");
+        cluster.set_env("RUSTFS_STORAGE_CLASS_STANDARD", "EC:4");
+        cluster.set_env("RUSTFS_STORAGE_CLASS_OPTIMIZE", "degraded_put_parity");
         cluster.start().await?;
         cluster.create_test_bucket(EC8_BUCKET).await?;
+        cluster.stop_node(3)?;
         let client = cluster.create_s3_client(0)?;
+        let drive = std::path::Path::new(&cluster.nodes[0].data_dirs[0]);
         for idx in 0..OBJECT_COUNT {
             let key = object_key(idx);
-            client
-                .put_object()
-                .bucket(EC8_BUCKET)
-                .key(&key)
-                .body(Bytes::from(format!("ec8 listing payload {idx}")).into())
-                .send()
-                .await
-                .map_err(|error| format!("EC:8 PUT for {key} failed: {error}"))?;
+            // Readiness can see an unreachable host before the writer marks all four disks faulty.
+            // Check the persisted layout before testing the listing quorum.
+            let deadline = Instant::now() + PUT_RETRY_DEADLINE;
+            loop {
+                client
+                    .put_object()
+                    .bucket(EC8_BUCKET)
+                    .key(&key)
+                    .body(Bytes::from(format!("ec8 listing payload {idx}")).into())
+                    .send()
+                    .await?;
+                let shard = crate::chaos::census_object_version_on_disk(drive, EC8_BUCKET, &key, None)?;
+                assert!(shard.is_complete(), "incomplete seed shard for {key}: {shard:?}");
+                if (shard.data_blocks, shard.parity_blocks) == (Some(8), Some(8)) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "expected an 8+8 layout for {key}: {shard:?}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
         }
 
-        info!("restarting with the EC:4 default storage class");
+        info!("restarting all four nodes with EC:8 objects on the EC:4 set");
         cluster.stop();
-        // A later entry for the same variable wins when the node process starts.
-        cluster.set_env("RUSTFS_STORAGE_CLASS_STANDARD", "EC:4");
         cluster.start().await?;
         let client = cluster.create_s3_client(0)?;
 

@@ -731,6 +731,17 @@ impl PeerBucketRun {
             .iter()
             .map(|node| self.dist.client(*node).map(|client| (*node, client)))
             .collect::<TestResult<Vec<_>>>()?;
+        // Adding a directory mid-walk invalidates the scanner cursor. Keep writing real
+        // versions across the seeded sets while the ACK under test is in flight.
+        let keys: Vec<_> = self
+            .objects
+            .iter()
+            .filter(|object| object.bucket == bucket)
+            .map(|object| object.key.clone())
+            .collect();
+        if keys.is_empty() {
+            return Err("hot writer requires a seeded bucket".into());
+        }
         let drives = self.drive_inventory()?;
         let bucket = bucket.to_string();
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
@@ -742,7 +753,7 @@ impl PeerBucketRun {
                     return Ok(receipts);
                 }
                 let (node, client) = &clients[index % clients.len()];
-                receipts.push(write_object(client, &drives, *node, &bucket, &format!("hot-stream-{index:03}"), 83).await?);
+                receipts.push(write_object(client, &drives, *node, &bucket, &keys[index % keys.len()], 83 + index).await?);
                 let _ = progress.send(receipts.len());
                 tokio::select! {
                     _ = stopped.changed() => {},
