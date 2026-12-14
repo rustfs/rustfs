@@ -1064,12 +1064,14 @@ fn data_usage_contains_bucket(data_usage_info: &DataUsageInfo, bucket: &str) -> 
         || data_usage_info.usage_snapshot_bucket_observations.contains_key(bucket)
 }
 
+// Windows SystemTime rounds sub-tick additions down. Preserve the 1 ns step elsewhere.
+const USAGE_REVISION_STEP: Duration = Duration::from_nanos(if cfg!(windows) { 100 } else { 1 });
+
 fn advance_data_usage_last_update(data_usage_info: &mut DataUsageInfo) {
     let previous = data_usage_info.snapshot_identity();
     let now = SystemTime::now();
     data_usage_info.last_update = Some(match data_usage_info.last_update {
-        // Persist a distinct revision even on Windows, where SystemTime has 100 ns ticks.
-        Some(last_update) if last_update >= now => last_update.checked_add(Duration::from_nanos(100)).unwrap_or(now),
+        Some(last_update) if last_update >= now => last_update.checked_add(USAGE_REVISION_STEP).unwrap_or(now),
         _ => now,
     });
     let current = data_usage_info.snapshot_identity();
