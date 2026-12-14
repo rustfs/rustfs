@@ -6,11 +6,22 @@ Code style and quality requirements apply equally to human-authored and generate
 
 RustFS is an S3-compatible object store written in Rust. It supports erasure coding, multiple storage pools, tiering, and lifecycle management.
 
+## Core Storage Constitution
+
+Every agent and skill must follow these four rules without exception. Never change, weaken, or bypass these rules, including for backward compatibility. Do not implement, approve, or merge changes that violate them.
+
+1. Once a cluster's erasure stripe width (drives per set) is established, never change it.
+2. Once a cluster's EC parity is established for a storage class (STANDARD or RRS), never change it.
+3. On expansion, every set in every pool must match the cluster's established stripe width.
+4. On expansion, every pool must match the cluster's established EC parity for each storage class.
+
+Apply these rules at initialization, restart, reload, and expansion. Reject mismatches even if all pools would change together. See [erasure coding](docs/architecture/erasure-coding.md).
+
 ## Precedence
 
 1. System/developer instructions.
 2. The current user request.
-3. Applicable `AGENTS.md` files, with the nearest file winning conflicts.
+3. The [Core Storage Constitution](#core-storage-constitution) takes precedence over all other repository instructions. For other conflicts, the nearest `AGENTS.md` wins.
 4. Repository-maintained skills and reference documents.
 
 Nested instructions add to ancestor rules; they do not discard non-conflicting rules. A skill cannot expand the user's requested scope or grant authorization.
@@ -166,7 +177,6 @@ Run `./scripts/check_logging_guardrails.sh` for changed logging sites. For a bro
 
 ## Cross-Cutting Storage Invariants
 
-- Enforce [uniform erasure stripe width](docs/architecture/erasure-coding.md) across every set in every pool of a cluster. Reject mixed widths at startup, reload, and expansion. Never merge changes that allow mixed widths, even for backward compatibility with existing deployments.
 - Write internal object metadata under both `x-rustfs-internal-<suffix>` and `x-minio-internal-<suffix>` using `crates/utils/src/http/metadata_compat.rs` helpers.
 - Read binary UUID metadata with `.and_then(|v| Uuid::from_slice(&v).ok()).filter(|u| !u.is_nil())`; absent, empty, and nil all mean no value.
 - Remote-tier version `None` or `""` means an unversioned bucket; send no `versionId` on tier GET/DELETE.
@@ -180,6 +190,6 @@ Before editing, locate the nearest instructions with:
 git ls-files '*AGENTS.md'
 ```
 
-The nearest file wins for domain invariants. Keep generic workflow and validation policy in this root file and its task-specific references.
+The nearest file may refine domain rules within the [Core Storage Constitution](#core-storage-constitution). Keep generic workflow and validation policy in this root file and its task-specific references.
 
 Maintain one authoritative home for each rule. Update stale rules alongside the code/configuration they describe; link to executable sources instead of copying inventories, counts, or command matrices. Add a rule only for a concrete recurring failure or important invariant, and remove it when its rationale no longer applies.
