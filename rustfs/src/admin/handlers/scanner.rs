@@ -30,6 +30,7 @@ use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_credentials::Credentials;
+use rustfs_madmin::heal_commands::DeleteRecoveryRuntimeStatus;
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 #[cfg(test)]
@@ -55,6 +56,8 @@ struct ScannerStatusResponse {
     pause_backlog: rustfs_scanner::ScannerPauseBacklogStatus,
     catch_up_estimate: ScannerCatchUpEstimate,
     heal_observation: rustfs_scanner::ScannerHealObservationStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delete_recovery_status: Option<DeleteRecoveryRuntimeStatus>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -236,6 +239,7 @@ fn scanner_status_response(
     cycle_schedule: rustfs_scanner::ScannerCycleScheduleStatus,
     data_movement_pause: ScannerDataMovementPauseStatus,
     pause_backlog: rustfs_scanner::ScannerPauseBacklogStatus,
+    delete_recovery_status: Option<DeleteRecoveryRuntimeStatus>,
 ) -> ScannerStatusResponse {
     let effective_interval_seconds = effective_scanner_freshness_interval_seconds(&cycle_schedule, &pause_backlog);
     let freshness = scanner_freshness_status(&metrics, &runtime_config, effective_interval_seconds);
@@ -254,6 +258,7 @@ fn scanner_status_response(
         pause_backlog,
         catch_up_estimate,
         heal_observation: rustfs_scanner::scanner_heal_observation_status(),
+        delete_recovery_status,
     }
 }
 
@@ -548,6 +553,7 @@ impl Operation for ScannerStatusHandler {
         let cycle_schedule = rustfs_scanner::scanner_cycle_schedule_status();
         let store = app_context_from_envelope(req.envelope())
             .and_then(|context| current_object_store_handle_for_context(Some(context.as_ref())));
+        let delete_recovery_status = store.as_ref().and_then(|store| store.delete_recovery_status());
         let has_store = store.is_some();
         let (data_movement_pause, pause_backlog) = match store {
             Some(store) => {
@@ -573,8 +579,15 @@ impl Operation for ScannerStatusHandler {
                 metrics.current_set_scan_concurrency_limit = metrics.current_set_scan_concurrency_limit.max(parallel_budget);
             }
         }
-        let response =
-            scanner_status_response(enabled, metrics, runtime_config, cycle_schedule, data_movement_pause, pause_backlog);
+        let response = scanner_status_response(
+            enabled,
+            metrics,
+            runtime_config,
+            cycle_schedule,
+            data_movement_pause,
+            pause_backlog,
+            delete_recovery_status,
+        );
         let body = serde_json::to_vec(&response).map_err(|err| {
             S3Error::with_message(S3ErrorCode::InternalError, format!("failed to encode scanner status: {err}"))
         })?;
@@ -986,6 +999,7 @@ mod tests {
                 persistence_state: "missing".to_string(),
                 ..Default::default()
             },
+            None,
         );
 
         let encoded = serde_json::to_value(response).expect("scanner status should serialize");
@@ -1045,6 +1059,11 @@ mod tests {
             rustfs_scanner::ScannerCycleScheduleStatus::default(),
             ScannerDataMovementPauseStatus::default(),
             rustfs_scanner::ScannerPauseBacklogStatus::default(),
+            Some(DeleteRecoveryRuntimeStatus {
+                pending_keys: 3,
+                failed: 1,
+                ..Default::default()
+            }),
         );
         response.heal_observation = rustfs_scanner::ScannerHealObservationStatus {
             state: "active",
@@ -1064,6 +1083,8 @@ mod tests {
             ..Default::default()
         };
         let json = serde_json::to_value(response).expect("serialize scanner status");
+        assert_eq!(json["delete_recovery_status"]["pending_keys"], 3);
+        assert_eq!(json["delete_recovery_status"]["failed"], 1);
         assert_eq!(json["metrics"]["usage_publication"]["cycle"], 12);
         assert_eq!(json["metrics"]["usage_publication"]["pending_bucket_count"], 7);
         assert_eq!(json["metrics"]["usage_publication"]["class"], "complete_pending");
@@ -1093,6 +1114,13 @@ mod tests {
             rustfs_scanner::ScannerCycleScheduleStatus::default(),
             ScannerDataMovementPauseStatus::default(),
             backlog.clone(),
+            None,
+        );
+        assert!(
+            serde_json::to_value(&scanner)
+                .expect("scanner status")
+                .get("delete_recovery_status")
+                .is_none()
         );
         let ilm = ilm_expiry_status_response(
             true,
@@ -1399,6 +1427,7 @@ mod tests {
             follower_schedule,
             ScannerDataMovementPauseStatus::default(),
             catching_up.clone(),
+            None,
         );
         assert_eq!(response.freshness.state, "fresh");
         assert_eq!(response.freshness.max_expected_age_seconds, 600);
@@ -1466,6 +1495,7 @@ mod tests {
                 follower_schedule,
                 ScannerDataMovementPauseStatus::default(),
                 backlog,
+                None,
             );
             assert_eq!(response.freshness.state, "stale");
             assert_eq!(response.freshness.max_expected_age_seconds, 120);
