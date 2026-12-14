@@ -85,6 +85,16 @@ pub struct MrfDeleteMarkerPurgeIdentity {
     pub marker_identity: [u8; 32],
 }
 
+impl MrfDeleteMarkerPurgeIdentity {
+    /// Check the purge preconditions without taking ownership of the encoded marker.
+    pub fn is_valid_for_marker(&self, marker: &[u8]) -> bool {
+        !self.bucket_incarnation_id.is_nil()
+            && self.marker_incarnation_id == self.bucket_incarnation_id
+            && !marker.is_empty()
+            && marker.len() <= MRF_MAX_DELETE_MARKER_BYTES
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MrfDeleteMarkerPurge {
     pub bucket_incarnation_id: Uuid,
@@ -118,10 +128,7 @@ impl MrfDeleteMarkerPurge {
     }
 
     pub fn is_valid(&self) -> bool {
-        !self.bucket_incarnation_id.is_nil()
-            && self.marker_incarnation_id == self.bucket_incarnation_id
-            && !self.marker.is_empty()
-            && self.marker.len() <= MRF_MAX_DELETE_MARKER_BYTES
+        self.identity().is_valid_for_marker(&self.marker)
     }
 }
 
