@@ -710,10 +710,6 @@ impl DefaultObjectUsecase {
         input: DeleteBatchInput,
     ) -> futures::future::BoxFuture<'_, S3Result<DeleteBatchOutput>> {
         async move {
-            if let Some(context) = &self.context {
-                let _ = context.object_store();
-            }
-
             let view = envelope.audit_view();
             let helper =
                 OperationHelper::from_view(&view, EventName::ObjectRemovedDelete, S3Operation::DeleteObjects).suppress_event();
@@ -1347,10 +1343,6 @@ impl DefaultObjectUsecase {
         key: String,
         version_id: Option<String>,
     ) -> rustfs_s3_types::S3Result<gateway_dto::DeleteObjectOutput> {
-        if let Some(context) = &self.context {
-            let _ = context.object_store();
-        }
-
         let mut helper =
             OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectRemovedDelete, S3Operation::DeleteObject);
         // Validate object key

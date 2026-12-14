@@ -1393,10 +1393,6 @@ impl DefaultObjectUsecase {
 
         let request_shape_stage_start = put_stage_metrics_enabled.then(Instant::now);
 
-        if let Some(context) = &self.context {
-            let _ = context.object_store();
-        }
-
         // Authentication and header parsing happen in the S3 middleware before
         // this use case runs. Attribute that already-paid request prefix from
         // the request context without adding per-request work when stage
