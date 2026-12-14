@@ -1204,6 +1204,7 @@ pin_project! {
         #[pin]
         reader: Option<R>,
         primed_byte: Option<u8>,
+        buf: BytesMut,
         capacity: usize,
         strategy: &'static str,
         buffer_source: &'static str,
@@ -1269,6 +1270,7 @@ where
         Self {
             reader: Some(reader),
             primed_byte: None,
+            buf: BytesMut::new(),
             capacity,
             strategy,
             buffer_source,
@@ -1738,20 +1740,41 @@ where
             Some(reader) => reader,
             None => return Poll::Ready(None),
         };
-        let (poll_read, buf) = if let Some(byte) = this.primed_byte.take() {
-            (Poll::Ready(Ok(1)), BytesMut::from(&[byte][..]))
-        } else {
-            let read_capacity = (*this.capacity).min(*this.remaining);
-            let mut buf = BytesMut::with_capacity(read_capacity);
-            let poll_read = poll_read_buf(reader, cx, &mut buf);
-            (poll_read, buf)
-        };
+        if let Some(byte) = this.primed_byte.take() {
+            let bytes = Bytes::copy_from_slice(&[byte]);
+            *this.remaining -= 1;
+            *this.emitted += 1;
+            if *this.remaining == 0 {
+                *this.buf = BytesMut::new();
+            }
+            if attribution_enabled {
+                rustfs_io_metrics::record_get_object_reader_stream_poll(
+                    this.strategy,
+                    this.buffer_source,
+                    GET_READER_STREAM_POLL_READY_DATA,
+                    remaining_before,
+                    1,
+                    poll_start.map_or(0.0, |start| start.elapsed().as_secs_f64()),
+                );
+            }
+            return Poll::Ready(Some(Ok(bytes)));
+        }
+
+        let read_capacity = (*this.capacity).min(*this.remaining);
+        if this.buf.capacity() < read_capacity {
+            this.buf.reserve(read_capacity - this.buf.len());
+        }
+        let mut limited = bytes::BufMut::limit(&mut *this.buf, read_capacity);
+        let poll_read = poll_read_buf(reader, cx, &mut limited);
 
         let result: Poll<Option<Self::Item>> = match poll_read {
             Poll::Ready(Ok(bytes_read)) if bytes_read > 0 => {
-                let bytes = buf.freeze();
+                let bytes = this.buf.split().freeze();
                 *this.remaining -= bytes.len();
                 *this.emitted += bytes.len();
+                if *this.remaining == 0 {
+                    *this.buf = BytesMut::new();
+                }
                 #[cfg(feature = "tracing-chunk-debug")]
                 {
                     tracing::debug!(
@@ -1769,6 +1792,7 @@ where
             }
             Poll::Ready(Ok(_)) => {
                 this.reader.set(None);
+                *this.buf = BytesMut::new();
                 let remaining = i64::try_from(*this.remaining).unwrap_or(i64::MAX);
                 let err = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, rustfs_rio::IncompleteBody { remaining });
                 record_get_object_reader_stream_failure(
@@ -1808,6 +1832,7 @@ where
             }
             Poll::Ready(Err(err)) => {
                 this.reader.set(None);
+                *this.buf = BytesMut::new();
                 let error_class = classify_get_object_stream_read_error(&err);
                 record_get_object_reader_stream_failure(
                     get_object_stream_failure_reason(error_class),

@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use futures_util::future::join_all;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -55,6 +56,8 @@ use tracing::warn;
 const RETRY_PREFIX: &str = "config/replication/delete-retry-v1/";
 const EVENT_REPLICATION_DELETE_RETRY_PENDING: &str = "replication_delete_retry_pending";
 const REPLAY_PAGE_SIZE: i32 = 100;
+// Bound decoded rows and outstanding target requests independently of page size.
+const REPLAY_CONCURRENCY: usize = 16;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
 fn retry_record_path(record: &DeleteRetryRecord) -> Result<String> {
@@ -488,25 +491,17 @@ pub(crate) async fn replay(recovery: &NamespaceLockGuard) -> Result<bool> {
                 false,
             )
             .await?;
-        for object in page.objects {
+        for batch in page.objects.chunks(REPLAY_CONCURRENCY) {
             if recovery.is_lock_lost() {
                 return Ok(true);
             }
-            match replay_record(&store, &object.name, recovery).await {
-                Ok(true) => {}
-                Ok(false) => pending = true,
-                Err(error) => {
-                    pending = true;
-                    warn!(
-                        event = EVENT_REPLICATION_DELETE_RETRY_PENDING,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REPLICATION,
-                        entry = %object.name,
-                        error = %error,
-                        "Retaining replication delete retry until its outcome can be verified"
-                    );
-                }
-            }
+            let records = join_all(
+                batch
+                    .iter()
+                    .map(async |object| (object.name.as_str(), read_record(&store, &object.name).await)),
+            )
+            .await;
+            pending |= replay_batch(&records, |file, record| replay_record(&store, file, record, recovery)).await;
         }
         if !page.is_truncated {
             return Ok(pending);
@@ -515,13 +510,65 @@ pub(crate) async fn replay(recovery: &NamespaceLockGuard) -> Result<bool> {
     }
 }
 
-async fn replay_record(store: &Arc<ReplicationObjectStore>, file: &str, recovery: &NamespaceLockGuard) -> Result<bool> {
-    let record = match read_record(store, file).await {
-        Ok(record) => record,
-        Err(Error::ConfigNotFound) => return Ok(true),
-        Err(error) => return Err(error),
-    };
-    if replay_one(&record, store.clone()).await? && !recovery.is_lock_lost() {
+// Journal paths are hashes, so adjacent rows need not be for the same key.
+// Preserve listing order for each key and drain all in-flight work before advancing.
+async fn replay_batch<'a, F: Future<Output = Result<bool>>>(
+    records: &'a [(&str, Result<DeleteRetryRecord>)],
+    replay: impl Fn(&'a str, &'a DeleteRetryRecord) -> F,
+) -> bool {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    let mut pending = false;
+    for (file, record) in records {
+        match record {
+            Ok(record) => groups
+                .entry((&record.entry.bucket, &record.entry.object))
+                .or_default()
+                .push((*file, record)),
+            Err(Error::ConfigNotFound) => {}
+            Err(error) => {
+                warn_pending(file, error);
+                pending = true;
+            }
+        }
+    }
+    let retained = join_all(groups.into_values().map(async |group| {
+        let mut pending = false;
+        for (file, record) in group {
+            match replay(file, record).await {
+                Ok(completed) => pending |= !completed,
+                Err(error) => {
+                    warn_pending(file, &error);
+                    pending = true;
+                }
+            }
+        }
+        pending
+    }))
+    .await;
+    pending || retained.contains(&true)
+}
+
+fn warn_pending(file: &str, error: &Error) {
+    warn!(
+        event = EVENT_REPLICATION_DELETE_RETRY_PENDING,
+        component = LOG_COMPONENT_ECSTORE,
+        subsystem = LOG_SUBSYSTEM_REPLICATION,
+        entry = %file,
+        error = %error,
+        "Retaining replication delete retry until its outcome can be verified"
+    );
+}
+
+async fn replay_record(
+    store: &Arc<ReplicationObjectStore>,
+    file: &str,
+    record: &DeleteRetryRecord,
+    recovery: &NamespaceLockGuard,
+) -> Result<bool> {
+    if recovery.is_lock_lost() {
+        return Ok(false);
+    }
+    if replay_one(record, store.clone()).await? && !recovery.is_lock_lost() {
         // The immutable path includes the source incarnation, version, action
         // and timestamp. Admission cannot replace it with a different delete.
         match ReplicationConfigStore::delete(store.clone(), file).await {
@@ -565,6 +612,44 @@ mod tests {
             )]),
         )
         .expect("valid admitted delete")
+    }
+
+    #[tokio::test]
+    async fn delete_retry_overlaps_distinct_keys_but_serializes_each_key() {
+        let first = record(Uuid::from_u128(1), Uuid::from_u128(2), true);
+        let mut other = first.clone();
+        other.entry.object = "z-other".to_owned();
+        let purge = record(first.incarnation, Uuid::from_u128(3), false);
+        let rows = [("first", Ok(first)), ("other", Ok(other)), ("purge", Ok(purge))];
+        let started = &std::cell::RefCell::new(Vec::new());
+        let release = &tokio::sync::Notify::new();
+        let mut replay = std::pin::pin!(replay_batch(&rows, |file, _| async move {
+            started.borrow_mut().push(file);
+            if file == "first" {
+                release.notified().await;
+            }
+            Ok(file != "other")
+        }));
+
+        assert!(futures_util::poll!(&mut replay).is_pending());
+        assert_eq!(started.borrow().len(), 2);
+        assert!(started.borrow().contains(&"first"));
+        assert!(started.borrow().contains(&"other"));
+        release.notify_one();
+        assert!(replay.await, "an incomplete row must keep the replay pending");
+        assert_eq!(started.borrow().len(), 3);
+        assert_eq!(started.borrow().last(), Some(&"purge"));
+    }
+
+    #[tokio::test]
+    async fn delete_retry_retains_errors_and_skips_vanished_rows() {
+        let missing = ("missing", Err(Error::ConfigNotFound));
+        let corrupt = ("corrupt", Err(Error::CorruptedFormat));
+        let valid = ("valid", Ok(record(Uuid::from_u128(1), Uuid::from_u128(2), true)));
+        assert!(!replay_batch(&[missing], |_, _| std::future::ready(Ok(false))).await);
+        assert!(replay_batch(&[corrupt], |_, _| std::future::ready(Ok(true))).await);
+        assert!(!replay_batch(std::slice::from_ref(&valid), |_, _| std::future::ready(Ok(true))).await);
+        assert!(replay_batch(&[valid], |_, _| std::future::ready(Err(Error::PreconditionFailed))).await);
     }
 
     #[test]

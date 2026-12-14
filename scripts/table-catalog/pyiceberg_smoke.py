@@ -1578,6 +1578,25 @@ def run_catalog_api_probes(args: argparse.Namespace, deps: RuntimeDeps, backing:
     return signed_rest_request(args, deps, "GET", table_endpoint_path(args)), probes
 
 
+def verify_upgrade_with_append(catalog: Any, namespace: str, rows: Any) -> None:
+    identifier = (namespace, f"upgrade_{uuid.uuid4().hex}")
+    catalog.create_table(identifier, schema=rows.schema, properties={"format-version": "1"})
+    try:
+        table = catalog.load_table(identifier)
+        if table.metadata.format_version != 1:
+            raise RuntimeError("upgrade probe requires an Iceberg v1 table")
+        with table.transaction() as transaction:
+            transaction.upgrade_table_version(2)
+            transaction.append(rows)
+        upgraded = catalog.load_table(identifier)
+        if upgraded.metadata.format_version != 2 or upgraded.metadata.last_sequence_number != 1:
+            raise RuntimeError("upgrade and append did not publish the first v2 sequence")
+        if sorted(upgraded.scan().to_arrow().to_pylist(), key=lambda row: row["id"]) != SMOKE_ROWS:
+            raise RuntimeError("upgrade and append changed the rows")
+    finally:
+        catalog.drop_table(identifier)
+
+
 def run_smoke(args: argparse.Namespace, deps: RuntimeDeps) -> SmokeResult:
     if args.client_version:
         pyiceberg_client_version(args)
@@ -1643,6 +1662,8 @@ def run_smoke(args: argparse.Namespace, deps: RuntimeDeps) -> SmokeResult:
         raise RuntimeError(f"expected 2 rows after append, got {scanned.num_rows}")
     if sorted(scanned.to_pylist(), key=lambda row: row["id"]) != SMOKE_ROWS:
         raise RuntimeError("scan returned different data after append")
+    if args.cleanup and args.profile == DEFAULT_PROFILE and not args.require_vended_credentials:
+        verify_upgrade_with_append(catalog, args.namespace, rows)
     loaded_table_location = table_warehouse_location(loaded)
     loaded_metadata_location = table_metadata_location(loaded)
     table_response = None

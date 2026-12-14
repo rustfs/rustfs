@@ -2975,6 +2975,66 @@ async fn build_reader_blob_resume_offset_includes_primed_byte() {
 }
 
 #[tokio::test]
+async fn get_object_reader_stream_reuses_slab_across_pending_polls() {
+    struct AlternatingPendingReader {
+        data: &'static [u8],
+        pos: usize,
+        yield_pending: bool,
+    }
+    impl AsyncRead for AlternatingPendingReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.pos >= self.data.len() {
+                return Poll::Ready(Ok(()));
+            }
+            if self.yield_pending {
+                self.yield_pending = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.yield_pending = true;
+            let take = 5usize.min(self.data.len() - self.pos).min(buf.remaining());
+            buf.put_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let payload = b"0123456789abcdef";
+    let mut stream = GetObjectReaderStream::new(
+        AlternatingPendingReader {
+            data: &payload[1..],
+            pos: 0,
+            yield_pending: true,
+        },
+        64,
+        payload.len(),
+        "standard",
+        "default",
+    );
+    stream.primed_byte = Some(payload[0]);
+
+    let mut collected = Vec::new();
+    let mut chunk_ptrs = Vec::new();
+    while let Some(item) = futures::StreamExt::next(&mut stream).await {
+        let chunk = item.expect("stream chunk");
+        chunk_ptrs.push((chunk.as_ptr() as usize, chunk.len()));
+        collected.extend_from_slice(&chunk);
+    }
+    assert_eq!(collected, payload);
+    assert!(chunk_ptrs.len() >= 4);
+    assert_eq!(
+        chunk_ptrs[1].0 + chunk_ptrs[1].1,
+        chunk_ptrs[2].0,
+        "subsequent reads after Poll::Pending must slice contiguously from the retained BytesMut slab"
+    );
+    assert_eq!(stream.buf.capacity(), 0, "terminal completion must release retained slab capacity");
+}
+
+#[tokio::test]
 async fn get_object_streaming_reader_resumes_after_relocation_error() {
     use tokio::io::AsyncReadExt;
 

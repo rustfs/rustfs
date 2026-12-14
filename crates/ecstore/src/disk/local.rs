@@ -16770,6 +16770,20 @@ impl LocalDisk {
     }
 }
 
+#[cfg(unix)]
+// Consume the entire file, including a mismatched tail, so I/O errors still fail the update.
+fn control_file_matches(mut file: impl std::io::Read, mut expected: Option<&[u8]>) -> std::io::Result<bool> {
+    let mut chunk = [0; 32 * 1024];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(expected == Some(&[])),
+            Ok(n) => expected = expected.and_then(|bytes| bytes.strip_prefix(&chunk[..n])),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl DiskAPI for LocalDisk {
     async fn list_multipart_index_roots(
@@ -17168,25 +17182,23 @@ impl DiskAPI for LocalDisk {
                     .map_err(std::io::Error::from)
                     .map_err(DiskError::conditional_file_not_committed)?;
                 let result = (|| {
-                    let current = match std::fs::read(&file_path) {
-                        Ok(current) => Some(current),
-                        Err(err) if err.kind() == ErrorKind::NotFound => None,
+                    match std::fs::File::open(&file_path) {
+                        Ok(file) => {
+                            if !control_file_matches(file, expected.as_deref())? {
+                                return Ok(ConditionalFileUpdate::Mismatch);
+                            }
+                        }
+                        Err(err) if err.kind() == ErrorKind::NotFound => {
+                            if expected.is_some() {
+                                return Ok(ConditionalFileUpdate::Missing);
+                            }
+                        }
                         Err(err) => return Err(err),
-                    };
-                    let matches = match (&current, &expected) {
-                        (None, None) => true,
-                        (Some(current), Some(expected)) => current.as_slice() == expected.as_ref(),
-                        _ => false,
-                    };
-                    if !matches {
-                        return Ok(match current {
-                            None => ConditionalFileUpdate::Missing,
-                            Some(_) => ConditionalFileUpdate::Mismatch,
-                        });
                     }
 
-                    let rollback_after_fsync_failure = |parent: &Path, current: Option<&[u8]>| -> std::io::Result<()> {
-                        match current {
+                    // The comparison proved these are exactly the bytes to restore.
+                    let rollback_after_fsync_failure = |parent: &Path| -> std::io::Result<()> {
+                        match expected.as_deref() {
                             Some(previous) => {
                                 let rollback_temporary =
                                     parent.join(format!(".{}.{}.rollback.tmp", path.replace('/', "_"), Uuid::new_v4()));
@@ -17246,7 +17258,7 @@ impl DiskAPI for LocalDisk {
                                 return Err(err);
                             }
                             if sync_metadata && let Err(err) = os::fsync_dir_std(parent) {
-                                rollback_after_fsync_failure(parent, current.as_deref())?;
+                                rollback_after_fsync_failure(parent)?;
                                 return Err(err);
                             }
                         }
@@ -17257,7 +17269,7 @@ impl DiskAPI for LocalDisk {
                                 && let Some(parent) = file_path.parent()
                                 && let Err(err) = os::fsync_dir_std(parent)
                             {
-                                rollback_after_fsync_failure(parent, current.as_deref())?;
+                                rollback_after_fsync_failure(parent)?;
                                 return Err(err);
                             }
                         }
