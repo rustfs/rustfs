@@ -844,9 +844,48 @@ fn lifecycle_checkpoint_is_valid(payload: &MrfLifecyclePayload) -> bool {
         record.is_valid()
             && !(payload.format_version == MRF_LIFECYCLE_FORMAT_VERSION
                 && matches!(record.state, partial_write::ResponsibilityState::SourceAndCurrentGenerationUnknown { .. }))
-            && responsibility_ids.insert(record.responsibility_id)
-            && intent_ids.insert((record.intent_digest, record.source_bucket_incarnation_id))
+            && responsibility_ids.insert(&record.responsibility_id)
+            && intent_ids.insert((&record.intent_digest, &record.source_bucket_incarnation_id))
     })
+}
+
+// Keep the lifecycle wire format (an array of decimal octets). The default JSON
+// formatter performs two tiny writes per octet for every retained responsibility.
+struct DigestFormatter;
+
+impl serde_json::ser::Formatter for DigestFormatter {
+    fn write_byte_array<W: ?Sized + Write>(&mut self, writer: &mut W, value: &[u8]) -> io::Result<()> {
+        if value.len() != 32 {
+            return serde_json::ser::CompactFormatter.write_byte_array(writer, value);
+        }
+
+        const DECIMAL: [([u8; 4], u8); 256] = {
+            let mut table = [([0; 4], 0); 256];
+            let mut index = 0;
+            while index < table.len() {
+                let n = index as u8;
+                let digits = b'0' + n % 10;
+                let tens = b'0' + n / 10 % 10;
+                table[index] = match n {
+                    0..=9 => ([digits, b',', 0, 0], 2),
+                    10..=99 => ([tens, digits, b',', 0], 3),
+                    _ => ([b'0' + n / 100, tens, digits, b','], 4),
+                };
+                index += 1;
+            }
+            table
+        };
+
+        let mut buf = [b'['; 1 + 32 * 4];
+        let mut end = 1;
+        for &byte in value {
+            let (fragment, len) = DECIMAL[usize::from(byte)];
+            buf[end..end + 4].copy_from_slice(&fragment);
+            end += usize::from(len);
+        }
+        buf[end - 1] = b']';
+        writer.write_all(&buf[..end])
+    }
 }
 
 fn encode_mrf_lifecycle_checkpoint(
@@ -866,7 +905,9 @@ fn encode_mrf_lifecycle_checkpoint(
         return None;
     }
     let mut encoded = vec![0; MRF_LIFECYCLE_HEADER_LEN];
-    serde_json::to_writer(&mut encoded, &payload).ok()?;
+    payload
+        .serialize(&mut serde_json::Serializer::with_formatter(&mut encoded, DigestFormatter))
+        .ok()?;
     if encoded.len() > byte_limit {
         return None;
     }
@@ -3986,6 +4027,19 @@ mod tests {
         let first = make_record(&a, 1);
         let second = make_record(&b, 2);
         let third = make_record(&a, 3);
+
+        let mut payload = MrfLifecyclePayload {
+            format_version: MRF_LIFECYCLE_FORMAT_VERSION,
+            checkpoint_owner: Uuid::from_u128(1),
+            checkpoint_sequence: 1,
+            records: vec![first.clone(), third.clone()],
+        };
+        assert!(lifecycle_checkpoint_is_valid(&payload));
+        payload.records[1].source_bucket_incarnation_id = first.source_bucket_incarnation_id;
+        assert!(!lifecycle_checkpoint_is_valid(&payload));
+        payload.records[1] = make_record(&b, 1);
+        assert!(!lifecycle_checkpoint_is_valid(&payload));
+
         let mut hint = intent("bucket", "hint", 0);
         hint.kind = MrfKind::MetadataCorruption;
         let intents = [a.clone(), hint, b, a];
@@ -4007,6 +4061,23 @@ mod tests {
             bind_replay_lifecycle(&intents, vec![first.clone(), second, third, first]),
             Err(MrfReplayError::InvalidLifecycle)
         ));
+    }
+
+    #[test]
+    fn lifecycle_digest_matches_json_integer_arrays() {
+        let check = |bytes: &[u8]| {
+            let mut encoded = Vec::new();
+            serde_json::ser::Formatter::write_byte_array(&mut DigestFormatter, &mut encoded, bytes).unwrap();
+            assert_eq!(encoded, serde_json::to_vec(bytes).unwrap());
+        };
+        for octet in 0..=u8::MAX {
+            let mut bytes = [octet; 33];
+            for len in [0, 31, 32, 33] {
+                check(&bytes[..len]);
+            }
+            bytes[15] = !octet;
+            check(&bytes[..32]);
+        }
     }
 
     #[test]

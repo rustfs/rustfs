@@ -181,7 +181,7 @@ impl IndexedDataDir {
 }
 
 pub(super) enum IndexedDelete {
-    Applied(Option<Uuid>),
+    Applied(Option<VersionCleanup>),
     Fallback,
 }
 
@@ -333,7 +333,11 @@ impl BatchDeleteIndex {
         {
             return Ok(IndexedDelete::Applied(None));
         }
-        Ok(IndexedDelete::Applied(summary.data_dir))
+        let cleanup = (versions[index].header.version_type == VersionType::Object).then_some(VersionCleanup {
+            version_id: id,
+            data_dir: summary.data_dir,
+        });
+        Ok(IndexedDelete::Applied(cleanup))
     }
 
     pub(super) fn finish(self, versions: &mut Vec<FileMetaShallowVersion>) {
@@ -506,12 +510,12 @@ mod tests {
     fn sequential_delete(meta: &mut FileMeta, requests: &[FileInfo]) -> Result<Vec<Option<Uuid>>> {
         let mut dirs = Vec::new();
         for request in requests {
-            match meta.delete_version(request) {
-                Ok(dir) => {
-                    if let Some(dir) = dir {
-                        meta.data.remove(vec![request.version_id.unwrap_or_default(), dir])?;
+            match meta.delete_version_with_cleanup(request) {
+                Ok(cleanup) => {
+                    if let Some(removed) = cleanup {
+                        removed.remove_inline(&mut meta.data)?;
                     }
-                    dirs.push(dir);
+                    dirs.push(cleanup.and_then(|removed| removed.data_dir));
                 }
                 Err(Error::FileNotFound | Error::FileVersionNotFound) if !request.deleted => dirs.push(None),
                 Err(err) => return Err(err),
@@ -604,6 +608,9 @@ mod tests {
             ..Default::default()
         };
         assert_batch_matches_sequential(&original, std::slice::from_ref(&pending));
+        let mut held = original.clone();
+        held.delete_versions(std::slice::from_ref(&pending)).unwrap();
+        assert_eq!(held.data, original.data);
         let completed = FileInfo {
             version_id: pending.version_id,
             replication_state_internal: Some(ReplicationState {
@@ -664,8 +671,8 @@ mod tests {
     }
 
     #[test]
-    fn delete_versions_preserves_both_null_inline_key_encodings() {
-        for legacy in [false, true] {
+    fn deleting_or_replacing_a_null_version_clears_both_inline_aliases() {
+        for (current, legacy) in [(true, false), (false, true), (true, true)] {
             let mut original = FileMeta::new();
             let mut fi = make_plain_null_version_file_info(Uuid::from_u128(100));
             fi.data = Some(Bytes::from_static(b"null version body"));
@@ -677,22 +684,74 @@ mod tests {
                     .find(NULL_VERSION_ID)
                     .expect("find null body")
                     .expect("null body");
-                original.data.remove_key(NULL_VERSION_ID).expect("remove modern null key");
+                if !current {
+                    original.data.remove_key(NULL_VERSION_ID).expect("remove modern null key");
+                }
                 original
                     .data
                     .replace(&Uuid::nil().to_string(), value)
                     .expect("write legacy null key");
             }
+            let keep = Uuid::from_u128(42);
+            let mut sibling = make_plain_file_info(keep, Uuid::from_u128(101));
+            sibling.data = Some(Bytes::from_static(b"retained"));
+            sibling.set_inline_data();
+            original.add_version(sibling).expect("seed another version");
             for version_id in [None, Some(Uuid::nil())] {
-                assert_batch_matches_sequential(
-                    &original,
-                    &[FileInfo {
-                        version_id,
-                        ..Default::default()
-                    }],
-                );
+                for inline in [false, true] {
+                    let mut overwritten = original.clone();
+                    let mut next = make_plain_null_version_file_info(Uuid::from_u128(102));
+                    next.version_id = version_id;
+                    if inline {
+                        next.set_inline_data();
+                        next.data = Some(Bytes::from_static(b"new"));
+                    }
+                    let expected = next.data.as_deref().map(<[u8]>::to_vec);
+                    overwritten.add_version(next).expect("overwrite null version");
+                    assert_eq!(overwritten.data.find(NULL_VERSION_ID).unwrap(), expected);
+                    assert_eq!(overwritten.data.find(&Uuid::nil().to_string()).unwrap(), None);
+                    assert_eq!(overwritten.data.find(&keep.to_string()).unwrap(), Some(b"retained".to_vec()));
+                }
+                let requests = [FileInfo {
+                    version_id,
+                    ..Default::default()
+                }];
+                assert_batch_matches_sequential(&original, &requests);
+                let mut deleted = original.clone();
+                deleted.delete_versions(&requests).expect("delete null version");
+                assert_eq!(deleted.data.entries().expect("remaining keys"), 1);
+                assert_eq!(deleted.data.find(&keep.to_string()).expect("sibling"), Some(b"retained".to_vec()));
             }
         }
+    }
+
+    #[test]
+    fn inline_versions_without_data_dirs_still_own_their_payloads() {
+        let (mut meta, requests) = indexed_batch_fixture(2, false);
+        for request in &requests[..2] {
+            let (index, mut version) = meta.find_version(request.version_id).unwrap();
+            version.object.as_mut().unwrap().data_dir = None;
+            meta.set_idx(index, version).unwrap();
+        }
+        let original = FileMeta::load(&meta.marshal_msg().unwrap()).unwrap();
+        let mut single = original.clone();
+        assert_eq!(single.delete_versions(&requests[1..2]).unwrap(), [None]);
+        assert_eq!(single.data.find(NULL_VERSION_ID).unwrap(), Some(b"indexed payload".to_vec()));
+        assert_eq!(single.data.find(&Uuid::from_u128(1).to_string()).unwrap(), None);
+        let selected = &requests[..128];
+        assert!(BatchDeleteIndex::new(&original, selected).is_some());
+        assert_indexed_matches_scalar(&original, selected);
+        assert_batch_matches_sequential(&original, selected);
+        let mut deleted = original;
+        let dirs = deleted.delete_versions(selected).unwrap();
+        assert_eq!(&dirs[..2], &[None, None]);
+        assert_eq!(deleted.data.entries().unwrap(), 128);
+        assert_eq!(deleted.data.find(NULL_VERSION_ID).unwrap(), None);
+        assert_eq!(deleted.data.find(&Uuid::from_u128(1).to_string()).unwrap(), None);
+        assert_eq!(
+            deleted.data.find(&Uuid::from_u128(128).to_string()).unwrap(),
+            Some(b"indexed payload".to_vec())
+        );
     }
 
     fn indexed_batch_fixture(inline_mode: u8, shared: bool) -> (FileMeta, Vec<FileInfo>) {
