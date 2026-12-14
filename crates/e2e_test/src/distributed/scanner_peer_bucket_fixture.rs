@@ -1344,7 +1344,7 @@ impl Drop for HotWriter {
 impl Drop for PeerBucketRun {
     fn drop(&mut self) {
         self.dist.cluster.stop();
-        if !self.keep_artifacts {
+        if !self.keep_artifacts && self.dist.cluster.all_stopped() {
             let _ = std::fs::remove_dir_all(&self.artifacts);
         }
     }

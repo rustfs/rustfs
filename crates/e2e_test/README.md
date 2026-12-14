@@ -61,6 +61,12 @@ python3 scripts/e2e_binary.py run --features e2e-test-hooks -- cargo nextest run
 
 The additional `--features` arguments must match between `build` and `run`; Cargo defaults remain enabled. The wrapper supplies `RUSTFS_BUILD_FEATURES` from Cargo's resolved feature list, including features enabled by `full`. Protocol helpers require a subset of that list. `CARGO_TARGET_DIR` and `--profile release` are supported. An in-workspace target directory must be Git-ignored; tracked files are always included in the source identity. `build --bins` preserves CI lanes that compile all RustFS binary targets. For a downloaded artifact, copy both the executable and its sidecar, then use `run`; do not generate a new identity for an arbitrary prebuilt binary. `CARGO_BIN_EXE_rustfs` cannot override the verified executable.
 
+On Windows, use the cluster launcher for tests that gracefully stop or restart individual nodes. It restores Ctrl+C delivery for the test process tree and gives each node a private console. Keep the same build features as above.
+
+```powershell
+python scripts/e2e_binary.py run --features e2e-test-hooks -- python -I -S scripts/e2e_windows_ctrl_c.py --run cargo nextest run --profile e2e-distributed -p e2e_test -E 'test(multi_node_otlp_graceful_restart)' --no-tests fail
+```
+
 Each build/run holds an exclusive `rustfs.e2e.lock` marker beside the binary; concurrent wrappers fail immediately. Use a private target directory and do not run ordinary Cargo builds against it while tests are active: Cargo does not honor this marker. Interrupted runs fail and terminate their command group. After an uncatchable kill, inspect the PID recorded in a leftover marker and remove it only after confirming its owner has stopped. Embedded file symlinks are hashed through their target; embedded directory symlinks are rejected because their contents cannot be enumerated safely by this entry point.
 
 The protocols suite has its own fixed-port and single-worker contract in [`src/protocols/README.md`](src/protocols/README.md). Use its command under [Troubleshooting](#troubleshooting).
