@@ -160,7 +160,7 @@ mod tests {
         init_logging();
         info!("Reliability: degraded read/write with one of four disks offline");
 
-        let mut harness = DiskFaultHarness::new(4).await?;
+        let mut harness = DiskFaultHarness::with_live_removable_disk(4).await?;
         harness.start_server().await?;
         let client = harness.env.create_s3_client();
 
@@ -202,7 +202,7 @@ mod tests {
         // original volume was offline. The restore must leave that tree intact.
         let disk = harness.disk_path(0).to_owned();
         let marker = ".e2e-in-flight";
-        std::fs::create_dir_all(&disk)?;
+        harness.create_replacement_directory(0)?;
         std::fs::write(disk.join(marker), b"pending")?;
         harness.bring_disk_online(0)?;
 
@@ -216,6 +216,7 @@ mod tests {
         }
         assert!(preserved, "the displaced tree must remain available to its writer");
         verify_manifest(&client, bucket, &manifest, "after disk0 came back online").await?;
+        harness.finish_live_removable_test()?;
         Ok(())
     }
 

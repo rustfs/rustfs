@@ -17,14 +17,10 @@
 //! `DiskFaultHarness` runs a single-node, multi-disk RustFS server whose
 //! per-disk data directories can be manipulated while the process is alive:
 //!
-//! - [`DiskFaultHarness::take_disk_offline`] renames a disk directory to
-//!   `<dir>.offline`. Every subsequent per-request open on that volume fails
-//!   with "not found", which RustFS treats as a faulted drive. This simulates
-//!   a disk that disappears at the mount-point level (unplugged/unmounted),
-//!   not an EIO-returning half-dead disk.
-//! - [`DiskFaultHarness::bring_disk_online`] restores the renamed directory.
-//!   If the server recreated a skeleton directory at the original path in the
-//!   meantime, the skeleton is moved aside for cleanup with the test root.
+//! - [`DiskFaultHarness::take_disk_offline`] detaches a live Windows fixture
+//!   volume or moves a directory-backed disk to `<dir>.offline`.
+//! - [`DiskFaultHarness::bring_disk_online`] restores the original medium
+//!   and preserves any directory recreated in its slot.
 //! - [`DiskFaultHarness::replace_disk_with_empty`] retires the directory and
 //!   creates a fresh empty one, simulating a fresh-disk replacement that the
 //!   server should detect as unformatted and heal.
@@ -48,6 +44,9 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 use uuid::Uuid;
 use walkdir::WalkDir;
+
+#[cfg(windows)]
+mod windows_volume;
 
 type ChaosResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -120,6 +119,8 @@ pub struct DiskFaultHarness {
     root: PathBuf,
     disks: Vec<PathBuf>,
     extra_env: Vec<(String, String)>,
+    #[cfg(windows)]
+    removable_disk: Option<windows_volume::RemovableDisk>,
 }
 
 impl DiskFaultHarness {
@@ -141,10 +142,38 @@ impl DiskFaultHarness {
             env,
             root,
             disks,
+            #[cfg(windows)]
+            removable_disk: None,
             // All disk directories live on one filesystem, so the startup
             // same-disk check must be bypassed like other multi-disk e2e tests.
             extra_env: vec![("RUSTFS_UNSAFE_BYPASS_DISK_CHECK".to_string(), "true".to_string())],
         })
+    }
+
+    /// Create a fixture for removing disk zero without stopping the server.
+    /// On Windows the Storage module and an elevated account are needed to attach a VHDX.
+    pub async fn with_live_removable_disk(disk_count: usize) -> ChaosResult<Self> {
+        let harness = Self::new(disk_count).await?;
+        #[cfg(windows)]
+        {
+            let mut harness = harness;
+            let disk = windows_volume::RemovableDisk::create(&harness.root)?;
+            harness.disks[0] = disk.endpoint();
+            harness.removable_disk = Some(disk);
+            Ok(harness)
+        }
+        #[cfg(not(windows))]
+        Ok(harness)
+    }
+
+    /// Finish the live-removal scenario and propagate resource cleanup failures.
+    pub fn finish_live_removable_test(&mut self) -> ChaosResult<()> {
+        #[cfg(windows)]
+        if let Some(disk) = &mut self.removable_disk {
+            self.env.stop_server();
+            disk.cleanup()?;
+        }
+        Ok(())
     }
 
     /// Add an extra environment variable for the server process (applies to
@@ -213,10 +242,21 @@ impl DiskFaultHarness {
         self.start_server().await
     }
 
-    /// Make one volume directory unavailable to the running server by
-    /// renaming it to `<dir>.offline`. Path-based opens on the old location
-    /// fail immediately, so the drive turns faulted from the server's view.
-    pub fn take_disk_offline(&self, disk_index: usize) -> ChaosResult<()> {
+    /// Detach the removable volume or move the directory out of its slot.
+    pub fn take_disk_offline(&mut self, disk_index: usize) -> ChaosResult<()> {
+        #[cfg(windows)]
+        if disk_index == 0
+            && let Some(disk) = &mut self.removable_disk
+        {
+            disk.detach()?;
+            if !self.disks[1..]
+                .iter()
+                .all(|peer| peer.join(".rustfs.sys/format.json").is_file())
+            {
+                return Err("a peer disk disappeared during hot unplug".into());
+            }
+            return Ok(());
+        }
         let disk = &self.disks[disk_index];
         let offline = self.offline_path(disk_index);
         if offline.exists() {
@@ -227,8 +267,25 @@ impl DiskFaultHarness {
         Ok(())
     }
 
+    /// Expose a new writable tree in the unplugged slot to model an in-flight writer.
+    pub fn create_replacement_directory(&self, disk_index: usize) -> ChaosResult<()> {
+        #[cfg(windows)]
+        if disk_index == 0
+            && let Some(disk) = &self.removable_disk
+        {
+            disk.stage_recreated()?;
+        }
+        Ok(std::fs::create_dir_all(self.disk_path(disk_index))?)
+    }
+
     /// Restore a disk previously taken offline with [`Self::take_disk_offline`].
     pub fn bring_disk_online(&mut self, disk_index: usize) -> ChaosResult<()> {
+        #[cfg(windows)]
+        if disk_index == 0
+            && let Some(disk) = &mut self.removable_disk
+        {
+            return disk.attach();
+        }
         let disk = &self.disks[disk_index];
         let offline = self.offline_path(disk_index);
         if !offline.exists() {
