@@ -3024,6 +3024,9 @@ impl SetDisks {
             storage_class,
             max_parts,
             part_number_marker,
+            // S3 always returns NextPartNumberMarker: 0 for an empty page, otherwise the last
+            // returned part number.
+            next_part_number_marker: Some(0),
             checksum_algorithm,
             checksum_type,
             user_defined: {
@@ -3120,9 +3123,7 @@ impl SetDisks {
             });
         }
 
-        if ret.is_truncated {
-            ret.next_part_number_marker = ret.parts.last().map(|v| v.part_num);
-        }
+        ret.next_part_number_marker = Some(ret.parts.last().map_or(0, |v| v.part_num));
 
         ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
         Ok(ret)

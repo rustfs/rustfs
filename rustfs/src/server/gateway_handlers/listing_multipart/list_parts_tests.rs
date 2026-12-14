@@ -115,21 +115,25 @@ fn test_list_parts_output_maps_recorded_checksums() {
 }
 
 #[test]
-fn test_list_parts_output_xml_omits_terminal_marker() {
-    for (marker, parts) in [(0, vec![]), (3, vec![10]), (0, vec![1, 3])] {
+fn test_list_parts_output_xml_always_emits_terminal_marker() {
+    for (marker, parts, next_marker) in [(0, vec![], 0), (3, vec![10], 10), (0, vec![1, 3], 3)] {
         let output = list_parts_output(ListPartsInfo {
             part_number_marker: marker,
+            next_part_number_marker: Some(next_marker),
             max_parts: 2,
             parts: parts.into_iter().map(part).collect(),
             ..page()
         })
         .unwrap();
         assert!(!output.is_truncated);
-        assert!(output.next_part_number_marker.is_none());
+        assert_eq!(output.next_part_number_marker, Some(next_marker.to_string()));
         let xml = encode_xml(output);
         assert!(xml.contains("<IsTruncated>false</IsTruncated>"));
         assert!(xml.contains(&format!("<PartNumberMarker>{marker}</PartNumberMarker>")));
-        assert!(!xml.contains("NextPartNumberMarker"), "terminal page must omit the token: {xml}");
+        assert!(
+            xml.contains(&format!("<NextPartNumberMarker>{next_marker}</NextPartNumberMarker>")),
+            "terminal page must carry the marker: {xml}"
+        );
     }
 }
 
