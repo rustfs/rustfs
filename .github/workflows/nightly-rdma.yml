@@ -260,13 +260,14 @@ jobs:
           # not use cargo zigbuild or the glibc 2.31 baseline.
           touch rustfs/build.rs
           # The native ThinLTO link can exhaust the runner volume. Keep the
-          # cache on disk when it fits, and leave room for the linker in RAM.
+          # cache on disk when it fits. Budget 16 GiB for Cargo and leave
+          # at least 32 GiB for rustc, the linker and the rest of the host.
           target=target
           disk_kib=$(df -Pk . | awk 'NR == 2 { print $4 }')
           shm_kib=$(df -Pk /dev/shm 2>/dev/null | awk 'NR == 2 { print $4 }' || true)
           mem_kib=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
           echo "Available KiB: workspace=$disk_kib shm=$shm_kib memory=$mem_kib"
-          if (( disk_kib < 16*1024*1024 && shm_kib >= 16*1024*1024 && mem_kib >= 64*1024*1024 )) &&
+          if (( disk_kib < 16*1024*1024 && shm_kib >= 16*1024*1024 && mem_kib >= 48*1024*1024 )) &&
              [[ $(stat -f -c %T /dev/shm) == tmpfs ]] &&
              [[ ! -e /sys/fs/cgroup/memory.max || $(cat /sys/fs/cgroup/memory.max) == max ]] &&
              scratch=$(mktemp -d /dev/shm/rustfs-rdma.XXXXXXXX); then
