@@ -544,6 +544,10 @@ pub mod disk {
         PhysicalResourcePlan, RemoteBackgroundIo, with_background_resource_unit, with_remote_background_io,
     };
     pub use crate::disk::{OriginalOverwriteUndo, ReplacementMount};
+    pub use crate::set_disk::read_budget::{
+        INTERNODE_MMAP_READ_MAX_BYTES, InternodeReadHeadroomPermit, global_internode_in_flight_read_budget_used_bytes,
+        try_reserve_internode_mmap_read_headroom,
+    };
     pub use bytes::Bytes;
     pub use endpoint::Endpoint;
     pub use error::DiskError;

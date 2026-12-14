@@ -16,22 +16,24 @@ use crate::server::RPC_PREFIX;
 use crate::storage::request_context::spawn_traced;
 use crate::storage::storage_api::rpc_consumer::http_service::{
     BackgroundPipeWriter, BackgroundReaderStream, DEFAULT_READ_BUFFER_SIZE, DeleteOptions, DiskStore,
-    NS_SCANNER_PROTOCOL_VERSION, NsScannerCapabilityResponse, PUT_FILE_AUTH_TRAILER_LEN, PUT_FILE_AUTH_V1,
-    PUT_FILE_CAPABILITY_VERSION, PutFileCapabilityResponse, RemoteBackgroundIo, STREAM_RESPONSE_AUTH_ACCEPT_HEADER,
-    STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_AUTH_V2, STREAM_RESPONSE_FRAME_MAX_PAYLOAD,
-    StorageDiskRpcExt as _, StreamAuthMacTemplate, StreamAuthVersion, StreamResponseAuthDomain, WALK_DIR_STREAM_COMPLETION_V1,
-    WalkDirOptions, background_pipe, check_and_record_signed_rpc_nonce_for_peer, find_local_disk_by_ref_for_rpc,
+    InternodeReadHeadroomPermit, NS_SCANNER_PROTOCOL_VERSION, NsScannerCapabilityResponse, PUT_FILE_AUTH_TRAILER_LEN,
+    PUT_FILE_AUTH_V1, PUT_FILE_CAPABILITY_VERSION, PutFileCapabilityResponse, RemoteBackgroundIo,
+    STREAM_RESPONSE_AUTH_ACCEPT_HEADER, STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_AUTH_V2,
+    STREAM_RESPONSE_DATA_HEADER_LEN, STREAM_RESPONSE_EOF_FRAME_LEN, STREAM_RESPONSE_FRAME_MAX_PAYLOAD, StorageDiskRpcExt as _,
+    StreamAuthMacTemplate, StreamAuthVersion, StreamResponseAuthDomain, WALK_DIR_STREAM_COMPLETION_V1, WalkDirOptions,
+    background_pipe, check_and_record_signed_rpc_nonce_for_peer, find_local_disk_by_ref_for_rpc,
     find_local_disk_by_ref_for_scanner_rpc, rpc_background_admission, sign_ns_scanner_capability_with_usage_capabilities,
     sign_ns_scanner_tier_registry_preflight_capability, sign_ns_scanner_usage_watch_capability, sign_put_file_capability,
-    verify_put_file_auth_trailer, verify_rpc_signature, with_remote_background_io, with_rpc_background_request,
+    try_reserve_internode_mmap_read_headroom, verify_put_file_auth_trailer, verify_rpc_signature, with_remote_background_io,
+    with_rpc_background_request,
 };
 #[cfg(test)]
 use crate::storage::storage_api::rpc_consumer::http_service::{
-    NS_SCANNER_BODY_SHA256_QUERY, NS_SCANNER_CAPABILITY_CHALLENGE_QUERY, NS_SCANNER_CYCLE_QUERY, NS_SCANNER_LEADER_EPOCH_QUERY,
-    NS_SCANNER_REQUEST_ID_QUERY, NS_SCANNER_SERVER_EPOCH_QUERY, NS_SCANNER_SESSION_ID_QUERY, NS_SCANNER_SESSION_SEQUENCE_QUERY,
-    NS_SCANNER_TIER_REGISTRY_GENERATION_QUERY, PUT_FILE_CAPABILITY_CHALLENGE_QUERY, PUT_FILE_CAPABILITY_QUERY,
-    STREAM_RESPONSE_AUTH_NONCE_QUERY, STREAM_RESPONSE_AUTH_QUERY, STREAM_RESPONSE_DATA_HEADER_LEN, STREAM_RESPONSE_EOF_FRAME_LEN,
-    WALK_DIR_BODY_SHA256_QUERY, verify_stream_auth_data_frame, verify_stream_auth_eof_frame,
+    INTERNODE_MMAP_READ_MAX_BYTES, NS_SCANNER_BODY_SHA256_QUERY, NS_SCANNER_CAPABILITY_CHALLENGE_QUERY, NS_SCANNER_CYCLE_QUERY,
+    NS_SCANNER_LEADER_EPOCH_QUERY, NS_SCANNER_REQUEST_ID_QUERY, NS_SCANNER_SERVER_EPOCH_QUERY, NS_SCANNER_SESSION_ID_QUERY,
+    NS_SCANNER_SESSION_SEQUENCE_QUERY, NS_SCANNER_TIER_REGISTRY_GENERATION_QUERY, PUT_FILE_CAPABILITY_CHALLENGE_QUERY,
+    PUT_FILE_CAPABILITY_QUERY, STREAM_RESPONSE_AUTH_NONCE_QUERY, STREAM_RESPONSE_AUTH_QUERY, WALK_DIR_BODY_SHA256_QUERY,
+    global_internode_in_flight_read_budget_used_bytes, verify_stream_auth_data_frame, verify_stream_auth_eof_frame,
 };
 use crate::storage::storage_api::runtime_sources_consumer::runtime_sources;
 use crate::storage::storage_api::tonic_rpc_auth_failure_reason;
@@ -45,7 +47,7 @@ use rustfs_common::trace_bus::{TelemetryTraceEvent, TelemetryTraceOperation, Tel
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_io_metrics::internode_metrics::{
     INTERNODE_OPERATION_NS_SCANNER, INTERNODE_OPERATION_PUT_FILE_CAPABILITY, INTERNODE_OPERATION_PUT_FILE_STREAM,
-    INTERNODE_OPERATION_READ_FILE_STREAM, INTERNODE_OPERATION_WALK_DIR, INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
+    INTERNODE_OPERATION_READ_FILE_STREAM, INTERNODE_OPERATION_WALK_DIR, INTERNODE_TRANSPORT_BACKEND_TCP_HTTP, InternodeMetrics,
 };
 use rustfs_s3_types::Body;
 use rustfs_utils::crypto::{Sha256Hasher, sha256};
@@ -739,6 +741,7 @@ async fn handle_internode_rpc(
         return response_with_status(StatusCode::SERVICE_UNAVAILABLE, "background resource admission is not enabled");
     }
     let inferred_background = !wire_background && local_admission.is_some();
+    let is_background_read = wire_background || local_admission.is_some();
     let response_future = with_remote_background_io(local_admission.map(RemoteBackgroundIo::new), async move {
         let method = req.method().clone();
         let path = req.uri().path();
@@ -758,7 +761,7 @@ async fn handle_internode_rpc(
                 if shutdown.as_ref().is_some_and(CancellationToken::is_cancelled) {
                     response_with_status(StatusCode::SERVICE_UNAVAILABLE, "server is shutting down")
                 } else {
-                    handle_read_file(req).await
+                    handle_read_file(req, is_background_read).await
                 }
             }
             #[cfg(all(feature = "nixl", target_os = "linux"))]
@@ -1036,7 +1039,120 @@ fn verify_internode_rpc_signature(uri: &Uri, method: &Method, headers: &HeaderMa
     })
 }
 
-async fn handle_read_file(req: Request<Incoming>) -> Response<Body> {
+fn try_reserve_internode_read_headroom(volume: &str, path: &str, length: usize) -> Option<InternodeReadHeadroomPermit> {
+    if volume == RUSTFS_META_BUCKET || volume == MIGRATING_META_BUCKET {
+        let trimmed = path.trim_start_matches('/');
+        if matches!(trimmed, "format.json" | "format.json.bootstrap" | "format.json.bootstrap.done") {
+            return None;
+        }
+    }
+    try_reserve_internode_mmap_read_headroom(length)
+}
+
+fn normalize_mmap_read_disk_error(error: DiskError) -> DiskError {
+    match error {
+        DiskError::Io(io_err) => match io_err.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::InvalidInput => DiskError::FileNotFound,
+            io::ErrorKind::PermissionDenied | io::ErrorKind::NotADirectory | io::ErrorKind::DirectoryNotEmpty => {
+                DiskError::FileAccessDenied
+            }
+            io::ErrorKind::IsADirectory => DiskError::IsNotRegular,
+            io::ErrorKind::InvalidData => DiskError::FileCorrupt,
+            _ => DiskError::Io(io_err),
+        },
+        other => other,
+    }
+}
+
+fn is_definitive_read_file_error(error: &DiskError) -> bool {
+    matches!(
+        error,
+        DiskError::FileNotFound
+            | DiskError::VolumeNotFound
+            | DiskError::FileCorrupt
+            | DiskError::VolumeAccessDenied
+            | DiskError::FileAccessDenied
+            | DiskError::IsNotRegular
+            | DiskError::FaultyDisk
+            | DiskError::InvalidPath
+    )
+}
+
+async fn serve_read_file_request(
+    disk: &DiskStore,
+    request_id: &str,
+    rpc_path: &str,
+    request_method: &Method,
+    query: &ReadFileQuery,
+    stream_auth: Option<StreamResponseAuthContext>,
+    is_background: bool,
+) -> Response<Body> {
+    let metrics = runtime_sources::current_internode_metrics();
+    serve_read_file_request_with_metrics(disk, request_id, rpc_path, request_method, query, stream_auth, is_background, &metrics)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_read_file_request_with_metrics(
+    disk: &DiskStore,
+    request_id: &str,
+    rpc_path: &str,
+    request_method: &Method,
+    query: &ReadFileQuery,
+    stream_auth: Option<StreamResponseAuthContext>,
+    is_background: bool,
+    metrics: &Arc<InternodeMetrics>,
+) -> Response<Body> {
+    if !is_background && let Some(headroom_permit) = try_reserve_internode_read_headroom(&query.volume, &query.path, query.length)
+    {
+        match read_file_mmap_copy_with_legacy_meta_fallback(disk, &query.volume, &query.path, query.offset, query.length).await {
+            Ok(bytes) if bytes.len() == query.length => {
+                let bytes = headroom_permit.attach_to_bytes(bytes);
+                if let Ok(response) =
+                    read_file_bytes_response_with_auth_and_metrics(bytes, stream_auth.clone(), Arc::clone(metrics))
+                {
+                    metrics.record_incoming_request_for_operation_and_backend(
+                        INTERNODE_OPERATION_READ_FILE_STREAM,
+                        INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
+                    );
+                    return response;
+                }
+            }
+            Ok(_) => {
+                drop(headroom_permit);
+                rustfs_io_metrics::record_zero_copy_fallback("internode_short_mmap_read");
+            }
+            Err(e) if is_definitive_read_file_error(&e) => {
+                drop(headroom_permit);
+                let message = format!("read file err {e}");
+                log_read_file_failure(request_id, rpc_path, request_method, query, &e);
+                return response_with_disk_error(&e, message);
+            }
+            Err(e) => {
+                drop(headroom_permit);
+                rustfs_io_metrics::record_zero_copy_fallback(&format!("{e:?}"));
+            }
+        }
+    }
+
+    let file =
+        match read_file_stream_with_legacy_meta_fallback(disk, &query.volume, &query.path, query.offset, query.length).await {
+            Ok(file) => file,
+            Err(e) => {
+                let message = format!("read file err {e}");
+                log_read_file_failure(request_id, rpc_path, request_method, query, &e);
+                return response_with_disk_error(&e, message);
+            }
+        };
+
+    metrics.record_incoming_request_for_operation_and_backend(
+        INTERNODE_OPERATION_READ_FILE_STREAM,
+        INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
+    );
+    read_file_response_with_auth(file, query.length, stream_auth)
+}
+
+async fn handle_read_file(req: Request<Incoming>, is_background: bool) -> Response<Body> {
     if req.method() == Method::HEAD {
         return empty_ok();
     }
@@ -1098,28 +1214,154 @@ async fn handle_read_file(req: Request<Incoming>) -> Response<Body> {
         return response_with_status(StatusCode::BAD_REQUEST, "disk not found");
     };
 
-    let file =
-        match read_file_stream_with_legacy_meta_fallback(&disk, &query.volume, &query.path, query.offset, query.length).await {
-            Ok(file) => file,
-            Err(e) => {
-                let message = format!("read file err {e}");
-                log_read_file_failure(&request_id, req.uri().path(), req.method(), &query, &e);
-                return response_with_disk_error(&e, message);
-            }
-        };
-
-    runtime_sources::current_internode_metrics().record_incoming_request_for_operation_and_backend(
-        INTERNODE_OPERATION_READ_FILE_STREAM,
-        INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
-    );
     let stream_auth = stream_auth_nonce.map(|nonce| StreamResponseAuthContext {
         domain: StreamResponseAuthDomain::ReadFileStream,
         version: stream_auth_version,
         url: request_url,
-        method: request_method,
+        method: request_method.clone(),
         nonce,
     });
-    read_file_response_with_auth(file, query.length, stream_auth)
+
+    serve_read_file_request(&disk, &request_id, req.uri().path(), &request_method, &query, stream_auth, is_background).await
+}
+
+struct AuthenticatedBytesAuthState {
+    template: StreamAuthMacTemplate,
+    version: StreamAuthVersion,
+    hasher: Sha256Hasher,
+    next_seq: u64,
+    total_bytes: u64,
+    pending_payload: Option<Bytes>,
+    eof_emitted: bool,
+}
+
+struct AuthenticatedBytesStream {
+    bytes: Bytes,
+    auth: Option<AuthenticatedBytesAuthState>,
+    metrics: Arc<InternodeMetrics>,
+}
+
+impl Stream for AuthenticatedBytesStream {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        let Some(state) = this.auth.as_mut() else {
+            if this.bytes.is_empty() {
+                return Poll::Ready(None);
+            }
+            let take = this.bytes.len().min(STREAM_RESPONSE_AUTH_TX_CHUNK_SIZE);
+            let chunk = this.bytes.split_to(take);
+            this.metrics.record_sent_bytes_for_operation_and_backend(
+                INTERNODE_OPERATION_READ_FILE_STREAM,
+                INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
+                chunk.len(),
+            );
+            return Poll::Ready(Some(Ok(chunk)));
+        };
+
+        if let Some(payload) = state.pending_payload.take() {
+            this.metrics.record_sent_bytes_for_operation_and_backend(
+                INTERNODE_OPERATION_READ_FILE_STREAM,
+                INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
+                payload.len(),
+            );
+            return Poll::Ready(Some(Ok(payload)));
+        }
+        if !this.bytes.is_empty() {
+            let take = this.bytes.len().min(STREAM_RESPONSE_AUTH_TX_CHUNK_SIZE);
+            let chunk = this.bytes.split_to(take);
+            let header = match state.template.encode_data_header(state.next_seq, &chunk) {
+                Ok(header) => header,
+                Err(err) => {
+                    this.bytes = Bytes::new();
+                    state.eof_emitted = true;
+                    return Poll::Ready(Some(Err(err)));
+                }
+            };
+            match state.version {
+                StreamAuthVersion::V1 => state.hasher.update(&chunk),
+                StreamAuthVersion::V2 => state.hasher.update(&header[21..53]),
+            }
+            state.next_seq = state.next_seq.saturating_add(1);
+            state.pending_payload = Some(chunk);
+            return Poll::Ready(Some(Ok(Bytes::copy_from_slice(&header))));
+        }
+        if !state.eof_emitted {
+            state.eof_emitted = true;
+            let digest = state.hasher.clone().finalize();
+            let eof = state
+                .template
+                .encode_eof_frame_for_version(state.version, state.next_seq, state.total_bytes, &digest);
+            return Poll::Ready(Some(Ok(Bytes::copy_from_slice(&eof))));
+        }
+        Poll::Ready(None)
+    }
+}
+
+#[cfg(test)]
+fn read_file_bytes_response_with_auth(
+    bytes: Bytes,
+    stream_auth: Option<StreamResponseAuthContext>,
+) -> io::Result<Response<Body>> {
+    read_file_bytes_response_with_auth_and_metrics(bytes, stream_auth, runtime_sources::current_internode_metrics())
+}
+
+fn read_file_bytes_response_with_auth_and_metrics(
+    bytes: Bytes,
+    stream_auth: Option<StreamResponseAuthContext>,
+    metrics: Arc<InternodeMetrics>,
+) -> io::Result<Response<Body>> {
+    let Some(auth) = stream_auth else {
+        let len = bytes.len();
+        let body = Body::from_stream(AuthenticatedBytesStream {
+            bytes,
+            auth: None,
+            metrics,
+        });
+        let mut response = Response::new(body);
+        response
+            .headers_mut()
+            .insert(http::header::CONTENT_LENGTH, HeaderValue::from(len));
+        return Ok(response);
+    };
+
+    let template = StreamAuthMacTemplate::new(auth.domain, &auth.url, &auth.method, auth.nonce)?;
+    let header_value = stream_response_auth_header_value(auth.version);
+    let total_bytes = bytes.len() as u64;
+    let num_frames = bytes.len().div_ceil(STREAM_RESPONSE_AUTH_TX_CHUNK_SIZE);
+    let wire_len = bytes
+        .len()
+        .checked_add(
+            num_frames
+                .checked_mul(STREAM_RESPONSE_DATA_HEADER_LEN)
+                .ok_or_else(|| io::Error::other("authenticated wire length overflow"))?,
+        )
+        .and_then(|n| n.checked_add(STREAM_RESPONSE_EOF_FRAME_LEN))
+        .ok_or_else(|| io::Error::other("authenticated wire length overflow"))?;
+
+    let body = Body::from_stream(AuthenticatedBytesStream {
+        bytes,
+        auth: Some(AuthenticatedBytesAuthState {
+            template,
+            version: auth.version,
+            hasher: Sha256Hasher::new(),
+            next_seq: 0,
+            total_bytes,
+            pending_payload: None,
+            eof_emitted: false,
+        }),
+        metrics,
+    });
+
+    let mut response = Response::new(body);
+    response
+        .headers_mut()
+        .insert(STREAM_RESPONSE_AUTH_HEADER, HeaderValue::from_static(header_value));
+    response
+        .headers_mut()
+        .insert(http::header::CONTENT_LENGTH, HeaderValue::from(wire_len));
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -1547,6 +1789,31 @@ pub(super) async fn read_file_stream_with_legacy_meta_fallback(
         {
             let alias = legacy_meta_bucket_alias(volume).expect("legacy meta alias checked before retry");
             disk.read_file_stream(&alias, path, offset, length).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn read_file_mmap_copy_with_legacy_meta_fallback(
+    disk: &DiskStore,
+    volume: &str,
+    path: &str,
+    offset: usize,
+    length: usize,
+) -> Result<Bytes, DiskError> {
+    match disk
+        .read_file_mmap_copy(volume, path, offset, length)
+        .await
+        .map_err(normalize_mmap_read_disk_error)
+    {
+        Ok(bytes) => Ok(bytes),
+        Err(error)
+            if !(volume == MIGRATING_META_BUCKET && path == "format.json") && legacy_meta_alias_can_retry(&error, volume) =>
+        {
+            let alias = legacy_meta_bucket_alias(volume).expect("legacy meta alias checked before retry");
+            disk.read_file_mmap_copy(&alias, path, offset, length)
+                .await
+                .map_err(normalize_mmap_read_disk_error)
         }
         Err(error) => Err(error),
     }
@@ -2883,20 +3150,21 @@ mod namespace_memory_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_READ_BUFFER_SIZE, DiskError, InternodeRpcService, LOG_SUBSYSTEM_DIRECTORY_WALK, LOG_SUBSYSTEM_FILE_TRANSFER,
-        LOG_SUBSYSTEM_NAMESPACE_SCANNER, LOG_SUBSYSTEM_ROUTING, NS_SCANNER_BODY_SHA256_QUERY,
+        DEFAULT_READ_BUFFER_SIZE, DiskError, INTERNODE_MMAP_READ_MAX_BYTES, InternodeRpcService, LOG_SUBSYSTEM_DIRECTORY_WALK,
+        LOG_SUBSYSTEM_FILE_TRANSFER, LOG_SUBSYSTEM_NAMESPACE_SCANNER, LOG_SUBSYSTEM_ROUTING, NS_SCANNER_BODY_SHA256_QUERY,
         NS_SCANNER_CAPABILITY_CHALLENGE_QUERY, NS_SCANNER_CYCLE_QUERY, NS_SCANNER_LEADER_EPOCH_QUERY, NS_SCANNER_PATH,
         NS_SCANNER_REQUEST_ID_QUERY, NS_SCANNER_SERVER_EPOCH_QUERY, NS_SCANNER_SESSION_ID_QUERY,
         NS_SCANNER_SESSION_SEQUENCE_QUERY, NS_SCANNER_TIER_REGISTRY_GENERATION_QUERY, NsScannerCapabilityResponse,
         NsScannerQuery, PUT_FILE_AUTH_STREAM_PATH, PUT_FILE_CAPABILITY_PATH, PUT_FILE_STREAM_PATH, PutFileQuery,
         READ_FILE_STREAM_PATH, STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_NONCE_QUERY, STREAM_RESPONSE_AUTH_QUERY,
         STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_DATA_HEADER_LEN, STREAM_RESPONSE_EOF_FRAME_LEN, StreamResponseAuthDomain,
-        WALK_DIR_BODY_SHA256_QUERY, WALK_DIR_PATH, WalkDirQuery, append_walk_dir_completion, internode_http_operation,
-        internode_rpc_subsystem, is_internode_rpc_path, legacy_meta_bucket_alias, ns_scanner_response_body,
-        ns_scanner_server_epoch_matches, put_body_size_mismatch, put_file_auth_nonce, put_file_capability_response,
-        put_file_server_epoch_accepted, put_file_server_epoch_matches, put_file_stage_error_message, put_file_target_lock,
-        read_file_body_stream, read_file_response, read_file_stream_buffer_size, remote_scanner_claim_rejection,
-        response_with_disk_error, supports_walk_dir_stream_completion, validate_walk_dir_completion_request,
+        WALK_DIR_BODY_SHA256_QUERY, WALK_DIR_PATH, WalkDirQuery, append_walk_dir_completion,
+        global_internode_in_flight_read_budget_used_bytes, internode_http_operation, internode_rpc_subsystem,
+        is_internode_rpc_path, legacy_meta_bucket_alias, ns_scanner_response_body, ns_scanner_server_epoch_matches,
+        put_body_size_mismatch, put_file_auth_nonce, put_file_capability_response, put_file_server_epoch_accepted,
+        put_file_server_epoch_matches, put_file_stage_error_message, put_file_target_lock, read_file_body_stream,
+        read_file_response, read_file_stream_buffer_size, remote_scanner_claim_rejection, response_with_disk_error,
+        supports_walk_dir_stream_completion, try_reserve_internode_mmap_read_headroom, validate_walk_dir_completion_request,
         verify_internode_rpc_signature, verify_ns_scanner_body_digest, verify_stream_auth_data_frame,
         verify_stream_auth_eof_frame, verify_walk_dir_body_digest, walk_dir_response_body, write_authenticated_put_file,
         write_body_chunks_to_writer, write_put_file_body_chunks_to_writer,
@@ -5626,6 +5894,352 @@ mod tests {
         let chain_digest: [u8; 32] = chain.finalize().into();
         tpl.verify_eof_frame_for_version(super::StreamAuthVersion::V2, 3, large_len as u64, &chain_digest, &eof_large)
             .expect("pipelined V2 EOF must verify");
+
+        // Pre-read Bytes fast path sets exact framed Content-Length (without Transfer-Encoding) and verifies
+        // both V1 and V2 MAC/EOF chains at 11 B, 5 KiB, and 600 KiB.
+        for version in [super::StreamAuthVersion::V1, super::StreamAuthVersion::V2] {
+            for payload in [b"hello world".to_vec(), vec![0x3Cu8; 5 * 1024], vec![0x5Au8; large_len]] {
+                let ctx = super::StreamResponseAuthContext {
+                    domain: StreamResponseAuthDomain::ReadFileStream,
+                    version,
+                    url: read_url.clone(),
+                    method: Method::GET,
+                    nonce: read_nonce,
+                };
+                let num_frames = payload.len().div_ceil(256 * 1024);
+                let expected_wire_len =
+                    num_frames * STREAM_RESPONSE_DATA_HEADER_LEN + payload.len() + STREAM_RESPONSE_EOF_FRAME_LEN;
+                let resp =
+                    super::read_file_bytes_response_with_auth(Bytes::from(payload.clone()), Some(ctx)).expect("bytes response");
+                let raw_http = wire_bytes(resp, Method::GET).await;
+                let sep = raw_http
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .expect("HTTP header separator");
+                let head_text = std::str::from_utf8(&raw_http[..sep])
+                    .expect("ASCII HTTP head")
+                    .to_ascii_lowercase();
+                assert!(
+                    head_text.contains(&format!("content-length: {expected_wire_len}\r\n")),
+                    "missing exact content-length in {head_text}"
+                );
+                assert!(
+                    !head_text.contains("transfer-encoding"),
+                    "bounded fast-path response must not use chunked encoding: {head_text}"
+                );
+                let body_wire = &raw_http[sep + 4..];
+                assert_eq!(body_wire.len(), expected_wire_len);
+
+                let mut pos = 0usize;
+                let mut rem = payload.len();
+                let mut seq = 0u64;
+                let mut digest_acc = Sha256::new();
+                let mut payload_pos = 0usize;
+                while rem > 0 {
+                    let take = rem.min(256 * 1024);
+                    let hdr: [u8; STREAM_RESPONSE_DATA_HEADER_LEN] =
+                        body_wire[pos..pos + STREAM_RESPONSE_DATA_HEADER_LEN].try_into().unwrap();
+                    pos += STREAM_RESPONSE_DATA_HEADER_LEN;
+                    let frame_body = &body_wire[pos..pos + take];
+                    pos += take;
+                    tpl.verify_data_frame(seq, &hdr, frame_body).expect("frame MAC must verify");
+                    assert_eq!(frame_body, &payload[payload_pos..payload_pos + take]);
+                    match version {
+                        super::StreamAuthVersion::V1 => digest_acc.update(frame_body),
+                        super::StreamAuthVersion::V2 => digest_acc.update(&hdr[21..53]),
+                    }
+                    payload_pos += take;
+                    rem -= take;
+                    seq += 1;
+                }
+                let eof: [u8; STREAM_RESPONSE_EOF_FRAME_LEN] = body_wire[pos..].try_into().unwrap();
+                let final_digest: [u8; 32] = digest_acc.finalize().into();
+                tpl.verify_eof_frame_for_version(version, seq, payload.len() as u64, &final_digest, &eof)
+                    .expect("EOF frame must verify");
+            }
+        }
+
+        // Unframed fast-path (`stream_auth == None`) advertises exact raw Content-Length without framing headers.
+        let unframed_resp = super::read_file_bytes_response_with_auth(Bytes::from_static(b"raw-unframed"), None)
+            .expect("unframed bytes response");
+        let unframed_raw = wire_bytes(unframed_resp, Method::GET).await;
+        let unframed_sep = unframed_raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        let unframed_head = std::str::from_utf8(&unframed_raw[..unframed_sep])
+            .expect("ASCII HTTP head")
+            .to_ascii_lowercase();
+        assert!(unframed_head.contains("content-length: 12\r\n"));
+        assert!(!unframed_head.contains("transfer-encoding"));
+        assert!(!unframed_head.contains("x-rustfs-stream-auth"));
+        assert_eq!(&unframed_raw[unframed_sep + 4..], b"raw-unframed");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(internode_mmap_read_env)]
+    async fn serve_read_file_request_covers_eligibility_permit_metrics_errors_and_fallbacks() {
+        let _ = rustfs_credentials::set_global_rpc_secret("stream-response-auth-test-secret".to_string());
+        let (disk, dir) = new_put_file_test_disk().await;
+        disk.make_volume("shard-vol").await.expect("make shard-vol");
+        let small_data = b"0123456789abcdef";
+        disk.write_all("shard-vol", "obj/part.1", Bytes::from_static(small_data))
+            .await
+            .expect("write small shard");
+        disk.write_all(".rustfs.sys", "format.json", Bytes::from_static(b"rustfs-format"))
+            .await
+            .expect("write format.json");
+        disk.write_all(".rustfs.sys", "config/iam.json", Bytes::from_static(b"iam-config"))
+            .await
+            .expect("write iam.json");
+
+        let nonce = uuid::Uuid::new_v4();
+        let make_ctx = |url: &str| {
+            Some(super::StreamResponseAuthContext {
+                domain: StreamResponseAuthDomain::ReadFileStream,
+                version: super::StreamAuthVersion::V2,
+                url: url.to_string(),
+                method: Method::GET,
+                nonce,
+            })
+        };
+        let make_query = |volume: &str, path: &str, offset: usize, length: usize| super::ReadFileQuery {
+            disk: dir.path().to_string_lossy().into_owned(),
+            volume: volume.to_string(),
+            path: path.to_string(),
+            offset,
+            length,
+            stream_auth: Some(super::STREAM_RESPONSE_AUTH_V1.to_string()),
+            stream_auth_nonce: Some(nonce),
+        };
+
+        // 1. Permit retention + lazy sent_bytes accounting on <=4KiB authenticated response:
+        //    use an isolated InternodeMetrics instance and the dedicated internode headroom counter
+        //    so concurrent tests cannot perturb exact-equality assertions.
+        let url_small = "/rustfs/rpc/read_file_stream?volume=shard-vol&path=obj/part.1&offset=0&length=16";
+        let metrics = std::sync::Arc::new(super::InternodeMetrics::default());
+        assert_eq!(global_internode_in_flight_read_budget_used_bytes(), 0);
+        let resp_small = super::serve_read_file_request_with_metrics(
+            &disk,
+            "req-small",
+            "/rustfs/rpc/read_file_stream",
+            &Method::GET,
+            &make_query("shard-vol", "obj/part.1", 0, small_data.len()),
+            make_ctx(url_small),
+            false,
+            &metrics,
+        )
+        .await;
+        assert!(
+            resp_small.headers().contains_key(http::header::CONTENT_LENGTH),
+            "eligible foreground shard read must set Content-Length"
+        );
+        assert_eq!(
+            global_internode_in_flight_read_budget_used_bytes(),
+            small_data.len(),
+            "unpolled small authenticated response must retain its internode headroom permit"
+        );
+        assert_eq!(
+            metrics.snapshot().sent_bytes_total,
+            0,
+            "unpolled response must not book sent_bytes eagerly"
+        );
+        let mut body_small = resp_small.into_body();
+        let hdr_frame = body_small
+            .frame()
+            .await
+            .expect("header frame")
+            .expect("header ok")
+            .into_data()
+            .expect("header bytes");
+        assert_eq!(hdr_frame.len(), STREAM_RESPONSE_DATA_HEADER_LEN);
+        assert_eq!(
+            metrics.snapshot().sent_bytes_total,
+            0,
+            "header frame must not count toward payload sent_bytes"
+        );
+        let payload_frame = body_small
+            .frame()
+            .await
+            .expect("payload frame")
+            .expect("payload ok")
+            .into_data()
+            .expect("payload bytes");
+        assert_eq!(&payload_frame[..], small_data);
+        assert_eq!(
+            metrics.snapshot().sent_bytes_total,
+            small_data.len() as u64,
+            "polling payload frame must book exact payload sent_bytes"
+        );
+        assert_eq!(
+            global_internode_in_flight_read_budget_used_bytes(),
+            small_data.len(),
+            "permit must remain held while caller retains payload Bytes slice"
+        );
+        drop(body_small);
+        assert_eq!(
+            global_internode_in_flight_read_budget_used_bytes(),
+            small_data.len(),
+            "permit must survive body drop while payload slice is still live"
+        );
+        drop(payload_frame);
+        assert_eq!(
+            global_internode_in_flight_read_budget_used_bytes(),
+            0,
+            "dropping the final payload Bytes slice must release the internode headroom permit"
+        );
+
+        // 2. Background reads, length == 0, length > INTERNODE_MMAP_READ_MAX_BYTES, format.json,
+        //    and format.json.bootstrap bypass the fast path (no Content-Length on authenticated stream).
+        let resp_bg = super::serve_read_file_request(
+            &disk,
+            "req-bg",
+            "/rustfs/rpc/read_file_stream",
+            &Method::GET,
+            &make_query("shard-vol", "obj/part.1", 0, small_data.len()),
+            make_ctx(url_small),
+            true,
+        )
+        .await;
+        assert!(resp_bg.headers().get(http::header::CONTENT_LENGTH).is_none());
+
+        let resp_unbounded = super::serve_read_file_request(
+            &disk,
+            "req-zero",
+            "/rustfs/rpc/read_file_stream",
+            &Method::GET,
+            &make_query("shard-vol", "obj/part.1", 0, 0),
+            make_ctx(url_small),
+            false,
+        )
+        .await;
+        assert!(resp_unbounded.headers().get(http::header::CONTENT_LENGTH).is_none());
+
+        assert!(
+            super::try_reserve_internode_read_headroom("shard-vol", "obj/part.1", INTERNODE_MMAP_READ_MAX_BYTES + 1).is_none()
+        );
+        for protected in [
+            "format.json",
+            "/format.json",
+            "format.json.bootstrap",
+            "format.json.bootstrap.done",
+        ] {
+            assert!(super::try_reserve_internode_read_headroom(".rustfs.sys", protected, 8).is_none());
+            assert!(super::try_reserve_internode_read_headroom(".minio.sys", protected, 8).is_none());
+        }
+
+        // Non-regular FIFO at .rustfs.sys/format.json.bootstrap must be rejected promptly via
+        // open_format_bootstrap_reader (O_NONBLOCK) without blocking on std::fs::File::open.
+        #[cfg(unix)]
+        {
+            let fifo_path = dir.path().join(".rustfs.sys").join("format.json.bootstrap");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .expect("run mkfifo for bootstrap fixture");
+            assert!(status.success(), "mkfifo must succeed");
+            let fifo_resp = tokio::time::timeout(
+                Duration::from_secs(2),
+                super::serve_read_file_request(
+                    &disk,
+                    "req-fifo",
+                    "/rustfs/rpc/read_file_stream",
+                    &Method::GET,
+                    &make_query(".rustfs.sys", "format.json.bootstrap", 0, 4),
+                    make_ctx(url_small),
+                    false,
+                ),
+            )
+            .await
+            .expect("FIFO bootstrap read must not block");
+            assert_eq!(fifo_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            std::fs::remove_file(&fifo_path).expect("cleanup fifo");
+        }
+
+        // 3. Env disable and 50% in-flight budget headroom exhaustion fall back cleanly to streaming
+        //    with identical wire payload, then recover when the budget permits drop.
+        temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_MMAP_READ_ENABLE, Some("false"))], async {
+            assert!(super::try_reserve_internode_read_headroom("shard-vol", "obj/part.1", 16).is_none());
+            let disabled_resp = super::serve_read_file_request(
+                &disk,
+                "req-disabled",
+                "/rustfs/rpc/read_file_stream",
+                &Method::GET,
+                &make_query("shard-vol", "obj/part.1", 0, small_data.len()),
+                make_ctx(url_small),
+                false,
+            )
+            .await;
+            assert!(disabled_resp.headers().get(http::header::CONTENT_LENGTH).is_none());
+            let wire = disabled_resp.into_body().collect().await.expect("disabled body").to_bytes();
+            assert_eq!(
+                wire.len(),
+                STREAM_RESPONSE_DATA_HEADER_LEN + small_data.len() + STREAM_RESPONSE_EOF_FRAME_LEN
+            );
+        })
+        .await;
+        {
+            let mut held_headroom = Vec::new();
+            for step in [INTERNODE_MMAP_READ_MAX_BYTES, 4096, 1] {
+                while let Some(permit) = try_reserve_internode_mmap_read_headroom(step) {
+                    held_headroom.push(permit);
+                }
+            }
+            assert!(!held_headroom.is_empty(), "must exhaust internode headroom share");
+            let fallback_resp = super::serve_read_file_request(
+                &disk,
+                "req-budget-cap",
+                "/rustfs/rpc/read_file_stream",
+                &Method::GET,
+                &make_query("shard-vol", "obj/part.1", 0, small_data.len()),
+                make_ctx(url_small),
+                false,
+            )
+            .await;
+            assert!(fallback_resp.headers().get(http::header::CONTENT_LENGTH).is_none());
+            let wire = fallback_resp.into_body().collect().await.expect("fallback body").to_bytes();
+            assert_eq!(
+                wire.len(),
+                STREAM_RESPONSE_DATA_HEADER_LEN + small_data.len() + STREAM_RESPONSE_EOF_FRAME_LEN
+            );
+            drop(held_headroom);
+            assert_eq!(global_internode_in_flight_read_budget_used_bytes(), 0);
+        }
+
+        // 4. Missing shard and truncated shard match legacy status and x-rustfs-disk-error headers,
+        //    and .minio.sys alias fallback works on read_file_mmap_copy_with_legacy_meta_fallback.
+        for (path, length) in [("obj/missing", 8usize), ("obj/part.1", 64usize)] {
+            let fast_err = super::serve_read_file_request(
+                &disk,
+                "req-err-fast",
+                "/rustfs/rpc/read_file_stream",
+                &Method::GET,
+                &make_query("shard-vol", path, 0, length),
+                make_ctx(url_small),
+                false,
+            )
+            .await;
+            let legacy_err = super::serve_read_file_request(
+                &disk,
+                "req-err-legacy",
+                "/rustfs/rpc/read_file_stream",
+                &Method::GET,
+                &make_query("shard-vol", path, 0, length),
+                make_ctx(url_small),
+                true,
+            )
+            .await;
+            assert_eq!(fast_err.status(), legacy_err.status());
+            assert_eq!(
+                fast_err.headers().get(rustfs_rio::INTERNODE_DISK_ERROR_HEADER),
+                legacy_err.headers().get(rustfs_rio::INTERNODE_DISK_ERROR_HEADER)
+            );
+        }
+
+        let alias_bytes = super::read_file_mmap_copy_with_legacy_meta_fallback(&disk, ".minio.sys", "config/iam.json", 0, 10)
+            .await
+            .expect("legacy .minio.sys alias read via mmap_copy");
+        assert_eq!(&alias_bytes[..], b"iam-config");
     }
 
     #[test]
