@@ -5200,6 +5200,9 @@ async fn rename_data_fresh_inline_sync_budget() {
             ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
             bucket_durability::set(bucket, Some(mode));
 
+            // Startup work shares the queue measured below.
+            disk.multipart_index.initialize().await;
+            disk.wait_for_startup_cleanup().await;
             let bucket_dir = disk.io_root().join(bucket);
             let tmp_dir = disk.io_root().join(RUSTFS_META_TMP_BUCKET);
             let object_dir = bucket_dir.join(object);

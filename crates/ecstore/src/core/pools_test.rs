@@ -11609,8 +11609,12 @@ mod decommission_lock_order_tests {
         }
         // The leader dies inside the target write window.
         migration.abort();
-        let _ = migration.await;
-        barrier.release();
+        assert!(migration.await.is_err_and(|err| err.is_cancelled()));
+        if !committed {
+            // The detached owner can still be polling the pre-rename future.
+            // Releasing it before it observes cancellation could publish the target.
+            barrier.wait_until_cancelled().await;
+        }
         drop(barrier);
 
         let interrupted = killed_leader_target(store, 1)
