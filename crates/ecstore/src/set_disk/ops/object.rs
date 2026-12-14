@@ -9501,7 +9501,7 @@ impl PutObjectCommitBarrier {
             .expect("put object should reach the deterministic commit barrier");
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-util"))]
     pub(crate) async fn wait_until_cancelled(&self) {
         tokio::time::timeout(Duration::from_secs(30), self.state.departed.cancelled())
             .await
@@ -28055,6 +28055,9 @@ mod put_object_tmp_cleanup_tests {
                 .into_iter()
                 .collect::<HashSet<_>>();
 
+            // This case exercises a successful tail inside the post-quorum grace period.
+            crate::disk::os::use_current_runtime_for_fsync();
+            tokio::time::pause();
             let mut initial = PutObjReader::from_vec(vec![b'0'; TEST_OBJECT_SIZE]);
             set_disks
                 .put_object(bucket, object, &mut initial, &ObjectOptions::default())
@@ -28196,6 +28199,9 @@ mod put_object_tmp_cleanup_tests {
             let _ = drain_global_dirty_scopes();
             let mut heal_requests = set_disks.capture_test_rename_tail_heals();
 
+            // This case exercises a successful tail inside the post-quorum grace period.
+            crate::disk::os::use_current_runtime_for_fsync();
+            tokio::time::pause();
             let rename_tasks = rename_fanout_barrier::observe_tasks(object);
             let rename_barrier = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_RENAME);
             let put_store = Arc::clone(&set_disks);
