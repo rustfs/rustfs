@@ -3024,6 +3024,12 @@ mod tests {
             result,
             Err(ref err) if matches!(err.s3_select_policy_error(), Some(SelectError::QueryTimeout { seconds: 0 }))
         ));
+        // A timed-out request can leave a blocking parser holding admission.
+        let permit = tokio::time::timeout(Duration::from_secs(2), admission.acquire())
+            .await
+            .expect("setup worker should release admission")
+            .expect("query admission should remain open");
+        drop(permit);
         assert_eq!(admission.available_permits(), 1);
     }
 
