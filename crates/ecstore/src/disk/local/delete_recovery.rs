@@ -3851,24 +3851,25 @@ impl LocalDisk {
                             .iter()
                             .map(|v| generation(v.into_fileinfo(&volume_str, &object_str, true)?))
                             .collect::<Result<_>>()?;
-                        let old_dir = match meta.delete_version(&fi_clone) {
-                            Ok(dir) => dir,
+                        let cleanup = match meta.delete_version_with_cleanup(&fi_clone) {
+                            Ok(cleanup) => cleanup,
                             Err(rustfs_filemeta::Error::FileNotFound | rustfs_filemeta::Error::FileVersionNotFound) => {
                                 return Ok(None);
                             }
                             Err(err) => return Err(err.into()),
                         };
+                        let old_dir = cleanup.and_then(|removed| removed.data_dir);
                         if old_dir.is_some_and(|dir| dir == transaction || dir.is_nil()) {
                             return Err(DiskError::FileCorrupt);
                         }
                         if !meta.versions.is_empty() && meta.data.as_slice().is_empty() && !inline_buf.is_empty() {
                             meta.data.update(inline_buf);
                         }
+                        if !meta.versions.is_empty() && let Some(removed) = cleanup {
+                            removed.remove_inline(&mut meta.data)?;
+                        }
                         let mut old_path_to_verify = None;
                         if let Some(uuid) = old_dir {
-                            if !meta.versions.is_empty() {
-                                meta.data.remove(vec![fi_clone.version_id.unwrap_or_default(), uuid])?;
-                            }
                             let old_path = path_join(&[file_path.as_path(), Path::new(uuid.to_string().as_str())]);
                             check_path_length(old_path.to_string_lossy().as_ref())?;
                             old_path_to_verify = Some(old_path);
@@ -9183,6 +9184,10 @@ mod tests {
         std::fs::write(data_dir.join(format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{marker_only}")), [])
             .expect("reservation marker");
 
+        // Keep the probe and its blocking worker on the same clock. This
+        // tests the entry budget independently of the drive's time limit.
+        crate::disk::os::use_current_runtime_for_fsync();
+        tokio::time::pause();
         let page = disk
             .discover_delete_transactions_bounded(
                 "recovery",

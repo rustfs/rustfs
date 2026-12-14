@@ -275,6 +275,8 @@ pub(super) fn get_response(answered: Answered<GetObjectOutputFacts>) -> S3Result
         status,
         mut headers,
     } = answered;
+    // Keep implicit range status at the wire edge and leave the typed answer unchanged.
+    let status = status.or_else(|| output.range_status());
     insert_etag(&mut headers, output.etag)
         .map_err(|_| s3_error!(InternalError, "We encountered an internal error. Please try again."))?;
     preserve_opaque_header(&mut headers, AMZ_EXPIRATION, output.dto.expiration.as_ref().map(AsRef::as_ref));
@@ -286,8 +288,6 @@ pub(super) fn get_response(answered: Answered<GetObjectOutputFacts>) -> S3Result
                 .map_err(|_| s3_error!(InternalError, "Invalid GetObject body capabilities")),
         })
         .transpose()?;
-    // Range encoding follows use-case completion; the legacy typed answer has no override.
-    let status = status.or_else(|| output.dto.content_range.as_ref().map(|_| http::StatusCode::PARTIAL_CONTENT));
     Ok(resp::<dto::GetObject>(Answered {
         output: output.dto,
         status,

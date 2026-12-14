@@ -2833,6 +2833,10 @@ mod tests {
                 std::fs::write(child.join(crate::disk::STORAGE_FORMAT_FILE), b"meta").expect("child key metadata");
             }
         }
+        // Keep the probe and its blocking worker on the same clock. This
+        // tests the entry budget independently of the drive's time limit.
+        crate::disk::os::use_current_runtime_for_fsync();
+        tokio::time::pause();
         let error = store
             .delete_object(bucket, "uploads", ObjectOptions::default())
             .await

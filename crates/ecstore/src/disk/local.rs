@@ -11413,7 +11413,7 @@ impl LocalDisk {
                 return Err(DiskError::FileCorrupt);
             }
         }
-        let old_dir = meta.delete_version(&fi)?;
+        let cleanup = meta.delete_version_with_cleanup(&fi)?;
         let mut reserved_version_delete = false;
         let mut recovery_target = None;
         if let Some(rollback_dir) = rollback_dir {
@@ -11446,26 +11446,26 @@ impl LocalDisk {
             }
         }
 
-        if let Some(uuid) = old_dir {
-            let vid = fi.version_id.unwrap_or_default();
-            if let Err(err) = meta.data.remove(vec![vid, uuid]) {
-                let err: DiskError = err.into();
-                return Err(restore_delete_rollback_after_error(
-                    file_path.as_path(),
-                    &xl_path,
-                    rollback_dir,
-                    volume,
-                    path,
-                    DeleteRollbackFailure {
-                        stage: "delete_version_metadata_update",
-                        error: err,
-                        namespace_owner: namespace_owner.clone(),
-                    },
-                    &self.publication_root,
-                )
-                .await);
-            }
-
+        if let Some(removed) = cleanup
+            && let Err(err) = removed.remove_inline(&mut meta.data)
+        {
+            let err: DiskError = err.into();
+            return Err(restore_delete_rollback_after_error(
+                file_path.as_path(),
+                &xl_path,
+                rollback_dir,
+                volume,
+                path,
+                DeleteRollbackFailure {
+                    stage: "delete_version_metadata_update",
+                    error: err,
+                    namespace_owner: namespace_owner.clone(),
+                },
+                &self.publication_root,
+            )
+            .await);
+        }
+        if let Some(uuid) = cleanup.and_then(|removed| removed.data_dir) {
             let old_path = path_join(&[file_path.as_path(), Path::new(uuid.to_string().as_str())]);
             if let Err(err) = check_path_length(old_path.to_string_lossy().as_ref()) {
                 return Err(restore_delete_rollback_after_error(

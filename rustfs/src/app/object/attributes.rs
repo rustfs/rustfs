@@ -74,12 +74,17 @@ impl DefaultObjectUsecase {
             let _ = context.object_store();
         }
 
-        let mut helper = OperationHelper::from_view(
-            &envelope.audit_view(),
-            EventName::ObjectAccessedAttributes,
-            S3Operation::GetObjectAttributes,
-        )
-        .suppress_event();
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::GetObjectAttributes, StatusCode::OK, |envelope| {
+            self.get_object_attributes_inner(envelope, input)
+        })
+        .await
+    }
+
+    async fn get_object_attributes_inner(
+        &self,
+        envelope: RequestEnvelope,
+        input: GetObjectAttributesFields,
+    ) -> S3Result<Answered<GetObjectAttributesOutputFacts>> {
         let GetObjectAttributesFields {
             bucket,
             key,
@@ -158,21 +163,17 @@ impl DefaultObjectUsecase {
             None
         };
 
-        let version_id = s3_response_version_id(info.version_id);
         let output = GetObjectAttributesOutputFacts {
             e_tag,
             last_modified: info.mod_time,
-            version_id: version_id.clone(),
+            version_id: s3_response_version_id(info.version_id),
             storage_class,
             object_size,
             checksum,
             object_parts,
         };
 
-        helper = helper.object(info).version_id(version_id.unwrap_or_default());
-        let result = Ok(Answered::new(output));
-        let _ = helper.complete_owned(&result, StatusCode::OK, &HeaderMap::new());
-        result
+        Ok(Answered::new(output))
     }
 }
 

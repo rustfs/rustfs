@@ -17,6 +17,7 @@
 use super::get_response::if_range_matches;
 use super::veeam_sosapi;
 use super::*;
+use tracing::Instrument as _;
 
 use crate::app::dto_values::{stored_etag, timestamp};
 use crate::app::{Answered, RequestEnvelope};
@@ -347,19 +348,16 @@ impl DefaultObjectUsecase {
     fn finish_on_demand_migration_head<'a>(
         req: &'a mut RequestEnvelope,
         bucket: &'a str,
-        helper: OperationHelper,
         output: S3Result<HeadObjectOutputFacts>,
     ) -> futures::future::BoxFuture<'a, S3Result<Answered<HeadObjectOutputFacts>>> {
         async move {
             let output = match output {
                 Ok(output) => output,
-                Err(error) => return finish_object_read_error(req, helper, error).await,
+                Err(error) => return finish_object_read_error(req, error).await,
             };
             let mut response = read_answer(bucket, req.method(), req.headers(), output).await;
             mark_on_demand_migration_response(&mut response.headers);
-            let result = Ok(response);
-            complete_read(helper, &result);
-            result
+            Ok(response)
         }
         .boxed()
     }
@@ -523,15 +521,13 @@ impl DefaultObjectUsecase {
         mut req: RequestEnvelope,
         input: HeadObjectFields,
     ) -> futures::future::BoxFuture<'a, S3Result<Answered<HeadObjectOutputFacts>>> {
-        tracing::Instrument::instrument(
-            async move {
-                if let Some(context) = &self.context {
-                    let _ = context.object_store();
-                }
+        async move {
+            if let Some(context) = &self.context {
+                let _ = context.object_store();
+            }
 
-                let mut helper =
-                    OperationHelper::from_view(&req.audit_view(), EventName::ObjectAccessedHead, S3Operation::HeadObject)
-                        .suppress_event();
+            let helper = OperationHelper::audit_only_from_view(&req.audit_view(), S3Operation::HeadObject);
+            let result = async move {
                 let HeadObjectFields {
                     bucket,
                     key,
@@ -565,15 +561,13 @@ impl DefaultObjectUsecase {
                 if version_id.is_none()
                     && let Some(kind) = veeam_sosapi::handled_kind(&key)
                 {
-                    let response = self
+                    return self
                         .serve_veeam_sosapi_head(&req, &bucket, &store, kind, part_number, rs.as_ref())
-                        .await?;
-                    let result = Ok(response);
-                    complete_read(helper, &result);
-                    return result;
+                        .await;
                 }
 
-                let mut opts: ObjectOptions = get_opts(&bucket, &key, version_id.clone(), part_number, req.headers())
+                let has_version_id = version_id.is_some();
+                let mut opts: ObjectOptions = get_opts(&bucket, &key, version_id, part_number, req.headers())
                     .await
                     .map_err(ApiError::from)?;
                 if is_lockless_cache_bucket(&bucket) {
@@ -602,12 +596,8 @@ impl DefaultObjectUsecase {
                                     }
                                 };
                                 let msg = head_prefix_not_found_message(&bucket, &key, has_children);
-                                return finish_object_read_error(
-                                    &mut req,
-                                    helper,
-                                    S3Error::with_message(S3ErrorCode::NoSuchKey, msg),
-                                )
-                                .await;
+                                return finish_object_read_error(&mut req, S3Error::with_message(S3ErrorCode::NoSuchKey, msg))
+                                    .await;
                             }
                             // Active-active replication lag window: an object missing
                             // locally may still be served by proxying the HEAD to a
@@ -637,24 +627,18 @@ impl DefaultObjectUsecase {
                                             &req,
                                             &mut response.headers,
                                             tag_count,
-                                            version_id.is_some(),
+                                            has_version_id,
                                             replication_check,
                                         )
                                         .await?;
                                     }
-                                    let result = Ok(response);
-                                    complete_read(helper.version_id(version_id.unwrap_or_default()), &result);
-                                    return result;
+                                    return Ok(response);
                                 }
                                 Ok(None) => None,
                                 Err(ReplicationProxyBlocked::LocalDeletion(error)) if opts.version_id.is_none() => Some(error),
                                 Err(blocked) => {
-                                    return finish_object_read_error(
-                                        &mut req,
-                                        helper,
-                                        blocked.into_error(|| ApiError::from(err).into()),
-                                    )
-                                    .await;
+                                    return finish_object_read_error(&mut req, blocked.into_error(|| ApiError::from(err).into()))
+                                        .await;
                                 }
                             };
                             let odm_miss = if marker_error.is_some() {
@@ -667,7 +651,7 @@ impl DefaultObjectUsecase {
                                     .boxed()
                                     .await
                             {
-                                return Self::finish_on_demand_migration_head(&mut req, &bucket, helper, result).await;
+                                return Self::finish_on_demand_migration_head(&mut req, &bucket, result).await;
                             }
                             let error = match marker_error {
                                 Some(error) => error,
@@ -676,12 +660,12 @@ impl DefaultObjectUsecase {
                                         .await
                                 }
                             };
-                            return finish_object_read_error(&mut req, helper, error).await;
+                            return finish_object_read_error(&mut req, error).await;
                         }
                         // Other errors, such as insufficient permissions, still return the original error
                         let error =
                             enrich_delete_marker_read_error(&store, &bucket, &key, &opts, ApiError::from(err).into()).await;
-                        return finish_object_read_error(&mut req, helper, error).await;
+                        return finish_object_read_error(&mut req, error).await;
                     }
                 };
                 if let Some(error) = local_replication_delete_error(&info, opts.version_id.as_deref()) {
@@ -690,9 +674,9 @@ impl DefaultObjectUsecase {
                             .boxed()
                             .await
                     {
-                        return Self::finish_on_demand_migration_head(&mut req, &bucket, helper, result).await;
+                        return Self::finish_on_demand_migration_head(&mut req, &bucket, result).await;
                     }
-                    return finish_object_read_error(&mut req, helper, error).await;
+                    return finish_object_read_error(&mut req, error).await;
                 }
                 // An authorized replication convergence check only needs etag/size/mtime
                 // to compare source and replica; it holds no customer key, so the SSE-C
@@ -734,11 +718,7 @@ impl DefaultObjectUsecase {
                 }
                 conditions?;
 
-                // Compute x-amz-expiration header from lifecycle prediction (before info is partially moved)
                 let expiration_header = resolve_put_object_expiration(&bucket, &info).await;
-                // Clone ObjectInfo for event notification only when an event will
-                // actually be built — the clone is expensive for multipart objects.
-                let event_info = helper.wants_object_info().then(|| info.clone());
                 let content_type = info.content_type.clone();
                 let last_modified = info.mod_time.map(timestamp);
 
@@ -849,12 +829,6 @@ impl DefaultObjectUsecase {
                     dto,
                     etag: response_etag.as_deref().map(ResponseEtag::from_stored),
                 };
-
-                let has_version_id = version_id.is_some();
-                if let Some(event_info) = event_info {
-                    helper = helper.object(event_info);
-                }
-                helper = helper.version_id(version_id.unwrap_or_default());
 
                 // NOTE ON CORS:
                 // Bucket-level CORS headers are intentionally applied only for object retrieval
@@ -973,13 +947,13 @@ impl DefaultObjectUsecase {
                     response.headers.insert(header_name, header_value);
                 }
 
-                let result = Ok(response);
-                complete_read(helper, &result);
-
-                result
-            },
-            tracing::debug_span!("execute_head_object_fields"),
-        )
+                Ok(response)
+            }
+            .await;
+            complete_read(helper, &result, |_| None);
+            result
+        }
+        .instrument(tracing::debug_span!("execute_head_object_fields"))
         .boxed()
     }
 }

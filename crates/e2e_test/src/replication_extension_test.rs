@@ -2929,6 +2929,32 @@ async fn test_replication_check_succeeds_with_remote_target() -> Result<(), Box<
 }
 
 #[tokio::test]
+async fn test_replication_check_reloads_target_without_region_after_restart() -> TestResult {
+    init_logging();
+
+    // The signed set-remote-target request omits region, as madmin does.
+    let (mut source, _target, bucket) = build_replication_pair(true).await?;
+    let before = fetch_single_target(&source, &bucket).await?;
+    assert_eq!(before["region"], "");
+    let arn = before["arn"].as_str().ok_or("missing target ARN")?;
+
+    let mut env = replication_fast_env();
+    env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
+    source.restart_server_preserving_data(vec![], &env).await?;
+    wait_for_remote_target_health_check(&source, &bucket, arn).await?;
+    let reloaded = fetch_single_target(&source, &bucket).await?;
+    assert_eq!(reloaded["arn"], arn);
+    assert_eq!(reloaded["region"], "");
+
+    let response = run_replication_check(&source, &bucket).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = response.json().await?;
+    assert_eq!(payload["Status"], "OK", "{payload}");
+    assert_eq!(payload["Targets"][0]["Phases"]["Put"]["Status"], "OK", "{payload}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_replication_check_rejects_target_without_object_lock() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
