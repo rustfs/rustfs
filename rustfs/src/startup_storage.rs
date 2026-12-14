@@ -14,8 +14,8 @@
 
 use crate::startup_fs_guard::enforce_unsupported_fs_policy;
 use crate::storage_api::startup::storage::{
-    ECStore, EndpointServerPools, InstanceContext, global_config_init_error_is_deterministic, init_background_replication,
-    init_ecstore_config, init_global_config_sys, init_local_disks_with_instance_ctx, init_lock_clients,
+    ECStore, EndpointServerPools, InstanceContext, global_config_init_error_is_deterministic, init_ecstore_config,
+    init_global_config_sys, init_local_disks_with_instance_ctx, init_lock_clients, init_scanner_dirty_usage_journal,
     prewarm_local_disk_id_map_with_instance_ctx, try_migrate_server_config,
 };
 use futures::{FutureExt as _, future::BoxFuture};
@@ -229,7 +229,7 @@ pub(crate) fn init_startup_storage_runtime<'a>(
         restore_read_only_scanner_handoff(store.as_ref(), handoff);
         init_startup_storage_global_config(store.clone()).await?;
         readiness.mark_stage(SystemStage::StorageReady);
-        init_background_replication(store.clone()).await;
+        init_scanner_dirty_usage_journal(store.clone()).await;
 
         Ok(StartupStorageRuntime {
             store,
@@ -269,7 +269,7 @@ pub(crate) fn init_embedded_startup_storage_runtime<'a>(
         restore_read_only_scanner_handoff(store.as_ref(), handoff);
         init_embedded_startup_storage_global_config(store.clone()).await?;
         readiness.mark_stage(SystemStage::StorageReady);
-        init_background_replication(store.clone()).await;
+        init_scanner_dirty_usage_journal(store.clone()).await;
 
         Ok(StartupStorageRuntime { store, shutdown_token })
     }

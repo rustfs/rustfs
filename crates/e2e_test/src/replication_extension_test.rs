@@ -10522,6 +10522,31 @@ async fn test_delayed_delete_marker_purge_uses_target_assigned_version() -> Test
     Ok(())
 }
 
+async fn wait_for_purge_journal(env: &RustFSTestEnvironment, bucket: &str, pending: Option<&str>) -> TestResult {
+    let path = format!("/rustfs/admin/v3/replication/mrf?bucket={bucket}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let body = crate::common::admin_ok(env, http::Method::GET, &path, None).await?;
+        let entries = body
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let observed = match pending {
+            Some(version) => entries
+                .iter()
+                .any(|entry| entry["object"] == DELAYED_PURGE_KEY && entry["versionId"] == version),
+            None => entries.is_empty(),
+        };
+        if observed {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("expected purge journal version {pending:?}, found {} entries", entries.len()).into());
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// P1-21: when every watch-window purge attempt fails, the purge intent must
 /// survive as a durable MRF entry and replay on the next startup; once the
 /// replayed purge succeeds, the entry must be acknowledged instead of being
@@ -10554,8 +10579,7 @@ async fn test_delayed_delete_marker_purge_exhaustion_persists_to_mrf_and_replays
     // not 5x1s: every faulted attempt embeds the SDK's own per-request 503
     // retries (a few seconds each), so instead of a fixed sleep, wait until
     // the faulted attempts stop arriving (the watcher exhausted its rounds and
-    // persisted the purge intent), then give the MRF persister its 100ms
-    // flush interval.
+    // handed off the purge intent), then observe the actual durable entry.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut last_seen = delayed_purge_attempts(&target, &marker_version).len();
     let mut quiet_since = tokio::time::Instant::now();
@@ -10573,7 +10597,7 @@ async fn test_delayed_delete_marker_purge_exhaustion_persists_to_mrf_and_replays
             return Err(format!("purge attempts never quiesced (saw {last_seen}); journal: {:?}", target.requests()).into());
         }
     }
-    sleep(Duration::from_secs(1)).await;
+    wait_for_purge_journal(&source_env, source_bucket, Some(&marker_version)).await?;
 
     let marker_survives_faults = target
         .stored_versions(target_bucket, DELAYED_PURGE_KEY)
@@ -10581,7 +10605,10 @@ async fn test_delayed_delete_marker_purge_exhaustion_persists_to_mrf_and_replays
         .any(|(_, delete_marker)| *delete_marker);
     assert!(marker_survives_faults, "scripted faults must have blocked every in-process purge attempt");
 
+    source_env.stop_server();
     target.clear_faults();
+    // Keep the response in flight after the target has already removed the marker.
+    target.inject(FakeTargetOperation::DeleteObject, FakeTargetFault::Stall(Duration::from_secs(1)), 1);
     let attempts_before_restart = delayed_purge_attempts(&target, &marker_version).len();
 
     // Startup MRF replay must re-drive the purge and clean the target.
@@ -10595,8 +10622,8 @@ async fn test_delayed_delete_marker_purge_exhaustion_persists_to_mrf_and_replays
         "the restart replay must have issued the purge DELETE"
     );
 
-    // The successful replay must acknowledge the MRF entry: another restart may
-    // not re-drive the purge again.
+    // The target can remove the marker before the source has persisted its acknowledgement.
+    wait_for_purge_journal(&source_env, source_bucket, None).await?;
     source_env
         .restart_server_preserving_data(vec![], &delayed_purge_process_env())
         .await?;
