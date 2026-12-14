@@ -164,6 +164,7 @@ fn site_replicator_service_account_policy() -> S3Result<Policy> {
         "s3:PutBucketVersioning",
         "s3:GetReplicationConfiguration",
         "s3:PutReplicationConfiguration",
+        "s3:GetBucketObjectLockConfiguration",
         "s3:ListBucket",
         "s3:ListBucketVersions"
       ],
@@ -221,6 +222,11 @@ fn site_replicator_service_account_policy() -> S3Result<Policy> {
 ///   that took the client request to have decided the delete; without the grant it refuses a purge the
 ///   source authorized and the sites stay diverged until the lock on the replica lapses. COMPLIANCE
 ///   retention and legal hold are not covered by this action.
+/// - `s3:GetBucketObjectLockConfiguration`: before a MinIO peer saves the replication rule of an object-lock
+///   bucket it reads the destination bucket's lock configuration with this account, and it treats a refused
+///   read as a destination without object locking. The rule is then never created and nothing in that bucket
+///   replicates to this site. The grant is the read alone; changing a lock configuration stays with the
+///   bucket-metadata push that `admin:SiteReplicationOperation` authorizes.
 fn site_replicator_policy_is_current(policy: Option<&Policy>) -> BoxFuture<'_, bool> {
     Box::pin(async move {
         let Some(policy) = policy else {
@@ -252,9 +258,15 @@ fn site_replicator_policy_is_current(policy: Option<&Policy>) -> BoxFuture<'_, b
             object: "prefix/object",
             ..force_delete
         };
+        let read_object_lock_configuration = rustfs_policy::policy::Args {
+            action: Action::S3Action(rustfs_policy::policy::action::S3Action::GetBucketObjectLockConfigurationAction),
+            object: "",
+            ..force_delete
+        };
         policy.is_allowed(&force_delete).await
             && policy.is_allowed(&generate_data_key).await
             && policy.is_allowed(&bypass_governance).await
+            && policy.is_allowed(&read_object_lock_configuration).await
     })
 }
 

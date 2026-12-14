@@ -2173,20 +2173,24 @@ async fn test_site_replicator_policy_allows_object_lock_replication() {
     );
 }
 
-/// The shipped replicator policy with the governance-bypass action taken out: what a site that
-/// created the account before the grant existed still has in IAM.
-fn site_replicator_policy_without_governance_bypass() -> Policy {
+/// The shipped replicator policy with one action taken out: what a site that created the account
+/// before that grant existed still has in IAM.
+fn site_replicator_policy_without(action_name: &str) -> Policy {
     let mut value = serde_json::to_value(site_replicator_service_account_policy().expect("policy should parse"))
         .expect("policy should serialize");
     let mut removed = 0;
     for statement in value["Statement"].as_array_mut().expect("statements") {
         let actions = statement["Action"].as_array_mut().expect("actions");
         let before = actions.len();
-        actions.retain(|action| action != "s3:BypassGovernanceRetention");
+        actions.retain(|action| action != action_name);
         removed += before - actions.len();
     }
-    assert_eq!(removed, 1, "exactly the governance-bypass action is removed");
-    serde_json::from_value(value).expect("policy without governance bypass should parse")
+    assert_eq!(removed, 1, "exactly {action_name} is removed");
+    serde_json::from_value(value).expect("policy without the removed action should parse")
+}
+
+fn site_replicator_policy_without_governance_bypass() -> Policy {
+    site_replicator_policy_without("s3:BypassGovernanceRetention")
 }
 
 // An account whose stored policy predates the governance-bypass grant is refreshed by the reconciler.
@@ -2223,6 +2227,81 @@ async fn test_site_replicator_policy_without_governance_bypass_is_not_current() 
     assert!(without_bypass.is_allowed(&generate_data_key).await);
 
     assert!(!site_replicator_policy_is_current(Some(&without_bypass)).await);
+}
+
+// A MinIO source site refuses to set up replication for an object-lock bucket until it has read the
+// destination's lock configuration with the replication account, and it reports a refused read as
+// a destination without object locking. The grant is the read alone, on bucket resources.
+#[tokio::test]
+async fn test_site_replicator_policy_allows_reading_bucket_object_lock_configuration() {
+    let policy = site_replicator_service_account_policy().expect("site replicator policy should parse");
+    let groups: Option<Vec<String>> = None;
+    let claims = HashMap::new();
+    let conditions = HashMap::new();
+    let read_lock_config = rustfs_policy::policy::Args {
+        account: SITE_REPLICATOR_SERVICE_ACCOUNT,
+        groups: &groups,
+        action: Action::S3Action(S3Action::GetBucketObjectLockConfigurationAction),
+        conditions: &conditions,
+        is_owner: false,
+        claims: &claims,
+        deny_only: false,
+        bucket: "photos",
+        object: "",
+    };
+    assert!(
+        policy.is_allowed(&read_lock_config).await,
+        "site replicator must be allowed to read the destination bucket's object-lock configuration"
+    );
+
+    let write_lock_config = rustfs_policy::policy::Args {
+        action: Action::S3Action(S3Action::PutBucketObjectLockConfigurationAction),
+        ..read_lock_config
+    };
+    assert!(
+        !policy.is_allowed(&write_lock_config).await,
+        "reading the lock configuration must not come with the right to change it"
+    );
+}
+
+// An account whose stored policy predates the object-lock configuration read is refreshed by the reconciler.
+#[tokio::test]
+async fn test_site_replicator_policy_without_object_lock_configuration_read_is_not_current() {
+    let shipped = site_replicator_service_account_policy().expect("policy should parse");
+    assert!(site_replicator_policy_is_current(Some(&shipped)).await);
+
+    let without_lock_read = site_replicator_policy_without("s3:GetBucketObjectLockConfiguration");
+
+    // The grants added earlier are all still there, so only the missing read can make it stale.
+    let groups: Option<Vec<String>> = None;
+    let claims = HashMap::new();
+    let conditions = HashMap::new();
+    let force_delete = rustfs_policy::policy::Args {
+        account: SITE_REPLICATOR_SERVICE_ACCOUNT,
+        groups: &groups,
+        action: Action::S3Action(S3Action::ForceDeleteObjectAction),
+        conditions: &conditions,
+        is_owner: false,
+        claims: &claims,
+        deny_only: false,
+        bucket: "photos",
+        object: "image.jpg",
+    };
+    let generate_data_key = rustfs_policy::policy::Args {
+        action: Action::KmsAction(rustfs_policy::policy::action::KmsAction::GenerateDataKeyAction),
+        bucket: "",
+        object: "any-key",
+        ..force_delete
+    };
+    let bypass_governance = rustfs_policy::policy::Args {
+        action: Action::S3Action(S3Action::BypassGovernanceRetentionAction),
+        ..force_delete
+    };
+    assert!(without_lock_read.is_allowed(&force_delete).await);
+    assert!(without_lock_read.is_allowed(&generate_data_key).await);
+    assert!(without_lock_read.is_allowed(&bypass_governance).await);
+
+    assert!(!site_replicator_policy_is_current(Some(&without_lock_read)).await);
 }
 
 /// The IAM decision the receiving site makes when it probes `s3:BypassGovernanceRetention` for a
@@ -2323,6 +2402,101 @@ async fn durable_iam_state_reconcile_grants_governance_bypass_to_a_stale_site_re
     assert!(
         stored_site_replicator_may_bypass_governance().await,
         "the refreshed account must pass the governance-bypass probe"
+    );
+
+    iam.delete_service_account(SITE_REPLICATOR_SERVICE_ACCOUNT, false)
+        .await
+        .expect("remove the replicator account");
+    clear_seeded_state().await;
+}
+
+// A site upgraded from a build without the object-lock configuration read keeps the old policy in
+// IAM, so a MinIO peer still cannot set up replication for its object-lock buckets. The reconcile
+// pass has to add the read in place: same parent, and the same secret, which every peer's bucket
+// targets were created with.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_reconcile_grants_object_lock_configuration_read_to_a_stale_site_replicator_account() {
+    publish_ready_iam_context().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let root = rustfs_credentials::get_global_action_cred()
+        .expect("root credentials should be published")
+        .access_key;
+    let secret = "stale-replicator-secret-123";
+
+    let _ = iam.delete_service_account(SITE_REPLICATOR_SERVICE_ACCOUNT, false).await;
+    iam.new_service_account(
+        &root,
+        None,
+        rustfs_iam::sys::NewServiceAccountOpts {
+            session_policy: Some(site_replicator_policy_without("s3:GetBucketObjectLockConfiguration")),
+            access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            secret_key: secret.to_string(),
+            allow_site_replicator_account: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create the replicator account with its pre-grant policy");
+    save_site_replication_state(&SiteReplicationState {
+        service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+        service_account_parent: root.clone(),
+        peers: BTreeMap::from([
+            (
+                "site-a".to_string(),
+                PeerInfo {
+                    deployment_id: "site-a".to_string(),
+                    ..peer("site-a", "https://a.example:9000")
+                },
+            ),
+            (
+                "site-b".to_string(),
+                PeerInfo {
+                    deployment_id: "site-b".to_string(),
+                    ..peer("site-b", "https://b.example:9000")
+                },
+            ),
+        ]),
+        ..Default::default()
+    })
+    .await
+    .expect("seed enabled site replication state");
+
+    reconcile_site_replicator_service_account()
+        .await
+        .expect("reconcile the replicator account");
+
+    let (credentials, stored_policy) = iam
+        .get_service_account(SITE_REPLICATOR_SERVICE_ACCOUNT)
+        .await
+        .expect("replicator account");
+    assert_eq!(credentials.parent_user, root, "an in-place policy refresh keeps the parent binding");
+    assert_eq!(
+        iam.get_site_replicator_service_account_secret(SITE_REPLICATOR_SERVICE_ACCOUNT)
+            .await
+            .expect("replicator secret"),
+        secret,
+        "an in-place policy refresh keeps the secret the peers' bucket targets hold"
+    );
+    let stored_policy = stored_policy.expect("the refreshed account carries an embedded policy");
+    let groups: Option<Vec<String>> = None;
+    let claims = HashMap::new();
+    let conditions = HashMap::new();
+    assert!(
+        stored_policy
+            .is_allowed(&rustfs_policy::policy::Args {
+                account: SITE_REPLICATOR_SERVICE_ACCOUNT,
+                groups: &groups,
+                action: Action::S3Action(S3Action::GetBucketObjectLockConfigurationAction),
+                conditions: &conditions,
+                is_owner: false,
+                claims: &claims,
+                deny_only: false,
+                bucket: "photos",
+                object: "",
+            })
+            .await,
+        "the refreshed account must be allowed to read a bucket's object-lock configuration"
     );
 
     iam.delete_service_account(SITE_REPLICATOR_SERVICE_ACCOUNT, false)
