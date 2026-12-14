@@ -170,11 +170,16 @@ impl ResponsibilityState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ResponsibilityCheckpoint {
+    #[serde(serialize_with = "serialize_intent_digest")]
     pub intent_digest: [u8; 32],
     pub responsibility_id: Uuid,
     pub source_bucket_incarnation_id: Option<Uuid>,
     pub last_operator_acceptance: Option<MrfOperatorAcceptance>,
     pub state: ResponsibilityState,
+}
+
+fn serialize_intent_digest<S: serde::Serializer>(digest: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(digest)
 }
 
 impl ResponsibilityCheckpoint {
