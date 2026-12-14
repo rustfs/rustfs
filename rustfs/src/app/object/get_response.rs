@@ -130,6 +130,12 @@ pub(crate) struct GetObjectOutputFacts {
     pub(crate) body: Option<GetObjectBody>,
 }
 
+impl GetObjectOutputFacts {
+    pub(crate) fn range_status(&self) -> Option<http::StatusCode> {
+        self.dto.content_range.as_ref().map(|_| http::StatusCode::PARTIAL_CONTENT)
+    }
+}
+
 /// Preserve the once-body's owner instead of hiding it inside a stream adapter.
 pub(crate) enum GetObjectBody {
     Bytes(Bytes),
