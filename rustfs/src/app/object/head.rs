@@ -522,10 +522,6 @@ impl DefaultObjectUsecase {
         input: HeadObjectFields,
     ) -> futures::future::BoxFuture<'a, S3Result<Answered<HeadObjectOutputFacts>>> {
         async move {
-            if let Some(context) = &self.context {
-                let _ = context.object_store();
-            }
-
             let helper = OperationHelper::audit_only_from_view(&req.audit_view(), S3Operation::HeadObject);
             let result = async move {
                 let HeadObjectFields {
@@ -719,7 +715,6 @@ impl DefaultObjectUsecase {
                 conditions?;
 
                 let expiration_header = resolve_put_object_expiration(&bucket, &info).await;
-                let content_type = info.content_type.clone();
                 let last_modified = info.mod_time.map(timestamp);
 
                 let mut content_length = info.get_actual_size().map_err(|e| {
@@ -795,8 +790,8 @@ impl DefaultObjectUsecase {
                 let effective_ec_block_size = info.effective_ec_block_size();
                 let dto = gateway_dto::HeadObjectOutput {
                     content_length: Some(content_length),
-                    content_type,
-                    content_encoding: info.content_encoding.clone(),
+                    content_type: info.content_type,
+                    content_encoding: info.content_encoding,
                     cache_control,
                     content_disposition,
                     content_language,

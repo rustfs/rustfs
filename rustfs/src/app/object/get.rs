@@ -2781,7 +2781,7 @@ impl DefaultObjectUsecase {
                         principal.clone(),
                     ));
             }
-            let bootstrap = self.init_get_object_bootstrap(bucket, key, request_id)?;
+            let bootstrap = self.init_get_object_bootstrap(bucket, key, request_id.to_owned())?;
             let manager = get_concurrency_manager();
             let _admission = Self::acquire_get_object_io_planning(
                 manager,
@@ -3014,7 +3014,7 @@ impl DefaultObjectUsecase {
         Ok(blob)
     }
 
-    fn init_get_object_bootstrap(&self, bucket: &str, key: &str, request_id: &str) -> S3Result<GetObjectBootstrap> {
+    fn init_get_object_bootstrap(&self, bucket: &str, key: &str, request_id: String) -> S3Result<GetObjectBootstrap> {
         #[cfg(test)]
         let timeout_config = self
             .get_object_timeout_policy
@@ -3022,7 +3022,7 @@ impl DefaultObjectUsecase {
             .unwrap_or_else(GetObjectTimeoutPolicy::cached_from_env);
         #[cfg(not(test))]
         let timeout_config = GetObjectTimeoutPolicy::cached_from_env();
-        let wrapper = RequestTimeoutWrapper::with_request_id(timeout_config.clone(), request_id.to_string());
+        let wrapper = RequestTimeoutWrapper::with_request_id(timeout_config.clone(), request_id);
         let request_start = std::time::Instant::now();
         let request_guard = ConcurrencyManager::track_request();
         let concurrent_requests = GetObjectGuard::concurrent_requests();
@@ -4982,7 +4982,7 @@ impl DefaultObjectUsecase {
                 content_length: Some(http_content_length),
                 last_modified: last_modified.map(timestamp),
                 content_type: content_type.map(|value| value.to_string()),
-                content_encoding: info.content_encoding.clone(),
+                content_encoding: info.content_encoding,
                 content_language,
                 cache_control,
                 expires: expires.map(Into::into),
@@ -5280,10 +5280,6 @@ impl DefaultObjectUsecase {
         mut envelope: RequestEnvelope,
         input: GetObjectFields,
     ) -> S3Result<Answered<GetObjectOutputFacts>> {
-        if let Some(context) = &self.context {
-            let _ = context.object_store();
-        }
-
         let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let request_shape_start = stage_metrics_enabled.then(std::time::Instant::now);
         let inbound_request_context = envelope.request_context();
@@ -5299,7 +5295,7 @@ impl DefaultObjectUsecase {
                 context.start_time.elapsed().as_secs_f64(),
             );
         }
-        let bootstrap = self.init_get_object_bootstrap(&input.bucket, &input.key, &request_id)?;
+        let bootstrap = self.init_get_object_bootstrap(&input.bucket, &input.key, request_id)?;
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_REQUEST_SHAPE, request_shape_start);
         let timeout_config = bootstrap.timeout_config;
         let wrapper = bootstrap.wrapper;
@@ -5571,7 +5567,7 @@ impl DefaultObjectUsecase {
                 last_modified,
                 response_content_length,
                 content_range,
-                &request_id,
+                wrapper.request_id(),
                 server_side_encryption,
                 sse_customer_algorithm,
                 sse_customer_key_md5,

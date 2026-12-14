@@ -163,10 +163,6 @@ impl DefaultObjectUsecase {
         restore_request: Option<RestoreRequest>,
     ) -> futures::future::BoxFuture<'_, S3Result<RestoreObjectOutput>> {
         let fut = async move {
-            if let Some(context) = &self.context {
-                let _ = context.object_store();
-            }
-
             let helper =
                 OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectRestorePost, S3Operation::RestoreObject);
 

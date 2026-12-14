@@ -405,10 +405,6 @@ impl DefaultObjectUsecase {
         envelope: crate::app::RequestEnvelope,
         input: SelectObjectContentInput,
     ) -> rustfs_s3_types::S3Result<crate::app::Answered<SelectObjectContentOutput>> {
-        if let Some(context) = &self.context {
-            let _ = context.object_store();
-        }
-
         crate::app::select_object::execute_select_object_content(envelope, input)
             .boxed()
             .await
