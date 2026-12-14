@@ -3392,6 +3392,17 @@ async fn test_read_parts_preserves_order_across_concurrency_windows() {
     }
 }
 
+#[test]
+fn test_read_parts_volume_probe_failure_is_not_a_missing_part() {
+    for (kind, expected) in [
+        (ErrorKind::NotFound, DiskError::VolumeNotFound),
+        (ErrorKind::PermissionDenied, DiskError::VolumeAccessDenied),
+        (ErrorKind::InvalidInput, DiskError::Unexpected),
+    ] {
+        assert_eq!(missing_part_data_error(Err(io::Error::from(kind))), expected);
+    }
+}
+
 #[tokio::test]
 async fn test_read_parts_reports_bad_metadata_and_missing_data_part() {
     use tempfile::tempdir;
@@ -3437,6 +3448,7 @@ async fn test_read_parts_reports_bad_metadata_and_missing_data_part() {
                 "upload/part.1.meta".to_string(),
                 "upload/part.2.meta".to_string(),
                 "upload/part.3.meta".to_string(),
+                "empty-upload/part.4.meta".to_string(),
             ],
         )
         .await
@@ -3449,7 +3461,15 @@ async fn test_read_parts_reports_bad_metadata_and_missing_data_part() {
         "bad metadata must be surfaced as a per-part error instead of a decoded part"
     );
     assert_eq!(parts[2].number, 3);
-    assert!(parts[2].error.is_some(), "missing data part must be surfaced as a per-part error");
+    assert_eq!(parts[2].error.as_deref(), Some("file not found"));
+    assert_eq!(parts[3].number, 4);
+    assert_eq!(parts[3].error.as_deref(), Some("file not found"));
+
+    let unavailable = disk
+        .read_parts("absent-volume", &["upload/part.1.meta".to_string()])
+        .await
+        .expect("missing volume should produce a per-part error");
+    assert_eq!(unavailable[0].error.as_deref(), Some(DiskError::VolumeNotFound.to_string().as_str()));
 }
 
 #[tokio::test]
