@@ -97,6 +97,8 @@ struct ColdFillSession {
     producer_deadline: Option<tokio::time::Instant>,
     state: Mutex<ColdFillSessionState>,
     changed: Notify,
+    #[cfg(test)]
+    waiter_joined: Notify,
     cancelled: CancellationToken,
 }
 
@@ -214,6 +216,8 @@ impl ColdFillCoordinator {
             let session = Arc::clone(session);
             drop(sessions);
             let waiter_metric_recorded = self.record_waiter_join(session_waiters);
+            #[cfg(test)]
+            session.waiter_joined.notify_one();
             return ColdFillRole::Wait(ColdFillWaiter {
                 coordinator: Arc::clone(self),
                 key,
@@ -261,6 +265,8 @@ impl ColdFillCoordinator {
                 completed_at: None,
             }),
             changed: Notify::new(),
+            #[cfg(test)]
+            waiter_joined: Notify::new(),
             cancelled: CancellationToken::new(),
         });
         sessions.insert(key.clone(), Arc::clone(&session));
@@ -384,6 +390,12 @@ where
 }
 
 impl ColdFillProducer {
+    #[cfg(test)]
+    pub(crate) async fn wait_for_waiter_for_test(&self) {
+        // notify_one retains the permit even if the GET joined before the test started waiting.
+        self.session.waiter_joined.notified().await;
+    }
+
     pub(crate) fn waiter(&mut self) -> ColdFillWaiter {
         self.consumer_transferred = true;
         ColdFillWaiter {
