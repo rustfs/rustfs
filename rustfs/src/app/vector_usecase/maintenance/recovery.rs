@@ -508,6 +508,7 @@ mod tests {
                 tags: Default::default(),
             };
             let index = VectorIndexManifestSpec {
+                search: Default::default(),
                 schema_version: 1,
                 dimension: NonZeroU32::new(2).unwrap(),
                 distance_metric: crate::vector::model::VectorDistanceMetric::Euclidean,

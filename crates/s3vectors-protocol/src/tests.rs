@@ -557,7 +557,9 @@ fn pagination_fields_enforce_operation_specific_limits() {
 fn metadata_configuration_is_bounded_and_unique() {
     let mut input = json!({"vectorBucketName":"test-bucket","indexName":"index.one","dataType":"float32","dimension":4096,"distanceMetric":"euclidean","metadataConfiguration":{"nonFilterableMetadataKeys":["private"]}});
     assert!(parse("CreateIndex", input.clone()).is_ok());
-    for keys in [vec![], vec!["same"; 2], vec!["key"; 11], vec![""]] {
+    input["metadataConfiguration"]["nonFilterableMetadataKeys"] = json!([]);
+    assert!(parse("CreateIndex", input.clone()).is_ok());
+    for keys in [vec!["same"; 2], vec!["key"; 11], vec![""]] {
         input["metadataConfiguration"]["nonFilterableMetadataKeys"] = json!(keys);
         assert_validation("CreateIndex", input.clone());
     }
@@ -616,6 +618,7 @@ fn response_never_serializes_nonfinite_values_as_null() {
     ] {
         let response = Response::QueryVectors(QueryVectorsOutput {
             vectors: vec![QueryOutputVector {
+                scores: None,
                 key: "key".into(),
                 distance: Some(distance),
                 metadata: None,
@@ -845,6 +848,10 @@ fn every_modeled_structure_rejects_sequence_deserialization() {
         PutVectorsInput,
         PutVectorsOutput,
         QueryOutputVector,
+        Bm25Score,
+        QueryText,
+        QueryScores,
+        TextSearchConfiguration,
         QueryVectorsInput,
         QueryVectorsOutput,
         TagResourceInput,
@@ -869,6 +876,7 @@ fn query_response_preserves_finite_and_absent_distances() {
     ] {
         let response = Response::QueryVectors(QueryVectorsOutput {
             vectors: vec![QueryOutputVector {
+                scores: None,
                 key: "key".into(),
                 distance,
                 metadata: None,
@@ -950,6 +958,56 @@ fn kms_key_arn_follows_the_service_model() {
                 "vectorBucketName":"test-bucket",
                 "encryptionConfiguration":{"sseType":"aws:kms","kmsKeyArn":invalid_kms_arn}
             }),
+        );
+    }
+}
+
+#[test]
+fn query_texts_validate_wire_shapes_and_character_boundaries() {
+    let query = |fields: Value| json!({"indexArn": INDEX_ARN, "topK": 1, "queryTexts": fields});
+    for n in [1, 10] {
+        let fields: Vec<_> = (0..n)
+            .map(|i| json!({"metadataKey": format!("k{i}"),"text":"字".repeat(1024),"future":true}))
+            .collect();
+        let Request::QueryVectors(input) = parse("QueryVectors", query(json!(fields))).expect("valid text-only request") else {
+            panic!("query")
+        };
+        assert!(input.query_vector.is_none());
+        assert_eq!(input.query_texts.unwrap().len(), n);
+    }
+    assert!(parse("QueryVectors", query(json!([{"metadataKey":"字".repeat(63),"text":"a"}]))).is_ok());
+    assert_validation("QueryVectors", json!({"indexArn":INDEX_ARN,"topK":1}));
+    assert_validation(
+        "QueryVectors",
+        json!({"indexArn":INDEX_ARN,"queryTexts":[{"metadataKey":"k","text":"a"}]}),
+    );
+    for fields in [
+        Value::Null,
+        json!("value"),
+        json!([]),
+        json!(
+            (0..11)
+                .map(|i| json!({"metadataKey":format!("k{i}"),"text":"a"}))
+                .collect::<Vec<_>>()
+        ),
+        json!([null]),
+        json!([{}]),
+        json!([{"metadataKey":null,"text":"a"}]),
+        json!([{"metadataKey":"k","text":false}]),
+        json!([{"metadataKey":"","text":"a"}]),
+        json!([{"metadataKey":"字".repeat(64),"text":"a"}]),
+        json!([{"metadataKey":"k","text":""}]),
+        json!([{"metadataKey":"k","text":"字".repeat(1025)}]),
+        json!([{"metadataKey":"k","text":"a"},{"metadataKey":"k","text":"b"}]),
+    ] {
+        let mut hybrid = query(fields);
+        hybrid["queryVector"] = json!({"float32":[0]});
+        assert_validation("QueryVectors", hybrid);
+    }
+    for scores in [Value::Null, json!("true"), json!(1)] {
+        assert_validation(
+            "QueryVectors",
+            json!({"indexArn":INDEX_ARN,"topK":1,"queryVector":{"float32":[0]},"returnScores":scores}),
         );
     }
 }

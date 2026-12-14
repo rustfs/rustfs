@@ -704,6 +704,7 @@ mod tests {
                 ManagedEncryption::AwsKms { .. } => unreachable!("test cases are unencrypted and AES256"),
             };
             let index = VectorIndexManifestSpec {
+                search: Default::default(),
                 schema_version: 1,
                 dimension: NonZeroU32::new(3).expect("positive dimension"),
                 distance_metric: VectorDistanceMetric::Cosine,
@@ -1384,6 +1385,7 @@ mod managed_bridge_tests {
             tags: Default::default(),
         };
         let index = VectorIndexManifestSpec {
+            search: Default::default(),
             schema_version: 1,
             dimension: NonZeroU32::new(3).unwrap(),
             distance_metric: VectorDistanceMetric::Cosine,

@@ -360,6 +360,8 @@ lance-file = { version = "=15.0.0", default-features = false }
 lance-index = { version = "=15.0.0", default-features = false }
 lance-io = { version = "=15.0.0", default-features = false }
 lance-table = { version = "=15.0.0", default-features = false }
+lance-tokenizer = { version = "=15.0.0", default-features = false }
+stop-words = "0.10.1"
 lazy_static = "1.5.1"
 libc = "0.2.191"
 cxx = "1"

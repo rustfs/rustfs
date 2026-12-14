@@ -36,7 +36,7 @@ fn dimension() -> NonZeroU32 {
 }
 
 async fn fixture() -> (Manifest, Bytes) {
-    let mut manifest = empty_manifest(dimension(), 1, HashMap::new()).unwrap();
+    let mut manifest = empty_manifest(dimension(), false, 1, HashMap::new()).unwrap();
     manifest.timestamp_nanos = 1_700_000_000_000_000_000;
     let bytes = encode_manifest(&mut manifest, None, None, write_manifest_file_to_path)
         .await
@@ -46,7 +46,7 @@ async fn fixture() -> (Manifest, Bytes) {
 
 async fn validate(bytes: Bytes) -> Result<ValidatedLanceManifest, LanceManifestError> {
     let identity = ManifestContentIdentity::from_bytes(&bytes);
-    ValidatedLanceManifest::read_and_validate(bytes, &identity, dimension(), 1, &HashMap::new(), 1024 * 1024).await
+    ValidatedLanceManifest::read_and_validate(bytes, &identity, dimension(), false, 1, &HashMap::new(), 1024 * 1024).await
 }
 
 #[tokio::test]
@@ -64,12 +64,12 @@ async fn binary_manifest_roundtrip() {
     assert_eq!(validated.manifest(), &manifest);
     assert_eq!(validated.exact_file(), &bytes);
     assert_eq!(validated.content_identity().content_length(), bytes.len() as u64);
-    assert_eq!(&validated.manifest().schema, &schema::vector_schema(dimension()).unwrap());
+    assert_eq!(&validated.manifest().schema, &schema::vector_schema(dimension(), false).unwrap());
 }
 
 #[tokio::test]
 async fn wrong_schema_rejected() {
-    let valid = ArrowSchema::from(&schema::vector_schema(dimension()).unwrap());
+    let valid = ArrowSchema::from(&schema::vector_schema(dimension(), false).unwrap());
     let base_fields: Vec<Field> = valid.fields().iter().map(|field| (**field).clone()).collect();
 
     let mut nullable_key = base_fields.clone();
@@ -189,7 +189,8 @@ async fn same_size_candidate_replacement_rejected() {
     assert_eq!(original.len(), replacement.len());
     assert_ne!(original, replacement);
     let result =
-        ValidatedLanceManifest::read_and_validate(replacement, &identity, dimension(), 2, &HashMap::new(), 1024 * 1024).await;
+        ValidatedLanceManifest::read_and_validate(replacement, &identity, dimension(), false, 2, &HashMap::new(), 1024 * 1024)
+            .await;
     assert!(matches!(result, Err(LanceManifestError::DigestMismatch)));
 }
 
@@ -201,13 +202,14 @@ async fn exact_length_and_read_budget_enforced() {
         bytes.slice(..bytes.len() - 1),
         &identity,
         dimension(),
+        false,
         1,
         &HashMap::new(),
         1024 * 1024,
     )
     .await;
     assert!(matches!(result, Err(LanceManifestError::LengthMismatch { .. })));
-    let result = ValidatedLanceManifest::read_and_validate(bytes, &identity, dimension(), 1, &HashMap::new(), 1).await;
+    let result = ValidatedLanceManifest::read_and_validate(bytes, &identity, dimension(), false, 1, &HashMap::new(), 1).await;
     assert!(matches!(result, Err(LanceManifestError::ReadLimitExceeded { .. })));
 }
 
@@ -231,9 +233,9 @@ async fn unsupported_features_and_external_paths_rejected() {
 
 #[test]
 fn vector_dimension_limits_enforced() {
-    assert!(schema::vector_schema(NonZeroU32::new(4096).unwrap()).is_ok());
+    assert!(schema::vector_schema(NonZeroU32::new(4096).unwrap(), false).is_ok());
     assert!(matches!(
-        schema::vector_schema(NonZeroU32::new(4097).unwrap()),
+        schema::vector_schema(NonZeroU32::new(4097).unwrap(), false),
         Err(LanceManifestError::SchemaMismatch { .. })
     ));
 }
@@ -561,6 +563,7 @@ async fn managed_manifest_requires_non_nil_body_revision() {
 
 fn index_spec() -> super::schema::VectorIndexManifestSpec {
     super::schema::VectorIndexManifestSpec {
+        search: Default::default(),
         schema_version: 1,
         dimension: dimension(),
         distance_metric: super::schema::VectorDistanceMetric::Cosine,
@@ -615,7 +618,7 @@ async fn descriptor_rejects_missing_optional_fields_and_reference_substitution()
     let resource = resource_identity();
     let index = index_spec();
     let metadata = manifest_metadata(&resource, &index).unwrap();
-    let mut manifest = empty_manifest(dimension(), 1, metadata.clone()).unwrap();
+    let mut manifest = empty_manifest(dimension(), false, 1, metadata.clone()).unwrap();
     let bytes = encode_manifest(&mut manifest, None, None, write_manifest_file_to_path)
         .await
         .unwrap();
@@ -992,7 +995,7 @@ async fn catalog_vector_history_ignores_uncommitted_manifest() {
         .await
         .unwrap();
     let mut unpublished =
-        empty_manifest(dimension(), 999, manifest_metadata(&resource_identity(), &index_spec()).unwrap()).unwrap();
+        empty_manifest(dimension(), false, 999, manifest_metadata(&resource_identity(), &index_spec()).unwrap()).unwrap();
     let bytes = encode_manifest(&mut unpublished, None, None, write_manifest_file_to_path)
         .await
         .unwrap();
@@ -1076,7 +1079,7 @@ async fn catalog_prepared_manifest_rejects_stale_head_and_replacement() {
         .unwrap();
     let key = third.candidate_metadata().object_key().as_str();
     let mut replacement =
-        empty_manifest(dimension(), 4, manifest_metadata(&resource_identity(), &index_spec()).unwrap()).unwrap();
+        empty_manifest(dimension(), false, 4, manifest_metadata(&resource_identity(), &index_spec()).unwrap()).unwrap();
     let bytes = encode_manifest(&mut replacement, None, None, write_manifest_file_to_path)
         .await
         .unwrap();
@@ -1121,7 +1124,8 @@ async fn commit_after_checks_stable_predecessor_and_uses_writer() {
         version: predecessor.version,
         identity: "different-resource".into(),
     };
-    let mut manifest = empty_manifest(dimension(), 2, manifest_metadata(&resource_identity(), &index_spec()).unwrap()).unwrap();
+    let mut manifest =
+        empty_manifest(dimension(), false, 2, manifest_metadata(&resource_identity(), &index_spec()).unwrap()).unwrap();
     let result = handler
         .commit_after(
             &mut manifest,
@@ -2866,6 +2870,7 @@ async fn maintenance_adapter(
     )
     .unwrap();
     let index = super::VectorIndexManifestSpec {
+        search: Default::default(),
         schema_version: 1,
         dimension: NonZeroU32::new(dimensions).unwrap(),
         distance_metric: metric,
@@ -4173,7 +4178,7 @@ async fn d02_unchanged_head_keeps_manifest_version_mismatch() {
     let fixture = catalog_fixture().await;
     let request = fixture.request(703).await;
     let handler = fixture.adapter.handler(Some(request));
-    let mut manifest = empty_manifest(dimension(), 99, HashMap::new()).unwrap();
+    let mut manifest = empty_manifest(dimension(), false, 99, HashMap::new()).unwrap();
     let base = Path::from(resource_identity().dataset_prefix().trim_end_matches('/'));
     let error = handler
         .commit(

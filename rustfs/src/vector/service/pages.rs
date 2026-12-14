@@ -28,15 +28,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             &bound.entry.definition().effective_encryption,
         ))?;
         let request = match context.request() {
-            Request::QueryVectors(input) => pagination::digest(&(
-                "QueryVectors",
-                input.top_k,
-                &input.query_vector,
-                &input.filter,
-                input.query_mode.unwrap_or(dto::IndexMode::Enhanced),
-                input.return_metadata.unwrap_or(false),
-                input.return_distance.unwrap_or(false),
-            ))?,
+            Request::QueryVectors(input) => query_request_digest(input)?,
             Request::ListVectors(input) => pagination::digest(&(
                 "ListVectors",
                 input.segment_count.unwrap_or(1),
@@ -142,6 +134,25 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
     }
 }
 
+fn query_request_digest(input: &dto::QueryVectorsInput) -> Result<[u8; 32], PaginationError> {
+    // Preserve the vector-only tuple used for outstanding sessions, including the default projections.
+    let vector = (
+        "QueryVectors",
+        input.top_k,
+        &input.query_vector,
+        &input.filter,
+        input.query_mode.unwrap_or(dto::IndexMode::Enhanced),
+        input.return_metadata.unwrap_or(false),
+        input.query_vector.is_some() && input.return_distance.unwrap_or(false),
+    );
+    if let Some(fields) = &input.query_texts {
+        let fields: std::collections::BTreeMap<_, _> = fields.iter().map(|q| (&q.metadata_key, &q.text)).collect();
+        pagination::digest(&(vector, fields, input.return_scores.unwrap_or(false)))
+    } else {
+        pagination::digest(&vector)
+    }
+}
+
 fn session_key(access: &ManagedObjectAccess, session_id: &str) -> Result<CatalogObjectKey, VectorServiceError> {
     let prefix = format!(".rustfs-table/{}/query-results/", access.table_id().as_str());
     if access.allowed_prefix() != prefix {
@@ -169,6 +180,29 @@ fn snapshot_reopen_error(error: VectorManifestError) -> VectorServiceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vector_only_request_digest_accepts_legacy_tokens_with_either_scores_projection() {
+        let mut input: dto::QueryVectorsInput = serde_json::from_value(serde_json::json!({
+            "indexName":"vectors","vectorBucketName":"bucket","topK":101,"queryVector":{"float32":[1.0]},
+            "returnDistance":true,
+        }))
+        .unwrap();
+        let legacy = pagination::digest(&(
+            "QueryVectors",
+            101,
+            dto::VectorData { float32: vec![1.0] },
+            Option::<Value>::None,
+            dto::IndexMode::Enhanced,
+            false,
+            true,
+        ))
+        .unwrap();
+        for scores in [None, Some(false), Some(true)] {
+            input.return_scores = scores;
+            assert_eq!(query_request_digest(&input).unwrap(), legacy);
+        }
+    }
 
     #[test]
     fn retired_snapshot_version_maps_to_invalid_pagination_token() {

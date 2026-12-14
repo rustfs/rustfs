@@ -511,12 +511,30 @@ impl Validate for MetadataConfiguration {
         {
             let value = &self.non_filterable_metadata_keys;
             let field_path = child_path(path, "nonFilterableMetadataKeys");
-            validate_length(value.len(), 1, 10, &field_path)?;
+            validate_length(value.len(), 0, 10, &field_path)?;
             for (index, item) in value.iter().enumerate() {
                 let item_path = format!("{field_path}[{index}]");
                 validate_string("MetadataKey", item, &item_path, region)?;
             }
             validate_unique(value, &field_path)?;
+        }
+        let fields = &self.text_search_configurations;
+        let path = child_path(path, "textSearchConfigurations");
+        validate_length(fields.len(), 0, 10, &path)?;
+        let mut seen = HashSet::new();
+        for (i, field) in fields.iter().enumerate() {
+            validate_string("MetadataKey", &field.metadata_key, &format!("{path}[{i}].metadataKey"), region)?;
+            if !seen.insert(&field.metadata_key) {
+                return Err(ProtocolError::validation(&path, "Metadata keys must be unique"));
+            }
+            if field.status.is_some() {
+                return Err(ProtocolError::validation(&path, "Analyzer status is assigned by the service"));
+            }
+            if let Some(lang) = field.language.as_deref()
+                && !matches!(lang, "en" | "fr" | "es" | "pt" | "it" | "de" | "nl" | "zh" | "ja" | "ko")
+            {
+                return Err(ProtocolError::validation(&path, "Unsupported analyzer language"));
+            }
         }
         Ok(())
     }
@@ -624,8 +642,22 @@ impl Validate for QueryVectorsInput {
             let field_path = child_path(path, "topK");
             validate_range(i64::from(*value), 1, 10000, &field_path)?;
         }
-        {
-            let value = &self.query_vector;
+        if self.query_vector.is_none() && self.query_texts.is_none() {
+            return Err(ProtocolError::validation("queryVector", "Supply queryVector, queryTexts, or both"));
+        }
+        if let Some(fields) = &self.query_texts {
+            let path = child_path(path, "queryTexts");
+            validate_length(fields.len(), 1, 10, &path)?;
+            let mut seen = HashSet::new();
+            for (i, field) in fields.iter().enumerate() {
+                validate_string("MetadataKey", &field.metadata_key, &format!("{path}[{i}].metadataKey"), region)?;
+                validate_length(field.text.chars().count(), 1, 1024, &format!("{path}[{i}].text"))?;
+                if !seen.insert(&field.metadata_key) {
+                    return Err(ProtocolError::validation(&path, "Metadata keys must be unique"));
+                }
+            }
+        }
+        if let Some(value) = &self.query_vector {
             let field_path = child_path(path, "queryVector");
             value.validate(&field_path, region)?;
         }

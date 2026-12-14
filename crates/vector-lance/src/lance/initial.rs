@@ -35,7 +35,8 @@ pub fn plan_initial_manifest<'a>(
                 reason: "initial manifest create ID must be a canonical non-nil UUID",
             });
         }
-        let mut manifest = empty_manifest(index.dimension, 1, manifest_metadata(resource, index)?)?;
+        let mut manifest =
+            empty_manifest(index.dimension, !index.search.fields.is_empty(), 1, manifest_metadata(resource, index)?)?;
         let bytes = encode_manifest(&mut manifest, None, None, write_manifest_file_to_path).await?;
         let key = CatalogObjectKey::try_new(format!("{}_versions/{}/1.manifest", resource.dataset_prefix(), create_id.as_str()))?;
         let reference = CatalogMetadataRef::from_read(
@@ -73,6 +74,8 @@ struct InitializationPayloadV1 {
     data_type: String,
     dimension: u32,
     distance_metric: crate::model::VectorDistanceMetric,
+    #[serde(default, skip_serializing_if = "super::SearchConfiguration::is_default")]
+    search: super::SearchConfiguration,
     non_filterable_metadata_keys: Vec<String>,
 }
 
@@ -90,6 +93,7 @@ pub fn encode_initialization_payload(index: &VectorIndexManifestSpec) -> Result<
         data_type: "float32".into(),
         dimension: index.dimension.get(),
         distance_metric: index.distance_metric,
+        search: index.search.clone(),
         non_filterable_metadata_keys: keys,
     })?)
 }
@@ -121,6 +125,7 @@ pub fn decode_initialization_payload(
         schema_version: 1,
         dimension,
         distance_metric: payload.distance_metric,
+        search: payload.search,
         non_filterable_metadata_keys,
         encryption_descriptor_sha256: encryption.descriptor_sha256()?,
     };

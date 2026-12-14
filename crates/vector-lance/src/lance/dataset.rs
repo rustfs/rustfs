@@ -233,16 +233,19 @@ pub(super) fn record_batch(records: &[VectorRecord], index: &VectorIndexManifest
     let vector_field = Arc::new(Field::new("item", DataType::Float32, false));
     let data = Float32Array::from_iter_values(records.iter().flat_map(|record| record.data.iter().copied()));
     let vectors = FixedSizeListArray::try_new(vector_field, dimension, Arc::new(data), None)?;
-    let schema = Arc::new(arrow_vector_schema(index.dimension)?);
-    Ok(RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from_iter_values(records.iter().map(|record| record.key.as_str()))),
-            Arc::new(vectors),
-            Arc::new(filter_builder.finish()),
-            Arc::new(payload_builder.finish()),
-        ],
-    )?)
+    let searchable = !index.search.fields.is_empty();
+    let schema = Arc::new(arrow_vector_schema(index.dimension, searchable)?);
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from_iter_values(records.iter().map(|record| record.key.as_str()))),
+        Arc::new(vectors),
+        Arc::new(filter_builder.finish()),
+        Arc::new(payload_builder.finish()),
+    ];
+    if searchable {
+        let terms = super::text::index_batch(records, &index.search)?;
+        columns.push(Arc::new(terms));
+    }
+    Ok(RecordBatch::try_new(schema, columns)?)
 }
 
 type VectorBatchStream = BoxStream<'static, Result<Vec<ProjectedVector>, DatasetError>>;
@@ -514,11 +517,18 @@ pub(super) fn take_rows<'a>(
     })
 }
 
-fn required_array<'a, T: Array + 'static>(batch: &'a RecordBatch, column: &'static str) -> Result<&'a T, DatasetError> {
-    let values = batch
+pub(super) fn column_array<'a, T: Array + 'static>(batch: &'a RecordBatch, column: &'static str) -> Result<&'a T, DatasetError> {
+    batch
         .column_by_name(column)
         .and_then(|values| values.as_any().downcast_ref::<T>())
-        .ok_or(DatasetError::InvalidColumn { column })?;
+        .ok_or(DatasetError::InvalidColumn { column })
+}
+
+pub(super) fn required_array<'a, T: Array + 'static>(
+    batch: &'a RecordBatch,
+    column: &'static str,
+) -> Result<&'a T, DatasetError> {
+    let values: &T = column_array(batch, column)?;
     if values.null_count() > 0 {
         return Err(DatasetError::InvalidColumn { column });
     }
@@ -1044,6 +1054,7 @@ mod unit_tests {
 
     fn test_spec(non_filterable: &[&str]) -> VectorIndexManifestSpec {
         VectorIndexManifestSpec {
+            search: Default::default(),
             schema_version: 1,
             dimension: NonZeroU32::new(3).unwrap(),
             distance_metric: VectorDistanceMetric::Euclidean,

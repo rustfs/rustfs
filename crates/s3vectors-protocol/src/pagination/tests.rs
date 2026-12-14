@@ -96,7 +96,9 @@ fn changed_result_state_cannot_reuse_an_existing_token() {
             .map(|index| StoredMatch {
                 key: format!("key-{index}"),
                 locator: index,
-                distance_bits: (index as f64).to_bits(),
+                bm25_bits: Default::default(),
+                fused_bits: None,
+                distance_bits: Some((index as f64).to_bits()),
             })
             .collect(),
     };
@@ -112,7 +114,9 @@ fn stored_query_distances_preserve_every_bit() {
             .map(|index| StoredMatch {
                 key: format!("key-{index}"),
                 locator: index,
-                distance_bits: distance.to_bits(),
+                bm25_bits: Default::default(),
+                fused_bits: None,
+                distance_bits: Some(distance.to_bits()),
             })
             .collect(),
     };
@@ -121,7 +125,7 @@ fn stored_query_distances_preserve_every_bit() {
     let SessionResults::Query { matches } = &second.state.results else {
         panic!("ranked results");
     };
-    assert!(matches.iter().all(|row| f64::from_bits(row.distance_bits) == distance));
+    assert!(matches.iter().all(|row| row.distance_bits == Some(distance.to_bits())));
     let token = ParsedToken::parse(&first.token(100).unwrap()).unwrap();
     assert_eq!(second.verify(&token, &first.state.binding, 1100).unwrap(), 100);
 }
@@ -134,7 +138,9 @@ fn token_and_session_decoders_reject_duplicates_and_tolerate_additive_rolling_up
             .map(|index| StoredMatch {
                 key: format!("key-{index}"),
                 locator: index,
-                distance_bits: (index as f64).to_bits(),
+                bm25_bits: Default::default(),
+                fused_bits: None,
+                distance_bits: Some((index as f64).to_bits()),
             })
             .collect(),
     };
@@ -192,7 +198,9 @@ fn streaming_state_digest_matches_canonical_dom_digest_across_list_and_10k_query
             .map(|index| StoredMatch {
                 key: format!("row-{index:05}-\"escaped\"-é"),
                 locator: (u64::from(index) << 32) | u64::from(index),
-                distance_bits: (f64::from(index) * 0.125).to_bits(),
+                bm25_bits: (0..10).map(|position| (position, 1.25_f32.to_bits())).collect(),
+                fused_bits: Some(0.02_f64.to_bits()),
+                distance_bits: Some((f64::from(index) * 0.125).to_bits()),
             })
             .collect(),
     };
@@ -205,4 +213,24 @@ fn streaming_state_digest_matches_canonical_dom_digest_across_list_and_10k_query
     assert!(decoded.state_digest.get().is_some());
     let next_token = ParsedToken::parse(&decoded.token(200).unwrap()).unwrap();
     assert_eq!(decoded.verify(&next_token, &query_session.state.binding, 1100).unwrap(), 200);
+}
+
+#[test]
+fn vector_only_session_keeps_its_pre_text_search_state_digest() {
+    // The legacy state signed these three JSON members per row, with no projection or relevance members.
+    let session = session();
+    let mut legacy = serde_json::to_value(&session.state).unwrap();
+    let matches: Vec<_> = (0..101_u32)
+        .map(|i| {
+            serde_json::json!({
+                "key":format!("row-{i}"), "row_id":i, "distance_bits":f64::from(i).to_bits()
+            })
+        })
+        .collect();
+    legacy["results"] = serde_json::json!({"operation":"Query", "matches":matches});
+    let mut bytes = SESSION_MAGIC.to_vec();
+    bytes.extend_from_slice(session.session_signing_key.as_ref());
+    bytes.extend_from_slice(&serde_json::to_vec(&legacy).unwrap());
+    let reopened = PaginationSession::<u64>::decode(&bytes, &session.id()).expect("legacy session readable");
+    assert_eq!(digest_session_state(&reopened.state).unwrap(), digest(&legacy).unwrap());
 }
