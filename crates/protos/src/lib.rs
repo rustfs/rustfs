@@ -3897,34 +3897,72 @@ impl Service<HttpRequest<Body>> for InternodeChannel {
 struct ConnectionGenerationConnector<C> {
     inner: C,
     connection_state: GrpcConnectionState,
+    peer: Arc<str>,
 }
 
 impl<C> ConnectionGenerationConnector<C> {
-    fn new(inner: C, connection_state: GrpcConnectionState) -> Self {
-        Self { inner, connection_state }
+    fn new(inner: C, connection_state: GrpcConnectionState, peer: &str) -> Self {
+        Self {
+            inner,
+            connection_state,
+            peer: Arc::from(peer),
+        }
     }
 }
+
+type ConnectorError = Box<dyn Error + Send + Sync>;
 
 impl<C, T> Service<Uri> for ConnectionGenerationConnector<C>
 where
     C: Service<Uri, Response = TokioIo<T>>,
     C::Future: Send + 'static,
-    C::Error: Send + 'static,
+    C::Error: Into<ConnectorError> + Send + 'static,
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     type Response = TokioIo<TrackedTransport<T>>;
-    type Error = C::Error;
+    type Error = ConnectorError;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(context)
+        self.inner.poll_ready(context).map_err(Into::into)
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
+        // Tonic calls this for the first dial and for every transparent reconnect. A reconnect
+        // means the transport of a channel still in use has ended.
+        if self.connection_state.snapshot().is_some() {
+            record_connection_lost(&self.peer);
+        }
+        let bound = match redial_after_connection_loss(&self.peer) {
+            LostConnectionRedial::FailNow => {
+                return Box::pin(std::future::ready(Err(lost_connection_redial_error(
+                    "the last redial to this peer failed after its connection ended",
+                ))));
+            }
+            LostConnectionRedial::Bounded(limit) => Some(limit),
+            LostConnectionRedial::Normal => None,
+        };
         let future = self.inner.call(uri);
         let connection_state = self.connection_state.clone();
+        let peer = self.peer.clone();
         Box::pin(async move {
-            let io = future.await?.into_inner();
+            let connected = match bound {
+                Some(limit) => match tokio::time::timeout(limit, future).await {
+                    Ok(connected) => connected.map_err(Into::into),
+                    Err(_) => Err(lost_connection_redial_error("redial to a peer whose connection ended timed out")),
+                },
+                None => future.await.map_err(Into::into),
+            };
+            let io = match connected {
+                Ok(io) => io.into_inner(),
+                Err(error) => {
+                    if bound.is_some() {
+                        record_lost_connection_redial_failure(&peer);
+                    }
+                    return Err(error);
+                }
+            };
+            clear_connection_lost(&peer);
             let generation = connection_state.record_connected().generation;
             Ok(TokioIo::new(TrackedTransport {
                 io,
@@ -3979,6 +4017,106 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for TrackedTransport<T> {
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.io).poll_shutdown(context)
     }
+}
+
+/// How long after an in-use connection to a peer ends redials to it use the shorter timeout.
+const LOST_CONNECTION_REDIAL_WINDOW: Duration = Duration::from_secs(10);
+const LOST_CONNECTION_STATE_CAPACITY: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct LostConnection {
+    lost_at: Instant,
+    failed_at: Option<Instant>,
+}
+
+// A peer that stops closes its connections, then may stop answering new ones: a Docker Swarm
+// virtual IP or a stale Kubernetes address drops the SYN. Every redial would otherwise wait the
+// full connect timeout while writes and lock acquisitions wait for that peer (rustfs#9586). The
+// state is keyed by dial address, so every channel class to one peer shares it. Only transport
+// evidence records a loss: a reconnect, a cached channel whose transport ended, or an eviction
+// after a transport failure. Timeouts of a connected peer and channels RustFS drops record nothing.
+static LOST_CONNECTIONS: LazyLock<StdMutex<HashMap<String, LostConnection>>> = LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LostConnectionRedial {
+    Normal,
+    Bounded(Duration),
+    FailNow,
+}
+
+fn lost_connection_connect_timeout() -> Duration {
+    Duration::from_millis(rustfs_utils::get_env_u64(
+        rustfs_config::ENV_INTERNODE_REDIAL_CONNECT_TIMEOUT_MS,
+        rustfs_config::DEFAULT_INTERNODE_REDIAL_CONNECT_TIMEOUT_MS,
+    ))
+    .min(internode_connect_timeout())
+}
+
+fn lost_connection_redial_error(message: &'static str) -> ConnectorError {
+    Box::new(std::io::Error::new(std::io::ErrorKind::TimedOut, message))
+}
+
+/// Record that the transport of a channel still in use ended. An earlier record that is still
+/// within its window keeps its time and its last failed redial.
+fn record_connection_lost(peer: &str) {
+    if lost_connection_connect_timeout().is_zero() {
+        return;
+    }
+    let mut lost = LOST_CONNECTIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if lost
+        .get(peer)
+        .is_some_and(|state| state.lost_at.elapsed() < LOST_CONNECTION_REDIAL_WINDOW)
+    {
+        return;
+    }
+    if lost.len() >= LOST_CONNECTION_STATE_CAPACITY
+        && !lost.contains_key(peer)
+        && let Some(victim) = lost.keys().next().cloned()
+    {
+        lost.remove(&victim);
+    }
+    lost.insert(
+        peer.to_owned(),
+        LostConnection {
+            lost_at: Instant::now(),
+            failed_at: None,
+        },
+    );
+}
+
+fn redial_after_connection_loss(peer: &str) -> LostConnectionRedial {
+    let limit = lost_connection_connect_timeout();
+    let mut lost = LOST_CONNECTIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(state) = lost.get(peer).copied() else {
+        return LostConnectionRedial::Normal;
+    };
+    if limit.is_zero() || state.lost_at.elapsed() >= LOST_CONNECTION_REDIAL_WINDOW {
+        lost.remove(peer);
+        return LostConnectionRedial::Normal;
+    }
+    // Redials queued behind a failed one share its result instead of each waiting again.
+    if state.failed_at.is_some_and(|failed_at| failed_at.elapsed() < limit) {
+        LostConnectionRedial::FailNow
+    } else {
+        LostConnectionRedial::Bounded(limit)
+    }
+}
+
+fn record_lost_connection_redial_failure(peer: &str) {
+    if let Some(state) = LOST_CONNECTIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_mut(peer)
+    {
+        state.failed_at = Some(Instant::now());
+    }
+}
+
+fn clear_connection_lost(peer: &str) {
+    LOST_CONNECTIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(peer);
 }
 
 /// Bounded reasons that make RustFS discard a cached channel and establish another one.
@@ -4163,6 +4301,9 @@ async fn cached_channel_for_tls_generation(dial_addr: &str, cache_key: &str) -> 
     if remove_tracked_connection_if_current(cache_key, state.channel_id()).await {
         mark_channel_rebuild(cache_key, ChannelRebuildReason::TransportFailure);
         generations.remove(cache_key);
+        // The cached channel was in use when its transport ended, so the peer closed it or
+        // stopped answering: bound the redials that follow.
+        record_connection_lost(dial_addr);
     }
     None
 }
@@ -4637,7 +4778,7 @@ async fn dial_channel(
     tcp_connector.set_connect_timeout(Some(connect_timeout));
     tcp_connector.set_keepalive(Some(tcp_keepalive));
     tcp_connector.set_nodelay(internode_rpc_tcp_nodelay());
-    let generation_connector = ConnectionGenerationConnector::new(tcp_connector, connection_state.clone());
+    let generation_connector = ConnectionGenerationConnector::new(tcp_connector, connection_state.clone(), dial_addr);
     let channel = match endpoint.connect_with_connector(generation_connector).await {
         Ok(channel) => {
             dial_metrics.connected = true;
@@ -4857,6 +4998,10 @@ pub async fn evict_failed_connection_with_reason(
     // counter and mark a healthy peer offline for data RPCs.
     if reason != ChannelRebuildReason::LockTimeout {
         runtime_sources::record_peer_unreachable(addr, internode_offline_failure_threshold());
+    }
+    // Only a transport failure of the evicted connection bounds the redials that follow.
+    if matches!(reason, ChannelRebuildReason::TransportFailure | ChannelRebuildReason::LockTransport) {
+        record_connection_lost(addr);
     }
 
     // A peer failure typically affects every channel to that peer, so also drop any isolated
@@ -6256,6 +6401,90 @@ mod tests {
             .expect("second peer task")
             .expect("second peer result");
         evict_cached_channel(&addr, ConnectionEvictionLogLevel::Debug).await;
+    }
+
+    /// Bind `addr` without accepting and fill its accept queue: Linux then drops every new SYN,
+    /// as a Docker Swarm virtual IP does once its task has stopped (rustfs#9586).
+    #[cfg(target_os = "linux")]
+    async fn unanswered_address(addr: std::net::SocketAddr) -> (tokio::net::TcpListener, tokio::net::TcpStream) {
+        let socket = tokio::net::TcpSocket::new_v4().expect("unanswered socket");
+        socket.set_reuseaddr(true).expect("reuse the peer port");
+        socket.bind(addr).expect("bind the peer port");
+        let listener = socket.listen(0).expect("listen without accepting");
+        let queued = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("one connection fills the accept queue");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), tokio::net::TcpStream::connect(addr))
+                .await
+                .is_err(),
+            "a full accept queue must leave new connection attempts unanswered (net.ipv4.tcp_abort_on_overflow=0)"
+        );
+        (listener, queued)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn redials_after_a_peer_closed_its_connections_fail_within_the_redial_timeout() {
+        use tonic::codegen::tokio_stream::wrappers::TcpListenerStream;
+
+        let _test_guard = TLS02_TEST_LOCK.lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind closing peer");
+        let socket_addr = listener.local_addr().expect("closing peer address");
+        let addr = format!("http://{socket_addr}");
+        let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_routes(tonic::service::Routes::default())
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = stopped.await;
+                })
+                .await
+        });
+        let channel = get_internode_channel_for_class(&addr, ChannelClass::Control)
+            .await
+            .expect("first cached channel");
+        let state = channel.connection_state().expect("cached channels are tracked");
+        let status = NodeServiceClient::new(channel.clone())
+            .ping(proto_gen::node_service::PingRequest::default())
+            .await
+            .expect_err("empty router response");
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+
+        shutdown.send(()).expect("stop peer");
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("peer stops")
+            .expect("peer task")
+            .expect("peer result");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !state.transport_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the client should observe that the stopped peer closed its transport");
+        let (_unanswered, _queued) = unanswered_address(socket_addr).await;
+
+        // RPCs that already hold the channel reconnect inside tonic, one connect attempt each.
+        let mut held = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let mut client = NodeServiceClient::new(channel.clone());
+            held.spawn(async move { client.ping(proto_gen::node_service::PingRequest::default()).await });
+        }
+        let held = tokio::time::timeout(Duration::from_millis(1500), held.join_all())
+            .await
+            .expect("queued RPCs on a held channel each waited for the full connect timeout");
+        assert!(held.iter().all(Result::is_err), "a peer that drops new connections cannot answer");
+
+        // A caller that asks the cache dials again under the same bound.
+        let redial =
+            tokio::time::timeout(Duration::from_millis(1500), get_internode_channel_for_class(&addr, ChannelClass::Control))
+                .await
+                .expect("the cache redial waited for the full connect timeout");
+        assert!(redial.is_err(), "a peer that drops new connections cannot be dialed");
+        evict_cached_channel(&addr, ConnectionEvictionLogLevel::Debug).await;
+        clear_connection_lost(&addr);
     }
 
     #[tokio::test]
