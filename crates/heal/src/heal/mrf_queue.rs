@@ -844,8 +844,8 @@ fn lifecycle_checkpoint_is_valid(payload: &MrfLifecyclePayload) -> bool {
         record.is_valid()
             && !(payload.format_version == MRF_LIFECYCLE_FORMAT_VERSION
                 && matches!(record.state, partial_write::ResponsibilityState::SourceAndCurrentGenerationUnknown { .. }))
-            && responsibility_ids.insert(record.responsibility_id)
-            && intent_ids.insert((record.intent_digest, record.source_bucket_incarnation_id))
+            && responsibility_ids.insert(&record.responsibility_id)
+            && intent_ids.insert((&record.intent_digest, &record.source_bucket_incarnation_id))
     })
 }
 
@@ -3986,6 +3986,19 @@ mod tests {
         let first = make_record(&a, 1);
         let second = make_record(&b, 2);
         let third = make_record(&a, 3);
+
+        let mut payload = MrfLifecyclePayload {
+            format_version: MRF_LIFECYCLE_FORMAT_VERSION,
+            checkpoint_owner: Uuid::from_u128(1),
+            checkpoint_sequence: 1,
+            records: vec![first.clone(), third.clone()],
+        };
+        assert!(lifecycle_checkpoint_is_valid(&payload));
+        payload.records[1].source_bucket_incarnation_id = first.source_bucket_incarnation_id;
+        assert!(!lifecycle_checkpoint_is_valid(&payload));
+        payload.records[1] = make_record(&b, 1);
+        assert!(!lifecycle_checkpoint_is_valid(&payload));
+
         let mut hint = intent("bucket", "hint", 0);
         hint.kind = MrfKind::MetadataCorruption;
         let intents = [a.clone(), hint, b, a];
