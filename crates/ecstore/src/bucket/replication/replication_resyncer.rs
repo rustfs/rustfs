@@ -9169,6 +9169,8 @@ mod tests {
         roi.target_statuses
             .insert(target.arn.clone(), ReplicationStatusType::Completed);
 
+        let heartbeat = target.client.head_bucket().bucket(&target.bucket);
+        heartbeat.send().await.expect("interleaved heartbeat");
         let previous = head_object_for_worker(&target, &target.bucket, &roi.name, None).await;
         assert!(latest_head_is_delete_marker(&previous));
         assert!(!resync_worker_replicate_object(&mut roi, &store, &target.arn).await);
@@ -9544,7 +9546,7 @@ mod tests {
         let endpoint = format!("http://{}", listener.local_addr().expect("test HTTP listener should have an address"));
         let handle = std::thread::spawn(move || {
             let mut seen = Vec::new();
-            for _ in 0..requests {
+            while seen.len() < requests {
                 let (mut stream, _) = listener.accept().expect("test HTTP client should connect");
                 let mut raw = Vec::new();
                 let mut chunk = [0_u8; 8192];
@@ -9580,6 +9582,15 @@ mod tests {
                     raw.extend_from_slice(&chunk[..bytes_read]);
                 }
                 let request_line = head.lines().next().unwrap_or_default().to_string();
+                // Bucket heartbeats can interleave with the scripted object requests.
+                if let Some(path) = request_line.strip_prefix("HEAD ")
+                    && matches!(path.split([' ', '?']).next(), Some("/target-bucket" | "/target-bucket/"))
+                {
+                    stream
+                        .write_all(empty_response("200 OK").as_bytes())
+                        .expect("respond to heartbeat");
+                    continue;
+                }
                 stream
                     .write_all(respond(&request_line).as_bytes())
                     .expect("test HTTP response should be written");

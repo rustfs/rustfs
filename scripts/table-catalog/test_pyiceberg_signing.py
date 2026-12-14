@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import sys
 import unittest
 from datetime import datetime, timezone
@@ -16,6 +17,8 @@ from unittest import mock
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
+from pyiceberg import __version__ as pyiceberg_version
+from pyiceberg.catalog import load_catalog
 from requests import Request, Response, Session
 from requests.adapters import HTTPAdapter
 
@@ -28,6 +31,7 @@ RUSTFS_PROFILES = {"rustfs", "rustfs-compat", "rustfs-vended-credentials"}
 class PyIcebergSigningTest(unittest.TestCase):
     def setUp(self) -> None:
         self.deps = SimpleNamespace(
+            load_catalog=load_catalog,
             botocore_auth=SigV4Auth,
             botocore_credentials=Credentials,
             botocore_awsrequest=AWSRequest,
@@ -42,14 +46,15 @@ class PyIcebergSigningTest(unittest.TestCase):
         ):
             return pyiceberg_smoke.parse_args()
 
-    def expected_signature(self, request: object, args: object, signer: object = SigV4Auth) -> str:
+    def expected_signature(self, request: object, args: object, *, explicit_payload_hash: bool = True) -> str:
         headers = {key: value for key, value in request.headers.items() if key.lower() not in {"authorization", "x-amz-content-sha256"}}
         body = request.body or b""
         if isinstance(body, str):
             body = body.encode("utf-8")
-        headers["x-amz-content-sha256"] = hashlib.sha256(body).hexdigest()
+        if explicit_payload_hash:
+            headers["x-amz-content-sha256"] = hashlib.sha256(body).hexdigest()
         expected = AWSRequest(method=request.method, url=request.url, data=body, headers=headers)
-        signer(Credentials(args.access_key, args.secret_key), args.rest_signing_name, args.region).add_auth(expected)
+        SigV4Auth(Credentials(args.access_key, args.secret_key), args.rest_signing_name, args.region).add_auth(expected)
         return expected.headers["Authorization"]
 
     def test_adapter_signs_the_encoded_wire_path_and_full_query(self) -> None:
@@ -58,7 +63,7 @@ class PyIcebergSigningTest(unittest.TestCase):
             session = Session()
             self.addCleanup(session.close)
             catalog = SimpleNamespace(uri=f"{args.endpoint}{args.rest_path}", _session=session)
-            pyiceberg_smoke.install_rustfs_rest_sigv4_adapter(catalog, args, self.deps)
+            pyiceberg_smoke.install_explicit_payload_hash_adapter(catalog, args, self.deps)
             for namespace in ["sales", "sales%1Ftax", "literal%251F", "with%20space", "with%2Bplus", "a%2Fb"]:
                 with self.subTest(profile=profile, namespace=namespace):
                     url = f"{catalog.uri}/v1/warehouse/namespaces/{namespace}?key=b&key=a&empty=&plus=%2B"
@@ -73,7 +78,7 @@ class PyIcebergSigningTest(unittest.TestCase):
         session = Session()
         self.addCleanup(session.close)
         catalog = SimpleNamespace(uri=f"{args.endpoint}{args.rest_path}", _session=session)
-        pyiceberg_smoke.install_rustfs_rest_sigv4_adapter(catalog, args, self.deps)
+        pyiceberg_smoke.install_explicit_payload_hash_adapter(catalog, args, self.deps)
         request = Request("POST", f"{catalog.uri}/v1/warehouse/namespaces/sales%1Ftax", data=b"{}").prepare()
         session.get_adapter(request.url).add_headers(request)
         for attribute, value in [("method", "DELETE"), ("url", request.url.replace("%1F", "%251F")), ("body", b'{"changed":true}')]:
@@ -121,14 +126,26 @@ class PyIcebergSigningTest(unittest.TestCase):
         self.assertNotEqual(request.headers["Authorization"], self.expected_signature(request, args))
 
     def test_initial_config_and_recreated_sessions_are_signed(self) -> None:
+        # PyIceberg started sending the empty body digest explicitly in 0.11.
+        version_match = re.match(r"^(\d+)\.(\d+)", pyiceberg_version)
+        if not version_match:
+            self.fail(f"unexpected pyiceberg version format: {pyiceberg_version!r}")
+        explicit = tuple(map(int, version_match.groups())) >= (0, 11)
         for profile in sorted(RUSTFS_PROFILES):
             args = self.args(profile)
             seen = []
 
             def send(adapter: HTTPAdapter, request: object, **kwargs: object) -> Response:
+                # PyIceberg relocates existing headers after signing.
+                unsigned = copy.copy(request)
+                unsigned.headers = request.headers.copy()
+                unsigned.headers.pop("connection", None)
                 adapter.add_headers(request, **kwargs)
-                self.assertEqual(request.headers["x-amz-content-sha256"], hashlib.sha256(b"").hexdigest())
-                self.assertEqual(request.headers["Authorization"], self.expected_signature(request, args))
+                if explicit:
+                    self.assertEqual(request.headers["x-amz-content-sha256"], hashlib.sha256(b"").hexdigest())
+                else:
+                    self.assertNotIn("x-amz-content-sha256", request.headers)
+                self.assertEqual(request.headers["Authorization"], self.expected_signature(unsigned, args, explicit_payload_hash=explicit))
                 seen.append(request.url)
                 response = Response()
                 response.status_code = 200
