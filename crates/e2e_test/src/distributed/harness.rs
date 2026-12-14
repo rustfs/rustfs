@@ -261,6 +261,9 @@ impl DistCluster {
 impl Drop for DistCluster {
     fn drop(&mut self) {
         self.cluster.stop();
+        if !self.cluster.all_stopped() {
+            return;
+        }
         for path in &self.owned_pool_dirs {
             if let Err(error) = std::fs::remove_dir_all(path) {
                 eprintln!("failed to clean up isolated distributed E2E pool directory {}: {error}", path.display());

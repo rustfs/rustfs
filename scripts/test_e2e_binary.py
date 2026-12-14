@@ -16,6 +16,54 @@ import unittest
 from unittest import mock
 
 
+class WindowsNodeSignalTests(unittest.TestCase):
+    def test_cluster_launcher_enables_ctrl_c_before_starting_tests(self):
+        from unittest.mock import Mock, patch
+
+        from e2e_windows_ctrl_c import run_cluster_tests
+
+        kernel = Mock()
+        with patch("e2e_windows_ctrl_c.subprocess.call", return_value=17) as call:
+            kernel.SetConsoleCtrlHandler.return_value = 0
+            with self.assertRaises(OSError):
+                run_cluster_tests(kernel, ["cargo", "nextest"])
+            call.assert_not_called()
+            kernel.SetConsoleCtrlHandler.return_value = 1
+            self.assertEqual(run_cluster_tests(kernel, ["cargo", "nextest"]), 17)
+            kernel.SetConsoleCtrlHandler.assert_called_with(None, False)
+            self.assertEqual(call.call_args.kwargs["env"]["RUSTFS_E2E_PYTHON"], sys.executable)
+
+    def test_only_signal_the_confirmed_private_console(self):
+        import io
+        from unittest.mock import Mock, patch
+
+        from e2e_windows_ctrl_c import signal_node
+
+        pid = os.getpid() + 1
+        for members, reply in [
+            ([pid], b"!"),
+            ([pid, os.getpid(), 0], b"!"),
+            ([pid, 0], b"!"),
+            ([pid, os.getpid()], b""),
+            ([pid, os.getpid()], b"!"),
+        ]:
+            with self.subTest(members=members, reply=reply):
+                kernel = Mock()
+
+                def process_list(buffer, capacity):
+                    buffer[:] = members[:capacity] + [0] * max(0, capacity - len(members))
+                    return len(members)
+
+                kernel.GetConsoleProcessList.side_effect = process_list
+                if members == [pid, os.getpid()] and reply == b"!":
+                    signal_node(kernel, pid, io.BytesIO(reply), io.BytesIO())
+                    kernel.GenerateConsoleCtrlEvent.assert_called_once_with(0, 0)
+                else:
+                    with self.assertRaises(RuntimeError), patch("e2e_windows_ctrl_c.time.monotonic", side_effect=[0, 6]):
+                        signal_node(kernel, pid, io.BytesIO(reply), io.BytesIO())
+                    kernel.GenerateConsoleCtrlEvent.assert_not_called()
+
+
 class BinaryProvenanceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

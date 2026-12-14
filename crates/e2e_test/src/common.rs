@@ -1734,6 +1734,14 @@ impl RustFSTestClusterEnvironment {
         }
         capture_command_logs(&mut command, log_path.as_deref())?;
 
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x10;
+            if std::env::var_os("RUSTFS_E2E_PYTHON").is_some() {
+                command.creation_flags(CREATE_NEW_CONSOLE);
+            }
+        }
         let process = command.current_dir(&node.data_dir).spawn()?;
         node.process = Some(process);
         Ok(())
@@ -1887,11 +1895,35 @@ impl RustFSTestClusterEnvironment {
                 if let Err(e) = process.kill() {
                     error!("Failed to kill cluster node {}: {}", i, e);
                 }
-                if let Err(e) = process.wait() {
+                #[cfg(not(windows))]
+                let waited = process.wait();
+                #[cfg(windows)]
+                let waited = {
+                    // Drop cannot await. Never remove a running node's data if
+                    // Windows failed to terminate it during cleanup.
+                    let deadline = std::time::Instant::now() + WINDOWS_REAP_TIMEOUT;
+                    loop {
+                        match windows_node_reaped(&mut process, deadline) {
+                            Ok(true) => break Ok(()),
+                            Ok(false) => std::thread::sleep(Duration::from_millis(50)),
+                            Err(err) => {
+                                node.process = Some(process);
+                                self.retain_data = true;
+                                break Err(err);
+                            }
+                        }
+                    }
+                };
+                if let Err(e) = waited {
                     error!("Failed to wait for cluster node {} to exit: {}", i, e);
                 }
             }
         }
+    }
+
+    /// External fixture directories must outlive any node whose exit is unconfirmed.
+    pub(crate) fn all_stopped(&self) -> bool {
+        self.nodes.iter().all(|node| node.process.is_none())
     }
 
     /// Stop a single cluster node and wait for its process to exit.
@@ -2049,11 +2081,93 @@ impl RustFSTestClusterEnvironment {
             }
         }
 
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let _ = node_idx;
-            Err("graceful cluster-node stop is only supported on Unix E2E hosts".into())
+            let slot = &mut self.nodes[node_idx].process;
+            let Some(process) = slot.as_mut() else {
+                return Ok(());
+            };
+            let python = std::env::var_os("RUSTFS_E2E_PYTHON").ok_or_else(|| {
+                io::Error::other("Windows graceful stop requires scripts/e2e_windows_ctrl_c.py --run before cargo nextest")
+            })?;
+            let result = tokio::time::timeout(Duration::from_secs(45), stop_windows_node(process, &python))
+                .await
+                .unwrap_or_else(|_| Err(io::Error::new(ErrorKind::TimedOut, "graceful stop exceeded 45 seconds")));
+            if let Err(cause) = &result {
+                // Forced termination is cleanup only. Keep the handle in the
+                // cluster until exit is confirmed, including on cancellation.
+                let kill = process.kill();
+                let deadline = std::time::Instant::now() + WINDOWS_REAP_TIMEOUT;
+                loop {
+                    match windows_node_reaped(process, deadline) {
+                        Ok(true) => break,
+                        Ok(false) => sleep(Duration::from_millis(50)).await,
+                        Err(err) => {
+                            return Err(format!("node {node_idx}: {cause}; cleanup failed: {err} (kill: {kill:?})").into());
+                        }
+                    }
+                }
+            }
+            *slot = None;
+            result?;
+            Ok(())
         }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err("graceful cluster-node stop requires Unix or Windows".into())
+        }
+    }
+}
+
+#[cfg(windows)]
+const WINDOWS_REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(windows)]
+fn windows_node_reaped(process: &mut Child, deadline: std::time::Instant) -> io::Result<bool> {
+    if process.try_wait()?.is_some() {
+        return Ok(true);
+    }
+    if std::time::Instant::now() >= deadline {
+        return Err(io::Error::new(ErrorKind::TimedOut, "cluster node is still running after forced stop"));
+    }
+    Ok(false)
+}
+
+#[cfg(windows)]
+async fn stop_windows_node(process: &mut Child, python: &std::ffi::OsStr) -> io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Never detach the test runner from its own console. Only the short-lived
+    // helper attaches to the node's private console.
+    const DETACHED_PROCESS: u32 = 0x08;
+    if let Some(status) = process.try_wait()? {
+        return Err(io::Error::other(format!("cluster node already exited: {status}")));
+    }
+    let mut helper = tokio::process::Command::new(python)
+        .args(["-I", "-S", "-c", include_str!("../../../scripts/e2e_windows_ctrl_c.py")])
+        .arg(process.id().to_string())
+        .creation_flags(DETACHED_PROCESS)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    if helper.stdout.as_mut().expect("piped stdout").read_u8().await? != b'?' || process.try_wait()?.is_some() {
+        return Err(io::Error::other("could not confirm the running cluster node"));
+    }
+    helper.stdin.as_mut().expect("piped stdin").write_u8(b'!').await?;
+    if !helper.wait().await?.success() {
+        return Err(io::Error::other("failed to signal the private cluster node console"));
+    }
+    loop {
+        if let Some(status) = process.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!("cluster node exited abnormally: {status}")))
+            };
+        }
+        sleep(Duration::from_millis(100)).await;
     }
 }
 
