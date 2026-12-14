@@ -31,8 +31,6 @@ use crate::admin::router::{NATIVE_ADMIN_READS, claims_native_console_route, clai
 use crate::server::is_admin_path;
 use http::uri::PathAndQuery;
 use http::{Method, Request, Uri};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use tower::Service;
@@ -240,15 +238,18 @@ where
     }
 }
 
-type Answer<R, E> = Pin<Box<dyn Future<Output = Result<http::Response<R>, E>> + Send>>;
+/// Keep the ordinary request inline. Only box the alternative handler at each layer.
+pub(super) type DispatchFuture<F, R, E> = futures::future::Either<F, futures::future::BoxFuture<'static, Result<R, E>>>;
+
+type Answer<F, R, E> = DispatchFuture<F, http::Response<R>, E>;
 
 /// An answer with `status` and no body, written without any service.
-fn bare<R: Default, E>(status: http::StatusCode) -> Answer<R, E> {
-    Box::pin(async move {
+fn bare<F, R: Default, E>(status: http::StatusCode) -> Answer<F, R, E> {
+    DispatchFuture::Right(Box::pin(async move {
         let mut response = http::Response::new(R::default());
         *response.status_mut() = status;
         Ok(response)
-    })
+    }))
 }
 
 impl<G, C, W> GatewayServices<G, C, W> {
@@ -262,7 +263,7 @@ impl<G, C, W> GatewayServices<G, C, W> {
         req
     }
 
-    fn call<B, R, E>(&mut self, request: Request<B>) -> Answer<R, E>
+    fn call<B, R, E>(&mut self, request: Request<B>) -> Answer<G::Future, R, E>
     where
         G: Service<Request<B>, Response = http::Response<R>, Error = E>,
         C: Service<Request<B>, Response = http::Response<R>, Error = E>,
@@ -275,7 +276,7 @@ impl<G, C, W> GatewayServices<G, C, W> {
         if let Some((claim, website)) = &mut self.native_website
             && claim(request.uri(), request.headers())
         {
-            return Box::pin(website.call(request));
+            return DispatchFuture::Right(Box::pin(website.call(request)));
         }
         let claimed = claims_route(request.method(), request.uri(), request.headers());
         if claimed && (request.headers().contains_key("x-auth-token") || request.headers().contains_key("x-storage-token")) {
@@ -283,35 +284,28 @@ impl<G, C, W> GatewayServices<G, C, W> {
         }
         if claims_native_console_route(request.method(), request.uri()) {
             if let Some(console) = &mut self.native_console {
-                return Box::pin(console.call(request));
+                return DispatchFuture::Right(Box::pin(console.call(request)));
             }
             if let Some(reserved_console) = &mut self.reserved_console {
-                return Box::pin(reserved_console.call(request));
+                return DispatchFuture::Left(reserved_console.call(request));
             }
         }
         if let Some(admin) = &mut self.native_admin
             && claims_native_admin_read(request.method(), request.uri())
         {
-            return Box::pin(admin.call(request));
+            return DispatchFuture::Left(admin.call(request));
         }
         if !claimed {
-            let mut request = request;
-            if let Some(path) = OriginalS3Path::from_uri(request.uri()) {
-                request.extensions_mut().insert(path);
-            }
-            if let Some(authority) = request.uri().authority().cloned() {
-                request.extensions_mut().insert(OriginalS3Authority(authority));
-            }
-            return Box::pin(self.s3.call(request));
+            return DispatchFuture::Left(self.s3.call(Self::attach_s3_request_extensions(request)));
         }
         match &mut self.control_plane {
-            Some(control_plane) => Box::pin(control_plane.call(request)),
+            Some(control_plane) => DispatchFuture::Left(control_plane.call(request)),
             // Only a selection assembled without its host gets here; it answers, never falls back.
             None => bare(http::StatusCode::NOT_IMPLEMENTED),
         }
     }
 
-    fn call_cloned<B, R, E>(&self, req: Request<B>) -> Answer<R, E>
+    fn call_cloned<B, R, E>(&self, req: Request<B>) -> Answer<G::Future, R, E>
     where
         G: Service<Request<B>, Response = http::Response<R>, Error = E> + Clone,
         C: Service<Request<B>, Response = http::Response<R>, Error = E> + Clone,
@@ -325,7 +319,7 @@ impl<G, C, W> GatewayServices<G, C, W> {
             && claim(req.uri(), req.headers())
         {
             let mut website = website.clone();
-            return Box::pin(website.call(req));
+            return DispatchFuture::Right(Box::pin(website.call(req)));
         }
         let is_claimed = claims_route(req.method(), req.uri(), req.headers());
         if is_claimed && (req.headers().contains_key("x-auth-token") || req.headers().contains_key("x-storage-token")) {
@@ -334,27 +328,27 @@ impl<G, C, W> GatewayServices<G, C, W> {
         if claims_native_console_route(req.method(), req.uri()) {
             if let Some(console) = &self.native_console {
                 let mut console = console.clone();
-                return Box::pin(console.call(req));
+                return DispatchFuture::Right(Box::pin(console.call(req)));
             }
             if let Some(reserved_console) = &self.reserved_console {
                 let mut reserved_console = reserved_console.clone();
-                return Box::pin(reserved_console.call(req));
+                return DispatchFuture::Left(reserved_console.call(req));
             }
         }
         if let Some(admin) = &self.native_admin
             && claims_native_admin_read(req.method(), req.uri())
         {
             let mut admin = admin.clone();
-            return Box::pin(admin.call(req));
+            return DispatchFuture::Left(admin.call(req));
         }
         if !is_claimed {
             let mut s3 = self.s3.clone();
-            return Box::pin(s3.call(Self::attach_s3_request_extensions(req)));
+            return DispatchFuture::Left(s3.call(Self::attach_s3_request_extensions(req)));
         }
         match &self.control_plane {
             Some(control_plane) => {
                 let mut control_plane = control_plane.clone();
-                Box::pin(control_plane.call(req))
+                DispatchFuture::Left(control_plane.call(req))
             }
             None => bare(http::StatusCode::NOT_IMPLEMENTED),
         }
@@ -373,7 +367,7 @@ where
 {
     type Response = http::Response<R>;
     type Error = E;
-    type Future = Answer<R, E>;
+    type Future = Answer<G::Future, R, E>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         if self.stateless_ready {
