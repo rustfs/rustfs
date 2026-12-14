@@ -696,12 +696,6 @@ async fn the_cors_document_is_stored_and_removed(server: RustFSServer) {
     let granted = outcome(put_cors(&writer, CORS_GRANTED_BUCKET, cors_document()).send().await);
     assert_eq!(refused(granted), Ok(()));
 
-    let unknown_method = outcome(put_cors(&root, CORS_BUCKET, single_rule("PATCH", "*")).send().await);
-    let two_wildcards = outcome(
-        put_cors(&root, CORS_BUCKET, single_rule("GET", "https://*.*.example"))
-            .send()
-            .await,
-    );
     let without_claim = WithoutIntegrityClaim::default();
     let no_integrity_claim = outcome(
         put_cors(&root, CORS_BUCKET, cors_document())
@@ -711,8 +705,21 @@ async fn the_cors_document_is_stored_and_removed(server: RustFSServer) {
             .await,
     );
     assert_eq!(without_claim.sent_claims(), Some(vec![]), "the request left without an integrity claim");
-    let observed = [unknown_method, two_wildcards, no_integrity_claim].map(refused);
-    assert_eq!(observed, [Ok(()), Ok(()), Ok(())], "unknown method, two wildcards, no integrity claim");
+    assert_eq!(refused(no_integrity_claim), Ok(()));
+    assert_eq!(stored_cors(CORS_BUCKET).await, PERSISTED_CORS);
+
+    let mut negative_age = cors_document();
+    negative_age.cors_rules[1].max_age_seconds = Some(-1);
+    for (case, document, code) in [
+        ("unknown method", single_rule("PATCH", "*"), "InvalidRequest"),
+        ("lowercase method", single_rule("get", "*"), "InvalidRequest"),
+        ("two wildcards", single_rule("GET", "https://*.*.example"), "InvalidRequest"),
+        ("negative age in second rule", negative_age, "InvalidArgument"),
+    ] {
+        let result = outcome(put_cors(&root, CORS_BUCKET, document).send().await);
+        assert_eq!(refused(result), Err((Some(code.to_owned()), Some(400))), "{case}");
+        assert_eq!(stored_cors(CORS_BUCKET).await, PERSISTED_CORS, "{case}");
+    }
 
     for bucket in [CORS_BUCKET, CORS_RUSTFS_ONLY_BUCKET] {
         assert_eq!(

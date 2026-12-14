@@ -206,18 +206,32 @@ fn deep_match_rune(mut str_: &[u8], mut pattern: &[u8], simple: bool) -> bool {
         return true;
     }
 
-    // Allocation-free fast paths when no further `*` remains in the pattern.
-    if !pattern.contains(&b'*') {
-        if !pattern.contains(&b'?') {
+    if !pattern.contains(&b'?') {
+        if !pattern.contains(&b'*') {
             return str_.ends_with(pattern);
         }
-        if !simple {
-            return str_.len() >= pattern.len()
-                && pattern
-                    .iter()
-                    .zip(&str_[str_.len() - pattern.len()..])
-                    .all(|(&p, &c)| p == b'?' || p == c);
+        // Reserve the suffix first. Taking each earlier literal at its first
+        // occurrence leaves the most room for the remaining literals.
+        // A byte-wise '?' in the prefix can leave a partial UTF-8 character.
+        if let (Ok(name), Ok(pattern)) = (str::from_utf8(str_), str::from_utf8(pattern)) {
+            let mut literals = pattern.split('*');
+            let Some(mut rest) = name.strip_suffix(literals.next_back().unwrap_or_default()) else {
+                return false;
+            };
+            for literal in literals.filter(|literal| !literal.is_empty()) {
+                let Some((_, next)) = rest.split_once(literal) else {
+                    return false;
+                };
+                rest = next;
+            }
+            return true;
         }
+    } else if !simple && !pattern.contains(&b'*') {
+        return str_.len() >= pattern.len()
+            && pattern
+                .iter()
+                .zip(&str_[str_.len() - pattern.len()..])
+                .all(|(&p, &c)| p == b'?' || p == c);
     }
 
     star_match_rune(str_, pattern, simple)
@@ -679,6 +693,16 @@ mod tests {
         let middle_stars = format!("a{}b{}c", "*".repeat(50_000), "*".repeat(50_000));
         assert!(match_pattern(&middle_stars, &format!("a{}b{}c", "x".repeat(200), "y".repeat(200))));
         assert!(!match_pattern(&middle_stars, &format!("a{}c", "x".repeat(200))));
+    }
+
+    #[test]
+    fn star_separated_literals_do_not_overlap_the_suffix() {
+        for matches in [match_pattern, match_simple] {
+            assert!(!matches("*aba*aba", "ababa"));
+            assert!(matches("*aba**aba", "zabaaba"));
+            assert!(matches("?*目录*文档", "桶/目录/文档"));
+            assert!(!matches("*目录*文档", "文档/目录"));
+        }
     }
 
     #[test]

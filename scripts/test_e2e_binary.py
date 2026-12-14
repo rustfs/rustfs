@@ -171,6 +171,31 @@ if os.environ.get("FAKE_BUILD_MUTATE"):
         result = self.run_code(env=dict(self.env, CARGO_BIN_EXE_rustfs="/some/old/server"))
         self.assertNotEqual(result.returncode, 0)
 
+    def test_external_target_isolates_builds_at_the_same_commit(self):
+        # Both checkouts have the same HEAD. The second source predates the first build.
+        with tempfile.TemporaryDirectory() as directory:
+            peer = Path(directory) / "peer"
+            target = Path(directory) / "shared"
+            subprocess.run(["git", "clone", "-q", str(self.root), str(peer)], check=True)
+            env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_NET_OFFLINE="true")
+            env.pop("CARGO_BUILD_BUILD_DIR", None)
+            for root, value in ((self.root, "first"), (peer, "other")):
+                (root / "Cargo.toml").write_text('[package]\nname = "rustfs"\nversion = "0.1.0"\n')
+                (root / "src").mkdir()
+                (root / "src/main.rs").write_text(
+                    'fn main() { println!("git commit   : {}", env!("RUSTFS_E2E_BUILD_HEAD")); '
+                    'println!("{}", include_str!("../source.rs")); }'
+                )
+                (root / "source.rs").write_text(value)
+                subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=root, env=env, check=True)
+            for root, expected in ((self.root, "first"), (peer, "other"), (self.root, "first")):
+                result = subprocess.run(
+                    [sys.executable, "scripts/e2e_binary.py", "build"], cwd=root, env=env, text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = subprocess.check_output([target / "debug/rustfs", "--version"], text=True)
+                self.assertEqual(output.splitlines()[-1], expected)
+
     def test_artifact_moves_between_clean_checkouts(self):
         self.build()
         with tempfile.TemporaryDirectory() as destination:
