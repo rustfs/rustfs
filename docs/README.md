@@ -61,6 +61,7 @@ operators should start with:
 
 | Runbook | Use it for |
 |---|---|
+| [Replication target permissions](operations/replication-target-permissions.md) | **Read before creating a bucket replication target account:** a RustFS target needs `s3:DeleteObjectVersion` beyond MinIO's documented minimal replication policy. |
 | [Site replication operations](operations/site-replication-operations.md) | Health fields, pending operations, outage recovery, re-pair admission, IAM/SSE boundaries, and upgrades. |
 | [Replication target check](operations/replication-check.md) | Validating an S3 destination and version fidelity before enabling replication. |
 | [Replication object size limits](operations/replication-object-size-limits.md) | Multipart routing, large-object limits, and retry characteristics. |
