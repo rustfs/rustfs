@@ -583,6 +583,74 @@ jobs:
           retention-days: 3
           if-no-files-found: warn
 
+  # DST runs on every full CI event. The daily report records mainline
+  # results only: a push, schedule, or manual run on main. Pull requests
+  # and the merge queue stay CI gates. A missing token or publish error
+  # does not change the production-dst verdict or the alert.
+  publish-production-dst-report:
+    name: Publish production DST daily report
+    needs: [production-dst]
+    if: >-
+      always() &&
+      github.repository == 'rustfs/rustfs' &&
+      needs.production-dst.result != 'skipped' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout daily report publisher
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          repository: rustfs/auto-testing
+          ref: main
+          path: auto-testing-publisher
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download production DST evidence
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: production-dst-evidence-${{ github.run_number }}-${{ github.run_attempt }}
+          path: dst-evidence
+
+      - name: Render production DST report
+        if: always()
+        continue-on-error: true
+        env:
+          REPORT_FILE: artifacts/production-dst-daily-report.md
+        run: python3 scripts/render_daily_test_report.py dst --evidence dst-evidence --output "$REPORT_FILE"
+
+      - name: Publish daily DST report
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
+          REPORT_FILE: artifacts/production-dst-daily-report.md
+          SUITE: production-ecstore
+          SUITE_OUTCOME: ${{ needs.production-dst.result }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "PF_TESTING_GH_TOKEN is not configured; daily report was not published" >&2
+            exit 1
+          fi
+          python3 auto-testing-publisher/scripts/publish_daily_report.py \
+            --category dst \
+            --suite "${SUITE}" \
+            --report-file "${REPORT_FILE:-}"
+
   connect-feature-boundaries:
     name: Connect Feature Boundaries
     if: needs.classify-changes.outputs.mode == 'full' && needs.classify-changes.outputs.connect != 'false' && contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name)

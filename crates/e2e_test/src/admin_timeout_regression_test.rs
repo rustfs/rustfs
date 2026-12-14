@@ -28,8 +28,8 @@ use uuid::Uuid;
 const BUCKET: &str = "issue-2525-admin-timeout";
 
 #[derive(Deserialize)]
-struct StorageInfoResponse {
-    info: StorageInfo,
+struct AdminInfoResponse<T> {
+    info: T,
 }
 
 async fn signed_admin_get(
@@ -58,13 +58,17 @@ async fn signed_admin_get(
 async fn fetch_info(cluster: &RustFSTestClusterEnvironment) -> Result<InfoMessage, Box<dyn Error + Send + Sync>> {
     let url = format!("{}/rustfs/admin/v3/info", cluster.nodes[0].url);
     let response = signed_admin_get(&url, &cluster.access_key, &cluster.secret_key).await?;
-    parse_json_response(response, "cluster info").await
+    let wrapper: AdminInfoResponse<InfoMessage> = parse_json_response(response, "cluster info").await?;
+    let servers = wrapper.info.servers.as_ref().ok_or("cluster info is missing servers")?;
+    assert_eq!(servers.len(), cluster.nodes.len(), "cluster info must account for every node");
+    assert!(wrapper.info.backend.is_some(), "cluster info is missing disk counts");
+    Ok(wrapper.info)
 }
 
 async fn fetch_storage_info(cluster: &RustFSTestClusterEnvironment) -> Result<StorageInfo, Box<dyn Error + Send + Sync>> {
     let url = format!("{}/rustfs/admin/v3/storageinfo", cluster.nodes[0].url);
     let response = signed_admin_get(&url, &cluster.access_key, &cluster.secret_key).await?;
-    let wrapper: StorageInfoResponse = parse_json_response(response, "storage info").await?;
+    let wrapper: AdminInfoResponse<StorageInfo> = parse_json_response(response, "storage info").await?;
     Ok(wrapper.info)
 }
 
