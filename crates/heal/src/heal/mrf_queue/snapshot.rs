@@ -240,8 +240,10 @@ async fn read_bounded_with_stats(
         Err(error) => return Err(SnapshotError::Disk(error)),
     };
     let maximum = limit.checked_add(1).ok_or(SnapshotError::TooLarge)?;
+    // Fit a manifest in one read and avoid starting large reads a few bytes at a time.
+    // The limit can be much larger than the file, so cap the initial allocation.
+    let mut bytes = Vec::with_capacity(maximum.min(4096).next_power_of_two());
     let maximum = u64::try_from(maximum).map_err(|_| SnapshotError::TooLarge)?;
-    let mut bytes = Vec::new();
     reader
         .take(maximum)
         .read_to_end(&mut bytes)
