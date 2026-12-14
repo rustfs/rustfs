@@ -169,10 +169,13 @@ impl ObjectDataCacheAdapter {
     /// Executes an engine-level object invalidation.
     pub(crate) async fn invalidate_object(
         &self,
-        identity: ObjectDataCacheIdentity,
+        bucket: &str,
+        object: &str,
         reason: ObjectDataCacheInvalidationReason,
     ) -> ObjectDataCacheInvalidationResult {
-        self.cache.invalidate_object(identity, reason).await
+        self.cache
+            .invalidate_object_with(|| ObjectDataCacheIdentity::new(bucket, object), reason)
+            .await
     }
 
     /// Executes an engine-level prefix invalidation (ODC-27).

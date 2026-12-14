@@ -419,9 +419,18 @@ impl ObjectDataCache {
         identity: ObjectDataCacheIdentity,
         reason: ObjectDataCacheInvalidationReason,
     ) -> ObjectDataCacheInvalidationResult {
+        self.invalidate_object_with(|| identity, reason).await
+    }
+
+    /// Builds the identity only when a backend needs it. Disabled caches still count the invalidation.
+    pub async fn invalidate_object_with(
+        &self,
+        identity: impl FnOnce() -> ObjectDataCacheIdentity,
+        reason: ObjectDataCacheInvalidationReason,
+    ) -> ObjectDataCacheInvalidationResult {
         let result = match &self.backend {
             ObjectDataCacheBackendKind::Noop(backend) => backend.invalidate_object().await,
-            ObjectDataCacheBackendKind::Moka(backend) => backend.invalidate_object(&identity).await,
+            ObjectDataCacheBackendKind::Moka(backend) => backend.invalidate_object(&identity()).await,
         };
         self.finish_invalidation(result, reason)
     }
@@ -881,14 +890,16 @@ mod tests {
         // is labeled outcome=noop and must not refresh the cache-state gauge.
         let cache = ObjectDataCache::disabled();
         let metrics = capture_metrics(|| async {
-            let _ = cache
-                .invalidate_object(
-                    ObjectDataCacheIdentity::new("bucket", "object"),
+            let result = cache
+                .invalidate_object_with(
+                    || panic!("a disabled cache must not build the object identity"),
                     ObjectDataCacheInvalidationReason::BeforeMutation,
                 )
                 .await;
+            assert_eq!(result, ObjectDataCacheInvalidationResult::NoOp);
         });
 
+        assert_eq!(cache.stats().invalidations, 1);
         assert!(
             has_counter_with_label(&metrics, "rustfs_object_data_cache_invalidations_total", ("outcome", "noop")),
             "a no-op invalidation must be labeled outcome=noop"

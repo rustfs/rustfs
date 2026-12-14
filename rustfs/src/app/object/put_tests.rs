@@ -855,7 +855,8 @@ async fn cancelled_put_request_completes_post_commit_publication() {
         .await
         .expect("PUT owner-tail bucket must be created");
 
-    let old_body = Bytes::from_static(b"old body that must be invalidated");
+    // As in the cold-fill GET tests, use a non-inline body so the old copy is cacheable.
+    let old_body = Bytes::from(vec![b'a'; 1_300_000]);
     let old_info = put_real_cold_fill_object(&store, &bucket, object, &old_body).await;
     let adapter = context.object_data_cache();
     let old_plan = real_cold_fill_plan(&adapter, &bucket, object, &old_info);
