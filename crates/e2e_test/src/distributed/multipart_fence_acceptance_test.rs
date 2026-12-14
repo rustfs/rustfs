@@ -42,7 +42,7 @@ async fn fixture(
     storage_class: &str,
     lock_diagnostics: bool,
 ) -> TestResult<(RustFSTestClusterEnvironment, Vec<RpcFaultProxy>, Vec<Client>, String)> {
-    fixture_from_binary(drives_per_node, storage_class, None, lock_diagnostics, "2").await
+    fixture_from_binary(drives_per_node, storage_class, None, lock_diagnostics, "2", None).await
 }
 
 async fn fixture_from_binary(
@@ -51,6 +51,7 @@ async fn fixture_from_binary(
     binary: Option<&std::path::Path>,
     lock_diagnostics: bool,
     metadata_timeout_secs: &str,
+    rpc_timeout_secs: Option<&str>,
 ) -> TestResult<(RustFSTestClusterEnvironment, Vec<RpcFaultProxy>, Vec<Client>, String)> {
     let mut cluster =
         RustFSTestClusterEnvironment::with_topology(ClusterTopology::single_pool_multidrive(4, drives_per_node)).await?;
@@ -94,6 +95,9 @@ async fn fixture_from_binary(
         ("RUST_LOG", "warn"),
     ] {
         cluster.set_env(name, value);
+    }
+    if let Some(timeout) = rpc_timeout_secs {
+        cluster.set_env(rustfs_config::ENV_INTERNODE_RPC_TIMEOUT_SECS, timeout);
     }
     if lock_diagnostics {
         cluster.set_env("RUST_LOG", LOCK_DIAGNOSTICS_FILTER);
@@ -1522,7 +1526,7 @@ async fn sixteen_shard_multipart_metadata_requires_twelve_votes() -> TestResult 
 #[tokio::test]
 async fn mixed_version_failed_complete_requires_current_coordinator_for_abort() -> TestResult {
     let previous = super::upgrade_test::source_binary()?;
-    let (mut cluster, mut proxies, clients, bucket) = fixture_from_binary(4, "EC:4", Some(&previous), false, "2").await?;
+    let (mut cluster, mut proxies, clients, bucket) = fixture_from_binary(4, "EC:4", Some(&previous), false, "2", None).await?;
     assert!(
         proxies.is_empty(),
         "the genuine previous fleet boots and seeds through its normal direct transport"
@@ -1725,7 +1729,9 @@ async fn native_certified_partial_abort_retry_reclaims_survivors_below_metadata_
         capability_sha256: Option<[u8; 32]>,
         abort: Option<AbortRef>,
     }
-    let (mut cluster, proxies, clients, bucket) = fixture(4, "EC:4", false).await?;
+    // With one peer down, sequential RPCs to the paused peer can each consume
+    // the default 30s. Keep those faults inside the unchanged 45s S3 deadline.
+    let (mut cluster, proxies, clients, bucket) = fixture_from_binary(4, "EC:4", None, false, "2", Some("3")).await?;
     let key = "partial-abort";
     let committed = payload_for("committed-before-abort", 4096);
     clients[0]
@@ -1878,6 +1884,10 @@ async fn native_certified_partial_abort_retry_reclaims_survivors_below_metadata_
     .await?
     .expect_err("sub-quorum participants cannot be replaced by the certificate");
     assert_unavailable(&offline, "storage_write_quorum", None);
+    assert!(
+        subquorum_pause.hits() >= 4,
+        "expected at least four withheld requests during sub-quorum Abort"
+    );
     subquorum_pause.discard_pending();
     drop(subquorum_pause);
     assert!(
@@ -2381,7 +2391,7 @@ async fn part_resend_owner_serializes_complete_and_abort_after_client_cancellati
 
     // The observer counts lock responses. Keep the prepared part alive through
     // the 3 s lock RPC budget and both terminal wait checks.
-    let (cluster, proxies, clients, bucket) = fixture_from_binary(1, "EC:2", None, false, "5").await?;
+    let (cluster, proxies, clients, bucket) = fixture_from_binary(1, "EC:2", None, false, "5", None).await?;
     for cancel_waiter in [false, true] {
         for complete in [false, true] {
             let key = format!("resend-{cancel_waiter}-{complete}");
