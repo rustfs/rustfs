@@ -164,7 +164,7 @@ fn list_object_versions_output(
                 version_id: listed_version_id(version_id),
                 is_latest,
                 last_modified,
-                ..Default::default()
+                owner: Some(dto_values::owner()),
             });
         } else {
             versions.push(gateway_dto::ObjectVersion {
@@ -177,6 +177,7 @@ fn list_object_versions_output(
                 checksum_algorithm,
                 checksum_type,
                 storage_class: listed_storage_class_owned(storage_class),
+                owner: Some(dto_values::owner()),
                 ..Default::default()
             });
         }
@@ -296,6 +297,53 @@ mod tests {
             .collect();
         assert_eq!(markers, [("obj-delete-marker", "null", false), ("obj-null-delete-marker", "null", true)]);
         assert_eq!(output.common_prefixes[0].prefix, "photos and more/");
+    }
+
+    #[test]
+    fn versions_and_delete_markers_name_the_owner() {
+        use rustfs_gateway::{Limits, MetaView, OperationCodec, ResponseBody, TargetKind, WireRequest};
+
+        let info = ListObjectVersionsInfo {
+            objects: vec![
+                entry("obj-a"),
+                ObjectInfo {
+                    delete_marker: true,
+                    is_latest: true,
+                    ..entry("obj-a")
+                },
+            ],
+            ..Default::default()
+        };
+
+        let output = output(info, params(None, None, 100));
+
+        for owner in [
+            output.versions[0].owner.as_ref().expect("a version names its owner"),
+            output.delete_markers[0]
+                .owner
+                .as_ref()
+                .expect("a delete marker names its owner"),
+        ] {
+            assert_eq!(owner.id, dto_values::owner().id);
+            assert_eq!(owner.display_name, dto_values::owner().display_name);
+        }
+
+        let request = http::Request::get("http://localhost/bucket?versions")
+            .header(http::header::HOST, "localhost")
+            .body(bytes::Bytes::new())
+            .expect("request");
+        let wire = WireRequest::accept(request, &Limits::default()).expect("wire request");
+        let view = MetaView::of(&wire, TargetKind::Bucket)
+            .expect("view")
+            .with_rustfs_response_layout();
+        let encoded = gateway_dto::ListObjectVersions::encode(output, &view, 200).expect("ListObjectVersions must encode");
+        let ResponseBody::Complete(bytes) = encoded.body else {
+            panic!("ListObjectVersions must return an XML document");
+        };
+        let xml = String::from_utf8(bytes).expect("ListObjectVersions XML must be UTF-8");
+        let owner_id = dto_values::owner().id.expect("owner id");
+        assert_eq!(xml.matches("<Owner>").count(), 2, "unexpected XML: {xml}");
+        assert!(xml.contains(&format!("<ID>{owner_id}</ID>")), "unexpected XML: {xml}");
     }
 
     #[test]

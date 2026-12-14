@@ -147,7 +147,8 @@ impl DefaultBucketUsecase {
                         None,
                         input.marker.clone(),
                     )?,
-                    fetch_owner: false,
+                    // V1 ListObjects has no fetch-owner parameter; every entry carries its owner.
+                    fetch_owner: true,
                     list_through: false,
                     allow_v1_scan_marker: true,
                 };
@@ -350,7 +351,8 @@ pub(crate) fn list_objects_v2_output(
 }
 
 /// The ListObjects answer for one page the store returned. `marker` is echoed as the request sent
-/// it; `cursor_is_a_key` says whether the store's cursor may be shown as `NextMarker`.
+/// it; `cursor_is_a_key` says whether the store's cursor may be shown as `NextMarker`. Every entry
+/// carries its owner, because V1 has no `fetch-owner` parameter.
 ///
 /// # Errors
 ///
@@ -374,7 +376,7 @@ fn list_objects_output(
         None
     };
     let is_truncated = info.is_truncated;
-    let (contents, common_prefixes) = page_entries(info.objects, info.prefixes, false)?;
+    let (contents, common_prefixes) = page_entries(info.objects, info.prefixes, true)?;
     Ok(gateway_dto::ListObjectsOutput {
         is_truncated,
         marker: marker.unwrap_or_default(),
@@ -663,6 +665,40 @@ mod tests {
         assert_eq!(output.name.as_str(), "bucket-b");
         let owner = output.contents[0].owner.as_ref().expect("fetch-owner lists the owner");
         assert_eq!(owner.id, dto_values::owner().id);
+    }
+
+    #[test]
+    fn v1_list_objects_names_the_owner_on_every_entry() {
+        use rustfs_gateway::{Limits, MetaView, OperationCodec, ResponseBody, TargetKind, WireRequest};
+
+        let info = page(vec![object("obj-a"), object("obj-b")], &["folder/"]);
+        let output = list_objects_output(info, "bucket", params(None, None), None, true, None).expect("a representable page");
+        assert_eq!(output.contents.len(), 2);
+        for entry in &output.contents {
+            let owner = entry.owner.as_ref().expect("V1 lists the owner on every entry");
+            assert_eq!(owner.id, dto_values::owner().id);
+            assert_eq!(owner.display_name, dto_values::owner().display_name);
+        }
+
+        let request = http::Request::get("http://localhost/bucket")
+            .header(http::header::HOST, "localhost")
+            .body(bytes::Bytes::new())
+            .expect("request");
+        let wire = WireRequest::accept(request, &Limits::default()).expect("wire request");
+        let view = MetaView::of(&wire, TargetKind::Bucket)
+            .expect("view")
+            .with_rustfs_response_layout();
+        let encoded = gateway_dto::ListObjects::encode(output, &view, 200).expect("ListObjects must encode");
+        let ResponseBody::Complete(bytes) = encoded.body else {
+            panic!("ListObjects must return an XML document");
+        };
+        let xml = String::from_utf8(bytes).expect("ListObjects XML must be UTF-8");
+        let owner_id = dto_values::owner().id.expect("owner id");
+        assert_eq!(xml.matches("<Owner>").count(), 2, "unexpected XML: {xml}");
+        assert!(xml.contains(&format!("<ID>{owner_id}</ID>")), "unexpected XML: {xml}");
+
+        let v2 = v2(page(vec![object("obj-a")], &[]));
+        assert!(v2.contents[0].owner.is_none(), "V2 lists the owner only with fetch-owner=true");
     }
 
     #[test]
