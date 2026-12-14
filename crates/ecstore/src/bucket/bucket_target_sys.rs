@@ -136,7 +136,12 @@ impl From<&BucketTarget> for RemoteS3EndpointSpec {
         RemoteS3EndpointSpec {
             endpoint,
             secure,
-            region: target.region.clone(),
+            // Default the SDK signing region without changing the stored target or its ARN.
+            region: if target.region.is_empty() {
+                rustfs_config::RUSTFS_REGION.to_owned()
+            } else {
+                target.region.clone()
+            },
             path_style: target_path_style(&target.path),
             credentials: target
                 .credentials
@@ -4266,6 +4271,19 @@ mod tests {
         assert!(replication_target_versioning_enabled(Some(&enabled)));
         assert!(!replication_target_versioning_enabled(Some(&suspended)));
         assert!(!replication_target_versioning_enabled(None));
+    }
+
+    #[test]
+    fn remote_endpoint_spec_defaults_only_an_empty_target_region() {
+        for (json, expected) in [
+            ("{}", "us-east-1"),
+            (r#"{"region":""}"#, "us-east-1"),
+            (r#"{"region":"eu-west-1"}"#, "eu-west-1"),
+            (r#"{"region":" "}"#, " "),
+        ] {
+            let target: BucketTarget = serde_json::from_str(json).expect("valid bucket target");
+            assert_eq!(RemoteS3EndpointSpec::from(&target).region, expected, "{json}");
+        }
     }
 
     #[test]

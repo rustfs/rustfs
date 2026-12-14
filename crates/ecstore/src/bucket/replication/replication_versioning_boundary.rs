@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::replication_error_boundary::Result;
-use crate::bucket::{versioning::VersioningApi as _, versioning_sys::BucketVersioningSys};
+use crate::bucket::{versioning, versioning_sys::BucketVersioningSys};
 #[cfg(test)]
 use rustfs_gateway_types::persistence::PersistedVersioningConfiguration as VersioningConfiguration;
 #[cfg(test)]
@@ -49,10 +49,10 @@ impl ReplicationVersioningStore {
             .expect("replication versioning test config lock should not be poisoned")
             .remove(bucket)
         {
-            return Ok((config.prefix_enabled(prefix), config.prefix_suspended(prefix)));
+            return Ok(versioning::prefix_state(&config, prefix));
         }
 
         let config = BucketVersioningSys::get(bucket).await?;
-        Ok((config.prefix_enabled(prefix), config.prefix_suspended(prefix)))
+        Ok(versioning::prefix_state(&config, prefix))
     }
 }
