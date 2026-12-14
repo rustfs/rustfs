@@ -25,9 +25,8 @@
 
 use crate::admin::console::is_console_path;
 use crate::server::is_admin_path;
+use futures::TryFutureExt;
 use http::{HeaderValue, Method, Request as HttpRequest, Response};
-use std::future::Future;
-use std::pin::Pin;
 use std::task::{Context, Poll};
 use tower::{Layer, Service};
 
@@ -62,7 +61,7 @@ where
 {
     type Response = Response<ResBody>;
     type Error = Box<dyn std::error::Error + Send + Sync>;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = futures::future::MapErr<S::Future, fn(S::Error) -> Self::Error>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx).map_err(Into::into)
@@ -75,25 +74,15 @@ where
             req.headers_mut().remove(http::header::TRANSFER_ENCODING);
         }
 
-        let inner_fut = self.inner.call(req);
-        Box::pin(async move { inner_fut.await.map_err(Into::into) })
+        self.inner.call(req).map_err(Into::into)
     }
 }
 
 fn should_force_zero_content_length_for_empty_body_route<B>(req: &HttpRequest<B>) -> bool {
-    if req.headers().contains_key(http::header::CONTENT_LENGTH) {
-        return false;
-    }
-
-    if is_empty_body_admin_path(req.method(), req.uri()) {
-        return true;
-    }
-
-    if req.headers().contains_key(http::header::TRANSFER_ENCODING) {
-        return false;
-    }
-
-    is_empty_body_console_path(req.method(), req.uri())
+    let (method, uri) = (req.method(), req.uri());
+    (is_empty_body_admin_path(method, uri)
+        || (is_empty_body_console_path(method, uri) && !req.headers().contains_key(http::header::TRANSFER_ENCODING)))
+        && !req.headers().contains_key(http::header::CONTENT_LENGTH)
 }
 
 fn is_empty_body_admin_path(method: &Method, uri: &http::Uri) -> bool {
@@ -231,6 +220,22 @@ mod tests {
                 "{path} should not force Content-Length: 0"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn empty_body_layer_preserves_pending_inner_errors() {
+        let inner = tower::service_fn(|_: Request<()>| async {
+            tokio::task::yield_now().await;
+            Err::<Response<()>, _>(std::io::Error::from(std::io::ErrorKind::Interrupted))
+        });
+        let mut service = EmptyBodyContentLengthCompatLayer.layer(inner);
+        let mut response = std::pin::pin!(service.call(Request::new(())));
+        assert!(futures::poll!(&mut response).is_pending());
+        let err = response.await.expect_err("inner error");
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().expect("I/O error").kind(),
+            std::io::ErrorKind::Interrupted
+        );
     }
 
     #[tokio::test]

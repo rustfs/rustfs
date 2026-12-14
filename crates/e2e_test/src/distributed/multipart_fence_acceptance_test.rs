@@ -2364,6 +2364,17 @@ async fn cancelled_metadata_wait_releases_fence_for_bucket_recreation() -> TestR
     assert_no_uploads(&clients, &bucket).await
 }
 
+// The first exclusive vote queues on one canonical peer. Run the resend there
+// so both terminal coordinators must cross its RPC proxy, even under contention.
+// Match rustfs_lock's fnv1a_64_coordinator_index for this four-node, one-pool fixture.
+fn resend_nodes(upload_path: &str) -> [usize; 4] {
+    let hash = format!("pool-0:{RUSTFS_META_MULTIPART_BUCKET}/{upload_path}")
+        .bytes()
+        .fold(0xcbf29ce484222325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3));
+    let first = hash as usize % 4;
+    std::array::from_fn(|offset| (first + offset) % 4)
+}
+
 #[tokio::test]
 async fn part_resend_owner_serializes_complete_and_abort_after_client_cancellation() -> TestResult {
     use md5::{Digest as _, Md5};
@@ -2407,11 +2418,13 @@ async fn part_resend_owner_serializes_complete_and_abort_after_client_cancellati
                 .flat_map(|node| &node.data_dirs)
                 .map(|root| std::path::Path::new(root).join(".rustfs.sys/multipart").join(&path))
                 .collect::<Vec<_>>();
-            let pauses = proxies[1..]
+            let peers = resend_nodes(&path);
+            let [part, terminal_node, ..] = peers;
+            let pauses = peers[1..]
                 .iter()
-                .map(|proxy| proxy.pause(&["PreparePartTransaction"], usize::MAX, Some(&scope)))
+                .map(|&node| proxies[node].pause(&["PreparePartTransaction"], usize::MAX, Some(&scope)))
                 .collect::<Result<Vec<_>, _>>()?;
-            let resend = clients[0]
+            let resend = clients[part]
                 .upload_part()
                 .bucket(&bucket)
                 .key(&key)
@@ -2430,8 +2443,8 @@ async fn part_resend_owner_serializes_complete_and_abort_after_client_cancellati
 
             // Observe a real upload-lock attempt on another coordinator, then
             // release this observer while the part transaction remains paused.
-            let admission = proxies[0].pause(&["Lock", "LockBatch"], usize::MAX, Some(&scope))?;
-            let client = clients[1].clone();
+            let admission = proxies[part].pause(&["Lock", "LockBatch"], usize::MAX, Some(&scope))?;
+            let client = clients[terminal_node].clone();
             let terminal_bucket = bucket.clone();
             let terminal_key = key.clone();
             let terminal_upload = upload_id.to_owned();
@@ -2569,11 +2582,13 @@ async fn simultaneous_resend_complete_and_abort(
             .flat_map(|node| &node.data_dirs)
             .map(|root| std::path::Path::new(root).join(".rustfs.sys/multipart").join(&path))
             .collect::<Vec<_>>();
-        let pauses = proxies[1..]
+        let peers = resend_nodes(&path);
+        let [part, complete_node, abort_node, _] = peers;
+        let pauses = peers[1..]
             .iter()
-            .map(|proxy| proxy.pause(&["PreparePartTransaction"], usize::MAX, Some(&scope)))
+            .map(|&node| proxies[node].pause(&["PreparePartTransaction"], usize::MAX, Some(&scope)))
             .collect::<Result<Vec<_>, _>>()?;
-        let resend = clients[0]
+        let resend = clients[part]
             .upload_part()
             .bucket(bucket)
             .key(&key)
@@ -2599,9 +2614,10 @@ async fn simultaneous_resend_complete_and_abort(
         // Ordered rows hold the loser's remote votes so partial lock grants
         // cannot prevent the winner from reaching its quorum.
         let held_locks = if let Some(complete_wins) = preferred_complete {
-            let loser = if complete_wins { 2 } else { 1 };
+            let loser = if complete_wins { abort_node } else { complete_node };
             let owner = proxies[loser].local_addr().to_string();
-            (0..4)
+            peers
+                .into_iter()
                 .filter(|node| *node != loser)
                 .map(|node| proxies[node].pause_upload_lock_owner(&scope, &owner))
                 .collect::<Result<Vec<_>, _>>()?
@@ -2609,7 +2625,7 @@ async fn simultaneous_resend_complete_and_abort(
             Vec::new()
         };
         let admission = if preferred_complete.is_none() {
-            let admission = proxies[0].pause_upload_locks(&scope)?;
+            let admission = proxies[part].pause_upload_locks(&scope)?;
             admission.release();
             Some(admission)
         } else {
@@ -2618,9 +2634,9 @@ async fn simultaneous_resend_complete_and_abort(
         let observer = admission
             .as_ref()
             .or_else(|| held_locks.first())
-            .expect("peer-zero lock observer");
+            .expect("part owner lock observer");
         let start = std::sync::Arc::new(tokio::sync::Barrier::new(3));
-        let complete_request = clients[1]
+        let complete_request = clients[complete_node]
             .complete_multipart_upload()
             .bucket(bucket)
             .key(&key)
@@ -2635,7 +2651,7 @@ async fn simultaneous_resend_complete_and_abort(
             complete_start.wait().await;
             complete_request.send().await
         });
-        let abort_request = clients[2]
+        let abort_request = clients[abort_node]
             .abort_multipart_upload()
             .bucket(bucket)
             .key(&key)
@@ -2647,7 +2663,7 @@ async fn simultaneous_resend_complete_and_abort(
         });
         start.wait().await;
         if let Some(complete_wins) = preferred_complete {
-            let winner = if complete_wins { 1 } else { 2 };
+            let winner = if complete_wins { complete_node } else { abort_node };
             let owner = proxies[winner].local_addr().to_string();
             wait_for_faults(&held_locks, &["Lock", "LockBatch"]).await?;
             wait_until(
