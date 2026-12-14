@@ -27,7 +27,6 @@ pub mod real_catalog_backend;
 #[cfg(any(test, feature = "test-support"))]
 pub mod catalog_write_faults;
 
-#[cfg(unix)]
 pub fn vector_catalog_paths() -> TableCatalogObjectPaths {
     TableCatalogObjectPaths::for_vector()
 }

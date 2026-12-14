@@ -4779,6 +4779,11 @@ impl LocalDisk {
                                     }
                                 }
                                 for (name, path) in removable {
+                                    #[cfg(all(windows, feature = "test-util"))]
+                                    os::prepared_publication_test_hooks::run(
+                                        os::prepared_publication_test_hooks::Stage::Remove,
+                                        &path,
+                                    );
                                     ignore_not_found(unlink_child_file(data_dir_fd.as_ref(), &name, &path))?;
                                 }
                                 let mut dir_removed = false;

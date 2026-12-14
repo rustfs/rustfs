@@ -364,27 +364,33 @@ pub(crate) fn has_dir_fsync_test_failures() -> bool {
 }
 
 /// Pause a real native filesystem operation inside its physical executor.
-#[cfg(all(any(test, feature = "test-util"), not(windows)))]
+#[cfg(any(all(test, not(windows)), feature = "test-util"))]
 pub(crate) mod prepared_publication_test_hooks {
     use super::*;
 
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-    pub(crate) enum Stage {
+    pub enum Stage {
+        #[cfg(not(windows))]
         PreparedRename,
+        #[cfg(not(windows))]
         Rename,
         Remove,
+        /// Pause an accepted native read/open before its original syscall.
+        #[cfg(not(windows))]
         NativeReadOpen,
+        #[cfg(not(windows))]
         MetadataReadAfterOpen,
+        #[cfg(not(windows))]
         MetadataReadAfterRead,
-        #[cfg(test)]
+        #[cfg(all(test, not(windows)))]
         Rollback,
-        #[cfg(test)]
+        #[cfg(all(test, not(windows)))]
         NativeCreateOpen,
-        #[cfg(test)]
+        #[cfg(all(test, not(windows)))]
         DirFsync,
-        #[cfg(test)]
+        #[cfg(all(test, not(windows)))]
         CreateDirectory,
-        #[cfg(test)]
+        #[cfg(all(test, not(windows)))]
         NativeRootIdentity,
         #[cfg(all(test, target_os = "linux"))]
         DirectWriteOpen,
@@ -404,7 +410,7 @@ pub(crate) mod prepared_publication_test_hooks {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn install(path: &Path, hook: impl FnOnce() + Send + 'static) -> Guard {
         install_at(Stage::PreparedRename, path, hook)
     }
@@ -423,6 +429,7 @@ pub(crate) mod prepared_publication_test_hooks {
         }
     }
 
+    #[cfg(not(windows))]
     pub(crate) fn has_any_hooks() -> bool {
         let before_publication = !BEFORE_PUBLICATION.lock().is_empty();
         #[cfg(test)]
@@ -453,23 +460,23 @@ pub(crate) mod prepared_publication_test_hooks {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     type RenameDestinationHook = Box<dyn FnOnce(&Path) + Send>;
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     static RENAME_DESTINATIONS: LazyLock<Mutex<HashMap<PathBuf, RenameDestinationHook>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) struct RenameDestinationGuard(PathBuf);
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     impl Drop for RenameDestinationGuard {
         fn drop(&mut self) {
             RENAME_DESTINATIONS.lock().remove(&self.0);
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn observe_rename_destination(source: &Path, hook: impl FnOnce(&Path) + Send + 'static) -> RenameDestinationGuard {
         assert!(
             RENAME_DESTINATIONS
@@ -480,18 +487,18 @@ pub(crate) mod prepared_publication_test_hooks {
         RenameDestinationGuard(source.to_path_buf())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     static HARDLINK_DESTINATIONS: LazyLock<Mutex<HashMap<PathBuf, RenameDestinationHook>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) struct HardlinkDestinationGuard(PathBuf);
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     impl Drop for HardlinkDestinationGuard {
         fn drop(&mut self) {
             HARDLINK_DESTINATIONS.lock().remove(&self.0);
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn observe_hardlink_destination(
         source: &Path,
         hook: impl FnOnce(&Path) + Send + 'static,
@@ -504,7 +511,7 @@ pub(crate) mod prepared_publication_test_hooks {
         );
         HardlinkDestinationGuard(source.to_path_buf())
     }
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(super) fn run_hardlink_destination(source: &Path, destination: &Path) {
         let hook = HARDLINK_DESTINATIONS.lock().remove(source);
         if let Some(hook) = hook {
@@ -512,12 +519,12 @@ pub(crate) mod prepared_publication_test_hooks {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) async fn drain_namespace_key(path: &Path) {
         drop(super::acquire_namespace_mutation_lease(path).await);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(super) fn run_rename_destination(source: &Path, destination: &Path) {
         let hook = RENAME_DESTINATIONS.lock().remove(source);
         if let Some(hook) = hook {
@@ -527,39 +534,22 @@ pub(crate) mod prepared_publication_test_hooks {
 }
 
 /// Controlled application-test pause at an existing physical executor boundary.
-#[cfg(all(feature = "test-util", not(windows)))]
+#[cfg(feature = "test-util")]
 pub struct LocalPublicationPause {
     _hook: prepared_publication_test_hooks::Guard,
     entered: oneshot::Receiver<()>,
     _release: std::sync::mpsc::Sender<()>,
 }
 
-#[cfg(all(feature = "test-util", not(windows)))]
-#[derive(Clone, Copy)]
-pub enum LocalPublicationStage {
-    PreparedRename,
-    Rename,
-    Remove,
-    /// Pause an accepted native read/open before its original syscall.
-    NativeReadOpen,
-    MetadataReadAfterOpen,
-    MetadataReadAfterRead,
-}
+#[cfg(feature = "test-util")]
+pub use prepared_publication_test_hooks::Stage as LocalPublicationStage;
 
-#[cfg(all(feature = "test-util", not(windows)))]
+#[cfg(feature = "test-util")]
 impl LocalPublicationPause {
     pub fn install(disk: &crate::disk::Disk, volume: &str, path: &str, stage: LocalPublicationStage) -> Result<Self> {
         let path = disk
             .get_object_path_for_io_if_local(volume, path)
             .ok_or(DiskError::DiskNotFound)??;
-        let stage = match stage {
-            LocalPublicationStage::PreparedRename => prepared_publication_test_hooks::Stage::PreparedRename,
-            LocalPublicationStage::Rename => prepared_publication_test_hooks::Stage::Rename,
-            LocalPublicationStage::Remove => prepared_publication_test_hooks::Stage::Remove,
-            LocalPublicationStage::NativeReadOpen => prepared_publication_test_hooks::Stage::NativeReadOpen,
-            LocalPublicationStage::MetadataReadAfterOpen => prepared_publication_test_hooks::Stage::MetadataReadAfterOpen,
-            LocalPublicationStage::MetadataReadAfterRead => prepared_publication_test_hooks::Stage::MetadataReadAfterRead,
-        };
         let (entered_tx, entered) = oneshot::channel();
         let (release, release_rx) = std::sync::mpsc::channel::<()>();
         let hook = prepared_publication_test_hooks::install_at(stage, &path, move || {
@@ -4600,7 +4590,7 @@ pub(crate) async fn remove_with_owner(path: impl AsRef<Path>, namespace_owner: O
     let path = path.as_ref().to_path_buf();
     let lease = acquire_namespace_mutation_lease_with_owner(&path, namespace_owner).await;
     run_blocking_namespace_operation(lease, move || {
-        #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+        #[cfg(any(all(test, not(windows)), feature = "test-util"))]
         prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Remove, &path);
         super::fs::remove_std(path)
     })
@@ -4620,7 +4610,7 @@ pub(crate) async fn remove_file_with_owner(
                 if is_cancelled() {
                     return Err(io::Error::other("blocking namespace operation cancelled"));
                 }
-                #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+                #[cfg(any(all(test, not(windows)), feature = "test-util"))]
                 prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Remove, &path);
                 super::dir_listing_cache::with_namespace_change([path.as_path()], || std::fs::remove_file(&path))
             })
@@ -4628,7 +4618,7 @@ pub(crate) async fn remove_file_with_owner(
     }
     let lease = acquire_namespace_mutation_lease_with_owner(&path, namespace_owner).await;
     run_blocking_namespace_operation(lease, move || {
-        #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+        #[cfg(any(all(test, not(windows)), feature = "test-util"))]
         prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Remove, &path);
         std::fs::remove_file(path)
     })
@@ -4666,7 +4656,7 @@ pub(crate) async fn remove_files_and_fsync_with_owner(
         let _namespace_owner = namespace_owner;
         for (path, lease) in leased_paths {
             let _lease = lease;
-            #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+            #[cfg(any(all(test, not(windows)), feature = "test-util"))]
             prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Remove, &path);
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
@@ -4679,7 +4669,7 @@ pub(crate) async fn remove_files_and_fsync_with_owner(
         }
         if let Some((path, lease)) = final_leased {
             let _lease = lease;
-            #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+            #[cfg(any(all(test, not(windows)), feature = "test-util"))]
             prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Remove, &path);
             std::fs::remove_file(&path)?;
         }
@@ -4705,7 +4695,7 @@ pub(crate) async fn remove_dir_with_owner(
                 if is_cancelled() {
                     return Err(io::Error::other("blocking namespace operation cancelled"));
                 }
-                #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+                #[cfg(any(all(test, not(windows)), feature = "test-util"))]
                 prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Remove, &path);
                 super::dir_listing_cache::with_namespace_change([path.as_path()], || std::fs::remove_dir(&path))
             })
@@ -4719,7 +4709,7 @@ pub(crate) async fn remove_dir_with_owner(
 pub(crate) async fn remove_dir_with_lease(path: impl AsRef<Path>, lease: Arc<NamespaceMutationLease>) -> io::Result<()> {
     let path = path.as_ref().to_path_buf();
     run_blocking_namespace_operation(lease, move || {
-        #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+        #[cfg(any(all(test, not(windows)), feature = "test-util"))]
         prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Remove, &path);
         std::fs::remove_dir(path)
     })

@@ -2232,7 +2232,7 @@ impl Disk {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, feature = "test-util"))]
     pub(crate) fn get_object_path_for_io_if_local(
         &self,
         volume: &str,
