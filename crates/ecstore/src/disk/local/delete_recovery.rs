@@ -9178,6 +9178,10 @@ mod tests {
         std::fs::write(data_dir.join(format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{marker_only}")), [])
             .expect("reservation marker");
 
+        // Keep the probe and its blocking worker on the same clock. This
+        // tests the entry budget independently of the drive's time limit.
+        crate::disk::os::use_current_runtime_for_fsync();
+        tokio::time::pause();
         let page = disk
             .discover_delete_transactions_bounded(
                 "recovery",
