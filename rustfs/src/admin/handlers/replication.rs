@@ -240,6 +240,8 @@ enum TargetUpdateOp {
     Sync,
     /// Per-target read-proxy opt-out (`disableProxy`).
     Proxy,
+    /// The interval `healthCheckDuration` records for the target.
+    HealthCheck,
     Bandwidth,
     Path,
 }
@@ -249,12 +251,13 @@ fn parse_remote_target_update_ops(queries: &HashMap<String, String>) -> S3Result
         ("creds", TargetUpdateOp::Credentials),
         ("sync", TargetUpdateOp::Sync),
         ("proxy", TargetUpdateOp::Proxy),
+        ("healthcheck", TargetUpdateOp::HealthCheck),
         ("bandwidth", TargetUpdateOp::Bandwidth),
         ("path", TargetUpdateOp::Path),
     ];
     // Present in the MinIO wire contract, but they drive target fields this
     // version rejects as unsupported — fail loudly instead of silently ignoring.
-    const UNSUPPORTED_OPS: &[&str] = &["healthcheck", "edge", "edgeSyncBeforeExpiry"];
+    const UNSUPPORTED_OPS: &[&str] = &["edge", "edgeSyncBeforeExpiry"];
 
     for key in UNSUPPORTED_OPS {
         if queries.get(*key).is_some_and(|value| value == "true") {
@@ -983,6 +986,10 @@ impl Operation for SetRemoteTargetHandler {
                     }
                     TargetUpdateOp::Sync => target.replication_sync = remote_target.replication_sync,
                     TargetUpdateOp::Proxy => target.disable_proxy = remote_target.disable_proxy,
+                    // Recorded and listed, as on create. Like MinIO, which
+                    // keeps this value on the target and probes every target
+                    // on one fixed interval, the heartbeat does not read it.
+                    TargetUpdateOp::HealthCheck => target.health_check_duration = remote_target.health_check_duration,
                     TargetUpdateOp::Bandwidth => target.bandwidth_limit = remote_target.bandwidth_limit,
                     TargetUpdateOp::Path => target.path = remote_target.path.clone(),
                 }
@@ -1919,6 +1926,7 @@ mod tests {
             ("creds", "true"),
             ("sync", "true"),
             ("proxy", "true"),
+            ("healthcheck", "true"),
             ("bandwidth", "true"),
             ("path", "true"),
         ]))
@@ -1929,6 +1937,7 @@ mod tests {
                 TargetUpdateOp::Credentials,
                 TargetUpdateOp::Sync,
                 TargetUpdateOp::Proxy,
+                TargetUpdateOp::HealthCheck,
                 TargetUpdateOp::Bandwidth,
                 TargetUpdateOp::Path
             ]
@@ -1940,9 +1949,32 @@ mod tests {
                 .is_empty()
         );
 
-        let err = parse_remote_target_update_ops(&query_map(&[("update", "true"), ("healthcheck", "true")]))
-            .expect_err("unsupported op must be rejected");
-        assert!(err.to_string().contains("not supported"), "unexpected error: {err}");
+        for unsupported in ["edge", "edgeSyncBeforeExpiry"] {
+            let err = parse_remote_target_update_ops(&query_map(&[("update", "true"), (unsupported, "true")]))
+                .expect_err("unsupported op must be rejected");
+            assert!(err.to_string().contains("not supported"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn healthcheck_update_takes_the_interval_mc_sends_and_reports_it_back() {
+        // `mc replicate update --healthcheck-seconds 30` sends
+        // `?update=true&healthcheck=true` and the interval as Go nanoseconds.
+        let ops = parse_remote_target_update_ops(&query_map(&[("update", "true"), ("healthcheck", "true")]))
+            .expect("the healthcheck op is part of the MinIO update contract");
+        assert_eq!(ops, vec![TargetUpdateOp::HealthCheck]);
+
+        let mut body: serde_json::Value =
+            serde_json::from_str(MADMIN_REPLICATE_UPDATE_BODY).expect("mc replicate update body should parse");
+        body["healthCheckDuration"] = serde_json::json!(30_000_000_000u64);
+        let update = serde_json::from_value::<RemoteTargetRequest>(body)
+            .expect("mc replicate update body should deserialize")
+            .into_update_bucket_target(&ops)
+            .expect("a healthcheck-only update must not require credentials");
+
+        assert_eq!(update.health_check_duration, std::time::Duration::from_secs(30));
+        let listed = super::remote_target_admin_json(&update).expect("admin response should serialize");
+        assert_eq!(listed["healthCheckDuration"], 30_000_000_000u64);
     }
 
     #[test]
