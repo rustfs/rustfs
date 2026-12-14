@@ -258,7 +258,12 @@ impl SetDisks {
         )
         .await?;
         self.invalidate_get_object_metadata_cache(bucket, object).await;
-        Ok(ObjectInfo::from_file_info(&fi, bucket, object, opts.versioned || opts.version_suspended))
+        Ok(ObjectInfo::from_owned_file_info(
+            fi,
+            bucket,
+            object,
+            opts.versioned || opts.version_suspended,
+        ))
     }
 
     pub async fn update_restore_metadata(
