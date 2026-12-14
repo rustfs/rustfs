@@ -1335,9 +1335,9 @@ struct HttpLeafTestService<S> {
 }
 
 #[cfg(test)]
-impl<S, B, R> Service<HttpRequest<B>> for HttpLeafTestService<S>
+impl<S, B, R> hyper::service::Service<HttpRequest<B>> for HttpLeafTestService<S>
 where
-    S: Service<HttpRequest<B>, Response = Response<R>>,
+    S: hyper::service::Service<HttpRequest<B>, Response = Response<R>>,
     S::Future: Send + 'static,
     S::Error: Send + 'static,
     R: http_body::Body + Send + 'static,
@@ -1346,11 +1346,7 @@ where
     type Error = S::Error;
     type Future = Pin<Box<dyn std::future::Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, request: HttpRequest<B>) -> Self::Future {
+    fn call(&self, request: HttpRequest<B>) -> Self::Future {
         let hold = request.uri().path() == "/__http_leaf_hold";
         let panic = request.uri().path() == "/__http_leaf_panic";
         let control = self.control.clone();
@@ -3257,15 +3253,22 @@ struct ConnectionContext {
     request_body_idle_timeout: Duration,
 }
 
+type PathResponseFuture<S, ReqBody, Body, R> =
+    futures::future::MapOk<hyper_util::service::TowerToHyperServiceFuture<S, HttpRequest<ReqBody>>, fn(Response<Body>) -> R>;
+
+// Select the stack before Tower clones the service and waits for readiness.
 #[derive(Clone)]
 struct PathDispatchService<A, B> {
-    external: A,
-    internode: B,
+    external: TowerToHyperService<A>,
+    internode: TowerToHyperService<B>,
 }
 
 impl<A, B> PathDispatchService<A, B> {
     fn new(external: A, internode: B) -> Self {
-        Self { external, internode }
+        Self {
+            external: TowerToHyperService::new(external),
+            internode: TowerToHyperService::new(internode),
+        }
     }
 
     fn is_internode_path(path: &str) -> bool {
@@ -3273,39 +3276,32 @@ impl<A, B> PathDispatchService<A, B> {
     }
 }
 
-impl<A, B, ExternalBody, InternodeBody> Service<HttpRequest<Incoming>> for PathDispatchService<A, B>
+impl<A, B, ReqBody, ExternalBody, InternodeBody> hyper::service::Service<HttpRequest<ReqBody>> for PathDispatchService<A, B>
 where
-    A: Service<HttpRequest<Incoming>, Response = Response<ExternalBody>> + Clone + Send + 'static,
-    A::Future: Send + 'static,
-    B: Service<HttpRequest<Incoming>, Response = Response<InternodeBody>, Error = A::Error> + Clone + Send + 'static,
-    B::Future: Send + 'static,
-    ExternalBody: 'static,
-    InternodeBody: 'static,
+    A: Service<HttpRequest<ReqBody>, Response = Response<ExternalBody>> + Clone,
+    B: Service<HttpRequest<ReqBody>, Response = Response<InternodeBody>, Error = A::Error> + Clone,
 {
     type Response = Response<http_body_util::Either<ExternalBody, InternodeBody>>;
     type Error = A::Error;
-    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+    type Future = futures::future::Either<
+        PathResponseFuture<A, ReqBody, ExternalBody, Self::Response>,
+        PathResponseFuture<B, ReqBody, InternodeBody, Self::Response>,
+    >;
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
-        match self.external.poll_ready(cx)? {
-            Poll::Ready(()) => self.internode.poll_ready(cx),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    fn call(&mut self, req: HttpRequest<Incoming>) -> Self::Future {
+    fn call(&self, req: HttpRequest<ReqBody>) -> Self::Future {
+        use futures::{TryFutureExt as _, future::Either};
         if Self::is_internode_path(req.uri().path()) {
-            let future = self.internode.call(req);
-            Box::pin(async move {
-                let (parts, body) = future.await?.into_parts();
-                Ok(Response::from_parts(parts, http_body_util::Either::Right(body)))
-            })
+            Either::Right(
+                self.internode
+                    .call(req)
+                    .map_ok(|response| response.map(http_body_util::Either::Right)),
+            )
         } else {
-            let future = self.external.call(req);
-            Box::pin(async move {
-                let (parts, body) = future.await?.into_parts();
-                Ok(Response::from_parts(parts, http_body_util::Either::Left(body)))
-            })
+            Either::Left(
+                self.external
+                    .call(req)
+                    .map_ok(|response| response.map(http_body_util::Either::Left)),
+            )
         }
     }
 }
@@ -3660,7 +3656,6 @@ fn process_connection(
                 inner: hybrid_service,
                 control: task_owner.test_control(),
             };
-            let hybrid_service = TowerToHyperService::new(hybrid_service);
 
             let conn_server = || {
                 if !is_console
@@ -11238,7 +11233,6 @@ mod tests {
         rustfs_common::set_global_local_node_name(&previous_node_name).await;
     }
 
-    #[derive(Clone)]
     struct MarkerService {
         name: &'static str,
         hits: Arc<Mutex<Vec<&'static str>>>,
@@ -11250,12 +11244,20 @@ mod tests {
         }
     }
 
+    impl Clone for MarkerService {
+        fn clone(&self) -> Self {
+            self.hits.lock().expect("hits").push("clone");
+            Self::new(self.name, Arc::clone(&self.hits))
+        }
+    }
+
     impl<ReqBody> Service<HttpRequest<ReqBody>> for MarkerService {
         type Response = Response<Full<Bytes>>;
         type Error = Infallible;
         type Future = Ready<std::result::Result<Response<Full<Bytes>>, Infallible>>;
 
         fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+            self.hits.lock().expect("hits").push("ready");
             Poll::Ready(Ok(()))
         }
 
@@ -11297,21 +11299,25 @@ mod tests {
         );
     }
 
-    #[test]
-    fn path_dispatch_service_identifies_rpc_prefix() {
+    #[tokio::test]
+    async fn path_dispatch_only_clones_and_polls_the_selected_stack() {
         let hits = Arc::new(Mutex::new(Vec::new()));
-        let service =
-            PathDispatchService::new(MarkerService::new("external", Arc::clone(&hits)), MarkerService::new("internode", hits));
-
-        assert!(PathDispatchService::<MarkerService, MarkerService>::is_internode_path(&format!(
-            "{}/put_file_stream",
-            crate::server::RPC_PREFIX
-        )));
-        assert!(!PathDispatchService::<MarkerService, MarkerService>::is_internode_path(
-            "/bucket/object.txt"
-        ));
-        assert!(!PathDispatchService::<MarkerService, MarkerService>::is_internode_path("/rustfs/rpcx"));
-        let _ = service;
+        let service = PathDispatchService::new(
+            MarkerService::new("external", Arc::clone(&hits)),
+            MarkerService::new("internode", Arc::clone(&hits)),
+        );
+        for (path, expected) in [
+            (crate::server::RPC_PREFIX, "internode"),
+            ("/rustfs/rpc/put_file_stream", "internode"),
+            ("/bucket/object.txt", "external"),
+            ("/rustfs/rpcx", "external"),
+        ] {
+            let request = HttpRequest::builder().uri(path).body(()).expect("request");
+            hyper::service::Service::call(&service, request).await.expect("response");
+            let mut hits = hits.lock().expect("hits");
+            assert_eq!(*hits, ["clone", "ready", expected], "{path}");
+            hits.clear();
+        }
     }
 
     #[tokio::test]
@@ -11341,10 +11347,7 @@ mod tests {
                     )
                 });
                 hyper::server::conn::http1::Builder::new()
-                    .serve_connection(
-                        TokioIo::new(stream),
-                        TowerToHyperService::new(PathDispatchService::new(external, internode)),
-                    )
+                    .serve_connection(TokioIo::new(stream), PathDispatchService::new(external, internode))
                     .await
                     .expect("route connection completion");
             }
