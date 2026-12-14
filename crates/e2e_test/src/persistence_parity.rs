@@ -130,19 +130,10 @@ struct Snapshot {
     multipart_files: BTreeMap<String, Vec<u8>>,
 }
 
-async fn capture(binary: &Path, peer: &Path, target: &FakeS3Target, clock: &str, clock_library: &str) -> Result<Snapshot, Error> {
+async fn capture(binary: &Path, peer: &Path, target: &FakeS3Target, clock_env: &[(&str, &str)]) -> Result<Snapshot, Error> {
     let mut env = RustFSTestEnvironment::new().await?;
     let queue = tempfile::tempdir()?;
-    let clock_loader = if cfg!(target_os = "macos") {
-        "DYLD_INSERT_LIBRARIES"
-    } else {
-        "LD_PRELOAD"
-    };
-    let options = [
-        (clock_loader, clock_library),
-        ("DYLD_FORCE_FLAT_NAMESPACE", "1"),
-        ("FAKETIME", clock),
-        ("FAKETIME_DONT_FAKE_MONOTONIC", "1"),
+    let mut options = vec![
         ("TZ", "UTC"),
         ("RUSTFS_NOTIFY_ENABLE", "true"),
         ("RUSTFS_NOTIFY_WEBHOOK_ENABLE_PRIMARY", "on"),
@@ -158,6 +149,7 @@ async fn capture(binary: &Path, peer: &Path, target: &FakeS3Target, clock: &str,
         ("RUSTFS_SCANNER_CYCLE", "1"),
         ("RUSTFS_SCANNER_START_DELAY_SECS", "0"),
     ];
+    options.extend_from_slice(clock_env);
     env.start_rustfs_server_from_binary_without_cleanup(binary, vec![], &options)
         .await?;
     let client = env.create_s3_client();
@@ -546,23 +538,82 @@ async fn persistence_byte_parity() -> Result<(), Error> {
     let reference_binary = PathBuf::from(
         std::env::var_os("RUSTFS_PERSISTENCE_REFERENCE_BINARY").ok_or("missing pinned RUSTFS_PERSISTENCE_REFERENCE_BINARY")?,
     );
+    #[cfg(windows)]
+    if !crate::common::requested_rustfs_build_features()
+        .is_some_and(|features| features.split(',').any(|feature| feature == "e2e-test-hooks"))
+    {
+        return Err("Windows persistence parity requires a server built with e2e-test-hooks".into());
+    }
     let candidate = rustfs_binary_path();
     if binary_version(&reference_binary).await? == binary_version(&candidate).await? {
         return Err("reference and candidate binaries report identical build identities".into());
     }
-    // The quota writer records the process wall clock inside its JSON document. Keep raw bytes
-    // comparable while the SDK's signature clock and both servers' monotonic timers advance normally.
-    let clock_library = std::env::var("RUSTFS_PERSISTENCE_CLOCK_LIBRARY")?;
-    if !Path::new(&clock_library).is_absolute() || !Path::new(&clock_library).is_file() {
-        return Err("RUSTFS_PERSISTENCE_CLOCK_LIBRARY must name an absolute libfaketime path".into());
-    }
-    let clock = time::OffsetDateTime::now_utc()
-        .format(time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]"))?;
     let target = FakeS3Target::start().await?;
     target.create_bucket("migration-source");
     target.create_bucket_with_object_lock("interop-dr");
-    let reference = capture(&reference_binary, &candidate, &target, &clock, &clock_library).await?;
-    let candidate = capture(&candidate, &reference_binary, &target, &clock, &clock_library).await?;
+    #[cfg(not(windows))]
+    let (reference, candidate) = {
+        let library = std::env::var("RUSTFS_PERSISTENCE_CLOCK_LIBRARY")?;
+        if !Path::new(&library).is_absolute() || !Path::new(&library).is_file() {
+            return Err("RUSTFS_PERSISTENCE_CLOCK_LIBRARY must name an absolute libfaketime path".into());
+        }
+        let clock = time::OffsetDateTime::now_utc()
+            .format(time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]"))?;
+        let loader = if cfg!(target_os = "macos") {
+            "DYLD_INSERT_LIBRARIES"
+        } else {
+            "LD_PRELOAD"
+        };
+        let clock_env = [
+            (loader, library.as_str()),
+            ("DYLD_FORCE_FLAT_NAMESPACE", "1"),
+            ("FAKETIME", clock.as_str()),
+            ("FAKETIME_DONT_FAKE_MONOTONIC", "1"),
+        ];
+        (
+            capture(&reference_binary, &candidate, &target, &clock_env).await?,
+            capture(&candidate, &reference_binary, &target, &clock_env).await?,
+        )
+    };
+    #[cfg(windows)]
+    let (reference, candidate) = {
+        // Windows has no libfaketime loader. Replay the writer clock inputs
+        // without modifying any bytes on either side of the comparison.
+        let reference = capture(&reference_binary, &candidate, &target, &[]).await?;
+        let quota = reference.configs.get("quota").ok_or("missing reference quota")?;
+        let document: serde_json::Value = serde_json::from_slice(quota)?;
+        let created_at = document["created_at"]
+            .as_str()
+            .ok_or("missing reference quota creation time")?;
+        time::OffsetDateTime::parse(created_at, &time::format_description::well_known::Rfc3339)?;
+        let lifecycle = reference.configs.get("lifecycle").ok_or("missing reference lifecycle")?;
+        let expiry = rustfs_gateway_types::persistence::parse_lifecycle(lifecycle)?
+            .expiry_updated_at
+            .ok_or("missing reference lifecycle expiry time")?;
+        time::OffsetDateTime::parse(&expiry, &time::format_description::well_known::Rfc3339)?;
+        let part_time = |number: usize| -> Result<String, Error> {
+            let raw = reference
+                .multipart_files
+                .get(&format!("part.{number}.meta"))
+                .ok_or("missing reference part")?;
+            let part = rustfs_filemeta::ObjectPartInfo::unmarshal(raw)?;
+            if part.number != number {
+                return Err("unexpected reference part number".into());
+            }
+            let instant = part.mod_time.ok_or("missing reference part modification time")?;
+            Ok(instant.format(&time::format_description::well_known::Rfc3339)?)
+        };
+        let first = part_time(1)?;
+        let second = part_time(2)?;
+        let clock_env = [
+            ("RUSTFS_E2E_QUOTA_CREATED_AT", created_at),
+            ("RUSTFS_E2E_LIFECYCLE_EXPIRY_TIME", expiry.as_str()),
+            ("RUSTFS_E2E_PART_1_MOD_TIME", first.as_str()),
+            ("RUSTFS_E2E_PART_2_MOD_TIME", second.as_str()),
+        ];
+        let snapshot = capture(&candidate, &reference_binary, &target, &clock_env).await?;
+        (reference, snapshot)
+    };
     if let Some(directory) = std::env::var_os("RUSTFS_PERSISTENCE_XML_DIR") {
         save_xml_samples(Path::new(&directory), "reference", &reference)?;
         save_xml_samples(Path::new(&directory), "candidate", &candidate)?;
