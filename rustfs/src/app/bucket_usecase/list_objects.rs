@@ -413,7 +413,7 @@ fn page_entries(
         // Compressed legacy objects may retain an unknown (-1) logical-size sentinel; never
         // expose that internal value.
         let size = object.get_actual_size_or_physical();
-        let (checksum_algorithm, checksum_type) = listed_checksums(&object)?;
+        let (checksum_algorithm, checksum_type) = listed_checksums(&object);
         let ObjectInfo {
             name,
             mod_time,
@@ -442,26 +442,23 @@ fn page_entries(
 }
 
 /// Describe only checksums readable from this version's listing metadata. No object reads.
-pub(super) fn listed_checksums(
-    object: &ObjectInfo,
-) -> S3Result<(Vec<gateway_dto::ChecksumAlgorithm>, Option<gateway_dto::ChecksumType>)> {
+pub(super) fn listed_checksums(object: &ObjectInfo) -> (Vec<gateway_dto::ChecksumAlgorithm>, Option<gateway_dto::ChecksumType>) {
     use gateway_dto::{ChecksumAlgorithm, ChecksumType};
     if object.delete_marker || object.checksum.is_none() {
-        return Ok((Vec::new(), None));
+        return (Vec::new(), None);
     }
-    let (mut checksums, multipart) = object.decrypt_checksums(0, &http::HeaderMap::new()).map_err(ApiError::from)?;
-    let stored_type = checksums.remove(rustfs_utils::http::AMZ_CHECKSUM_TYPE);
-    if checksums.is_empty() {
-        return Ok((Vec::new(), None));
+    let (names, composite) = object.listed_checksum_algorithms();
+    let mut algorithms: Vec<_> = names.map(ChecksumAlgorithm::custom).collect();
+    if algorithms.is_empty() {
+        return (algorithms, None);
     }
-    let mut algorithms: Vec<_> = checksums.into_keys().map(ChecksumAlgorithm::custom).collect();
     algorithms.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-    let kind = stored_type.map(ChecksumType::custom).unwrap_or(if multipart {
+    let kind = if composite {
         ChecksumType::COMPOSITE
     } else {
         ChecksumType::FULL_OBJECT
-    });
-    Ok((algorithms, Some(kind)))
+    };
+    (algorithms, Some(kind))
 }
 
 /// The entity tag a listing shows: none for an object whose tag is an encryption fingerprint.
