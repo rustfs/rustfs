@@ -1833,6 +1833,7 @@ impl DefaultObjectUsecase {
         let quota_check = if skip_quota_enforcement {
             None
         } else {
+            self.prepare_quota_for_write(&bucket).boxed().await?;
             self.check_bucket_quota(
                 &bucket,
                 quota_operation,

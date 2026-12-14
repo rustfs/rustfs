@@ -385,6 +385,15 @@ impl DefaultObjectUsecase {
             .unwrap_or_else(|| RustFSBufferConfig::default().base_config.default_unknown)
     }
 
+    async fn prepare_quota_for_write(&self, bucket: &str) -> rustfs_s3_types::S3Result<()> {
+        if let Some(metadata_sys) = self.bucket_metadata_sys()
+            && let Err(err) = QuotaChecker::new(metadata_sys).prepare_quota_for_write(bucket).await
+        {
+            map_quota_check_outcome(bucket, Err(err))?;
+        }
+        Ok(())
+    }
+
     async fn check_bucket_quota(
         &self,
         bucket: &str,

@@ -60,6 +60,34 @@ impl QuotaChecker {
             .await
     }
 
+    /// Resolve a legacy quota before acquiring any object or bucket metadata read lock.
+    /// Existing durable quotas bypass the activation check.
+    pub async fn prepare_quota_for_write(&self, bucket: &str) -> Result<(), QuotaError> {
+        let (meta, _) = self
+            .metadata_sys
+            .read()
+            .await
+            .get_config(bucket)
+            .await
+            .map_err(QuotaError::StorageError)?;
+        if meta.quota_config_json.is_empty() {
+            return Ok(());
+        }
+        let quota = BucketQuota::unmarshal(&meta.quota_config_json).map_err(|error| QuotaError::InvalidConfig {
+            reason: format!("Failed to parse quota config: {error}"),
+        })?;
+        if !quota.needs_reservation_protocol_migration() {
+            return Ok(());
+        }
+        if crate::services::notification_sys::acquire_or_probe_sharded_quota_fleet_proof()
+            .await
+            .is_some()
+        {
+            self.migrate_reservation_protocol(bucket).await?;
+        }
+        Ok(())
+    }
+
     /// Check quota with option to force usage calculation even when no quota is configured
     pub async fn check_quota_with_usage_reporting(
         &self,
@@ -332,37 +360,49 @@ impl QuotaChecker {
         if meta.quota_config_json.is_empty() {
             return Ok(QuotaProtocolMigration::NoQuota);
         }
-        let quota: BucketQuota = serde_json::from_slice(&meta.quota_config_json).map_err(|e| QuotaError::InvalidConfig {
-            reason: format!("Failed to parse quota config: {}", e),
+        let quota = BucketQuota::unmarshal(&meta.quota_config_json).map_err(|error| QuotaError::InvalidConfig {
+            reason: format!("Failed to parse quota config: {error}"),
         })?;
-        if let Some(reservation_protocol) = quota.reservation_protocol {
-            return Ok(if quota.uses_durable_reservations() {
-                QuotaProtocolMigration::AlreadyDurable { reservation_protocol }
-            } else {
-                QuotaProtocolMigration::Skipped {
-                    reason: QuotaMigrationSkipReason::UnsupportedReservationProtocol,
-                }
-            });
+        if !quota.needs_reservation_protocol_migration() {
+            return Ok(reservation_protocol_migration_noop(&quota));
         }
-        let Some(migrated) = quota.migrated_to_sharded_reservations() else {
-            return Ok(QuotaProtocolMigration::NoQuota);
-        };
-        if !meta.bucket_incarnation_sidecar || meta.bucket_incarnation_id.is_nil() {
-            return Err(QuotaError::StorageError(StorageError::other(
-                "bucket incarnation metadata is not authoritative",
-            )));
-        }
-        // Same gate as the admin save: a durable protocol must not reach a
-        // fleet that still has nodes that would fail closed on it.
-        let proof = crate::services::notification_sys::acquire_cross_pool_fence_fleet_proof().ok_or_else(|| {
+        let capability_unavailable = || {
             QuotaError::StorageError(StorageError::NamespaceLockQuorumUnavailable {
-                mode: "quota_capability",
+                mode: "quota_sharded_capability",
                 bucket: bucket.to_string(),
                 object: QUOTA_CONFIG_FILE.to_string(),
                 required: 1,
                 achieved: 0,
             })
-        })?;
+        };
+        crate::services::notification_sys::acquire_or_probe_sharded_quota_fleet_proof()
+            .await
+            .ok_or_else(capability_unavailable)?;
+        let proof = crate::services::notification_sys::acquire_or_probe_cross_pool_fence_fleet_proof()
+            .await
+            .ok_or_else(capability_unavailable)?;
+        let expected_incarnation = meta.bucket_incarnation_id;
+        let expected_revision = meta.quota_config_updated_at;
+        let old_quota = &meta.quota_config_json;
+        // Take the identity through the same lifecycle and metadata guards as
+        // config saves. For a legacy bucket, the initialization preserves its
+        // quota payload and revision.
+        let meta = crate::bucket::metadata_sys::prepare_quota_migration_metadata(Arc::clone(&self.metadata_sys), bucket)
+            .await
+            .map_err(QuotaError::StorageError)?;
+        if !expected_incarnation.is_nil() && expected_incarnation != meta.bucket_incarnation_id {
+            return Ok(QuotaProtocolMigration::Skipped {
+                reason: QuotaMigrationSkipReason::BucketIncarnationChanged,
+            });
+        }
+        if meta.quota_config_updated_at != expected_revision || &meta.quota_config_json != old_quota {
+            return Ok(QuotaProtocolMigration::Skipped {
+                reason: QuotaMigrationSkipReason::QuotaRevisionChanged,
+            });
+        }
+        let Some(migrated) = quota.migrated_to_sharded_reservations() else {
+            return Ok(QuotaProtocolMigration::NoQuota);
+        };
         let json_data = serde_json::to_vec(&migrated).map_err(|e| QuotaError::InvalidConfig {
             reason: format!("Failed to serialize quota config: {}", e),
         })?;
@@ -480,6 +520,18 @@ impl QuotaChecker {
         Err(QuotaError::UsageUnavailable {
             bucket: bucket.to_string(),
         })
+    }
+}
+
+fn reservation_protocol_migration_noop(quota: &BucketQuota) -> QuotaProtocolMigration {
+    match quota.reservation_protocol {
+        Some(reservation_protocol) if quota.uses_durable_reservations() => {
+            QuotaProtocolMigration::AlreadyDurable { reservation_protocol }
+        }
+        Some(_) => QuotaProtocolMigration::Skipped {
+            reason: QuotaMigrationSkipReason::UnsupportedReservationProtocol,
+        },
+        None => QuotaProtocolMigration::NoQuota,
     }
 }
 
@@ -731,6 +783,7 @@ mod tests {
         use crate::storage_api_contracts::object::ObjectIO as _;
 
         let (_dirs, store, sys) = isolated_durable_quota_store().await;
+        crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
         let checker = QuotaChecker::new(Arc::clone(&sys));
         let bucket = format!("quota-durable-{}", Uuid::new_v4().simple());
         create_bucket_with_quota_json(
@@ -770,6 +823,9 @@ mod tests {
             .await
             .expect_err("the ledger must reject a write above the quota limit");
         assert!(matches!(err, StorageError::QuotaExceeded { .. }), "{err:?}");
+
+        let accounted = checker.get_durable_accounted_usage(&bucket).await;
+        assert_eq!(accounted, Some(0), "a denied first write must leave the counted baseline initialized");
 
         let mut fits = PutObjReader::from_vec(vec![0x5a; 512]);
         store

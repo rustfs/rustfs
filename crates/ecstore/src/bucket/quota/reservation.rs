@@ -640,7 +640,7 @@ fn reserve_sharded(context: QuotaContext, old_size: u64, new_size: u64) -> BoxFu
                 Ok(allocator) if allocator.matches(bucket_incarnation, quota_revision, quota_limit) => allocator,
                 Ok(allocator) if !allocator.grants.is_empty() => return Err(StorageError::PartMissingOrCorrupt),
                 Ok(_) | Err(StorageError::ConfigNotFound) if exclusive => {
-                    bootstrap_sharded_allocator(&data, growth, quota_limit, &allocator_guard).await?
+                    bootstrap_sharded_allocator(&data, quota_limit, &allocator_guard).await?
                 }
                 Ok(_) | Err(StorageError::ConfigNotFound) => {
                     exclusive = true;
@@ -2138,7 +2138,7 @@ fn exact_shard_usages<'a>(store: &'a Arc<ECStore>, bucket: &'a str) -> BoxFuture
         let mut usages = vec![0_u64; usize::from(SHARDED_LEDGER_COUNT)];
         loop {
             let page = Arc::clone(store)
-                .list_object_versions(bucket, "", marker, version_marker, None, 1_000)
+                .list_object_versions(bucket, "", marker.clone(), version_marker.clone(), None, 1_000)
                 .await?;
             for object in page.objects {
                 let shard = usize::from(shard_index(object.name.as_str()));
@@ -2149,11 +2149,11 @@ fn exact_shard_usages<'a>(store: &'a Arc<ECStore>, bucket: &'a str) -> BoxFuture
             if !page.is_truncated {
                 return Ok(usages);
             }
-            marker = page.next_marker;
-            version_marker = page.next_version_idmarker;
-            if marker.is_none() && version_marker.is_none() {
+            let next = (page.next_marker, page.next_version_idmarker);
+            if next.0.is_none() || (next.0.as_ref(), next.1.as_ref()) == (marker.as_ref(), version_marker.as_ref()) {
                 return Err(StorageError::PartMissingOrCorrupt);
             }
+            (marker, version_marker) = next;
         }
     })
 }
@@ -2196,7 +2196,6 @@ fn shard_may_be_created(allocator: &QuotaAllocatorLedger, shard_index: u16) -> b
 
 fn bootstrap_sharded_allocator<'a>(
     data: &'a ShardedReservationData,
-    growth: u64,
     quota_limit: u64,
     allocator_guard: &'a Arc<NamespaceLockGuard>,
 ) -> BoxFuture<'a, Result<QuotaAllocatorLedger>> {
@@ -2215,7 +2214,7 @@ fn bootstrap_sharded_allocator<'a>(
         let usage = shard_usages
             .iter()
             .try_fold(0_u64, |total, usage| total.checked_add(*usage).ok_or(StorageError::PartMissingOrCorrupt))?;
-        if usage > quota_limit || growth > quota_limit - usage {
+        if usage > quota_limit {
             return Err(StorageError::QuotaExceeded {
                 current: usage,
                 limit: quota_limit,
@@ -2224,24 +2223,14 @@ fn bootstrap_sharded_allocator<'a>(
         let mut allocator = QuotaAllocatorLedger::new(data.bucket_incarnation, data.quota_revision, quota_limit);
         for (shard_index, initial_usage) in shard_usages.into_iter().enumerate() {
             let shard_index = u16::try_from(shard_index).map_err(|_| StorageError::PartMissingOrCorrupt)?;
-            // Only positive bootstrap usage lets an older reader recreate a missing shard.
-            // An empty requester must be materialized before receiving regular credit.
-            let growth_for_shard = if shard_index == data.shard_index && initial_usage > 0 {
-                growth
-            } else {
-                0
-            };
-            let amount = initial_usage
-                .checked_add(growth_for_shard)
-                .ok_or(StorageError::PartMissingOrCorrupt)?;
-            if amount == 0 {
+            if initial_usage == 0 {
                 continue;
             }
             allocator.grants.insert(
                 Uuid::new_v4(),
                 AllocatorGrant {
                     shard_index,
-                    amount,
+                    amount: initial_usage,
                     initial_usage,
                 },
             );
@@ -5343,9 +5332,11 @@ mod tests {
                 .await
                 .expect("exclusive allocator"),
         );
-        bootstrap_sharded_allocator(&data, 1, 1024, &guard)
+        let bootstrap = bootstrap_sharded_allocator(&data, 1024, &guard)
             .await
             .expect("persist only the allocator");
+        assert_eq!(bootstrap.issued_bytes().expect("bootstrap bytes"), 10);
+        assert!(!bootstrap.grants.values().any(|grant| grant.shard_index == shard_index));
         drop(guard);
 
         // A denial after the interruption must not materialize the requester either.

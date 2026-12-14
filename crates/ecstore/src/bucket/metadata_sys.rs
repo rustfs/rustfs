@@ -1034,6 +1034,26 @@ pub fn delete_if_incarnation_at<'a>(
     })
 }
 
+pub(crate) async fn prepare_quota_migration_metadata(
+    sys: Arc<RwLock<BucketMetadataSys>>,
+    bucket: &str,
+) -> Result<Arc<BucketMetadata>> {
+    let guard = acquire_config_write_guard(sys.clone(), bucket).await?;
+    let metadata_sys = sys.read().await.clone();
+    let authority = metadata_sys
+        .read_authoritative_metadata_from_disk_under_transaction_lock(bucket)
+        .await?;
+    guard.ensure_valid(bucket)?;
+    match authority {
+        BucketMetadataAuthority::Authoritative(metadata)
+            if metadata.bucket_incarnation_sidecar && metadata.bucket_incarnation_id == guard.incarnation_id =>
+        {
+            Ok(metadata)
+        }
+        _ => Err(Error::BucketNotFound(bucket.to_owned())),
+    }
+}
+
 pub fn capture_bucket_metadata_incarnation(bucket: &str) -> BoxFuture<'_, Result<Uuid>> {
     Box::pin(async move {
         let guard = acquire_config_write_guard(get_bucket_metadata_sys()?, bucket).await?;
@@ -1422,6 +1442,9 @@ async fn update_quota_if_incarnation_stamped(
     proof: &crate::services::notification_sys::CrossPoolFenceFleetProofToken,
     updated_at: Option<OffsetDateTime>,
 ) -> Result<OffsetDateTime> {
+    if BucketQuota::unmarshal(&data).is_ok_and(|quota| quota.uses_sharded_reservations()) {
+        let _ = crate::services::notification_sys::acquire_or_probe_sharded_quota_fleet_proof().await;
+    }
     let sys = get_bucket_metadata_sys()?;
     let guard = acquire_config_write_guard_for_incarnation(sys.clone(), bucket, Some(expected_incarnation_id))
         .boxed()
@@ -3556,6 +3579,7 @@ impl BucketMetadataSys {
             return Err(Error::BucketNotFound(bucket.to_string()));
         }
 
+        let _quota_activation = Self::validate_quota_protocol_update(&bm, bucket, config_file, &data)?;
         let updated = match updated_at {
             Some(updated_at) => bm.update_config_at(config_file, data, updated_at)?,
             None => bm.update_config(config_file, data)?,
@@ -3605,11 +3629,44 @@ impl BucketMetadataSys {
         }
 
         let data = mutate(&bm)?;
+        let _quota_activation = Self::validate_quota_protocol_update(&bm, bucket, config_file, &data)?;
         let updated = bm.update_config(config_file, data)?;
 
         self.save(bm).boxed().await?;
 
         Ok(updated)
+    }
+
+    fn validate_quota_protocol_update(
+        metadata: &BucketMetadata,
+        bucket: &str,
+        config_file: &str,
+        data: &[u8],
+    ) -> Result<Option<crate::services::notification_sys::ShardedQuotaActivation>> {
+        if config_file != rustfs_config::QUOTA_CONFIG_FILE || data.is_empty() {
+            return Ok(None);
+        }
+        let next = BucketQuota::unmarshal(data).map_err(Error::other)?;
+        let previous = metadata.quota_config.as_ref();
+
+        if next.quota.is_some()
+            && previous.is_some_and(BucketQuota::uses_sharded_reservations)
+            && !next.uses_sharded_reservations()
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        if next.uses_sharded_reservations() && !previous.is_some_and(BucketQuota::uses_sharded_reservations) {
+            return crate::services::notification_sys::acquire_sharded_quota_activation()
+                .map(Some)
+                .ok_or_else(|| Error::NamespaceLockQuorumUnavailable {
+                    mode: "quota_sharded_capability",
+                    bucket: bucket.to_owned(),
+                    object: config_file.to_owned(),
+                    required: 1,
+                    achieved: 0,
+                });
+        }
+        Ok(None)
     }
 
     /// Load a bucket's on-disk metadata as the base of a config rewrite.
