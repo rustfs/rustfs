@@ -8476,29 +8476,31 @@ mod tests {
     #[test]
     fn resolve_read_part_returns_part_when_etag_reaches_quorum() {
         let part = read_part_test_part(1, "etag-1");
-        let responses = vec![
+        let mut responses = vec![
             Some(vec![part.clone()]),
             Some(vec![part]),
             Some(vec![read_part_test_missing(1)]),
             None,
         ];
 
-        let resolved = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 2)
+        let allocation = responses[0].as_ref().unwrap()[0].etag.as_ptr();
+        let resolved = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
             .expect("etag quorum should resolve part");
 
         assert_eq!(resolved.etag, "etag-1");
+        assert_eq!(resolved.etag.as_ptr(), allocation);
         assert!(resolved.error.is_none());
     }
 
     #[test]
     fn resolve_read_part_returns_missing_only_when_missing_reaches_quorum() {
-        let responses = vec![
+        let mut responses = vec![
             Some(vec![read_part_test_missing(1)]),
             Some(vec![read_part_test_missing(1)]),
             None,
         ];
 
-        let resolved = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 2)
+        let resolved = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
             .expect("missing quorum should resolve as a confirmed missing part");
 
         assert_eq!(resolved.number, 1);
@@ -8507,7 +8509,7 @@ mod tests {
 
     #[test]
     fn resolve_read_part_treats_os_not_found_as_confirmed_missing() {
-        let responses = vec![
+        let mut responses = vec![
             Some(vec![ObjectPartInfo {
                 number: 9999,
                 error: Some("No such file or directory (os error 2)".to_string()),
@@ -8522,7 +8524,7 @@ mod tests {
             None,
         ];
 
-        let resolved = resolve_read_part_from_responses("bucket", "upload/part.9999.meta", 9999, 0, 1, &responses, 2)
+        let resolved = resolve_read_part_from_responses("bucket", "upload/part.9999.meta", 9999, 0, 1, &mut responses, 2)
             .expect("OS not-found quorum should resolve as a missing part");
 
         assert_eq!(resolved.number, 9999);
@@ -8531,14 +8533,14 @@ mod tests {
 
     #[test]
     fn resolve_read_part_returns_missing_when_missing_quorum_beats_stale_present_part() {
-        let responses = vec![
+        let mut responses = vec![
             Some(vec![read_part_test_missing(1)]),
             Some(vec![read_part_test_missing(1)]),
             Some(vec![read_part_test_part(1, "stale-etag")]),
             None,
         ];
 
-        let resolved = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 2)
+        let resolved = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
             .expect("confirmed missing quorum should resolve as a missing part despite stale metadata");
 
         assert_eq!(resolved.number, 1);
@@ -8547,13 +8549,13 @@ mod tests {
 
     #[test]
     fn resolve_read_part_preserves_read_quorum_when_present_part_lacks_quorum() {
-        let responses = vec![
+        let mut responses = vec![
             Some(vec![read_part_test_part(1, "etag-1")]),
             Some(vec![read_part_test_missing(1)]),
             None,
         ];
 
-        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 2)
+        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
             .expect_err("mixed present and missing observations should not become InvalidPart");
 
         assert_eq!(err, DiskError::ErasureReadQuorum);
@@ -8561,9 +8563,9 @@ mod tests {
 
     #[test]
     fn resolve_read_part_does_not_count_mismatched_response_as_missing() {
-        let responses = vec![Some(Vec::new()), Some(vec![read_part_test_missing(1)]), None];
+        let mut responses = vec![Some(Vec::new()), Some(vec![read_part_test_missing(1)]), None];
 
-        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 2)
+        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
             .expect_err("invalid disk responses must not vote for a missing part");
 
         assert_eq!(err, DiskError::ErasureReadQuorum);
