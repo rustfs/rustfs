@@ -304,6 +304,20 @@ enum ReadAllError {
     Disk(DiskError),
 }
 
+// Only a reachable volume can vote that a part is absent. The quorum
+// reducer recognizes a stable error marker, not localized OS text.
+fn missing_part_data_error(volume: std::io::Result<std::fs::Metadata>) -> DiskError {
+    match volume {
+        Ok(meta) if meta.is_dir() => DiskError::FileNotFound,
+        Ok(_) => DiskError::VolumeNotFound,
+        Err(err) => match err.kind() {
+            ErrorKind::NotFound => DiskError::VolumeNotFound,
+            ErrorKind::PermissionDenied => DiskError::VolumeAccessDenied,
+            _ => DiskError::Unexpected,
+        },
+    }
+}
+
 struct ListingMetadataRead {
     bytes: Vec<u8>,
     #[cfg(test)]
@@ -12887,6 +12901,10 @@ impl LocalDisk {
             };
             let data_path = resolve(&volume, &data_key)?;
             if let Err(err) = std::fs::metadata(data_path) {
+                if err.kind() == ErrorKind::NotFound {
+                    let error = missing_part_data_error(std::fs::metadata(resolve(&volume, "")?));
+                    return Ok(Ok(part_error(error.to_string())));
+                }
                 return Ok(Ok(part_error(err.to_string())));
             }
             // Invalid metadata paths remain request errors, but missing data wins
