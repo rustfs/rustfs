@@ -2004,13 +2004,18 @@ impl Erasure {
         self.data_shards + self.parity_shards
     }
 
+    fn shard_layout(&self) -> ShardLayout {
+        ShardLayout {
+            data_shards: self.data_shards,
+            block_size: self.block_size,
+            uses_legacy: self.uses_legacy,
+        }
+    }
+
     pub(crate) fn encoded_capacity_for_data_len(&self, data_len: usize) -> usize {
-        let shard_size_fn = if self.uses_legacy {
-            calc_shard_size_legacy
-        } else {
-            calc_shard_size
-        };
-        shard_size_fn(data_len, self.data_shards).saturating_mul(self.total_shard_count())
+        self.shard_layout()
+            .shard_size_for(data_len)
+            .saturating_mul(self.total_shard_count())
     }
 
     /// Whether the erasure dimensions are safe for the shard/offset arithmetic.
@@ -2032,14 +2037,43 @@ impl Erasure {
 
     /// Calculate the size of each shard.
     pub fn shard_size(&self) -> usize {
-        if self.uses_legacy {
-            calc_shard_size_legacy(self.block_size, self.data_shards)
-        } else {
-            calc_shard_size(self.block_size, self.data_shards)
-        }
+        self.shard_layout().shard_size()
     }
+
     /// Calculate the logical shard file size before bitrot framing.
     pub fn shard_file_size(&self, total_length: i64) -> i64 {
+        self.shard_layout().shard_file_size(total_length)
+    }
+
+    /// Return the exclusive logical shard offset for the requested object bytes.
+    /// Only stripes touched by the range are included, clipped to the final partial stripe.
+    /// An empty range ends at the start of its stripe.
+    pub fn shard_file_offset(&self, start_offset: usize, length: usize, total_length: usize) -> usize {
+        self.shard_layout().shard_file_offset(start_offset, length, total_length)
+    }
+}
+
+// Keep the arithmetic independent of encoder state. Both codecs share the same range clipping.
+struct ShardLayout {
+    data_shards: usize,
+    block_size: usize,
+    uses_legacy: bool,
+}
+
+impl ShardLayout {
+    fn shard_size(&self) -> usize {
+        self.shard_size_for(self.block_size)
+    }
+
+    fn shard_size_for(&self, block_size: usize) -> usize {
+        if self.uses_legacy {
+            calc_shard_size_legacy(block_size, self.data_shards)
+        } else {
+            calc_shard_size(block_size, self.data_shards)
+        }
+    }
+
+    fn shard_file_size(&self, total_length: i64) -> i64 {
         if total_length <= 0 {
             return total_length;
         }
@@ -2048,22 +2082,13 @@ impl Erasure {
     }
 
     fn shard_file_size_bytes(&self, total_length: usize) -> usize {
-        let shard_size_fn = if self.uses_legacy {
-            calc_shard_size_legacy
-        } else {
-            calc_shard_size
-        };
-
         let num_shards = total_length / self.block_size;
         let last_block_size = total_length % self.block_size;
-        let last_shard_size = shard_size_fn(last_block_size, self.data_shards);
+        let last_shard_size = self.shard_size_for(last_block_size);
         num_shards.saturating_mul(self.shard_size()).saturating_add(last_shard_size)
     }
 
-    /// Return the exclusive logical shard offset for the requested object bytes.
-    /// Only stripes touched by the range are included, clipped to the final partial stripe.
-    /// An empty range ends at the start of its stripe.
-    pub fn shard_file_offset(&self, start_offset: usize, length: usize, total_length: usize) -> usize {
+    fn shard_file_offset(&self, start_offset: usize, length: usize, total_length: usize) -> usize {
         let end = start_offset.saturating_add(length).min(total_length);
         let end_stripe = if length == 0 {
             end / self.block_size
@@ -2076,7 +2101,9 @@ impl Erasure {
             self.shard_file_size_bytes(total_length)
         }
     }
+}
 
+impl Erasure {
     /// Encode all data from a reader in blocks, calling an async callback for each encoded block.
     /// This method is async and returns the total bytes read after all blocks are processed.
     ///
@@ -4437,7 +4464,7 @@ mod tests {
     }
 }
 
-#[cfg(any(test, kani))]
+#[cfg(test)]
 mod erasure_arithmetic_verification {
     use super::*;
 
@@ -4472,7 +4499,8 @@ mod erasure_arithmetic_verification {
         }
         assert!(shard_size.saturating_mul(data_shards) >= block_size);
 
-        let full_shard_len = erasure.shard_file_size_bytes(total_length);
+        let layout = erasure.shard_layout();
+        let full_shard_len = layout.shard_file_size_bytes(total_length);
         assert!(full_shard_len.saturating_mul(data_shards) >= total_length);
         assert_eq!(erasure.shard_file_size(total_length as i64), full_shard_len as i64);
         assert_eq!(erasure.shard_file_size(0), 0);
@@ -4494,34 +4522,129 @@ mod erasure_arithmetic_verification {
 
 #[cfg(kani)]
 mod kani_proofs {
-    use super::erasure_arithmetic_verification;
+    use super::{Erasure, ShardLayout, Uuid};
+
+    fn arbitrary_layout() -> (ShardLayout, usize) {
+        let data_shards: usize = kani::any();
+        let block_size: usize = kani::any();
+        let total: usize = kani::any();
+        kani::assume(data_shards >= 1 && data_shards <= 16);
+        kani::assume(block_size >= 1 && block_size <= 64 << 20);
+        kani::assume(total <= 1usize << 40);
+        (
+            ShardLayout {
+                data_shards,
+                block_size,
+                uses_legacy: kani::any(),
+            },
+            total,
+        )
+    }
 
     #[kani::proof]
+    #[kani::solver(cvc5)]
+    fn verify_shard_alignment_and_capacity() {
+        let (layout, _) = arbitrary_layout();
+        let shard = layout.shard_size();
+        assert!(shard > 0);
+        if layout.uses_legacy {
+            assert!(shard % 2 == 0);
+        }
+        assert!(shard.saturating_mul(layout.data_shards) >= layout.block_size);
+    }
+
+    #[kani::proof]
+    #[kani::solver(cvc5)]
+    fn verify_shard_file_size_conversion() {
+        let (layout, total) = arbitrary_layout();
+        let full = layout.shard_file_size_bytes(total);
+        assert!(layout.shard_file_size(total as i64) == full as i64);
+        assert!(layout.shard_file_size(0) == 0);
+        assert!(layout.shard_file_size(-1) == -1);
+    }
+
+    #[kani::proof]
+    #[kani::solver(cvc5)]
     fn verify_erasure_shard_file_offset_and_size_bounds() {
-        let data_shards: usize = kani::any();
+        let (layout, total) = arbitrary_layout();
+        let start = kani::any::<usize>();
+        let len = kani::any::<usize>();
+        let full = layout.shard_file_size_bytes(total);
+        let offset = layout.shard_file_offset(start, len, total);
+        assert!(offset <= full);
+    }
+
+    #[kani::proof]
+    #[kani::solver(cvc5)]
+    fn verify_shard_file_offset_at_boundaries() {
+        let (layout, total) = arbitrary_layout();
+        let start = kani::any::<usize>();
+        let len = kani::any::<usize>();
+        let full = layout.shard_file_size_bytes(total);
+        let offset = layout.shard_file_offset(start, len, total);
+        assert!(layout.shard_file_offset(0, 0, total) == 0);
+        if total > 0 && len > 0 && start.saturating_add(len) >= total {
+            assert!(offset == full);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::solver(cvc5)]
+    fn verify_shard_file_offset_monotonicity() {
+        let (layout, total) = arbitrary_layout();
+        let start = kani::any::<usize>();
+        let l1 = kani::any::<usize>();
+        let l2 = kani::any::<usize>();
+        kani::assume(l1 <= l2);
+        assert!(layout.shard_file_offset(start, l1, total) <= layout.shard_file_offset(start, l2, total));
+    }
+
+    #[kani::proof]
+    #[kani::solver(cvc5)]
+    fn verify_shard_file_covers_every_block() {
+        let (mut layout, total) = arbitrary_layout();
+        layout.uses_legacy = false;
+        let data = layout.data_shards as u128;
+        let whole = (total / layout.block_size) as u128;
+        let last = layout.shard_size_for(total % layout.block_size);
+        // Factor by stripe to prove coverage without relying on saturating arithmetic.
+        let covered = whole * (layout.shard_size() as u128 * data) + last as u128 * data;
+        assert!(covered >= total as u128);
+        assert!(layout.shard_file_size_bytes(total) as u128 * data == covered);
+    }
+
+    #[kani::proof]
+    #[kani::solver(cvc5)]
+    fn verify_legacy_shard_padding_does_not_reduce_capacity() {
+        let (mut layout, total) = arbitrary_layout();
+        layout.uses_legacy = true;
+        let full = layout.shard_file_size_bytes(total);
+        layout.uses_legacy = false;
+        assert!(full >= layout.shard_file_size_bytes(total));
+    }
+
+    // The real encoder contains recursive types. Prove which values reach the
+    // arithmetic here, then verify the layout independently of the codec.
+    #[kani::proof]
+    fn verify_erasure_layout() {
+        let (layout, _) = arbitrary_layout();
+        let data_shards = layout.data_shards;
         let parity_shards: usize = kani::any();
-        let block_size: usize = kani::any();
-        let uses_legacy: bool = kani::any();
-        let total_length: usize = kani::any();
-        let start_offset: usize = kani::any();
-        let length1: usize = kani::any();
-        let length2: usize = kani::any();
-
-        kani::assume(data_shards >= 1 && data_shards <= 16);
         kani::assume(parity_shards <= data_shards && data_shards + parity_shards <= 16);
-        kani::assume(block_size >= 1 && block_size <= (64 << 20));
-        kani::assume(total_length <= (1usize << 40));
-        kani::assume(length1 <= length2);
-
-        erasure_arithmetic_verification::assert_erasure_shard_range_invariants(
+        let erasure = Erasure {
             data_shards,
             parity_shards,
-            block_size,
-            uses_legacy,
-            total_length,
-            start_offset,
-            length1,
-            length2,
-        );
+            encoder: None,
+            legacy_encoder: None,
+            block_size: layout.block_size,
+            uses_legacy: layout.uses_legacy,
+            _id: Uuid::nil(),
+        };
+        assert!(erasure.has_valid_dimensions());
+        assert_eq!(erasure.total_shard_count(), data_shards + parity_shards);
+        let actual = erasure.shard_layout();
+        assert_eq!(actual.data_shards, layout.data_shards);
+        assert_eq!(actual.block_size, layout.block_size);
+        assert_eq!(actual.uses_legacy, layout.uses_legacy);
     }
 }
