@@ -496,7 +496,7 @@ impl<R> AuthenticatedStreamReader<R> {
             total_bytes: 0,
             hasher: Sha256Hasher::new(),
             read_chunk_reserve,
-            raw_buf: BytesMut::with_capacity(read_chunk_reserve),
+            raw_buf: BytesMut::new(),
             decoded: Bytes::new(),
             eof_verified: false,
             failed: None,
@@ -715,6 +715,348 @@ where
             }
             Err(err) => Poll::Ready(Err(err)),
         }
+    }
+}
+
+const MAX_QUEUED_UNVERIFIED_SEGMENTS: usize = 64;
+const STREAM_RESPONSE_CHUNK_PULL_LIMIT: usize =
+    STREAM_RESPONSE_DATA_HEADER_LEN + STREAM_RESPONSE_FRAME_MAX_PAYLOAD + STREAM_RESPONSE_EOF_FRAME_LEN;
+
+/// Zero-copy authenticated stream reader over a [`ChunkReader`] transport.
+///
+/// Retains incoming `Bytes` segments directly from the HTTP socket reader,
+/// verifies each frame's `HmacSha256` in place across segment boundaries before
+/// yielding payload `Bytes` slices, accumulates the `V1`/`V2` running digest for
+/// terminal EOF verification, and coalesces pathological tiny segments above
+/// [`MAX_QUEUED_UNVERIFIED_SEGMENTS`].
+struct AuthenticatedChunkStreamReader<R> {
+    inner: R,
+    endpoint: String,
+    pinned: bool,
+    domain: StreamResponseAuthDomain,
+    version: StreamAuthVersion,
+    url: String,
+    method: Method,
+    nonce: Uuid,
+    mac_template: Option<StreamAuthMacTemplate>,
+    seq: u64,
+    total_bytes: u64,
+    hasher: Sha256Hasher,
+    rx_chunks: std::collections::VecDeque<Bytes>,
+    coalesce_tail: BytesMut,
+    rx_queued_len: usize,
+    verified_chunks: std::collections::VecDeque<Bytes>,
+    eof_verified: bool,
+    failed: Option<String>,
+}
+
+impl<R> AuthenticatedChunkStreamReader<R> {
+    fn new_with_spec(inner: R, spec: AuthenticatedStreamSpec) -> Self {
+        Self {
+            inner,
+            endpoint: spec.endpoint,
+            pinned: false,
+            domain: spec.domain,
+            version: spec.version,
+            url: spec.url,
+            method: spec.method,
+            nonce: spec.nonce,
+            mac_template: None,
+            seq: 0,
+            total_bytes: 0,
+            hasher: Sha256Hasher::new(),
+            rx_chunks: std::collections::VecDeque::with_capacity(4),
+            coalesce_tail: BytesMut::new(),
+            rx_queued_len: 0,
+            verified_chunks: std::collections::VecDeque::with_capacity(4),
+            eof_verified: false,
+            failed: None,
+        }
+    }
+
+    fn ensure_mac_template(&mut self) -> io::Result<&StreamAuthMacTemplate> {
+        if self.mac_template.is_none() {
+            let template = StreamAuthMacTemplate::new(self.domain, &self.url, &self.method, self.nonce)?;
+            self.mac_template = Some(template);
+        }
+        self.mac_template
+            .as_ref()
+            .ok_or_else(|| io::Error::other("stream auth MAC template unavailable"))
+    }
+
+    fn note_authenticated_peer(&mut self) {
+        if !self.pinned {
+            pin_stream_auth_endpoint(&self.endpoint);
+            self.pinned = true;
+        }
+    }
+
+    fn record_failure(&mut self, err: io::Error) -> io::Error {
+        self.failed = Some(err.to_string());
+        err
+    }
+
+    fn push_rx_chunk(&mut self, chunk: Bytes) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.rx_queued_len = self.rx_queued_len.saturating_add(chunk.len());
+        if self.rx_chunks.len() >= MAX_QUEUED_UNVERIFIED_SEGMENTS || !self.coalesce_tail.is_empty() {
+            self.coalesce_tail.extend_from_slice(&chunk);
+        } else {
+            self.rx_chunks.push_back(chunk);
+        }
+    }
+
+    fn flush_coalesce_tail(&mut self) {
+        if !self.coalesce_tail.is_empty() {
+            self.rx_chunks.push_back(self.coalesce_tail.split().freeze());
+        }
+    }
+
+    fn peek_prefix<const N: usize>(&self, out: &mut [u8; N]) -> bool {
+        if self.rx_queued_len < N {
+            return false;
+        }
+        let mut copied = 0usize;
+        for chunk in &self.rx_chunks {
+            let take = (N - copied).min(chunk.len());
+            out[copied..copied + take].copy_from_slice(&chunk[..take]);
+            copied += take;
+            if copied == N {
+                return true;
+            }
+        }
+        if !self.coalesce_tail.is_empty() {
+            let take = (N - copied).min(self.coalesce_tail.len());
+            out[copied..copied + take].copy_from_slice(&self.coalesce_tail[..take]);
+            copied += take;
+        }
+        copied == N
+    }
+
+    fn advance_rx(&mut self, mut n: usize) {
+        self.flush_coalesce_tail();
+        self.rx_queued_len = self.rx_queued_len.saturating_sub(n);
+        while n > 0 {
+            let Some(front) = self.rx_chunks.front_mut() else {
+                break;
+            };
+            if n >= front.len() {
+                n -= front.len();
+                self.rx_chunks.pop_front();
+            } else {
+                let _ = front.split_to(n);
+                break;
+            }
+        }
+    }
+
+    fn try_decode_queued_frame(&mut self) -> io::Result<bool> {
+        let mut magic = [0u8; 8];
+        if self.peek_prefix(&mut magic) && &magic != STREAM_RESPONSE_FRAME_MAGIC {
+            return Err(self.record_failure(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid authenticated internode stream frame magic",
+            )));
+        }
+        let mut prefix9 = [0u8; 9];
+        if !self.peek_prefix(&mut prefix9) {
+            return Ok(false);
+        }
+        match prefix9[8] {
+            STREAM_RESPONSE_FRAME_KIND_DATA => {
+                let mut header = [0u8; STREAM_RESPONSE_DATA_HEADER_LEN];
+                if !self.peek_prefix(&mut header) {
+                    return Ok(false);
+                }
+                let declared_len = u32::from_be_bytes(
+                    header[17..21]
+                        .try_into()
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid stream frame length"))?,
+                ) as usize;
+                if declared_len == 0 || declared_len > STREAM_RESPONSE_FRAME_MAX_PAYLOAD {
+                    return Err(self.record_failure(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "authenticated internode stream frame payload size is out of bounds",
+                    )));
+                }
+                let frame_len = STREAM_RESPONSE_DATA_HEADER_LEN + declared_len;
+                if self.rx_queued_len < frame_len {
+                    return Ok(false);
+                }
+                self.flush_coalesce_tail();
+                let seq = self.seq;
+                let template = match self.ensure_mac_template() {
+                    Ok(template) => template,
+                    Err(err) => return Err(self.record_failure(err)),
+                };
+                let (_, mut mac) = match template.start_data_frame_mac(seq, &header) {
+                    Ok(res) => res,
+                    Err(err) => return Err(self.record_failure(err)),
+                };
+                let mut skip = STREAM_RESPONSE_DATA_HEADER_LEN;
+                let mut remaining = declared_len;
+                for chunk in &self.rx_chunks {
+                    if remaining == 0 {
+                        break;
+                    }
+                    if skip >= chunk.len() {
+                        skip -= chunk.len();
+                        continue;
+                    }
+                    let slice = &chunk[skip..];
+                    skip = 0;
+                    let take = remaining.min(slice.len());
+                    rustfs_utils::Mac::update(&mut mac, &slice[..take]);
+                    remaining -= take;
+                }
+                if let Err(err) = StreamAuthMacTemplate::finish_verify_data_frame_mac(mac, &header) {
+                    return Err(self.record_failure(err));
+                }
+                self.advance_rx(STREAM_RESPONSE_DATA_HEADER_LEN);
+                let mut payload_left = declared_len;
+                while payload_left > 0 {
+                    let Some(mut front) = self.rx_chunks.pop_front() else {
+                        return Err(self.record_failure(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "authenticated internode stream frame buffer underflow",
+                        )));
+                    };
+                    let seg = if front.len() <= payload_left {
+                        front
+                    } else {
+                        let head = front.split_to(payload_left);
+                        self.rx_chunks.push_front(front);
+                        head
+                    };
+                    payload_left -= seg.len();
+                    self.rx_queued_len -= seg.len();
+                    if matches!(self.version, StreamAuthVersion::V1) {
+                        self.hasher.update(&seg);
+                    }
+                    self.verified_chunks.push_back(seg);
+                }
+                if matches!(self.version, StreamAuthVersion::V2) {
+                    self.hasher.update(&header[21..53]);
+                }
+                self.total_bytes = self.total_bytes.saturating_add(declared_len as u64);
+                self.seq = self.seq.saturating_add(1);
+                self.note_authenticated_peer();
+                Ok(true)
+            }
+            STREAM_RESPONSE_FRAME_KIND_EOF => {
+                let mut frame = [0u8; STREAM_RESPONSE_EOF_FRAME_LEN];
+                if !self.peek_prefix(&mut frame) {
+                    return Ok(false);
+                }
+                self.flush_coalesce_tail();
+                let version = self.version;
+                let seq = self.seq;
+                let total_bytes = self.total_bytes;
+                let digest: [u8; 32] = self.hasher.clone().finalize();
+                let template = match self.ensure_mac_template() {
+                    Ok(template) => template,
+                    Err(err) => return Err(self.record_failure(err)),
+                };
+                if let Err(err) = template.verify_eof_frame_for_version(version, seq, total_bytes, &digest, &frame) {
+                    return Err(self.record_failure(err));
+                }
+                self.note_authenticated_peer();
+                self.advance_rx(STREAM_RESPONSE_EOF_FRAME_LEN);
+                if self.rx_queued_len != 0 {
+                    return Err(self.record_failure(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected trailing bytes after authenticated internode stream EOF",
+                    )));
+                }
+                self.eof_verified = true;
+                Ok(true)
+            }
+            _ => Err(self.record_failure(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid authenticated internode stream frame kind",
+            ))),
+        }
+    }
+
+    fn poll_next_verified_chunk(&mut self, cx: &mut Context<'_>, max: usize) -> Poll<io::Result<Option<Bytes>>>
+    where
+        R: ChunkReader + Unpin,
+    {
+        if max == 0 {
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidInput, "chunk read limit must be non-zero")));
+        }
+        loop {
+            if let Some(mut chunk) = self.verified_chunks.pop_front() {
+                if chunk.len() > max {
+                    let head = chunk.split_to(max);
+                    self.verified_chunks.push_front(chunk);
+                    return Poll::Ready(Ok(Some(head)));
+                }
+                return Poll::Ready(Ok(Some(chunk)));
+            }
+            if let Some(msg) = &self.failed {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, msg.clone())));
+            }
+            if !self.eof_verified && self.try_decode_queued_frame()? {
+                continue;
+            }
+            if self.eof_verified {
+                match Pin::new(&mut self.inner).poll_read_chunk(cx, 1) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(self.record_failure(err))),
+                    Poll::Ready(Ok(None)) => return Poll::Ready(Ok(None)),
+                    Poll::Ready(Ok(Some(extra))) if extra.is_empty() => continue,
+                    Poll::Ready(Ok(Some(_))) => {
+                        return Poll::Ready(Err(self.record_failure(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected trailing bytes after authenticated internode stream EOF",
+                        ))));
+                    }
+                }
+            }
+            match Pin::new(&mut self.inner).poll_read_chunk(cx, STREAM_RESPONSE_CHUNK_PULL_LIMIT) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(self.record_failure(err))),
+                Poll::Ready(Ok(None)) => {
+                    return Poll::Ready(Err(self.record_failure(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated authenticated internode stream before EOF frame",
+                    ))));
+                }
+                Poll::Ready(Ok(Some(chunk))) => self.push_rx_chunk(chunk),
+            }
+        }
+    }
+}
+
+impl<R> AsyncRead for AuthenticatedChunkStreamReader<R>
+where
+    R: ChunkReader + Unpin,
+{
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.as_mut().get_mut();
+        match std::task::ready!(this.poll_next_verified_chunk(cx, buf.remaining())) {
+            Ok(Some(chunk)) => {
+                buf.put_slice(&chunk);
+                Poll::Ready(Ok(()))
+            }
+            Ok(None) => Poll::Ready(Ok(())),
+            Err(err) => Poll::Ready(Err(err)),
+        }
+    }
+}
+
+impl<R> ChunkReader for AuthenticatedChunkStreamReader<R>
+where
+    R: ChunkReader + Send + Sync + Unpin,
+{
+    fn poll_read_chunk(mut self: Pin<&mut Self>, cx: &mut Context<'_>, max: usize) -> Poll<io::Result<Option<Bytes>>> {
+        self.as_mut().get_mut().poll_next_verified_chunk(cx, max)
     }
 }
 
@@ -1002,7 +1344,7 @@ impl InternodeDataTransport for TcpHttpInternodeDataTransport {
             negotiate_response_stream_auth_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
                 .await?
         {
-            Ok(Some(Box::new(AuthenticatedStreamReader::new_with_spec(
+            Ok(Some(Box::new(AuthenticatedChunkStreamReader::new_with_spec(
                 reader,
                 AuthenticatedStreamSpec {
                     endpoint: request.endpoint,
@@ -1037,7 +1379,7 @@ impl InternodeDataTransport for TcpHttpInternodeDataTransport {
             negotiate_response_stream_auth_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
                 .await?
         {
-            Ok(Some(Box::new(AuthenticatedStreamReader::new_with_spec(
+            Ok(Some(Box::new(AuthenticatedChunkStreamReader::new_with_spec(
                 reader,
                 AuthenticatedStreamSpec {
                     endpoint: request.endpoint,
@@ -4164,5 +4506,427 @@ mod tests {
         STREAM_AUTH_PINNED_ENDPOINTS
             .write()
             .remove(&normalize_stream_auth_endpoint(&endpoint));
+    }
+
+    struct ScriptedChunkReader {
+        chunks: std::collections::VecDeque<Bytes>,
+        pending_every_other: bool,
+        yield_pending: bool,
+    }
+
+    impl ScriptedChunkReader {
+        fn new(chunks: impl IntoIterator<Item = Bytes>) -> Self {
+            Self {
+                chunks: chunks.into_iter().collect(),
+                pending_every_other: false,
+                yield_pending: false,
+            }
+        }
+
+        fn with_pending(chunks: impl IntoIterator<Item = Bytes>) -> Self {
+            Self {
+                chunks: chunks.into_iter().collect(),
+                pending_every_other: true,
+                yield_pending: true,
+            }
+        }
+    }
+
+    impl AsyncRead for ScriptedChunkReader {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            match std::task::ready!(ChunkReader::poll_read_chunk(self.as_mut(), cx, buf.remaining())) {
+                Ok(Some(chunk)) => {
+                    buf.put_slice(&chunk);
+                    Poll::Ready(Ok(()))
+                }
+                Ok(None) => Poll::Ready(Ok(())),
+                Err(err) => Poll::Ready(Err(err)),
+            }
+        }
+    }
+
+    impl ChunkReader for ScriptedChunkReader {
+        fn poll_read_chunk(mut self: Pin<&mut Self>, cx: &mut Context<'_>, max: usize) -> Poll<io::Result<Option<Bytes>>> {
+            if max == 0 {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidInput, "zero max")));
+            }
+            if self.pending_every_other && self.yield_pending {
+                self.yield_pending = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.yield_pending = self.pending_every_other;
+            while let Some(mut front) = self.chunks.pop_front() {
+                if front.is_empty() {
+                    continue;
+                }
+                if front.len() > max {
+                    let head = front.split_to(max);
+                    self.chunks.push_front(front);
+                    return Poll::Ready(Ok(Some(head)));
+                }
+                return Poll::Ready(Ok(Some(front)));
+            }
+            Poll::Ready(Ok(None))
+        }
+    }
+
+    fn encode_framed_stream(template: &StreamAuthMacTemplate, version: StreamAuthVersion, frames: &[&[u8]]) -> Vec<u8> {
+        let mut wire = Vec::new();
+        let mut hasher = Sha256Hasher::new();
+        let mut total_bytes = 0u64;
+        for (seq, payload) in frames.iter().enumerate() {
+            let hdr = template.encode_data_header(seq as u64, payload).expect("encode header");
+            match version {
+                StreamAuthVersion::V1 => hasher.update(payload),
+                StreamAuthVersion::V2 => hasher.update(&hdr[21..53]),
+            }
+            total_bytes += payload.len() as u64;
+            wire.extend_from_slice(&hdr);
+            wire.extend_from_slice(payload);
+        }
+        let eof = template.encode_eof_frame_for_version(version, frames.len() as u64, total_bytes, &hasher.finalize());
+        wire.extend_from_slice(&eof);
+        wire
+    }
+
+    #[tokio::test]
+    async fn authenticated_chunk_stream_reader_preserves_zero_copy_slices_and_fails_closed() {
+        crate::runtime::sources::ensure_test_rpc_secret();
+        let endpoint = format!("http://chunk-auth-{}.invalid:9000", Uuid::new_v4());
+        let nonce = Uuid::new_v4();
+        let url = format!(
+            "{endpoint}{READ_FILE_STREAM_PATH}?disk=d1&volume=b&path=p&offset=0&length=1024&{STREAM_RESPONSE_AUTH_QUERY}={STREAM_RESPONSE_AUTH_V1}&{STREAM_RESPONSE_AUTH_NONCE_QUERY}={nonce}"
+        );
+        let template =
+            StreamAuthMacTemplate::new(StreamResponseAuthDomain::ReadFileStream, &url, &Method::GET, nonce).expect("template");
+
+        let payload0: Vec<u8> = (0..700).map(|i| (i % 251) as u8).collect();
+        let payload1: Vec<u8> = (0..324).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let mut expected = payload0.clone();
+        expected.extend_from_slice(&payload1);
+
+        for version in [StreamAuthVersion::V1, StreamAuthVersion::V2] {
+            STREAM_AUTH_PINNED_ENDPOINTS
+                .write()
+                .remove(&normalize_stream_auth_endpoint(&endpoint));
+            let contiguous = encode_framed_stream(&template, version, &[&payload0, &payload1]);
+            let backing = Bytes::from(contiguous.clone());
+            let backing_range = backing.as_ptr() as usize..backing.as_ptr() as usize + backing.len();
+
+            // 1. Contiguous socket buffer preserves exact zero-copy `Bytes` pointer range and pins endpoint.
+            let mut zero_copy_reader = AuthenticatedChunkStreamReader::new_with_spec(
+                ScriptedChunkReader::new([backing.clone()]),
+                AuthenticatedStreamSpec {
+                    endpoint: endpoint.clone(),
+                    domain: StreamResponseAuthDomain::ReadFileStream,
+                    url: url.clone(),
+                    method: Method::GET,
+                    nonce,
+                    version,
+                    expected_len: 1024,
+                },
+            );
+            assert!(
+                std::future::poll_fn(|cx| Pin::new(&mut zero_copy_reader).poll_read_chunk(cx, 0))
+                    .await
+                    .is_err(),
+                "max == 0 must return InvalidInput"
+            );
+            let mut out_zero_copy = Vec::new();
+            while let Some(chunk) = std::future::poll_fn(|cx| Pin::new(&mut zero_copy_reader).poll_read_chunk(cx, 4096))
+                .await
+                .expect("zero-copy chunk read")
+            {
+                assert!(
+                    backing_range.contains(&(chunk.as_ptr() as usize)),
+                    "verified chunk must share the incoming socket Bytes allocation without copying"
+                );
+                out_zero_copy.extend_from_slice(&chunk);
+            }
+            assert_eq!(out_zero_copy, expected);
+            assert!(
+                STREAM_AUTH_PINNED_ENDPOINTS
+                    .read()
+                    .contains_key(&normalize_stream_auth_endpoint(&endpoint)),
+                "verified frame must pin endpoint"
+            );
+
+            // 2. Arbitrary splits + Poll::Pending interleaving decode identically.
+            let mut split_chunks = Vec::new();
+            let mut cursor = 0usize;
+            for step in [1usize, 7, 13, 32, 200, 300, 250, 19, 34, 150, 200, 40, 100] {
+                if cursor >= backing.len() {
+                    break;
+                }
+                let end = (cursor + step).min(backing.len());
+                split_chunks.push(backing.slice(cursor..end));
+                cursor = end;
+            }
+            if cursor < backing.len() {
+                split_chunks.push(backing.slice(cursor..));
+            }
+            let mut split_reader = AuthenticatedChunkStreamReader::new_with_spec(
+                ScriptedChunkReader::with_pending(split_chunks),
+                AuthenticatedStreamSpec {
+                    endpoint: endpoint.clone(),
+                    domain: StreamResponseAuthDomain::ReadFileStream,
+                    url: url.clone(),
+                    method: Method::GET,
+                    nonce,
+                    version,
+                    expected_len: 1024,
+                },
+            );
+            let mut out_split = Vec::new();
+            while let Some(chunk) = std::future::poll_fn(|cx| Pin::new(&mut split_reader).poll_read_chunk(cx, 137))
+                .await
+                .expect("split chunk read with Pending")
+            {
+                out_split.extend_from_slice(&chunk);
+            }
+            assert_eq!(out_split, expected);
+
+            // 3. >64 1-byte segments coalesce in amortized O(N) tail buffer without quadratic copying,
+            //    including across a multi-frame 270 KiB payload (276k+ 1-byte segments).
+            let large_tiny_expected: Vec<u8> = (0usize..(270 * 1024)).map(|i| (i.wrapping_mul(17) & 0xFF) as u8).collect();
+            let large_tiny_wire = Bytes::from(encode_framed_stream(
+                &template,
+                version,
+                &[&large_tiny_expected[..256 * 1024], &large_tiny_expected[256 * 1024..]],
+            ));
+            let tiny_segments = (0..large_tiny_wire.len()).map(|idx| large_tiny_wire.slice(idx..idx + 1));
+            let mut coalesced_reader = AuthenticatedChunkStreamReader::new_with_spec(
+                ScriptedChunkReader::new(tiny_segments),
+                AuthenticatedStreamSpec {
+                    endpoint: endpoint.clone(),
+                    domain: StreamResponseAuthDomain::ReadFileStream,
+                    url: url.clone(),
+                    method: Method::GET,
+                    nonce,
+                    version,
+                    expected_len: large_tiny_expected.len(),
+                },
+            );
+            let mut out_coalesced = Vec::with_capacity(large_tiny_expected.len());
+            coalesced_reader
+                .read_to_end(&mut out_coalesced)
+                .await
+                .expect("1-byte segment multi-frame coalescing must verify");
+            assert_eq!(out_coalesced, large_tiny_expected);
+
+            // 4. Empty 0-byte stream verifies cleanly.
+            let empty_wire = encode_framed_stream(&template, version, &[]);
+            let mut empty_reader = AuthenticatedChunkStreamReader::new_with_spec(
+                ScriptedChunkReader::with_pending([Bytes::from(empty_wire)]),
+                AuthenticatedStreamSpec {
+                    endpoint: endpoint.clone(),
+                    domain: StreamResponseAuthDomain::ReadFileStream,
+                    url: url.clone(),
+                    method: Method::GET,
+                    nonce,
+                    version,
+                    expected_len: 0,
+                },
+            );
+            let mut empty_out = Vec::new();
+            empty_reader
+                .read_to_end(&mut empty_out)
+                .await
+                .expect("0-byte authenticated stream must verify");
+            assert!(empty_out.is_empty());
+
+            // 5. Negative fail-closed matrix: tampered payload, bad magic, bad kind, zero/oversized len,
+            // out-of-order seq, EOF digest/seq/total mismatch, truncation before EOF, trailing bytes in same or later chunk.
+            let spec = || AuthenticatedStreamSpec {
+                endpoint: endpoint.clone(),
+                domain: StreamResponseAuthDomain::ReadFileStream,
+                url: url.clone(),
+                method: Method::GET,
+                nonce,
+                version,
+                expected_len: 1024,
+            };
+
+            let mut tampered = contiguous.clone();
+            tampered[STREAM_RESPONSE_DATA_HEADER_LEN + 500] ^= 0x01;
+            let mut tampered_reader = AuthenticatedChunkStreamReader::new_with_spec(
+                ScriptedChunkReader::new([
+                    Bytes::copy_from_slice(&tampered[..300]),
+                    Bytes::copy_from_slice(&tampered[300..]),
+                ]),
+                spec(),
+            );
+            let err = std::future::poll_fn(|cx| Pin::new(&mut tampered_reader).poll_read_chunk(cx, 4096))
+                .await
+                .expect_err("tampered payload must fail closed before returning frame bytes");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+            let mut bad_magic = contiguous.clone();
+            bad_magic[0] ^= 0xFF;
+            let mut bad_magic_reader =
+                AuthenticatedChunkStreamReader::new_with_spec(ScriptedChunkReader::new([Bytes::from(bad_magic)]), spec());
+            assert!(bad_magic_reader.read_to_end(&mut Vec::new()).await.is_err());
+
+            let mut bad_kind = contiguous.clone();
+            bad_kind[8] = 0x7F;
+            let mut bad_kind_reader =
+                AuthenticatedChunkStreamReader::new_with_spec(ScriptedChunkReader::new([Bytes::from(bad_kind)]), spec());
+            assert!(bad_kind_reader.read_to_end(&mut Vec::new()).await.is_err());
+
+            for invalid_len in [0u32, (STREAM_RESPONSE_FRAME_MAX_PAYLOAD as u32) + 1] {
+                let mut bad_len = contiguous.clone();
+                bad_len[17..21].copy_from_slice(&invalid_len.to_be_bytes());
+                let mut bad_len_reader =
+                    AuthenticatedChunkStreamReader::new_with_spec(ScriptedChunkReader::new([Bytes::from(bad_len)]), spec());
+                assert!(bad_len_reader.read_to_end(&mut Vec::new()).await.is_err());
+            }
+
+            // Duplicate / reordered sequence number on frame 0 (signed as seq=1).
+            let wrong_seq_hdr = template.encode_data_header(1, &payload0).expect("seq1 hdr");
+            let mut wrong_seq = Vec::new();
+            wrong_seq.extend_from_slice(&wrong_seq_hdr);
+            wrong_seq.extend_from_slice(&payload0);
+            let mut wrong_seq_reader =
+                AuthenticatedChunkStreamReader::new_with_spec(ScriptedChunkReader::new([Bytes::from(wrong_seq)]), spec());
+            assert!(wrong_seq_reader.read_to_end(&mut Vec::new()).await.is_err());
+
+            // Truncated before EOF frame.
+            let truncated = contiguous[..contiguous.len() - 10].to_vec();
+            let mut truncated_reader =
+                AuthenticatedChunkStreamReader::new_with_spec(ScriptedChunkReader::new([Bytes::from(truncated)]), spec());
+            assert!(truncated_reader.read_to_end(&mut Vec::new()).await.is_err());
+
+            // EOF total-bytes mismatch and digest mismatch.
+            let bad_total_eof = template.encode_eof_frame_for_version(version, 2, 1025, &[0xAB; 32]);
+            let mut bad_eof_wire = contiguous[..contiguous.len() - STREAM_RESPONSE_EOF_FRAME_LEN].to_vec();
+            bad_eof_wire.extend_from_slice(&bad_total_eof);
+            let mut bad_eof_reader =
+                AuthenticatedChunkStreamReader::new_with_spec(ScriptedChunkReader::new([Bytes::from(bad_eof_wire)]), spec());
+            assert!(bad_eof_reader.read_to_end(&mut Vec::new()).await.is_err());
+
+            // Trailing bytes in same chunk and in a separate subsequent chunk.
+            let mut trailing_same = contiguous.clone();
+            trailing_same.push(0xFF);
+            let mut trailing_same_reader =
+                AuthenticatedChunkStreamReader::new_with_spec(ScriptedChunkReader::new([Bytes::from(trailing_same)]), spec());
+            assert!(trailing_same_reader.read_to_end(&mut Vec::new()).await.is_err());
+
+            let mut trailing_later_reader = AuthenticatedChunkStreamReader::new_with_spec(
+                ScriptedChunkReader::with_pending([Bytes::from(contiguous), Bytes::from_static(&[0xEE])]),
+                spec(),
+            );
+            assert!(trailing_later_reader.read_to_end(&mut Vec::new()).await.is_err());
+        }
+
+        STREAM_AUTH_PINNED_ENDPOINTS
+            .write()
+            .remove(&normalize_stream_auth_endpoint(&endpoint));
+    }
+
+    mod chunk_stream_proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(48))]
+
+            #[test]
+            fn prop_authenticated_chunk_stream_roundtrip_and_tamper_rejection(
+                frame_sizes in prop::collection::vec(1usize..4096, 0..6),
+                split_steps in prop::collection::vec(1usize..512, 1..24),
+                read_cap in 1usize..2048,
+                use_v2 in any::<bool>(),
+                inject_pending in any::<bool>(),
+                flip_pos in any::<usize>(),
+            ) {
+                crate::runtime::sources::ensure_test_rpc_secret();
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+                rt.block_on(async {
+                    let version = if use_v2 { StreamAuthVersion::V2 } else { StreamAuthVersion::V1 };
+                    let endpoint = "http://prop-chunk-auth.invalid:9000".to_string();
+                    let nonce = Uuid::new_v4();
+                    let total_len: usize = frame_sizes.iter().sum();
+                    let url = format!(
+                        "{endpoint}{READ_FILE_STREAM_PATH}?disk=d1&volume=b&path=p&offset=0&length={total_len}&{STREAM_RESPONSE_AUTH_QUERY}={STREAM_RESPONSE_AUTH_V1}&{STREAM_RESPONSE_AUTH_NONCE_QUERY}={nonce}"
+                    );
+                    let template = StreamAuthMacTemplate::new(StreamResponseAuthDomain::ReadFileStream, &url, &Method::GET, nonce)
+                        .expect("template");
+
+                    let mut expected = Vec::with_capacity(total_len);
+                    let mut frames_storage = Vec::with_capacity(frame_sizes.len());
+                    for (f_idx, &sz) in frame_sizes.iter().enumerate() {
+                        let f: Vec<u8> = (0..sz).map(|b| ((b * 13 + f_idx * 29) & 0xFF) as u8).collect();
+                        expected.extend_from_slice(&f);
+                        frames_storage.push(f);
+                    }
+                    let frame_refs: Vec<&[u8]> = frames_storage.iter().map(Vec::as_slice).collect();
+                    let wire = encode_framed_stream(&template, version, &frame_refs);
+                    let wire_bytes = Bytes::from(wire.clone());
+
+                    let mut chunks = Vec::new();
+                    let mut cursor = 0usize;
+                    let mut step_idx = 0usize;
+                    while cursor < wire_bytes.len() {
+                        let step = split_steps[step_idx % split_steps.len()];
+                        step_idx += 1;
+                        let end = (cursor + step).min(wire_bytes.len());
+                        chunks.push(wire_bytes.slice(cursor..end));
+                        cursor = end;
+                    }
+
+                    let inner = if inject_pending {
+                        ScriptedChunkReader::with_pending(chunks)
+                    } else {
+                        ScriptedChunkReader::new(chunks)
+                    };
+                    let mut reader = AuthenticatedChunkStreamReader::new_with_spec(
+                        inner,
+                        AuthenticatedStreamSpec {
+                            endpoint: endpoint.clone(),
+                            domain: StreamResponseAuthDomain::ReadFileStream,
+                            url: url.clone(),
+                            method: Method::GET,
+                            nonce,
+                            version,
+                            expected_len: total_len,
+                        },
+                    );
+                    let mut actual = Vec::with_capacity(total_len);
+                    while let Some(chunk) = std::future::poll_fn(|cx| Pin::new(&mut reader).poll_read_chunk(cx, read_cap))
+                        .await
+                        .expect("valid stream must decode")
+                    {
+                        actual.extend_from_slice(&chunk);
+                    }
+                    assert_eq!(actual, expected);
+
+                    // Any single bit flip anywhere in the wire stream must fail closed.
+                    let mut corrupted = wire;
+                    let idx = flip_pos % corrupted.len();
+                    corrupted[idx] ^= 0x01;
+                    let mut bad_reader = AuthenticatedChunkStreamReader::new_with_spec(
+                        ScriptedChunkReader::new([Bytes::from(corrupted)]),
+                        AuthenticatedStreamSpec {
+                            endpoint: endpoint.clone(),
+                            domain: StreamResponseAuthDomain::ReadFileStream,
+                            url,
+                            method: Method::GET,
+                            nonce,
+                            version,
+                            expected_len: total_len,
+                        },
+                    );
+                    assert!(
+                        bad_reader.read_to_end(&mut Vec::new()).await.is_err(),
+                        "corrupted byte at offset {idx} must be rejected"
+                    );
+
+                    STREAM_AUTH_PINNED_ENDPOINTS
+                        .write()
+                        .remove(&normalize_stream_auth_endpoint(&endpoint));
+                });
+            }
+        }
     }
 }

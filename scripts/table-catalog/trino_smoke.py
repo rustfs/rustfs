@@ -55,6 +55,7 @@ def parse_args(argv=None):
     args.secret_key = os.getenv("RUSTFS_SECRET_KEY")
     if not args.access_key or not args.secret_key:
         parser.error("set RUSTFS_ACCESS_KEY and RUSTFS_SECRET_KEY for the warehouse-scoped writer")
+    args.profile = "rustfs-compat" if args.rest_path == "/_iceberg" else "rustfs"
     args.rest_signing_name = engines.TRINO_REST_SIGNING_NAMES[args.rest_path]
     args.catalog_uri = args.endpoint.rstrip("/") + args.rest_path
     args.catalog_backing = "object"

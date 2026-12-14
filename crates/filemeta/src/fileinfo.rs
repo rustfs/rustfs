@@ -3525,7 +3525,7 @@ mod kani_proofs {
     fn verify_erasure_quorum_intersection_and_bounds() {
         let data_blocks: usize = kani::any();
         let parity_blocks: usize = kani::any();
-        kani::assume(data_blocks >= 1);
+        kani::assume(data_blocks >= 1 && data_blocks <= MAX_ERASURE_SHARDS);
         kani::assume(parity_blocks <= data_blocks);
         kani::assume(data_blocks + parity_blocks <= MAX_ERASURE_SHARDS);
         fileinfo_verification::assert_erasure_quorum_intersection(data_blocks, parity_blocks);

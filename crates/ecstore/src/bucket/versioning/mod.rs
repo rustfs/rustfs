@@ -26,12 +26,18 @@ pub trait VersioningApi {
     fn suspended(&self) -> bool;
 }
 
+// A write to an excluded prefix is suspended, while delete_state uses the bucket status.
+pub(super) fn prefix_state(config: &VersioningConfiguration, prefix: &str) -> (bool, bool) {
+    let enabled = config.prefix_enabled(prefix);
+    (enabled, config.suspended() || (config.enabled() && !enabled))
+}
+
 impl VersioningApi for VersioningConfiguration {
     fn enabled(&self) -> bool {
         self.status.as_deref() == Some("Enabled")
     }
     fn prefix_enabled(&self, prefix: &str) -> bool {
-        if self.status.as_deref() != Some("Enabled") {
+        if !self.enabled() {
             return false;
         }
 
@@ -43,50 +49,27 @@ impl VersioningApi for VersioningConfiguration {
             return false;
         }
 
-        if let Some(ref excluded_prefixes) = self.excluded_prefixes {
-            for sprefix in excluded_prefixes.iter().flatten() {
-                let pattern = format!("{sprefix}*");
-                if match_simple(&pattern, prefix) {
-                    return false;
-                }
+        let Some(excluded_prefixes) = &self.excluded_prefixes else {
+            return true;
+        };
+        !excluded_prefixes.iter().flatten().any(|excluded| {
+            if excluded.contains(['*', '?']) {
+                match_simple(&format!("{excluded}*"), prefix)
+            } else {
+                prefix.starts_with(excluded)
             }
-        }
-
-        true
+        })
     }
 
     fn prefix_suspended(&self, prefix: &str) -> bool {
-        if self.status.as_deref() == Some("Suspended") {
-            return true;
-        }
-
-        if self.status.as_deref() == Some("Enabled") {
-            if prefix.is_empty() {
-                return false;
-            }
-
-            if let Some(exclude_folders) = self.exclude_folders
-                && exclude_folders
-                && prefix.ends_with('/')
-            {
-                return true;
-            }
-
-            if let Some(ref excluded_prefixes) = self.excluded_prefixes {
-                for sprefix in excluded_prefixes.iter().flatten() {
-                    let pattern = format!("{sprefix}*");
-                    if match_simple(&pattern, prefix) {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        false
+        prefix_state(self, prefix).1
     }
-    fn versioned(&self, prefix: &str) -> bool {
-        self.prefix_enabled(prefix) || self.prefix_suspended(prefix)
+
+    fn versioned(&self, _prefix: &str) -> bool {
+        // Exclusions suspend an enabled prefix, so listings still use versioned semantics.
+        self.enabled() || self.suspended()
     }
+
     fn suspended(&self) -> bool {
         self.status.as_deref() == Some("Suspended")
     }
@@ -118,6 +101,34 @@ mod tests {
         fn suspended(&self) -> bool {
             false
         }
+    }
+
+    #[test]
+    fn prefix_exclusions_keep_listing_and_delete_semantics() {
+        let mut config = VersioningConfiguration {
+            status: Some("Enabled".to_owned()),
+            exclude_folders: Some(true),
+            excluded_prefixes: Some(vec![None, Some("租户/".into()), Some("reports/*/part?".into())]),
+            ..Default::default()
+        };
+        for (key, excluded) in [
+            ("", false),
+            ("folder/", true),
+            ("租户/item", true),
+            ("租户", false),
+            ("reports/2026/part1.csv", true),
+            ("reports/2026/full", false),
+        ] {
+            assert_eq!(prefix_state(&config, key), (!excluded, excluded), "{key}");
+            assert_eq!(config.delete_state(key), (!excluded, false), "{key}");
+            assert!(config.versioned(key), "{key}");
+        }
+        config.status = Some("Suspended".to_owned());
+        assert_eq!(prefix_state(&config, "live"), (false, true));
+        assert!(config.versioned("live"));
+        config.status = None;
+        assert_eq!(prefix_state(&config, "folder/"), (false, false));
+        assert!(!config.versioned("folder/"));
     }
 
     #[test]
