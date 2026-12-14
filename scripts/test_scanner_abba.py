@@ -308,11 +308,19 @@ class ScannerAbbaTest(unittest.TestCase):
         request = self.root / "request.json"
         harness.write_json(request, {})
         marker = self.root / "stubborn.pid"
+        wait = harness.OwnedCommand.wait
+
+        def wait_after_ready(command, timeout):
+            # Interpreter startup must not consume the timeout before the child ignores TERM.
+            wait_for_marker(marker)
+            self.assertFalse(child_released(marker, timeout=0), "worker must hold its lock before timeout")
+            return wait(command, timeout)
+
         try:
-            with patch.dict(os.environ, {"SCANNER_ABBA_TEST_FAULT": "stubborn-child"}):
+            with patch.dict(os.environ, {"SCANNER_ABBA_TEST_FAULT": "stubborn-child"}), \
+                    patch.object(harness.OwnedCommand, "wait", wait_after_ready):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     harness.invoke(self.adapter, "measure", request, 3)
-            wait_for_marker(marker)
             self.assertFalse(marker.with_name(marker.name + ".release").exists())
             self.assertTrue(child_released(marker), "TERM-exited parent left its TERM-ignoring child alive")
         finally:
