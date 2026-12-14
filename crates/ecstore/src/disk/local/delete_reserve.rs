@@ -104,6 +104,7 @@ impl DeleteReserve {
 mod unix {
     use super::*;
     use parking_lot::Mutex;
+    use rand::{Rng, rngs::SmallRng};
     use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
     use std::{
         collections::HashMap,
@@ -236,11 +237,12 @@ mod unix {
             }
             let length = file.seek(SeekFrom::End(0))?;
             let mut remaining = RESERVE_BYTES - length;
+            // Use a fresh stream per reserve so the padding stays incompressible across writes.
+            let mut rng: SmallRng = rand::make_rng();
             let mut bytes = [0_u8; 64 * 1024];
             while remaining != 0 {
                 let count = usize::try_from(remaining.min(64 * 1024)).map_err(io::Error::other)?;
-                // Zero blocks can become holes on transparent-compression filesystems.
-                rand::fill(&mut bytes[..count]);
+                rng.fill_bytes(&mut bytes[..count]);
                 file.write_all(&bytes[..count])?;
                 remaining -= u64::try_from(count).map_err(io::Error::other)?;
             }
@@ -328,6 +330,9 @@ mod unix {
             let initial = std::fs::metadata(&path).expect("reserve metadata");
             assert_eq!(initial.len(), RESERVE_BYTES);
             assert!(initial.blocks() * 512 >= RESERVE_BYTES);
+            let padding = std::fs::read(&path).expect("read reserve padding");
+            let (first, second) = padding.split_at(padding.len() / 2);
+            assert!(first != second, "reserve padding must not repeat the same buffer");
             assert!(owner.is_armed());
             let mut calls = 0;
             let result = owner
