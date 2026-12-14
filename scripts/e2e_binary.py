@@ -244,6 +244,11 @@ def main():
     binary = (options.binary or target_dir / options.profile / ("rustfs.exe" if os.name == "nt" else "rustfs")).resolve()
     try:
         validate_target_directory(target_dir)
+        # Cargo can reuse newer artifacts from another checkout even at the same HEAD.
+        # Keep the public binary path stable and isolate only external build caches.
+        build_dir = Path(os.environ.get("CARGO_BUILD_BUILD_DIR", target_dir))
+        if ROOT not in build_dir.resolve().parents and "{workspace-path-hash}" not in str(build_dir):
+            os.environ["CARGO_BUILD_BUILD_DIR"] = str(build_dir / "rustfs-e2e" / "{workspace-path-hash}")
         requested = feature_set(options.features)
         if options.mode == "build":
             binary.parent.mkdir(parents=True, exist_ok=True)

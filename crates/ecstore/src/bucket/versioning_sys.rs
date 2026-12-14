@@ -102,7 +102,7 @@ impl BucketVersioningSys {
     /// from one [`Self::get_for_write`] lookup.
     pub async fn write_state(bucket: &str, prefix: &str) -> Result<(bool, bool)> {
         let config = Self::get_for_write(bucket).await?;
-        Ok((config.prefix_enabled(prefix), config.prefix_suspended(prefix)))
+        Ok(super::versioning::prefix_state(&config, prefix))
     }
 
     /// Instance-scoped variant of [`Self::get`] (backlog#1052): resolves the
