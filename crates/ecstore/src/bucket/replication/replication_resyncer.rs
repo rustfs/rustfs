@@ -5193,6 +5193,49 @@ fn persist_replication_state_if_current<'a, S: ReplicationStorage>(
     })
 }
 
+fn superseded_replication_state<'a, S: ReplicationStorage>(
+    roi: &'a ReplicateObjectInfo,
+    storage: &'a S,
+    bucket: &'a str,
+    object: &'a str,
+) -> BoxFuture<'a, ReplicationState> {
+    Box::pin(async move {
+        let read_opts = ObjectOptions {
+            version_id: roi.version_id.map(|version_id| version_id.to_string()),
+            ..Default::default()
+        };
+        let state = match storage.get_object_info(bucket, object, &read_opts).await {
+            Ok(current) => current.replication_state(),
+            Err(error) => {
+                // The CAS result is authoritative: a best-effort refetch
+                // failure must not turn a superseded task back into a
+                // retry that can publish the stale generation later.
+                debug!(
+                    event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                    bucket = %bucket,
+                    object = %object,
+                    error = %error,
+                    reason = "source_snapshot_refetch_failed_after_superseded",
+                    "Could not refresh source state after skipping stale replication status update"
+                );
+                roi.replication_state.clone().unwrap_or_default()
+            }
+        };
+        debug!(
+            event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+            bucket = %bucket,
+            object = %object,
+            reason = "source_replication_snapshot_superseded",
+            "Skipped stale replication status update"
+        );
+        state
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplicationAttemptOrigin {
     Live,
@@ -5421,9 +5464,18 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                 clients.push(tgt_client);
             }
 
-            let Ok(writes) = prepare_replica_origins(roi, storage.as_ref(), &clients, &obj_lock_guard).await else {
-                // No transfer may start without a durable record for this generation.
-                return (roi.replication_state.clone().unwrap_or_default(), ReplicationAttemptDisposition::Retry);
+            let writes = match prepare_replica_origins(roi, storage.as_ref(), &clients, &obj_lock_guard).await {
+                Ok(writes) => writes,
+                Err(Error::PreconditionFailed) => {
+                    return (
+                        superseded_replication_state(roi, storage.as_ref(), &bucket, &object).await,
+                        ReplicationAttemptDisposition::Superseded,
+                    );
+                }
+                Err(_) => {
+                    // No transfer may start without a durable record for this generation.
+                    return (roi.replication_state.clone().unwrap_or_default(), ReplicationAttemptDisposition::Retry);
+                }
             };
             for tgt_client in clients {
                 let write = writes.get(&tgt_client.arn).copied().unwrap_or(ReplicaWrite::Replay);
@@ -5432,7 +5484,7 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                 let is_site_peer = tgt_client.is_site_replication_peer();
                 join_set.spawn(async move {
                     let tgt_info = if roi_clone.op_type == ReplicationType::Object {
-                        roi_clone.replicate_object(storage_clone, tgt_client, origin, write).await
+                        roi_clone.replicate_object(storage_clone, tgt_client, write).await
                     } else {
                         roi_clone.replicate_all(storage_clone, tgt_client, manual_resync, write).await
                     };
@@ -5488,7 +5540,7 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
 
             let previous_state = roi.replication_state.clone().unwrap_or_default();
             let mut merged_state = get_replication_state(&rinfos, &previous_state, version_id.clone());
-            let mut replication_status = merged_state.composite_replication_status();
+            let replication_status = merged_state.composite_replication_status();
             let new_replication_internal = merged_state.replication_status_internal.clone();
             let mut object_info = roi.to_object_info();
             let any_target_needs_retry = rinfos.targets.iter().any(target_requires_mrf_retry);
@@ -5558,41 +5610,7 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
                     // callers and leave its worker to publish the terminal status.
                     suppress_terminal_publication = true;
                     disposition = ReplicationAttemptDisposition::Superseded;
-                    let read_opts = ObjectOptions {
-                        version_id: roi.version_id.map(|version_id| version_id.to_string()),
-                        ..Default::default()
-                    };
-                    match storage.get_object_info(&bucket, &object, &read_opts).await {
-                        Ok(current) => {
-                            object_info = current;
-                            merged_state = object_info.replication_state();
-                            replication_status = merged_state.composite_replication_status();
-                        }
-                        Err(error) => {
-                            // The CAS result is authoritative: a best-effort refetch
-                            // failure must not turn a superseded task back into a
-                            // retry that can publish the stale generation later.
-                            debug!(
-                                event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
-                                component = LOG_COMPONENT_ECSTORE,
-                                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                                bucket = %bucket,
-                                object = %object,
-                                error = %error,
-                                reason = "source_snapshot_refetch_failed_after_superseded",
-                                "Could not refresh source state after skipping stale replication status update"
-                            );
-                        }
-                    }
-                    debug!(
-                        event = EVENT_RESYNC_STATUS_UPDATE_SKIPPED,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                        bucket = %bucket,
-                        object = %object,
-                        reason = "source_replication_snapshot_superseded",
-                        "Skipped stale replication status update"
-                    );
+                    merged_state = superseded_replication_state(roi, storage.as_ref(), &bucket, &object).await;
                 }
                 Err(e) => {
                     disposition = ReplicationAttemptDisposition::Retry;
@@ -5748,7 +5766,6 @@ trait ReplicateObjectInfoExt {
         &self,
         storage: Arc<S>,
         tgt_client: Arc<TargetClient>,
-        origin: ReplicationAttemptOrigin,
         write: ReplicaWrite,
     ) -> ReplicatedTargetInfo;
     async fn replicate_all<S: ReplicationStorage>(
@@ -5766,7 +5783,6 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         &self,
         storage: Arc<S>,
         tgt_client: Arc<TargetClient>,
-        origin: ReplicationAttemptOrigin,
         write: ReplicaWrite,
     ) -> ReplicatedTargetInfo {
         async move {
@@ -5956,17 +5972,15 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                 }
                 Err(e) => {
                     let ledger_version_id = ledger_target_version_id(&object_info.user_defined, &tgt_client.arn);
-                    // A failed replay may have committed the PUT before losing its response.
-                    // Fresh writes and unattempted targets must avoid a content match against an older version.
-                    let content_identity: Option<&dyn SiblingLedger> = if write != ReplicaWrite::Initial
-                        && origin == ReplicationAttemptOrigin::MrfReplay
-                        && self.version_id.is_some_and(|id| !id.is_nil())
-                        && object_info.target_replication_status(&tgt_client.arn) == ReplicationStatusType::Failed
-                    {
-                        Some(&storage)
-                    } else {
-                        None
-                    };
+                    // A replay (including fast-retry while still Pending) may have committed the PUT
+                    // before losing its response. Fresh writes, unattempted targets, and unversioned
+                    // objects must avoid a content match against an older version.
+                    let content_identity: Option<&dyn SiblingLedger> =
+                        if write == ReplicaWrite::Replay && self.version_id.is_some_and(|id| !id.is_nil()) {
+                            Some(&storage)
+                        } else {
+                            None
+                        };
                     let identity = replica_identity(&object_info);
                     if let Some(fallback) = replica_head_fallback(
                         &tgt_client,
@@ -9923,6 +9937,396 @@ mod tests {
             }
             assert_eq!(server.join().unwrap().len(), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn purge_with_unknown_baseline_ignores_unrelated_preexisting_target_version() {
+        let (endpoint, server) = spawn_scripted_target_server(2, |line| {
+            if line.starts_with("GET ") && line.contains("versions") {
+                list_versions_response(&[DRIFTED_ASSIGNED_VERSION_ID])
+            } else if line.starts_with("HEAD ") {
+                computed_etag_head_response(DRIFTED_ASSIGNED_VERSION_ID, 4)
+            } else {
+                panic!("unexpected target mutation: {line}");
+            }
+        });
+        let target = test_target_client(endpoint);
+        target.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+        let mut source = purge_source(&[]);
+        let version = Uuid::new_v4();
+        let info = &mut Arc::get_mut(&mut source).unwrap().info;
+        info.version_id = Some(version);
+        let mut metadata = HashMap::new();
+        insert_str(
+            &mut metadata,
+            &target.replica_history_suffix(version),
+            format!("2:{}:unknown", Uuid::new_v4()),
+        );
+        info.user_defined = Arc::new(metadata);
+
+        let result = resolve_purge_replica(&target, "object", &source, VersionIdentityCapability::MintsOwn).await;
+        assert!(matches!(result, PurgeReplicaResolution::Absent));
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn replicate_object_with_outcome_maps_prepare_precondition_failed_to_superseded_and_passes_sibling_ledger_on_pending_live_replay()
+     {
+        use crate::object_api::PutObjReader;
+        use crate::storage_api_contracts::list::{ListOperations, StorageListObjectVersionsInfo, StorageListObjectsV2Info};
+        use crate::storage_api_contracts::namespace::NamespaceLocking;
+        use crate::storage_api_contracts::object::{DeletedObject, ObjectIO, ObjectOperations};
+
+        #[derive(Debug)]
+        struct ReplayTestStorage {
+            lock_manager: Arc<rustfs_lock::GlobalLockManager>,
+            current_info: StdMutex<ObjectInfo>,
+            info_queue: StdMutex<std::collections::VecDeque<ObjectInfo>>,
+            siblings: StdMutex<Vec<ObjectInfo>>,
+            put_metadata_result: StdMutex<Option<Error>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectIO for ReplayTestStorage {
+            type Error = Error;
+            type RangeSpec = HTTPRangeSpec;
+            type HeaderMap = HeaderMap;
+            type ObjectOptions = ObjectOptions;
+            type ObjectInfo = ObjectInfo;
+            type GetObjectReader = GetObjectReader;
+            type PutObjectReader = PutObjReader;
+
+            async fn get_object_reader(
+                &self,
+                _bucket: &str,
+                _object: &str,
+                _range: Option<Self::RangeSpec>,
+                _h: Self::HeaderMap,
+                _opts: &Self::ObjectOptions,
+            ) -> Result<Self::GetObjectReader> {
+                let info = self.current_info.lock().expect("info lock").clone();
+                Ok(GetObjectReader {
+                    stream: Box::new(std::io::Cursor::new(b"body".to_vec())),
+                    object_info: info,
+                    buffered_body: None,
+                    body_source: Default::default(),
+                })
+            }
+
+            async fn put_object(
+                &self,
+                _bucket: &str,
+                _object: &str,
+                _data: &mut Self::PutObjectReader,
+                _opts: &Self::ObjectOptions,
+            ) -> Result<Self::ObjectInfo> {
+                Err(Error::NotImplemented)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectOperations for ReplayTestStorage {
+            type Error = Error;
+            type ObjectInfo = ObjectInfo;
+            type ObjectOptions = ObjectOptions;
+            type FileInfo = rustfs_filemeta::FileInfo;
+            type ObjectToDelete = ObjectToDelete;
+            type DeletedObject = DeletedObject;
+
+            async fn get_object_info(
+                &self,
+                _bucket: &str,
+                _object: &str,
+                _opts: &Self::ObjectOptions,
+            ) -> Result<Self::ObjectInfo> {
+                if let Some(next) = self.info_queue.lock().expect("info queue lock").pop_front() {
+                    return Ok(next);
+                }
+                Ok(self.current_info.lock().expect("info lock").clone())
+            }
+
+            async fn verify_object_integrity(&self, _bucket: &str, _object: &str, _opts: &Self::ObjectOptions) -> Result<()> {
+                Err(Error::NotImplemented)
+            }
+
+            async fn copy_object(
+                &self,
+                _src_bucket: &str,
+                _src_object: &str,
+                _dst_bucket: &str,
+                _dst_object: &str,
+                _src_info: &mut Self::ObjectInfo,
+                _src_opts: &Self::ObjectOptions,
+                _dst_opts: &Self::ObjectOptions,
+            ) -> Result<Self::ObjectInfo> {
+                Err(Error::NotImplemented)
+            }
+
+            async fn delete_object_version(
+                &self,
+                _bucket: &str,
+                _object: &str,
+                _fi: &Self::FileInfo,
+                _force_del_marker: bool,
+            ) -> Result<()> {
+                Err(Error::NotImplemented)
+            }
+
+            async fn delete_object(&self, _bucket: &str, _object: &str, _opts: Self::ObjectOptions) -> Result<Self::ObjectInfo> {
+                Err(Error::NotImplemented)
+            }
+
+            async fn delete_objects(
+                &self,
+                _bucket: &str,
+                _objects: Vec<Self::ObjectToDelete>,
+                _opts: Self::ObjectOptions,
+            ) -> (Vec<Self::DeletedObject>, Vec<Option<Self::Error>>) {
+                (Vec::new(), Vec::new())
+            }
+
+            async fn put_object_metadata(
+                &self,
+                _bucket: &str,
+                _object: &str,
+                _opts: &Self::ObjectOptions,
+            ) -> Result<Self::ObjectInfo> {
+                if let Some(err) = self.put_metadata_result.lock().expect("result lock").clone() {
+                    return Err(err);
+                }
+                Ok(self.current_info.lock().expect("info lock").clone())
+            }
+
+            async fn get_object_tags(&self, _bucket: &str, _object: &str, _opts: &Self::ObjectOptions) -> Result<String> {
+                Err(Error::NotImplemented)
+            }
+
+            async fn put_object_tags(
+                &self,
+                _bucket: &str,
+                _object: &str,
+                _tags: &str,
+                _opts: &Self::ObjectOptions,
+            ) -> Result<Self::ObjectInfo> {
+                Err(Error::NotImplemented)
+            }
+
+            async fn delete_object_tags(
+                &self,
+                _bucket: &str,
+                _object: &str,
+                _opts: &Self::ObjectOptions,
+            ) -> Result<Self::ObjectInfo> {
+                Err(Error::NotImplemented)
+            }
+
+            async fn add_partial(&self, _bucket: &str, _object: &str, _version_id: &str) -> Result<()> {
+                Err(Error::NotImplemented)
+            }
+
+            async fn transition_object(&self, _bucket: &str, _object: &str, _opts: &Self::ObjectOptions) -> Result<()> {
+                Err(Error::NotImplemented)
+            }
+
+            async fn restore_transitioned_object(
+                self: Arc<Self>,
+                _bucket: &str,
+                _object: &str,
+                _opts: &Self::ObjectOptions,
+            ) -> Result<()> {
+                Err(Error::NotImplemented)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ListOperations for ReplayTestStorage {
+            type Error = Error;
+            type ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>;
+            type ListObjectVersionsInfo = StorageListObjectVersionsInfo<ObjectInfo>;
+            type ObjectInfoOrErr = StorageObjectInfoOrErr<ObjectInfo, Error>;
+            type WalkOptions = WalkOptions;
+            type WalkCancellation = CancellationToken;
+            type WalkResultSender = tokio::sync::mpsc::Sender<StorageObjectInfoOrErr<ObjectInfo, Error>>;
+
+            async fn list_objects_v2(
+                self: Arc<Self>,
+                _bucket: &str,
+                _prefix: &str,
+                _continuation_token: Option<String>,
+                _delimiter: Option<String>,
+                _max_keys: i32,
+                _fetch_owner: bool,
+                _start_after: Option<String>,
+                _incl_deleted: bool,
+            ) -> Result<Self::ListObjectsV2Info> {
+                Err(Error::NotImplemented)
+            }
+
+            async fn list_object_versions(
+                self: Arc<Self>,
+                _bucket: &str,
+                _prefix: &str,
+                _marker: Option<String>,
+                _version_marker: Option<String>,
+                _delimiter: Option<String>,
+                _max_keys: i32,
+            ) -> Result<Self::ListObjectVersionsInfo> {
+                Ok(StorageListObjectVersionsInfo {
+                    objects: self.siblings.lock().expect("siblings lock").clone(),
+                    ..Default::default()
+                })
+            }
+
+            async fn walk(
+                self: Arc<Self>,
+                _rx: Self::WalkCancellation,
+                _bucket: &str,
+                _prefix: &str,
+                _result: Self::WalkResultSender,
+                _opts: Self::WalkOptions,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl NamespaceLocking for ReplayTestStorage {
+            type Error = Error;
+            type NamespaceLock = rustfs_lock::NamespaceLockWrapper;
+
+            async fn new_ns_lock(&self, bucket: &str, object: &str) -> Result<Self::NamespaceLock> {
+                let lock = rustfs_lock::NamespaceLock::with_local_manager("replay-test".to_string(), self.lock_manager.clone());
+                Ok(rustfs_lock::NamespaceLockWrapper::new(
+                    lock,
+                    rustfs_lock::ObjectKey::new(bucket.to_string(), object.to_string()),
+                    "replay-test".to_string(),
+                ))
+            }
+        }
+
+        // Part 1: prepare_replica_origins PreconditionFailed maps to Superseded (while other errors map to Retry).
+        let (endpoint1, server1) = spawn_scripted_target_server(0, |_| empty_response("500 Unexpected"));
+        let target1 = test_target_client(endpoint1);
+        register_test_target(&target1).await;
+
+        let version = Uuid::new_v4();
+        let pending_status = format!("{}=PENDING;", target1.arn);
+        let completed_status = format!("{}=COMPLETED;", target1.arn);
+        let mut roi = ReplicateObjectInfo {
+            bucket: "source".to_string(),
+            name: "object".to_string(),
+            version_id: Some(version),
+            op_type: ReplicationType::Object,
+            replication_status: ReplicationStatusType::Pending,
+            replication_status_internal: Some(pending_status.clone()),
+            target_statuses: HashMap::from([(target1.arn.clone(), ReplicationStatusType::Pending)]),
+            dsc: replicate_decision_for_admitted_targets(std::slice::from_ref(&target1.arn)),
+            etag: Some(DRIFTED_ETAG.to_string()),
+            size: 4,
+            actual_size: 4,
+            ..Default::default()
+        };
+        let pending_info = ObjectInfo {
+            bucket: "source".to_string(),
+            name: "object".to_string(),
+            version_id: Some(version),
+            replication_status_internal: Some(pending_status),
+            etag: Some(DRIFTED_ETAG.to_string()),
+            size: 4,
+            actual_size: 4,
+            ..Default::default()
+        };
+        let completed_info = ObjectInfo {
+            replication_status_internal: Some(completed_status),
+            ..pending_info.clone()
+        };
+        let storage1 = Arc::new(ReplayTestStorage {
+            lock_manager: Arc::new(rustfs_lock::GlobalLockManager::new()),
+            current_info: StdMutex::new(pending_info.clone()),
+            info_queue: StdMutex::new(std::collections::VecDeque::from([pending_info, completed_info])),
+            siblings: StdMutex::new(Vec::new()),
+            put_metadata_result: StdMutex::new(Some(Error::PreconditionFailed)),
+        });
+
+        let (state, disposition) = replicate_object_with_outcome(&roi, storage1.clone(), ReplicationAttemptOrigin::Live).await;
+        assert_eq!(disposition, ReplicationAttemptDisposition::Superseded);
+        assert_eq!(state.composite_replication_status(), ReplicationStatusType::Completed);
+
+        *storage1.put_metadata_result.lock().expect("result lock") = Some(Error::ErasureReadQuorum);
+        let (_, retry_disposition) = replicate_object_with_outcome(&roi, storage1, ReplicationAttemptOrigin::Live).await;
+        assert_eq!(retry_disposition, ReplicationAttemptDisposition::Retry);
+        server1.join().unwrap();
+
+        // Part 2: fast-retry Live Replay while Pending disowns sibling ledger versions via content_identity.
+        let (endpoint2, server2) = spawn_scripted_target_server(4, |line| {
+            if line.starts_with("HEAD ") && !line.contains(&format!("versionId={DRIFTED_ASSIGNED_VERSION_ID}")) {
+                empty_response("404 Not Found")
+            } else if line.starts_with("HEAD ") {
+                computed_etag_head_response(DRIFTED_ASSIGNED_VERSION_ID, 4).replace(COMPUTED_REPLICA_ETAG, DRIFTED_ETAG)
+            } else if line.starts_with("GET ") && line.contains("versions") {
+                list_versions_response(&[DRIFTED_ASSIGNED_VERSION_ID])
+            } else if line.starts_with("PUT ") {
+                format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"{DRIFTED_ETAG}\"\r\nx-amz-version-id: new-target-v2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            } else {
+                panic!("unexpected target request: {line}");
+            }
+        });
+        let target2 = test_target_client(endpoint2);
+        target2.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+        register_test_target(&target2).await;
+
+        let v1 = Uuid::new_v4();
+        let v2 = Uuid::new_v4();
+        let mut sibling_meta = HashMap::new();
+        insert_str(
+            &mut sibling_meta,
+            &format!("{SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX}{}", target2.arn),
+            DRIFTED_ASSIGNED_VERSION_ID.to_string(),
+        );
+        let sibling_v1 = ObjectInfo {
+            bucket: "source".to_string(),
+            name: "object".to_string(),
+            version_id: Some(v1),
+            user_defined: Arc::new(sibling_meta),
+            ..Default::default()
+        };
+
+        let mut v2_meta = HashMap::new();
+        insert_str(&mut v2_meta, &target2.replica_history_suffix(v2), format!("2:{}:unknown", Uuid::new_v4()));
+        let v2_pending = format!("{}=PENDING;", target2.arn);
+        roi.version_id = Some(v2);
+        roi.replication_status_internal = Some(v2_pending.clone());
+        roi.target_statuses = HashMap::from([(target2.arn.clone(), ReplicationStatusType::Pending)]);
+        roi.dsc = replicate_decision_for_admitted_targets(std::slice::from_ref(&target2.arn));
+
+        let storage2 = Arc::new(ReplayTestStorage {
+            lock_manager: Arc::new(rustfs_lock::GlobalLockManager::new()),
+            current_info: StdMutex::new(ObjectInfo {
+                bucket: "source".to_string(),
+                name: "object".to_string(),
+                version_id: Some(v2),
+                replication_status_internal: Some(v2_pending),
+                etag: Some(DRIFTED_ETAG.to_string()),
+                size: 4,
+                actual_size: 4,
+                user_defined: Arc::new(v2_meta),
+                ..Default::default()
+            }),
+            info_queue: StdMutex::new(std::collections::VecDeque::new()),
+            siblings: StdMutex::new(vec![sibling_v1]),
+            put_metadata_result: StdMutex::new(None),
+        });
+
+        let (state2, disposition2) = replicate_object_with_outcome(&roi, storage2, ReplicationAttemptOrigin::Live).await;
+        assert_eq!(disposition2, ReplicationAttemptDisposition::Persisted);
+        assert_eq!(state2.composite_replication_status(), ReplicationStatusType::Completed);
+        let seen = server2.join().unwrap();
+        assert!(
+            seen.iter().any(|line| line.starts_with("PUT ")),
+            "v2 must proceed to PUT after disowning sibling v1: {seen:?}"
+        );
     }
 
     #[tokio::test]

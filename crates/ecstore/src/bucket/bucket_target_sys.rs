@@ -2602,10 +2602,12 @@ impl TargetClient {
                         .any(|entry| entry == digest.as_bytes())
                 })
         };
-        // An independent destination can encrypt plaintext on receipt, changing
-        // the ETag. A new version without our marker cannot prove a failed PUT.
-        let could_be_replica =
-            |head: &HeadObjectOutput| history_before_write.is_some() || head_could_hold_replica(head, identity);
+        // A parsed baseline disowns pre-existing versions, so any remaining
+        // unmarked version is new and may be a replica whose ETag changed on
+        // an encrypting destination or whose marker was dropped. Without a
+        // baseline, only versions that match the source identity count as
+        // unmarked replica candidates.
+        let could_be_replica = |head: &HeadObjectOutput| history.is_some() || head_could_hold_replica(head, identity);
         let finish = |replica: Option<(String, HeadObjectOutput)>, has_unmarked_candidate| {
             if replica.is_none() && has_unmarked_candidate {
                 Err(Box::new(SdkError::construction_failure(ReplicaOriginIndeterminate::UnmarkedVersion)))
@@ -2632,12 +2634,18 @@ impl TargetClient {
                 }
                 assigned
             }
-            // The current-version HEAD can require a different permission
-            // from an explicit version, so still try the version listing.
+            // The current-version HEAD can require a different permission (403),
+            // have no live head (404), or hit a delete marker (405), so still
+            // try the version listing.
             Err(error)
                 if error
                     .raw_response()
-                    .is_some_and(|response| matches!(response.status().as_u16(), 403 | 404)) =>
+                    .is_some_and(|response| matches!(response.status().as_u16(), 403..=405))
+                    || (error.raw_response().is_none()
+                        && error
+                            .as_service_error()
+                            .and_then(|se| se.code())
+                            .is_some_and(|code| code.eq_ignore_ascii_case("MethodNotAllowed") || code == "405")) =>
             {
                 None
             }
@@ -6394,6 +6402,198 @@ mod tests {
         down_stop.send(()).expect("offline test HTTP server should be running");
         let _ = ok_server.join().expect("online test HTTP server should stop");
         let _ = down_server.join().expect("offline test HTTP server should stop");
+    }
+
+    #[derive(Clone)]
+    struct ScriptedS3Connector {
+        responder: Arc<dyn Fn(&HttpRequest) -> HttpResponse + Send + Sync>,
+    }
+
+    impl std::fmt::Debug for ScriptedS3Connector {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ScriptedS3Connector").finish_non_exhaustive()
+        }
+    }
+
+    impl SmithyHttpConnector for ScriptedS3Connector {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            HttpConnectorFuture::ready(Ok((self.responder)(&request)))
+        }
+    }
+
+    fn scripted_target_client(responder: impl Fn(&HttpRequest) -> HttpResponse + Send + Sync + 'static) -> TargetClient {
+        let connector = SharedHttpConnector::new(ScriptedS3Connector {
+            responder: Arc::new(responder),
+        });
+        let http_client = http_client_fn(move |_settings, _components| connector.clone());
+        let client = s3_client_for_endpoint_test("https://localhost:443".to_string(), Some(http_client));
+        TargetClient {
+            source_bucket: "bucket".to_owned(),
+            capabilities: Default::default(),
+            endpoint: "https://localhost:443".to_string(),
+            credentials: None,
+            bucket: "target-bucket".to_string(),
+            storage_class: String::new(),
+            disable_proxy: false,
+            arn: "arn:rustfs:replication:us-east-1:target:bucket".to_string(),
+            reset_id: String::new(),
+            site_peer_deployment_id: String::new(),
+            secure: true,
+            health_check_duration: Duration::from_secs(5),
+            replicate_sync: false,
+            client: Arc::new(client),
+            timeouts: TargetRequestTimeouts::default(),
+        }
+    }
+
+    fn s3_http_response(status: u16, headers: &[(&str, &str)], body: &str) -> HttpResponse {
+        let mut response = HttpResponse::new(
+            aws_smithy_runtime_api::http::StatusCode::try_from(status).expect("valid HTTP status"),
+            SdkBody::from(body.as_bytes().to_vec()),
+        );
+        for (name, value) in headers {
+            response.headers_mut().insert((*name).to_string(), (*value).to_string());
+        }
+        response
+    }
+
+    fn list_versions_xml(version_ids: &[&str]) -> String {
+        let versions = version_ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                format!(
+                    "<Version><Key>object</Key><VersionId>{id}</VersionId><IsLatest>{}</IsLatest><LastModified>2026-09-06T10:00:0{index}.000Z</LastModified><ETag>&quot;other-etag&quot;</ETag><Size>8</Size><StorageClass>STANDARD</StorageClass></Version>",
+                    index == 0
+                )
+            })
+            .collect::<String>();
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>target-bucket</Name><Prefix>object</Prefix><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{versions}</ListVersionsResult>"
+        )
+    }
+
+    #[tokio::test]
+    async fn replica_with_source_version_unknown_baseline_ignores_unrelated_versions() {
+        let source_version = Uuid::new_v4();
+        let write_id = Uuid::new_v4();
+        let unknown_record = format!("2:{write_id}:unknown");
+        let etag = Arc::new(std::sync::Mutex::new("\"unrelated-etag\"".to_string()));
+        let sse = Arc::new(std::sync::Mutex::new(Option::<&'static str>::None));
+        let listed_versions = Arc::new(std::sync::Mutex::new(vec!["pre-existing".to_string()]));
+        let etag_ref = Arc::clone(&etag);
+        let sse_ref = Arc::clone(&sse);
+        let listed_ref = Arc::clone(&listed_versions);
+
+        let target = scripted_target_client(move |req| {
+            let uri = req.uri().to_string();
+            if req.method() == "GET" && uri.contains("versions") {
+                let ids = listed_ref.lock().expect("listed lock").clone();
+                let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                return s3_http_response(200, &[("content-type", "application/xml")], &list_versions_xml(&id_refs));
+            }
+            assert_eq!(req.method(), "HEAD");
+            let current_etag = etag_ref.lock().expect("etag lock").clone();
+            let mut headers = vec![
+                ("etag", current_etag.as_str()),
+                ("content-length", "8"),
+                ("x-amz-version-id", "pre-existing"),
+            ];
+            if let Some(algo) = *sse_ref.lock().expect("sse lock") {
+                headers.push(("x-amz-server-side-encryption", algo));
+            }
+            if uri.contains("versionId=new-kms") {
+                headers[2] = ("x-amz-version-id", "new-kms");
+            }
+            s3_http_response(200, &headers, "")
+        });
+
+        let identity = Some(ReplicaIdentity::Etag("source-etag"));
+        let unrelated = target
+            .replica_with_source_version("object", source_version, identity, Some(&unknown_record), &HashSet::new())
+            .await
+            .expect("unrelated pre-existing version under unknown baseline must not wedge");
+        assert!(unrelated.is_none());
+
+        *etag.lock().expect("etag lock") = "\"source-etag\"".to_string();
+        let matching = target
+            .replica_with_source_version("object", source_version, identity, Some(&unknown_record), &HashSet::new())
+            .await
+            .expect_err("matching unmarked version under unknown baseline must remain indeterminate");
+        assert!(
+            std::error::Error::source(matching.as_ref())
+                .and_then(|cause| cause.downcast_ref::<ReplicaOriginIndeterminate>())
+                .is_some_and(|cause| matches!(cause, ReplicaOriginIndeterminate::UnmarkedVersion))
+        );
+
+        *etag.lock().expect("etag lock") = "\"kms-etag\"".to_string();
+        *sse.lock().expect("sse lock") = Some("aws:kms");
+        let baseline = target
+            .replica_history_before_write("object")
+            .await
+            .expect("capture pre-existing KMS baseline");
+        let baseline_record = format!("2:{write_id}:{baseline}");
+        let disowned_only = target
+            .replica_with_source_version("object", source_version, identity, Some(&baseline_record), &HashSet::new())
+            .await
+            .expect("baseline-disowned KMS version must not wedge");
+        assert!(disowned_only.is_none());
+
+        listed_versions.lock().expect("listed lock").push("new-kms".to_string());
+        let new_unmarked_kms = target
+            .replica_with_source_version("object", source_version, identity, Some(&baseline_record), &HashSet::new())
+            .await
+            .expect_err("new unmarked KMS version after baseline must fail closed");
+        assert!(
+            std::error::Error::source(new_unmarked_kms.as_ref())
+                .and_then(|cause| cause.downcast_ref::<ReplicaOriginIndeterminate>())
+                .is_some_and(|cause| matches!(cause, ReplicaOriginIndeterminate::UnmarkedVersion))
+        );
+    }
+
+    #[tokio::test]
+    async fn replica_with_source_version_tolerates_405_on_current_version_head() {
+        let source_version = Uuid::new_v4();
+        let write_id = Uuid::new_v4();
+        let unknown_record = format!("2:{write_id}:unknown");
+        let write_id_header = write_id.hyphenated().to_string();
+        let include_marker = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let include_marker_ref = Arc::clone(&include_marker);
+
+        let target = scripted_target_client(move |req| {
+            let uri = req.uri().to_string();
+            if req.method() == "GET" && uri.contains("versions") {
+                return s3_http_response(200, &[("content-type", "application/xml")], &list_versions_xml(&["assigned-v1"]));
+            }
+            assert_eq!(req.method(), "HEAD");
+            if !uri.contains("versionId=") {
+                return s3_http_response(405, &[("x-amz-delete-marker", "true")], "");
+            }
+            let mut headers = vec![
+                ("etag", "\"other-etag\""),
+                ("content-length", "8"),
+                ("x-amz-version-id", "assigned-v1"),
+            ];
+            if include_marker_ref.load(std::sync::atomic::Ordering::SeqCst) {
+                headers.push(("x-amz-meta-rustfs-replication-source-version", write_id_header.as_str()));
+            }
+            s3_http_response(200, &headers, "")
+        });
+
+        let identity = Some(ReplicaIdentity::Etag("source-etag"));
+        let found = target
+            .replica_with_source_version("object", source_version, identity, Some(&unknown_record), &HashSet::new())
+            .await
+            .expect("405 current-version delete marker must fall through to version listing")
+            .expect("marked historical version should be found");
+        assert_eq!(found.0, "assigned-v1");
+
+        include_marker.store(false, std::sync::atomic::Ordering::SeqCst);
+        let absent = target
+            .replica_with_source_version("object", source_version, identity, Some(&unknown_record), &HashSet::new())
+            .await
+            .expect("405 current-version delete marker with unrelated older version should return Ok(None)");
+        assert!(absent.is_none());
     }
 
     #[test]
