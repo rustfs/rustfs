@@ -65,7 +65,7 @@ def source_identity():
                 for child in target.rglob("*"):
                     if child.is_dir() and not child.is_symlink():
                         continue
-                    if child.is_dir() or str(child.relative_to(ROOT)) not in paths:
+                    if child.is_dir() or child.relative_to(ROOT).as_posix() not in paths:
                         raise ValueError(f"Directory link contains an unrecorded input: {child}")
                 digest.update(b"directory\0" + str(target.relative_to(ROOT)).encode("utf-8") + b"\0")
                 continue
