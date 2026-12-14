@@ -532,18 +532,40 @@ impl MrfQueue {
 /// Append one encoded record to `out`.
 pub(crate) fn encode_intent(intent: &MrfIntent, out: &mut Vec<u8>) -> bool {
     let start = out.len();
-    match encode_intent_to_writer(intent, out) {
-        Ok(true) => true,
-        _ => {
-            out.truncate(start);
-            false
-        }
+    // A buffered record needs only one CRC update. The digest writer below
+    // still streams each field without allocating a second record.
+    if let Ok(true) = encode_intent_body(intent, |bytes| out.write_all(bytes))
+        && let Some(checksum) = record_crc(&out[start..])
+    {
+        out.extend_from_slice(&checksum.to_le_bytes());
+        true
+    } else {
+        out.truncate(start);
+        false
     }
+}
+
+fn record_crc(bytes: &[u8]) -> Option<u32> {
+    u32::try_from(crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32IsoHdlc, bytes)).ok()
 }
 
 // A caller supplying a fallible writer must discard its output after an
 // error; only the Vec adapter above can roll back its own partial record.
 fn encode_intent_to_writer(intent: &MrfIntent, out: &mut impl Write) -> io::Result<bool> {
+    let mut crc = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc);
+    if !encode_intent_body(intent, |bytes| {
+        out.write_all(bytes)?;
+        crc.update(bytes);
+        Ok(())
+    })? {
+        return Ok(false);
+    }
+    let checksum = u32::try_from(crc.finalize()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid MRF CRC"))?;
+    out.write_all(&checksum.to_le_bytes())?;
+    Ok(true)
+}
+
+fn encode_intent_body(intent: &MrfIntent, mut write_record: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<bool> {
     let Ok(bucket_len) = u32::try_from(intent.bucket.len()) else {
         return Ok(false);
     };
@@ -566,57 +588,47 @@ fn encode_intent_to_writer(intent: &MrfIntent, out: &mut impl Write) -> io::Resu
         },
         None => None,
     };
-    let mut crc = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc);
-    {
-        let mut write_record = |bytes: &[u8]| -> io::Result<()> {
-            out.write_all(bytes)?;
-            crc.update(bytes);
-            Ok(())
-        };
-        write_record(&[MRF_JOURNAL_FORMAT])?;
-        write_record(&[if purge.is_some() {
-            MRF_JOURNAL_VERSION_DELETE_MARKER_PURGE
-        } else if scope.is_some() {
-            MRF_JOURNAL_VERSION_SCOPED
-        } else {
-            MRF_JOURNAL_VERSION
-        }])?;
-        write_record(&[match intent.kind {
-            rustfs_common::mrf_channel::MrfKind::DecodeFailure => 1,
-            rustfs_common::mrf_channel::MrfKind::MetadataCorruption => 2,
-            rustfs_common::mrf_channel::MrfKind::PartialWrite => 3,
-            rustfs_common::mrf_channel::MrfKind::DeleteMarkerPurge => 4,
-        }])?;
-        write_record(&[intent.attempts])?;
-        write_record(&intent.enqueued_at_ms.to_le_bytes())?;
-        match version_id {
-            Some(bytes) => {
-                write_record(&[1])?;
-                write_record(&bytes)?;
-            }
-            None => write_record(&[0])?,
+    write_record(&[MRF_JOURNAL_FORMAT])?;
+    write_record(&[if purge.is_some() {
+        MRF_JOURNAL_VERSION_DELETE_MARKER_PURGE
+    } else if scope.is_some() {
+        MRF_JOURNAL_VERSION_SCOPED
+    } else {
+        MRF_JOURNAL_VERSION
+    }])?;
+    write_record(&[match intent.kind {
+        rustfs_common::mrf_channel::MrfKind::DecodeFailure => 1,
+        rustfs_common::mrf_channel::MrfKind::MetadataCorruption => 2,
+        rustfs_common::mrf_channel::MrfKind::PartialWrite => 3,
+        rustfs_common::mrf_channel::MrfKind::DeleteMarkerPurge => 4,
+    }])?;
+    write_record(&[intent.attempts])?;
+    write_record(&intent.enqueued_at_ms.to_le_bytes())?;
+    match version_id {
+        Some(bytes) => {
+            write_record(&[1])?;
+            write_record(&bytes)?;
         }
-        if let Some(scope) = scope {
-            write_record(&scope.pool_index.to_le_bytes())?;
-            write_record(&scope.set_index.to_le_bytes())?;
-        }
-        write_record(&bucket_len.to_le_bytes())?;
-        write_record(&object_len.to_le_bytes())?;
-        write_record(intent.bucket.as_bytes())?;
-        write_record(intent.object.as_bytes())?;
-        if let Some(purge) = purge {
-            let Some(marker_len) = marker_len else {
-                return Ok(false);
-            };
-            write_record(purge.bucket_incarnation_id.as_bytes())?;
-            write_record(purge.marker_incarnation_id.as_bytes())?;
-            write_record(&purge.marker_identity)?;
-            write_record(&marker_len.to_le_bytes())?;
-            write_record(&purge.marker)?;
-        }
+        None => write_record(&[0])?,
     }
-    let checksum = u32::try_from(crc.finalize()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid MRF CRC"))?;
-    out.write_all(&checksum.to_le_bytes())?;
+    if let Some(scope) = scope {
+        write_record(&scope.pool_index.to_le_bytes())?;
+        write_record(&scope.set_index.to_le_bytes())?;
+    }
+    write_record(&bucket_len.to_le_bytes())?;
+    write_record(&object_len.to_le_bytes())?;
+    write_record(intent.bucket.as_bytes())?;
+    write_record(intent.object.as_bytes())?;
+    if let Some(purge) = purge {
+        let Some(marker_len) = marker_len else {
+            return Ok(false);
+        };
+        write_record(purge.bucket_incarnation_id.as_bytes())?;
+        write_record(purge.marker_incarnation_id.as_bytes())?;
+        write_record(&purge.marker_identity)?;
+        write_record(&marker_len.to_le_bytes())?;
+        write_record(&purge.marker)?;
+    }
     Ok(true)
 }
 
@@ -751,9 +763,7 @@ fn decode_one(data: &[u8]) -> Option<(JournalRecord<'_>, usize)> {
     if data.len() < record_end {
         return None;
     }
-    let mut hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc);
-    hasher.update(&data[..body_end]);
-    if u32::try_from(hasher.finalize()).ok()? != u32::from_le_bytes(data[body_end..record_end].try_into().ok()?) {
+    if record_crc(&data[..body_end])? != u32::from_le_bytes(data[body_end..record_end].try_into().ok()?) {
         return None;
     }
     Some((
@@ -3914,13 +3924,18 @@ mod tests {
                 "010304000068e5cf8b010000010707070707070707070707070707070702000000030000000100000001000000626f00000000000000000000000000000001000000000000000000000000000000010909090909090909090909090909090909090909090909090909090909090909020000000102304b263e",
             ),
         ];
+        let mut journal = Vec::new();
         for (intent, expected_hex) in cases {
             let encoded = encoded_payload(&intent);
+            let start = journal.len();
+            assert!(encode_intent(&intent, &mut journal));
+            assert_eq!(&journal[start..], encoded);
             let actual_hex: String = encoded.iter().map(|byte| format!("{byte:02x}")).collect();
             assert_eq!(actual_hex, expected_hex);
             let expected_digest: [u8; 32] = sha2::Sha256::digest(&encoded).into();
             assert_eq!(intent_digest(&intent), Some(expected_digest));
         }
+        assert!(journal_is_complete(&journal));
     }
 
     #[test]

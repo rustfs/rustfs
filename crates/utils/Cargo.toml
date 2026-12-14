@@ -70,6 +70,9 @@ name = "hash_hotpath_benchmark"
 harness = false
 required-features = ["hash", "http", "path"]
 
+[target.'cfg(miri)'.dependencies]
+sha1.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, optional = true, features = ["Win32_Storage_FileSystem"] }
 

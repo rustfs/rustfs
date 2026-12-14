@@ -32,6 +32,12 @@ on:
     # 08:27 UTC daily — staggered clear of existing nightly and weekly lanes.
     - cron: "27 8 * * *"
   workflow_dispatch:
+    inputs:
+      jobs:
+        description: Verification suite
+        type: choice
+        default: all
+        options: [all, kani, mcdc]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
@@ -47,6 +53,7 @@ env:
 jobs:
   kani:
     name: Kani bounded model checking
+    if: inputs.jobs != 'mcdc'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -154,10 +161,14 @@ jobs:
 
   mcdc:
     name: Nightly MC/DC coverage
+    if: inputs.jobs != 'kani'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: nightly
+      # Keep instrumented ecstore test builds within the hosted runner's memory budget.
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - name: Reclaim hosted runner disk space
         run: |
@@ -174,6 +185,7 @@ jobs:
         with:
           rust-version: nightly
           cache-shared-key: ci-mcdc-hosted
+          install-fast-linker: 'true'
           cache-save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
           install-build-packaging-tools: 'false'
           install-test-tools: 'false'
@@ -192,6 +204,13 @@ jobs:
           set -euo pipefail
           probe_dir="$(mktemp -d)"
           trap 'rm -rf "$probe_dir"' EXIT
+          # Use reclaimed runner space for the peak of the instrumented ecstore build.
+          sudo install -m 600 /dev/null "$probe_dir/swap"
+          sudo fallocate -l 12G "$probe_dir/swap"
+          sudo mkswap "$probe_dir/swap"
+          sudo swapon "$probe_dir/swap"
+          trap 'sudo swapoff "$probe_dir/swap" && rm -rf "$probe_dir"' EXIT
+          free -h
           probe_src='pub fn probe(a: bool, b: bool) -> bool { a && b }'
           cov_flags=()
           extra_rustflags=""

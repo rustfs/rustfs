@@ -688,8 +688,22 @@ class PyIcebergSmokeConfigTest(unittest.TestCase):
                 events.append("scan")
                 return FakeArrowTable()
 
+        class FakeTransaction:
+            def __enter__(self) -> "FakeTransaction":
+                events.append("transaction")
+                return self
+
+            def __exit__(self, *_args: object) -> bool:
+                return False
+
+            def upgrade_table_version(self, version: int) -> None:
+                events.append(f"upgrade:{version}")
+
+            def append(self, rows: object) -> None:
+                events.append("transaction-append")
+
         class FakeTable:
-            metadata = SimpleNamespace(location="s3://lake/tables/table-id")
+            metadata = SimpleNamespace(location="s3://lake/tables/table-id", format_version=2, last_sequence_number=1)
 
             def append(self, rows: object) -> None:
                 events.append("append")
@@ -697,14 +711,28 @@ class PyIcebergSmokeConfigTest(unittest.TestCase):
             def scan(self) -> FakeScan:
                 return FakeScan()
 
+            def transaction(self) -> FakeTransaction:
+                return FakeTransaction()
+
         class FakeCatalog:
-            def create_table(self, identifier: tuple[str, str], *, schema: object) -> FakeTable:
+            def __init__(self) -> None:
+                self.tables: set[tuple[str, str]] = set()
+
+            def create_table(self, identifier: tuple[str, str], *, schema: object, properties: object = None) -> FakeTable:
                 events.append(f"create:{'.'.join(identifier)}")
+                self.tables.add(identifier)
                 return FakeTable()
 
             def load_table(self, identifier: tuple[str, str]) -> FakeTable:
                 events.append(f"load:{'.'.join(identifier)}")
                 return FakeTable()
+
+            def table_exists(self, identifier: tuple[str, str]) -> bool:
+                return identifier in self.tables
+
+            def drop_table(self, identifier: tuple[str, str]) -> None:
+                events.append(f"drop:{'.'.join(identifier)}")
+                self.tables.discard(identifier)
 
         deps = SimpleNamespace(pyarrow=FakePyArrow(), load_catalog=lambda *_args, **_kwargs: FakeCatalog())
         storage_credential = pyiceberg_smoke.StorageCredential(
@@ -746,6 +774,23 @@ class PyIcebergSmokeConfigTest(unittest.TestCase):
                                             with redirect_stdout(StringIO()):
                                                 pyiceberg_smoke.run_smoke(args, deps)
         return events
+
+    def test_upgrade_and_append_checks_the_persisted_counter_and_cleans_up(self) -> None:
+        catalog = mock.MagicMock()
+        rows = mock.Mock()
+        v1, v2 = mock.MagicMock(), mock.MagicMock()
+        v1.metadata.format_version = 1
+        v2.metadata.format_version = 2
+        v2.metadata.last_sequence_number = 0
+        v2.scan.return_value.to_arrow.return_value.to_pylist.return_value = pyiceberg_smoke.SMOKE_ROWS
+        catalog.load_table.side_effect = [v1, v2]
+        with self.assertRaisesRegex(RuntimeError, "first v2 sequence"):
+            pyiceberg_smoke.verify_upgrade_with_append(catalog, "sales", rows)
+        identifier = catalog.create_table.call_args.args[0]
+        catalog.create_table.assert_called_once_with(identifier, schema=rows.schema, properties={"format-version": "1"})
+        transaction = v1.transaction.return_value.__enter__.return_value
+        self.assertEqual(transaction.method_calls, [mock.call.upgrade_table_version(2), mock.call.append(rows)])
+        catalog.drop_table.assert_called_once_with(identifier)
 
     def test_run_smoke_rejects_equal_row_count_with_different_data(self) -> None:
         args = self.parse_with_args(["--bucket", "lake", "--namespace", "sales", "--table", "orders"])
