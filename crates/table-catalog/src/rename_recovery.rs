@@ -153,11 +153,15 @@ impl RecoveryScan {
             let mut buckets = BTreeSet::new();
             let mut discovery_failed = false;
             for _ in 0..SCAN_BATCH_SIZE {
-                if cancellation.is_cancelled() {
-                    break;
-                }
                 let previous = self.cursor.clone();
-                match store.next_table_bucket_for_rename_recovery(&mut self.cursor).await {
+                // Discovery only lists and reads. Its cursor is local to this worker,
+                // so a restart can rediscover every pending intent from the beginning.
+                let entry = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return,
+                    entry = store.next_table_bucket_for_rename_recovery(&mut self.cursor) => entry,
+                };
+                match entry {
                     Ok(Some(entry)) => {
                         if entry.active_rename_id.is_none() {
                             self.retries.remove(&entry.table_bucket);
