@@ -336,6 +336,11 @@ pub(crate) mod rpc_consumer {
         pub(crate) use rustfs_ecstore::api::disk::{BackgroundPipeWriter, BackgroundReaderStream, background_pipe};
         pub(crate) use rustfs_ecstore::api::rpc::with_rpc_background_request;
         pub(crate) const DEFAULT_READ_BUFFER_SIZE: usize = super::super::DEFAULT_READ_BUFFER_SIZE;
+        #[cfg(test)]
+        pub(crate) use super::super::ecstore_disk::{
+            INTERNODE_MMAP_READ_MAX_BYTES, global_internode_in_flight_read_budget_used_bytes,
+        };
+        pub(crate) use super::super::ecstore_disk::{InternodeReadHeadroomPermit, try_reserve_internode_mmap_read_headroom};
         pub(crate) use super::super::ecstore_rpc::{StreamAuthMacTemplate, StreamAuthVersion, StreamResponseAuthDomain};
         #[cfg(test)]
         pub(crate) use super::super::ecstore_rpc::{verify_stream_auth_data_frame, verify_stream_auth_eof_frame};
@@ -349,14 +354,11 @@ pub(crate) mod rpc_consumer {
         pub(crate) use super::super::storage_contracts::{
             NS_SCANNER_PROTOCOL_VERSION, NsScannerCapabilityResponse, PUT_FILE_AUTH_TRAILER_LEN, PUT_FILE_AUTH_V1,
             PUT_FILE_CAPABILITY_VERSION, PutFileCapabilityResponse, STREAM_RESPONSE_AUTH_ACCEPT_HEADER,
-            STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_AUTH_V2, STREAM_RESPONSE_FRAME_MAX_PAYLOAD,
-            WALK_DIR_STREAM_COMPLETION_V1,
+            STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_AUTH_V2, STREAM_RESPONSE_DATA_HEADER_LEN,
+            STREAM_RESPONSE_EOF_FRAME_LEN, STREAM_RESPONSE_FRAME_MAX_PAYLOAD, WALK_DIR_STREAM_COMPLETION_V1,
         };
         #[cfg(test)]
-        pub(crate) use super::super::storage_contracts::{
-            STREAM_RESPONSE_AUTH_NONCE_QUERY, STREAM_RESPONSE_AUTH_QUERY, STREAM_RESPONSE_DATA_HEADER_LEN,
-            STREAM_RESPONSE_EOF_FRAME_LEN,
-        };
+        pub(crate) use super::super::storage_contracts::{STREAM_RESPONSE_AUTH_NONCE_QUERY, STREAM_RESPONSE_AUTH_QUERY};
         pub(crate) use super::super::{
             DeleteOptions, DiskStore, RemoteBackgroundIo, StorageDiskRpcExt, WalkDirOptions,
             check_and_record_signed_rpc_nonce_for_peer, find_local_disk_by_ref_for_rpc, find_local_disk_by_ref_for_scanner_rpc,
@@ -624,6 +626,11 @@ pub(crate) mod ecstore_disk {
     pub(crate) use rustfs_ecstore::api::disk::{
         CurrentDeleteGeneration, DiskOption, capture_source_condition, new_disk, strip_native_controls,
     };
+    #[cfg(test)]
+    pub(crate) use rustfs_ecstore::api::disk::{
+        INTERNODE_MMAP_READ_MAX_BYTES, global_internode_in_flight_read_budget_used_bytes,
+    };
+    pub(crate) use rustfs_ecstore::api::disk::{InternodeReadHeadroomPermit, try_reserve_internode_mmap_read_headroom};
     pub(crate) use rustfs_ecstore::api::disk::{
         MULTIPART_INDEX_RPC_MAX_BYTES, MULTIPART_INDEX_RPC_MAX_REQUEST_BYTES, MultipartIndexPage, MultipartIndexRpcReply,
         MultipartIndexRpcRequest,
@@ -1759,6 +1766,7 @@ pub(crate) trait StorageDiskRpcExt {
     async fn list_dir(&self, origvolume: &str, volume: &str, dir_path: &str, count: i32) -> DiskResult<Vec<String>>;
     async fn read_file(&self, volume: &str, path: &str) -> DiskResult<FileReader>;
     async fn read_file_stream(&self, volume: &str, path: &str, offset: usize, length: usize) -> DiskResult<FileReader>;
+    async fn read_file_mmap_copy(&self, volume: &str, path: &str, offset: usize, length: usize) -> DiskResult<bytes::Bytes>;
     async fn rename_file(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> DiskResult<()>;
     async fn rename_file_durable(
         &self,
@@ -1997,6 +2005,10 @@ where
 
     async fn read_file_stream(&self, volume: &str, path: &str, offset: usize, length: usize) -> DiskResult<FileReader> {
         ecstore_disk::DiskAPI::read_file_stream(self, volume, path, offset, length).await
+    }
+
+    async fn read_file_mmap_copy(&self, volume: &str, path: &str, offset: usize, length: usize) -> DiskResult<bytes::Bytes> {
+        ecstore_disk::DiskAPI::read_file_mmap_copy(self, volume, path, offset, length).await
     }
 
     async fn rename_file(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> DiskResult<()> {
