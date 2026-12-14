@@ -931,14 +931,19 @@ pub(crate) fn wait_for_cross_pool_fence_fleet_proof(rx: CancellationToken) -> Bo
 }
 
 /// Startup layout identity remains available when peers or the live fleet proof are unavailable.
-pub fn configured_fleet_topology_fingerprint() -> Option<String> {
+pub fn configured_fleet_topology_fingerprint_shared() -> Option<Arc<String>> {
     let state = cross_pool_fence_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if state.topology_conflict {
         return None;
     }
-    current_probe_topology().map(|topology| topology.as_ref().clone())
+    current_probe_topology()
+}
+
+/// Startup layout identity remains available when peers or the live fleet proof are unavailable.
+pub fn configured_fleet_topology_fingerprint() -> Option<String> {
+    configured_fleet_topology_fingerprint_shared().map(|topology| topology.as_ref().clone())
 }
 
 pub fn cross_pool_fence_fleet_proof_matches(proof: &CrossPoolFenceFleetProofToken) -> bool {
@@ -1731,13 +1736,13 @@ pub(crate) fn current_mrf_lifecycle_publication() -> Option<Arc<MrfLifecycleWrit
 }
 
 pub fn mrf_lifecycle_writer_fleet_proof_current(proof: &MrfLifecycleWriterFleetProofToken) -> bool {
-    let Some(topology) = configured_fleet_topology_fingerprint() else {
+    let Some(topology) = configured_fleet_topology_fingerprint_shared() else {
         return false;
     };
     let state = mrf_lifecycle_writer_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, &topology, Instant::now())
+    mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, topology.as_str(), Instant::now())
 }
 
 fn mrf_lifecycle_writer_fleet_proof_slot() -> &'static std::sync::RwLock<FleetCapabilityProofState> {
@@ -1754,12 +1759,12 @@ pub fn acquire_mrf_lifecycle_writer_fleet_proof(
     local_reader_max_format: u8,
 ) -> BoxFuture<'static, Option<MrfLifecycleWriterFleetProofToken>> {
     Box::pin(async move {
-        let expected_topology = configured_fleet_topology_fingerprint()?;
+        let expected_topology = configured_fleet_topology_fingerprint_shared()?;
         let observed_at = Instant::now();
-        let observed = observe_mrf_lifecycle_reader_fleet(&expected_topology, local_reader_max_format).await;
+        let observed = observe_mrf_lifecycle_reader_fleet(expected_topology.as_str(), local_reader_max_format).await;
         if publish_fleet_capability_probe_result(
             mrf_lifecycle_writer_fleet_proof_slot(),
-            &expected_topology,
+            expected_topology.as_str(),
             observed,
             observed_at,
         )
@@ -1770,7 +1775,7 @@ pub fn acquire_mrf_lifecycle_writer_fleet_proof(
         let state = mrf_lifecycle_writer_fleet_proof_slot()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        acquire_mrf_lifecycle_writer_fleet_proof_from(&state, &expected_topology, local_reader_max_format, Instant::now())
+        acquire_mrf_lifecycle_writer_fleet_proof_from(&state, expected_topology.as_str(), local_reader_max_format, Instant::now())
     })
 }
 
@@ -1812,18 +1817,18 @@ fn mrf_lifecycle_writer_fleet_proof_matches_at(
 /// during network I/O, and any failed or changed observation revokes admission.
 pub fn mrf_lifecycle_writer_fleet_proof_matches(proof: &MrfLifecycleWriterFleetProofToken) -> BoxFuture<'_, bool> {
     Box::pin(async move {
-        let Some(expected_topology) = configured_fleet_topology_fingerprint() else {
+        let Some(expected_topology) = configured_fleet_topology_fingerprint_shared() else {
             return false;
         };
         {
             let state = mrf_lifecycle_writer_fleet_proof_slot()
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, &expected_topology, Instant::now()) {
+            if !mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, expected_topology.as_str(), Instant::now()) {
                 return false;
             }
         }
-        let observed = observe_mrf_lifecycle_reader_fleet(&expected_topology, proof.local_reader_max_format).await;
+        let observed = observe_mrf_lifecycle_reader_fleet(expected_topology.as_str(), proof.local_reader_max_format).await;
         let mut state = mrf_lifecycle_writer_fleet_proof_slot()
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1831,7 +1836,7 @@ pub fn mrf_lifecycle_writer_fleet_proof_matches(proof: &MrfLifecycleWriterFleetP
             revoke_fleet_capability_proof_state(&mut state);
             return false;
         }
-        mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, &expected_topology, Instant::now())
+        mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, expected_topology.as_str(), Instant::now())
     })
 }
 
