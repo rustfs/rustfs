@@ -14,6 +14,9 @@
 
 use hex_simd::{AsOut, AsciiCase};
 use hmac::Hmac;
+// Miri cannot execute AWS-LC FFI. Keep FIPS builds on the native provider.
+#[cfg(all(miri, not(feature = "fips")))]
+use hmac::{KeyInit as _, Mac as _};
 use hyper::body::Bytes;
 use sha2::Sha256;
 use std::mem::MaybeUninit;
@@ -168,9 +171,18 @@ pub fn is_sha256_checksum(s: &str) -> bool {
 /// A 20-byte array containing the HMAC-SHA1 hash of the input data using the provided key
 ///
 pub fn hmac_sha1(key: impl AsRef<[u8]>, data: impl AsRef<[u8]>) -> [u8; 20] {
-    let signing_key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key.as_ref());
-    let tag = aws_lc_rs::hmac::sign(&signing_key, data.as_ref());
-    tag.as_ref().try_into().expect("HMAC-SHA1 tag is 20 bytes")
+    #[cfg(all(miri, not(feature = "fips")))]
+    {
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(key.as_ref()).expect("HMAC accepts any key length");
+        mac.update(data.as_ref());
+        mac.finalize().into_bytes().into()
+    }
+    #[cfg(any(not(miri), feature = "fips"))]
+    {
+        let signing_key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key.as_ref());
+        let tag = aws_lc_rs::hmac::sign(&signing_key, data.as_ref());
+        tag.as_ref().try_into().expect("HMAC-SHA1 tag is 20 bytes")
+    }
 }
 
 /// HMAC-SHA256 hashing
@@ -184,6 +196,9 @@ pub fn hmac_sha1(key: impl AsRef<[u8]>, data: impl AsRef<[u8]>) -> [u8; 20] {
 /// A 32-byte array containing the HMAC-SHA256 hash of the input data using the provided key
 ///
 pub fn hmac_sha256(key: impl AsRef<[u8]>, data: impl AsRef<[u8]>) -> [u8; 32] {
+    #[cfg(all(miri, not(feature = "fips")))]
+    let mut m = Hmac::<Sha256>::new_from_slice(key.as_ref()).expect("HMAC accepts any key length");
+    #[cfg(any(not(miri), feature = "fips"))]
     let mut m = HmacSha256::new_from_slice(key.as_ref()).expect("operation should succeed");
     m.update(data.as_ref());
     m.finalize().into_bytes().into()
