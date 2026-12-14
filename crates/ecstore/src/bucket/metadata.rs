@@ -2220,6 +2220,7 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::bucket::metadata_test::{NOTIFICATION_QUEUE_XML, assert_notification_queue};
 
     /// rustfs/backlog#1734: `StorageError::clone` rebuilds I/O errors from
     /// their text. The unreadable-config refusal must stay typed across that
@@ -3008,8 +3009,7 @@ mod test {
         bm.object_lock_config_updated_at = OffsetDateTime::now_utc();
 
         // Add notification configuration
-        let notification_xml = r#"<NotificationConfiguration><CloudWatchConfiguration><Id>notification1</Id><Event>s3:ObjectCreated:*</Event><CloudWatchConfiguration><LogGroupName>test-log-group</LogGroupName></CloudWatchConfiguration></CloudWatchConfiguration></NotificationConfiguration>"#;
-        bm.notification_config_xml = notification_xml.as_bytes().to_vec();
+        bm.notification_config_xml = NOTIFICATION_QUEUE_XML.to_vec();
         bm.notification_config_updated_at = OffsetDateTime::now_utc();
 
         // Add replication configuration
@@ -3045,7 +3045,7 @@ mod test {
         assert!(!buf.is_empty(), "Serialized buffer should not be empty");
 
         // Test deserialization
-        let deserialized_bm = BucketMetadata::unmarshal(&buf).unwrap();
+        let mut deserialized_bm = BucketMetadata::unmarshal(&buf).unwrap();
 
         // Verify all fields are correctly serialized and deserialized
         assert_eq!(bm.name, deserialized_bm.name);
@@ -3067,6 +3067,8 @@ mod test {
         assert_eq!(bm.replication_config_xml, deserialized_bm.replication_config_xml);
         assert_eq!(bm.bucket_targets_config_json, deserialized_bm.bucket_targets_config_json);
         assert_eq!(bm.bucket_targets_config_meta_json, deserialized_bm.bucket_targets_config_meta_json);
+
+        assert_notification_queue(&mut deserialized_bm);
 
         // Verify timestamps (comparing unix timestamps to avoid precision issues)
         assert_eq!(

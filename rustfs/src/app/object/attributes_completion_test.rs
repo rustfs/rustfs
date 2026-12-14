@@ -99,7 +99,7 @@ fn get_object_attributes_completion(stack: Option<&'static str>) {
                     audits,
                     [
                         (Some("object".to_owned()), Some("success".to_owned()), Some(200)),
-                        (Some("missing".to_owned()), Some("failure".to_owned()), Some(500)),
+                        (Some("missing".to_owned()), Some("failure".to_owned()), Some(404)),
                     ],
                 );
                 assert!(probe.events.lock().unwrap().is_empty());
