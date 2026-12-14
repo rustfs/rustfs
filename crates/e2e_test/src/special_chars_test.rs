@@ -675,18 +675,22 @@ mod tests {
         create_bucket(&client, bucket).await.expect("Failed to create bucket");
 
         // Test special characters in different positions
+        const TRAILING_SPACE: &str = "folder/end with space /file.txt";
+        const ASTERISK: &str = "folder/!@#$%^&*()/file.txt";
+        const QUOTES: &str = "'quotes'/\"double\"/file.txt";
         let test_cases = vec![
             ("start with space/file.txt", b"Space at start" as &[u8]),
-            ("folder/end with space /file.txt", b"Space at end of folder"),
+            (TRAILING_SPACE, b"Space at end of folder"),
             ("multiple   spaces/file.txt", b"Multiple consecutive spaces"),
             ("folder/file with space.txt", b"Space in filename"),
             ("a+b/c+d/e+f.txt", b"Plus signs throughout"),
             ("a%b/c%d/e%f.txt", b"Percent signs throughout"),
-            ("folder/!@#$%^&*()/file.txt", b"Multiple special chars"),
+            (ASTERISK, b"Multiple special chars"),
             ("(parentheses)/[brackets]/file.txt", b"Parentheses and brackets"),
-            ("'quotes'/\"double\"/file.txt", b"Quote characters"),
+            (QUOTES, b"Quote characters"),
         ];
 
+        let mut expected_keys = Vec::new();
         for (key, content) in &test_cases {
             info!("Testing key: {}", key);
 
@@ -698,6 +702,18 @@ mod tests {
                 .body(ByteStream::from(content.to_vec()))
                 .send()
                 .await;
+            // Windows rejects segments that cannot round-trip through Win32.
+            if cfg!(windows) && matches!(*key, TRAILING_SPACE | ASTERISK | QUOTES) {
+                let err = result.expect_err("Windows must reject unrepresentable object keys");
+                assert_eq!(err.raw_response().map(|r| r.status().as_u16()), Some(400), "key {key:?}: {err:?}");
+                assert_eq!(
+                    err.as_service_error().and_then(ProvideErrorMetadata::code),
+                    Some("InvalidArgument"),
+                    "key {key:?}: {err:?}"
+                );
+                continue;
+            }
+            expected_keys.push(*key);
             assert!(result.is_ok(), "Failed to PUT object with key '{}': {:?}", key, result.err());
 
             // GET
@@ -710,6 +726,21 @@ mod tests {
 
             info!("✅ PUT/GET succeeded for key: {}", key);
         }
+
+        let listed = client
+            .list_objects_v2()
+            .bucket(bucket)
+            .send()
+            .await
+            .expect("list path variants");
+        let mut actual_keys: Vec<_> = listed
+            .contents()
+            .iter()
+            .map(|object| object.key().expect("listed key"))
+            .collect();
+        actual_keys.sort_unstable();
+        expected_keys.sort_unstable();
+        assert_eq!(actual_keys, expected_keys, "only successfully written keys should be listed");
 
         // Cleanup
         env.stop_server();
