@@ -2089,19 +2089,10 @@ impl SetDisks {
         if part_numbers.is_empty() {
             return Ok(0);
         }
-        let part_meta_paths = part_numbers
-            .iter()
-            .map(|number| format!("{part_path}part.{number}.meta"))
-            .collect::<Vec<_>>();
-        let existing_parts = Self::read_parts(
-            &online_disks,
-            RUSTFS_META_MULTIPART_BUCKET,
-            &part_meta_paths,
-            &part_numbers,
-            fi.write_quorum(self.default_write_quorum()),
-        )
-        .await
-        .map_err(|err| to_object_err(err.into(), vec![bucket, object, upload_id]))?;
+        let existing_parts =
+            Self::read_parts(&online_disks, &part_path, &part_numbers, fi.write_quorum(self.default_write_quorum()))
+                .await
+                .map_err(|err| to_object_err(err.into(), vec![bucket, object, upload_id]))?;
 
         if existing_parts.len() != part_numbers.len() {
             return Err(Error::PartMissingOrCorrupt);
@@ -2707,13 +2698,7 @@ impl SetDisks {
         );
         match Self::list_parts(&disks, &part_path, read_quorum, false, MissingPartDirectoryPolicy::StagingQuota).await {
             Ok(part_numbers) if !part_numbers.is_empty() => {
-                let part_meta_paths = part_numbers
-                    .iter()
-                    .map(|v| format!("{part_path}part.{v}.meta"))
-                    .collect::<Vec<String>>();
-                let Ok(object_parts) =
-                    Self::read_parts(&disks, RUSTFS_META_MULTIPART_BUCKET, &part_meta_paths, &part_numbers, read_quorum).await
-                else {
+                let Ok(object_parts) = Self::read_parts(&disks, &part_path, &part_numbers, read_quorum).await else {
                     return false;
                 };
                 for part in object_parts {
@@ -3070,7 +3055,7 @@ impl SetDisks {
             SLASH_SEPARATOR
         );
 
-        let mut part_numbers = match Self::list_parts(
+        let part_numbers = match Self::list_parts(
             &online_disks,
             &part_path,
             read_quorum,
@@ -3092,23 +3077,14 @@ impl SetDisks {
         if part_numbers.is_empty() {
             return Ok(ret);
         }
-        let Some(remaining_part_numbers) = parts_after_marker(&part_numbers, part_number_marker) else {
+        let Some(part_numbers) = parts_after_marker(&part_numbers, part_number_marker) else {
             return Ok(ret);
         };
-        part_numbers = remaining_part_numbers.to_vec();
-
-        let mut parts = Vec::with_capacity(part_numbers.len());
-
-        let part_meta_paths = part_numbers
-            .iter()
-            .map(|v| format!("{part_path}part.{v}.meta"))
-            .collect::<Vec<String>>();
 
         let object_parts = Self::read_parts(
             &online_disks,
-            RUSTFS_META_MULTIPART_BUCKET,
-            &part_meta_paths,
-            &part_numbers,
+            &part_path,
+            part_numbers,
             if opts.strict_multipart_part_sizes {
                 fi.write_quorum(self.default_write_quorum())
             } else {
@@ -3122,37 +3098,29 @@ impl SetDisks {
             && (object_parts.len() != part_numbers.len()
                 || object_parts
                     .iter()
-                    .zip(&part_numbers)
+                    .zip(part_numbers)
                     .any(|(part, number)| part.number != *number || part.error.is_some() || part.etag.is_empty()))
         {
             return Err(Error::PartMissingOrCorrupt);
         }
-        let mut count = max_parts;
-
-        for part in object_parts.iter() {
+        ret.is_truncated = object_parts.len() > max_parts;
+        ret.parts = Vec::with_capacity(object_parts.len().min(max_parts));
+        for part in object_parts.into_iter().take(max_parts) {
             if let Some(err) = &part.error {
                 warn!("list_object_parts part error: {:?}", &err);
             }
 
-            parts.push(PartInfo {
-                etag: Some(part.etag.clone()),
+            ret.parts.push(PartInfo {
+                etag: Some(part.etag),
                 part_num: part.number,
                 last_mod: part.mod_time,
                 size: part.size,
                 actual_size: part.actual_size,
-                checksums: part.checksums.clone(),
+                checksums: part.checksums,
             });
-
-            count -= 1;
-            if count == 0 {
-                break;
-            }
         }
 
-        ret.parts = parts;
-
-        if object_parts.len() > ret.parts.len() {
-            ret.is_truncated = true;
+        if ret.is_truncated {
             ret.next_part_number_marker = ret.parts.last().map(|v| v.part_num);
         }
 
@@ -6237,18 +6205,13 @@ impl SetDisks {
         bind_multipart_proof_snapshot(&disks, &self.multipart_proof_verification_context())?;
 
         let part_path = format!("{}/{}/", upload_id_path, fi.data_dir.unwrap_or(Uuid::nil()));
-        let part_meta_paths = uploaded_parts
-            .iter()
-            .map(|v| format!("{part_path}part.{0}.meta", v.part_num))
-            .collect::<Vec<String>>();
-
         let part_numbers = uploaded_parts.iter().map(|v| v.part_num).collect::<Vec<usize>>();
 
         self.recover_part_transactions(&part_path, read_quorum, write_quorum)
             .await
             .map_err(|err| to_object_err(err.into(), vec![bucket, object]))?;
 
-        let object_parts = Self::read_parts(&disks, RUSTFS_META_MULTIPART_BUCKET, &part_meta_paths, &part_numbers, read_quorum)
+        let object_parts = Self::read_parts(&disks, &part_path, &part_numbers, read_quorum)
             .await
             .map_err(|err| to_object_err(err.into(), vec![bucket, object]))?;
 

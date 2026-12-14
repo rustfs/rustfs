@@ -261,52 +261,49 @@ pub(in crate::set_disk) fn is_confirmed_missing_part_error(err: Option<&str>) ->
         || (err.starts_with("part.") && err.ends_with(" not found"))
 }
 
+/// Consumes the winning slot on success. The caller resolves each part index once.
 pub(in crate::set_disk) fn resolve_read_part_from_responses(
     bucket: &str,
     part_meta_path: &str,
     part_number: usize,
     part_idx: usize,
     expected_part_count: usize,
-    responses: &[Option<Vec<ObjectPartInfo>>],
+    responses: &mut [Option<Vec<ObjectPartInfo>>],
     read_quorum: usize,
 ) -> disk::error::Result<ObjectPartInfo> {
-    if read_quorum > 0
-        && let Some(first) = responses
-            .iter()
-            .filter_map(|resp| resp.as_ref())
-            .filter(|parts| parts.len() == expected_part_count)
-            .map(|parts| &parts[part_idx])
-            .find(|part| !part.etag.is_empty() && part.error.is_none())
-    {
+    if read_quorum > 0 {
+        let mut first: Option<&mut ObjectPartInfo> = None;
         let mut present = 0usize;
         let mut same = 0usize;
         let mut protected = 0usize;
         let mut missing = 0usize;
-        for response in responses {
-            let Some(parts) = response else {
-                continue;
-            };
+        for parts in responses.iter_mut().flatten() {
             if parts.len() != expected_part_count {
                 continue;
             }
-            let part = &parts[part_idx];
+            let part = &mut parts[part_idx];
             if !part.etag.is_empty() && part.error.is_none() {
                 present += 1;
-                if part.number == first.number
-                    && part.size == first.size
-                    && part.actual_size == first.actual_size
-                    && part.etag == first.etag
-                    && part.integrity == first.integrity
-                {
+                if first.as_ref().is_none_or(|first| {
+                    part.number == first.number
+                        && part.size == first.size
+                        && part.actual_size == first.actual_size
+                        && part.etag == first.etag
+                        && part.integrity == first.integrity
+                }) {
                     same += 1;
                     protected += usize::from(part.encrypted_etag);
+                    first.get_or_insert(part);
                 }
             } else if is_confirmed_missing_part_error(part.error.as_deref()) {
                 missing += 1;
             }
         }
-        if same >= read_quorum && same > (present - same).max(missing) {
-            let mut part = first.clone();
+        if same >= read_quorum
+            && same > (present - same).max(missing)
+            && let Some(first) = first
+        {
+            let mut part = std::mem::take(first);
             part.encrypted_etag = protected >= read_quorum;
             return Ok(part);
         }
@@ -317,7 +314,7 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
     let mut missing_count = 0usize;
     let mut transient_error_count = 0usize;
     let mut mismatched_response_count = 0usize;
-    for response in responses.iter() {
+    for (disk_idx, response) in responses.iter().enumerate() {
         let Some(parts) = response else {
             transient_error_count += 1;
             continue;
@@ -332,7 +329,7 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
             present_count += 1;
             let part = &parts[part_idx];
             let key = (part.etag.as_str(), part.number, part.size, part.actual_size, part.integrity.as_ref());
-            let (count, protected_count, _) = part_quorum.entry(key).or_insert((0, 0, part));
+            let (count, protected_count, _) = part_quorum.entry(key).or_insert((0, 0, disk_idx));
             *count += 1;
             *protected_count += usize::from(part.encrypted_etag);
             continue;
@@ -347,13 +344,14 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
 
     let max_part = part_quorum.values().max_by_key(|(count, _, _)| count);
     let max_quorum = max_part.map_or(0, |(count, _, _)| *count).max(missing_count);
-    if let Some((count, protected_count, part)) = max_part
-        && *count >= read_quorum
+    if let Some(&(count, protected_count, disk_idx)) = max_part
+        && count >= read_quorum
+        && let Some(parts) = &mut responses[disk_idx]
     {
-        let mut part = (*part).clone();
+        let mut part = std::mem::take(&mut parts[part_idx]);
         // Older peers may omit the extension while agreeing on the part itself.
         // Require independent proof quorum without reducing part availability.
-        part.encrypted_etag = *protected_count >= read_quorum;
+        part.encrypted_etag = protected_count >= read_quorum;
         return Ok(part);
     }
 
@@ -2610,24 +2608,30 @@ where
 impl SetDisks {
     pub(in crate::set_disk) async fn read_parts(
         disks: &[Option<DiskStore>],
-        bucket: &str,
-        part_meta_paths: &[String],
+        part_path: &str,
         part_numbers: &[usize],
         read_quorum: usize,
     ) -> disk::error::Result<Vec<ObjectPartInfo>> {
-        let bucket: Arc<str> = Arc::from(bucket);
-        let part_meta_paths: Arc<[String]> = Arc::from(part_meta_paths);
+        use std::fmt::Write as _;
+
+        let part_meta_paths: Arc<[String]> = part_numbers
+            .iter()
+            .map(|number| {
+                let mut path = String::with_capacity(part_path.len() + "part.10000.meta".len());
+                write!(path, "{part_path}part.{number}.meta").expect("writing to a String cannot fail");
+                path
+            })
+            .collect();
 
         let tasks: Vec<_> = disks
             .iter()
             .map(|disk| {
                 let disk = disk.clone();
-                let bucket = Arc::clone(&bucket);
                 let part_meta_paths = Arc::clone(&part_meta_paths);
 
                 async move {
                     if let Some(disk) = disk {
-                        disk.read_parts(&bucket, &part_meta_paths).await
+                        disk.read_parts(RUSTFS_META_MULTIPART_BUCKET, &part_meta_paths).await
                     } else {
                         Err(DiskError::DiskNotFound)
                     }
@@ -2635,7 +2639,7 @@ impl SetDisks {
             })
             .collect();
 
-        let (responses, collected_errors) = match collect_read_parts_results(tasks, read_quorum).await {
+        let (mut responses, collected_errors) = match collect_read_parts_results(tasks, read_quorum).await {
             Ok(collected) => collected,
             Err(()) => return Err(DiskError::ErasureReadQuorum),
         };
@@ -2644,18 +2648,18 @@ impl SetDisks {
             return Err(err);
         }
 
-        let mut ret = vec![ObjectPartInfo::default(); part_meta_paths.len()];
+        let mut ret = Vec::with_capacity(part_meta_paths.len());
 
         for (part_idx, part_info) in part_meta_paths.iter().enumerate() {
-            ret[part_idx] = resolve_read_part_from_responses(
-                &bucket,
+            ret.push(resolve_read_part_from_responses(
+                RUSTFS_META_MULTIPART_BUCKET,
                 part_info,
                 part_numbers[part_idx],
                 part_idx,
                 part_meta_paths.len(),
-                &responses,
+                &mut responses,
                 read_quorum,
-            )?;
+            )?);
         }
 
         Ok(ret)
@@ -16769,13 +16773,13 @@ mod tests {
 
     #[test]
     fn resolve_read_part_handles_mismatched_and_transient_responses_without_false_missing() {
-        let responses = vec![
+        let mut responses = vec![
             Some(Vec::new()),
             Some(vec![read_part_test_error(1, "permission denied")]),
             None,
         ];
 
-        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 2)
+        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
             .expect_err("mismatched and transient responses must not be treated as confirmed missing");
 
         assert_eq!(err, DiskError::ErasureReadQuorum);
@@ -16786,24 +16790,24 @@ mod tests {
         let healthy = read_part_test_part(1, "same-etag");
         let mut failed = healthy.clone();
         failed.error = Some("metadata read failed".to_owned());
-        let responses = vec![Some(vec![healthy.clone()]), Some(vec![healthy]), Some(vec![failed])];
-        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 3)
+        let mut responses = vec![Some(vec![healthy.clone()]), Some(vec![healthy]), Some(vec![failed])];
+        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 3)
             .expect_err("an error-bearing response must not supply the third vote");
         assert_eq!(err, DiskError::ErasureReadQuorum);
-        let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 2)
+        let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
             .expect("the two healthy matching responses remain a valid quorum");
         assert!(part.error.is_none());
     }
 
     #[test]
     fn resolve_read_part_accepts_alternate_missing_error_markers() {
-        let responses = vec![
+        let mut responses = vec![
             Some(vec![read_part_test_error(1, "Specified part could not be found")]),
             Some(vec![read_part_test_error(1, "part.1 not found")]),
             Some(vec![read_part_test_part(1, "stale-etag")]),
         ];
 
-        let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 2)
+        let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
             .expect("alternate missing markers should satisfy missing quorum");
 
         assert_eq!(part.number, 1);
@@ -16831,11 +16835,13 @@ mod tests {
             ("size", wrong_size),
             ("actual_size", wrong_actual_size),
         ] {
-            let responses = vec![Some(vec![corrupted]), Some(vec![valid.clone()]), Some(vec![valid.clone()])];
-            let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 2)
+            let mut responses = vec![Some(vec![corrupted]), Some(vec![valid.clone()]), Some(vec![valid.clone()])];
+            let allocation = responses[1].as_ref().unwrap()[0].etag.as_ptr();
+            let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
                 .unwrap_or_else(|err| panic!("{field} mismatch must not defeat layout quorum: {err}"));
 
             assert_eq!(part.etag, "winner", "{field}");
+            assert_eq!(part.etag.as_ptr(), allocation, "{field}");
             assert_eq!(part.number, 1, "{field}");
             assert_eq!(part.size, 100, "{field}");
             assert_eq!(part.actual_size, 90, "{field}");
@@ -16881,8 +16887,8 @@ mod tests {
                 false,
             ),
         ] {
-            let responses = parts.into_iter().map(|part| Some(vec![part])).collect::<Vec<_>>();
-            let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, quorum)
+            let mut responses = parts.into_iter().map(|part| Some(vec![part])).collect::<Vec<_>>();
+            let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, quorum)
                 .expect("matching metadata remains readable across producer versions");
             assert_eq!(part.etag, protected.etag);
             assert_eq!(part.encrypted_etag, expected);
@@ -16892,13 +16898,13 @@ mod tests {
     #[test]
     fn resolve_read_part_diagnostic_branch_keeps_read_quorum_error() {
         temp_env::with_var("RUSTFS_ISSUE3031_DIAG_ENABLE", Some("true"), || {
-            let responses = vec![
+            let mut responses = vec![
                 Some(Vec::new()),
                 None,
                 Some(vec![read_part_test_error(1, "permission denied")]),
             ];
 
-            let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &responses, 2)
+            let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
                 .expect_err("diagnostic logging must not change the read-quorum result");
 
             assert_eq!(err, DiskError::ErasureReadQuorum);
