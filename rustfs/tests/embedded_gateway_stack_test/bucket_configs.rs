@@ -781,10 +781,12 @@ fn put_public_access_block<'a>(client: &'a Client, bucket: &'a str) -> BoxFuture
 fn get_public_access_block<'a>(client: &'a Client, bucket: &'a str) -> BoxFuture<'a, Outcome> {
     Box::pin(async move {
         outcome(client.get_public_access_block().bucket(bucket).send().await.map(|output| {
+            let mut expected = public_access_block_document();
+            expected.block_public_acls = Some(false);
             assert_eq!(
                 output.public_access_block_configuration(),
-                Some(&public_access_block_document()),
-                "persisted switches, including the omitted field"
+                Some(&expected),
+                "omitted switch defaults to false"
             );
         }))
     })
@@ -887,6 +889,29 @@ async fn public_access_block_configuration(server: RustFSServer, checks_expected
         Ok(()),
         "reader on matching action and resource"
     );
+
+    writer
+        .put_public_access_block()
+        .bucket(GRANTED)
+        .public_access_block_configuration(PublicAccessBlockConfiguration::builder().block_public_acls(true).build())
+        .send()
+        .await
+        .expect("replace the previous switches");
+    let stored = stored_public_access_block(GRANTED).await;
+    let output = reader
+        .get_public_access_block()
+        .bucket(GRANTED)
+        .send()
+        .await
+        .expect("read replacement");
+    let expected = PublicAccessBlockConfiguration::builder()
+        .block_public_acls(true)
+        .ignore_public_acls(false)
+        .block_public_policy(false)
+        .restrict_public_buckets(false)
+        .build();
+    assert_eq!(output.public_access_block_configuration(), Some(&expected));
+    assert_eq!(stored_public_access_block(GRANTED).await, stored);
 
     let wrong_owner = outcome(
         root.get_public_access_block()
