@@ -14,6 +14,10 @@
 
 use super::*;
 use prost::Message;
+use rustfs_lock::client::local::{
+    is_local_owner_incarnation_retired, promote_authenticated_owner_incarnation,
+    reclaim_stale_local_guards_for_authenticated_incarnation_sync,
+};
 use rustfs_lock::distributed_lock::DistributedLock;
 use rustfs_lock::{DistributedLockGuard, LockClient, ObjectKey};
 use rustfs_protos::proto_gen::node_service::{BatchGenerallyLockResponse, LockAcquireStatus};
@@ -31,6 +35,9 @@ const ROOT: &str = "RUSTFS_BATCH_LOCK_WIRE_TEST_ROOT";
 const PEER: &str = "RUSTFS_BATCH_LOCK_WIRE_TEST_PEER";
 const TTL: Duration = Duration::from_secs(30);
 const DEADLINE: Duration = Duration::from_secs(5);
+const EPOCH_OWNER: &str = "wire-restarted-peer:9000";
+const FIRST_EPOCH: uuid::Uuid = uuid::Uuid::from_u128(1);
+const NEXT_EPOCH: uuid::Uuid = uuid::Uuid::from_u128(2);
 
 type ObservedRpcFuture = futures::future::BoxFuture<'static, std::io::Result<Response<tonic::body::Body>>>;
 
@@ -57,6 +64,9 @@ struct Fault {
 enum Control {
     Snapshot,
     Configure(Fault),
+    PromoteFirstEpoch,
+    SweepFirstAndPromoteNextEpoch,
+    SupersedeNextEpoch,
     Stop,
 }
 
@@ -351,8 +361,32 @@ async fn receiver() {
         }
         let command: Control = serde_json::from_str(&line).expect("bounded test command");
         let stop = matches!(command, Control::Stop);
-        if let Control::Configure(fault) = command {
-            faults.send_replace(fault);
+        match command {
+            Control::Configure(fault) => {
+                faults.send_replace(fault);
+            }
+            Control::PromoteFirstEpoch => {
+                assert_eq!(promote_authenticated_owner_incarnation(EPOCH_OWNER, FIRST_EPOCH), None);
+            }
+            Control::SweepFirstAndPromoteNextEpoch => {
+                assert_eq!(
+                    reclaim_stale_local_guards_for_authenticated_incarnation_sync(EPOCH_OWNER, FIRST_EPOCH, None),
+                    (0, vec![])
+                );
+                assert!(!is_local_owner_incarnation_retired(EPOCH_OWNER, NEXT_EPOCH));
+                assert_eq!(promote_authenticated_owner_incarnation(EPOCH_OWNER, NEXT_EPOCH), Some(FIRST_EPOCH));
+            }
+            Control::SupersedeNextEpoch => {
+                // This also proves that the remote Lock really carried NEXT_EPOCH.
+                let later = uuid::Uuid::new_v4();
+                let retired = promote_authenticated_owner_incarnation(EPOCH_OWNER, later);
+                assert_eq!(retired, Some(NEXT_EPOCH));
+                assert_eq!(
+                    reclaim_stale_local_guards_for_authenticated_incarnation_sync(EPOCH_OWNER, later, retired),
+                    (1, vec![NEXT_EPOCH])
+                );
+            }
+            Control::Snapshot | Control::Stop => {}
         }
         let mut response = serde_json::to_vec(&snapshot(&counts, &local).await).expect("snapshot JSON");
         response.push(b'\n');
@@ -1238,6 +1272,26 @@ async fn wire_compatibility_and_unknowns(cluster: &mut Cluster) {
     }
 }
 
+async fn delayed_epoch_sweep_preserves_inbound_rpc_grant(cluster: &mut Cluster) {
+    use rustfs_lock::{LockRequest, LockType};
+
+    // Control messages split the receiver's promotion and cleanup around a real signed Lock RPC.
+    let peer = &mut cluster.peers[0];
+    let remote = &cluster.clients[1];
+    let before = peer.command(Control::PromoteFirstEpoch).await;
+    let request = LockRequest::new(ObjectKey::new("wire-bucket", "restart"), LockType::Exclusive, EPOCH_OWNER)
+        .with_owner_incarnation(NEXT_EPOCH)
+        .with_acquire_timeout(DEADLINE)
+        .with_ttl(TTL);
+    assert!(remote.acquire_lock(&request).await.expect("signed Lock RPC").success);
+    let after = peer.command(Control::SweepFirstAndPromoteNextEpoch).await;
+    assert!(after.single_calls > before.single_calls);
+    assert_eq!(after.leases_by_owner.get(EPOCH_OWNER), Some(&1));
+    assert!(remote.refresh(&request.lock_id).await.expect("refresh surviving grant"));
+    let retired = peer.command(Control::SupersedeNextEpoch).await;
+    assert!(!retired.leases_by_owner.contains_key(EPOCH_OWNER));
+}
+
 async fn coordinator() {
     println!("BATCH_LOCK_WIRE_STAGE start");
     let mut cluster = Cluster::start().await;
@@ -1271,6 +1325,8 @@ async fn coordinator() {
     short_rpc_budget_and_exhausted_deadline(&mut cluster).await;
     println!("BATCH_LOCK_WIRE_STAGE wire_compatibility_and_unknowns");
     wire_compatibility_and_unknowns(&mut cluster).await;
+    println!("BATCH_LOCK_WIRE_STAGE delayed_epoch_sweep_preserves_inbound_rpc_grant");
+    delayed_epoch_sweep_preserves_inbound_rpc_grant(&mut cluster).await;
     let statistics = cluster.states().await;
     assert!(
         statistics.iter().all(|state| state.peak_batches <= 4),
