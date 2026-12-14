@@ -1,0 +1,51 @@
+diff --git a/s3tests/functional/test_s3.py b/s3tests/functional/test_s3.py
+--- a/s3tests/functional/test_s3.py
++++ b/s3tests/functional/test_s3.py
+@@ -14100,11 +14100,27 @@
+     assert status == 400
+     assert e.response['Error']['Message'] == 'Couldn\'t parse the specified URI.'
+
++def _check_missing_bucket_policy_status(client, bucket_name):
++    error = assert_raises(ClientError, client.get_bucket_policy_status, Bucket=bucket_name)
++    assert _get_status_and_error_code(error.response) == (404, 'NoSuchBucketPolicy')
++
++
+ def test_get_bucket_policy_status():
+     bucket_name = get_new_bucket()
+     client = get_client()
++    _check_missing_bucket_policy_status(client, bucket_name)
++
++    # A private policy has a status. A missing policy does not.
++    policy = {'Version': '2012-10-17', 'Statement': [{
++        'Effect': 'Deny', 'Principal': '*', 'Action': 's3:GetObject',
++        'Resource': 'arn:aws:s3:::' + bucket_name + '/*',
++    }]}
++    client.put_bucket_policy(Bucket=bucket_name, Policy=json.dumps(policy))
+     resp = client.get_bucket_policy_status(Bucket=bucket_name)
+     assert resp['PolicyStatus']['IsPublic'] == False
++    client.delete_bucket_policy(Bucket=bucket_name)
++    _check_missing_bucket_policy_status(client, bucket_name)
++
+
+ def test_get_public_acl_bucket_policy_status():
+     bucket_name = get_new_bucket()
+@@ -14125,8 +14141,7 @@
+     bucket_name = get_new_bucket()
+     client = get_client()
+
+-    resp = client.get_bucket_policy_status(Bucket=bucket_name)
+-    assert resp['PolicyStatus']['IsPublic'] == False
++    _check_missing_bucket_policy_status(client, bucket_name)
+
+     resource1 = "arn:aws:s3:::" + bucket_name
+     resource2 = "arn:aws:s3:::" + bucket_name + "/*"
+@@ -14153,8 +14168,7 @@
+     bucket_name = get_new_bucket()
+     client = get_client()
+
+-    resp = client.get_bucket_policy_status(Bucket=bucket_name)
+-    assert resp['PolicyStatus']['IsPublic'] == False
++    _check_missing_bucket_policy_status(client, bucket_name)
+
+     resource1 = "arn:aws:s3:::" + bucket_name
+     resource2 = "arn:aws:s3:::" + bucket_name + "/*"
