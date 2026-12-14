@@ -100,6 +100,72 @@ jobs:
       candidate_sha256: ${{ needs.resolve-candidate.outputs.candidate_sha256 }}
       candidate_kind: ${{ needs.resolve-candidate.outputs.candidate_kind }}
 
+  # Publishing records the gate in rustfs/performance reports/jespen/.
+  # It never changes the Jepsen verdict: a missing token or publish error
+  # stays on this job and is not an alert input.
+  publish-jepsen-report:
+    name: Publish daily Jepsen report
+    needs: [resolve-candidate, jepsen-expansion-gate]
+    if: >-
+      always() &&
+      github.repository == 'rustfs/rustfs' &&
+      needs.jepsen-expansion-gate.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout daily report publisher
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          repository: rustfs/auto-testing
+          ref: main
+          path: auto-testing-publisher
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download Jepsen expansion evidence
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: jepsen-expansion-evidence
+          path: jepsen-evidence
+
+      - name: Render daily Jepsen report
+        if: always()
+        continue-on-error: true
+        env:
+          REPORT_FILE: artifacts/jepsen-daily-report.md
+        run: python3 scripts/render_daily_test_report.py jepsen --evidence jepsen-evidence --output "$REPORT_FILE"
+
+      - name: Publish daily Jepsen report
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
+          REPORT_FILE: artifacts/jepsen-daily-report.md
+          SUITE: expansion-gate
+          SUITE_OUTCOME: ${{ needs.jepsen-expansion-gate.result }}
+          GITHUB_SHA: ${{ needs.resolve-candidate.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "PF_TESTING_GH_TOKEN is not configured; daily report was not published" >&2
+            exit 1
+          fi
+          python3 auto-testing-publisher/scripts/publish_daily_report.py \
+            --category jespen \
+            --suite "${SUITE}" \
+            --report-file "${REPORT_FILE:-}"
+
   alert-on-failure:
     name: Alert on scheduled Jepsen failure
     needs: [resolve-candidate, jepsen-expansion-gate]

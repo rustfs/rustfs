@@ -4991,11 +4991,7 @@ impl DefaultObjectUsecase {
                 parts_count,
                 metadata,
                 website_redirect_location: has_amz_meta
-                    .then(|| {
-                        envelope
-                            .website_read()
-                            .and_then(|_| info.user_defined.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned())
-                    })
+                    .then(|| info.user_defined.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned())
                     .flatten(),
                 server_side_encryption: server_side_encryption.map(gateway_dto::ServerSideEncryption::custom),
                 sse_customer_algorithm,
@@ -5431,10 +5427,7 @@ impl DefaultObjectUsecase {
                     None
                 } else {
                     match Self::proxy_get_object_to_replication_targets(&store, &envelope, &input, &bucket, &key, &opts).await {
-                        Ok(Some(mut output)) => {
-                            if envelope.website_read().is_none() {
-                                output.dto.website_redirect_location = None;
-                            }
+                        Ok(Some(output)) => {
                             lifecycle.finish_ok();
                             let mut response = read_answer(&bucket, envelope.method(), envelope.headers(), output).await;
                             inject_accept_ranges_header(&mut response.headers);
@@ -5472,10 +5465,7 @@ impl DefaultObjectUsecase {
                         }
                         Err(err)
                     }
-                    Some(OdmGetOutcome::Respond(Ok(mut output))) => {
-                        if envelope.website_read().is_none() {
-                            output.dto.website_redirect_location = None;
-                        }
+                    Some(OdmGetOutcome::Respond(Ok(output))) => {
                         lifecycle.finish_ok();
                         let mut response = read_answer(&bucket, envelope.method(), envelope.headers(), *output).await;
                         mark_on_demand_migration_response(&mut response.headers);
