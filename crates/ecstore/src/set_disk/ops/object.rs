@@ -9452,6 +9452,7 @@ struct PutObjectCommitBarrierState {
     object: String,
     pause: PutObjectCommitPause,
     arrived: tokio::sync::Notify,
+    departed: CancellationToken,
     release: tokio::sync::Notify,
     namespace_pending: tokio::sync::Notify,
     namespace_acquired: std::sync::atomic::AtomicBool,
@@ -9474,6 +9475,7 @@ impl PutObjectCommitBarrier {
             object: object.to_string(),
             pause,
             arrived: tokio::sync::Notify::new(),
+            departed: CancellationToken::new(),
             release: tokio::sync::Notify::new(),
             namespace_pending: tokio::sync::Notify::new(),
             namespace_acquired: std::sync::atomic::AtomicBool::new(false),
@@ -9497,6 +9499,13 @@ impl PutObjectCommitBarrier {
         tokio::time::timeout(Duration::from_secs(30), self.state.arrived.notified())
             .await
             .expect("put object should reach the deterministic commit barrier");
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_until_cancelled(&self) {
+        tokio::time::timeout(Duration::from_secs(30), self.state.departed.cancelled())
+            .await
+            .expect("the commit owner should drop the pause before release");
     }
 
     pub fn release(&self) {
@@ -9550,6 +9559,7 @@ async fn pause_put_object_commit(bucket: &str, object: &str, pause: PutObjectCom
         }
     };
     if let Some(barrier) = barrier {
+        let _departed = barrier.departed.drop_guard_ref();
         barrier.arrived.notify_one();
         barrier.release.notified().await;
     }
