@@ -11680,6 +11680,31 @@ impl SetDisks {
         if self.set_drive_count == 0 || disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
             return None;
         }
+        // Clean-absence requires FileNotFound on every drive in the set. On
+        // distributed sets, probe one local online drive under a short budget
+        // first so existing objects avoid a redundant remote read_version
+        // fanout while a stalled local drive still falls back promptly.
+        if disks.iter().flatten().any(|disk| !disk.is_local()) {
+            const LOCAL_ABSENCE_PRECHECK_TIMEOUT: Duration = Duration::from_millis(50);
+            if let Some(local_disk) = disks.iter().flatten().find(|disk| {
+                disk.is_local() && disk.runtime_state() == crate::disk::health_state::RuntimeDriveHealthState::Online
+            }) {
+                let probe_opts = crate::disk::ReadOptions {
+                    incl_free_versions,
+                    read_data: false,
+                    healing: false,
+                };
+                match tokio::time::timeout(
+                    LOCAL_ABSENCE_PRECHECK_TIMEOUT,
+                    local_disk.read_version("", bucket, object, "", &probe_opts),
+                )
+                .await
+                {
+                    Ok(Err(DiskError::FileNotFound)) | Err(_) => {}
+                    Ok(_) => return None,
+                }
+            }
+        }
         let metadata_read = Self::read_metadata_observed(
             disks,
             "",
@@ -32402,6 +32427,55 @@ mod delete_objects_lock_gating_tests {
             );
         }
         drop(outer_guard);
+    }
+
+    #[tokio::test]
+    async fn distributed_clean_not_found_precheck_short_circuits_on_local_hit_without_remote_rpc() {
+        let (_temp_dirs, mut disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "dist-clean-not-found-short-circuit";
+        let present_key = "dist-clean-not-found-short-circuit-present";
+        let absent_key = "dist-clean-not-found-short-circuit-absent";
+        for disk in &disk_stores {
+            disk.make_volume(bucket).await.expect("bucket volume should be created");
+        }
+        put_plain_object(&set_disks, bucket, present_key).await;
+
+        // Replace slot 3 with an unreachable RemoteDisk (`!is_local()`). When slot 0
+        // (local online drive) already has `present_key`, the clean-absence probe must
+        // return `None` without entering full-set `read_metadata_observed` fanout.
+        let unreachable_ep = Endpoint::try_from("http://127.0.0.1:1/nonexistent-drive").expect("valid remote endpoint");
+        let remote_disk = crate::disk::new_disk(&unreachable_ep, &crate::disk::DiskOption::default())
+            .await
+            .expect("construct remote disk client");
+        assert!(!remote_disk.is_local());
+        disk_stores[3] = remote_disk;
+        let mixed_disks: Vec<Option<DiskStore>> = disk_stores.into_iter().map(Some).collect();
+
+        let calls = crate::set_disk::disk_call_counters::observe(present_key);
+        let present = set_disks
+            .read_metadata_all_drives_clean_not_found(&mixed_disks, bucket, present_key, false)
+            .await;
+        assert!(present.is_none(), "present local object must never report clean absence");
+        assert_eq!(
+            calls.for_disk(crate::set_disk::disk_call_counters::KIND_READ_VERSION, 3),
+            0,
+            "local existence hit must not issue a read_version RPC to the remote slot"
+        );
+        assert_eq!(
+            calls.total(crate::set_disk::disk_call_counters::KIND_READ_VERSION),
+            0,
+            "local existence hit must return before entering full-set read_metadata_observed fanout"
+        );
+
+        let absent_calls = crate::set_disk::disk_call_counters::observe(absent_key);
+        let _ = set_disks
+            .read_metadata_all_drives_clean_not_found(&mixed_disks, bucket, absent_key, false)
+            .await;
+        assert_eq!(
+            absent_calls.for_disk(crate::set_disk::disk_call_counters::KIND_READ_VERSION, 3),
+            1,
+            "absent local object must still consult the remote slot via full-set fanout"
+        );
     }
 
     #[cfg(windows)]

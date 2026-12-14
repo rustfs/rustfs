@@ -7337,6 +7337,102 @@ impl PoolMetaWriteState {
     }
 }
 
+const POOL_META_FENCED_READ_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const POOL_META_FENCED_COHORTS_MAX: usize = 32;
+
+/// Shared `.rustfs.sys/pool.bin` read fence retained across multi-pool capacity-only deletes.
+#[derive(Debug)]
+pub(crate) struct PoolMetaReleaseFence(rustfs_lock::NamespaceLockGuard);
+
+impl PoolMetaReleaseFence {
+    pub(crate) fn is_lock_lost(&self) -> bool {
+        self.0.is_lock_lost()
+    }
+}
+
+#[derive(Debug, Default)]
+struct PoolMetaFencedReadCache {
+    epoch: u64,
+    latest: Option<LatestPoolMetaRead>,
+    fences: std::collections::VecDeque<(rustfs_lock::CacheFenceProof, std::time::Instant)>,
+}
+
+#[derive(Debug)]
+struct LatestPoolMetaRead {
+    pool_count: usize,
+    meta: PoolMeta,
+    read_started_at: std::time::Instant,
+}
+
+impl PoolMetaFencedReadCache {
+    fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.latest = None;
+        self.fences.clear();
+    }
+
+    fn lookup(&self, pool_count: usize, proof: &rustfs_lock::CacheFenceProof) -> Option<PoolMeta> {
+        let latest = self
+            .latest
+            .as_ref()
+            .filter(|latest| latest.pool_count == pool_count && latest.read_started_at.elapsed() < POOL_META_FENCED_READ_TTL)?;
+        let covered = self.fences.iter().any(|(recorded, recorded_at)| {
+            *recorded_at <= latest.read_started_at
+                && recorded_at.elapsed() < POOL_META_FENCED_READ_TTL
+                && crate::bucket::metadata_sys::cache_fence_proof_covers(recorded, proof)
+        }) && !self
+            .fences
+            .iter()
+            .any(|(newer, _)| crate::bucket::metadata_sys::cache_fence_proof_supersedes(newer, proof));
+        covered.then(|| latest.meta.clone())
+    }
+
+    fn remember(
+        &mut self,
+        pool_count: usize,
+        proof: &rustfs_lock::CacheFenceProof,
+        meta: &PoolMeta,
+        probe_epoch: u64,
+        read_started_at: std::time::Instant,
+    ) {
+        if self.epoch != probe_epoch || read_started_at.elapsed() >= POOL_META_FENCED_READ_TTL {
+            return;
+        }
+        if self.latest.as_ref().is_some_and(|latest| latest.pool_count != pool_count) {
+            self.latest = None;
+            self.fences.clear();
+        }
+        if self
+            .latest
+            .as_ref()
+            .is_some_and(|current| read_started_at < current.read_started_at)
+        {
+            return;
+        }
+        if self
+            .fences
+            .iter()
+            .any(|(newer, _)| crate::bucket::metadata_sys::cache_fence_proof_supersedes(newer, proof))
+        {
+            return;
+        }
+        self.fences.retain(|(existing, at)| {
+            existing != proof
+                && !crate::bucket::metadata_sys::cache_fence_proof_supersedes(proof, existing)
+                && at.elapsed() < POOL_META_FENCED_READ_TTL
+        });
+        if self.fences.len() == POOL_META_FENCED_COHORTS_MAX {
+            self.fences.pop_front();
+        }
+        self.fences.push_back((proof.clone(), read_started_at));
+        self.latest = Some(LatestPoolMetaRead {
+            pool_count,
+            meta: meta.clone(),
+            read_started_at,
+        });
+    }
+}
+
 /// Local pool metadata authority gate.
 ///
 /// Readers hold an immutable admission proof. Writers serialize publication,
@@ -7349,6 +7445,7 @@ impl PoolMetaWriteState {
 pub(crate) struct PoolMetaSaveGate {
     state: tokio::sync::RwLock<PoolMetaWriteState>,
     published: arc_swap::ArcSwap<PoolMetaWriteState>,
+    fenced_read_cache: std::sync::Mutex<PoolMetaFencedReadCache>,
 }
 
 impl Default for PoolMetaSaveGate {
@@ -7362,7 +7459,43 @@ impl PoolMetaSaveGate {
         Self {
             published: arc_swap::ArcSwap::from_pointee(state.clone()),
             state: tokio::sync::RwLock::new(state),
+            fenced_read_cache: std::sync::Mutex::new(PoolMetaFencedReadCache::default()),
         }
+    }
+
+    pub(crate) fn invalidate_fenced_read_cache(&self) {
+        self.fenced_read_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    fn fenced_read_epoch(&self) -> u64 {
+        self.fenced_read_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .epoch
+    }
+
+    fn fenced_pool_meta(&self, pool_count: usize, proof: &rustfs_lock::CacheFenceProof) -> Option<PoolMeta> {
+        self.fenced_read_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lookup(pool_count, proof)
+    }
+
+    fn remember_fenced_pool_meta(
+        &self,
+        pool_count: usize,
+        proof: &rustfs_lock::CacheFenceProof,
+        meta: &PoolMeta,
+        probe_epoch: u64,
+        read_started_at: std::time::Instant,
+    ) {
+        self.fenced_read_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remember(pool_count, proof, meta, probe_epoch, read_started_at);
     }
 
     pub(crate) async fn read(&self) -> tokio::sync::RwLockReadGuard<'_, PoolMetaWriteState> {
@@ -7376,16 +7509,23 @@ impl PoolMetaSaveGate {
     }
 
     pub(crate) async fn write(&self) -> PoolMetaSaveGateWriteGuard<'_> {
+        let state = self.state.write().await;
+        self.invalidate_fenced_read_cache();
         PoolMetaSaveGateWriteGuard {
-            state: self.state.write().await,
+            state,
             published: &self.published,
+            fenced_read_cache: &self.fenced_read_cache,
         }
     }
 
     pub(crate) fn try_write(&self) -> std::result::Result<PoolMetaSaveGateWriteGuard<'_>, tokio::sync::TryLockError> {
-        self.state.try_write().map(|state| PoolMetaSaveGateWriteGuard {
-            state,
-            published: &self.published,
+        self.state.try_write().map(|state| {
+            self.invalidate_fenced_read_cache();
+            PoolMetaSaveGateWriteGuard {
+                state,
+                published: &self.published,
+                fenced_read_cache: &self.fenced_read_cache,
+            }
         })
     }
 
@@ -7403,6 +7543,7 @@ impl PoolMetaSaveGate {
 pub(crate) struct PoolMetaSaveGateWriteGuard<'a> {
     state: tokio::sync::RwLockWriteGuard<'a, PoolMetaWriteState>,
     published: &'a arc_swap::ArcSwap<PoolMetaWriteState>,
+    fenced_read_cache: &'a std::sync::Mutex<PoolMetaFencedReadCache>,
 }
 
 impl std::ops::Deref for PoolMetaSaveGateWriteGuard<'_> {
@@ -7424,6 +7565,10 @@ impl Drop for PoolMetaSaveGateWriteGuard<'_> {
         // The tokio guard is released after this body, so publications follow
         // writer order and a later writer can never be overwritten by an
         // earlier one.
+        self.fenced_read_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         self.published.store(Arc::new(self.state.clone()));
     }
 }
@@ -14327,6 +14472,29 @@ impl ECStore {
         Ok((Arc::new(pool_meta_guard), selection.meta))
     }
 
+    async fn all_pool_meta_sets_online_non_sim(&self) -> bool {
+        for pool in &self.pools {
+            let set = pool.get_disks_by_key(POOL_META_NAME);
+            let disks = set.disks.read().await;
+            if disks.len() != set.set_drive_count {
+                return false;
+            }
+            for slot in disks.iter() {
+                let Some(disk) = slot.as_ref() else {
+                    return false;
+                };
+                #[cfg(feature = "dst")]
+                if matches!(disk.as_ref(), crate::disk::Disk::Sim(_)) {
+                    return false;
+                }
+                if disk.runtime_state() != crate::disk::health_state::RuntimeDriveHealthState::Online {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     async fn acquire_pool_meta_read_guard(
         &self,
         write_state: &PoolMetaWriteState,
@@ -14341,8 +14509,56 @@ impl ECStore {
             )
         })?;
         let pool_meta_lock = pool.new_ns_lock(RUSTFS_META_BUCKET, POOL_META_NAME).await?;
-        let pool_meta_guard = pool_meta_lock.get_read_lock(get_lock_acquire_timeout()).await?;
-        let selection = load_pool_meta_replicas_for_read_probe(self.pools.clone(), true, write_state, operation).await?;
+        let use_fenced_cache =
+            crate::bucket::metadata_sys::bucket_metadata_distributed_cache_enabled() && self.ctx.is_dist_erasure().await;
+        let pool_meta_guard = if use_fenced_cache {
+            pool_meta_lock
+                .get_read_lock_with_cache_fence(get_lock_acquire_timeout())
+                .await?
+        } else {
+            pool_meta_lock.get_read_lock(get_lock_acquire_timeout()).await?
+        };
+        let fence_proof = if use_fenced_cache && !pool_meta_guard.is_lock_lost() {
+            pool_meta_guard
+                .cache_fence_proof()
+                .filter(|proof| proof.fences(&rustfs_lock::ObjectKey::new(RUSTFS_META_BUCKET, POOL_META_NAME)))
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(proof) = fence_proof.as_ref() {
+            if !self.all_pool_meta_sets_online_non_sim().await {
+                self.pool_meta_save_gate.invalidate_fenced_read_cache();
+            } else if let Some(cached_meta) = self.pool_meta_save_gate.fenced_pool_meta(self.pools.len(), proof)
+                && !pool_meta_guard.is_lock_lost()
+            {
+                write_state.ensure_write_safe(operation)?;
+                return Ok((pool_meta_guard, cached_meta));
+            }
+        }
+
+        let read_started_at = std::time::Instant::now();
+        let probe_epoch = self.pool_meta_save_gate.fenced_read_epoch();
+        let selection = load_pool_meta_replicas_for_read_probe(self.pools.clone(), true, write_state, operation)
+            .await
+            .inspect_err(|_| self.pool_meta_save_gate.invalidate_fenced_read_cache())?;
+        if let Some(proof) = fence_proof.as_ref()
+            && !selection.absent
+            && !selection.replica_state.needs_repair
+            && selection.replica_state.repair_write_safe
+            && !pool_meta_guard.is_lock_lost()
+            && self.all_pool_meta_sets_online_non_sim().await
+        {
+            self.pool_meta_save_gate.remember_fenced_pool_meta(
+                self.pools.len(),
+                proof,
+                &selection.meta,
+                probe_epoch,
+                read_started_at,
+            );
+        } else {
+            self.pool_meta_save_gate.invalidate_fenced_read_cache();
+        }
         Ok((pool_meta_guard, selection.meta))
     }
 
@@ -14668,7 +14884,7 @@ impl ECStore {
         object: &str,
         opts: &ObjectOptions,
         exact: &ObjectInfo,
-    ) -> Result<()> {
+    ) -> Result<Option<PoolMetaReleaseFence>> {
         if exact.bucket != bucket || exact.name != decode_dir_object(object) {
             return Err(decommission_capacity_blocked_error(
                 "exact delete object identity changed before capacity reconciliation",
@@ -14677,16 +14893,17 @@ impl ECStore {
 
         let (reconciliations, model_version) = {
             let save_guard = self.pool_meta_save_gate.read().await;
-            let (_read_guard, snapshot) = self
+            let (read_guard, snapshot) = self
                 .acquire_pool_meta_read_guard(&save_guard, "exact delete capacity reconciliation failed")
                 .await?;
             let reconciliations = plan_exact_delete_capacity_reconciliations(&snapshot, object, exact)?;
+            if reconciliations.is_empty() {
+                drop(save_guard);
+                return Ok((!self.single_pool()).then_some(PoolMetaReleaseFence(read_guard)));
+            }
             let model_version = active_decommission_capacity_model(&snapshot)?;
             (reconciliations, model_version)
         };
-        if reconciliations.is_empty() {
-            return Ok(());
-        }
         ensure_exact_delete_capacity_namespace_fences(opts, bucket, object)?;
 
         let mut target_guards = Vec::new();
@@ -14841,7 +15058,7 @@ impl ECStore {
             ensure_decommission_capacity_target_fence(target_guard, *target_pool_index, "exact delete capacity publication")?;
         }
         outcome.disarm();
-        Ok(())
+        Ok(None)
     }
 
     pub(crate) async fn reconcile_decommission_capacity_after_equivalent_target(
@@ -30782,6 +30999,210 @@ mod tests {
         write_state
             .ensure_write_safe("ordinary object write")
             .expect("a missing-metadata probe must not permanently latch the writer");
+    }
+
+    #[tokio::test]
+    async fn pool_meta_fenced_read_cache_reuses_cohorts_and_clears_on_write_gate_or_supersede() {
+        #[derive(Debug)]
+        struct OfflinePoolMetaVoter;
+
+        #[async_trait::async_trait]
+        impl rustfs_lock::LockClient for OfflinePoolMetaVoter {
+            async fn acquire_lock(&self, _request: &rustfs_lock::LockRequest) -> rustfs_lock::Result<rustfs_lock::LockResponse> {
+                Err(rustfs_lock::LockError::internal("offline voter"))
+            }
+
+            async fn release(&self, _lock_id: &rustfs_lock::LockId) -> rustfs_lock::Result<bool> {
+                Ok(false)
+            }
+
+            async fn refresh(&self, _lock_id: &rustfs_lock::LockId) -> rustfs_lock::Result<bool> {
+                Ok(false)
+            }
+
+            async fn force_release(&self, _lock_id: &rustfs_lock::LockId) -> rustfs_lock::Result<bool> {
+                Ok(false)
+            }
+
+            async fn check_status(&self, _lock_id: &rustfs_lock::LockId) -> rustfs_lock::Result<Option<rustfs_lock::LockInfo>> {
+                Ok(None)
+            }
+
+            async fn get_stats(&self) -> rustfs_lock::Result<rustfs_lock::LockStats> {
+                Ok(rustfs_lock::LockStats::default())
+            }
+
+            async fn close(&self) -> rustfs_lock::Result<()> {
+                Ok(())
+            }
+
+            async fn is_online(&self) -> bool {
+                false
+            }
+
+            async fn is_local(&self) -> bool {
+                false
+            }
+        }
+
+        let new_voter = || -> Arc<dyn rustfs_lock::LockClient> {
+            Arc::new(rustfs_lock::LocalClient::with_manager(Arc::new(rustfs_lock::GlobalLockManager::new())))
+        };
+        let offline: Arc<dyn rustfs_lock::LockClient> = Arc::new(OfflinePoolMetaVoter);
+        let v0 = new_voter();
+        let v1 = new_voter();
+        let v2 = new_voter();
+        let v3 = new_voter();
+
+        let make_lock = |clients: Vec<Arc<dyn rustfs_lock::LockClient>>, write_quorum: usize| {
+            rustfs_lock::NamespaceLock::with_clients_and_quorum_shared(
+                "pool-meta-fenced".into(),
+                Arc::from(clients),
+                write_quorum,
+            )
+        };
+        let resource = rustfs_lock::ObjectKey::new(RUSTFS_META_BUCKET, POOL_META_NAME);
+        // 4-client locks have read_quorum = 2 -> deterministic 2-stamp cohorts.
+        let lock_01 = make_lock(vec![Arc::clone(&v0), Arc::clone(&v1), Arc::clone(&offline), Arc::clone(&offline)], 3);
+        let lock_02 = make_lock(vec![Arc::clone(&v0), Arc::clone(&offline), Arc::clone(&v2), Arc::clone(&offline)], 3);
+        let full_lock = make_lock(vec![Arc::clone(&v0), Arc::clone(&v1), Arc::clone(&v2), Arc::clone(&v3)], 3);
+
+        let g_01 = lock_01
+            .get_read_lock_with_cache_fence(resource.clone(), "r1", std::time::Duration::from_secs(1))
+            .await
+            .expect("cohort 01 read lock");
+        let cohort_01 = g_01.cache_fence_proof().expect("cohort 01 proof").clone();
+        assert_eq!(cohort_01.stamps().len(), 2);
+        drop(g_01);
+
+        let g_02 = lock_02
+            .get_read_lock_with_cache_fence(resource.clone(), "r2", std::time::Duration::from_secs(1))
+            .await
+            .expect("cohort 02 read lock");
+        let cohort_02 = g_02.cache_fence_proof().expect("cohort 02 proof").clone();
+        assert_eq!(cohort_02.stamps().len(), 2);
+        drop(g_02);
+
+        let mut writer = full_lock
+            .get_write_lock(resource.clone(), "w1", std::time::Duration::from_secs(1))
+            .await
+            .expect("exclusive write lock");
+        assert!(writer.release());
+
+        let g_adv = lock_02
+            .get_read_lock_with_cache_fence(resource.clone(), "r3", std::time::Duration::from_secs(1))
+            .await
+            .expect("post-write read lock");
+        let advanced = g_adv.cache_fence_proof().expect("advanced proof").clone();
+        drop(g_adv);
+
+        let gate = PoolMetaSaveGate::default();
+        let status = |id: usize| PoolStatus {
+            id,
+            cmd_line: format!("pool-{id}"),
+            last_update: OffsetDateTime::UNIX_EPOCH,
+            decommission: None,
+        };
+        let meta = PoolMeta {
+            pools: vec![status(0), status(1)],
+            version: POOL_META_VERSION,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let initial_epoch = gate.fenced_read_epoch();
+        gate.remember_fenced_pool_meta(2, &cohort_01, &meta, initial_epoch, started);
+        gate.remember_fenced_pool_meta(2, &cohort_02, &meta, initial_epoch, started + std::time::Duration::from_micros(50));
+
+        assert_eq!(
+            gate.fenced_pool_meta(2, &cohort_01)
+                .expect("earlier recorded cohort must still hit fenced pool.bin cache")
+                .pools
+                .len(),
+            2
+        );
+        assert_eq!(
+            gate.fenced_pool_meta(2, &cohort_02)
+                .expect("second recorded cohort must hit fenced pool.bin cache")
+                .pools
+                .len(),
+            2
+        );
+        assert!(
+            gate.fenced_pool_meta(3, &cohort_02).is_none(),
+            "changed pool count must miss fenced pool.bin cache"
+        );
+        assert!(
+            gate.fenced_pool_meta(2, &advanced).is_none(),
+            "advanced voter generation must miss fenced pool.bin cache"
+        );
+
+        let newer_meta = PoolMeta {
+            pools: vec![status(0)],
+            version: POOL_META_VERSION,
+            ..Default::default()
+        };
+        let later = started + std::time::Duration::from_millis(1);
+        gate.remember_fenced_pool_meta(2, &advanced, &newer_meta, initial_epoch, later);
+        assert!(
+            gate.fenced_pool_meta(2, &cohort_02).is_none(),
+            "superseded cohort must be evicted when a newer proof is recorded"
+        );
+        gate.remember_fenced_pool_meta(2, &cohort_02, &meta, initial_epoch, later);
+        assert_eq!(
+            gate.fenced_pool_meta(2, &advanced)
+                .expect("newer proof must stay cached")
+                .pools
+                .len(),
+            1,
+            "stale superseded proof must not overwrite newer cached pool metadata"
+        );
+
+        // Late reader across voter restarts (incomparable boot IDs, earlier read_started_at)
+        // must not overwrite newer post-restart authority.
+        let restarted_lock = make_lock(vec![Arc::clone(&offline), new_voter(), new_voter(), Arc::clone(&offline)], 3);
+        let g_rest = restarted_lock
+            .get_read_lock_with_cache_fence(resource, "r4", std::time::Duration::from_secs(1))
+            .await
+            .expect("restarted read lock");
+        let restarted_proof = g_rest.cache_fence_proof().expect("restarted proof").clone();
+        drop(g_rest);
+        let post_restart_at = later + std::time::Duration::from_millis(1);
+        gate.remember_fenced_pool_meta(2, &restarted_proof, &newer_meta, initial_epoch, post_restart_at);
+        gate.remember_fenced_pool_meta(2, &cohort_01, &meta, initial_epoch, started);
+        assert_eq!(
+            gate.fenced_pool_meta(2, &restarted_proof)
+                .expect("post-restart proof must stay cached")
+                .pools
+                .len(),
+            1,
+            "late pre-restart reader must not poison post-restart pool.bin cache"
+        );
+
+        // An in-flight reader R0 paused across R1's failed-probe invalidation must not
+        // republish its pre-invalidation snapshot once resumed.
+        let epoch_before_failed_probe = gate.fenced_read_epoch();
+        gate.invalidate_fenced_read_cache();
+        gate.remember_fenced_pool_meta(2, &restarted_proof, &newer_meta, epoch_before_failed_probe, std::time::Instant::now());
+        assert!(
+            gate.fenced_pool_meta(2, &restarted_proof).is_none(),
+            "in-flight reader begun before failed-probe invalidation must be rejected"
+        );
+
+        let epoch_after_invalidation = gate.fenced_read_epoch();
+        gate.remember_fenced_pool_meta(2, &restarted_proof, &newer_meta, epoch_after_invalidation, std::time::Instant::now());
+        assert!(gate.fenced_pool_meta(2, &restarted_proof).is_some());
+
+        let write_guard = gate.try_write().expect("exclusive write gate should succeed");
+        assert!(
+            gate.fenced_pool_meta(2, &restarted_proof).is_none(),
+            "acquiring PoolMetaSaveGate write guard must invalidate fenced read cache"
+        );
+        drop(write_guard);
+        gate.remember_fenced_pool_meta(2, &restarted_proof, &newer_meta, epoch_after_invalidation, std::time::Instant::now());
+        assert!(
+            gate.fenced_pool_meta(2, &restarted_proof).is_none(),
+            "in-flight reader begun before write-gate cycle must be rejected"
+        );
     }
 
     #[tokio::test]
