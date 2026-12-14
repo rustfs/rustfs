@@ -2569,10 +2569,6 @@ fn spawn_walk_entry_forwarder(
                 _ = result.closed() => return,
                 versioning = get_versioning_config(&bucket) => versioning.ok().map(|(config, _)| config),
             };
-            let to_object_info = |fi: &rustfs_filemeta::FileInfo| {
-                let versioned = versioning.as_ref().is_some_and(|config| config.versioned(&fi.name));
-                ObjectInfo::from_file_info(fi, &bucket, &fi.name, versioned)
-            };
             let passes_filter = |fi: &rustfs_filemeta::FileInfo| opts.filter.is_none_or(|filter| filter(fi));
             let decode_failed = |err: rustfs_filemeta::Error| ObjectInfoOrErr {
                 item: None,
@@ -2591,6 +2587,11 @@ fn spawn_walk_entry_forwarder(
                 if entry.is_dir() {
                     continue;
                 }
+                let versioned = versioning.as_ref().is_some_and(|config| config.versioned(&entry.name));
+                let project = |fi| ObjectInfoOrErr {
+                    item: Some(ObjectInfo::from_owned_file_info(fi, &bucket, &entry.name, versioned)),
+                    err: None,
+                };
                 if opts.latest_only {
                     let fi = match entry.to_fileinfo(&bucket) {
                         Ok(fi) => fi,
@@ -2599,20 +2600,7 @@ fn spawn_walk_entry_forwarder(
                             return;
                         }
                     };
-                    if passes_filter(&fi)
-                        && !matches!(
-                            send_or_cancel(
-                                &rx,
-                                &result,
-                                ObjectInfoOrErr {
-                                    item: Some(to_object_info(&fi)),
-                                    err: None,
-                                }
-                            )
-                            .await,
-                            Ok(true)
-                        )
-                    {
+                    if passes_filter(&fi) && !matches!(send_or_cancel(&rx, &result, project(fi)).await, Ok(true)) {
                         return;
                     }
                     continue;
@@ -2635,26 +2623,13 @@ fn spawn_walk_entry_forwarder(
                 if opts.versions_sort == WalkVersionsSortOrder::Ascending {
                     versions.versions.reverse();
                 }
-                let free_versions = if opts.include_free_versions {
-                    versions.free_versions.as_slice()
-                } else {
-                    &[]
-                };
-                for fi in versions.versions.iter().chain(free_versions) {
-                    if passes_filter(fi)
-                        && !matches!(
-                            send_or_cancel(
-                                &rx,
-                                &result,
-                                ObjectInfoOrErr {
-                                    item: Some(to_object_info(fi)),
-                                    err: None,
-                                }
-                            )
-                            .await,
-                            Ok(true)
-                        )
-                    {
+                for fi in versions
+                    .versions
+                    .into_iter()
+                    .chain(versions.free_versions)
+                    .filter(passes_filter)
+                {
+                    if !matches!(send_or_cancel(&rx, &result, project(fi)).await, Ok(true)) {
                         return;
                     }
                 }
@@ -10569,8 +10544,8 @@ mod test {
         assert!(result.is_ok(), "consumer disconnect must not surface as a merge worker error");
     }
 
-    #[test]
-    fn walk_ascending_versions_contract_reverses_newest_first_metadata() {
+    #[tokio::test]
+    async fn walk_ascending_versions_contract_reverses_newest_first_metadata() {
         // Documents the invariant the walk `versions_sort` handling relies on:
         // `FileMeta` keeps versions newest-first, so ascending emission is the
         // exact reverse of `file_info_versions` output.
@@ -10597,6 +10572,30 @@ mod test {
             ascending.last().expect("versions present").is_latest,
             "ascending emission ends with the latest version"
         );
+
+        let (entry_tx, entry_rx) = mpsc::channel(1);
+        let (result_tx, mut result_rx) = mpsc::channel(2);
+        entry_tx.send(entry).await.expect("queue both versions");
+        drop(entry_tx);
+        let forwarder = super::spawn_walk_entry_forwarder(
+            CancellationToken::new(),
+            entry_rx,
+            result_tx,
+            super::WalkOptions::default(),
+            "bucket".to_owned(),
+        );
+        for expected in ascending {
+            let row = result_rx.recv().await.expect("missing version");
+            assert!(row.err.is_none());
+            let actual = row.item.expect("expected an object");
+            assert_eq!(actual.name, expected.name);
+            assert_eq!(actual.version_id, expected.version_id);
+            assert_eq!(actual.etag.as_ref(), expected.metadata.get("etag"));
+            assert_eq!(*actual.parts, expected.parts);
+            assert_eq!(actual.is_latest, expected.is_latest);
+        }
+        assert!(result_rx.recv().await.is_none());
+        forwarder.await.expect("forwarder should finish");
     }
 
     #[tokio::test]
