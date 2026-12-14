@@ -1025,6 +1025,7 @@ mod tests {
         use crate::app::gating_test_env::{run_large_stack_test, shared_gating_ambient, shared_gating_ecstore};
         use crate::app::storage_api::test::contract::object::{ObjectIO as _, ObjectOperations as _};
         use crate::app::storage_api::test::{StorageObjectOptions, StoragePutObjReader};
+        use futures::StreamExt as _;
 
         run_large_stack_test("list-v1-scan-marker-10053", || async {
             let usecase = DefaultBucketUsecase::with_context(Some(shared_gating_ambient().await));
@@ -1070,14 +1071,16 @@ mod tests {
             for key in ["p/A/x", "p/C/live1", "p/C/live2", "p/G/y", "q-A-x", "q-C-live1", "q-G-y"] {
                 put_key(key).await;
             }
-            for i in 0..250 {
-                for key in [format!("p/C/{i:04}"), format!("p/D/{i:04}"), format!("q-C-{i:04}")] {
-                    store
-                        .delete_object(bucket.as_str(), &key, versioned_opts.clone())
-                        .await
-                        .expect("seed delete marker");
-                }
-            }
+            futures::stream::iter(0..250)
+                .for_each_concurrent(4, async |i| {
+                    for key in [format!("p/C/{i:04}"), format!("p/D/{i:04}"), format!("q-C-{i:04}")] {
+                        store
+                            .delete_object(bucket.as_str(), &key, versioned_opts.clone())
+                            .await
+                            .expect("seed delete marker");
+                    }
+                })
+                .await;
 
             // 1. V1 listing with prefix="p/" and delimiter="/" must converge without re-wrapping NextMarker.
             let mut marker: Option<String> = None;
