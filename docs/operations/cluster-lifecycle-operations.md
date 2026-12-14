@@ -25,8 +25,8 @@ Runtime roles:
 ## 2. Planning and first start
 
 1. Plan endpoints by node, rack, power, and network failure domain. Topology admission is not a high-availability guarantee: a single-node pool loses every shard with its host, and at startup `log_storage_pool_layout` (`rustfs/src/startup_storage.rs`) warns `host_failure_data_unavailable` for every multi-drive pool.
-2. Pick each pool's set width. Pools may differ in width, but each pool must split evenly into sets of one width from `SET_SIZES`; `RUSTFS_ERASURE_SET_DRIVE_COUNT` may pin a width that is already a symmetric divisor, nothing else.
-3. Pick STANDARD and RRS parity per §4, then validate against the narrowest pool, because an explicit parity must fit every pool.
+2. Choose one [stripe width](../architecture/erasure-coding.md) for the cluster. By default the first pool sets the width. Every pool must split into sets of that width and satisfy layout symmetry. An explicit `RUSTFS_ERASURE_SET_DRIVE_COUNT` applies to all pools.
+3. Choose STANDARD and RRS parity at initialization per §4. Keep the stripe width and both resolved parity values fixed for the lifetime of the cluster, including restarts and reloads.
 4. Record the full launch command, endpoint order, pool order, set width, and storage-class variables. They must be identical on every node and on every restart.
 5. Give RustFS exclusive ownership of every endpoint path. For a separate deployment, use independently mounted drives with non-overlapping storage roots and separate service endpoints. Do not point a new deployment at an existing drive root or a directory inside it: the parent deployment owns that entire tree. For example, if `/data/rustfs1` already belongs to a cluster, `/data/rustfs1/test` is not a safe drive for another cluster, even if it starts empty. To test a different topology without changing the original cluster, start it on separate drives or in an isolated lab and copy any test data through S3. Do not write `format.json` by hand to make either deployment start.
 
@@ -57,8 +57,8 @@ A single local path (`rustfs D:\rustfs\data`) is a single-node single-drive depl
 | Variable | Effect | Boundary |
 |---|---|---|
 | `RUSTFS_ERASURE_SET_DRIVE_COUNT` | Pin the set width | Must be a valid symmetric divisor of the pool, at most `MAX_ERASURE_SET_DRIVE_COUNT` (16); cannot change an initialized pool |
-| `RUSTFS_STORAGE_CLASS_STANDARD` | STANDARD parity as `EC:<n>` | Validated per pool; affects new writes only |
-| `RUSTFS_STORAGE_CLASS_RRS` | RRS parity as `EC:<n>` | Validated per pool; an explicit value fails on a single drive, the persisted default `EC:1` resolves to `0` there |
+| `RUSTFS_STORAGE_CLASS_STANDARD` | STANDARD parity as `EC:<n>` | Fixed at initialization across all pools |
+| `RUSTFS_STORAGE_CLASS_RRS` | RRS parity as `EC:<n>` | Fixed at initialization across all pools. On a single drive an explicit value fails and the persisted default `EC:1` resolves to `0` there |
 | `RUSTFS_STORAGE_CLASS_OPTIMIZE` | Set to `degraded_put_parity` to opt in | Increases parity for eligible object PUTs when the writer already knows about offline drives. Unset, `availability`, and `capacity` retain fixed layouts |
 | `RUSTFS_STORAGE_CLASS_INLINE_BLOCK` | Fixed per-shard inline limit (bytesize syntax such as `128KiB`) | Overrides the fixed 128 KiB default in §4.3. Values above 128 KiB log `storage_class_inline_block_large` |
 
@@ -86,7 +86,7 @@ This is a deployment prerequisite, not automatic mixed-version cache invalidatio
 
 ### 4.1 Geometry
 
-Each object is Reed-Solomon coded across the `N` drives of one set into `K` data and `M` parity shards, `N = K + M`; any `K` shards rebuild it. The geometry is stored per object in `xl.meta`, so changing the default later rewrites nothing. Objects hash to a set (`get_hashed_set_index`, [placement-repair-invariants.md](../architecture/placement-repair-invariants.md)) and shards rotate within it; sets never share a failure budget.
+Each object is Reed-Solomon coded across the `N` drives of one set into `K` data and `M` parity shards, `N = K + M`; any `K` shards rebuild it. The geometry is stored per object in `xl.meta`. Objects hash to a set (`get_hashed_set_index`, [placement-repair-invariants.md](../architecture/placement-repair-invariants.md)) and shards rotate within it; sets never share a failure budget.
 
 Default STANDARD parity (`default_parity_count`): 0 for one drive, 1 for 2 to 3, 2 for 4 to 5, 3 for 6 to 7, 4 for 8 to 16. Default RRS parity is 1 (0 on a single drive).
 
@@ -139,7 +139,7 @@ Multipart parts use the object's geometry and write quorum; `CompleteMultipartUp
 
 - Any maintenance that takes a drive or its node offline is a read and write outage for ordinary objects in every set that spans it, for the whole window. Rolling restarts are not transparent.
 - Drive replacement is data loss for that set, not a repair.
-- Raising parity later rewrites nothing; re-upload or server-side copy each object after the change to re-protect it.
+- If you need redundancy later, migrate the objects to a separate cluster initialized with the required parity.
 - Use `EC:0` only where an external layer (RAID, replication, backup, or a re-creatable source) owns durability and availability, and only with an explicit sign-off that one drive loss equals set loss. Production deployments should use `EC:1` or higher; `EC:2` or more per set is the usual floor once a set spans more than one node.
 
 ## 6. Post-start verification
@@ -164,7 +164,7 @@ Data-plane checks: write one STANDARD and one RRS object; GET, HEAD, range GET, 
 
 An existing pool cannot grow in place. Add a pool:
 
-1. Plan its nodes, drives, and failure domain; each new pool needs at least two drive endpoints and its own valid set layout.
+1. Plan nodes, drives, and failure domains so the new pool matches the existing stripe width and both STANDARD and RRS parity values. Reject a parity mismatch even when the widths match. For example, a cluster with eight drives per set can add a pool of four eight-drive sets. A four-drive set is incompatible, even with the same parity.
 2. Prepare empty, RustFS-exclusive paths on every node.
 3. Append the pool to the launch arguments on **every** node, keeping existing pools, their order, endpoints, and set width unchanged. A single-node single-drive deployment cannot expand; migrate through S3 instead.
 4. Restart per [rolling-restart.md](rolling-restart.md) and verify per §6.

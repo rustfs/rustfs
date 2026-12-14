@@ -169,10 +169,6 @@ impl InlineData {
         Ok(Self(encoded))
     }
 
-    fn remove_two_keys_by_bytes(&mut self, first_key: &[u8], second_key: &[u8]) -> Result<bool> {
-        self.remove_keys_by(|key| key == first_key || key == second_key)
-    }
-
     pub fn new() -> Self {
         Self(Vec::new())
     }
@@ -306,12 +302,15 @@ impl InlineData {
     }
 
     pub fn replace(&mut self, key: &str, value: Vec<u8>) -> Result<()> {
-        *self = self.with_replaced(key, &value)?;
+        *self = self.with_replaced(key, &value, None)?;
         Ok(())
     }
 
-    pub(crate) fn with_replaced(&self, key: &str, value: &[u8]) -> Result<Self> {
+    pub(crate) fn with_replaced(&self, key: &str, value: &[u8], legacy_key: Option<&str>) -> Result<Self> {
         let mut entries = self.borrowed_entries()?;
+        if let Some(legacy_key) = legacy_key {
+            entries.retain(|(candidate, _)| *candidate != legacy_key);
+        }
         let mut replaced = false;
         for (entry_key, entry_value) in &mut entries {
             if *entry_key == key {
@@ -323,19 +322,20 @@ impl InlineData {
     }
 
     pub fn remove_key(&mut self, key: &str) -> Result<bool> {
-        let Some(updated) = self.without_key(key)? else {
+        let Some(updated) = self.without_key(key, None)? else {
             return Ok(false);
         };
         *self = updated;
         Ok(true)
     }
 
-    pub(crate) fn without_key(&self, key: &str) -> Result<Option<Self>> {
-        let key_bytes = key.as_bytes();
-        if !self.contains_key_by(|candidate| candidate == key_bytes)? {
+    pub(crate) fn without_key(&self, key: &str, legacy_key: Option<&str>) -> Result<Option<Self>> {
+        let matches =
+            |candidate: &[u8]| candidate == key.as_bytes() || legacy_key.is_some_and(|alias| candidate == alias.as_bytes());
+        if !self.contains_key_by(matches)? {
             return Ok(None);
         }
-        self.without_keys_by(|candidate| candidate == key_bytes)
+        self.without_keys_by(matches)
     }
 
     pub fn remove(&mut self, remove_keys: Vec<Uuid>) -> Result<bool> {
@@ -349,6 +349,10 @@ impl InlineData {
     }
 
     pub fn remove_two(&mut self, first: Uuid, second: Uuid) -> Result<bool> {
+        self.remove_pair(first, second, false)
+    }
+
+    pub(crate) fn remove_pair(&mut self, first: Uuid, second: Uuid, remove_null: bool) -> Result<bool> {
         if self.after_version().is_empty() {
             return Ok(false);
         }
@@ -357,7 +361,9 @@ impl InlineData {
         let mut second_buf = Uuid::encode_buffer();
         let first_key = first.hyphenated().encode_lower(&mut first_buf).as_bytes();
         let second_key = second.hyphenated().encode_lower(&mut second_buf).as_bytes();
-        self.remove_two_keys_by_bytes(first_key, second_key)
+        self.remove_keys_by(|key| {
+            key == first_key || key == second_key || (remove_null && key == crate::NULL_VERSION_ID.as_bytes())
+        })
     }
 }
 
@@ -378,10 +384,10 @@ mod tests {
         let old = b"\x01\x83\xa1a\xc4\x01A\xa1b\xc4\x01B\xa1a\xc4\x01C";
         let data = InlineData(old.to_vec());
 
-        let replaced = data.with_replaced("a", b"new").expect("replace both matching entries");
+        let replaced = data.with_replaced("a", b"new", None).expect("replace both matching entries");
         assert_eq!(replaced.as_slice(), b"\x01\x83\xa1a\xc4\x03new\xa1b\xc4\x01B\xa1a\xc4\x03new");
 
-        let appended = data.with_replaced("c", b"").expect("append an empty value");
+        let appended = data.with_replaced("c", b"", None).expect("append an empty value");
         assert_eq!(appended.as_slice(), b"\x01\x84\xa1a\xc4\x01A\xa1b\xc4\x01B\xa1a\xc4\x01C\xa1c\xc4\x00");
         assert_eq!(data.as_slice(), old);
 

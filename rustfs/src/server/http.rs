@@ -22,7 +22,7 @@ use crate::app::object::request_body::{BodyReadControl, ObservedBody};
 use crate::auth_keystone;
 use crate::config;
 use crate::server::gateway_stack::{GatewayAssembly, GatewayStack, keystone_provider_in_configuration};
-use crate::server::stack::S3StackService;
+use crate::server::stack::{DispatchFuture, S3StackService};
 use crate::server::{
     Http12ShutdownOutcome, ReadinessGateLayer, RemoteAddr, ShutdownHandle,
     compress::{HttpCompressionConfig, PathCategoryInjectionLayer, ResponseCompressionLayer},
@@ -1700,7 +1700,7 @@ where
 {
     type Response = Response<ResBody>;
     type Error = ServiceError;
-    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+    type Future = DispatchFuture<S::Future, Self::Response, Self::Error>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
@@ -1735,15 +1735,15 @@ where
             move |body| ObservedBody::new(EarlyResponseBody::new(body, state), control)
         });
         let inner_fut = self.inner.call(guarded_req);
+        if !preserve_on_drop && !expect_continue {
+            return DispatchFuture::Left(inner_fut);
+        }
 
-        Box::pin(async move {
+        DispatchFuture::Right(Box::pin(async move {
             let result = inner_fut.await;
             if let Some(state) = state.as_ref()
                 && let Some(abandoned) = state.take_abandoned()
             {
-                if !preserve_on_drop {
-                    return result;
-                }
                 return match result {
                     Ok(mut response) => {
                         response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
@@ -1763,7 +1763,7 @@ where
                 });
             }
             result
-        })
+        }))
     }
 }
 
@@ -2068,7 +2068,7 @@ where
 {
     type Response = Response<EdgeBody>;
     type Error = EdgeError;
-    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+    type Future = DispatchFuture<S::Future, Self::Response, Self::Error>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
@@ -2079,7 +2079,7 @@ where
             && !admin::router::claims_route(request.method(), request.uri(), request.headers())
             && !admin::router::claims_native_console_route(request.method(), request.uri());
         if !is_s3_write {
-            return Box::pin(self.inner.call(request));
+            return DispatchFuture::Left(self.inner.call(request));
         }
         let server_ctx = Arc::clone(&self.server_ctx);
         let http1 = request.version() < http::Version::HTTP_2;
@@ -2090,13 +2090,13 @@ where
             .map(|id| id.request_id().as_str().to_owned());
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
-        Box::pin(async move {
+        DispatchFuture::Right(Box::pin(async move {
             if let Err(message) = crate::pool_reload::wait_or_fence_s3_write_during_cutover(Some(&server_ctx)).await {
                 let request_id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
                 return Ok(topology_cutover_write_fence_response(&message, &request_id, http1));
             }
             inner.call(request).await
-        })
+        }))
     }
 }
 

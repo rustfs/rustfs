@@ -410,21 +410,32 @@ pub fn retire_local_owner_incarnation(owner: &str, old_incarnation: uuid::Uuid) 
     }
 }
 
-fn is_owner_incarnation_retired(owner: &str, incarnation: uuid::Uuid) -> bool {
+#[derive(PartialEq, Eq)]
+enum OwnerIncarnationStatus {
+    Retired,
+    NoActiveOwner,
+    ActiveOwnerKnown,
+}
+
+fn owner_incarnation_status(
+    states: &RwLock<HashMap<String, OwnerIncarnationState>>,
+    owner: &str,
+    incarnation: uuid::Uuid,
+) -> OwnerIncarnationStatus {
     let key = normalize_incarnation_owner(owner);
-    if key.is_empty() {
-        return false;
+    let states = states.read();
+    match states.get(&key) {
+        Some(state) if state.retired.contains(&incarnation) => OwnerIncarnationStatus::Retired,
+        Some(state) if state.active.is_some() => OwnerIncarnationStatus::ActiveOwnerKnown,
+        _ => OwnerIncarnationStatus::NoActiveOwner,
     }
-    OWNER_INCARNATION_STATE
-        .read()
-        .get(&key)
-        .is_some_and(|state| state.retired.contains(&incarnation))
 }
 
 /// Check whether `(owner, incarnation)` has already been retired without
 /// promoting `incarnation` or disturbing any active incarnation.
 pub fn is_local_owner_incarnation_retired(owner: &str, incarnation: uuid::Uuid) -> bool {
-    !incarnation.is_nil() && is_owner_incarnation_retired(owner, incarnation)
+    !incarnation.is_nil()
+        && owner_incarnation_status(&OWNER_INCARNATION_STATE, owner, incarnation) == OwnerIncarnationStatus::Retired
 }
 
 enum InboundLockIncarnationCheck {
@@ -504,8 +515,8 @@ pub fn promote_authenticated_owner_incarnation(owner: &str, new_incarnation: uui
 /// [`promote_authenticated_owner_incarnation`] cryptographically proved
 /// `new_incarnation`.
 ///
-/// Sweeps both `retired_active` (if any) and any preexisting local guards tagged
-/// with another incarnation before `new_incarnation` became active.
+/// Sweeps retired incarnations and orphaned guards registered before the first
+/// active owner was known. A different, unconfirmed epoch may be a later restart.
 pub async fn reclaim_stale_local_guards_for_authenticated_incarnation(
     owner: &str,
     new_incarnation: uuid::Uuid,
@@ -627,6 +638,24 @@ pub fn reclaim_stale_local_guards_for_authenticated_incarnation_sync(
     (total_reclaimed, confirmed_stale)
 }
 
+fn collect_reclaimable_incarnations(
+    guards: &GuardRegistryState,
+    owner: &str,
+    active_incarnation: uuid::Uuid,
+    others: &mut Vec<uuid::Uuid>,
+) {
+    for entry in guards.entries.values() {
+        if let Some(incarnation) = entry.owner_incarnation
+            && incarnation != active_incarnation
+            && entry.guard.owner().as_ref().eq_ignore_ascii_case(owner)
+            && !others.contains(&incarnation)
+            && (entry.registered_without_active_owner || is_local_owner_incarnation_retired(owner, incarnation))
+        {
+            others.push(incarnation);
+        }
+    }
+}
+
 fn collect_other_incarnations_in_storage_sync(
     storage: &GuardStorage,
     owner: &str,
@@ -635,15 +664,7 @@ fn collect_other_incarnations_in_storage_sync(
     let mut others = Vec::new();
     for shard in storage.iter() {
         let guards = shard.read_sync();
-        for entry in guards.entries.values() {
-            if let Some(incarnation) = entry.owner_incarnation
-                && incarnation != active_incarnation
-                && entry.guard.owner().as_ref().eq_ignore_ascii_case(owner)
-                && !others.contains(&incarnation)
-            {
-                others.push(incarnation);
-            }
-        }
+        collect_reclaimable_incarnations(&guards, owner, active_incarnation, &mut others);
     }
     others
 }
@@ -656,15 +677,7 @@ async fn collect_other_incarnations_in_storage(
     let mut others = Vec::new();
     for shard in storage.iter() {
         let guards = shard.read().await;
-        for entry in guards.entries.values() {
-            if let Some(incarnation) = entry.owner_incarnation
-                && incarnation != active_incarnation
-                && entry.guard.owner().as_ref().eq_ignore_ascii_case(owner)
-                && !others.contains(&incarnation)
-            {
-                others.push(incarnation);
-            }
-        }
+        collect_reclaimable_incarnations(&guards, owner, active_incarnation, &mut others);
     }
     others
 }
@@ -971,6 +984,9 @@ struct LocalGrant {
 struct LocalGuardEntry {
     guard: FastLockGuard,
     owner_incarnation: Option<uuid::Uuid>,
+    // Only a grant that predates owner tracking can be reclaimed as an orphan.
+    // A different epoch admitted while an owner is active may be a later restart.
+    registered_without_active_owner: bool,
     acquired_at: SystemTime,
     last_refreshed: SystemTime,
     expires_at: SystemTime,
@@ -1036,6 +1052,7 @@ impl LocalGuardEntry {
         Self {
             guard,
             owner_incarnation,
+            registered_without_active_owner: false,
             acquired_at,
             last_refreshed: acquired_at,
             expires_at: acquired_at.checked_add(ttl).unwrap_or(acquired_at),
@@ -1056,19 +1073,11 @@ impl LocalGuardEntry {
 }
 
 impl LocalClient {
-    fn is_owner_incarnation_retired_in(&self, owner: &str, incarnation: uuid::Uuid) -> bool {
+    fn owner_incarnation_status_in(&self, owner: &str, incarnation: uuid::Uuid) -> OwnerIncarnationStatus {
+        let states = &*OWNER_INCARNATION_STATE;
         #[cfg(feature = "dst")]
-        if let Some(states) = &self.owner_incarnations {
-            let key = normalize_incarnation_owner(owner);
-            if key.is_empty() {
-                return false;
-            }
-            return states
-                .read()
-                .get(&key)
-                .is_some_and(|state| state.retired.contains(&incarnation));
-        }
-        is_owner_incarnation_retired(owner, incarnation)
+        let states = self.owner_incarnations.as_deref().unwrap_or(states);
+        owner_incarnation_status(states, owner, incarnation)
     }
 
     fn check_owner_incarnation_for_lock_admission_in(&self, owner: &str, incarnation: uuid::Uuid) -> InboundLockIncarnationCheck {
@@ -1206,7 +1215,7 @@ impl LocalClient {
                     let registration_started = self.runtime.now_instant();
                     let physical_guard_id = guard.guard_id();
                     let lock_id = request.lock_id.clone();
-                    let entry = LocalGuardEntry::new(
+                    let mut entry = LocalGuardEntry::new(
                         guard,
                         request.ttl,
                         request.owner_incarnation,
@@ -1231,12 +1240,16 @@ impl LocalClient {
                         // Recheck retirement under the shard write lock so a
                         // concurrent peer restart cannot admit a stale grant
                         // after `retire_local_owner_incarnation` returns.
-                        if let Some(incarnation) = request.owner_incarnation
-                            && self.is_owner_incarnation_retired_in(&request.owner, incarnation)
-                        {
-                            drop(guards);
-                            drop(entry);
-                            return Err(LocalAcquireFailure::StaleIncarnation);
+                        if let Some(incarnation) = request.owner_incarnation {
+                            match self.owner_incarnation_status_in(&request.owner, incarnation) {
+                                OwnerIncarnationStatus::Retired => {
+                                    drop(guards);
+                                    drop(entry);
+                                    return Err(LocalAcquireFailure::StaleIncarnation);
+                                }
+                                OwnerIncarnationStatus::NoActiveOwner => entry.registered_without_active_owner = true,
+                                OwnerIncarnationStatus::ActiveOwnerKnown => {}
+                            }
                         }
                         // Recheck cancelled LockId tombstones under the same
                         // shard write lock used by `release()` so a concurrent
@@ -1932,7 +1945,7 @@ impl LockClient for LocalClient {
             let now_sys = self.runtime.now_system();
             let now_inst = self.runtime.now_instant();
             if guards.refresh(lock_id, now_sys, now_inst, |owner, incarnation| {
-                self.is_owner_incarnation_retired_in(owner, incarnation)
+                self.owner_incarnation_status_in(owner, incarnation) == OwnerIncarnationStatus::Retired
             }) {
                 None
             } else if let Some(entry) = guards.remove(lock_id) {
@@ -4185,6 +4198,61 @@ mod tests {
         }
         assert!(client.release(&legacy_req.lock_id).await.expect("release legacy"));
         assert!(client.release(&healthy_req.lock_id).await.expect("release healthy"));
+    }
+
+    #[tokio::test]
+    async fn delayed_authenticated_sweep_preserves_later_inbound_grant() {
+        for synchronous in [true, false] {
+            for promote_before_sweep in [false, true] {
+                let client = LocalClient::with_manager(Arc::new(GlobalLockManager::new()));
+                let owner = format!("delayed-sweep-{}:9000", uuid::Uuid::new_v4());
+                let first = uuid::Uuid::new_v4();
+                let next = uuid::Uuid::new_v4();
+                let retired = promote_authenticated_owner_incarnation(&owner, first);
+                assert_eq!(retired, None);
+
+                // Pause between promotion and cleanup, exactly where another RPC can acquire a guard.
+                let request = |key, epoch| {
+                    LockRequest::new(crate::ObjectKey::new("bucket", key), LockType::Exclusive, &owner)
+                        .with_owner_incarnation(epoch)
+                        .with_ttl(Duration::from_secs(30))
+                        .with_acquire_timeout(Duration::from_millis(100))
+                };
+                let first_req = request("first", first);
+                let next_req = request("next", next);
+                assert!(client.acquire_lock(&first_req).await.expect("first grant").success);
+                assert_eq!(observe_inbound_owner_incarnation_and_reclaim(&owner, next, Some(1005)).await, (0, vec![]));
+                assert!(client.acquire_lock(&next_req).await.expect("later inbound grant").success);
+                if promote_before_sweep {
+                    assert_eq!(promote_authenticated_owner_incarnation(&owner, next), Some(first));
+                }
+                let result = if synchronous {
+                    reclaim_stale_local_guards_for_authenticated_incarnation_sync(&owner, first, retired)
+                } else {
+                    reclaim_stale_local_guards_for_authenticated_incarnation(&owner, first, retired).await
+                };
+                assert_eq!(result, (0, vec![]));
+                assert!(!is_local_owner_incarnation_retired(&owner, next));
+                assert!(client.check_status(&next_req.lock_id).await.expect("later guard").is_some());
+                if !promote_before_sweep {
+                    assert!(!is_local_owner_incarnation_retired(&owner, first));
+                    assert!(
+                        client
+                            .check_status(&first_req.lock_id)
+                            .await
+                            .expect("same epoch guard")
+                            .is_some()
+                    );
+                    assert_eq!(promote_authenticated_owner_incarnation(&owner, next), Some(first));
+                }
+
+                assert_eq!(
+                    reclaim_stale_local_guards_for_authenticated_incarnation_sync(&owner, next, Some(first)),
+                    (1, vec![first])
+                );
+                assert!(client.release(&next_req.lock_id).await.expect("release later grant"));
+            }
+        }
     }
 
     #[tokio::test]

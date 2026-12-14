@@ -333,7 +333,6 @@ struct GetObjectRequestTimeout<'a> {
 struct GetObjectRequestContext {
     bucket: String,
     key: String,
-    version_id_for_event: String,
     part_number: Option<usize>,
     rs: Option<HTTPRangeSpec>,
     opts: ObjectOptions,
@@ -395,7 +394,6 @@ struct GetObjectStrategyContext {
 
 struct GetObjectOutputContext {
     output: GetObjectOutputFacts,
-    event_info: Option<ObjectInfo>,
     effective_ec_block_size: Option<usize>,
     response_content_length: i64,
     optimal_buffer_size: usize,
@@ -3338,7 +3336,7 @@ impl DefaultObjectUsecase {
             rs,
         } = validated;
 
-        let mut opts: ObjectOptions = get_opts(&bucket, &key, version_id.clone(), part_number, headers)
+        let mut opts: ObjectOptions = get_opts(&bucket, &key, version_id, part_number, headers)
             .await
             .map_err(ApiError::from)?;
         if is_lockless_cache_bucket(&bucket) {
@@ -3349,7 +3347,6 @@ impl DefaultObjectUsecase {
         }
 
         Ok(GetObjectRequestContext {
-            version_id_for_event: version_id.unwrap_or_default(),
             bucket,
             key,
             part_number,
@@ -4751,23 +4748,14 @@ impl DefaultObjectUsecase {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn finalize_get_object_response(
-        helper: OperationHelper,
         bucket: &str,
         method: &hyper::Method,
         headers: &HeaderMap,
-        event_info: Option<ObjectInfo>,
         effective_ec_block_size: Option<usize>,
-        version_id_for_event: String,
         output: GetObjectOutputFacts,
         extra_checksum_headers: Vec<(&'static str, String)>,
     ) -> S3Result<Answered<GetObjectOutputFacts>> {
-        let helper = match event_info {
-            Some(event_info) => helper.object(event_info),
-            None => helper,
-        };
-        let helper = helper.version_id(version_id_for_event);
         let cors_wrap_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let mut response = read_answer(bucket, method, headers, output).await;
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_RESPONSE_CORS_WRAP, cors_wrap_start);
@@ -4782,11 +4770,7 @@ impl DefaultObjectUsecase {
             response.headers.insert(EC_BLOCK_SIZE_RESPONSE_HEADER, value);
         }
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_RESPONSE_HEADER_INJECT, header_inject_start);
-        let result = Ok(response);
-        let event_complete_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
-        complete_read(helper, &result);
-        record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_RESPONSE_EVENT_COMPLETE, event_complete_start);
-        result
+        Ok(response)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4801,7 +4785,6 @@ impl DefaultObjectUsecase {
         key: &str,
         version_requested: bool,
         info: ObjectInfo,
-        event_info: Option<ObjectInfo>,
         final_stream: DynReader,
         buffered_body: Option<Bytes>,
         cache_hook_served: bool,
@@ -5036,7 +5019,6 @@ impl DefaultObjectUsecase {
 
         Ok(GetObjectOutputContext {
             output,
-            event_info,
             effective_ec_block_size,
             response_content_length,
             optimal_buffer_size,
@@ -5252,12 +5234,11 @@ impl DefaultObjectUsecase {
         envelope: RequestEnvelope,
         input: GetObjectFields,
     ) -> S3Result<Answered<GetObjectOutputFacts>> {
-        self.execute_get_object_inner(envelope, input).boxed().await
-    }
-
-    fn complete_get_object_error<T>(helper: OperationHelper, err: S3Error) -> S3Result<Answered<T>> {
-        let result = Err(err);
-        complete_read(helper, &result);
+        let helper = OperationHelper::audit_only_from_view(&envelope.audit_view(), S3Operation::GetObject);
+        let result = self.execute_get_object_inner(envelope, input).boxed().await;
+        let event_complete_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
+        complete_read(helper, &result, GetObjectOutputFacts::range_status);
+        record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_RESPONSE_EVENT_COMPLETE, event_complete_start);
         result
     }
 
@@ -5303,9 +5284,6 @@ impl DefaultObjectUsecase {
         mut envelope: RequestEnvelope,
         input: GetObjectFields,
     ) -> S3Result<Answered<GetObjectOutputFacts>> {
-        let helper = OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectAccessedGet, S3Operation::GetObject)
-            .suppress_event();
-
         if let Some(context) = &self.context {
             let _ = context.object_store();
         }
@@ -5325,10 +5303,7 @@ impl DefaultObjectUsecase {
                 context.start_time.elapsed().as_secs_f64(),
             );
         }
-        let bootstrap = match self.init_get_object_bootstrap(&input.bucket, &input.key, &request_id) {
-            Ok(bootstrap) => bootstrap,
-            Err(err) => return Self::complete_get_object_error(helper, err),
-        };
+        let bootstrap = self.init_get_object_bootstrap(&input.bucket, &input.key, &request_id)?;
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_REQUEST_SHAPE, request_shape_start);
         let timeout_config = bootstrap.timeout_config;
         let wrapper = bootstrap.wrapper;
@@ -5345,7 +5320,7 @@ impl DefaultObjectUsecase {
             Ok(validated) => validated,
             Err(err) => {
                 lifecycle.finish_err();
-                return Self::complete_get_object_error(helper, err);
+                return Err(err);
             }
         };
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_REQUEST_VALIDATION, request_validation_start);
@@ -5362,7 +5337,7 @@ impl DefaultObjectUsecase {
         let store_lookup_start = stage_metrics_enabled.then(std::time::Instant::now);
         let Some(store) = self.object_store() else {
             lifecycle.finish_err();
-            return Self::complete_get_object_error(helper, S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
+            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
         };
         if let Some(store_lookup_start) = store_lookup_start {
             rustfs_io_metrics::record_get_object_stage_duration(
@@ -5374,7 +5349,7 @@ impl DefaultObjectUsecase {
         let bucket_validation_start = stage_metrics_enabled.then(std::time::Instant::now);
         if let Err(err) = validate_bucket_exists(&store, &input.bucket).await {
             lifecycle.finish_err();
-            return Self::complete_get_object_error(helper, err);
+            return Err(err);
         }
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_BUCKET_VALIDATION, bucket_validation_start);
 
@@ -5387,13 +5362,11 @@ impl DefaultObjectUsecase {
             match served {
                 Ok(response) => {
                     lifecycle.finish_ok();
-                    let result = Ok(response);
-                    complete_read(helper, &result);
-                    return result;
+                    return Ok(response);
                 }
                 Err(err) => {
                     lifecycle.finish_err();
-                    return Self::complete_get_object_error(helper, err);
+                    return Err(err);
                 }
             }
         }
@@ -5403,7 +5376,7 @@ impl DefaultObjectUsecase {
             Ok(request_context) => request_context,
             Err(err) => {
                 lifecycle.finish_err();
-                return Self::complete_get_object_error(helper, err);
+                return Err(err);
             }
         };
         let bucket = input.bucket.clone();
@@ -5418,7 +5391,6 @@ impl DefaultObjectUsecase {
         let GetObjectRequestContext {
             bucket,
             key,
-            version_id_for_event,
             part_number,
             rs,
             opts,
@@ -5466,16 +5438,14 @@ impl DefaultObjectUsecase {
                             lifecycle.finish_ok();
                             let mut response = read_answer(&bucket, envelope.method(), envelope.headers(), output).await;
                             inject_accept_ranges_header(&mut response.headers);
-                            let result = Ok(response);
-                            complete_read(helper.version_id(version_id_for_event), &result);
-                            return result;
+                            return Ok(response);
                         }
                         Ok(None) => None,
                         Err(ReplicationProxyBlocked::LocalDeletion(error)) if opts.version_id.is_none() => Some(error),
                         Err(blocked) => {
                             lifecycle.finish_err();
                             let error = blocked.into_error(|| err);
-                            return finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), error).await;
+                            return finish_object_read_error(&mut envelope, error).await;
                         }
                     }
                 };
@@ -5498,7 +5468,7 @@ impl DefaultObjectUsecase {
                     None => {
                         if let Some(error) = marker_error {
                             lifecycle.finish_err();
-                            return finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), error).await;
+                            return finish_object_read_error(&mut envelope, error).await;
                         }
                         Err(err)
                     }
@@ -5509,13 +5479,11 @@ impl DefaultObjectUsecase {
                         lifecycle.finish_ok();
                         let mut response = read_answer(&bucket, envelope.method(), envelope.headers(), *output).await;
                         mark_on_demand_migration_response(&mut response.headers);
-                        let result = Ok(response);
-                        complete_read(helper.version_id(version_id_for_event), &result);
-                        return result;
+                        return Ok(response);
                     }
                     Some(OdmGetOutcome::Respond(Err(err))) => {
                         lifecycle.finish_err();
-                        return finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), err).await;
+                        return finish_object_read_error(&mut envelope, err).await;
                     }
                     Some(OdmGetOutcome::RetryLocal) => {
                         let prepare_read_retry_start = stage_metrics_enabled.then(std::time::Instant::now);
@@ -5550,7 +5518,7 @@ impl DefaultObjectUsecase {
             Err(err) => {
                 let err = enrich_delete_marker_read_error(&store, &bucket, &key, &opts, err).await;
                 lifecycle.finish_err();
-                return finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), err).await;
+                return finish_object_read_error(&mut envelope, err).await;
             }
         };
         let GetObjectPreparedRead {
@@ -5592,10 +5560,6 @@ impl DefaultObjectUsecase {
             final_stream
         };
 
-        // Clone ObjectInfo for event notification only when an event will
-        // actually be built — the clone is expensive for multipart objects.
-        let event_info = helper.wants_object_info().then(|| info.clone());
-
         let output_build_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let output_context = self
             .build_get_object_output_context(
@@ -5607,7 +5571,6 @@ impl DefaultObjectUsecase {
                 &key,
                 input.version_id.is_some(),
                 info,
-                event_info,
                 final_stream,
                 buffered_body,
                 cache_hook_served,
@@ -5648,11 +5611,7 @@ impl DefaultObjectUsecase {
                     })
                 },
             )
-            .await;
-        let output_context = match output_context {
-            Ok(output_context) => output_context,
-            Err(err) => return Self::complete_get_object_error(helper.version_id(version_id_for_event), err),
-        };
+            .await?;
         if let Some(output_build_start) = output_build_start {
             rustfs_io_metrics::record_get_object_stage_duration(
                 "s3_handler",
@@ -5662,7 +5621,6 @@ impl DefaultObjectUsecase {
         }
         let GetObjectOutputContext {
             output,
-            event_info,
             effective_ec_block_size,
             response_content_length,
             optimal_buffer_size,
@@ -5680,13 +5638,10 @@ impl DefaultObjectUsecase {
 
         let response_finalize_start = stage_metrics_enabled.then(std::time::Instant::now);
         let response = Self::finalize_get_object_response(
-            helper,
             &bucket,
             envelope.method(),
             envelope.headers(),
-            event_info,
             effective_ec_block_size,
-            version_id_for_event,
             output,
             extra_checksum_headers,
         )

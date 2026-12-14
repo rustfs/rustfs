@@ -1086,6 +1086,7 @@ mod tests {
             let mut marker: Option<String> = None;
             let mut prefixes = Vec::new();
             let mut scan_pages = 0usize;
+            let mut first_scan_cursor = None;
             let mut pages = 0usize;
             let mut max_marker_len = 0usize;
             loop {
@@ -1117,6 +1118,7 @@ mod tests {
                 assert!(tag_count <= 1, "V1 NextMarker must never nest rustfs_cache cursor tags: {next}");
                 if tag_count == 1 {
                     scan_pages += 1;
+                    first_scan_cursor.get_or_insert_with(|| next.clone());
                 }
                 max_marker_len = max_marker_len.max(next.len());
                 assert!(
@@ -1211,7 +1213,34 @@ mod tests {
                 .expect("V2 StartAfter must remain a literal key");
             assert!(v2_literal_start_after.contents.is_empty());
 
-            // 5. Literal keys containing cache tags (including scan:1-shaped literal keys) paginate losslessly on V1.
+            // 5. A real V1 scan cursor is still a literal V2 StartAfter key. Insert a
+            // later control prefix after issuing the cursor so it falls before its raw scan cut.
+            let valid_scan_cursor = first_scan_cursor.expect("V1 pagination must issue a valid scan cursor");
+            assert!(valid_scan_cursor.contains("[rustfs_cache:v2,scan:1,payload:"));
+            put_key("p/B/after-scan-cursor").await;
+            let v2_valid_scan_start_after = usecase
+                .execute_list_objects_v2(
+                    envelope(),
+                    gateway_dto::ListObjectsV2Input {
+                        bucket: bucket.clone(),
+                        prefix: Some("p/".to_owned()),
+                        delimiter: Some("/".to_owned()),
+                        start_after: Some(valid_scan_cursor),
+                        max_keys: Some(10),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("a valid V1 scan cursor is a literal V2 StartAfter key");
+            assert!(
+                v2_valid_scan_start_after
+                    .common_prefixes
+                    .iter()
+                    .any(|prefix| prefix.prefix == "p/B/"),
+                "V2 must include a key after the literal cursor and before its embedded scan cut"
+            );
+
+            // 6. Literal keys containing cache tags (including scan:1-shaped literal keys) paginate losslessly on V1.
             let lit_keys = [
                 "lit/01",
                 "lit/02[rustfs_cache:v1,return:]",

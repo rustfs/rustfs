@@ -332,15 +332,22 @@ fn get_boundary(stack: Option<&str>) {
                         conditional,
                         412,
                         412,
-                        200,
-                        200,
+                        206,
+                        206,
                         416,
                         416,
                     ];
                     for ((name, state, code), expected) in row.iter().zip(statuses) {
                         assert_eq!(name.as_deref(), Some("s3:GetObject"));
                         assert_eq!(*code, Some(expected));
-                        assert_eq!(state.as_deref(), Some(if expected == 200 { "success" } else { "failure" }));
+                        assert_eq!(
+                            state.as_deref(),
+                            Some(if expected == 200 || expected == 206 {
+                                "success"
+                            } else {
+                                "failure"
+                            })
+                        );
                     }
                 }
                 for (key, part, range) in [

@@ -208,8 +208,8 @@ fn preserve_opaque_header(headers: &mut http::HeaderMap, name: impl http::header
 }
 
 impl<O: Served> Handler<O> for GatewayBackend {
-    async fn call(&self, request: Req<O>) -> HandlerResult<O> {
-        self.serve(request).await
+    fn call(&self, request: Req<O>) -> impl Future<Output = HandlerResult<O>> + Send {
+        self.serve(request)
     }
 }
 
@@ -268,6 +268,26 @@ mod tests {
     use super::*;
     use rustfs_gateway::OperationSet;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn object_reads_return_the_backend_future_without_an_extra_request_frame() {
+        use rustfs_gateway::dto::{GetObject, HeadObject};
+
+        // Measure the unpolled future without constructing a request or a server.
+        fn sizes<O: Served>() -> (usize, usize) {
+            fn bytes<O: Served, F>(_: fn(&'static GatewayBackend, Req<O>) -> F) -> usize {
+                size_of::<F>()
+            }
+
+            (
+                bytes::<O, _>(<GatewayBackend as Handler<O>>::call),
+                bytes::<O, _>(GatewayBackend::serve::<O>),
+            )
+        }
+
+        let reads = [sizes::<GetObject>(), sizes::<HeadObject>()];
+        assert_eq!(reads.map(|(call, _)| call), reads.map(|(_, serve)| serve));
+    }
 
     /// Every operation is served by exactly one row, and the gateway knows each one; every other
     /// operation the gateway knows has no row, so the early gate refuses it and dispatch has no
