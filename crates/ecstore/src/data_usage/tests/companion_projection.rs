@@ -238,8 +238,8 @@ fn namespace_cleanup_cannot_make_a_mismatched_observation_current() {
     let mut snapshot = companion_snapshot(bucket, incarnation);
     let future = SystemTime::now() + Duration::from_secs(3600);
     snapshot.last_update = Some(future);
-    // With a future root timestamp, the namespace fence advances it by one nanosecond.
-    let next = future + Duration::from_nanos(1);
+    let next = future + USAGE_REVISION_STEP;
+    assert!(next > future);
     snapshot
         .usage_snapshot_bucket_observations
         .get_mut(bucket)
