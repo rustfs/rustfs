@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 pub(crate) use crate::bucket::bucket_target_sys::BucketTargetError;
 use crate::bucket::bucket_target_sys::BucketTargetSys;
+pub(super) use crate::bucket::bucket_target_sys::{REPLICA_ORIGIN_INDETERMINATE, ReplicaOriginIndeterminate};
 use crate::bucket::remote_s3_client::RemoteS3EndpointSpec;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use aws_sdk_s3::types::{ObjectLockLegalHoldStatus, ObjectLockRetentionMode};
@@ -272,6 +273,8 @@ pub(crate) fn replication_put_object_options_for_target(
     let (mut options, is_multipart) = replication_put_object_options(&target.storage_class, object_info)?;
     if target.is_site_replication_peer() {
         name_source_kms_key_for_site_peer(&mut options, object_info);
+    } else {
+        target.mark_replica_source_version(&mut options, &object_info.user_defined);
     }
     Ok((options, is_multipart))
 }
