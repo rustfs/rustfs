@@ -167,8 +167,9 @@ fn is_probe_path(path: &str) -> bool {
     is_exact_probe || is_prefix_probe
 }
 
-fn readiness_gate_blocks_path(path: &str, readiness: &GlobalReadiness) -> bool {
-    !readiness.is_ready() && !is_probe_path(path)
+fn readiness_gate_blocks_request<B>(req: &HttpRequest<B>, readiness: &GlobalReadiness) -> bool {
+    !readiness.is_ready()
+        && (!is_probe_path(req.uri().path()) || super::layer::is_health_bucket_request(req.method(), req.uri(), req.headers()))
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -233,7 +234,7 @@ where
 
     fn call(&mut self, req: HttpRequest<ReqBody>) -> Self::Future {
         let path = req.uri().path();
-        if !readiness_gate_blocks_path(path, &self.readiness) || crate::server::hybrid::is_grpc_request(&req) {
+        if !readiness_gate_blocks_request(&req, &self.readiness) || crate::server::hybrid::is_grpc_request(&req) {
             let inner_fut = self.inner.call(req);
             return Box::pin(async move {
                 let (parts, body) = inner_fut.await?.into_parts();
@@ -2656,6 +2657,10 @@ mod tests {
         assert!(!is_probe_path("/bucket/object"));
     }
 
+    fn readiness_gate_blocks_path(path: &str, readiness: &GlobalReadiness) -> bool {
+        readiness_gate_blocks_request(&HttpRequest::get(path).body(()).expect("request"), readiness)
+    }
+
     #[test]
     fn readiness_gate_blocks_normal_paths_until_runtime_ready() {
         let readiness = GlobalReadiness::new();
@@ -2732,6 +2737,7 @@ mod tests {
                 "/node_service.ScannerControlService/ScannerUsageWatch",
             ),
             (http::Version::HTTP_2, None, "/bucket/object"),
+            (http::Version::HTTP_11, None, "/health?list-type=2"),
         ] {
             let mut request = HttpRequest::builder().version(version).uri(path);
             if let Some(content_type) = content_type {

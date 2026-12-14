@@ -180,6 +180,28 @@ async fn put_in_the_store(bucket: &str, key: &str, etag: Option<&str>) {
         .expect("put object in the store");
 }
 
+#[test]
+fn signed_reads_of_the_health_bucket_return_s3_data() {
+    with_stack(GATEWAY, |server| async move {
+        let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        client.create_bucket().bucket("health").send().await.expect("create health");
+        for key in ["live", "ready"] {
+            put_in_the_store("health", key, None).await;
+            let object = client
+                .get_object()
+                .bucket("health")
+                .key(key)
+                .send()
+                .await
+                .expect("get object");
+            assert_eq!(object.body.collect().await.expect("body").into_bytes(), "payload");
+        }
+
+        let listing = client.list_objects_v2().bucket("health").send().await.expect("list health");
+        assert_eq!(listing.key_count(), Some(2));
+    });
+}
+
 /// A listing names every stored key as stored, percent-encodes the keys (and ListObjects' marker)
 /// only for `encoding-type=url`, pages with the cursor it hands out, and refuses what legacy RustFS
 /// refuses with the same code and status.
