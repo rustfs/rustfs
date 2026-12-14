@@ -10547,7 +10547,7 @@ impl LocalDisk {
         local_disk_bucket_path(&self.root, bucket)
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(any(unix, test, feature = "test-util"))]
     pub(crate) fn get_object_path_for_io(&self, bucket: &str, key: &str) -> Result<PathBuf> {
         self.io_get_object_path(bucket, key)
     }
@@ -12447,7 +12447,7 @@ impl LocalDisk {
                 }
                 for files in [parts, markers] {
                     for entry in files {
-                        #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+                        #[cfg(any(all(test, not(windows)), feature = "test-util"))]
                         os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &entry);
                         match std::fs::remove_file(entry) {
                             Ok(()) => {}
