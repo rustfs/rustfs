@@ -81,10 +81,9 @@ pub(super) async fn read_answer<T>(
     answer
 }
 
-/// Complete the read with the status the caller may see, including in its audit record.
+/// Resolve missing-object disclosure before the caller audits the final read result.
 pub(super) async fn finish_object_read_error<T>(
     req: &mut RequestEnvelope,
-    helper: OperationHelper,
     error: rustfs_s3_types::S3Error,
 ) -> rustfs_s3_types::S3Result<crate::app::Answered<T>> {
     // A current delete marker carries its own documented 404 and version headers.
@@ -102,15 +101,23 @@ pub(super) async fn finish_object_read_error<T>(
     } else {
         error
     };
-    let result = Err(error);
-    complete_read(helper, &result);
-    result
+    Err(error)
 }
 
-pub(super) fn complete_read<T>(helper: OperationHelper, result: &rustfs_s3_types::S3Result<crate::app::Answered<T>>) {
+pub(super) fn complete_read<T>(
+    helper: OperationHelper,
+    result: &rustfs_s3_types::S3Result<crate::app::Answered<T>>,
+    implicit_status: impl FnOnce(&T) -> Option<StatusCode>,
+) {
     let headers = HeaderMap::new();
     let (status, headers) = match result {
-        Ok(answer) => (answer.status.unwrap_or(StatusCode::OK), &answer.headers),
+        Ok(answer) => (
+            answer
+                .status
+                .or_else(|| implicit_status(&answer.output))
+                .unwrap_or(StatusCode::OK),
+            &answer.headers,
+        ),
         Err(_) => (StatusCode::OK, &headers),
     };
     let _ = helper.complete_owned(result, status, headers);

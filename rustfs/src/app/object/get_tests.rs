@@ -344,27 +344,11 @@ async fn cold_fill_closed_disk_admission_is_not_slow_down() {
 
 #[tokio::test]
 async fn finalize_get_object_response_injects_accept_ranges_header() {
-    let envelope = RequestEnvelope::from_parts(
-        crate::app::RequestHead {
-            method: Method::GET,
-            uri: http::Uri::from_static("/"),
-            headers: HeaderMap::new(),
-            credentials: None,
-            region: None,
-            service: None,
-        },
-        http::Extensions::new(),
-    );
-    let helper =
-        OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectAccessedGet, S3Operation::GetObject).suppress_event();
     let response = DefaultObjectUsecase::finalize_get_object_response(
-        helper,
         "bucket",
-        envelope.method(),
-        envelope.headers(),
-        None,
+        &Method::GET,
+        &HeaderMap::new(),
         Some(262_144),
-        String::new(),
         GetObjectOutputFacts::default(),
         Vec::new(),
     )
@@ -6187,8 +6171,7 @@ async fn build_get_object_output_context_returns_standard_headers() {
                 "test-bucket",
                 "path/raw",
                 false,
-                info.clone(),
-                Some(info),
+                info,
                 wrap_reader(tokio::io::empty()),
                 Some(Bytes::new()),
                 false,
