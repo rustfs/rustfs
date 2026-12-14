@@ -123,7 +123,7 @@ static DIAL_LOCK_REGISTRY: LazyLock<StdMutex<HashMap<String, Weak<DialSlot>>>> =
 
 struct DialSlot {
     key: String,
-    last_failure: Mutex<Option<std::io::ErrorKind>>,
+    last_failure: Arc<Mutex<Option<std::io::ErrorKind>>>,
     completed_failures: AtomicUsize,
 }
 
@@ -136,7 +136,7 @@ impl DialSlot {
 
         let slot = Arc::new(Self {
             key: key.to_owned(),
-            last_failure: Mutex::new(None),
+            last_failure: Arc::new(Mutex::new(None)),
             completed_failures: AtomicUsize::new(0),
         });
         registry.insert(key.to_owned(), Arc::downgrade(&slot));
@@ -4573,7 +4573,7 @@ async fn build_channel_until(
         }
         let slot = DialSlot::for_key(cache_key);
         let observed_failures = slot.completed_failures.load(Ordering::Acquire);
-        let mut last_failure = slot.last_failure.lock().await;
+        let mut last_failure = slot.last_failure.clone().lock_owned().await;
         loop {
             // A successful concurrent miss has already populated this exact key.
             if let Some(channel) = cached_channel_for_tls_generation(dial_addr, cache_key).await {
@@ -4586,30 +4586,43 @@ async fn build_channel_until(
                 return Err(std::io::Error::new(kind, "transport error: concurrent internode dial failed").into());
             }
 
-            let mut rebuild_metrics =
+            let rebuild_metrics =
                 ChannelRebuildMetricsGuard::new(channel_cache_class(dial_addr, cache_key), pending_channel_rebuild(cache_key));
-            let dial = tokio::time::timeout_at(deadline, dial_channel(dial_addr, cache_key, rpc_timeout))
-                .await
-                .map_err(|error| Box::new(channel_acquisition_timeout(error)) as Box<dyn Error>)
-                .and_then(std::convert::identity);
-            let (channel, generation) = dial.inspect_err(|error| {
-                // Publish to callers already waiting on this slot. Later callers
-                // can dial immediately, and cancellation publishes no failure.
-                let kind = error
-                    .downcast_ref::<std::io::Error>()
-                    .map_or(std::io::ErrorKind::NotConnected, std::io::Error::kind);
-                *last_failure = Some(kind);
-                slot.completed_failures.fetch_add(1, Ordering::Release);
-            })?;
-            if cache_dialed_channel(dial_addr, cache_key, &channel, generation).await {
-                rebuild_metrics.published(dial_addr, cache_key);
-                if let Some(channel) = cached_channel_for_tls_generation(dial_addr, cache_key).await {
-                    debug!(
-                        "Successfully created and cached gRPC channel to: {} (cache key: {})",
-                        dial_addr, cache_key
-                    );
-                    return Ok(channel);
+            let prepared = match prepare_dial(dial_addr, cache_key, rpc_timeout).await {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    publish_dial_failure(&slot, &mut last_failure, error.as_ref());
+                    return Err(error);
                 }
+            };
+            // The connection attempt owns the slot until it completes, on its own task. A caller
+            // whose deadline expires first stops waiting, but the attempt still publishes its
+            // channel or its failure to the callers queued behind it. Otherwise every caller with
+            // a deadline shorter than the connect timeout would cancel its own attempt, and an
+            // unreachable peer would never be reported as failed (rustfs#9586).
+            let attempt = tokio::spawn(finish_dial(
+                prepared,
+                slot.clone(),
+                last_failure,
+                rebuild_metrics,
+                dial_addr.to_owned(),
+                cache_key.to_owned(),
+            ));
+            let (guard, published) = attempt
+                .await
+                .map_err(|error| Box::new(std::io::Error::other(error)) as Box<dyn Error>)?;
+            last_failure = guard;
+            // Re-check only the TLS generation: a channel whose transport closed right after
+            // publication is still returned, so its caller's RPC reports the failure instead of
+            // this loop dialing again until the deadline.
+            if published.map_err(|error| error as Box<dyn Error>)?
+                && let Some(channel) = cached_channel_for_current_tls_generation(dial_addr, cache_key).await
+            {
+                debug!(
+                    "Successfully created and cached gRPC channel to: {} (cache key: {})",
+                    dial_addr, cache_key
+                );
+                return Ok(channel);
             }
             // A generation published during dial cannot be returned; rebuilding
             // shares the original deadline with lock wait and all earlier dials.
@@ -4617,6 +4630,46 @@ async fn build_channel_until(
     })
     .await
     .map_err(channel_acquisition_timeout)?
+}
+
+type DialFailureGuard = tokio::sync::OwnedMutexGuard<Option<std::io::ErrorKind>>;
+
+// Publish to callers already waiting on this slot. Later callers can dial immediately.
+fn publish_dial_failure(slot: &DialSlot, last_failure: &mut DialFailureGuard, error: &(dyn Error + 'static)) {
+    let kind = error
+        .downcast_ref::<std::io::Error>()
+        .map_or(std::io::ErrorKind::NotConnected, std::io::Error::kind);
+    **last_failure = Some(kind);
+    slot.completed_failures.fetch_add(1, Ordering::Release);
+}
+
+/// Connect a prepared dial, bounded by the connect timeout, and publish its outcome to the slot.
+async fn finish_dial(
+    prepared: PreparedDial,
+    slot: Arc<DialSlot>,
+    mut last_failure: DialFailureGuard,
+    mut rebuild_metrics: ChannelRebuildMetricsGuard,
+    dial_addr: String,
+    cache_key: String,
+) -> (DialFailureGuard, Result<bool, ConnectorError>) {
+    let connected = tokio::time::timeout(internode_connect_timeout(), prepared.connect())
+        .await
+        .map_err(|error| Box::new(channel_acquisition_timeout(error)) as ConnectorError)
+        .and_then(std::convert::identity);
+    let result = match connected {
+        Ok((channel, generation)) => {
+            let published = cache_dialed_channel(&dial_addr, &cache_key, &channel, generation).await;
+            if published {
+                rebuild_metrics.published(&dial_addr, &cache_key);
+            }
+            Ok(published)
+        }
+        Err(error) => {
+            publish_dial_failure(&slot, &mut last_failure, error.as_ref());
+            Err(error)
+        }
+    };
+    (last_failure, result)
 }
 
 struct GrpcDialMetricsGuard {
@@ -4688,11 +4741,45 @@ impl hyper::rt::Executor<std::pin::Pin<Box<dyn std::future::Future<Output = ()> 
     }
 }
 
+/// A dial whose endpoint, TLS configuration and connector are ready; only the connection remains.
+struct PreparedDial {
+    dial_addr: String,
+    endpoint: Endpoint,
+    connector: ConnectionGenerationConnector<HttpConnector>,
+    connection_state: GrpcConnectionState,
+    generation: Option<u64>,
+    metrics: GrpcDialMetricsGuard,
+}
+
+impl PreparedDial {
+    async fn connect(mut self) -> Result<(InternodeChannel, Option<u64>), ConnectorError> {
+        match self.endpoint.connect_with_connector(self.connector).await {
+            Ok(channel) => {
+                self.metrics.connected = true;
+                // A successful dial marks the peer online (grpc-optimization P3). Keyed by the real
+                // peer address, so control and bulk channels to one peer share health state.
+                runtime_sources::record_peer_reachable(&self.dial_addr);
+                Ok((InternodeChannel::tracked(channel, self.connection_state), self.generation))
+            }
+            Err(err) => {
+                runtime_sources::record_peer_unreachable(&self.dial_addr, internode_offline_failure_threshold());
+                Err(err.into())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 async fn dial_channel(
     dial_addr: &str,
     cache_key: &str,
     rpc_timeout: Option<Duration>,
 ) -> Result<(InternodeChannel, Option<u64>), Box<dyn Error>> {
+    let prepared = prepare_dial(dial_addr, cache_key, rpc_timeout).await?;
+    prepared.connect().await.map_err(|error| error as Box<dyn Error>)
+}
+
+async fn prepare_dial(dial_addr: &str, cache_key: &str, rpc_timeout: Option<Duration>) -> Result<PreparedDial, Box<dyn Error>> {
     debug!("Creating new gRPC channel to: {} (cache key: {})", dial_addr, cache_key);
     let dial_started_at = Instant::now();
     let connect_timeout = internode_connect_timeout();
@@ -4748,7 +4835,7 @@ async fn dial_channel(
         endpoint = endpoint.executor(InternodeHttp2TracingExecutor);
     }
 
-    let mut dial_metrics = GrpcDialMetricsGuard {
+    let dial_metrics = GrpcDialMetricsGuard {
         started_at: dial_started_at,
         connected: false,
     };
@@ -4778,22 +4865,15 @@ async fn dial_channel(
     tcp_connector.set_connect_timeout(Some(connect_timeout));
     tcp_connector.set_keepalive(Some(tcp_keepalive));
     tcp_connector.set_nodelay(internode_rpc_tcp_nodelay());
-    let generation_connector = ConnectionGenerationConnector::new(tcp_connector, connection_state.clone(), dial_addr);
-    let channel = match endpoint.connect_with_connector(generation_connector).await {
-        Ok(channel) => {
-            dial_metrics.connected = true;
-            // A successful dial marks the peer online (grpc-optimization P3). Keyed by the real
-            // peer address, so control and bulk channels to one peer share health state.
-            runtime_sources::record_peer_reachable(dial_addr);
-            channel
-        }
-        Err(err) => {
-            runtime_sources::record_peer_unreachable(dial_addr, internode_offline_failure_threshold());
-            return Err(err.into());
-        }
-    };
-
-    Ok((InternodeChannel::tracked(channel, connection_state), generation))
+    let connector = ConnectionGenerationConnector::new(tcp_connector, connection_state.clone(), dial_addr);
+    Ok(PreparedDial {
+        dial_addr: dial_addr.to_owned(),
+        endpoint,
+        connector,
+        connection_state,
+        generation,
+        metrics: dial_metrics,
+    })
 }
 
 /// Evict a connection from the cache after a failure.
@@ -6096,7 +6176,7 @@ mod tests {
         let old = DialSlot::for_key(key);
         let replacement = Arc::new(DialSlot {
             key: key.to_owned(),
-            last_failure: tokio::sync::Mutex::new(None),
+            last_failure: Arc::new(tokio::sync::Mutex::new(None)),
             completed_failures: AtomicUsize::new(0),
         });
         DIAL_LOCK_REGISTRY
@@ -6485,6 +6565,48 @@ mod tests {
         assert!(redial.is_err(), "a peer that drops new connections cannot be dialed");
         evict_cached_channel(&addr, ConnectionEvictionLogLevel::Debug).await;
         clear_connection_lost(&addr);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_dial_whose_caller_deadline_expired_still_reports_its_failure() {
+        let _test_guard = TLS02_TEST_LOCK.lock().await;
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a port");
+        let socket_addr = probe.local_addr().expect("reserved address");
+        drop(probe);
+        let (_unanswered, _queued) = unanswered_address(socket_addr).await;
+        let addr = format!("http://{socket_addr}");
+        temp_env::async_with_vars([(rustfs_config::ENV_INTERNODE_CONNECT_TIMEOUT_SECS, Some("1"))], async {
+            let errors_before = runtime_sources::grpc_dial_errors_total();
+            let first = build_channel_until(&addr, &addr, tokio::time::Instant::now() + Duration::from_millis(100), None).await;
+            assert!(
+                first
+                    .err()
+                    .and_then(|error| error.downcast_ref::<std::io::Error>().map(std::io::Error::kind))
+                    == Some(std::io::ErrorKind::TimedOut),
+                "the first caller gives up at its own deadline"
+            );
+
+            let second = tokio::time::timeout(
+                Duration::from_secs(3),
+                build_channel_until(&addr, &addr, tokio::time::Instant::now() + Duration::from_secs(3), None),
+            )
+            .await
+            .expect("the second caller is bounded by the connect timeout")
+            .map(drop)
+            .expect_err("a peer that drops new connections cannot be dialed");
+            assert_eq!(
+                second.to_string(),
+                "transport error: concurrent internode dial failed",
+                "the attempt of a caller whose deadline expired must still report its failure to later waiters"
+            );
+            assert_eq!(
+                runtime_sources::grpc_dial_errors_total() - errors_before,
+                1,
+                "both callers share one physical attempt"
+            );
+        })
+        .await;
     }
 
     #[tokio::test]
