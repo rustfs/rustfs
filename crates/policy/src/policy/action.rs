@@ -469,9 +469,9 @@ pub enum S3Action {
     PutObjectTaggingAction,
     #[strum(serialize = "s3:DeleteObjectTagging")]
     DeleteObjectTaggingAction,
-    #[strum(serialize = "s3:PutBucketEncryption")]
+    #[strum(to_string = "s3:PutBucketEncryption", serialize = "s3:PutEncryptionConfiguration")]
     PutBucketEncryptionAction,
-    #[strum(serialize = "s3:GetBucketEncryption")]
+    #[strum(to_string = "s3:GetBucketEncryption", serialize = "s3:GetEncryptionConfiguration")]
     GetBucketEncryptionAction,
     #[strum(serialize = "s3:PutBucketVersioning")]
     PutBucketVersioningAction,
