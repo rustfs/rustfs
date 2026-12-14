@@ -423,7 +423,7 @@ pub(crate) mod startup {
         }
 
         pub(crate) use crate::storage::storage_api::{
-            ECStore, Error, Result, get_global_replication_pool, init_bucket_metadata_sys,
+            ECStore, Error, Result, get_global_replication_pool, init_background_replication, init_bucket_metadata_sys,
             reconcile_bucket_resync_target_intents, try_migrate_bucket_metadata, try_migrate_iam_config,
         };
     }
@@ -520,9 +520,10 @@ pub(crate) mod startup {
         };
         pub(crate) use crate::storage::storage_api::{
             ECStore, EndpointServerPools, InstanceContext, bootstrap_instance_ctx, global_config_init_error_is_deterministic,
-            init_background_replication, init_compression_total_memory_from_backend, init_ecstore_config, init_global_config_sys,
-            init_local_disks_with_instance_ctx, init_lock_clients, new_instance_ctx, prewarm_local_disk_id_map_with_instance_ctx,
-            refresh_lock_clients, stage_prefix_local_disks_preserving_rpc_map, try_migrate_server_config,
+            init_compression_total_memory_from_backend, init_ecstore_config, init_global_config_sys,
+            init_local_disks_with_instance_ctx, init_lock_clients, init_scanner_dirty_usage_journal, new_instance_ctx,
+            prewarm_local_disk_id_map_with_instance_ctx, refresh_lock_clients, stage_prefix_local_disks_preserving_rpc_map,
+            try_migrate_server_config,
         };
     }
 }

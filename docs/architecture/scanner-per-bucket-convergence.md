@@ -110,7 +110,7 @@ runs no scanner code inline. Barrier hits carry a class:
 | `Status` | replication status writeback (`persist_replication_state_if_current` in `Update` mode), scanner-queued replication heal, any writeback that only changes replication or restore state on an existing version | only `replication_stats` folded in by `apply_scanner_size_summary` | none: never shades, never uncertifies a walk, never counts as pending; refreshed by the full walk that every cycle with an active replication rule performs |
 
 The class is attached in the mutation observer installed by
-`init_background_replication` in `rustfs/src/storage/storage_api.rs`. A
+`init_scanner_dirty_usage_journal` in `rustfs/src/storage/storage_api.rs`. A
 `Namespace` hit advances the bucket's generation; a `Status` hit records only
 producer coverage. While the scanner is the replication heal driver,
 `ScannerMaintenanceFeatures::needs_regular_cycle` forces a full walk on every

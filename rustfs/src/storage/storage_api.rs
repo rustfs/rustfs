@@ -1237,9 +1237,9 @@ pub(crate) fn record_committed_replication_mutation(
     }
 }
 
-pub(crate) fn init_background_replication(store: Arc<ECStore>) -> BoxFuture<'static, ()> {
+pub(crate) fn init_scanner_dirty_usage_journal(store: Arc<ECStore>) -> BoxFuture<'static, ()> {
     Box::pin(async move {
-        let durable_dirty_usage_journal = super::scanner_dirty_journal::start_durable_dirty_usage_journal(store.clone()).await;
+        let durable_dirty_usage_journal = super::scanner_dirty_journal::start_durable_dirty_usage_journal(store).await;
         let mutation_journal = durable_dirty_usage_journal.clone();
         rustfs_scanner::set_scanner_dirty_usage_mutation_observer(Some(Arc::new(move |bucket, object, producer| {
             mutation_journal.record_committed_mutation(bucket, object, producer);
@@ -1250,8 +1250,11 @@ pub(crate) fn init_background_replication(store: Arc<ECStore>) -> BoxFuture<'sta
         rustfs_scanner::set_scanner_dirty_usage_clear_observer(Some(Arc::new(move |cleared| {
             durable_dirty_usage_journal.clear_confirmed_buckets(cleared);
         })));
-        ecstore_bucket::replication::init_background_replication(Arc::new(store.dynamic_handle())).await;
     })
+}
+
+pub(crate) fn init_background_replication(store: Arc<ECStore>) -> BoxFuture<'static, ()> {
+    ecstore_bucket::replication::init_background_replication(Arc::new(store.dynamic_handle()))
 }
 
 /// Reconcile accepted (pending/started) resync intents into the bucket's
