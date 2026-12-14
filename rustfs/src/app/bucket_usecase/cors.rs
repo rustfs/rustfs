@@ -124,8 +124,8 @@ impl DefaultBucketUsecase {
     /// # Errors
     ///
     /// `InternalError` when the store is not initialized or the access phase left no mutation
-    /// snapshot; the storage error of the bucket lookup; `MalformedXML` when the persisted reader
-    /// refuses the document, after the bucket lookup as before.
+    /// snapshot; the storage error of the bucket lookup; `InvalidRequest` or `InvalidArgument` for
+    /// invalid CORS rules; `MalformedXML` for missing rule members or an unreadable document.
     #[instrument(level = "debug", skip(self, envelope, input))]
     pub async fn execute_put_bucket_cors(
         &self,
@@ -148,7 +148,11 @@ impl DefaultBucketUsecase {
                         .await
                         .map_err(ApiError::from)?;
 
-                    // The persisted reader decides what may be stored, on both edges.
+                    rustfs_gateway::validate_cors(&input.cors_configuration).map_err(|rejection| {
+                        let Ok(code) = rejection.code().as_str().parse::<S3ErrorCode>();
+                        S3Error::with_message(code, rejection.reason())
+                    })?;
+
                     let cors_configuration = parse_cors(&serialize_cors_dto(&input.cors_configuration))
                         .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))?;
                     let data = serialize_config(&cors_configuration)?;
