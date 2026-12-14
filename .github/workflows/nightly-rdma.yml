@@ -34,6 +34,10 @@ on:
         description: 'Branch/ref to build and publish as the RDMA nightly (empty = scheduled source, see NIGHTLY_BUILD_REF)'
         required: false
         default: ''
+      verify_only:
+        description: 'Build and check the DEB without publishing to R2 or the nightly release'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -255,7 +259,29 @@ jobs:
           # Native build: NIXL links the runner's libraries, so this lane does
           # not use cargo zigbuild or the glibc 2.31 baseline.
           touch rustfs/build.rs
-          NIXL_NO_STUBS_FALLBACK=1 cargo build --release --locked -p rustfs --bin rustfs --features nixl
+          # The native ThinLTO link can exhaust the runner volume. Keep the
+          # cache on disk when it fits. Budget 16 GiB for Cargo and leave
+          # at least 32 GiB for rustc, the linker and the rest of the host.
+          target=target
+          disk_kib=$(df -Pk . | awk 'NR == 2 { print $4 }')
+          shm_kib=$(df -Pk /dev/shm 2>/dev/null | awk 'NR == 2 { print $4 }' || true)
+          mem_kib=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
+          echo "Available KiB: workspace=$disk_kib shm=$shm_kib memory=$mem_kib"
+          if (( disk_kib < 16*1024*1024 && shm_kib >= 16*1024*1024 && mem_kib >= 48*1024*1024 )) &&
+             [[ $(stat -f -c %T /dev/shm) == tmpfs ]] &&
+             [[ ! -e /sys/fs/cgroup/memory.max || $(cat /sys/fs/cgroup/memory.max) == max ]] &&
+             scratch=$(mktemp -d /dev/shm/rustfs-rdma.XXXXXXXX); then
+            trap 'rm -rf -- "$scratch"' EXIT
+            # Cargo runs build scripts from its target directory.
+            if cp /bin/true "$scratch/probe" && "$scratch/probe"; then
+              target="$scratch"
+            fi
+          fi
+          echo "Cargo target: $target"
+          NIXL_NO_STUBS_FALLBACK=1 cargo build --release --locked -p rustfs --bin rustfs --features nixl --target-dir "$target"
+          if [[ "$target" != target ]]; then
+            install -D "$target/release/rustfs" target/release/rustfs
+          fi
 
       - name: Verify console
         shell: bash
@@ -457,6 +483,7 @@ jobs:
       # are not configured (artifact-only mode). No immutable candidate and
       # no nightly-candidate-ready dispatch.
       - name: Upload DEB to Cloudflare R2
+        if: ${{ !inputs.verify_only }}
         env:
           DEB_FILE: ${{ steps.deb.outputs.deb_file }}
           LATEST_FILE: rustfs-nightly-rdma-latest.deb
@@ -518,6 +545,7 @@ jobs:
       # Skipped when PF_TESTING_GH_TOKEN is not configured.
       # Does not dispatch nightly-candidate-ready.
       - name: Publish RDMA package to the auto-testing nightly release
+        if: ${{ !inputs.verify_only }}
         env:
           ASSETS_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
           DEB_FILE: rustfs-nightly-rdma-latest.deb
