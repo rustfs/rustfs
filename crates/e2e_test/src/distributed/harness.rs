@@ -142,6 +142,8 @@ impl DistCluster {
     /// Start every node with a specific `rustfs` binary, keeping the allocated
     /// data directories. Used to seed an old on-disk format before upgrading.
     pub async fn start_from_binary(&mut self, binary: &Path) -> TestResult {
+        #[cfg(windows)]
+        self.cluster.use_upgrade_volume_paths();
         self.cluster.start_with_binary(binary).await?;
         wait_for_ready(&self.cluster).await?;
         Ok(())

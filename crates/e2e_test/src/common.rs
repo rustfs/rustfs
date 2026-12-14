@@ -1305,6 +1305,24 @@ pub struct ClusterNode {
     pub process: Option<Child>,
 }
 
+/// Encode a local drive as a URL path without letting its drive letter join the port.
+pub(crate) fn volume_url_path(dir: &str) -> String {
+    let url = url::Url::from_file_path(dir).expect("cluster drives use absolute paths");
+    assert!(!url.has_host(), "cluster drives must be local");
+    url.path().to_owned()
+}
+
+/// Keep one volume URL usable by RustFS 1.0.1 and current nodes during an upgrade.
+pub(crate) fn upgrade_volume_url_path(dir: &str) -> String {
+    let path = volume_url_path(dir);
+    // 1.0.1 leaves the leading slash in /C:/..., which Windows rejects.
+    // Decode to the local DOS device path //.\C:\... instead. The encoded
+    // separator after the dot keeps the URL parser from removing the dot.
+    #[cfg(windows)]
+    let path = format!("//.%5C{}", path[1..].replace('/', "%5C").replace(':', "%3A"));
+    path
+}
+
 /// Test environment for managing a multi-node RustFS cluster.
 ///
 /// `RustFSTestClusterEnvironment` is responsible for starting and stopping
@@ -1589,22 +1607,35 @@ impl RustFSTestClusterEnvironment {
             .unwrap_or_else(|| self.nodes[node_idx].address.clone())
     }
 
+    fn build_explicit_volumes_arg(&self, scheme: &str, volume_path: fn(&str) -> String) -> String {
+        self.nodes
+            .iter()
+            .enumerate()
+            .flat_map(|(node_idx, node)| {
+                let address = self.volume_address(node_idx);
+                node.data_dirs
+                    .iter()
+                    .map(move |dir| format!("{scheme}://{address}{}", volume_path(dir)))
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Retain the same on-wire disk identities across Windows upgrade restarts.
+    #[cfg(windows)]
+    pub(crate) fn use_upgrade_volume_paths(&mut self) {
+        assert_eq!(self.topology.normalized_pools().len(), 1, "upgrade fixture uses a single pool");
+        let volumes = self.build_explicit_volumes_arg("http", upgrade_volume_url_path);
+        self.set_env("RUSTFS_VOLUMES", volumes);
+    }
+
     fn build_volumes_arg(&self) -> String {
         let pools = self.topology.normalized_pools();
         let scheme = if self.tls_ca_pem.is_some() { "https" } else { "http" };
 
         if pools.len() <= 1 {
             // Single pool: explicit enumeration of every drive on every node.
-            return self
-                .nodes
-                .iter()
-                .enumerate()
-                .flat_map(|(node_idx, n)| {
-                    let address = self.volume_address(node_idx);
-                    n.data_dirs.iter().map(move |dir| format!("{scheme}://{address}{dir}"))
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
+            return self.build_explicit_volumes_arg(scheme, volume_url_path);
         }
 
         // Multi-pool: one ellipses argument per single-node pool. The drive
@@ -1615,11 +1646,8 @@ impl RustFSTestClusterEnvironment {
             .map(|nodes| {
                 let node_idx = nodes[0];
                 let node = &self.nodes[node_idx];
-                let base = node
-                    .data_dirs
-                    .first()
-                    .and_then(|d| d.rsplit_once('/').map(|(parent, _)| parent))
-                    .unwrap_or(&node.data_dir);
+                let first_drive = volume_url_path(&node.data_dir);
+                let (base, _) = first_drive.rsplit_once('/').expect("pool drive has a parent");
                 format!(
                     "{scheme}://{}{}/drive{{0...{}}}",
                     self.volume_address(node_idx),
@@ -2690,11 +2718,20 @@ mod tests {
         stdfs::remove_dir_all(directory).expect("remove receipt fixture");
     }
 
-    /// Build a cluster environment struct in-memory (no ports, no processes) so
-    /// that `build_volumes_arg` can be exercised as a pure string builder. Node
-    /// directories mirror what `with_topology` would create for the topology.
+    const FAKE_VOLUME_ROOT: &str = if cfg!(windows) {
+        "/R:/tmp/rustfs_cluster_test_FAKE"
+    } else {
+        "/tmp/rustfs_cluster_test_FAKE"
+    };
+
+    /// Build the volume list without allocating ports, directories, or processes.
     fn fake_cluster(topology: ClusterTopology) -> RustFSTestClusterEnvironment {
-        let temp_dir = "/tmp/rustfs_cluster_test_FAKE".to_string();
+        let temp_dir = if cfg!(windows) {
+            &FAKE_VOLUME_ROOT[1..]
+        } else {
+            FAKE_VOLUME_ROOT
+        }
+        .to_owned();
         let pools = topology.normalized_pools();
         let mut pool_of_node = vec![0usize; topology.node_count];
         for (pool_idx, nodes) in pools.iter().enumerate() {
@@ -2737,8 +2774,49 @@ mod tests {
             topology,
             volume_proxy_addresses: vec![None; node_count],
             tls_ca_pem: None,
-            retain_data: false,
+            // No directories were allocated by this fixture.
+            retain_data: true,
         }
+    }
+
+    #[test]
+    fn volume_url_path_round_trips_a_native_drive() {
+        let root = tempfile::Builder::new()
+            .prefix("rustfs-drive #1 %20-")
+            .tempdir()
+            .expect("native test drive");
+        let path = volume_url_path(root.path().to_str().expect("test drive path"));
+        let url = format!("http://127.0.0.1:9000{path}");
+        let endpoint = crate::storage_api::Endpoint::try_from(url.as_str()).expect("valid drive URL");
+        assert_eq!(endpoint.host_port(), "127.0.0.1:9000");
+        assert!(path.contains("%20%231%20%2520-"));
+        assert_eq!(
+            Path::new(&endpoint.get_file_path())
+                .canonicalize()
+                .expect("resolve endpoint drive"),
+            root.path().canonicalize().expect("resolve test drive")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn upgrade_volume_url_path_round_trips_a_native_drive() {
+        let root = tempfile::Builder::new()
+            .prefix("rustfs-upgrade-drive #1 %20-")
+            .tempdir()
+            .expect("native test drive");
+        let path = upgrade_volume_url_path(root.path().to_str().expect("test drive path"));
+        assert!(path.starts_with("//.%5C"));
+        assert!(path.contains("%20%231%20%2520-"));
+        let url = format!("http://127.0.0.1:9000{path}");
+        let endpoint = crate::storage_api::Endpoint::try_from(url.as_str()).expect("valid upgrade drive URL");
+        assert_eq!(endpoint.to_string(), url);
+        let decoded = endpoint.get_file_path();
+        assert!(Path::new(&decoded).is_absolute());
+        assert_eq!(
+            Path::new(&decoded).canonicalize().expect("resolve upgrade drive"),
+            root.path().canonicalize().expect("resolve test drive")
+        );
     }
 
     #[test]
@@ -2748,10 +2826,12 @@ mod tests {
         let env = fake_cluster(ClusterTopology::single_pool(4));
         assert_eq!(
             env.build_volumes_arg(),
-            "http://127.0.0.1:9000/tmp/rustfs_cluster_test_FAKE/node0 \
-             http://127.0.0.1:9001/tmp/rustfs_cluster_test_FAKE/node1 \
-             http://127.0.0.1:9002/tmp/rustfs_cluster_test_FAKE/node2 \
-             http://127.0.0.1:9003/tmp/rustfs_cluster_test_FAKE/node3"
+            format!(
+                "http://127.0.0.1:9000{FAKE_VOLUME_ROOT}/node0 \
+                 http://127.0.0.1:9001{FAKE_VOLUME_ROOT}/node1 \
+                 http://127.0.0.1:9002{FAKE_VOLUME_ROOT}/node2 \
+                 http://127.0.0.1:9003{FAKE_VOLUME_ROOT}/node3"
+            )
         );
     }
 
@@ -2761,9 +2841,7 @@ mod tests {
         // ellipses, so the server parser keeps this as a single DistErasure pool.
         let env = fake_cluster(ClusterTopology::single_pool_multidrive(4, 2));
         let expected = (0..4)
-            .flat_map(|i| {
-                (0..2).map(move |d| format!("http://127.0.0.1:{}/tmp/rustfs_cluster_test_FAKE/node{}/drive{}", 9000 + i, i, d))
-            })
+            .flat_map(|i| (0..2).map(move |d| format!("http://127.0.0.1:{}{FAKE_VOLUME_ROOT}/node{i}/drive{d}", 9000 + i)))
             .collect::<Vec<_>>()
             .join(" ");
         assert_eq!(env.build_volumes_arg(), expected);
@@ -2796,8 +2874,10 @@ mod tests {
         let env = fake_cluster(ClusterTopology::per_node_pools(2, vec![vec![0], vec![1]]));
         assert_eq!(
             env.build_volumes_arg(),
-            "http://127.0.0.1:9000/tmp/rustfs_cluster_test_FAKE/node0/drive{0...1} \
-             http://127.0.0.1:9001/tmp/rustfs_cluster_test_FAKE/node1/drive{0...1}"
+            format!(
+                "http://127.0.0.1:9000{FAKE_VOLUME_ROOT}/node0/drive{{0...1}} \
+                 http://127.0.0.1:9001{FAKE_VOLUME_ROOT}/node1/drive{{0...1}}"
+            )
         );
     }
 
@@ -2869,6 +2949,14 @@ mod tests {
             endpoint.host_port(),
             proxied,
             "the local RPC audience must be the advertised proxy authority"
+        );
+        assert_eq!(
+            Path::new(&endpoint.get_file_path())
+                .canonicalize()
+                .expect("resolve proxied drive"),
+            Path::new(&env.nodes[0].data_dir)
+                .canonicalize()
+                .expect("resolve cluster drive")
         );
 
         proxy.shutdown().await;
