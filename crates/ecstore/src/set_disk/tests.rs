@@ -888,7 +888,7 @@ fn put_object_commit_lock_admission_records_pending_hook_acquired() {
     });
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn new_ns_lock_shares_clients_without_changing_quorum() {
     let healthy: Arc<dyn LockClient> = Arc::new(LocalClient::with_manager(Arc::new(rustfs_lock::GlobalLockManager::new())));
     let failing: Arc<dyn LockClient> = Arc::new(FailingClient);
