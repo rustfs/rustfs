@@ -3950,8 +3950,10 @@ fn preflight_pool_reload_inner<'a>(
                                     if resp.candidate_volumes != expected_volumes
                                         || resp.candidate_pool_topologies != expected_topologies
                                     {
-                                        node_drift.push(format!(
-                                            "peer `{host}` staged startup configuration file does not match coordinator candidate volumes, set members, stripe width, or EC parity"
+                                        node_drift.push(staged_peer_config_error(
+                                            &host,
+                                            &resp.candidate_pool_topologies,
+                                            &expected_topologies,
                                         ));
                                     }
                                 } else {
@@ -6159,6 +6161,37 @@ pub(crate) fn handle_peer_pool_reload_signal<'a>(
     })
 }
 
+fn staged_peer_config_error(
+    host: &str,
+    staged: &[PeerPoolTopologyFingerprint],
+    expected: &[PeerPoolTopologyFingerprint],
+) -> String {
+    // A different pool layout can itself change the computed parity.
+    if staged.len() == expected.len()
+        && let Some((peer, target)) = staged.iter().zip(expected).find(|(a, b)| a != b)
+        && peer.pool_index == target.pool_index
+        && peer.set_count == target.set_count
+        && !peer.sets.is_empty()
+        && peer.drives_per_set == target.drives_per_set
+        && peer.sets == target.sets
+    {
+        for (class, actual, wanted) in [
+            ("STANDARD", peer.standard_parity, target.standard_parity),
+            ("RRS", peer.rrs_parity, target.rrs_parity),
+        ] {
+            if actual != wanted {
+                return format!(
+                    "peer `{host}` staged startup configuration file has {class} parity drift in pool {}: EC:{actual} != expected EC:{wanted}",
+                    target.pool_index
+                );
+            }
+        }
+    }
+    format!(
+        "peer `{host}` staged startup configuration file does not match coordinator candidate volumes, set members, stripe width, or EC parity"
+    )
+}
+
 fn is_bare_local_promotion_pool_match(peer_pool: &PeerPoolTopologyFingerprint, local_pool: &PeerPoolTopologyFingerprint) -> bool {
     if peer_pool.pool_index != 0
         || local_pool.pool_index != 0
@@ -7690,6 +7723,24 @@ RUSTFS_REGION="us-west-2"
             rrs_parity: 2.min(standard_parity),
             sets,
         }
+    }
+
+    #[test]
+    fn staged_peer_config_reports_the_drifting_storage_class_only_for_matching_sets() {
+        let expected = [
+            sample_pool_fingerprint(0, 6, 3, "first"),
+            sample_pool_fingerprint(1, 6, 3, "next"),
+        ];
+        let error = |pools: &[PeerPoolTopologyFingerprint]| staged_peer_config_error("n2", pools, &expected);
+        let mut staged = expected.clone();
+        staged[1].standard_parity = 2;
+        assert!(error(&staged).contains("STANDARD parity drift in pool 1: EC:2 != expected EC:3"));
+        staged[1].standard_parity = 3;
+        staged[1].rrs_parity = 1;
+        assert!(error(&staged).contains("RRS parity drift in pool 1: EC:1 != expected EC:2"));
+        staged[1].sets[0].reverse();
+        assert_eq!(error(&staged), error(&[]));
+        assert!(!error(&staged).contains("drift"));
     }
 
     fn sample_probe_response(

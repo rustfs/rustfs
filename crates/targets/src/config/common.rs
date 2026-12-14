@@ -429,7 +429,8 @@ mod tests {
     fn validate_pulsar_broker_config_rejects_tls_ca_without_tls_scheme() {
         let mut config = KVS::new();
         config.insert(PULSAR_TOPIC.to_string(), "events".to_string());
-        config.insert(PULSAR_TLS_CA.to_string(), "/etc/ssl/certs/ca.pem".to_string());
+        let ca_path = std::env::temp_dir().join("ca.pem");
+        config.insert(PULSAR_TLS_CA.to_string(), ca_path.to_string_lossy().into_owned());
 
         let err = validate_pulsar_broker_config("pulsar://127.0.0.1:6650", &config, "")
             .expect_err("a CA bundle should require pulsar+ssl");
