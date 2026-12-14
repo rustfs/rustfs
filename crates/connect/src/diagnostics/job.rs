@@ -2118,11 +2118,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     #[serial_test::serial]
     async fn top_rpc_job_captures_service_process_events_and_exports_a_signed_artifact() {
         use rustfs_common::trace_bus::{
             TelemetryTraceEvent, TelemetryTraceOperation, TelemetryTraceStatus, telemetry_trace_emit,
+            telemetry_trace_subscriber_count,
         };
 
         let mut top = envelope();
@@ -2131,8 +2132,16 @@ mod tests {
         top.limits.max_cpu_millis = MAX_TOP_RPC_CPU_MILLIS;
         top.parameters.duration_millis = 50;
 
+        // A busy executor must not consume the capture window before the emit is polled.
+        let previous_subscribers = telemetry_trace_subscriber_count();
         let emit = async {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while telemetry_trace_subscriber_count() <= previous_subscribers {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("top.rpc job should subscribe before trace emission");
             assert!(telemetry_trace_emit(|| {
                 TelemetryTraceEvent::new(
                     TelemetryTraceOperation::InternalRpc,
@@ -2152,7 +2161,7 @@ mod tests {
             ProfileProvenance::new("a".repeat(40), "b".repeat(64), "1.0.0", vec![]),
             &cancellation,
         );
-        let (execution, ()) = tokio::join!(execute, emit);
+        let (execution, ()) = tokio::join!(biased; execute, emit);
         let execution = execution.expect("top.rpc job should execute");
 
         assert_eq!(execution.outcome, "SUCCEEDED");
