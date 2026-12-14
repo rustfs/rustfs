@@ -318,6 +318,8 @@ async fn cluster_volume_fault_proxy_pass_smoke() -> TestResult {
     crate::common::init_logging();
 
     let mut cluster = RustFSTestClusterEnvironment::with_topology(ClusterTopology::single_pool_multidrive(2, 2)).await?;
+    // A single blackholed RPC can otherwise use the full 30s allowed for the S3 response.
+    cluster.set_env(rustfs_config::ENV_INTERNODE_RPC_TIMEOUT_SECS, "3");
     let proxy = cluster.start_volume_proxy_for_node(0).await?;
     let proxied = proxy.local_addr().to_string();
     assert!(cluster.rustfs_volumes_arg().contains(&proxied));
