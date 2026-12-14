@@ -2372,7 +2372,7 @@ fn bootstrap_sharded_allocator<'a>(
         let store = &data.store;
         for candidate in 0..SHARDED_LEDGER_COUNT {
             let object = shard_object(&data.ledger_object, candidate, data.bucket_incarnation, data.quota_revision);
-            match read_config_no_lock(Arc::clone(store), &object).await {
+            match read_ledger_record(Arc::clone(store), &object).await {
                 Ok(_) => return Err(StorageError::PartMissingOrCorrupt),
                 Err(StorageError::ConfigNotFound) => {}
                 Err(err) => return Err(err),
@@ -2420,9 +2420,18 @@ fn bootstrap_sharded_allocator<'a>(
     })
 }
 
+// Only an absent object can authorize bootstrap or lazy shard creation.
+async fn read_ledger_record(store: Arc<ECStore>, object: &str) -> Result<Vec<u8>> {
+    let (bytes, _) = crate::config::com::read_config_no_lock_preserve_empty_with_metadata(store, object).await?;
+    if bytes.is_empty() {
+        return Err(StorageError::PartMissingOrCorrupt);
+    }
+    Ok(bytes)
+}
+
 fn load_allocator_locked(store: Arc<ECStore>, object: &str) -> BoxFuture<'_, Result<QuotaAllocatorLedger>> {
     Box::pin(async move {
-        let data = read_config_no_lock(store, object).await?;
+        let data = read_ledger_record(store, object).await?;
         let allocator: QuotaAllocatorLedger = serde_json::from_slice(&data)?;
         if allocator.version != SHARDED_LEDGER_FORMAT_VERSION {
             return Err(StorageError::CorruptedFormat);
@@ -2436,7 +2445,7 @@ fn load_allocator_locked(store: Arc<ECStore>, object: &str) -> BoxFuture<'_, Res
 
 fn load_shard_locked(store: Arc<ECStore>, object: &str) -> BoxFuture<'_, Result<QuotaShardLedger>> {
     Box::pin(async move {
-        let data = read_config_no_lock(store, object).await?;
+        let data = read_ledger_record(store, object).await?;
         let shard: QuotaShardLedger = serde_json::from_slice(&data)?;
         if shard.version != SHARDED_LEDGER_FORMAT_VERSION {
             return Err(StorageError::CorruptedFormat);
@@ -3413,7 +3422,7 @@ pub(crate) async fn fence_namespace_mutations_for_test(
 
 fn load_ledger_locked(store: Arc<ECStore>, ledger_object: &str) -> BoxFuture<'_, Result<QuotaLedger>> {
     Box::pin(async move {
-        let data = read_config_no_lock(store, ledger_object).await?;
+        let data = read_ledger_record(store, ledger_object).await?;
         let ledger: QuotaLedger = serde_json::from_slice(&data)?;
         if ledger.version != QUOTA_LEDGER_FORMAT_VERSION {
             return Err(StorageError::CorruptedFormat);
@@ -5104,6 +5113,55 @@ mod tests {
             refunded: tokio::sync::watch::channel(()).0,
         });
         (directories, job)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn empty_quota_ledger_is_not_replaced_by_a_recount() {
+        let (_dirs, job) = reconciliation_fixture(100).await;
+        let object = ledger_object(&job.bucket);
+        crate::config::com::save_config(Arc::clone(&job.store), &object, Vec::new())
+            .await
+            .expect("empty v1 ledger");
+        assert!(matches!(job.run().await, Err(StorageError::PartMissingOrCorrupt)));
+        let (bytes, _) = crate::config::com::read_config_no_lock_preserve_empty_with_metadata(Arc::clone(&job.store), &object)
+            .await
+            .expect("original record");
+        assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn empty_quota_records_block_sharded_bootstrap() {
+        let (_dirs, job) = sharded_reconciliation_fixture(100).await;
+        let ledger = ledger_object(&job.bucket);
+        let allocator = allocator_object(&ledger, job.bucket_incarnation, job.quota_revision);
+        let last = shard_object(&ledger, SHARDED_LEDGER_COUNT - 1, job.bucket_incarnation, job.quota_revision);
+        for object in [&last, &allocator] {
+            crate::config::com::save_config(Arc::clone(&job.store), object, Vec::new())
+                .await
+                .expect("empty v2 record");
+            assert!(
+                matches!(
+                    put_test_object(&job, "new", 1, &ObjectOptions::default()).await,
+                    Err(StorageError::PartMissingOrCorrupt)
+                ),
+                "unexpected admission for {object}"
+            );
+            crate::config::com::delete_config(Arc::clone(&job.store), object)
+                .await
+                .expect("remove empty record");
+        }
+        put_test_object(&job, "new", 1, &ObjectOptions::default())
+            .await
+            .expect("genuinely missing records allow bootstrap");
+        crate::config::com::save_config(Arc::clone(&job.store), &last, Vec::new())
+            .await
+            .expect("empty shard");
+        assert!(matches!(
+            load_shard_locked(Arc::clone(&job.store), &last).await,
+            Err(StorageError::PartMissingOrCorrupt)
+        ));
     }
 
     #[tokio::test]
