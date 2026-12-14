@@ -5505,7 +5505,7 @@ mod decommission_lock_order_tests {
                 DecommissionPoolCapacityInfo::for_test(2, layout, 32, 32, 0),
             ]
         };
-        set_decommission_capacity_info_overrides_for_test(store.id, (0..8).map(|_| capacity_snapshot()).collect());
+        set_decommission_capacity_info_overrides_for_test(store.id, (0..16).map(|_| capacity_snapshot()).collect());
         store
             .save_current_pool_meta_for_decommission_start(&[0], Vec::new())
             .await
@@ -5573,6 +5573,38 @@ mod decommission_lock_order_tests {
             .await
             .expect_err("the fixture should fail after staging the exact zero-delta upload");
         assert!(matches!(exact_err, crate::error::Error::OperationCanceled));
+        // An abort queued by an earlier attempt can run after the replacement
+        // has staged an upload for the very same source version and mutation.
+        let set = store.pools[target_pool_index].get_disks_by_key(object);
+        let original = set
+            .data_movement_multipart_upload_ids(&bucket, object, Some(incarnation), &exact_identity)
+            .await
+            .expect("find the original upload");
+        assert_eq!(original.len(), 1);
+        let replacement = new_multipart_upload(
+            &store,
+            target_pool_index,
+            &bucket,
+            object,
+            upload_opts(&exact_identity, exact_version, exact_mod_time),
+        )
+        .await
+        .expect("stage a second upload with the same source identity");
+        let upload_suffix = crate::runtime::sources::upload_uuid_suffix;
+        assert_ne!(upload_suffix(&original[0]), upload_suffix(&replacement.upload_id));
+        for _ in 0..2 {
+            store
+                .abort_multipart_upload_for_data_movement(target_pool_index, &bucket, object, &original[0], &cleanup_opts)
+                .await
+                .expect("abort the named upload and replay its delayed cleanup");
+            let remaining = set
+                .data_movement_multipart_upload_ids(&bucket, object, Some(incarnation), &exact_identity)
+                .await
+                .expect("rediscover the replacement");
+            assert_eq!(remaining.len(), 1, "a targeted abort must preserve the other upload");
+            assert_eq!(upload_suffix(&remaining[0]), upload_suffix(&replacement.upload_id));
+        }
+
         let foreign_upload = new_multipart_upload(
             &store,
             target_pool_index,
@@ -5604,7 +5636,6 @@ mod decommission_lock_order_tests {
             .expect("restart should remove the exact upload through its zero-byte recovery marker");
         assert_eq!(store.data_movement_multipart_discovery_count_for_test(), 1);
 
-        let set = store.pools[target_pool_index].get_disks_by_key(object);
         let exact_remaining = set
             .data_movement_multipart_upload_ids(&bucket, object, Some(incarnation), &exact_identity)
             .await
@@ -5614,11 +5645,8 @@ mod decommission_lock_order_tests {
             .data_movement_multipart_upload_ids(&bucket, object, Some(incarnation), &foreign_identity)
             .await
             .expect("scan for the foreign upload after reconciliation");
-        assert_eq!(
-            foreign_remaining,
-            vec![foreign_upload.upload_id],
-            "identity-scoped cleanup must preserve a foreign upload"
-        );
+        assert_eq!(foreign_remaining.len(), 1, "identity-scoped cleanup must preserve a foreign upload");
+        assert_eq!(upload_suffix(&foreign_remaining[0]), upload_suffix(&foreign_upload.upload_id));
 
         let pool_meta = store.pool_meta.read().await;
         let reservation = pool_meta.pools[0]
@@ -6330,6 +6358,119 @@ mod decommission_lock_order_tests {
         ]
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn decommission_canceled_last_multipart_copy_replays_without_failed_progress() {
+        run_large_stack_current_thread_async_test("canceled-last-multipart-copy", || async {
+            let (_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+            let bucket = test_bucket("canceled-last-copy");
+            let object = "multipart.bin";
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            let incarnation = store.bucket_incarnation_id(&bucket).await.expect("bucket identity");
+            let source = put_source_multipart_object(&store, &bucket, object).await;
+            let size = usize::try_from(source.size).expect("source size");
+            set_decommission_capacity_info_overrides_for_test(
+                store.id,
+                (0..40).map(|_| multipart_null_version_capacity()).collect(),
+            );
+            store
+                .save_current_pool_meta_for_decommission_start(&[0], Vec::new())
+                .await
+                .expect("start decommission");
+
+            let copy = |rx| {
+                store.decommission_entry_with_retry_state_for_test(
+                    rx,
+                    0,
+                    MetaCacheEntry {
+                        name: object.to_owned(),
+                        ..Default::default()
+                    },
+                    bucket.clone(),
+                    store.pools[0].get_disks_by_key(object),
+                    Some(incarnation),
+                    Arc::new(AtomicUsize::new(0)),
+                )
+            };
+            let token = CancellationToken::new();
+            let attempts = Arc::new(StdMutex::new(Vec::new()));
+            let observed = Arc::clone(&attempts);
+            let injected = Arc::clone(&attempts);
+            let fault = DecommissionTestFaultGuard::install_with_error(
+                Arc::new({
+                    let token = token.clone();
+                    let bucket = bucket.clone();
+                    move |stage, b, key, attempt, _| {
+                        if stage != "before_target_commit" || b != bucket || key != object {
+                            return false;
+                        }
+                        observed.lock().expect("record copy attempt").push(attempt);
+                        if attempt < crate::core::pools::DECOMMISSION_VERSION_COPY_ATTEMPTS {
+                            return true;
+                        }
+                        // The last copy publishes its real target while the bucket pass is
+                        // canceled. Its guard reports cancellation after the copy returns.
+                        token.cancel();
+                        false
+                    }
+                }),
+                Some(Arc::new(move |_, b, key| {
+                    // Gate contention must not consume a normal copy attempt.
+                    if injected.lock().expect("read copy attempts").len() == 1 {
+                        return decommission_target_gate_busy_error(1);
+                    }
+                    data_movement::data_movement_part_stage_error_for_test(
+                        "decommission_object",
+                        "put_object_part",
+                        b,
+                        key,
+                        1,
+                        crate::error::Error::InvalidUploadID(b.to_owned(), key.to_owned(), "retired-upload".to_owned()),
+                    )
+                })),
+            );
+            let result = copy(token.clone()).await;
+            drop(fault);
+            assert!(token.is_cancelled(), "the final guarded attempt must run");
+            assert_eq!(*attempts.lock().expect("read final attempts"), [1, 1, 2, 3]);
+            let interrupted = decommission_info(&*store.pool_meta.read().await);
+            assert_eq!((interrupted.items_decommission_failed, interrupted.bytes_failed), (0, 0));
+            assert_eq!((interrupted.items_decommissioned, interrupted.bytes_done), (0, 0));
+            assert!(matches!(result, Err(crate::error::Error::OperationCanceled)), "{result:?}");
+            assert_eq!(exact_versions(&store, 0, &bucket, object).await.len(), 1);
+            assert_eq!(exact_versions(&store, 1, &bucket, object).await.len(), 1);
+
+            copy(CancellationToken::new())
+                .await
+                .expect("replay reconciles the committed target");
+            let replayed = decommission_info(&*store.pool_meta.read().await);
+            assert_eq!((replayed.items_decommission_failed, replayed.bytes_failed), (0, 0));
+            assert_eq!((replayed.items_decommissioned, replayed.bytes_done), (1, size));
+            let reservation = replayed.capacity_reservation.expect("active reservation");
+            assert_eq!(reservation.pending_target_physical_bytes, 0);
+            assert_eq!(reservation.inflight_target_physical_bytes, 0);
+            assert!(reservation.targets.iter().all(|target| target.temporary_mutations.is_empty()));
+            assert_eq!(
+                (reservation.committed_data_bytes, reservation.consumed_target_physical_bytes),
+                (size, size)
+            );
+            assert!(exact_versions(&store, 0, &bucket, object).await.is_empty());
+            assert_eq!(exact_versions(&store, 1, &bucket, object).await.len(), 1);
+            let mut reader = store
+                .get_object_reader(&bucket, object, None, HeaderMap::new(), &ObjectOptions::default())
+                .await
+                .expect("read the reconciled target");
+            let mut actual = Vec::new();
+            reader.stream.read_to_end(&mut actual).await.expect("read both parts");
+            assert_eq!(actual.len(), size);
+            assert!(actual[..size - 1].iter().all(|&b| b == 0x31));
+            assert_eq!(actual[size - 1], 0x32);
+        });
+    }
+
     /// The legacy (V1) capacity model runs the multipart staging cleanup proof
     /// on every attempt. That proof must look up the exact null version on the
     /// target; resolving the latest version found the marker or newer version
@@ -7027,6 +7168,9 @@ mod decommission_lock_order_tests {
             upload_identity,
         );
         owner.apply_to(&mut new_opts);
+        let earlier = new_multipart_upload(&store, 2, &bucket, object, new_opts.clone())
+            .await
+            .expect("stage a prior attempt with the same identity");
         set_decommission_capacity_info_overrides_for_test(
             store.id,
             vec![
@@ -7062,6 +7206,19 @@ mod decommission_lock_order_tests {
             .put_object_part_for_data_movement(target_pool_idx, &bucket, object, &upload.upload_id, &mut part_reader, &part_opts)
             .await
             .expect("persist the scoped temporary multipart inflight bytes");
+        // A late abort must leave the active part's nonzero allocation
+        // intact, even if unlinking the older upload frees disk space.
+        set_decommission_capacity_info_overrides_for_test(
+            store.id,
+            vec![
+                capacity_snapshot(target_total - 2 - body.len()),
+                capacity_snapshot(target_total - 1 - body.len()),
+            ],
+        );
+        store
+            .abort_multipart_upload_for_data_movement(target_pool_idx, &bucket, object, &earlier.upload_id, &new_opts)
+            .await
+            .expect("abort the earlier upload without releasing the replacement's capacity");
         let persisted_before_abort = store.pool_meta.read().await.clone();
         let before_reservation = persisted_before_abort.pools[0]
             .decommission

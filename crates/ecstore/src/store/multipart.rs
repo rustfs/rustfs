@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use crate::core::pools::{DecommissionCapacityOwner, ensure_decommission_capacity_mutation_id};
+use crate::core::pools::{DecommissionCapacityOwner, DecommissionCapacityReleaseProof, ensure_decommission_capacity_mutation_id};
 use crate::multipart_listing::paginate_multipart_listing;
 use crate::set_disk::get_lock_acquire_timeout;
 use crate::storage_api_contracts::multipart::MultipartOperations as _;
@@ -1156,15 +1156,8 @@ impl ECStore {
         opts: &ObjectOptions,
     ) -> Result<()> {
         let upload_identity = crate::data_movement::data_movement_upload_identity_from_options(opts);
-        self.abort_multipart_uploads_for_data_movement(
-            target_pool_idx,
-            bucket,
-            object,
-            &[upload_id.to_owned()],
-            &upload_identity,
-            opts,
-        )
-        .await
+        self.abort_multipart_uploads_for_data_movement(target_pool_idx, bucket, object, Some(upload_id), &upload_identity, opts)
+            .await
     }
 
     pub(crate) async fn reconcile_multipart_uploads_for_data_movement(
@@ -1205,7 +1198,7 @@ impl ECStore {
                 .entry(self.id)
                 .or_default() += 1;
         }
-        self.abort_multipart_uploads_for_data_movement(target_pool_idx, bucket, object, &[], upload_identity, opts)
+        self.abort_multipart_uploads_for_data_movement(target_pool_idx, bucket, object, None, upload_identity, opts)
             .await
     }
 
@@ -1214,12 +1207,12 @@ impl ECStore {
         target_pool_idx: usize,
         bucket: &str,
         object: &str,
-        upload_ids: &[String],
+        abort_id: Option<&str>,
         expected_upload_identity: &str,
         opts: &ObjectOptions,
     ) -> Result<()> {
         check_new_multipart_args(bucket, object)?;
-        for upload_id in upload_ids {
+        if let Some(upload_id) = abort_id {
             check_abort_multipart_args(bucket, object, upload_id)?;
         }
         let encoded_object = encode_dir_object_ref(object);
@@ -1247,18 +1240,21 @@ impl ECStore {
                     if let Some(capacity_lease) = capacity_lease.as_ref() {
                         delete_opts.add_namespace_lock_lost_signal(Arc::clone(capacity_lease));
                     }
-                    let mut candidate_upload_ids = upload_ids.to_vec();
-                    candidate_upload_ids.extend(
-                        set.data_movement_multipart_upload_ids(
+                    // Always validate discovery quorum. Only restart reconciliation
+                    // owns the full identity. A delayed abort owns a single upload
+                    // even if a retry has staged another for the same source.
+                    let discovered = set
+                        .data_movement_multipart_upload_ids(
                             bucket,
                             object,
                             delete_opts.expected_bucket_incarnation_id,
                             expected_upload_identity,
                         )
-                        .await?,
-                    );
-                    candidate_upload_ids.sort_unstable();
-                    candidate_upload_ids.dedup();
+                        .await?;
+                    let candidate_upload_ids = match abort_id {
+                        Some(id) => vec![id.to_owned()],
+                        None => discovered,
+                    };
 
                     let mut guards = Vec::with_capacity(candidate_upload_ids.len());
                     for upload_id in &candidate_upload_ids {
@@ -1288,16 +1284,22 @@ impl ECStore {
                         }
                     }
 
-                    if !set
+                    let remaining = set
                         .data_movement_multipart_upload_ids(
                             bucket,
                             object,
                             delete_opts.expected_bucket_incarnation_id,
                             expected_upload_identity,
                         )
-                        .await?
-                        .is_empty()
-                    {
+                        .await?;
+                    if !remaining.is_empty() {
+                        if let Some(id) = abort_id
+                            && !remaining.iter().any(|other| other == id)
+                        {
+                            // The retry still owns this mutation's temporary bytes
+                            // and pending intent. Do not grant a release proof.
+                            return Ok(((None, guards), None));
+                        }
                         return Err(Error::DecommissionCapacityBlocked {
                             message: "multipart cleanup could not prove the exact staged uploads are absent".to_string(),
                         });
@@ -1333,7 +1335,10 @@ impl ECStore {
                     } else {
                         (true, None)
                     };
-                    Ok(((cleanup_decision_error, guards), clear_pending))
+                    Ok((
+                        (cleanup_decision_error, guards),
+                        Some(DecommissionCapacityReleaseProof::confirmed_absence(clear_pending)),
+                    ))
                 }
             })
             .await?;

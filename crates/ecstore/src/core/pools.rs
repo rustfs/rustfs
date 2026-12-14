@@ -6605,6 +6605,13 @@ fn decommission_cancel_signal_result(cancel_signal: bool) -> Result<()> {
     }
 }
 
+// The operation guard can report cancellation even after a target commit.
+// Let the next pass reconcile it without charging a permanent copy failure.
+// A storage error on a live pass still follows the normal retry policy.
+fn check_decommission_copy_cancellation<T>(rx: &CancellationToken, result: &Result<T>) -> Result<()> {
+    decommission_cancel_signal_result(matches!(result, Err(Error::OperationCanceled)) && rx.is_cancelled())
+}
+
 fn is_decommission_cancel_requested(cancel_signal: bool, pool: Option<&PoolStatus>) -> bool {
     cancel_signal
         || pool
@@ -11934,13 +11941,13 @@ enum DecommissionCapacityMutationMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DecommissionCapacityReleaseProof {
+pub(crate) struct DecommissionCapacityReleaseProof {
     confirmed_absent: bool,
     clear_pending: bool,
 }
 
 impl DecommissionCapacityReleaseProof {
-    const fn confirmed_absence(clear_pending: bool) -> Self {
+    pub(crate) const fn confirmed_absence(clear_pending: bool) -> Self {
         Self {
             confirmed_absent: true,
             clear_pending,
@@ -14634,7 +14641,7 @@ impl ECStore {
             capacity_owner,
             expected_data_bytes,
             DecommissionCapacityMutationMode::Durable,
-            |_| false,
+            |_| None,
             |_| operation(),
         )
         .await
@@ -14656,7 +14663,7 @@ impl ECStore {
             capacity_owner,
             expected_data_bytes,
             DecommissionCapacityMutationMode::Durable,
-            |_| false,
+            |_| None,
             operation,
         )
         .await
@@ -15047,7 +15054,7 @@ impl ECStore {
             capacity_owner,
             expected_data_bytes,
             DecommissionCapacityMutationMode::Temporary,
-            |_| false,
+            |_| None,
             |_| operation(),
         )
         .await
@@ -15069,7 +15076,7 @@ impl ECStore {
             capacity_owner,
             expected_data_bytes,
             DecommissionCapacityMutationMode::Temporary,
-            |_| false,
+            |_| None,
             operation,
         )
         .await
@@ -15095,7 +15102,7 @@ impl ECStore {
             capacity_owner,
             expected_data_bytes,
             DecommissionCapacityMutationMode::NonGrowingReplacement,
-            |_| false,
+            |_| None,
             operation,
         )
         .await
@@ -15282,14 +15289,14 @@ impl ECStore {
     ) -> Result<T>
     where
         F: FnOnce(Option<Arc<rustfs_lock::distributed_lock::LockLostSignal>>) -> Fut,
-        Fut: std::future::Future<Output = Result<(T, bool)>>,
+        Fut: std::future::Future<Output = Result<(T, Option<DecommissionCapacityReleaseProof>)>>,
     {
         self.run_decommission_capacity_mutation(
             target_pool_index,
             capacity_owner,
             None,
             DecommissionCapacityMutationMode::TemporaryRelease,
-            |result: &(T, bool)| result.1,
+            |result: &(T, Option<DecommissionCapacityReleaseProof>)| result.1,
             operation,
         )
         .await
@@ -15302,13 +15309,13 @@ impl ECStore {
         capacity_owner: Option<DecommissionCapacityOwner>,
         expected_data_bytes: Option<usize>,
         mode: DecommissionCapacityMutationMode,
-        clear_pending_on_temporary_release: P,
+        temporary_release_proof: P,
         operation: F,
     ) -> Result<T>
     where
         F: FnOnce(Option<Arc<rustfs_lock::distributed_lock::LockLostSignal>>) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
-        P: Fn(&T) -> bool,
+        P: FnOnce(&T) -> Option<DecommissionCapacityReleaseProof>,
     {
         let temporary = matches!(
             mode,
@@ -15717,7 +15724,7 @@ impl ECStore {
         };
 
         let result = operation.take().expect("capacity-admitted operation should run once")(capacity_lease).await;
-        let clear_pending_on_temporary_release = result.as_ref().ok().is_some_and(&clear_pending_on_temporary_release);
+        let release_proof = result.as_ref().ok().and_then(temporary_release_proof);
         if let Some(target_guard) = target_guard.as_ref() {
             ensure_decommission_capacity_target_fence(target_guard, target_pool_index, "target mutation")?;
             let mut finalize_save_guard = self.pool_meta_save_gate.write().await;
@@ -15762,14 +15769,14 @@ impl ECStore {
         let now = OffsetDateTime::now_utc();
         let mut flushed_fast_pending: Option<(DecommissionFastCapacityGrantKey, usize, usize)> = None;
         let progress_changed = if temporary_release {
-            if result.is_ok() {
+            if let Some(proof) = release_proof {
                 release_decommission_target_inflight(
                     &mut snapshot,
                     source_pool_index,
                     target_pool_index,
                     released_physical_bytes,
                     mutation_id,
-                    DecommissionCapacityReleaseProof::confirmed_absence(clear_pending_on_temporary_release),
+                    proof,
                     now,
                 )?
             } else {
@@ -16320,11 +16327,13 @@ impl ECStore {
             return Err(Error::OperationCanceled.into());
         }
 
-        let result = operation().await;
+        // Never hide a storage failure behind a concurrent sibling cancellation.
+        // A successful side effect still needs reconciliation if the pass stopped.
+        let value = operation().await?;
         if rx.is_cancelled() {
             return Err(Error::OperationCanceled.into());
         }
-        result
+        Ok(value)
     }
 
     async fn save_current_pool_meta(&self, indices: &[usize]) -> Result<()> {
@@ -19862,8 +19871,9 @@ impl ECStore {
 
         if data_movement::scanner_backlog::is_scanner_pause_backlog(&bucket, &entry.name) {
             let outcome = self
-                .retire_scanner_pause_backlog_entry(rx, idx, generation, Arc::clone(&set), fivs.clone(), capacity_owner)
+                .retire_scanner_pause_backlog_entry(rx.clone(), idx, generation, Arc::clone(&set), fivs.clone(), capacity_owner)
                 .await;
+            check_decommission_copy_cancellation(&rx, &outcome)?;
             return match outcome {
                 Ok(DecommissionEntryAttemptOutcome::Complete) => {
                     let mut pool_meta = self.pool_meta.write().await;
@@ -19994,6 +20004,7 @@ impl ECStore {
                         })
                         .await;
                     drop(target_permit.take());
+                    check_decommission_copy_cancellation(&rx, &result)?;
                     if let Some(target_pool_index) = result.as_ref().err().and_then(decommission_capacity_target_gate_busy_index)
                     {
                         target_busy_attempt = target_busy_attempt.saturating_add(1);
@@ -20175,6 +20186,7 @@ impl ECStore {
                         })
                         .await;
                     drop(target_permit.take());
+                    check_decommission_copy_cancellation(&rx, &result)?;
                     if let Some(target_pool_index) = result.as_ref().err().and_then(decommission_capacity_target_gate_busy_index)
                     {
                         target_busy_attempt = target_busy_attempt.saturating_add(1);
@@ -20362,6 +20374,7 @@ impl ECStore {
                         })
                         .await;
                     drop(target_permit.take());
+                    check_decommission_copy_cancellation(&rx, &result)?;
                     if let Some(target_pool_index) = result.as_ref().err().and_then(decommission_capacity_target_gate_busy_index)
                     {
                         target_busy_attempt = target_busy_attempt.saturating_add(1);
@@ -20574,6 +20587,7 @@ impl ECStore {
                     })
                     .await;
                 drop(target_permit.take());
+                check_decommission_copy_cancellation(&rx, &migrate_result)?;
                 if let Some(target_pool_index) = migrate_result
                     .as_ref()
                     .err()
@@ -38316,6 +38330,20 @@ mod pools_tests {
     }
 
     #[tokio::test]
+    async fn decommission_side_effect_preserves_a_write_error_when_a_sibling_cancels() {
+        let store = decommission_worker_test_store(PoolMeta::default(), Vec::new());
+        let rx = CancellationToken::new();
+        let gate = store.ctx.data_movement_operation_gate();
+        let failure = store
+            .run_guarded_decommission_side_effect(&rx, &gate, || async {
+                rx.cancel();
+                Err::<(), _>(Error::InsufficientWriteQuorum("bucket".to_owned(), "key".to_owned()))
+            })
+            .await;
+        assert!(matches!(failure, Err(Error::InsufficientWriteQuorum(..))));
+    }
+
+    #[tokio::test]
     async fn test_decommission_side_effect_stops_after_pool_meta_write_block() {
         let store = decommission_worker_test_store(PoolMeta::default(), Vec::new());
         store
@@ -43974,6 +44002,20 @@ mod pools_tests {
         assert!(!should_continue_decommission_queue(&meta, 3));
         assert!(!should_continue_decommission_queue(&meta, 4));
         assert!(!should_continue_decommission_queue(&meta, 5));
+    }
+
+    #[test]
+    fn decommission_copy_interruption_requires_both_the_signal_and_the_typed_error() {
+        let rx = CancellationToken::new();
+        let canceled = Err::<(), _>(Error::OperationCanceled);
+        assert!(super::check_decommission_copy_cancellation(&rx, &canceled).is_ok());
+        rx.cancel();
+        assert!(super::check_decommission_copy_cancellation(&rx, &Ok(())).is_ok());
+        assert!(super::check_decommission_copy_cancellation(&rx, &Err::<(), _>(Error::other("write failed"))).is_ok());
+        assert!(matches!(
+            super::check_decommission_copy_cancellation(&rx, &canceled),
+            Err(Error::OperationCanceled)
+        ));
     }
 
     #[test]
