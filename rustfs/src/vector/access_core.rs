@@ -152,7 +152,9 @@ pub(crate) fn primary_action(operation: Operation) -> S3VectorsAction {
 pub(crate) fn required_actions(request: &Request) -> Vec<S3VectorsAction> {
     let mut actions = vec![primary_action(request.operation())];
     let additional = match request {
-        Request::QueryVectors(input) if input.filter.is_some() || input.return_metadata == Some(true) => {
+        Request::QueryVectors(input)
+            if input.query_texts.is_some() || input.filter.is_some() || input.return_metadata == Some(true) =>
+        {
             Some(S3VectorsAction::GetVectorsAction)
         }
         Request::ListVectors(input) if input.return_data == Some(true) || input.return_metadata == Some(true) => {

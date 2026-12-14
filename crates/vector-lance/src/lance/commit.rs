@@ -581,6 +581,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         let version = self.inner.successor_version(&request)?;
         let mut manifest = empty_manifest(
             request.index.dimension,
+            !request.index.search.fields.is_empty(),
             version,
             manifest_metadata(&request.parts.resource_identity, &request.index)?,
         )?;
@@ -600,6 +601,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         let version = self.inner.successor_version(&request)?;
         let mut manifest = empty_manifest(
             request.index.dimension,
+            !request.index.search.fields.is_empty(),
             version,
             manifest_metadata(&request.parts.resource_identity, &request.index)?,
         )?;
@@ -726,7 +728,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                     reason: "loaded Dataset differs from the exact selected Catalog reference",
                 });
             }
-            schema::validate_schema(dataset.schema(), self.inner.index.dimension)?;
+            schema::validate_schema(dataset.schema(), self.inner.index.dimension, !self.inner.index.search.fields.is_empty())?;
             Ok(DatasetSnapshot {
                 dataset: Arc::new(dataset),
                 owner: self.inner.clone(),
@@ -1106,6 +1108,16 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
     ) -> Result<Vec<ProjectedVector>, DatasetError> {
         self.owner.check_guard()?;
         dataset::list_batch(&self.dataset, offset, max_rows, projection).await
+    }
+
+    pub async fn text_matches(
+        &self,
+        fields: &[(&str, &str)],
+        top_k: std::num::NonZeroUsize,
+        filter: Option<crate::filter::ValidatedFilter>,
+    ) -> Result<Vec<super::TextMatch>, DatasetError> {
+        self.owner.check_guard()?;
+        super::text::search(&self.dataset, &self.info.index.search, fields, top_k, filter).await
     }
 
     pub fn query_matches<'a>(

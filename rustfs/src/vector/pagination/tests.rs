@@ -21,7 +21,9 @@ fn engine_row_locator_session_preserves_rfsvpg01_on_disk_and_digest_layout() {
                 .map(|index| StoredMatch {
                     key: format!("key-{index}"),
                     locator: EngineRowLocator::from_raw(index),
-                    distance_bits: (index as f64).to_bits(),
+                    bm25_bits: Default::default(),
+                    fused_bits: None,
+                    distance_bits: Some((index as f64).to_bits()),
                 })
                 .collect(),
         },

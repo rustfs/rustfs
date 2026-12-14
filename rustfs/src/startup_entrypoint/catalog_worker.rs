@@ -1287,6 +1287,7 @@ impl Worker {
         )
         .map_err(invalid)?;
         let index = VectorIndexManifestSpec {
+            search: Default::default(),
             schema_version: 1,
             dimension: NonZeroU32::new(identity.dimension).ok_or_else(|| invalid("dimension must be positive"))?,
             distance_metric: VectorDistanceMetric::Cosine,

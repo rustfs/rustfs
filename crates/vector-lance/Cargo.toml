@@ -43,6 +43,8 @@ lance-file = { workspace = true }
 lance-index = { workspace = true }
 lance-io = { workspace = true }
 lance-table = { workspace = true }
+lance-tokenizer = { workspace = true }
+stop-words = { workspace = true }
 object_store_lance = { workspace = true }
 parking_lot = { workspace = true }
 prost = { workspace = true }
@@ -61,6 +63,7 @@ uuid = { workspace = true, features = ["v4", "fast-rng"] }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 rustfs-gateway = { workspace = true }
 rustfs-table-catalog = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "test-util", "time"] }

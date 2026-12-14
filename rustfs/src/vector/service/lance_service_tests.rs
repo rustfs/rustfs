@@ -416,6 +416,7 @@ fn service_request(fixture: &CatalogFixture) -> ServiceRequestFixture {
             dimension: 3,
             distance_metric: dto::DistanceMetric::Cosine,
             metadata_configuration: Some(dto::MetadataConfiguration {
+                text_search_configurations: Vec::new(),
                 non_filterable_metadata_keys: vec!["private".into()],
             }),
             encryption_configuration: None,
@@ -525,9 +526,11 @@ async fn service_crud_and_prefilter_use_published_catalog_data() {
         index_name: Some("service-index".into()),
         index_arn: None,
         top_k: 1,
-        query_vector: dto::VectorData {
+        query_texts: None,
+        return_scores: None,
+        query_vector: Some(dto::VectorData {
             float32: vec![1.0, 0.0, 0.0],
-        },
+        }),
         filter: Some(serde_json::json!({"genre":"comedy"})),
         query_mode: Some(dto::IndexMode::Enhanced),
         return_metadata: Some(true),
@@ -538,7 +541,7 @@ async fn service_crud_and_prefilter_use_published_catalog_data() {
         panic!("expected prepared query");
     };
     assert_eq!(query.candidates[0].key, "far-allowed");
-    assert_eq!(query.candidates[0].distance_f64, 1.0);
+    assert_eq!(query.candidates[0].distance_f64.expect("vector distance"), 1.0);
     assert_eq!(query.metadata_rows.as_ref().unwrap()[0].metadata.as_ref().unwrap()["genre"], "comedy");
     context.request = Request::DeleteVectors(dto::DeleteVectorsInput {
         vector_bucket_name: Some("vectors".into()),
@@ -1063,7 +1066,9 @@ async fn service_query_output_preserves_f64_order_and_encodes_float_boundaries()
             index_name: Some("service-index".into()),
             index_arn: None,
             top_k: 4,
-            query_vector: dto::VectorData { float32: vec![0.0; 3] },
+            query_texts: None,
+            return_scores: None,
+            query_vector: Some(dto::VectorData { float32: vec![0.0; 3] }),
             filter: None,
             query_mode: Some(dto::IndexMode::Enhanced),
             return_metadata: Some(return_metadata),
@@ -1082,9 +1087,12 @@ async fn service_query_output_preserves_f64_order_and_encodes_float_boundaries()
                 .collect::<Vec<_>>(),
             expected_keys
         );
-        assert!(query.candidates[2].distance_f64 > f64::from(f32::MAX));
-        assert_eq!(query.candidates[2].distance_f64 as f32, f32::MAX);
-        assert!(query.candidates[3].distance_f64 > query.candidates[2].distance_f64);
+        assert!(query.candidates[2].distance_f64.expect("vector distance") > f64::from(f32::MAX));
+        assert_eq!(query.candidates[2].distance_f64.expect("vector distance") as f32, f32::MAX);
+        assert!(
+            query.candidates[3].distance_f64.expect("vector distance")
+                > query.candidates[2].distance_f64.expect("vector distance")
+        );
         let output = query.into_output().expect("convert the fixed query result");
         assert_eq!(output.distance_metric, dto::DistanceMetric::Euclidean);
         assert!(output.next_token.is_none());
@@ -1159,9 +1167,11 @@ async fn service_query_output_retains_snapshot_metadata_and_cosine_metric() {
         index_name: Some("service-index".into()),
         index_arn: None,
         top_k: 2,
-        query_vector: dto::VectorData {
+        query_texts: None,
+        return_scores: None,
+        query_vector: Some(dto::VectorData {
             float32: vec![1.0, 0.0, 0.0],
-        },
+        }),
         filter: None,
         query_mode: Some(dto::IndexMode::Enhanced),
         return_metadata: Some(true),
@@ -1261,7 +1271,9 @@ async fn service_query_output_requires_pagination_only_above_one_hundred_matches
             index_name: Some("service-index".into()),
             index_arn: None,
             top_k,
-            query_vector: dto::VectorData { float32: vec![0.0; 3] },
+            query_texts: None,
+            return_scores: None,
+            query_vector: Some(dto::VectorData { float32: vec![0.0; 3] }),
             filter,
             query_mode: Some(dto::IndexMode::Enhanced),
             return_metadata: Some(true),
@@ -1278,7 +1290,7 @@ async fn service_query_output_requires_pagination_only_above_one_hundred_matches
         for (ordinal, candidate) in query.candidates.iter().enumerate() {
             assert_eq!(candidate.key, format!("item-{ordinal:03}"));
             assert_eq!(
-                candidate.distance_f64,
+                candidate.distance_f64.expect("vector distance"),
                 f64::from(u16::try_from(ordinal).expect("bounded fixture ordinal"))
             );
         }
@@ -1605,9 +1617,11 @@ async fn check_service_retry_resource_identity(delete: bool, recreate: bool) {
         index_name: Some("service-index".into()),
         index_arn: None,
         top_k: 10,
-        query_vector: dto::VectorData {
+        query_texts: None,
+        return_scores: None,
+        query_vector: Some(dto::VectorData {
             float32: vec![1.0, 0.0, 0.0],
-        },
+        }),
         filter: None,
         query_mode: Some(dto::IndexMode::Enhanced),
         return_metadata: Some(true),
@@ -1739,9 +1753,11 @@ async fn d02_service_recomputes_same_absent_key_after_engine_catch_up() {
         index_name: Some("service-index".into()),
         index_arn: None,
         top_k: 10,
-        query_vector: dto::VectorData {
+        query_texts: None,
+        return_scores: None,
+        query_vector: Some(dto::VectorData {
             float32: vec![0.0, 1.0, 0.0],
-        },
+        }),
         filter: None,
         query_mode: Some(dto::IndexMode::Enhanced),
         return_metadata: Some(true),

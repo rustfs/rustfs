@@ -93,6 +93,7 @@ fn golden_encryption() -> VectorEffectiveEncryptionV1 {
 
 fn golden_index_spec() -> VectorIndexManifestSpec {
     VectorIndexManifestSpec {
+        search: Default::default(),
         schema_version: 1,
         dimension: golden_dimension(),
         distance_metric: VectorDistanceMetric::Euclidean,
@@ -698,7 +699,7 @@ async fn golden_corpus_rolling_upgrade_descriptor_tolerates_future_versions_and_
     let resource = golden_resource_identity();
     let index = golden_index_spec();
     let table_metadata = manifest_metadata(&resource, &index).expect("manifest metadata");
-    let mut manifest = empty_manifest(golden_dimension(), 1, table_metadata).expect("empty manifest");
+    let mut manifest = empty_manifest(golden_dimension(), false, 1, table_metadata).expect("empty manifest");
     let bytes = encode_manifest(&mut manifest, None, None, write_manifest_file_to_path)
         .await
         .expect("encode manifest");

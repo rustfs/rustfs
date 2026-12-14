@@ -48,6 +48,8 @@ pub(super) struct VectorManifestBindingV1 {
     index_schema_version: u16,
     dimension: u32,
     distance_metric: VectorDistanceMetric,
+    #[serde(default, skip_serializing_if = "super::SearchConfiguration::is_default")]
+    search: super::SearchConfiguration,
     non_filterable_metadata_keys: Vec<String>,
     #[serde(deserialize_with = "deserialize_sha256")]
     encryption_descriptor_sha256: String,
@@ -71,6 +73,7 @@ impl VectorManifestBindingV1 {
             index_schema_version: index.schema_version,
             dimension: index.dimension.get(),
             distance_metric: index.distance_metric,
+            search: index.search.clone(),
             non_filterable_metadata_keys: index.non_filterable_metadata_keys.iter().cloned().collect(),
             encryption_descriptor_sha256: index.encryption_descriptor_sha256.to_hex(),
         })
@@ -199,6 +202,7 @@ impl LanceManifestDescriptorV1 {
                 reason: "descriptor dimension must be positive",
             })?,
             distance_metric: decoded.binding.distance_metric,
+            search: decoded.binding.search.clone(),
             non_filterable_metadata_keys: decoded.binding.non_filterable_metadata_keys.iter().cloned().collect(),
             encryption_descriptor_sha256: definition.effective_encryption.descriptor_sha256()?,
         };
@@ -353,8 +357,16 @@ impl ValidatedLanceManifest {
                 content_sha256: *reference.content_sha256().as_bytes(),
             };
             let metadata = manifest_metadata(resource, index)?;
-            let mut validated =
-                Self::read_and_validate(bytes, &identity, index.dimension, version, &metadata, max_manifest_bytes).await?;
+            let mut validated = Self::read_and_validate(
+                bytes,
+                &identity,
+                index.dimension,
+                !index.search.fields.is_empty(),
+                version,
+                &metadata,
+                max_manifest_bytes,
+            )
+            .await?;
             super::files::manifest_objects(validated.manifest(), resource)?;
             super::files::validate_indices(&validated.indices, validated.manifest(), index)?;
             validated.bound_reference = Some(reference.clone());
@@ -448,6 +460,7 @@ impl ValidatedLanceManifest {
         bytes: Bytes,
         expected_content: &'a ManifestContentIdentity,
         dimension: NonZeroU32,
+        searchable: bool,
         expected_version: u64,
         expected_metadata: &'a HashMap<String, String>,
         max_manifest_bytes: u64,
@@ -496,7 +509,7 @@ impl ValidatedLanceManifest {
                     reason: "data storage format must be lance 2.2",
                 });
             }
-            schema::validate_schema(&manifest.schema, dimension)?;
+            schema::validate_schema(&manifest.schema, dimension, searchable)?;
             if &manifest.table_metadata != expected_metadata {
                 return Err(LanceManifestError::ResourceMismatch {
                     reason: "table metadata differs from the expected resource and index configuration",
@@ -609,11 +622,12 @@ impl ValidatedLanceManifest {
 
 pub(super) fn empty_manifest(
     dimension: NonZeroU32,
+    searchable: bool,
     version: u64,
     table_metadata: HashMap<String, String>,
 ) -> Result<Manifest, LanceManifestError> {
     let mut manifest = Manifest::new(
-        schema::vector_schema(dimension)?,
+        schema::vector_schema(dimension, searchable)?,
         Arc::new(Vec::new()),
         DataStorageFormat::new(ConcreteFileVersion::V2_2),
         HashMap::new(),

@@ -111,8 +111,8 @@ async fn signed_socket(fixture: &Fixture, operation: &str, input: Value) -> (htt
     let status = http::StatusCode::from_bytes(headers.split_whitespace().nth(1).unwrap().as_bytes()).unwrap();
     assert!(headers.to_ascii_lowercase().contains("content-type: application/json\r\n"));
     let body = &response[split..];
-    let output = if status == http::StatusCode::OK && operation == "PutVectors" {
-        assert!(body.is_empty(), "PutVectors has no response payload: {body:?}");
+    let output = if status == http::StatusCode::OK && matches!(operation, "PutVectors" | "DeleteVectors") {
+        assert!(body.is_empty(), "{operation} has no response payload: {body:?}");
         Value::Null
     } else {
         serde_json::from_slice(body)
@@ -176,3 +176,5 @@ fn signed_vector_socket_uses_real_iam_catalog_and_managed_storage() {
         assert!(values.iter().any(|entry| entry["api"]["status_code"] == 403));
     });
 }
+
+mod text_query;
