@@ -1833,8 +1833,7 @@ impl DefaultObjectUsecase {
         let quota_check = if skip_quota_enforcement {
             None
         } else {
-            self.prepare_quota_for_write(&bucket).boxed().await?;
-            self.check_bucket_quota(
+            self.check_bucket_quota_at_write_ingress(
                 &bucket,
                 quota_operation,
                 u64::try_from(size).map_err(|_| S3Error::new(S3ErrorCode::UnexpectedContent))?,

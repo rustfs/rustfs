@@ -566,7 +566,7 @@ impl DefaultObjectUsecase {
         let Some(store) = self.object_store() else {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
         };
-        self.prepare_quota_for_write(&bucket).boxed().await?;
+        self.recover_quota_before_copy_locks(&bucket).boxed().await?;
         let (
             source_bucket_lifecycle_guard,
             current_source_incarnation_id,

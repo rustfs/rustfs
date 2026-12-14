@@ -385,13 +385,26 @@ impl DefaultObjectUsecase {
             .unwrap_or_else(|| RustFSBufferConfig::default().base_config.default_unknown)
     }
 
-    async fn prepare_quota_for_write(&self, bucket: &str) -> rustfs_s3_types::S3Result<()> {
-        if let Some(metadata_sys) = self.bucket_metadata_sys()
-            && let Err(err) = QuotaChecker::new(metadata_sys).prepare_quota_for_write(bucket).await
-        {
-            map_quota_check_outcome(bucket, Err(err))?;
+    async fn recover_quota_before_copy_locks(&self, bucket: &str) -> rustfs_s3_types::S3Result<()> {
+        if let Some(metadata_sys) = self.bucket_metadata_sys() {
+            if let Err(err) = QuotaChecker::new(metadata_sys).recover_quota_before_copy(bucket).await {
+                map_quota_check_outcome(bucket, Err(err))?;
+            }
         }
         Ok(())
+    }
+
+    async fn check_bucket_quota_at_write_ingress(
+        &self,
+        bucket: &str,
+        op: QuotaOperation,
+        size: u64,
+    ) -> rustfs_s3_types::S3Result<Option<QuotaCheckResult>> {
+        let Some(metadata_sys) = self.bucket_metadata_sys() else {
+            return Ok(None);
+        };
+        let checker = QuotaChecker::new(metadata_sys);
+        map_quota_check_outcome(bucket, checker.check_quota_at_write_ingress(bucket, op, size).await).map(Some)
     }
 
     async fn check_bucket_quota(

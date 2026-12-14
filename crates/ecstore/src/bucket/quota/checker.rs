@@ -62,7 +62,7 @@ impl QuotaChecker {
 
     /// Resolve a legacy quota before acquiring any object or bucket metadata read lock.
     /// Existing durable quotas bypass the activation check.
-    pub async fn prepare_quota_for_write(&self, bucket: &str) -> Result<(), QuotaError> {
+    async fn prepare_quota_for_write(&self, bucket: &str) -> Result<bool, QuotaError> {
         let (meta, _) = self
             .metadata_sys
             .read()
@@ -71,19 +71,65 @@ impl QuotaChecker {
             .await
             .map_err(QuotaError::StorageError)?;
         if meta.quota_config_json.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let quota = BucketQuota::unmarshal(&meta.quota_config_json).map_err(|error| QuotaError::InvalidConfig {
             reason: format!("Failed to parse quota config: {error}"),
         })?;
         if !quota.needs_reservation_protocol_migration() {
-            return Ok(());
+            return Ok(quota.uses_durable_reservations());
         }
         if crate::services::notification_sys::acquire_or_probe_sharded_quota_fleet_proof()
             .await
             .is_some()
         {
             self.migrate_reservation_protocol(bucket).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Preserve an already established quota refusal during protocol activation.
+    /// On a successful migration the storage commit uses the current ledger.
+    pub async fn check_quota_at_write_ingress(
+        &self,
+        bucket: &str,
+        operation: QuotaOperation,
+        operation_size: u64,
+    ) -> Result<QuotaCheckResult, QuotaError> {
+        let quota = self.read_quota_config(bucket).await?;
+        let observed = self
+            .check_quota_with_config(bucket, operation, operation_size, false, quota)
+            .await;
+        let should_activate = match &observed {
+            Ok(result) => {
+                !result.uses_durable_reservations
+                    && result.allowed
+                    && result
+                        .current_usage
+                        .zip(result.quota_limit)
+                        .is_some_and(|(usage, limit)| usage <= limit)
+            }
+            Err(QuotaError::UsageUnavailable { .. }) => true,
+            Err(_) => false,
+        };
+        if should_activate && self.prepare_quota_for_write(bucket).await? {
+            return self.check_quota(bucket, operation, operation_size).await;
+        }
+        observed
+    }
+
+    /// Copy acquires destination and Object Lock guards before it can compute
+    /// the incoming size. Recover an unavailable legacy baseline before those
+    /// guards without pre-empting the later quota check for a readable baseline.
+    pub async fn recover_quota_before_copy(&self, bucket: &str) -> Result<(), QuotaError> {
+        if self
+            .read_quota_config(bucket)
+            .await
+            .is_ok_and(|quota| quota.needs_reservation_protocol_migration())
+            && matches!(self.get_real_time_usage(bucket).await, Err(QuotaError::UsageUnavailable { .. }))
+        {
+            self.prepare_quota_for_write(bucket).await?;
         }
         Ok(())
     }
@@ -96,8 +142,20 @@ impl QuotaChecker {
         operation_size: u64,
         force_usage_calculation: bool,
     ) -> Result<QuotaCheckResult, QuotaError> {
-        let start_time = Instant::now();
         let quota_config = self.get_quota_config(bucket).await?;
+        self.check_quota_with_config(bucket, operation, operation_size, force_usage_calculation, quota_config)
+            .await
+    }
+
+    async fn check_quota_with_config(
+        &self,
+        bucket: &str,
+        operation: QuotaOperation,
+        operation_size: u64,
+        force_usage_calculation: bool,
+        quota_config: BucketQuota,
+    ) -> Result<QuotaCheckResult, QuotaError> {
+        let start_time = Instant::now();
         let uses_durable_reservations = quota_config.uses_durable_reservations();
 
         // If no quota limit is set, allow operation
@@ -179,6 +237,14 @@ impl QuotaChecker {
     }
 
     pub async fn get_quota_config(&self, bucket: &str) -> Result<BucketQuota, QuotaError> {
+        let quota = self.read_quota_config(bucket).await?;
+        if quota.needs_reservation_protocol_migration() {
+            self.schedule_reservation_protocol_migration(bucket).await;
+        }
+        Ok(quota)
+    }
+
+    async fn read_quota_config(&self, bucket: &str) -> Result<BucketQuota, QuotaError> {
         async move {
             // `get_config`, not the map-only `get()`: a bucket with no persisted
             // metadata must resolve to the fabricated default (no quota
@@ -199,15 +265,9 @@ impl QuotaChecker {
                 return Ok(BucketQuota::new(None));
             }
 
-            let quota: BucketQuota = serde_json::from_slice(&meta.quota_config_json).map_err(|e| QuotaError::InvalidConfig {
-                reason: format!("Failed to parse quota config: {}", e),
-            })?;
-
-            if quota.needs_reservation_protocol_migration() {
-                self.schedule_reservation_protocol_migration(bucket).await;
-            }
-
-            Ok(quota)
+            BucketQuota::unmarshal(&meta.quota_config_json).map_err(|e| QuotaError::InvalidConfig {
+                reason: format!("Failed to parse quota config: {e}"),
+            })
         }
         .boxed()
         .await
