@@ -35,8 +35,8 @@ use crate::heal::storage_api::{
 use futures::stream::{FuturesUnordered, StreamExt};
 use metrics::{counter, gauge, histogram};
 use rustfs_common::mrf_channel::{
-    MRF_MAX_ATTEMPTS, MRF_MAX_DELETE_MARKER_BYTES, MrfDeleteMarkerPurge, MrfDeleteMarkerPurgeIdentity, MrfDurableAdmissionError,
-    MrfDurableRepairAnchor, MrfDurableSubmission, MrfIngressResult, MrfIntent, MrfKind,
+    MRF_MAX_ATTEMPTS, MrfDeleteMarkerPurge, MrfDeleteMarkerPurgeIdentity, MrfDurableAdmissionError, MrfDurableRepairAnchor,
+    MrfDurableSubmission, MrfIngressResult, MrfIntent, MrfKind,
 };
 use rustfs_heal_contracts::heal_channel::{HealAdmissionDropReason, HealAdmissionResult};
 use serde::{Deserialize, Serialize};
@@ -637,7 +637,7 @@ struct JournalRecord<'a> {
     object: &'a str,
     version_id: Option<[u8; 16]>,
     kind: MrfKind,
-    delete_marker_purge: Option<MrfDeleteMarkerPurge>,
+    delete_marker_purge: Option<(MrfDeleteMarkerPurgeIdentity, &'a [u8])>,
     scope: Option<rustfs_common::mrf_channel::MrfScope>,
     enqueued_at_ms: u64,
     attempts: u8,
@@ -650,7 +650,12 @@ impl From<JournalRecord<'_>> for MrfIntent {
             object: record.object.into(),
             version_id: record.version_id,
             kind: record.kind,
-            delete_marker_purge: record.delete_marker_purge,
+            delete_marker_purge: record.delete_marker_purge.map(|(id, marker)| MrfDeleteMarkerPurge {
+                bucket_incarnation_id: id.bucket_incarnation_id,
+                marker_incarnation_id: id.marker_incarnation_id,
+                marker_identity: id.marker_identity,
+                marker: marker.into(),
+            }),
             scope: record.scope,
             lease: None,
             enqueued_at_ms: record.enqueued_at_ms,
@@ -742,20 +747,17 @@ fn decode_one(data: &[u8]) -> Option<(JournalRecord<'_>, usize)> {
         purge_cursor += 32;
         let marker_len = usize::try_from(u32::from_le_bytes(data[purge_cursor..purge_cursor + 4].try_into().ok()?)).ok()?;
         purge_cursor += 4;
-        if marker_len == 0 || marker_len > MRF_MAX_DELETE_MARKER_BYTES {
-            return None;
-        }
         let body_end = purge_cursor.checked_add(marker_len)?;
-        if data.len() < body_end {
-            return None;
-        }
-        let payload = MrfDeleteMarkerPurge::new(
+        let marker = data.get(purge_cursor..body_end)?;
+        let identity = MrfDeleteMarkerPurgeIdentity {
             bucket_incarnation_id,
             marker_incarnation_id,
             marker_identity,
-            data[purge_cursor..body_end].to_vec(),
-        )?;
-        (Some(payload), body_end)
+        };
+        if !identity.is_valid_for_marker(marker) {
+            return None;
+        }
+        (Some((identity, marker)), body_end)
     } else {
         (None, identity_end)
     };
@@ -3523,7 +3525,9 @@ mod tests {
     use crate::heal::manager::HealConfig;
     use crate::heal::storage::{ECStoreHealStorage, HealStorageAPI};
     use crate::heal::{DiskError, RUSTFS_META_BUCKET};
-    use rustfs_common::mrf_channel::{MrfIntent, MrfKind, MrfScope, MrfVerifiedRepairDisposition, MrfVerifiedRepairEvent};
+    use rustfs_common::mrf_channel::{
+        MRF_MAX_DELETE_MARKER_BYTES, MrfIntent, MrfKind, MrfScope, MrfVerifiedRepairDisposition, MrfVerifiedRepairEvent,
+    };
     use serde_json::{Map, Value, json};
     use serial_test::serial;
     use std::env;
@@ -5752,6 +5756,10 @@ mod tests {
         assert_eq!(buf[1], MRF_JOURNAL_VERSION_DELETE_MARKER_PURGE);
         assert_eq!(buf[2], 4);
 
+        let (record, _) = decode_one(&buf).expect("decode purge");
+        let (_, marker) = record.delete_marker_purge.expect("purge payload");
+        assert!(buf.as_ptr_range().contains(&marker.as_ptr()));
+
         let (decoded, truncated) = decode_journal(&buf);
         assert_eq!(truncated, 0);
         assert_eq!(decoded.len(), 1);
@@ -5775,6 +5783,16 @@ mod tests {
         nil_version[13..29].fill(0);
         rewrite_record_crc(&mut nil_version);
         assert_journal_record_rejected(&nil_version);
+
+        // Version, scope and the two identity lengths precede the bucket and object.
+        let ids = MRF_RECORD_FIXED_HEAD + 16 + 8 + 8 + intent.bucket.len() + intent.object.len();
+        let mut invalid = encoded.clone();
+        invalid[ids + 16] ^= 1;
+        rewrite_record_crc(&mut invalid);
+        assert_journal_record_rejected(&invalid);
+        invalid[ids..ids + 32].fill(0);
+        rewrite_record_crc(&mut invalid);
+        assert_journal_record_rejected(&invalid);
 
         let mut wrong_kind = encoded.clone();
         wrong_kind[2] = 3;
