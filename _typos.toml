@@ -55,6 +55,8 @@ rto = "rto"
 WRONLY = "WRONLY"
 # AWS S3 Vectors metadata filter operator: $nin (not in).
 nin = "nin"
+# Clojure Extensible Data Notation. Jepsen writes checker output to results.edn.
+edn = "edn"
 
 [files]
 extend-exclude = [

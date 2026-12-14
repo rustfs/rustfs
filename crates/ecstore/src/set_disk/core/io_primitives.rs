@@ -5837,10 +5837,21 @@ impl SetDisks {
                 const PUT_RENAME_EARLY_ACK_POST_QUORUM_GRACE: Duration = Duration::from_millis(250);
                 loop {
                     let next = if let Some(deadline) = post_quorum_tail_deadline {
+                        let grace = tokio::time::sleep_until(deadline);
+                        #[cfg(test)]
+                        let grace = async {
+                            rename_fanout_barrier::checkpoint(
+                                &paths.dst_object,
+                                0,
+                                rename_fanout_barrier::PHASE_EARLY_ACK_TAIL_GRACE,
+                            )
+                            .await;
+                            grace.await;
+                        };
                         tokio::select! {
                             biased;
                             item = outcome_rx.recv() => item,
-                            _ = tokio::time::sleep_until(deadline) => {
+                            _ = grace => {
                                 post_quorum_detached = true;
                                 break;
                             }
@@ -9373,6 +9384,7 @@ pub(crate) mod rename_fanout_barrier {
         MetadataSlowtailFault,
         NonInlineHedgeTimer,
         LateMetadataRefresh,
+        EarlyAckTailGrace,
     }
 
     impl From<&'static str> for Phase {
@@ -9385,6 +9397,7 @@ pub(crate) mod rename_fanout_barrier {
                 "metadata_slowtail_fault" => Self::MetadataSlowtailFault,
                 "non_inline_hedge_timer" => Self::NonInlineHedgeTimer,
                 "late_metadata_refresh" => Self::LateMetadataRefresh,
+                "early_ack_tail_grace" => Self::EarlyAckTailGrace,
                 _ => panic!("unknown commit fault phase: {label}"),
             }
         }
@@ -9401,6 +9414,9 @@ pub(crate) mod rename_fanout_barrier {
 
     /// Object-scoped retry boundary; slot zero identifies the refresh, not a disk.
     pub const PHASE_LATE_METADATA_REFRESH: Phase = Phase::LateMetadataRefresh;
+
+    /// Slot zero identifies the object's early ACK grace timer.
+    pub const PHASE_EARLY_ACK_TAIL_GRACE: Phase = Phase::EarlyAckTailGrace;
 
     /// One armed barrier: the fan-out task matching `(disk_index, phase)` pauses.
     struct Armed {
