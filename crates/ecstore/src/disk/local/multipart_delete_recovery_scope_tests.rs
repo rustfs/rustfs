@@ -71,7 +71,7 @@ async fn generic_delete_recovery_cannot_restore_or_prepare_any_physical_multipar
             disk.prepare_delete_recovery(
                 &volume,
                 &object,
-                Some(&original),
+                Some(original.clone()),
                 &[],
                 None,
                 DeletePreparationContext {

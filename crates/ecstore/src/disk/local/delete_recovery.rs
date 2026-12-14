@@ -2663,7 +2663,7 @@ impl LocalDisk {
     async fn activate_delete_preparation(
         &self,
         journal: &DeleteRecoveryJournal,
-        original: Option<&[u8]>,
+        original: Option<Vec<u8>>,
         target: Option<Vec<u8>>,
         owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Option<Vec<u8>>> {
@@ -2676,7 +2676,6 @@ impl LocalDisk {
         let (bucket, root) = self.io_get_bucket_and_object_path(volume, object)?;
         let destination = root.join(transaction.to_string());
         let destination_was_absent = original.is_none();
-        let original = original.map(<[u8]>::to_vec);
         let sync = effective_durability(volume).syncs_recovery_protocol_state();
         #[cfg(test)]
         let record_destination = destination.clone();
@@ -2784,7 +2783,7 @@ impl LocalDisk {
         &self,
         volume: &str,
         object: &str,
-        original: Option<&[u8]>,
+        original: Option<Vec<u8>>,
         requests: &[FileInfo],
         authority: Option<&DeleteRecoveryJournal>,
         context: DeletePreparationContext,
@@ -2796,7 +2795,11 @@ impl LocalDisk {
             bucket_incarnation: incarnation,
             namespace_owner: owner,
         } = context;
-        let mut plan = original.map(FileMeta::load).transpose()?.unwrap_or_else(FileMeta::new);
+        let mut plan = original
+            .as_deref()
+            .map(FileMeta::load)
+            .transpose()?
+            .unwrap_or_else(FileMeta::new);
         let mut deleted_headers: Vec<_> = plan
             .versions
             .iter()
@@ -2861,7 +2864,7 @@ impl LocalDisk {
             object: object.to_owned(),
             transaction,
             bucket_incarnation: incarnation,
-            original_digest: original.map(digest),
+            original_digest: original.as_deref().map(digest),
             target_digest: target.as_deref().map(digest),
             data_dirs,
             deleted_versions,
@@ -3043,7 +3046,7 @@ impl LocalDisk {
             let current = Some(digest(&bytes));
             witness.original_digest = current;
             witness.target_digest = current;
-            self.activate_delete_preparation(&witness, Some(&bytes), Some(bytes.clone()), owner.clone())
+            self.activate_delete_preparation(&witness, Some(bytes.clone()), Some(bytes), owner.clone())
                 .await?;
             let (_, root) = self.io_get_bucket_and_object_path(volume, object)?;
             let receipt = CommitReceipt {
@@ -3151,7 +3154,7 @@ impl LocalDisk {
                 .prepare_delete_recovery(
                     volume,
                     object,
-                    Some(&bytes),
+                    Some(bytes.into()),
                     &authority.requests,
                     Some(authority.as_ref()),
                     DeletePreparationContext {
@@ -6638,7 +6641,7 @@ mod tests {
         disk.prepare_delete_recovery(
             &bucket,
             object,
-            Some(&original),
+            Some(original),
             &[request()],
             None,
             DeletePreparationContext {
@@ -10052,7 +10055,7 @@ mod tests {
             .prepare_delete_recovery(
                 "recovery",
                 "object",
-                Some(&original),
+                Some(original.clone()),
                 &[request()],
                 None,
                 DeletePreparationContext {
@@ -10507,7 +10510,7 @@ mod tests {
                 .prepare_delete_recovery(
                     "recovery",
                     "object",
-                    Some(&original),
+                    Some(original.clone()),
                     &[info],
                     None,
                     DeletePreparationContext {

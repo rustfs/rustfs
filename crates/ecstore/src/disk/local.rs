@@ -11422,7 +11422,7 @@ impl LocalDisk {
                     .prepare_delete_recovery(
                         volume,
                         path,
-                        Some(&buf),
+                        Some(buf),
                         std::slice::from_ref(&fi),
                         None,
                         delete_recovery::DeletePreparationContext {
@@ -13309,7 +13309,7 @@ impl LocalDisk {
                     .prepare_delete_recovery(
                         volume,
                         path,
-                        Some(&data),
+                        Some(data),
                         fis,
                         None,
                         delete_recovery::DeletePreparationContext {
