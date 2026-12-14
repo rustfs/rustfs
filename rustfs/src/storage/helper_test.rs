@@ -386,6 +386,13 @@ fn audit_only_helper_audits_operations_without_a_notification_event() {
             refresh_audit_module_enabled();
 
             for (op, uri, expected_event) in [
+                (S3Operation::GetObject, "/audit-bucket/object.txt", EventName::ObjectAccessedGet),
+                (S3Operation::HeadObject, "/audit-bucket/object.txt", EventName::ObjectAccessedHead),
+                (
+                    S3Operation::GetObjectAttributes,
+                    "/audit-bucket/object.txt",
+                    EventName::ObjectAccessedAttributes,
+                ),
                 (S3Operation::UploadPart, "/audit-bucket/object.txt", EventName::AuditS3Operation),
                 (S3Operation::UploadPartCopy, "/audit-bucket/object.txt", EventName::AuditS3Operation),
                 (S3Operation::PutBucketPolicy, "/audit-bucket", EventName::AuditS3Operation),
