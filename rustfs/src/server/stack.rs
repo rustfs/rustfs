@@ -479,6 +479,7 @@ mod tests {
             // Near misses of the RustFS extension routes: a wrong method, an object level.
             (Method::POST, "/bucket?replication-reset"),
             (Method::GET, "/bucket/key?events"),
+            (Method::GET, "/bucket/key/?replication-metrics=2"),
             (Method::PUT, "/bucket?events"),
             (Method::GET, "/bucket?lambdaArn=arn"),
         ] {
@@ -505,6 +506,9 @@ mod tests {
             (Method::GET, "/profile/memory"),
             (Method::GET, "/bucket?replication-metrics"),
             (Method::PUT, "/bucket?replication-reset"),
+            (Method::GET, "/bucket/?replication-metrics=2"),
+            (Method::GET, "/bucket/?replication-reset-status"),
+            (Method::PUT, "/bucket/?replication-reset"),
             (Method::GET, "/bucket?events"),
             (Method::GET, "/?events="),
             (Method::GET, "/bucket/key?lambdaArn=arn"),

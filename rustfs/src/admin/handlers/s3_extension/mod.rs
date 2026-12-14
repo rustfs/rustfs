@@ -66,7 +66,9 @@ pub(crate) fn route_key(method: &Method, uri: &Uri) -> Option<String> {
 
 fn classify<'u>(method: &Method, uri: &'u Uri) -> Option<(&'static str, &'u str)> {
     let path = uri.path();
-    if let Some(bucket) = bucket_level(path)
+    // Path-style S3 clients such as minio-go address a bucket sub-resource as `/<bucket>/?…`.
+    let bucket = bucket_level(path.strip_suffix('/').unwrap_or(path));
+    if let Some(bucket) = bucket
         && let Some(route) = ReplicationExtRoute::classify(method, uri)
     {
         return Some((route.sub_resource(), bucket));
@@ -74,11 +76,7 @@ fn classify<'u>(method: &Method, uri: &'u Uri) -> Option<(&'static str, &'u str)
     if method != Method::GET {
         return None;
     }
-    let listen_bucket = if path == "/" {
-        Some("")
-    } else {
-        bucket_level(path.strip_suffix('/').unwrap_or(path))
-    }?;
+    let listen_bucket = if path == "/" { Some("") } else { bucket }?;
     query_value_exact(uri, LISTEN_SUB_RESOURCE).map(|_| (LISTEN_SUB_RESOURCE, listen_bucket))
 }
 
@@ -174,6 +172,20 @@ mod tests {
             (Method::GET, "/demo-bucket?replication-metrics", "GET|?replication-metrics/demo-bucket"),
             (Method::GET, "/demo-bucket?replication-metrics=", "GET|?replication-metrics/demo-bucket"),
             (Method::GET, "/demo-bucket?replication-check", "GET|?replication-check/demo-bucket"),
+            // minio-go addresses a bucket sub-resource as `/<bucket>/?<sub-resource>`.
+            (Method::PUT, "/demo-bucket/?replication-reset", "PUT|?replication-reset/demo-bucket"),
+            (
+                Method::GET,
+                "/demo-bucket/?replication-reset-status",
+                "GET|?replication-reset-status/demo-bucket",
+            ),
+            (
+                Method::GET,
+                "/demo-bucket/?replication-metrics=2",
+                "GET|?replication-metrics=2/demo-bucket",
+            ),
+            (Method::GET, "/demo-bucket/?replication-metrics", "GET|?replication-metrics/demo-bucket"),
+            (Method::GET, "/demo-bucket/?replication-check", "GET|?replication-check/demo-bucket"),
             (Method::GET, "/?events=s3:ObjectRemoved:*", "GET|?events/"),
             (Method::GET, "/demo-bucket?events=s3:ObjectCreated:*", "GET|?events/demo-bucket"),
             (Method::GET, "/demo-bucket/?events=s3:ObjectCreated:*", "GET|?events/demo-bucket"),
@@ -195,7 +207,8 @@ mod tests {
             (Method::GET, "/b?replication-check&replication-metrics=2", "GET|?replication-metrics=2/b"),
             (Method::GET, "/b?replication-metrics=3&replication-check", "GET|?replication-check/b"),
             (Method::GET, "/b?events=x&replication-check", "GET|?replication-check/b"),
-            (Method::GET, "/b/?events=x&replication-check", "GET|?events/b"),
+            (Method::GET, "/b/?events=x&replication-check", "GET|?replication-check/b"),
+            (Method::GET, "/b/?replication-metrics=2&events=x", "GET|?replication-metrics=2/b"),
             (Method::GET, "/?replication-check&events=x", "GET|?events/"),
         ] {
             assert_eq!(key(method.clone(), uri).as_deref(), Some(expected), "{method} {uri}");
@@ -206,7 +219,13 @@ mod tests {
     fn route_key_rejects_other_paths_methods_and_values() {
         for (method, uri) in [
             (Method::GET, "/demo-bucket/path/file?replication-metrics"),
-            (Method::GET, "/demo-bucket/?replication-metrics"),
+            (Method::GET, "/demo-bucket/path/?replication-metrics"),
+            (Method::GET, "/demo-bucket/path?replication-metrics=2"),
+            (Method::PUT, "/demo-bucket/object/?replication-reset"),
+            (Method::GET, "/demo-bucket//?replication-metrics"),
+            (Method::GET, "//?replication-metrics"),
+            (Method::GET, "/demo-bucket/?replication-metrics=1"),
+            (Method::PUT, "/demo-bucket/?replication-check"),
             (Method::GET, "/demo-bucket?replication-metrics=1"),
             (Method::GET, "/demo-bucket?replication-check=1"),
             (Method::GET, "/demo-bucket?replication-reset-status=x"),
