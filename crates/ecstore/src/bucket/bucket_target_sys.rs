@@ -76,7 +76,11 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
 use std::time::{Duration, Instant, SystemTime};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{
+    OffsetDateTime, UtcOffset,
+    format_description::{FormatItem, well_known::Rfc3339},
+    macros::format_description,
+};
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
 use tracing::error;
@@ -1870,6 +1874,11 @@ impl Default for PutObjectOptions {
     }
 }
 
+/// HTTP-date in its preferred IMF-fixdate form, e.g. `Wed, 21 Oct 2037 07:28:00 GMT`.
+/// The zone is literal, so format a UTC clock reading.
+const HTTP_DATE: &[FormatItem<'static>] =
+    format_description!("[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT");
+
 impl PutObjectOptions {
     #[allow(dead_code, reason = "optional If-Match condition for target uploads (backlog#1823)")]
     fn set_match_etag(&mut self, etag: &str) {
@@ -1935,7 +1944,11 @@ impl PutObjectOptions {
         }
 
         if self.expires.unix_timestamp() != 0 {
-            match self.expires.format(&Rfc3339) {
+            // `Expires` is an HTTP-date (RFC 9110 IMF-fixdate), unlike the
+            // RFC 3339 object-lock and replication timestamps below. A RustFS
+            // target rejects any other shape on PutObject, and a MinIO target
+            // stores it but then leaves the header out of its responses.
+            match self.expires.to_offset(UtcOffset::UTC).format(HTTP_DATE) {
                 Ok(expires) => Self::insert_checked(&mut header, "Expires", &expires),
                 Err(err) => warn!("skipping Expires header, format failed: {}", err),
             }
@@ -3192,6 +3205,15 @@ impl TargetClient {
     ) -> BoxFuture<'a, Result<UploadPartOutput, S3ClientError>> {
         Box::pin(async move {
             let headers = opts.custom_header.clone();
+            // A forwarded part checksum is this part's integrity header; as in
+            // `put_object`, the SDK must not add its own beside it. The target
+            // was told the upload's algorithm and refuses a part that arrives
+            // with a different one.
+            let forwards_source_checksum = headers.keys().any(|name| name.as_str().starts_with("x-amz-checksum-"));
+            let mut config = self.timeouts.upload_override(size)?;
+            if forwards_source_checksum {
+                config = config.request_checksum_calculation(aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired);
+            }
 
             match self
                 .client
@@ -3212,7 +3234,7 @@ impl TargetClient {
                     }
                     Result::<_, aws_smithy_types::error::operation::BuildError>::Ok(req)
                 })
-                .config_override(self.timeouts.upload_override(size)?)
+                .config_override(config)
                 .send()
                 .await
             {
@@ -4155,6 +4177,43 @@ mod tests {
         assert!(
             recorded_header(without_forwarded, "x-amz-trailer").is_some(),
             "streaming mode must still apply to uploads without a forwarded checksum: {without_forwarded:?}"
+        );
+    }
+
+    /// The same rule for a multipart part: the target was told the upload's
+    /// algorithm and refuses a part whose checksum is a different one.
+    #[tokio::test]
+    async fn streaming_put_object_part_with_forwarded_checksum_sends_no_sdk_checksum() {
+        let (client, recorded) =
+            header_recording_target_client_with_checksums(Vec::new(), RequestChecksumCalculation::WhenSupported);
+        let mut forwarded = PutObjectPartOptions::default();
+        forwarded.custom_header.insert(
+            "x-amz-checksum-sha256",
+            HeaderValue::from_static("OoJ3yNhRwv3wwtZoGqEIPrPX9xwTnfLl+ka0wStN1g0="),
+        );
+        for opts in [&forwarded, &PutObjectPartOptions::default()] {
+            client
+                .put_object_part("target-bucket", "object", "upload", 1, 4, streaming_test_body(b"data"), opts)
+                .await
+                .expect("recorded put_object_part should succeed");
+        }
+        let recorded = recorded.lock().expect("recorded header lock should not be poisoned");
+        let with_forwarded = &recorded[0];
+        assert_eq!(
+            recorded_header(with_forwarded, "x-amz-checksum-sha256"),
+            Some("OoJ3yNhRwv3wwtZoGqEIPrPX9xwTnfLl+ka0wStN1g0=")
+        );
+        assert_eq!(
+            recorded_header(with_forwarded, "x-amz-trailer"),
+            None,
+            "the SDK must not add a trailer checksum"
+        );
+        assert_eq!(recorded_header(with_forwarded, "x-amz-sdk-checksum-algorithm"), None);
+        // Control: the same client still streams a trailer when nothing is forwarded.
+        let without_forwarded = &recorded[1];
+        assert!(
+            recorded_header(without_forwarded, "x-amz-trailer").is_some(),
+            "streaming mode must still apply to parts without a forwarded checksum: {without_forwarded:?}"
         );
     }
 
@@ -5555,6 +5614,37 @@ mod tests {
         assert!(
             PutObjectOptions::default().header().get(AMZ_OBJECT_TAGGING_LOWER).is_none(),
             "a tagless source must not send an empty x-amz-tagging header"
+        );
+    }
+
+    #[test]
+    fn put_object_headers_send_expires_as_http_date() {
+        // `Expires` is an HTTP-date on the wire. A RustFS target validates it
+        // on PutObject and answers `InvalidArgument` to an RFC 3339 value, so
+        // the object could never replicate; a MinIO target dropped the header.
+        // Both whole-object PUT and CreateMultipartUpload send this header map.
+        let opts = PutObjectOptions {
+            expires: time::macros::datetime!(2037-10-21 07:28:00 UTC),
+            ..Default::default()
+        };
+        assert_eq!(
+            opts.header().get("Expires").and_then(|value| value.to_str().ok()),
+            Some("Wed, 21 Oct 2037 07:28:00 GMT")
+        );
+
+        // The literal `GMT` zone is only true for a UTC clock reading.
+        let opts = PutObjectOptions {
+            expires: time::macros::datetime!(2037-10-21 15:28:00 +08:00),
+            ..Default::default()
+        };
+        assert_eq!(
+            opts.header().get("Expires").and_then(|value| value.to_str().ok()),
+            Some("Wed, 21 Oct 2037 07:28:00 GMT")
+        );
+
+        assert!(
+            PutObjectOptions::default().header().get("Expires").is_none(),
+            "an object without Expires must not send the header"
         );
     }
 
