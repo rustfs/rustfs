@@ -235,6 +235,31 @@ fn unmarshal_legacy_numeric_bool_bucket_metadata() {
     assert!(bm.lock_enabled);
 }
 
+pub(super) const NOTIFICATION_QUEUE_XML: &[u8] = br#"<NotificationConfiguration>
+    <QueueConfiguration>
+        <Id>notification1</Id>
+        <Queue>arn:rustfs:sqs::primary:webhook</Queue>
+        <Event>s3:ObjectCreated:*</Event>
+    </QueueConfiguration>
+</NotificationConfiguration>"#;
+
+pub(super) fn assert_notification_queue(metadata: &mut BucketMetadata) {
+    metadata.parse_all_configs().expect("parse round-tripped bucket configs");
+    let queues = metadata
+        .notification_config
+        .as_ref()
+        .expect("parse round-tripped notification config")
+        .queue_configurations
+        .as_deref()
+        .unwrap_or_default();
+    let [queue] = queues else {
+        panic!("expected one round-tripped notification queue, got {queues:?}");
+    };
+    assert_eq!(queue.id.as_deref(), Some("notification1"));
+    assert_eq!(queue.events, ["s3:ObjectCreated:*"]);
+    assert_eq!(queue.queue_arn, "arn:rustfs:sqs::primary:webhook");
+}
+
 #[tokio::test]
 async fn marshal_msg_complete_example() {
     // Create a complete BucketMetadata with various configurations
@@ -281,8 +306,7 @@ async fn marshal_msg_complete_example() {
     bm.object_lock_config_updated_at = OffsetDateTime::now_utc();
 
     // Add notification configuration
-    let notification_xml = r#"<NotificationConfiguration><CloudWatchConfiguration><Id>notification1</Id><Event>s3:ObjectCreated:*</Event><CloudWatchConfiguration><LogGroupName>test-log-group</LogGroupName></CloudWatchConfiguration></CloudWatchConfiguration></NotificationConfiguration>"#;
-    bm.notification_config_xml = notification_xml.as_bytes().to_vec();
+    bm.notification_config_xml = NOTIFICATION_QUEUE_XML.to_vec();
     bm.notification_config_updated_at = OffsetDateTime::now_utc();
 
     // Add replication configuration
@@ -314,7 +338,7 @@ async fn marshal_msg_complete_example() {
     assert!(!buf.is_empty(), "Serialized buffer should not be empty");
 
     // Test deserialization
-    let deserialized_bm = BucketMetadata::unmarshal(&buf).unwrap();
+    let mut deserialized_bm = BucketMetadata::unmarshal(&buf).unwrap();
 
     // Verify all fields are correctly serialized and deserialized
     assert_eq!(bm.name, deserialized_bm.name);
@@ -335,6 +359,8 @@ async fn marshal_msg_complete_example() {
     assert_eq!(bm.replication_config_xml, deserialized_bm.replication_config_xml);
     assert_eq!(bm.bucket_targets_config_json, deserialized_bm.bucket_targets_config_json);
     assert_eq!(bm.bucket_targets_config_meta_json, deserialized_bm.bucket_targets_config_meta_json);
+
+    assert_notification_queue(&mut deserialized_bm);
 
     // Verify timestamps (comparing unix timestamps to avoid precision issues)
     assert_eq!(

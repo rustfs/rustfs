@@ -511,6 +511,14 @@ struct E2eBinaryReceipt {
     features: Vec<String>,
 }
 
+fn receipt_path_matches(recorded: &Path, canonical: &Path) -> std::io::Result<bool> {
+    if cfg!(windows) {
+        // Python may remove the extended-length prefix that Rust's canonicalize adds.
+        return Ok(recorded.is_absolute() && recorded.canonicalize()? == canonical);
+    }
+    Ok(recorded == canonical)
+}
+
 fn verify_e2e_binary_receipt(
     receipt_path: &Path,
     workspace: &Path,
@@ -528,8 +536,8 @@ fn verify_e2e_binary_receipt(
     // The runner hashes source and binary before/after the entire suite. Each
     // nextest process checks only this invocation's path, features, and file stat.
     if receipt.schema != 1
-        || receipt.workspace != workspace.canonicalize()?
-        || receipt.binary != binary
+        || !receipt_path_matches(&receipt.workspace, &workspace.canonicalize()?)?
+        || !receipt_path_matches(&receipt.binary, &binary)?
         || !metadata.is_file()
         || receipt.size != metadata.len()
         || receipt.modified_ns != modified_ns
@@ -628,29 +636,19 @@ pub struct RustFSTestEnvironment {
 impl RustFSTestEnvironment {
     /// Create a new test environment with unique temporary directory and port
     pub async fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let temp_dir = format!("/tmp/rustfs_e2e_test_{}", Uuid::new_v4());
-        fs::create_dir_all(&temp_dir).await?;
-        let capture_log_path = configured_capture_log_path(&temp_dir);
-
-        // Use a unique port for each test environment
         let port = Self::find_available_port().await?;
-        let address = format!("127.0.0.1:{port}");
-        let url = format!("http://{address}");
-
-        Ok(Self {
-            temp_dir,
-            address,
-            url,
-            access_key: fixture_access_key(DEFAULT_ACCESS_KEY),
-            secret_key: DEFAULT_SECRET_KEY.to_string(),
-            process: None,
-            capture_log_path,
-        })
+        Self::with_address(&format!("127.0.0.1:{port}")).await
     }
 
     /// Create a new test environment with specific address
     pub async fn with_address(address: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let temp_dir = format!("/tmp/rustfs_e2e_test_{}", Uuid::new_v4());
+        // Keep the existing fixture location. Clap splits volume arguments on
+        // spaces, and a Windows profile's TEMP directory may contain them.
+        let temp_dir = std::path::absolute("/tmp")?
+            .join(format!("rustfs_e2e_test_{}", Uuid::new_v4()))
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "test data directory must be valid UTF-8")?;
         fs::create_dir_all(&temp_dir).await?;
         let capture_log_path = configured_capture_log_path(&temp_dir);
 
@@ -670,6 +668,9 @@ impl RustFSTestEnvironment {
     /// Find an available port for the test
     pub async fn find_available_port() -> Result<u16, Box<dyn std::error::Error + Send + Sync>> {
         use std::net::TcpListener;
+        // A cluster can reserve a port before the first single-node fixture exists.
+        #[cfg(windows)]
+        fs::create_dir_all("/tmp").await?;
         let _guard = PortAllocatorGuard::acquire().await?;
         let config = test_port_allocator_config()?;
         let mut next_port = read_next_test_port(config);
@@ -2492,8 +2493,19 @@ mod tests {
         assert!(diagnostic.contains(&expected), "{diagnostic}");
     }
 
-    #[test]
-    fn capture_log_path_uses_temp_directory_basename() {
+    #[tokio::test]
+    async fn capture_log_path_uses_temp_directory_basename() {
+        let env = RustFSTestEnvironment::with_address("127.0.0.1:9000")
+            .await
+            .expect("test directory");
+        let root = Path::new(&env.temp_dir);
+        assert!(root.is_absolute() && root.is_dir());
+        assert!(root.join("kms-keys").is_absolute());
+        assert!(!env.temp_dir.contains(' '));
+        assert_eq!(std::path::absolute(TEST_PORT_COUNTER_PATH).unwrap().parent(), root.parent());
+        assert_eq!(std::path::absolute(TEST_PORT_LOCK_DIR).unwrap().parent(), root.parent());
+        let log = capture_log_path(root.parent().expect("fixture root"), &env.temp_dir).expect("fixture log");
+        assert_eq!(log.file_stem(), root.file_name());
         assert_eq!(
             capture_log_path(Path::new("/tmp/e2e-logs"), "/tmp/rustfs_e2e_test_abc"),
             Some(PathBuf::from("/tmp/e2e-logs/rustfs_e2e_test_abc.log"))
@@ -2600,12 +2612,18 @@ mod tests {
         let receipt = directory.join("receipt.json");
         stdfs::write(&binary, "server").expect("write fixture binary");
         let metadata = binary.metadata().expect("stat fixture binary");
+        let modified_ns = metadata
+            .modified()
+            .expect("modified time")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("positive timestamp")
+            .as_nanos();
         let record = serde_json::json!({
             "schema": 1,
             "workspace": directory.canonicalize().expect("canonical workspace"),
             "binary": binary.canonicalize().expect("canonical binary"),
             "size": metadata.len(),
-            "modified_ns": metadata.modified().expect("modified time").duration_since(std::time::UNIX_EPOCH).expect("positive timestamp").as_nanos(),
+            "modified_ns": modified_ns,
             "features": ["default", "full", "ftps", "webdav", "sftp"]
         });
         stdfs::write(&receipt, serde_json::to_vec(&record).expect("serialize receipt")).expect("write receipt");
@@ -2617,9 +2635,49 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidInput
         );
+        #[cfg(windows)]
+        {
+            let mut win32 = record.clone();
+            for field in ["workspace", "binary"] {
+                let canonical = record[field].as_str().expect("UTF-8 fixture path");
+                let ordinary = if let Some(unc) = canonical.strip_prefix(r"\\?\UNC\") {
+                    format!(r"\\{unc}")
+                } else {
+                    canonical
+                        .strip_prefix(r"\\?\")
+                        .expect("extended-length fixture path")
+                        .to_owned()
+                };
+                assert_ne!(ordinary, canonical);
+                win32[field] = serde_json::json!(ordinary);
+            }
+            stdfs::write(&receipt, serde_json::to_vec(&win32).expect("serialize Win32 receipt")).expect("write Win32 receipt");
+            verify_e2e_binary_receipt(&receipt, &directory, &binary, Some("sftp"))
+                .expect("accept the Win32 spellings in a Python receipt");
+        }
         let other = directory.join("old-server");
         stdfs::write(&other, "server").expect("write alternate binary");
         assert!(verify_e2e_binary_receipt(&receipt, &directory, &other, None).is_err());
+        for (field, value) in [
+            ("schema", serde_json::json!(2)),
+            ("workspace", serde_json::json!(std::env::temp_dir())),
+            ("binary", serde_json::json!(&other)),
+            ("binary", serde_json::json!("rustfs")),
+            ("size", serde_json::json!(metadata.len() + 1)),
+            ("modified_ns", serde_json::json!(modified_ns + 1)),
+        ] {
+            let mut invalid = record.clone();
+            invalid[field] = value;
+            stdfs::write(&receipt, serde_json::to_vec(&invalid).expect("serialize invalid receipt"))
+                .expect("write invalid receipt");
+            assert_eq!(
+                verify_e2e_binary_receipt(&receipt, &directory, &binary, None)
+                    .expect_err(field)
+                    .kind(),
+                ErrorKind::InvalidData
+            );
+        }
+        stdfs::write(&receipt, serde_json::to_vec(&record).expect("serialize receipt")).expect("restore receipt");
         stdfs::write(&binary, "different server").expect("replace fixture binary");
         assert!(verify_e2e_binary_receipt(&receipt, &directory, &binary, None).is_err());
         stdfs::remove_file(&receipt).expect("remove expired receipt");

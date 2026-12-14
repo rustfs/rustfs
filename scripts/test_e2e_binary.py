@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Exercise the E2E build/run boundary without compiling RustFS."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 
 class WindowsNodeSignalTests(unittest.TestCase):
@@ -73,7 +77,7 @@ class BinaryProvenanceTests(unittest.TestCase):
         (self.root / ".agents/skills").mkdir(parents=True)
         (self.root / ".agents/skills/SKILL.md").write_text("tracked instructions\n")
         (self.root / ".claude").mkdir()
-        (self.root / ".claude/skills").symlink_to("../.agents/skills", target_is_directory=True)
+        (self.root / ".claude/skills").symlink_to(Path("../.agents/skills"), target_is_directory=True)
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         for args in (["add", "."], ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"]):
             subprocess.run(["git", "-C", str(self.root), *args], check=True)
@@ -364,6 +368,18 @@ if os.environ.get("FAKE_BUILD_MUTATE"):
         (static / "linked-assets").symlink_to(destination, target_is_directory=True)
         self.assertNotEqual(self.run_code().returncode, 0)
 
+    def test_source_inventory_compares_directory_links_using_git_paths(self):
+        identity = runpy.run_path(str(self.root / "scripts/e2e_binary.py"))["source_identity"]
+        before = identity()
+        directory = self.root / ".agents/skills"
+        (directory / "SKILL.md").write_text("changed instructions")
+        self.assertNotEqual(identity(), before)
+        (directory / ".gitignore").write_text("hidden.rs\n")
+        identity()
+        (directory / "hidden.rs").write_text("unrecorded input")
+        with self.assertRaisesRegex(ValueError, r"unrecorded input: .*hidden\.rs$"):
+            identity()
+
     def test_directory_aliases_cannot_hide_unrecorded_inputs(self):
         self.build()
         target = self.root / ".agents/skills/SKILL.md"
@@ -448,6 +464,84 @@ if os.environ.get("FAKE_BUILD_MUTATE"):
                 self.assertNotEqual(process.returncode, 0)
             self.assertFalse(receipt.exists())
             self.assertFalse(self.binary.with_name("rustfs.e2e.lock").exists())
+
+
+@unittest.skipUnless(os.name == "nt", "requires Windows Job Objects")
+class WindowsJobTests(unittest.TestCase):
+    def test_run_drains_owned_descendants_before_removing_receipt_and_lock(self):
+        import _winapi
+        import e2e_binary
+
+        synchronize = 0x00100000
+        real_command_process = e2e_binary.command_process
+        unrelated = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        self.addCleanup(unrelated.wait, timeout=10)
+        self.addCleanup(unrelated.stdin.close)
+        for error in (None, KeyboardInterrupt(), RuntimeError("fixture error")):
+            with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                binary = root / "rustfs.exe"
+                binary.touch()
+                finish = root / "finish"
+                lock = root / "rustfs.exe.e2e.lock"
+                child_code = """
+import json, os, pathlib, subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=sys.stdin)
+print(json.dumps([child.pid, os.environ["RUSTFS_E2E_BINARY_RECEIPT"]]), flush=True)
+deadline = time.monotonic() + 10
+while not pathlib.Path(sys.argv[1]).exists():
+    assert time.monotonic() < deadline, "wrapper never released the fixture"
+    time.sleep(0.01)
+"""
+                handles = []
+                receipt = None
+
+                @contextmanager
+                def observe(command, **options):
+                    nonlocal receipt
+                    with real_command_process(command, stdout=subprocess.PIPE, text=True, **options) as process:
+                        lines = process.lines()
+                        pid, filename = json.loads(next(lines))
+                        receipt = Path(filename)
+                        self.assertTrue(receipt.is_file())
+                        self.assertTrue(lock.is_file())
+                        child = _winapi.OpenProcess(synchronize, False, pid)
+                        handles.append(child)
+                        self.assertEqual(_winapi.WaitForSingleObject(child, 0), _winapi.WAIT_TIMEOUT)
+                        if error is not None:
+                            raise error
+                        finish.touch()
+                        # The grandchild inherits stdout. The wrapper must
+                        # deliver EOF without waiting for its 30-second sleep.
+                        started = time.monotonic()
+                        self.assertEqual(list(lines), [])
+                        self.assertLess(time.monotonic() - started, 10)
+                        yield process
+
+                def invoke():
+                    with e2e_binary.exclusive_binary(binary):
+                        return e2e_binary.run(binary, "debug", [], [sys.executable, "-c", child_code, str(finish)])
+
+                try:
+                    with (
+                        mock.patch.object(e2e_binary, "command_process", observe),
+                        mock.patch.object(e2e_binary, "verify", return_value={"features": []}),
+                        mock.patch.dict(os.environ, CARGO_BIN_EXE_rustfs=str(binary)),
+                    ):
+                        if error is None:
+                            self.assertEqual(invoke(), 0)
+                        else:
+                            with self.assertRaises(type(error)):
+                                invoke()
+                    self.assertIsNotNone(receipt)
+                    self.assertEqual(len(handles), 1)
+                    self.assertEqual(_winapi.WaitForSingleObject(handles[0], 0), _winapi.WAIT_OBJECT_0)
+                    self.assertFalse(receipt.exists())
+                    self.assertFalse(lock.exists())
+                    self.assertIsNone(unrelated.poll())
+                finally:
+                    for child in handles:
+                        _winapi.CloseHandle(child)
 
 
 if __name__ == "__main__":

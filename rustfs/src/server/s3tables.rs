@@ -9,6 +9,7 @@
 //! and dispatching `s3tables` `/buckets` requests while ordinary S3 requests keep the S3 stack.
 
 use super::gateway_stack::{ServerIam, attach_host_facts, live_root, service_config};
+use super::stack::DispatchFuture;
 use crate::app::RequestEnvelope;
 use crate::app::table_usecase::control_plane as tables;
 use crate::runtime_sources::ServerContextSlot;
@@ -223,40 +224,6 @@ pub(crate) fn assemble(assembly: TablesAssembly) -> Result<TablesGateway, Tables
     })
 }
 
-pin_project_lite::pin_project! {
-    #[project = TablesDispatchFutureProj]
-    pub(crate) enum TablesDispatchFuture<F, R, E> {
-        S3 {
-            #[pin]
-            future: F,
-        },
-        Ready {
-            response: Option<Result<R, E>>,
-        },
-        Tables {
-            #[pin]
-            future: std::pin::Pin<Box<dyn Future<Output = Result<R, E>> + Send>>,
-        },
-    }
-}
-
-impl<F, R, E> Future for TablesDispatchFuture<F, R, E>
-where
-    F: Future<Output = Result<R, E>>,
-{
-    type Output = Result<R, E>;
-
-    fn poll(self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
-        match self.project() {
-            TablesDispatchFutureProj::S3 { future } => future.poll(context),
-            TablesDispatchFutureProj::Ready { response } => {
-                std::task::Poll::Ready(response.take().expect("ready response polled after completion"))
-            }
-            TablesDispatchFutureProj::Tables { future } => future.poll(context),
-        }
-    }
-}
-
 /// Dispatches `s3tables`-scoped requests to [`TablesGateway`] while preserving the ordinary S3
 /// service and its readiness. Assembly failures fail closed for S3 Tables requests without
 /// preventing ordinary S3 startup.
@@ -295,7 +262,7 @@ where
 {
     type Response = http::Response<super::http::EdgeBody>;
     type Error = super::http::EdgeError;
-    type Future = TablesDispatchFuture<S::Future, Self::Response, Self::Error>;
+    type Future = DispatchFuture<S::Future, Self::Response, Self::Error>;
 
     fn poll_ready(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
         self.s3.poll_ready(context)
@@ -303,22 +270,15 @@ where
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         if !claims_tables_control_plane(&request) {
-            return TablesDispatchFuture::S3 {
-                future: self.s3.call(request),
-            };
+            return DispatchFuture::Left(self.s3.call(request));
         }
-        let tables = match &self.tables {
-            Ok(tables) => tables,
-            Err(_) => {
-                return TablesDispatchFuture::Ready {
-                    response: Some(Ok(tables_service_unavailable_response())),
-                };
-            }
+        let Some(tables) = self.tables.as_ref().ok() else {
+            return DispatchFuture::Right(Box::pin(std::future::poll_fn(|_| {
+                std::task::Poll::Ready(Ok(tables_service_unavailable_response()))
+            })));
         };
         let response = tables.clone().call(request);
-        TablesDispatchFuture::Tables {
-            future: Box::pin(async move { Ok(response.await.map(super::http::EdgeBody::new)) }),
-        }
+        DispatchFuture::Right(Box::pin(async move { Ok(response.await.map(super::http::EdgeBody::new)) }))
     }
 }
 
