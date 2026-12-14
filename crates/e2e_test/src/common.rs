@@ -628,29 +628,19 @@ pub struct RustFSTestEnvironment {
 impl RustFSTestEnvironment {
     /// Create a new test environment with unique temporary directory and port
     pub async fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let temp_dir = format!("/tmp/rustfs_e2e_test_{}", Uuid::new_v4());
-        fs::create_dir_all(&temp_dir).await?;
-        let capture_log_path = configured_capture_log_path(&temp_dir);
-
-        // Use a unique port for each test environment
         let port = Self::find_available_port().await?;
-        let address = format!("127.0.0.1:{port}");
-        let url = format!("http://{address}");
-
-        Ok(Self {
-            temp_dir,
-            address,
-            url,
-            access_key: fixture_access_key(DEFAULT_ACCESS_KEY),
-            secret_key: DEFAULT_SECRET_KEY.to_string(),
-            process: None,
-            capture_log_path,
-        })
+        Self::with_address(&format!("127.0.0.1:{port}")).await
     }
 
     /// Create a new test environment with specific address
     pub async fn with_address(address: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let temp_dir = format!("/tmp/rustfs_e2e_test_{}", Uuid::new_v4());
+        // Keep the existing fixture location. Clap splits volume arguments on
+        // spaces, and a Windows profile's TEMP directory may contain them.
+        let temp_dir = std::path::absolute("/tmp")?
+            .join(format!("rustfs_e2e_test_{}", Uuid::new_v4()))
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "test data directory must be valid UTF-8")?;
         fs::create_dir_all(&temp_dir).await?;
         let capture_log_path = configured_capture_log_path(&temp_dir);
 
@@ -670,6 +660,9 @@ impl RustFSTestEnvironment {
     /// Find an available port for the test
     pub async fn find_available_port() -> Result<u16, Box<dyn std::error::Error + Send + Sync>> {
         use std::net::TcpListener;
+        // A cluster can reserve a port before the first single-node fixture exists.
+        #[cfg(windows)]
+        fs::create_dir_all("/tmp").await?;
         let _guard = PortAllocatorGuard::acquire().await?;
         let config = test_port_allocator_config()?;
         let mut next_port = read_next_test_port(config);
@@ -2378,8 +2371,19 @@ mod tests {
         assert!(diagnostic.contains(&expected), "{diagnostic}");
     }
 
-    #[test]
-    fn capture_log_path_uses_temp_directory_basename() {
+    #[tokio::test]
+    async fn capture_log_path_uses_temp_directory_basename() {
+        let env = RustFSTestEnvironment::with_address("127.0.0.1:9000")
+            .await
+            .expect("test directory");
+        let root = Path::new(&env.temp_dir);
+        assert!(root.is_absolute() && root.is_dir());
+        assert!(root.join("kms-keys").is_absolute());
+        assert!(!env.temp_dir.contains(' '));
+        assert_eq!(std::path::absolute(TEST_PORT_COUNTER_PATH).unwrap().parent(), root.parent());
+        assert_eq!(std::path::absolute(TEST_PORT_LOCK_DIR).unwrap().parent(), root.parent());
+        let log = capture_log_path(root.parent().expect("fixture root"), &env.temp_dir).expect("fixture log");
+        assert_eq!(log.file_stem(), root.file_name());
         assert_eq!(
             capture_log_path(Path::new("/tmp/e2e-logs"), "/tmp/rustfs_e2e_test_abc"),
             Some(PathBuf::from("/tmp/e2e-logs/rustfs_e2e_test_abc.log"))
