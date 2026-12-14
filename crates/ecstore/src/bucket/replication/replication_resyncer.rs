@@ -9972,10 +9972,10 @@ mod tests {
     #[tokio::test]
     async fn replicate_object_with_outcome_maps_prepare_precondition_failed_to_superseded_and_passes_sibling_ledger_on_pending_live_replay()
      {
-        use crate::object_api::PutObjReader;
-        use crate::storage_api_contracts::list::{ListOperations, StorageListObjectVersionsInfo, StorageListObjectsV2Info};
-        use crate::storage_api_contracts::namespace::NamespaceLocking;
-        use crate::storage_api_contracts::object::{DeletedObject, ObjectIO, ObjectOperations};
+        use super::super::replication_storage_boundary::{
+            DeletedObject, FileInfo, ListOperations, ObjectIO, ObjectOperations, PutObjReader, StorageListObjectVersionsInfo,
+            StorageListObjectsV2Info, StorageNamespaceLocking as NamespaceLocking,
+        };
 
         #[derive(Debug)]
         struct ReplayTestStorage {
@@ -10029,7 +10029,7 @@ mod tests {
             type Error = Error;
             type ObjectInfo = ObjectInfo;
             type ObjectOptions = ObjectOptions;
-            type FileInfo = rustfs_filemeta::FileInfo;
+            type FileInfo = FileInfo;
             type ObjectToDelete = ObjectToDelete;
             type DeletedObject = DeletedObject;
 
