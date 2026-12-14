@@ -115,13 +115,10 @@ fn data_key_for_version(version_id: Option<Uuid>, buffer: &mut [u8; uuid::fmt::H
     }
 }
 
-#[cfg(test)]
-fn legacy_data_key_for_version(version_id: Option<Uuid>) -> Option<String> {
-    if version_id.is_none() || version_id == Some(Uuid::nil()) {
-        Some(Uuid::nil().to_string())
-    } else {
-        None
-    }
+fn legacy_data_key_for_version(version_id: Option<Uuid>) -> Option<&'static str> {
+    version_id
+        .is_none_or(|id| id.is_nil())
+        .then_some("00000000-0000-0000-0000-000000000000")
 }
 
 pub const TRANSITION_COMPLETE: &str = "complete";
@@ -333,6 +330,19 @@ pub struct FileMeta {
     pub meta_ver: u8,
 }
 
+/// A removed object can own inline bytes even when it has no data directory.
+#[derive(Clone, Copy, Debug)]
+pub struct VersionCleanup {
+    pub data_dir: Option<Uuid>,
+    version_id: Uuid,
+}
+
+impl VersionCleanup {
+    pub fn remove_inline(self, data: &mut InlineData) -> Result<bool> {
+        data.remove_pair(self.version_id, self.data_dir.unwrap_or(self.version_id), self.version_id.is_nil())
+    }
+}
+
 struct FileInfoDecodeOptions {
     read_data: bool,
     include_free_versions: bool,
@@ -381,13 +391,12 @@ impl FileMeta {
     }
 
     fn find_inline_data_slice(inline_data: &[u8], version_id: Option<Uuid>) -> Result<Option<&[u8]>> {
-        if let Some(vid) = version_id.filter(|v| !v.is_nil()) {
-            let mut buf = Uuid::encode_buffer();
-            let key = vid.hyphenated().encode_lower(&mut buf);
-            InlineData::find_slice_in_raw(inline_data, key, None)
-        } else {
-            InlineData::find_slice_in_raw(inline_data, NULL_VERSION_ID, Some("00000000-0000-0000-0000-000000000000"))
-        }
+        let mut buf = [0; uuid::fmt::Hyphenated::LENGTH];
+        InlineData::find_slice_in_raw(
+            inline_data,
+            data_key_for_version(version_id, &mut buf),
+            legacy_data_key_for_version(version_id),
+        )
     }
 
     fn find_inline_data_in_slice(inline_data: &[u8], version_id: Option<Uuid>) -> Result<Option<Vec<u8>>> {
@@ -737,9 +746,10 @@ impl FileMeta {
 
         let mut key_buffer = [0; uuid::fmt::Hyphenated::LENGTH];
         let version_key = data_key_for_version(fi.version_id, &mut key_buffer);
+        let legacy_key = legacy_data_key_for_version(fi.version_id);
         let next_data = match fi.data.as_ref() {
-            Some(data) => Some(self.data.with_replaced(version_key, data)?),
-            None => self.data.without_key(version_key)?,
+            Some(data) => Some(self.data.with_replaced(version_key, data, legacy_key)?),
+            None => self.data.without_key(version_key, legacy_key)?,
         };
 
         let version = FileMetaVersion::from(fi);
@@ -875,7 +885,7 @@ impl FileMeta {
                 .as_mut()
                 .map(|index| index.delete(&self.versions, request, has_inline_data));
             let result = match indexed {
-                Some(Ok(inline_data::IndexedDelete::Applied(dir))) => Ok(dir),
+                Some(Ok(inline_data::IndexedDelete::Applied(cleanup))) => Ok(cleanup),
                 Some(Err(error)) => Err(error),
                 _ => {
                     if let Some(index) = index.take() {
@@ -885,16 +895,25 @@ impl FileMeta {
                 }
             };
             match result {
-                Ok(data_dir) => {
-                    if let Some(dir) = data_dir {
-                        for key in [request.version_id.unwrap_or_default(), dir] {
+                Ok(cleanup) => {
+                    if let Some(VersionCleanup {
+                        data_dir,
+                        version_id: id,
+                    }) = cleanup
+                    {
+                        if id.is_nil()
+                            && let Some(key) = inline_keys.take(NULL_VERSION_ID.as_bytes())
+                        {
+                            removed_keys.insert(key);
+                        }
+                        for key in std::iter::once(id).chain(data_dir) {
                             let key_bytes = key.hyphenated().encode_lower(&mut uuid_buf).as_bytes();
-                            if inline_keys.remove(key_bytes) {
-                                removed_keys.insert(key_bytes.to_vec());
+                            if let Some(key) = inline_keys.take(key_bytes) {
+                                removed_keys.insert(key);
                             }
                         }
                     }
-                    data_dirs.push(data_dir);
+                    data_dirs.push(cleanup.and_then(|removed| removed.data_dir));
                 }
                 Err(Error::FileNotFound | Error::FileVersionNotFound) if !request.deleted => data_dirs.push(None),
                 Err(err) => {
@@ -916,10 +935,15 @@ impl FileMeta {
     // delete_version deletes version, returns data_dir
     #[tracing::instrument(level = "debug", skip(self))]
     pub fn delete_version(&mut self, fi: &FileInfo) -> Result<Option<Uuid>> {
+        Ok(self.delete_version_with_cleanup(fi)?.and_then(|removed| removed.data_dir))
+    }
+
+    /// Keep inline cleanup separate from physical directory reclamation.
+    pub fn delete_version_with_cleanup(&mut self, fi: &FileInfo) -> Result<Option<VersionCleanup>> {
         self.delete_version_inner(fi, None)
     }
 
-    fn delete_version_inner(&mut self, fi: &FileInfo, has_inline_data: Option<bool>) -> Result<Option<Uuid>> {
+    fn delete_version_inner(&mut self, fi: &FileInfo, has_inline_data: Option<bool>) -> Result<Option<VersionCleanup>> {
         fi.validate_for_delete_operation()?;
 
         let vid = Some(fi.version_id.unwrap_or(Uuid::nil()));
@@ -1121,7 +1145,10 @@ impl FileMeta {
             if self.shared_data_dir_count_with_inline_data(summary.version_id, summary.data_dir, has_inline_data, true) > 0 {
                 return Ok(None);
             }
-            return Ok(summary.data_dir);
+            return Ok(Some(VersionCleanup {
+                version_id: fi.version_id.unwrap_or_default(),
+                data_dir: summary.data_dir,
+            }));
         }
 
         let mut ver = self.get_idx(i)?;
@@ -1171,7 +1198,13 @@ impl FileMeta {
             return Ok(None);
         }
 
-        Ok(obj_data_dir)
+        if obj_data_dir.is_none() && (fi.expire_restored || fi.transition_status == TRANSITION_COMPLETE) {
+            return Ok(None);
+        }
+        Ok(Some(VersionCleanup {
+            version_id: fi.version_id.unwrap_or_default(),
+            data_dir: obj_data_dir,
+        }))
     }
 
     pub fn into_fileinfo(
@@ -3289,7 +3322,7 @@ mod test {
         let payload = fm.data.find(current_key).unwrap().unwrap();
 
         fm.data.remove_key(current_key).unwrap();
-        fm.data.replace(legacy_key.as_str(), payload.clone()).unwrap();
+        fm.data.replace(legacy_key, payload.clone()).unwrap();
 
         let restored = fm.into_fileinfo("bucket", "test", "", true, false, true).unwrap();
 
