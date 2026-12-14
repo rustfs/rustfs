@@ -3532,6 +3532,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::solver(cvc5)]
     fn verify_checked_shard_size_no_panic_and_alignment() {
         let block_size: usize = kani::any();
         let data_shards: usize = kani::any();
@@ -3539,6 +3540,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::solver(cvc5)]
     fn verify_validated_layout_shard_file_size_monotonic() {
         let data_blocks: usize = kani::any();
         let block_size: usize = kani::any();
