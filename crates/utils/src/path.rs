@@ -1875,7 +1875,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(12)]
     fn verify_unix_normalized_path_starts_with_enforces_segment_boundary() {
         let raw_base: [u8; 6] = kani::any();
         let base_len: usize = kani::any();
