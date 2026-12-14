@@ -1169,6 +1169,33 @@ fn is_compatible_data_movement_marker_presence(source: Option<bool>, target: Opt
     matches!((source, target), (Some(false), Some(_)) | (Some(true), Some(true)))
 }
 
+// A plain legacy PUT has independent size evidence in its only part. Do not
+// infer the missing marker from a transformed or multipart representation.
+fn plain_put_records_size(info: &ObjectInfo, size: i64) -> bool {
+    let [part] = info.parts.as_slice() else {
+        return false;
+    };
+    info.size == size
+        && part.actual_size == size
+        && i64::try_from(part.size) == Ok(size)
+        && part.number == 1
+        && part.checksums.as_ref().is_none_or(|checksums| checksums.is_empty())
+        && !part.encrypted_etag
+        && !info.delete_marker
+        && info.mod_time.is_some()
+        && info
+            .etag
+            .as_ref()
+            .is_some_and(|etag| etag.len() == 32 && etag.bytes().all(|b| b.is_ascii_hexdigit()))
+        && !info.is_compressed()
+        && !info.is_encrypted()
+        && info.transitioned_object.status.is_empty()
+        && !info.user_defined.keys().any(|key| {
+            is_data_movement_internal_metadata(key, SUFFIX_DATA_MOVEMENT_UPLOAD)
+                || crate::disk::multipart_source::is_publication_metadata_key(key)
+        })
+}
+
 fn is_empty_data_movement_transition_version(value: &str) -> bool {
     value.is_empty()
         || uuid::Uuid::from_slice(value.as_bytes()).is_ok_and(|version_id| version_id.is_nil())
@@ -1308,9 +1335,6 @@ pub(crate) fn is_equivalent_data_movement_metadata(
     target_actual_size: i64,
 ) -> bool {
     if !is_compatible_data_movement_marker_presence(
-        data_movement_size_marker_presence(source, SUFFIX_ACTUAL_SIZE, source_actual_size),
-        data_movement_size_marker_presence(target, SUFFIX_ACTUAL_SIZE, target_actual_size),
-    ) || !is_compatible_data_movement_marker_presence(
         data_movement_checksum_marker_presence(source),
         data_movement_checksum_marker_presence(target),
     ) {
@@ -1373,6 +1397,29 @@ pub(crate) fn is_equivalent_data_movement_metadata(
         && source.logical_body_revision() != target.logical_body_revision()
     {
         return false;
+    }
+
+    // Older plain PUTs stored the size on the part only. Rebalance adds an
+    // actual-size marker. On the return trip the original did not lose it.
+    let source_size_marker = data_movement_size_marker_presence(source, SUFFIX_ACTUAL_SIZE, source_actual_size);
+    let target_size_marker = data_movement_size_marker_presence(target, SUFFIX_ACTUAL_SIZE, target_actual_size);
+    if !is_compatible_data_movement_marker_presence(source_size_marker, target_size_marker) {
+        let returning_to_plain_origin = logical_rev_matches_preexisting_origin
+            && source_size_marker == Some(true)
+            && target_size_marker == Some(false)
+            && source.data_dir != target.data_dir
+            && source_actual_size == target_actual_size
+            && !source_layout
+            && !target_layout
+            && plain_put_records_size(source, source_actual_size)
+            && plain_put_records_size(target, target_actual_size)
+            && !target.user_defined.keys().any(|key| {
+                is_data_movement_internal_metadata(key, SUFFIX_DATA_MOVED)
+                    || is_data_movement_internal_metadata(key, SUFFIX_DATA_MOVED_TAGS)
+            });
+        if !returning_to_plain_origin {
+            return false;
+        }
     }
 
     let independent_shard_proofs = source.data_dir != target.data_dir
@@ -5750,6 +5797,82 @@ mod tests {
             .expect("non-overwrite errors should not query target equivalence");
 
         assert!(!result);
+    }
+
+    #[test]
+    fn decommission_reconciles_only_the_original_plain_copy_without_an_actual_size_marker() {
+        let etag = "0123456789abcdef0123456789abcdef";
+        let origin = ObjectInfo {
+            bucket: "source".to_owned(),
+            name: "image.jpg".to_owned(),
+            size: 64,
+            actual_size: 64,
+            etag: Some(etag.to_owned()),
+            parts: Arc::new(vec![ObjectPartInfo {
+                number: 1,
+                size: 64,
+                actual_size: 64,
+                etag: etag.to_owned(),
+                ..Default::default()
+            }]),
+            mod_time: Some(OffsetDateTime::UNIX_EPOCH),
+            data_dir: Some(Uuid::from_u128(1)),
+            ..Default::default()
+        };
+        let mut metadata = data_movement_user_defined(&origin);
+        rustfs_utils::http::insert_str(&mut metadata, SUFFIX_DATA_MOVED, "true".to_owned());
+        rustfs_utils::http::insert_str(&mut metadata, SUFFIX_DATA_MOVED_TAGS, "v1:".to_owned());
+        rustfs_utils::http::insert_str(&mut metadata, SUFFIX_ACTUAL_SIZE, "64".to_owned());
+        let moved = ObjectInfo {
+            data_dir: Some(Uuid::from_u128(2)),
+            user_defined: Arc::new(metadata),
+            ..origin.clone()
+        };
+        assert!(is_equivalent_data_movement_object(&moved, &origin));
+        let mut other = origin.clone();
+        other.data_dir = Some(Uuid::from_u128(3));
+        assert!(!is_equivalent_data_movement_object(&moved, &other));
+        for (suffix, value) in [
+            (SUFFIX_ACTUAL_SIZE, "63"),
+            (SUFFIX_DATA_MOVED, "true"),
+            (SUFFIX_DATA_MOVED_TAGS, "v1:"),
+        ] {
+            let mut damaged = origin.clone();
+            rustfs_utils::http::insert_str(Arc::make_mut(&mut damaged.user_defined), suffix, value.to_owned());
+            assert!(!is_equivalent_data_movement_object(&moved, &damaged), "invalid origin {suffix}");
+        }
+        let mut invalid = moved.clone();
+        Arc::make_mut(&mut invalid.user_defined)
+            .insert(rustfs_utils::http::internal_key_rustfs(SUFFIX_ACTUAL_SIZE), "63".to_owned());
+        assert!(!is_equivalent_data_movement_object(&invalid, &origin));
+        let mut same_copy = moved.clone();
+        same_copy.data_dir = origin.data_dir;
+        assert!(!is_equivalent_data_movement_object(&same_copy, &origin));
+        // Matching fields on both sides must not turn an MPU or missing proof into a plain PUT.
+        let reject = |mutate: fn(&mut ObjectInfo)| {
+            let (mut from, mut to) = (moved.clone(), origin.clone());
+            mutate(&mut from);
+            mutate(&mut to);
+            assert!(!is_equivalent_data_movement_object(&from, &to));
+        };
+        reject(|info| info.etag = None);
+        reject(|info| info.mod_time = None);
+        reject(|info| info.etag = Some("0123456789abcdef0123456789abcdef-1".to_owned()));
+        reject(|info| Arc::make_mut(&mut info.parts)[0].actual_size = 0);
+        reject(|info| {
+            let parts = Arc::make_mut(&mut info.parts);
+            parts.push(ObjectPartInfo {
+                number: 2,
+                ..parts[0].clone()
+            });
+        });
+        reject(|info| {
+            rustfs_utils::http::insert_str(
+                Arc::make_mut(&mut info.user_defined),
+                SUFFIX_DATA_MOVEMENT_UPLOAD,
+                "upload".to_owned(),
+            );
+        });
     }
 
     #[test]

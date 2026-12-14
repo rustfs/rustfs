@@ -31,8 +31,6 @@ use crate::admin::router::{NATIVE_ADMIN_READS, claims_native_console_route, clai
 use crate::server::is_admin_path;
 use http::uri::PathAndQuery;
 use http::{Method, Request, Uri};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use tower::Service;
@@ -240,7 +238,10 @@ where
     }
 }
 
-type Answer<R, E> = Pin<Box<dyn Future<Output = Result<http::Response<R>, E>> + Send>>;
+/// Keep the ordinary request inline. Only box the alternative handler at each layer.
+pub(super) type DispatchFuture<F, R, E> = futures::future::Either<F, futures::future::BoxFuture<'static, Result<R, E>>>;
+
+type Answer<R, E> = futures::future::BoxFuture<'static, Result<http::Response<R>, E>>;
 
 /// An answer with `status` and no body, written without any service.
 fn bare<R: Default, E>(status: http::StatusCode) -> Answer<R, E> {
@@ -311,7 +312,7 @@ impl<G, C, W> GatewayServices<G, C, W> {
         }
     }
 
-    fn call_cloned<B, R, E>(&self, req: Request<B>) -> Answer<R, E>
+    fn call_cloned<B, R, E>(&self, req: Request<B>) -> DispatchFuture<G::Future, http::Response<R>, E>
     where
         G: Service<Request<B>, Response = http::Response<R>, Error = E> + Clone,
         C: Service<Request<B>, Response = http::Response<R>, Error = E> + Clone,
@@ -325,38 +326,38 @@ impl<G, C, W> GatewayServices<G, C, W> {
             && claim(req.uri(), req.headers())
         {
             let mut website = website.clone();
-            return Box::pin(website.call(req));
+            return DispatchFuture::Right(Box::pin(website.call(req)));
         }
         let is_claimed = claims_route(req.method(), req.uri(), req.headers());
         if is_claimed && (req.headers().contains_key("x-auth-token") || req.headers().contains_key("x-storage-token")) {
-            return bare(http::StatusCode::FORBIDDEN);
+            return DispatchFuture::Right(bare(http::StatusCode::FORBIDDEN));
         }
         if claims_native_console_route(req.method(), req.uri()) {
             if let Some(console) = &self.native_console {
                 let mut console = console.clone();
-                return Box::pin(console.call(req));
+                return DispatchFuture::Right(Box::pin(console.call(req)));
             }
             if let Some(reserved_console) = &self.reserved_console {
                 let mut reserved_console = reserved_console.clone();
-                return Box::pin(reserved_console.call(req));
+                return DispatchFuture::Left(reserved_console.call(req));
             }
         }
         if let Some(admin) = &self.native_admin
             && claims_native_admin_read(req.method(), req.uri())
         {
             let mut admin = admin.clone();
-            return Box::pin(admin.call(req));
+            return DispatchFuture::Left(admin.call(req));
         }
         if !is_claimed {
             let mut s3 = self.s3.clone();
-            return Box::pin(s3.call(Self::attach_s3_request_extensions(req)));
+            return DispatchFuture::Left(s3.call(Self::attach_s3_request_extensions(req)));
         }
         match &self.control_plane {
             Some(control_plane) => {
                 let mut control_plane = control_plane.clone();
-                Box::pin(control_plane.call(req))
+                DispatchFuture::Left(control_plane.call(req))
             }
-            None => bare(http::StatusCode::NOT_IMPLEMENTED),
+            None => DispatchFuture::Right(bare(http::StatusCode::NOT_IMPLEMENTED)),
         }
     }
 }
@@ -373,7 +374,7 @@ where
 {
     type Response = http::Response<R>;
     type Error = E;
-    type Future = Answer<R, E>;
+    type Future = DispatchFuture<G::Future, http::Response<R>, E>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         if self.stateless_ready {
@@ -404,7 +405,7 @@ where
         if self.stateless_ready {
             return self.services.call_cloned(request);
         }
-        Arc::make_mut(&mut self.services).call(request)
+        DispatchFuture::Right(Arc::make_mut(&mut self.services).call(request))
     }
 }
 
