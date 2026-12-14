@@ -16,6 +16,15 @@
 pub const ENV_INTERNODE_CONNECT_TIMEOUT_SECS: &str = "RUSTFS_INTERNODE_CONNECT_TIMEOUT_SECS";
 pub const DEFAULT_INTERNODE_CONNECT_TIMEOUT_SECS: u64 = 3;
 
+/// Connect timeout, in milliseconds, for redials after an in-use internode connection ended.
+///
+/// A peer that stops closes its connections first. Redials to it started within ten seconds of
+/// that use this shorter timeout, and a redial that starts within this timeout of a failed one
+/// fails at once. A successful connection restores the normal timeout. `0` disables the shorter
+/// timeout.
+pub const ENV_INTERNODE_REDIAL_CONNECT_TIMEOUT_MS: &str = "RUSTFS_INTERNODE_REDIAL_CONNECT_TIMEOUT_MS";
+pub const DEFAULT_INTERNODE_REDIAL_CONNECT_TIMEOUT_MS: u64 = 250;
+
 /// TCP keepalive interval for internode gRPC channels.
 pub const ENV_INTERNODE_TCP_KEEPALIVE_SECS: &str = "RUSTFS_INTERNODE_TCP_KEEPALIVE_SECS";
 pub const DEFAULT_INTERNODE_TCP_KEEPALIVE_SECS: u64 = 10;

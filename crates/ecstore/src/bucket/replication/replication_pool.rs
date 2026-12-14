@@ -3153,7 +3153,7 @@ async fn handle_object_replication_disposition(
 ) {
     let journal_reason = match disposition {
         ReplicationAttemptDisposition::Retry | ReplicationAttemptDisposition::LockBusy => Some("object_source_deferred"),
-        ReplicationAttemptDisposition::PersistedTargetOffline => Some("object_target_offline"),
+        ReplicationAttemptDisposition::PersistedTargetNeedsRetry => Some("object_target_retry"),
         ReplicationAttemptDisposition::Persisted | ReplicationAttemptDisposition::Superseded => None,
     };
     if let (Some(fast_retry), Some(retry_key)) = (ctx.fast_retry, ctx.in_flight_guard.key.as_ref()) {
@@ -9147,9 +9147,9 @@ mod tests {
         let backlog = ReplicationBacklogGuard::for_object(stats.clone(), &obj);
         let in_flight_guard = ReplicationInFlightGuard::new(in_flight.clone(), &obj);
 
-        assert!(!ReplicationAttemptDisposition::PersistedTargetOffline.consumes_mrf_entry());
+        assert!(!ReplicationAttemptDisposition::PersistedTargetNeedsRetry.consumes_mrf_entry());
         handle_object_replication_disposition(
-            ReplicationAttemptDisposition::PersistedTargetOffline,
+            ReplicationAttemptDisposition::PersistedTargetNeedsRetry,
             ObjectRetryDispositionContext {
                 object: Box::new(obj.clone()),
                 stats: stats.clone(),
@@ -9164,7 +9164,7 @@ mod tests {
 
         let journaled = mrf_save_rx
             .try_recv()
-            .expect("PersistedTargetOffline must journal immediately to MRF");
+            .expect("PersistedTargetNeedsRetry must journal immediately to MRF");
         assert_eq!((journaled.bucket.as_str(), journaled.object.as_str()), ("source", "offline-key"));
         assert_eq!(journaled.version_id, Some(version_id));
         assert_eq!(journaled.target_arns, vec![arn.to_string()]);
@@ -9172,7 +9172,7 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(50), retry_rx.recv())
                 .await
                 .is_err(),
-            "PersistedTargetOffline must not hot-loop via fast_retry"
+            "PersistedTargetNeedsRetry must not hot-loop via fast_retry"
         );
 
         // Persisted and Superseded dispositions clear fast_retry without journaling.

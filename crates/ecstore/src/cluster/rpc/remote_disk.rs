@@ -8269,6 +8269,140 @@ mod tests {
         peer.stop().await;
     }
 
+    /// A remote disk whose peer served one rename, then stopped and closed its connections, and
+    /// whose address now drops new connection attempts. A stopped Docker Swarm task leaves its
+    /// virtual IP like that (rustfs#9586); Linux drops a SYN while the accept queue is full.
+    #[cfg(target_os = "linux")]
+    async fn disk_whose_peer_stopped_answering()
+    -> (RemoteDisk, String, FileInfo, (tokio::net::TcpListener, tokio::net::TcpStream)) {
+        runtime_sources::ensure_test_rpc_secret();
+        let peer = TestGrpcPeer::spawn(Bytes::new(), Bytes::new())
+            .await
+            .expect("bind rename peer");
+        peer.peer.serve_rename_data();
+        let addr = peer.addr.clone();
+        let disk = remote_disk_for_addr(&addr).await;
+        let file_info = sample_rename_data_file_info();
+        disk.rename_data_observed("tmp", "source", &file_info, "bucket", "object", RenameDataGuards::default())
+            .await
+            .result
+            .expect("a rename over the cached channel should succeed");
+        let cached = rustfs_protos::get_internode_channel_for_class(&addr, ChannelClass::Control)
+            .await
+            .expect("the rename cached its channel");
+        let transport = cached.connection_state().expect("cached channels are tracked");
+        drop(cached);
+        let socket_addr: std::net::SocketAddr = addr.trim_start_matches("http://").parse().expect("peer socket address");
+        peer.stop().await;
+        time::timeout(Duration::from_secs(5), async {
+            while !transport.transport_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the client should observe that the stopped peer closed its transport");
+
+        let socket = tokio::net::TcpSocket::new_v4().expect("unanswered socket");
+        socket.set_reuseaddr(true).expect("reuse the peer port");
+        socket.bind(socket_addr).expect("bind the peer port");
+        let unanswered = socket.listen(0).expect("listen without accepting");
+        let queued = tokio::net::TcpStream::connect(socket_addr)
+            .await
+            .expect("one connection fills the accept queue");
+        assert!(
+            time::timeout(Duration::from_millis(200), tokio::net::TcpStream::connect(socket_addr))
+                .await
+                .is_err(),
+            "a full accept queue must leave new connection attempts unanswered (net.ipv4.tcp_abort_on_overflow=0)"
+        );
+        (disk, addr, file_info, (unanswered, queued))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rename_dispatch_budget_bounds_the_redial_after_the_peer_closed_its_transport() {
+        // Without the shorter redial timeout, only the dispatch budget bounds the redial.
+        temp_env::async_with_vars([(rustfs_config::ENV_INTERNODE_REDIAL_CONNECT_TIMEOUT_MS, Some("0"))], async {
+            let (disk, _addr, file_info, _unanswered) = disk_whose_peer_stopped_answering().await;
+            let (_quorum, deadline) = tokio::sync::watch::channel(Some(time::Instant::now() + Duration::from_millis(300)));
+            let observed = time::timeout(
+                Duration::from_secs(2),
+                disk.rename_data_observed(
+                    "tmp",
+                    "source",
+                    &file_info,
+                    "bucket",
+                    "object",
+                    RenameDataGuards {
+                        dispatch_deadline: Some(deadline),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await
+            .expect("the rename waited past its dispatch deadline for a reconnect to a peer that does not answer");
+            assert!(
+                observed.rejected_before_publication(),
+                "the unresolved connection must expire before dispatch: {:?}",
+                observed.result
+            );
+        })
+        .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rename_to_a_peer_that_closed_its_connections_fails_within_the_redial_timeout() {
+        let (disk, _addr, file_info, _unanswered) = disk_whose_peer_stopped_answering().await;
+        let (_quorum, deadline) = tokio::sync::watch::channel(Some(time::Instant::now() + Duration::from_secs(2)));
+        let observed = time::timeout(
+            Duration::from_secs(1),
+            disk.rename_data_observed(
+                "tmp",
+                "source",
+                &file_info,
+                "bucket",
+                "object",
+                RenameDataGuards {
+                    dispatch_deadline: Some(deadline),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("the rename waited for its whole dispatch budget although the peer had closed its connections");
+        let error = observed.result.expect_err("a peer that drops new connections cannot rename");
+        assert!(
+            is_network_like_disk_error(&error),
+            "the failed redial must count against the drive: {error:?}"
+        );
+        assert_eq!(
+            disk.runtime_state(),
+            RuntimeDriveHealthState::Suspect,
+            "the first failed redial marks the drive suspect"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn lock_online_check_of_a_peer_that_closed_its_connections_is_bounded_by_the_redial_timeout() {
+        use rustfs_lock::LockClient;
+
+        let (_disk, addr, _file_info, _unanswered) = disk_whose_peer_stopped_answering().await;
+        let client = crate::cluster::rpc::remote_locker::RemoteClient::new(addr);
+        let started = time::Instant::now();
+        let online = client.is_online().await;
+        let elapsed = started.elapsed();
+        assert!(!online, "a peer that drops new connections is not online");
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "the canonical lock coordinator probe waited {elapsed:?} to redial a peer that closed its connections"
+        );
+    }
+
     #[tokio::test]
     async fn multipart_rename_old_peer_rejects_without_legacy_fallback() {
         runtime_sources::ensure_test_rpc_secret();

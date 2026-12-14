@@ -673,14 +673,14 @@ pub(super) fn put_file_server_epoch_accepted(query: &PutFileQuery, strict: bool)
 
 impl<S, ResBody> Service<Request<Incoming>> for InternodeRpcService<S>
 where
-    S: Service<Request<Incoming>, Response = Response<ResBody>> + Clone + Send + 'static,
+    S: Service<Request<Incoming>, Response = Response<ResBody>> + Send + 'static,
     S::Future: Send + 'static,
     S::Error: Into<BoxError> + Send + 'static,
     ResBody: From<Body> + Send + 'static,
 {
     type Response = Response<ResBody>;
     type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = futures::future::Either<S::Future, futures::future::BoxFuture<'static, Result<Self::Response, Self::Error>>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
@@ -688,14 +688,14 @@ where
 
     fn call(&mut self, req: Request<Incoming>) -> Self::Future {
         if !is_internode_rpc_path(req.uri().path()) {
-            let mut inner = self.inner.clone();
-            return Box::pin(async move { inner.call(req).await });
+            // Dispatch on the same service that returned ready.
+            return futures::future::Either::Left(self.inner.call(req));
         }
 
         let shutdown = self.shutdown.clone();
         #[cfg(feature = "internode-transport")]
         let external = self.external.clone();
-        Box::pin(async move {
+        futures::future::Either::Right(Box::pin(async move {
             Ok(handle_internode_rpc(
                 req,
                 shutdown,
@@ -704,7 +704,7 @@ where
             )
             .await
             .map(ResBody::from))
-        })
+        }))
     }
 }
 
@@ -3263,6 +3263,46 @@ mod tests {
             }),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn non_rpc_request_calls_the_service_that_reported_ready() {
+        struct Fallback(bool);
+
+        impl Clone for Fallback {
+            fn clone(&self) -> Self {
+                Self(false)
+            }
+        }
+
+        impl tower::Service<Request<hyper::body::Incoming>> for Fallback {
+            type Response = Response<super::Body>;
+            type Error = Infallible;
+            type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+            fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                self.0 = true;
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _: Request<hyper::body::Incoming>) -> Self::Future {
+                assert!(std::mem::take(&mut self.0), "fallback called without readiness");
+                std::future::ready(Ok(Response::new(super::Body::empty())))
+            }
+        }
+
+        let (mut client, socket) = io::duplex(4096);
+        client
+            .write_all(b"GET /bucket/object HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("exchange HTTP bytes");
+        server_http1::Builder::new()
+            .serve_connection(TokioIo::new(socket), TowerToHyperService::new(InternodeRpcService::new(Fallback(false))))
+            .await
+            .expect("non-RPC request");
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.expect("exchange HTTP bytes");
+        assert!(response.starts_with("HTTP/1.1 200 "));
     }
 
     #[tokio::test]
