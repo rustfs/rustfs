@@ -326,6 +326,89 @@ pub(crate) fn signal_process(pid: u32, signal: &str) -> Result<(), Box<dyn std::
     Err(format!("kill -{signal} {pid} failed: {}", String::from_utf8_lossy(&output.stderr)).into())
 }
 
+#[cfg(windows)]
+pub(crate) fn control_windows_child(child: &Child, action: &str) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
+    let python = std::env::var_os("RUSTFS_E2E_PYTHON")
+        .ok_or_else(|| io::Error::other("Windows process control requires scripts/e2e_windows_ctrl_c.py --run"))?;
+    let mut helper = Command::new(python)
+        .args(["-I", "-S", "-c", include_str!("../../../scripts/e2e_windows_child.py")])
+        .arg(child.as_raw_handle().addr().to_string())
+        .arg(child.id().to_string())
+        .arg(action)
+        .spawn()?;
+    let status = wait_for_control_helper(&mut helper, Duration::from_secs(5))?;
+    if !status.success() {
+        return Err(io::Error::other(format!("Windows child {action} failed: {status}")));
+    }
+    Ok(())
+}
+
+// Called from Drop as well as the test body. Bound both normal completion and
+// cleanup without depending on a runtime that may already be shutting down.
+#[cfg(windows)]
+fn wait_for_control_helper(helper: &mut Child, limit: Duration) -> io::Result<std::process::ExitStatus> {
+    let wait = |process: &mut Child, timeout: Duration| {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(status) = process.try_wait()? {
+                return Ok(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::new(ErrorKind::TimedOut, "Windows process control helper did not exit"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(helper, limit).map_err(|cause| {
+        let kill = helper.kill();
+        match wait(helper, WINDOWS_REAP_TIMEOUT) {
+            Ok(_) => cause,
+            Err(err) => io::Error::other(format!("{cause}; helper cleanup failed: {err} (kill: {kill:?})")),
+        }
+    })
+}
+
+/// Keep the original child borrowed through resume, including on early return.
+pub(crate) struct SuspendedPeer<'a> {
+    child: &'a Child,
+    suspended: bool,
+}
+
+impl ClusterNode {
+    pub(crate) fn suspend(&self) -> Result<SuspendedPeer<'_>, Box<dyn std::error::Error + Send + Sync>> {
+        let child = self.process.as_ref().ok_or("peer process missing")?;
+        #[cfg(not(windows))]
+        signal_process(child.id(), "STOP")?;
+        // The helper may have suspended the child before failing or timing out.
+        // Arm cleanup before starting it so errors also attempt a resume.
+        let peer = SuspendedPeer { child, suspended: true };
+        #[cfg(windows)]
+        control_windows_child(child, "suspend")?;
+        Ok(peer)
+    }
+}
+
+impl SuspendedPeer<'_> {
+    pub(crate) fn resume(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.suspended {
+            #[cfg(windows)]
+            control_windows_child(self.child, "resume")?;
+            #[cfg(not(windows))]
+            signal_process(self.child.id(), "CONT")?;
+            self.suspended = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SuspendedPeer<'_> {
+    fn drop(&mut self) {
+        let _ = self.resume();
+    }
+}
+
 pub(crate) async fn signed_s3_request(
     method: http::Method,
     url: &str,
@@ -631,6 +714,8 @@ pub struct RustFSTestEnvironment {
     /// this file instead of being inherited by the test process. Lets a test
     /// grep the child's logs (e.g. to confirm which GET reader path ran).
     pub capture_log_path: Option<String>,
+    #[cfg(windows)]
+    pub(crate) private_console: bool,
 }
 
 impl RustFSTestEnvironment {
@@ -662,6 +747,8 @@ impl RustFSTestEnvironment {
             secret_key: DEFAULT_SECRET_KEY.to_string(),
             process: None,
             capture_log_path,
+            #[cfg(windows)]
+            private_console: false,
         })
     }
 
@@ -762,6 +849,12 @@ impl RustFSTestEnvironment {
             command.env(key, value);
         }
         capture_command_logs(&mut command, self.capture_log_path.as_deref())?;
+        #[cfg(windows)]
+        if self.private_console {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x10;
+            command.creation_flags(CREATE_NEW_CONSOLE);
+        }
         let process = command.args(&args).spawn()?;
 
         self.process = Some(process);
@@ -2083,34 +2176,9 @@ impl RustFSTestClusterEnvironment {
 
         #[cfg(windows)]
         {
-            let slot = &mut self.nodes[node_idx].process;
-            let Some(process) = slot.as_mut() else {
-                return Ok(());
-            };
-            let python = std::env::var_os("RUSTFS_E2E_PYTHON").ok_or_else(|| {
-                io::Error::other("Windows graceful stop requires scripts/e2e_windows_ctrl_c.py --run before cargo nextest")
-            })?;
-            let result = tokio::time::timeout(Duration::from_secs(45), stop_windows_node(process, &python))
+            stop_windows_child(&mut self.nodes[node_idx].process, Duration::from_secs(45))
                 .await
-                .unwrap_or_else(|_| Err(io::Error::new(ErrorKind::TimedOut, "graceful stop exceeded 45 seconds")));
-            if let Err(cause) = &result {
-                // Forced termination is cleanup only. Keep the handle in the
-                // cluster until exit is confirmed, including on cancellation.
-                let kill = process.kill();
-                let deadline = std::time::Instant::now() + WINDOWS_REAP_TIMEOUT;
-                loop {
-                    match windows_node_reaped(process, deadline) {
-                        Ok(true) => break,
-                        Ok(false) => sleep(Duration::from_millis(50)).await,
-                        Err(err) => {
-                            return Err(format!("node {node_idx}: {cause}; cleanup failed: {err} (kill: {kill:?})").into());
-                        }
-                    }
-                }
-            }
-            *slot = None;
-            result?;
-            Ok(())
+                .map_err(|err| format!("node {node_idx}: {err}").into())
         }
 
         #[cfg(not(any(unix, windows)))]
@@ -2132,6 +2200,36 @@ fn windows_node_reaped(process: &mut Child, deadline: std::time::Instant) -> io:
         return Err(io::Error::new(ErrorKind::TimedOut, "cluster node is still running after forced stop"));
     }
     Ok(false)
+}
+
+#[cfg(windows)]
+pub(crate) async fn stop_windows_child(slot: &mut Option<Child>, limit: Duration) -> io::Result<()> {
+    let Some(process) = slot.as_mut() else {
+        return Ok(());
+    };
+    let python = std::env::var_os("RUSTFS_E2E_PYTHON").ok_or_else(|| {
+        io::Error::other("Windows graceful stop requires scripts/e2e_windows_ctrl_c.py --run before cargo nextest")
+    })?;
+    let result = tokio::time::timeout(limit, stop_windows_node(process, &python))
+        .await
+        .unwrap_or_else(|_| Err(io::Error::new(ErrorKind::TimedOut, format!("graceful stop exceeded {limit:?}"))));
+    if let Err(cause) = &result {
+        // Forced termination is cleanup only. Keep the handle in the
+        // fixture until exit is confirmed, including on cancellation.
+        let kill = process.kill();
+        let deadline = std::time::Instant::now() + WINDOWS_REAP_TIMEOUT;
+        loop {
+            match windows_node_reaped(process, deadline) {
+                Ok(true) => break,
+                Ok(false) => sleep(Duration::from_millis(50)).await,
+                Err(err) => {
+                    return Err(io::Error::other(format!("{cause}; cleanup failed: {err} (kill: {kill:?})")));
+                }
+            }
+        }
+    }
+    *slot = None;
+    result
 }
 
 #[cfg(windows)]

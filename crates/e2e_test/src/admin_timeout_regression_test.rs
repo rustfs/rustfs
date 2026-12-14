@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::common::{RustFSTestClusterEnvironment, init_logging, local_http_client, signal_process};
+use crate::common::{RustFSTestClusterEnvironment, init_logging, local_http_client};
 use aws_sdk_s3::primitives::ByteStream;
 use http::header::HOST;
 use reqwest::StatusCode;
@@ -118,22 +118,15 @@ async fn test_single_admin_timeout_does_not_immediately_mark_peer_offline() -> R
         "storage info should start with zero offline disks"
     );
 
-    let suspended_pid = cluster.nodes[1]
-        .process
-        .as_ref()
-        .ok_or("cluster node 1 process missing")?
-        .id();
-    signal_process(suspended_pid, "STOP")?;
-
-    let resume = tokio::spawn(async move {
-        sleep(Duration::from_secs(6)).await;
-        signal_process(suspended_pid, "CONT")
-    });
-
     let client = cluster.create_s3_client(0)?;
     let key = format!("issue-2525/{}", Uuid::new_v4().simple());
     let payload = b"admin timeout regression payload".to_vec();
 
+    let mut peer = cluster.nodes[1].suspend()?;
+    let resume = async move {
+        sleep(Duration::from_secs(6)).await;
+        peer.resume()
+    };
     let during = timeout(Duration::from_secs(20), async {
         tokio::join!(fetch_info(&cluster), fetch_storage_info(&cluster), async {
             client
@@ -145,10 +138,9 @@ async fn test_single_admin_timeout_does_not_immediately_mark_peer_offline() -> R
                 .await?;
             Ok::<(), Box<dyn Error + Send + Sync>>(())
         })
-    })
-    .await;
-
-    resume.await??;
+    });
+    let (resumed, during) = tokio::join!(resume, during);
+    resumed?;
 
     let (info_during, storage_during, put_result) =
         during.map_err(|_| "timed out while waiting for admin queries during suspended peer")?;
