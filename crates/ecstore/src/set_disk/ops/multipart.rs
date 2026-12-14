@@ -69,9 +69,10 @@ use crate::crash_inject::{self, CrashPoint};
 use crate::disk::DiskOption;
 use crate::disk::STORAGE_FORMAT_FILE;
 use crate::disk::multipart_source::{
-    SourceGeometry, bind_multipart_proof_snapshot, capture_source_condition, copy_publication_controls, is_active_source,
-    is_initial_native_source, mark_initial_native_source, multipart_metadata_discovery_quorum, multipart_metadata_read_quorum,
-    native_source_protocol, publication_identity, recognized_native_source_controls, strip_native_controls,
+    PublicationIdentity, SourceGeometry, bind_multipart_proof_snapshot, capture_source_condition, copy_publication_controls,
+    is_active_source, is_initial_native_source, mark_initial_native_source, multipart_metadata_discovery_quorum,
+    multipart_metadata_read_quorum, native_source_protocol, publication_identity, recognized_native_source_controls,
+    strip_native_controls,
 };
 #[cfg(test)]
 use crate::disk::new_disk;
@@ -4518,8 +4519,14 @@ impl SetDisks {
         Ok(None)
     }
 
-    fn validate_completed_multipart_publication(bucket: &str, object: &str, upload_id: &str, completed: &FileInfo) -> Result<()> {
-        if let Some(publication) = publication_identity(completed)?
+    fn validate_completed_multipart_publication(
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        completed: &FileInfo,
+    ) -> Result<Option<PublicationIdentity>> {
+        let identity = publication_identity(completed)?;
+        if let Some(publication) = &identity
             && (publication.lineage.bucket != bucket
                 || publication.lineage.object != object
                 || publication.lineage.path != Self::get_upload_id_dir(bucket, object, upload_id)
@@ -4529,7 +4536,7 @@ impl SetDisks {
         {
             return Err(DiskError::FileCorrupt.into());
         }
-        Ok(())
+        Ok(identity)
     }
 
     async fn acknowledge_completed_multipart(
@@ -4541,11 +4548,11 @@ impl SetDisks {
         uploaded_parts: &[CompletePart],
         opts: &ObjectOptions,
     ) -> Result<ObjectInfo> {
-        Self::validate_completed_multipart_publication(bucket, object, upload_id, &completed)?;
+        let publication = Self::validate_completed_multipart_publication(bucket, object, upload_id, &completed)?;
         if opts.restore_copyback {
             require_multipart_restore_target(opts, completed.version_id)?;
         }
-        let info = ObjectInfo::from_file_info(&completed, bucket, object, opts.versioned || opts.version_suspended);
+        let info = ObjectInfo::from_owned_file_info(completed, bucket, object, opts.versioned || opts.version_suspended);
         if let Some(expected) = opts.expected_multipart_object_size
             && info.get_actual_size()? != expected
         {
@@ -4554,7 +4561,7 @@ impl SetDisks {
         check_replayed_checksums(&info, uploaded_parts, opts)?;
         // Legacy objects predate native source capabilities. They still need
         // the same physical write-quorum proof, but have no rights to revoke.
-        if let Some(publication) = publication_identity(&completed)? {
+        if let Some(publication) = publication {
             confirm_target(disks, &publication, &self.multipart_proof_verification_context()).await?;
         }
         Ok(mark_multipart_completion_replayed(info))
@@ -6941,8 +6948,8 @@ impl SetDisks {
                             drop(upload_guard.take());
                             remove_capped_multipart_staging_semaphore(&upload_id_path);
 
-                            return Ok(ObjectInfo::from_file_info(
-                                &existing_fi,
+                            return Ok(ObjectInfo::from_owned_file_info(
+                                existing_fi,
                                 bucket,
                                 object,
                                 opts.versioned || opts.version_suspended,
@@ -7609,7 +7616,7 @@ impl SetDisks {
 
             drop(_upload_guard.take());
 
-            let mut obj_info = ObjectInfo::from_file_info(&fi, &commit_bucket, &commit_object, commit_is_versioned);
+            let mut obj_info = ObjectInfo::from_owned_file_info(fi, &commit_bucket, &commit_object, commit_is_versioned);
             obj_info.backfilled_old_current_size = old_current_size;
             obj_info.put_usage = put_usage;
             Ok(obj_info)
