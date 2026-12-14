@@ -25,8 +25,8 @@ Runtime roles:
 ## 2. Planning and first start
 
 1. Plan endpoints by node, rack, power, and network failure domain. Topology admission is not a high-availability guarantee: a single-node pool loses every shard with its host, and at startup `log_storage_pool_layout` (`rustfs/src/startup_storage.rs`) warns `host_failure_data_unavailable` for every multi-drive pool.
-2. Pick each pool's set width. Pools may differ in width, but each pool must split evenly into sets of one width from `SET_SIZES`; `RUSTFS_ERASURE_SET_DRIVE_COUNT` may pin a width that is already a symmetric divisor, nothing else.
-3. Pick STANDARD and RRS parity per §4, then validate against the narrowest pool, because an explicit parity must fit every pool.
+2. Choose one [stripe width](../architecture/erasure-coding.md) for the cluster. By default the first pool sets the width. Every pool must split into sets of that width and satisfy layout symmetry. An explicit `RUSTFS_ERASURE_SET_DRIVE_COUNT` applies to all pools.
+3. Pick STANDARD and RRS parity per §4 and validate both against the common set width.
 4. Record the full launch command, endpoint order, pool order, set width, and storage-class variables. They must be identical on every node and on every restart.
 5. Give RustFS exclusive ownership of every endpoint path. For a separate deployment, use independently mounted drives with non-overlapping storage roots and separate service endpoints. Do not point a new deployment at an existing drive root or a directory inside it: the parent deployment owns that entire tree. For example, if `/data/rustfs1` already belongs to a cluster, `/data/rustfs1/test` is not a safe drive for another cluster, even if it starts empty. To test a different topology without changing the original cluster, start it on separate drives or in an isolated lab and copy any test data through S3. Do not write `format.json` by hand to make either deployment start.
 
@@ -164,7 +164,7 @@ Data-plane checks: write one STANDARD and one RRS object; GET, HEAD, range GET, 
 
 An existing pool cannot grow in place. Add a pool:
 
-1. Plan its nodes, drives, and failure domain; each new pool needs at least two drive endpoints and its own valid set layout.
+1. Plan nodes, drives, and failure domains so the new pool uses the existing stripe width. For example, a cluster with eight drives per set can add a pool of four eight-drive sets. A four-drive set is incompatible, even with the same parity.
 2. Prepare empty, RustFS-exclusive paths on every node.
 3. Append the pool to the launch arguments on **every** node, keeping existing pools, their order, endpoints, and set width unchanged. A single-node single-drive deployment cannot expand; migrate through S3 instead.
 4. Restart per [rolling-restart.md](rolling-restart.md) and verify per §6.

@@ -16,7 +16,8 @@ For command-line / `RUSTFS_VOLUMES` expansion:
 - An initialized single-node single-drive (SNSD) deployment cannot expand in place by adding endpoints or pools. Create a new multi-drive deployment and migrate data through S3 instead. Increasing the capacity of its underlying filesystem is not a pool-topology expansion and adds no redundancy.
 - An existing multi-drive pool's drive count and set width are immutable. Preserve its original endpoints and `RUSTFS_ERASURE_SET_DRIVE_COUNT` setting, then append a new pool. Changing `/data{1...4}` to `/data{1...8}` resizes the old pool; appending `/other-data{1...4}` creates a new one.
 - Multi-drive sets contain 2 through 16 drives. A pool may contain multiple sets; 16 is not a limit on total drives in a pool. Set divisibility, automatic layout symmetry, duplicate endpoints, endpoint locality, physical-disk validation, and storage-class validation still apply.
-- An explicit storage-class parity must fit every pool's set width: `parity <= drives_per_set / 2`, with `STANDARD parity >= RRS parity`. Do not silently lower an explicit parity to admit a smaller pool.
+- All pools must use the [same stripe width](../architecture/erasure-coding.md), including on restart and expansion. A mismatch is a topology error even if the storage class fits every set.
+- Explicit parity must fit the common width (`parity <= drives_per_set / 2`). When both are non-zero, STANDARD parity must be at least RRS parity. Do not silently lower explicit parity.
 
 Topology acceptance is not a high-availability guarantee. Losing the only host of a single-node pool loses access to every shard in that pool. With a two-drive set at `EC:1`, losing one drive leaves read quorum but not write quorum. Plan failure domains and quorum separately from admission.
 
@@ -52,13 +53,13 @@ The reference is MinIO Community source at commit `7aac2a2c5b7c882e68c1ce017d825
 
 The node/drive admission rules above match this baseline. This reference does not claim complete startup or storage-class equivalence:
 
-- RustFS resolves automatic parity independently for each pool's set width. For widths `[4, 2]`, automatic STANDARD parity resolves to `[2, 1]`. MinIO uses a common parity, initially selected from the first pool when no value is configured, and rejects a later pool that cannot accommodate it. RustFS's existing automatic policy is not changed by these regression tests.
+- RustFS rejects mixed widths at startup. Storage-class unit tests use synthetic widths such as `[4, 2]` to exercise parity calculations in isolation. Those inputs do not describe a supported cluster.
 - An explicit STANDARD `EC:2` rejects a two- or three-drive set in RustFS; `EC:1` fits both. Explicit configuration is shared, not a user-configurable per-pool override.
 - RustFS also checks symmetry when `RUSTFS_ERASURE_SET_DRIVE_COUNT` is explicitly set. The MinIO baseline skips automatic symmetry selection for an explicit set width. The topology tests below do not establish equivalence for every explicit-width layout.
 
 ## Regression matrix
 
-Layout tests use symbolic endpoints and fixed set-count inputs. Startup tests use temporary local drives and the production format-loading path, comparing format bytes before and after rejection. They do not require production disks, DNS records, or a running MinIO server. Storage-class tests inject configuration directly rather than mutating the process environment.
+Layout tests use symbolic endpoints and fixed set-count inputs. Startup validation tests cover both resolved pools and volume arguments. Format tests use temporary local drives and compare format bytes before and after rejection.
 
 | Scenario | Expected result | Regression guard |
 |---|---|---|
@@ -74,10 +75,10 @@ Layout tests use symbolic endpoints and fixed set-count inputs. Startup tests us
 | Two-drive pool, explicit set width 4 | Reject and identify the requested set width | `undersized_pool_error_identifies_requested_set_size` |
 | Credentials in rejected plain or singleton pool endpoints | Errors do not echo secrets | `layout_errors_do_not_echo_url_credentials` |
 | Mixed single-node multi-drive / multi-node single-drive pools through endpoint resolution | Distributed setup, correct node count and pool/set/disk indices | `pool_expansion_resolves_single_node_multi_drive_and_multi_node_single_drive_pools` |
-| Additional set width 2 or 3, explicit STANDARD `EC:2` | Reject and identify the incompatible pool | `explicit_standard_parity_is_validated_against_every_pool` |
-| Set widths `[4, 4]` with `EC:2`, or `[4, 2/3/4]` with `EC:1` | Shared explicit parity accepted | `explicit_standard_parity_is_validated_against_every_pool` |
-| Explicit environment STANDARD `EC:2`, widths `[4, 2]` | Reject; do not clamp parity | `explicit_environment_standard_parity_is_not_clamped` |
-| Automatic parity, widths `[4, 2]` | Preserve RustFS's existing per-pool `[2, 1]` policy | `automatic_parity_is_resolved_per_pool` |
+| Automatic parity, widths `[4, 4]` or `[4, 2]` | Accept the first layout and reject the second with `erasure stripe width mismatch` | `startup_pool_defaults_enforce_uniform_stripe_width_across_pools` |
+| Explicit STANDARD `EC:2`, widths `[8, 4]` | Reject even though the parity fits both widths | `startup_pool_defaults_validate_environment_without_changing_metadata_fallback` |
+| CLI pools with different set counts at width 8, or mixed widths `[4, 2]` | Accept different set counts and reject mixed widths | `validate_startup_storage_class_for_volumes_enforces_uniform_stripe_width` |
+| Isolated storage-class calculations | Resolve automatic parity per input and reject incompatible explicit parity without clamping | `automatic_parity_is_resolved_per_pool`, `explicit_standard_parity_is_validated_against_every_pool`, `explicit_environment_standard_parity_is_not_clamped` |
 | Existing SNSD plus new drives, on first/non-first server | Reject with SNSD migration guidance; old format unchanged and new drives unformatted | `single_drive_format_rejects_in_place_expansion_without_writes` |
 | Existing four-drive pool resized to 2, 6, or 8 drives, or regrouped between one four-drive set and two two-drive sets | Reject with stored/configured geometry and append-pool guidance; no format writes | `existing_pool_rejects_drive_count_or_set_width_changes_without_writes` |
 | Existing four-drive pool with only one drive reachable | Retain quorum failure, not an expansion error | `subquorum_existing_layout_with_missing_drives_is_not_expansion` |

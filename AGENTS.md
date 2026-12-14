@@ -166,6 +166,7 @@ Run `./scripts/check_logging_guardrails.sh` for changed logging sites. For a bro
 
 ## Cross-Cutting Storage Invariants
 
+- Enforce [uniform erasure stripe width](docs/architecture/erasure-coding.md) across every set in every pool of a cluster. Reject mixed widths at startup, reload, and expansion. Never merge changes that allow mixed widths, even for backward compatibility with existing deployments.
 - Write internal object metadata under both `x-rustfs-internal-<suffix>` and `x-minio-internal-<suffix>` using `crates/utils/src/http/metadata_compat.rs` helpers.
 - Read binary UUID metadata with `.and_then(|v| Uuid::from_slice(&v).ok()).filter(|u| !u.is_nil())`; absent, empty, and nil all mean no value.
 - Remote-tier version `None` or `""` means an unversioned bucket; send no `versionId` on tier GET/DELETE.
