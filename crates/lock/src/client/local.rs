@@ -2920,7 +2920,7 @@ mod tests {
         wait_until_reaped(&client, &huge_id).await;
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn acquire_retry_preserves_total_deadline() {
         let manager = Arc::new(GlobalLockManager::new());
         let client = LocalClient::with_manager_and_reaper_interval(manager, Duration::from_secs(60));
@@ -2933,8 +2933,8 @@ mod tests {
         let response = client.acquire_lock(&second).await.unwrap();
         assert!(!response.success, "the first attempt consumed the caller's acquire budget");
         assert!(
-            started.elapsed() < Duration::from_millis(100),
-            "reclaim retry must not double the acquire budget"
+            (Duration::from_millis(60)..Duration::from_millis(100)).contains(&started.elapsed()),
+            "contention must consume the acquire budget exactly once"
         );
         let recovered = client.acquire_lock(&second).await.unwrap();
         assert!(recovered.success, "the reclaimed guard must be available to the next request");

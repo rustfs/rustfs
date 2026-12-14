@@ -24909,6 +24909,23 @@ async fn windows_and_unix_conditional_file_update_never_deletes_a_new_owner() {
 }
 
 #[cfg(unix)]
+#[test]
+fn conditional_file_comparison_requires_an_exact_match_across_chunks() {
+    let mut bytes = vec![42; 65_537];
+    let expected = bytes.clone();
+    let matches = |actual: &[u8]| control_file_matches(actual, Some(&expected)).expect("read bytes");
+    assert!(matches(&bytes));
+    assert!(!matches(&bytes[..bytes.len() - 1]));
+    bytes.push(42);
+    assert!(!matches(&bytes));
+    bytes.pop();
+    bytes[32_768] ^= 1;
+    assert!(!matches(&bytes));
+    assert!(!control_file_matches(&[][..], None).expect("empty file exists"));
+    assert!(control_file_matches(&[][..], Some(&[])).expect("empty file matches"));
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn conditional_file_update_dir_fsync_failure_restores_previous_bytes() {
     use tempfile::tempdir;
@@ -24916,7 +24933,7 @@ async fn conditional_file_update_dir_fsync_failure_restores_previous_bytes() {
     let dir = tempdir().expect("temp dir should be created");
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("temp dir should be utf8")).expect("endpoint should parse");
     let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should be created");
-    let previous = Bytes::from_static(b"previous-owner");
+    let previous = Bytes::from(vec![42; 65_537]);
     let successor = Bytes::from_static(b"successor-owner");
 
     assert_eq!(

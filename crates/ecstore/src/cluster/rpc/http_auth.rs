@@ -980,12 +980,11 @@ impl StreamAuthMacTemplate {
         Ok(header)
     }
 
-    pub fn verify_data_frame(
+    pub(crate) fn start_data_frame_mac(
         &self,
         expected_seq: u64,
         header: &[u8; STREAM_RESPONSE_DATA_HEADER_LEN],
-        payload: &[u8],
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<(usize, HmacSha256)> {
         if &header[..8] != STREAM_RESPONSE_FRAME_MAGIC || header[8] != STREAM_RESPONSE_FRAME_KIND_DATA {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1008,20 +1007,45 @@ impl StreamAuthMacTemplate {
                 .try_into()
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stream frame length"))?,
         ) as usize;
-        if declared_len == 0 || declared_len != payload.len() || declared_len > STREAM_RESPONSE_FRAME_MAX_PAYLOAD {
+        if declared_len == 0 || declared_len > STREAM_RESPONSE_FRAME_MAX_PAYLOAD {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "authenticated internode stream frame payload size is out of bounds",
+            ));
+        }
+        let mut mac = self.data_prefix.clone();
+        mac.update(&expected_seq.to_be_bytes());
+        mac.update(&header[17..21]);
+        Ok((declared_len, mac))
+    }
+
+    pub(crate) fn finish_verify_data_frame_mac(
+        mac: HmacSha256,
+        header: &[u8; STREAM_RESPONSE_DATA_HEADER_LEN],
+    ) -> std::io::Result<()> {
+        mac.verify_slice(&header[21..53]).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "invalid authenticated internode stream data frame MAC",
+            )
+        })
+    }
+
+    pub fn verify_data_frame(
+        &self,
+        expected_seq: u64,
+        header: &[u8; STREAM_RESPONSE_DATA_HEADER_LEN],
+        payload: &[u8],
+    ) -> std::io::Result<()> {
+        let (declared_len, mut mac) = self.start_data_frame_mac(expected_seq, header)?;
+        if declared_len != payload.len() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "authenticated internode stream frame length mismatch",
             ));
         }
-        self.data_frame_mac(expected_seq, payload)?
-            .verify_slice(&header[21..53])
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "invalid authenticated internode stream data frame MAC",
-                )
-            })
+        mac.update(payload);
+        Self::finish_verify_data_frame_mac(mac, header)
     }
 
     pub fn encode_eof_frame(&self, seq: u64, total_bytes: u64, running_sha256: &[u8; 32]) -> [u8; STREAM_RESPONSE_EOF_FRAME_LEN] {

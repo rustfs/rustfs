@@ -14,15 +14,15 @@
 
 #[cfg(feature = "crypto")]
 use aws_lc_rs::digest;
-#[cfg(not(feature = "crypto"))]
+#[cfg(any(not(feature = "crypto"), all(miri, not(feature = "fips"))))]
 use sha2::{Digest, Sha256};
 
 pub(super) fn hash(data: &[u8]) -> [u8; 32] {
-    #[cfg(feature = "crypto")]
+    #[cfg(all(feature = "crypto", any(not(miri), feature = "fips")))]
     {
         digest_bytes(digest::digest(&digest::SHA256, data))
     }
-    #[cfg(not(feature = "crypto"))]
+    #[cfg(any(not(feature = "crypto"), all(miri, not(feature = "fips"))))]
     {
         Sha256::digest(data).into()
     }
