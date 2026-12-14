@@ -4,6 +4,7 @@
 //! Independent S3 Vectors Gateway assembly and live application readiness.
 
 use super::gateway_stack::{ServerIam, attach_host_facts, live_root, service_config};
+use super::stack::DispatchFuture;
 use crate::app::vector_usecase::{AuthorizedVectorRequest, DefaultVectorUsecase, s3vectors_enabled_from_env};
 use crate::runtime_sources::ServerContextSlot;
 use crate::vector::{
@@ -173,40 +174,6 @@ impl VectorGatewayService for LiveVectorUsecase {
     }
 }
 
-pin_project_lite::pin_project! {
-    #[project = VectorDispatchFutureProj]
-    pub(crate) enum VectorDispatchFuture<F, R, E> {
-        S3 {
-            #[pin]
-            future: F,
-        },
-        Ready {
-            response: Option<Result<R, E>>,
-        },
-        Vector {
-            #[pin]
-            future: std::pin::Pin<Box<dyn Future<Output = Result<R, E>> + Send>>,
-        },
-    }
-}
-
-impl<F, R, E> Future for VectorDispatchFuture<F, R, E>
-where
-    F: Future<Output = Result<R, E>>,
-{
-    type Output = Result<R, E>;
-
-    fn poll(self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
-        match self.project() {
-            VectorDispatchFutureProj::S3 { future } => future.poll(context),
-            VectorDispatchFutureProj::Ready { response } => {
-                std::task::Poll::Ready(response.take().expect("ready response polled after completion"))
-            }
-            VectorDispatchFutureProj::Vector { future } => future.poll(context),
-        }
-    }
-}
-
 /// Dispatches `s3vectors`-scoped requests to [`VectorGateway`] while preserving the
 /// ordinary S3 service and its readiness/backpressure behavior. Assembly failures fail
 /// closed for Vector requests without preventing ordinary S3 startup.
@@ -248,7 +215,7 @@ where
 {
     type Response = http::Response<super::http::EdgeBody>;
     type Error = super::http::EdgeError;
-    type Future = VectorDispatchFuture<S::Future, Self::Response, Self::Error>;
+    type Future = DispatchFuture<S::Future, Self::Response, Self::Error>;
 
     fn poll_ready(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
         self.s3.poll_ready(context)
@@ -256,27 +223,15 @@ where
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         if !claims_vector_service(&request) {
-            return VectorDispatchFuture::S3 {
-                future: self.s3.call(request),
-            };
+            return DispatchFuture::Left(self.s3.call(request));
         }
-        if !self.enabled {
-            return VectorDispatchFuture::Ready {
-                response: Some(Ok(vector_service_unavailable_response())),
-            };
-        }
-        let vector = match &self.vector {
-            Ok(vector) => vector,
-            Err(_) => {
-                return VectorDispatchFuture::Ready {
-                    response: Some(Ok(vector_service_unavailable_response())),
-                };
-            }
+        let Some(vector) = self.vector.as_ref().ok().filter(|_| self.enabled) else {
+            return DispatchFuture::Right(Box::pin(std::future::poll_fn(|_| {
+                std::task::Poll::Ready(Ok(vector_service_unavailable_response()))
+            })));
         };
         let response = vector.clone().call(request);
-        VectorDispatchFuture::Vector {
-            future: Box::pin(async move { Ok(response.await.map(super::http::EdgeBody::new)) }),
-        }
+        DispatchFuture::Right(Box::pin(async move { Ok(response.await.map(super::http::EdgeBody::new)) }))
     }
 }
 
