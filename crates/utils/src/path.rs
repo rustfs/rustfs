@@ -1737,7 +1737,7 @@ mod tests {
         ];
         for base in bases {
             for path in paths {
-                super::path_verification::assert_normalized_path_starts_with_containment(path, base);
+                super::path_verification::assert_normalized_path_starts_with_containment(Path::new(path), Path::new(base));
             }
         }
     }
@@ -1766,42 +1766,59 @@ mod tests {
 mod path_verification {
     use super::*;
 
+    // Keep the reference scan linear so the verifier never unrolls nested iterator loops.
+    fn has_component(path: &[u8], backslash_is_separator: bool, matches: impl Fn(&[u8]) -> bool) -> bool {
+        let mut start = 0;
+        for i in 0..=path.len() {
+            if i == path.len() || path[i] == b'/' || (backslash_is_separator && path[i] == b'\\') {
+                if matches(&path[start..i]) {
+                    return true;
+                }
+                start = i + 1;
+            }
+        }
+        false
+    }
+
     pub(super) fn assert_unix_dotdot_matches_reference(path: &[u8]) {
         let swar = unix_path_has_dotdot_segment(path);
-        let reference = path.split(|&b| b == b'/').any(|segment| segment == b"..");
+        let reference = has_component(path, false, |segment| segment == b"..");
         assert_eq!(swar, reference);
     }
 
+    fn canonical_reference(path: &[u8]) -> bool {
+        !path.is_empty()
+            && (path.len() == 1 || !path.ends_with(b"/"))
+            && !has_component(path, false, |segment| segment == b"." || segment == b"..")
+            && !path.windows(2).any(|window| window == b"//")
+    }
+
     pub(super) fn assert_canonical_ascii_path_invariants(path: &[u8]) {
-        if unix_is_canonical_ascii_path(path) {
-            assert!(!path.is_empty());
+        let canonical = unix_is_canonical_ascii_path(path);
+        assert_eq!(canonical, canonical_reference(path));
+        if canonical {
             assert!(!unix_path_has_dotdot_segment(path));
-            assert!(!path.split(|&b| b == b'/').any(|segment| segment == b"." || segment == b".."));
-            assert!(!path.windows(2).any(|window| window == b"//"));
-            if path.len() > 1 {
-                assert_ne!(path[path.len() - 1], b'/');
-            }
         }
     }
 
     pub(super) fn assert_validate_extract_relative_path_safety(path: &str) {
         if validate_extract_relative_path(path).is_ok() {
             assert!(!path.starts_with('/'));
-            assert!(!path.split(['/', '\\']).any(|segment| segment == ".."));
+            assert!(!has_component(path.as_bytes(), true, |segment| segment == b".."));
             assert!(!unix_path_has_dotdot_segment(path.as_bytes()));
         }
     }
 
-    pub(super) fn assert_normalized_path_starts_with_containment(path: &str, base: &str) {
-        let p = path.as_bytes();
-        let b = base.as_bytes();
+    pub(super) fn assert_normalized_path_starts_with_containment(path: &Path, base: &Path) {
+        let p = path.as_os_str().as_encoded_bytes();
+        let b = base.as_os_str().as_encoded_bytes();
         if !p.starts_with(b"/") || !b.starts_with(b"/") {
             return;
         }
-        if !unix_is_canonical_ascii_path(p) || !unix_is_canonical_ascii_path(b) {
+        if !canonical_reference(p) || !canonical_reference(b) {
             return;
         }
-        if unix_normalized_path_starts_with(Path::new(path), Path::new(base)) {
+        if unix_normalized_path_starts_with(path, base) {
             assert!(b == b"/" || p == b || (p.len() > b.len() && &p[..b.len()] == b && p[b.len()] == b'/'));
         }
     }
@@ -1815,18 +1832,22 @@ mod kani_proofs {
     #[kani::unwind(18)]
     fn verify_unix_path_has_dotdot_segment_matches_reference() {
         let buf: [u8; 10] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= buf.len());
-        path_verification::assert_unix_dotdot_matches_reference(&buf[..len]);
+        let mut len = 0;
+        while len <= buf.len() {
+            path_verification::assert_unix_dotdot_matches_reference(&buf[..len]);
+            len += 1;
+        }
     }
 
     #[kani::proof]
     #[kani::unwind(18)]
     fn verify_unix_is_canonical_ascii_path_forbids_traversal_and_empty_segments() {
         let buf: [u8; 10] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= buf.len());
-        path_verification::assert_canonical_ascii_path_invariants(&buf[..len]);
+        let mut len = 0;
+        while len <= buf.len() {
+            path_verification::assert_canonical_ascii_path_invariants(&buf[..len]);
+            len += 1;
+        }
     }
 
     #[kani::proof]
@@ -1854,7 +1875,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(14)]
+    #[kani::unwind(10)]
     fn verify_unix_normalized_path_starts_with_enforces_segment_boundary() {
         let raw_base: [u8; 6] = kani::any();
         let base_len: usize = kani::any();
@@ -1887,12 +1908,8 @@ mod kani_proofs {
             j += 1;
         }
 
-        let Ok(path_str) = std::str::from_utf8(&path[..path_len]) else {
-            panic!("ASCII path must be valid UTF-8");
-        };
-        let Ok(base_str) = std::str::from_utf8(&base[..base_len]) else {
-            panic!("ASCII base must be valid UTF-8");
-        };
-        path_verification::assert_normalized_path_starts_with_containment(path_str, base_str);
+        let path = super::unix_bytes_to_path(&path[..path_len]).expect("valid ASCII");
+        let base = super::unix_bytes_to_path(&base[..base_len]).expect("valid ASCII");
+        path_verification::assert_normalized_path_starts_with_containment(path, base);
     }
 }

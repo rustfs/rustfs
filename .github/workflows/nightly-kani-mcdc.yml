@@ -56,6 +56,8 @@ jobs:
     if: inputs.jobs != 'mcdc'
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      KANI_VERSION: "0.68.0"
     steps:
       - name: Reclaim hosted runner disk space
         run: |
@@ -79,9 +81,25 @@ jobs:
       - name: Install pinned Kani verifier
         run: |
           set -euo pipefail
-          cargo install --locked kani-verifier --version 0.68.0
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
           cargo kani setup
           cargo kani --version
+
+      - name: Install the pinned solver for shard arithmetic
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o cvc5.zip https://github.com/cvc5/cvc5/releases/download/cvc5-1.5.0/cvc5-Linux-x86_64-static.zip
+          echo '1627d6a1debbb64d1f7ae3659233d8e14e1ac53db22c1f4e5663da8972ddd6a6  cvc5.zip' | sha256sum -c -
+          mkdir -p kani-solver
+          unzip -p cvc5.zip cvc5-Linux-x86_64-static/bin/cvc5 > kani-solver/cvc5-bin
+          # Use integer arithmetic for symbolic division without changing bit-vector semantics.
+          cat > kani-solver/cvc5 <<'EOF'
+          #!/bin/bash
+          exec "${0%/*}/cvc5-bin" --solve-bv-as-int=sum "$@"
+          EOF
+          chmod +x kani-solver/cvc5{,-bin}
+          echo "$RUNNER_TEMP/kani-solver" >> "$GITHUB_PATH"
 
       - name: Run Kani proof harnesses
         run: |
@@ -93,10 +111,31 @@ jobs:
             shift
             local log="artifacts/kani/${pkg}.log"
             echo "=== Kani verification: ${pkg} ==="
-            cargo kani -p "${pkg}" "$@" --lib 2>&1 | tee "${log}"
+            cargo kani -p "${pkg}" --lib "$@" 2>&1 | tee "${log}"
           }
 
-          run_kani_pkg rustfs-utils --no-default-features --features path
+          # A single bound on nested std::path loops makes even an eight-byte path
+          # exceed the job timeout. Resolve the loop IDs from this build and keep
+          # unwinding assertions enabled so an insufficient bound fails verification.
+          (
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/kani-path"
+            path_args=(--no-default-features --features path -Z unstable-options)
+            cargo kani -p rustfs-utils --lib "${path_args[@]}" --only-codegen
+            model=("$CARGO_TARGET_DIR"/kani/*/debug/build/rustfs-utils/*/out/*_segment_boundary.out)
+            [[ ${#model[@]} == 1 && -s "${model[0]}" ]]
+            cbmc="$HOME/.kani/kani-$KANI_VERSION/bin/cbmc"
+            limits=$("$cbmc" --show-loops "${model[0]}" | awk '
+              /^Loop / { id = $2; sub(/:$/, "", id) }
+              /function <std::path::Components.* as std::iter::Iterator>::next$/ { step = id; steps++ }
+              /function std::path::iter_after::.*Components/ { after = id; iters++ }
+              /function .*position::.*Components.*::parse_next_component/ { parse = id; parts++ }
+              END {
+                if (steps != 1 || iters != 1 || parts != 1 || !step || !after || !parse) exit 1
+                printf "%s:3,%s:6,%s:8", step, after, parse
+              }')
+            run_kani_pkg rustfs-utils "${path_args[@]}" --cbmc-args \
+              --symex-cache-dereferences --reachability-slice-fb --unwindset "$limits"
+          )
           run_kani_pkg rustfs-filemeta
           run_kani_pkg rustfs-ecstore
 
