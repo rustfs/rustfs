@@ -296,12 +296,43 @@ switch ($env:RUSTFS_E2E_VHD_OP) {
         $attached = Get-FixtureImage
         if (!$attached.Attached) { throw 'Private image was not attached' }
         $part = Wait-FixtureDataPartition $attached
+        if (!(Test-MountPathAttached $part) -and [IO.Directory]::Exists($mount)) {
+            $mountInfo = [IO.DirectoryInfo]::new($mount)
+            if (($mountInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                # Give MountMgr a brief window to finish populating AccessPaths
+                # before replacing the stale mount-point reparse point.
+                for ($poll = 0; $poll -lt 5; $poll++) {
+                    Start-Sleep -Milliseconds 100
+                    $part = Wait-FixtureDataPartition (Get-FixtureImage)
+                    if (Test-MountPathAttached $part) {
+                        break
+                    }
+                }
+            }
+        }
         if (!(Test-MountPathAttached $part)) {
             # While detached, degraded writes against the server's pinned mount path
             # can recreate host-side skeleton trees under $mount; clear them once we
-            # have verified $mount is an unattached ordinary directory.
+            # have verified $mount is an unattached ordinary directory. If an
+            # unattached mount-point reparse point remains from detach, remove only
+            # the reparse point entry itself so Add-PartitionAccessPath can rebind.
             for ($attempt = 0; $attempt -lt 3; $attempt++) {
-                Clear-DetachedMountDir
+                if ($attempt -gt 0) {
+                    $part = Wait-FixtureDataPartition (Get-FixtureImage)
+                    if (Test-MountPathAttached $part) {
+                        break
+                    }
+                }
+                if ([IO.Directory]::Exists($mount) -and
+                    (([IO.DirectoryInfo]::new($mount).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                    if (Test-MountPathAttached $part) {
+                        break
+                    }
+                    [IO.Directory]::Delete($mount, $false)
+                    [IO.Directory]::CreateDirectory($mount) | Out-Null
+                } else {
+                    Clear-DetachedMountDir
+                }
                 try {
                     Add-PartitionAccessPath -InputObject $part -AccessPath $mount -ErrorAction Stop
                     break
@@ -318,7 +349,15 @@ switch ($env:RUSTFS_E2E_VHD_OP) {
         }
         if (![IO.Directory]::Exists($physical)) { throw 'Private image data directory missing after attach' }
         if ([IO.Directory]::Exists($saved)) {
-            Switch-Route $saved (Join-Path $dir 'used-spare-route')
+            $usedSpare = Join-Path $dir 'used-spare-route'
+            if ([IO.Directory]::Exists($usedSpare)) {
+                $usedSpareInfo = [IO.DirectoryInfo]::new($usedSpare)
+                if (($usedSpareInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                    throw 'Unexpected non-reparse directory at used-spare-route'
+                }
+                [IO.Directory]::Delete($usedSpare, $false)
+            }
+            Switch-Route $saved $usedSpare
         }
     }
     'cleanup' {
