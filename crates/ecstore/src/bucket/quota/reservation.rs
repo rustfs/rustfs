@@ -3670,6 +3670,10 @@ mod tests {
     }
 
     async fn reconciliation_fixture(limit: u64) -> (Vec<tempfile::TempDir>, ReconcileJob) {
+        reconciliation_fixture_with_fillers(limit, 0).await
+    }
+
+    async fn reconciliation_fixture_with_fillers(limit: u64, fillers: usize) -> (Vec<tempfile::TempDir>, ReconcileJob) {
         use crate::object_api::PutObjReader;
         use crate::storage_api_contracts::object::ObjectIO;
         let (directories, store) = metadata_sys::test_support::isolated_store_over_temp_disks().await;
@@ -3685,6 +3689,16 @@ mod tests {
             .put_object(&bucket, "seed", &mut seed, &ObjectOptions::default())
             .await
             .expect("existing usage");
+        // Let the initial recount charge the page fillers in one pass.
+        stream::iter(0..fillers)
+            .for_each_concurrent(4, async |index| {
+                let mut data = PutObjReader::from_vec(vec![1]);
+                store
+                    .put_object(&bucket, &format!("a{index:03}"), &mut data, &ObjectOptions::default())
+                    .await
+                    .expect("filler");
+            })
+            .await;
         store
             .update_bucket_metadata_config(
                 &bucket,
@@ -4447,16 +4461,11 @@ mod tests {
             format!("<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>{status}</Status></VersioningConfiguration>")
                 .into_bytes()
         };
-        let (_directories, job) = reconciliation_fixture(1_000_000).await;
-        job.run().await.expect("bootstrap");
-        let plain = ObjectOptions::default();
         // 999 keys list before "k", so a 1,000-entry version page ends after the
         // newest version of "k" and before its null version.
-        for index in 0..999 {
-            put_test_object(&job, &format!("a{index:03}"), 1, &plain)
-                .await
-                .expect("filler");
-        }
+        let (_directories, job) = reconciliation_fixture_with_fillers(1_000_000, 999).await;
+        job.run().await.expect("bootstrap");
+        let plain = ObjectOptions::default();
         put_test_object(&job, "k", 20, &plain).await.expect("null version");
         // Deleted bytes stay charged, so only a published recount drops these 7.
         put_test_object(&job, "z", 7, &plain).await.expect("stale");
