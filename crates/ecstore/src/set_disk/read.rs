@@ -73,9 +73,18 @@ fn parse_plain_md5_hex(etag: &str) -> Option<[u8; 16]> {
 // Keep the same per-part ceiling as the exact-quorum staging path.
 const MAX_STAGED_MD5_BYTES: usize = 8 * 1024 * 1024;
 
+// At most 8 KiB of Bytes handles on a 64-bit host, even for a one-byte sink.
+const MAX_PREFIX_VIEWS: usize = 256;
+
 enum PartMd5Mode {
     Eager,
     SingleStripe,
+    Shared {
+        sources: Vec<Bytes>,
+        views: Vec<Bytes>,
+        remaining: usize,
+        _permit: super::read_budget::ReadMemoryPermit,
+    },
     Deferred {
         prefix: Vec<u8>,
         prefix_len: usize,
@@ -84,7 +93,12 @@ enum PartMd5Mode {
 }
 
 impl PartMd5Mode {
-    fn for_part(part_length: usize, block_size: usize, budget: &Arc<super::read_budget::InFlightReadBudget>) -> Self {
+    fn for_readers(
+        part_length: usize,
+        block_size: usize,
+        budget: &Arc<super::read_budget::InFlightReadBudget>,
+        readers: &[Option<ObjectBitrotReader>],
+    ) -> Self {
         if block_size == 0 {
             return Self::Eager;
         }
@@ -101,6 +115,22 @@ impl PartMd5Mode {
         let Some(permit) = budget.try_reserve(prefix_len) else {
             return Self::Eager;
         };
+        if !readers.is_empty()
+            && let Some(sources) = readers
+                .iter()
+                .map(|reader| match reader.as_ref()?.shareable_source()? {
+                    crate::io_support::bitrot::ShardReader::InMemory(cursor) => Some(cursor.get_ref().clone()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+        {
+            return Self::Shared {
+                sources,
+                views: Vec::new(),
+                remaining: prefix_len,
+                _permit: permit,
+            };
+        }
         let mut prefix = Vec::new();
         if prefix.try_reserve_exact(prefix_len).is_err() {
             return Self::Eager;
@@ -110,6 +140,11 @@ impl PartMd5Mode {
             prefix_len,
             _permit: permit,
         }
+    }
+
+    #[cfg(test)]
+    fn for_part(part_length: usize, block_size: usize, budget: &Arc<super::read_budget::InFlightReadBudget>) -> Self {
+        Self::for_readers(part_length, block_size, budget, &[])
     }
 }
 
@@ -133,15 +168,49 @@ impl<'a, W> DegradedPartMd5Writer<'a, W> {
     #[inline]
     fn accepted(&mut self, bytes: &[u8]) {
         if !matches!(self.mode, PartMd5Mode::Eager) {
-            if !self.exact_quorum.load(Ordering::Relaxed) {
-                if let PartMd5Mode::Deferred { prefix, prefix_len, .. } = &mut self.mode {
-                    let keep = bytes.len().min(*prefix_len - prefix.len());
-                    prefix.extend_from_slice(&bytes[..keep]);
+            let exact = self.exact_quorum.load(Ordering::Relaxed);
+            match &mut self.mode {
+                PartMd5Mode::Deferred { prefix, prefix_len, .. } => {
+                    if !exact {
+                        let keep = bytes.len().min(*prefix_len - prefix.len());
+                        prefix.extend_from_slice(&bytes[..keep]);
+                        return;
+                    }
+                    self.hasher.update(prefix);
                 }
-                return;
-            }
-            if let PartMd5Mode::Deferred { prefix, .. } = &self.mode {
-                self.hasher.update(prefix);
+                PartMd5Mode::Shared {
+                    sources,
+                    views,
+                    remaining,
+                    ..
+                } => {
+                    if !exact {
+                        let keep = bytes.len().min(*remaining);
+                        if keep == 0 {
+                            return;
+                        }
+                        // Only retain bytes the writer accepted from a verified frame.
+                        // A reconstruction or many short writes can break that shape.
+                        // Bound the list even if the downstream takes one byte at a time.
+                        let piece = &bytes[..keep];
+                        let range = piece.as_ptr_range();
+                        if views.len() < MAX_PREFIX_VIEWS
+                            && let Some(source) = sources.iter().find(|src| {
+                                let owner = src.as_ptr_range();
+                                owner.start <= range.start && range.end <= owner.end
+                            })
+                        {
+                            views.push(source.slice_ref(piece));
+                            *remaining -= keep;
+                            return;
+                        }
+                    }
+                    for view in views {
+                        self.hasher.update(view);
+                    }
+                }
+                PartMd5Mode::SingleStripe if !exact => return,
+                _ => {}
             }
             self.mode = PartMd5Mode::Eager;
         }
@@ -2873,8 +2942,12 @@ impl SetDisks {
                 }
                 outcome
             } else if let Some(expected_digest) = expected_part_md5 {
-                let mode =
-                    PartMd5Mode::for_part(part_length, erasure.block_size, super::read_budget::global_in_flight_read_budget());
+                let mode = PartMd5Mode::for_readers(
+                    part_length,
+                    erasure.block_size,
+                    super::read_budget::global_in_flight_read_budget(),
+                    readers.get(..erasure.data_shards).unwrap_or_default(),
+                );
                 let exact_quorum_signal = AtomicBool::new(false);
                 let mut hashing_writer = DegradedPartMd5Writer::new(&mut *writer, &exact_quorum_signal, mode);
                 let mut outcome = erasure
@@ -12611,6 +12684,126 @@ mod tests {
         assert_eq!(writer.finish_digest(), None);
         assert_eq!(out, b"abcdefghi");
         assert_eq!(budget.in_flight_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn degraded_part_md5_writer_keeps_accepted_frame_views_until_late_loss() {
+        use crate::io_support::bitrot::ShardReader;
+        let src = Bytes::from(Vec::from(*b"xxabcdxxefghxxi"));
+        let reader = ObjectBitrotReader::new(
+            ShardReader::InMemory(std::io::Cursor::new(src.clone())),
+            4,
+            rustfs_utils::HashAlgorithm::HighwayHash256S,
+            false,
+        );
+        let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(8);
+        let mode = PartMd5Mode::for_readers(9, 4, &budget, &[Some(reader)]);
+        let exact = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let mut writer = DegradedPartMd5Writer::new(&mut out, &exact, mode);
+        writer.write_all(&src[2..4]).await.expect("first half");
+        writer.write_all(&src[4..6]).await.expect("second half");
+        writer.write_all(&src[8..12]).await.expect("second stripe");
+        assert!(!src.is_unique(), "the prefix copied an owned frame");
+        assert_eq!(budget.in_flight_bytes(), 8);
+        assert_eq!(writer.hasher.finalize_bytes(), rustfs_utils::hash::FastMd5::digest(&[]));
+        exact.store(true, Ordering::Relaxed);
+        writer.write_all(b"i").await.expect("last stripe");
+        assert!(src.is_unique());
+        assert_eq!(budget.in_flight_bytes(), 0);
+        assert_eq!(writer.finish_digest(), Some(rustfs_utils::hash::FastMd5::digest(b"abcdefghi")));
+        assert_eq!(out, b"abcdefghi");
+    }
+
+    #[tokio::test]
+    async fn degraded_part_md5_writer_replays_verified_views_in_decode_order() {
+        use crate::io_support::bitrot::ShardReader;
+        let erasure = coding::Erasure::new(2, 2, 64);
+        let input: Vec<_> = (0..184u8).collect();
+        let mut encoded = vec![Vec::new(); 4];
+        for (stripe, block) in input.chunks(erasure.block_size).enumerate() {
+            for (index, data) in erasure.encode_data(block).expect("encode stripe").into_iter().enumerate() {
+                if stripe == 2 && index >= 2 {
+                    continue;
+                }
+                let mut writer = coding::BitrotWriter::new(
+                    std::io::Cursor::new(Vec::<u8>::new()),
+                    erasure.shard_size(),
+                    HashAlgorithm::HighwayHash256S,
+                );
+                writer.write(&data).await.expect("write frame");
+                encoded[index].extend(writer.into_inner().into_inner());
+            }
+        }
+        let readers = encoded
+            .into_iter()
+            .map(|bytes| {
+                Some(ObjectBitrotReader::new(
+                    ShardReader::InMemory(std::io::Cursor::new(Bytes::from(bytes))),
+                    erasure.shard_size(),
+                    HashAlgorithm::HighwayHash256S,
+                    false,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(128);
+        let mode = PartMd5Mode::for_readers(input.len(), erasure.block_size, &budget, &readers[..2]);
+        assert!(matches!(mode, PartMd5Mode::Shared { .. }));
+        let exact = AtomicBool::new(false);
+        let mut output = Vec::new();
+        let mut writer = DegradedPartMd5Writer::new(&mut output, &exact, mode);
+        let outcome = erasure
+            .decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal(
+                &mut writer,
+                readers,
+                0,
+                input.len(),
+                input.len(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                &exact,
+            )
+            .await;
+        assert!(outcome.error.is_none());
+        assert!(outcome.exact_quorum);
+        assert_eq!(writer.finish_digest(), Some(rustfs_utils::hash::FastMd5::digest(&input)));
+        assert_eq!(output, input);
+        assert_eq!(budget.in_flight_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn degraded_part_md5_writer_bounds_views_and_falls_back_on_reconstruction() {
+        use crate::io_support::bitrot::ShardReader;
+        let block = MAX_PREFIX_VIEWS + 1;
+        let src = Bytes::from(vec![0x6a; block]);
+        for split in [true, false] {
+            let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(block);
+            let reader = ObjectBitrotReader::new(
+                ShardReader::InMemory(std::io::Cursor::new(src.clone())),
+                block,
+                HashAlgorithm::HighwayHash256S,
+                false,
+            );
+            let mode = PartMd5Mode::for_readers(block + 1, block, &budget, &[Some(reader)]);
+            let exact = AtomicBool::new(false);
+            let mut out = Vec::new();
+            let mut writer = DegradedPartMd5Writer::new(&mut out, &exact, mode);
+            if split {
+                for i in 0..block {
+                    writer.write_all(&src[i..i + 1]).await.expect("short write");
+                }
+            } else {
+                writer.write_all(&src[..1]).await.expect("verified byte");
+                writer.write_all(&vec![0xab; block - 1]).await.expect("reconstructed bytes");
+            }
+            assert!(matches!(writer.mode, PartMd5Mode::Eager));
+            assert!(src.is_unique());
+            assert_eq!(budget.in_flight_bytes(), 0);
+            exact.store(true, Ordering::Relaxed);
+            writer.write_all(b"x").await.expect("final byte");
+            assert_eq!(writer.finish_digest(), Some(rustfs_utils::hash::FastMd5::digest(&out)));
+        }
     }
 
     #[tokio::test]
