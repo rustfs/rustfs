@@ -72,6 +72,9 @@ fn parse_plain_md5_hex(etag: &str) -> Option<[u8; 16]> {
 
 // Keep the same per-part ceiling as the exact-quorum staging path.
 const MAX_STAGED_MD5_BYTES: usize = 8 * 1024 * 1024;
+// Larger parts may defer only by retaining already verified slices. They
+// still reserve the whole prefix against the same in-flight read budget.
+const MAX_SHARED_MD5_BYTES: usize = 16 * 1024 * 1024;
 
 // At most 8 KiB of Bytes handles on a 64-bit host, even for a one-byte sink.
 const MAX_PREFIX_VIEWS: usize = 256;
@@ -105,7 +108,7 @@ impl PartMd5Mode {
         if part_length <= block_size {
             return Self::SingleStripe;
         }
-        if part_length > MAX_STAGED_MD5_BYTES {
+        if part_length > MAX_SHARED_MD5_BYTES {
             return Self::Eager;
         }
         // The decoder sets a sticky exact-quorum signal before emitting a stripe. Only
@@ -130,6 +133,9 @@ impl PartMd5Mode {
                 remaining: prefix_len,
                 _permit: permit,
             };
+        }
+        if part_length > MAX_STAGED_MD5_BYTES {
+            return Self::Eager;
         }
         let mut prefix = Vec::new();
         if prefix.try_reserve_exact(prefix_len).is_err() {
@@ -2942,12 +2948,16 @@ impl SetDisks {
                 }
                 outcome
             } else if let Some(expected_digest) = expected_part_md5 {
-                let mode = PartMd5Mode::for_readers(
-                    part_length,
-                    erasure.block_size,
-                    super::read_budget::global_in_flight_read_budget(),
-                    readers.get(..erasure.data_shards).unwrap_or_default(),
-                );
+                let mode = if total_readable_shards == erasure.data_shards {
+                    PartMd5Mode::Eager
+                } else {
+                    PartMd5Mode::for_readers(
+                        part_length,
+                        erasure.block_size,
+                        super::read_budget::global_in_flight_read_budget(),
+                        readers.get(..erasure.data_shards).unwrap_or_default(),
+                    )
+                };
                 let exact_quorum_signal = AtomicBool::new(false);
                 let mut hashing_writer = DegradedPartMd5Writer::new(&mut *writer, &exact_quorum_signal, mode);
                 let mut outcome = erasure
@@ -12684,6 +12694,41 @@ mod tests {
         assert_eq!(writer.finish_digest(), None);
         assert_eq!(out, b"abcdefghi");
         assert_eq!(budget.in_flight_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn degraded_part_md5_writer_defers_large_parts_only_with_shared_frames() {
+        use crate::io_support::bitrot::ShardReader;
+        const BLOCK: usize = 1024 * 1024;
+        const LEN: usize = 16 * BLOCK;
+        let mut data = vec![0x5a; LEN];
+        data[LEN - 1] = 0xa5;
+        let src = Bytes::from(data);
+        let readers = [Some(ObjectBitrotReader::new(
+            ShardReader::InMemory(std::io::Cursor::new(src.clone())),
+            BLOCK,
+            rustfs_utils::HashAlgorithm::HighwayHash256S,
+            false,
+        ))];
+        let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(LEN);
+        assert!(matches!(PartMd5Mode::for_part(LEN, BLOCK, &budget), PartMd5Mode::Eager));
+        assert!(matches!(PartMd5Mode::for_readers(LEN + 1, BLOCK, &budget, &readers), PartMd5Mode::Eager));
+        let mode = PartMd5Mode::for_readers(LEN, BLOCK, &budget, &readers);
+        assert!(matches!(mode, PartMd5Mode::Shared { .. }), "large verified frames should be shared");
+        assert_eq!(budget.in_flight_bytes(), LEN - BLOCK);
+        assert!(matches!(PartMd5Mode::for_readers(LEN, BLOCK, &budget, &readers), PartMd5Mode::Eager));
+
+        let exact = AtomicBool::new(false);
+        let mut sink = tokio::io::sink();
+        let mut writer = DegradedPartMd5Writer::new(&mut sink, &exact, mode);
+        for stripe in src[..LEN - BLOCK].chunks(BLOCK) {
+            writer.write_all(stripe).await.expect("healthy stripe");
+        }
+        assert_eq!(writer.hasher.finalize_bytes(), rustfs_utils::hash::FastMd5::digest(&[]));
+        exact.store(true, Ordering::Relaxed);
+        writer.write_all(&src[LEN - BLOCK..]).await.expect("degraded stripe");
+        assert_eq!(budget.in_flight_bytes(), 0);
+        assert_eq!(writer.finish_digest(), Some(rustfs_utils::hash::FastMd5::digest(&src)));
     }
 
     #[tokio::test]
