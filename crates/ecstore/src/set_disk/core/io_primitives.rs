@@ -6148,7 +6148,9 @@ impl SetDisks {
             file_infos,
             dst,
             allow_early_ack,
-            RenameDataFenceOptions::new(write_quorum, None),
+            // The legacy caller has no tail owner. Disabling early ACK alone
+            // still permits the coordinator to detach after the quorum grace.
+            RenameDataFenceOptions::new(write_quorum, None).with_required_tail_drain(!allow_early_ack),
         )
         .await
     }
@@ -14752,28 +14754,51 @@ mod tests {
             let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
             prepare_rename_source_dirs(&dirs, &disks, "source").await;
             let file_infos = rename_commit_fileinfos(object, DISKS, "tail-success-etag");
-            let barrier = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_RENAME);
+            let tracker = rename_fanout_barrier::observe_tasks(object);
+            let barriers = (0..DISKS)
+                .map(|slot| rename_fanout_barrier::arm(object, slot, rename_fanout_barrier::PHASE_RENAME))
+                .collect::<Vec<_>>();
 
             let rename = SetDisks::rename_data(&disks, RUSTFS_META_TMP_BUCKET, "source", &file_infos, bucket, object, 3);
             tokio::pin!(rename);
             tokio::time::timeout(BARRIER_PAUSE_GUARD, async {
                 tokio::select! {
-                    () = barrier.wait_until_paused() => {}
+                    () = async {
+                        for barrier in &barriers {
+                            barrier.wait_until_paused().await;
+                        }
+                    } => {}
                     result = &mut rename => panic!("rename_data returned before the armed fan-out barrier: {result:?}"),
                 }
             })
             .await
-            .expect("paused disk must reach the armed rename barrier");
+            .expect("every disk must reach its rename barrier");
 
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), &mut rename).await.is_err(),
-                "serial rename_data waits for the paused fan-out disk even after write quorum"
-            );
+            for barrier in &barriers[1..] {
+                barrier.release();
+            }
+            tokio::time::timeout(BARRIER_PAUSE_GUARD, async {
+                while tracker.running() > 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the other three renames must finish");
+            assert_eq!(tracker.running(), 1);
+            // Advance beyond the quorum completion grace only after the real
+            // disk work has finished. A joined rename cannot detach the tail.
+            tokio::time::pause();
+            let early = tokio::time::timeout(Duration::from_secs(1), &mut rename).await;
+            tokio::time::resume();
+            assert!(early.is_err(), "joined rename returned before the final disk was released");
 
-            barrier.release();
-            let (_, _, data_dir, cleanup_disks, _) = rename
+            barriers[0].release();
+            let (online, convergence, data_dir, cleanup_disks, _) = rename
                 .await
                 .expect("tail success must complete the rename after the barrier is released");
+            assert_eq!(tracker.running(), 0);
+            assert!(online.iter().all(Option::is_some));
+            assert_eq!(convergence, RenameConvergence::AllSuccessIdentical);
             assert_eq!(data_dir, None);
             assert_eq!(cleanup_disks.capacity(), 0, "a fresh joined rename needs no cleanup table");
 
