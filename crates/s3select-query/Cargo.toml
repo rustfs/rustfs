@@ -51,6 +51,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 flate2.workspace = true
 rustfs-test-utils = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lib]
 doctest = false

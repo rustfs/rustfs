@@ -3310,7 +3310,7 @@ mod tests {
         assert_eq!(planning_admission.available_permits(), 1);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(start_paused = true)]
     async fn post_deadline_result_drops_before_admission_release() {
         let admission = Arc::new(Semaphore::new(1));
         let (dispatcher, _) = test_dispatcher(Arc::clone(&admission), Duration::from_secs(300));
@@ -3326,31 +3326,34 @@ mod tests {
         );
         let (drop_started_tx, drop_started_rx) = std::sync::mpsc::channel();
         let (release_drop_tx, release_drop_rx) = std::sync::mpsc::channel();
-        let task_dispatcher = Arc::clone(&dispatcher);
-        let task_tracker = query_tracker.clone();
-        let task = tokio::spawn(async move {
-            let _phase_guard = QueryPhaseGuard::new(&task_tracker, &task_dispatcher.query_execution_owner);
-            task_dispatcher
-                .run_with_query_deadline(&task_tracker, async move {
-                    std::thread::sleep(Duration::from_millis(20));
-                    Ok(BlockingDrop {
-                        started: drop_started_tx,
-                        release: release_drop_rx,
-                    })
-                })
-                .await
-        });
-        let drop_started = tokio::task::spawn_blocking(move || drop_started_rx.recv())
-            .await
-            .expect("drop observer task should finish");
-        drop_started.expect("post-deadline result should be dropped");
+        let _phase_guard = QueryPhaseGuard::new(&query_tracker, &dispatcher.query_execution_owner);
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let mut result = std::pin::pin!(dispatcher.run_with_query_deadline(&query_tracker, async move {
+            finish_rx.await.expect("the test should complete the query");
+            Ok(BlockingDrop {
+                started: drop_started_tx,
+                release: release_drop_rx,
+            })
+        }));
 
-        assert_eq!(admission.available_permits(), 0);
-        release_drop_tx.send(()).expect("release result drop");
+        // Enter the phase before its deadline, then make the result ready for
+        // the first poll after it. A late first poll would skip the query.
+        assert!(futures::poll!(result.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_millis(20)).await;
+        finish_tx.send(()).expect("the query should still be pending");
+
+        let observed = Arc::clone(&admission);
+        let observer = tokio::task::spawn_blocking(move || {
+            drop_started_rx.recv().expect("post-deadline result should be dropped");
+            let permits = observed.available_permits();
+            release_drop_tx.send(()).expect("release result drop");
+            permits
+        });
         assert!(matches!(
-            task.await.expect("deadline task should finish"),
+            result.await,
             Err(ref err) if matches!(err.s3_select_policy_error(), Some(SelectError::QueryTimeout { seconds: 1 }))
         ));
+        assert_eq!(observer.await.expect("drop observer task should finish"), 0);
         assert_eq!(admission.available_permits(), 1);
     }
 
