@@ -261,6 +261,7 @@ fn list_multipart_uploads_output(
             uploads.push(gateway_dto::MultipartUpload {
                 key: Some(key),
                 upload_id: Some(upload.upload_id),
+                version_id: None,
                 initiated: upload.initiated.map(dto_values::timestamp),
                 checksum_algorithm: upload
                     .user_defined
@@ -392,6 +393,7 @@ mod tests {
         assert!(upload.checksum_type.is_none());
         assert_eq!(upload.key.as_ref().map(rustfs_gateway_types::ObjectKey::as_str), Some(raw));
         assert_eq!(upload.upload_id.as_deref(), Some("upload+id%"));
+        assert!(upload.version_id.is_none());
         assert_eq!(upload.initiated, Some(dto_values::timestamp(time::OffsetDateTime::UNIX_EPOCH)));
         assert_eq!(
             upload.owner.as_ref().and_then(|owner| owner.id.as_deref()),
