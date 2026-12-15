@@ -759,8 +759,8 @@ impl FileMetaVersion {
                             }
                             b"MTime" => {
                                 let nanos: i64 = rmp::decode::read_int(&mut cur)?;
-                                s.has_mod_time =
-                                    OffsetDateTime::from_unix_timestamp_nanos(nanos as i128)? != OffsetDateTime::UNIX_EPOCH;
+                                // Signed 64-bit nanoseconds span 1677–2262. Only the epoch decodes as absent.
+                                s.has_mod_time = nanos != 0;
                             }
                             b"MetaSys" => {
                                 (
@@ -6763,6 +6763,27 @@ mod tests {
 
         assert_eq!(decoded, stat);
         assert!(decoded.mod_time.is_none(), "absent mod_time must not become Some(UNIX_EPOCH)");
+    }
+
+    #[test]
+    fn inspect_v2_object_slice_agrees_with_full_decoder_at_mtime_boundaries() {
+        for nanos in [i64::MIN, -1_000_000_001, -1, 0, 1, 999_999_999, i64::MAX] {
+            let mut object = signed_object();
+            object.mod_time = Some(OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos)).expect("i64 nanoseconds fit"));
+            let bytes = FileMetaVersion {
+                version_type: VersionType::Object,
+                object: Some(object),
+                ..Default::default()
+            }
+            .marshal_msg()
+            .expect("encode timestamp");
+            let mut decoded = FileMetaVersion::default();
+            decoded.unmarshal_msg(&bytes).expect("decode timestamp");
+            assert_eq!(FileMetaVersion::try_from(bytes.as_slice()).is_ok(), nanos != 0);
+            let time = decoded.object.expect("versioned object").mod_time;
+            assert_eq!(time.map(|t| t.unix_timestamp_nanos()), (nanos != 0).then_some(i128::from(nanos)));
+            assert_eq!(FileMetaVersion::inspect_v2_object_slice(&bytes).is_ok(), time.is_some(), "nanos={nanos}");
+        }
     }
 
     #[test]
