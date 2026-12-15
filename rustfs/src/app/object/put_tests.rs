@@ -1360,6 +1360,45 @@ async fn eager_rdma_reader_releases_each_multi_frame_owner_before_polling_again(
     assert_eq!(cached.as_ref(), b"abcd");
 }
 
+#[tokio::test]
+async fn eager_put_read_fills_across_frames_and_resumes_inside_the_last_one() {
+    use tokio::io::AsyncReadExt;
+
+    let mut reader = ChunkedBytesReader::new(vec![
+        Bytes::new(),
+        Bytes::from_static(b"abc"),
+        Bytes::new(),
+        Bytes::from_static(b"defgh"),
+        Bytes::from_static(b"ij"),
+    ]);
+    let mut buf = [0; 6];
+    assert_eq!(reader.read(&mut []).await.expect("empty destination"), 0);
+    assert_eq!(reader.read(&mut buf).await.expect("first read"), 6);
+    assert_eq!(&buf, b"abcdef");
+    assert_eq!(reader.read(&mut buf).await.expect("second read"), 4);
+    assert_eq!(&buf[..4], b"ghij");
+    assert_eq!(reader.read(&mut buf).await.expect("end of body"), 0);
+}
+
+#[tokio::test]
+async fn eager_put_drops_each_frame_as_soon_as_it_is_consumed() {
+    use tokio::io::AsyncReadExt;
+
+    let first = Bytes::from(vec![1; 4]);
+    let last = Bytes::from(vec![2; 4]);
+    let mut reader = ChunkedBytesReader::new(vec![first.clone(), last.clone()]);
+    let mut buf = [0; 4];
+    assert!(!first.is_unique());
+    reader.read_exact(&mut buf).await.expect("read first frame");
+    assert_eq!(buf, [1; 4]);
+    assert!(first.is_unique(), "the reader should release the first frame before commit");
+    reader.read_exact(&mut buf[..2]).await.expect("read half a frame");
+    assert!(!last.is_unique(), "the unread tail must stay alive");
+    reader.read_exact(&mut buf[2..]).await.expect("read the rest");
+    assert_eq!(buf, [2; 4]);
+    assert!(last.is_unique(), "the final read should release the last frame without another poll");
+}
+
 #[test]
 fn should_use_zero_copy_eager_put_path_allows_large_plain_objects_within_cap() {
     let headers = HeaderMap::new();
