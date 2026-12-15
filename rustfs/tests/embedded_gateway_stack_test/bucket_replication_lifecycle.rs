@@ -1033,6 +1033,15 @@ async fn put_lock_preserves_responses_and_storage(server: RustFSServer, native: 
     let root = s3_client(&endpoint, server.access_key(), server.secret_key());
     let writer = s3_client(&endpoint, WRITER, USER_SECRET_KEY);
 
+    let unknown = "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><FutureSetting>true</FutureSetting>\
+        <Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Years>2</Years></DefaultRetention></Rule></ObjectLockConfiguration>";
+    let before = lock_bytes(BUCKET).await;
+    let result = put_lock(&root, BUCKET, unknown).send().await;
+    assert_eq!(lock_bytes(BUCKET).await, before, "unknown settings must leave both configurations intact");
+    let refused = result.expect_err("unknown Object Lock setting");
+    assert_eq!(refused.raw_response().map(|response| response.status().as_u16()), Some(400));
+    assert_eq!(refused.as_service_error().expect("service error").code(), Some("MalformedXML"));
+
     let invalid = "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>0</Days></DefaultRetention></Rule></ObjectLockConfiguration>";
     for (client, bucket, document, code, status, message) in [
         (&writer, RESERVED, LOCK_UPDATE, "AccessDenied", 403, "Access Denied"),
