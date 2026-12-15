@@ -540,38 +540,77 @@ fn select_adoption_authority<'a>(
     fallback
 }
 
-/// A missing receipt is not enough. Require a live, incompatible history
-/// and a certified versioned request that no receipt can safely replay.
-fn has_unmatched_versioned_source(copies: &[DeleteRecoveryInspection], incarnation: Option<Uuid>) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum VersionedAdoption {
+    Proceed,
+    Retry,
+    Conflict,
+}
+
+/// Only classify a live history that no certified source can adopt.
+/// The prerequisite healer has stricter requirements than retry eligibility.
+fn versioned_adoption(copies: &[DeleteRecoveryInspection], incarnation: Option<Uuid>) -> VersionedAdoption {
     let Some(incarnation) = incarnation.filter(|id| !id.is_nil()) else {
-        return false;
+        return VersionedAdoption::Proceed;
     };
     let receipts = copies.iter().filter(|copy| receipt(copy.state));
-    // A replay witness can carry the full request without local source
-    // bytes. Require at least one original receipt, and agreement from all.
     if !receipts
         .clone()
         .any(|peer| peer.journal.as_ref().is_some_and(|journal| journal.original_digest.is_some()))
     {
-        return false;
+        return VersionedAdoption::Proceed;
     }
-    copies.iter().any(|copy| {
-        copy.state == DeleteRecoveryState::Absent
-            && copy.current_digest.is_some()
-            && !copy.current_versions.is_empty()
-            && receipts.clone().all(|peer| {
-                let Some(journal) = &peer.journal else { return false };
-                let [request] = journal.requests.as_slice() else { return false };
-                journal.bucket_incarnation == Some(incarnation)
-                    && !journal.transaction.is_nil()
-                    && !journal.original_versions.is_empty()
-                    && request.version_id.is_some_and(|id| !id.is_nil())
-                    && !request.tier_free_version()
-                    // The all-drive marker check already ran. A marker on just
-                    // this drive can be stale after a later partial purge.
-                    && !journal.matches_adoption_source(&copy.current_versions)
-            })
-    })
+    let mut outcome = VersionedAdoption::Proceed;
+    for copy in copies.iter().filter(|copy| {
+        copy.state == DeleteRecoveryState::Absent && copy.current_digest.is_some() && !copy.current_versions.is_empty()
+    }) {
+        let live = &copy.current_versions;
+        let unmatched = receipts.clone().all(|peer| {
+            let Some(journal) = &peer.journal else { return false };
+            let [request] = journal.requests.as_slice() else { return false };
+            journal.bucket_incarnation == Some(incarnation)
+                && !journal.transaction.is_nil()
+                && !journal.original_versions.is_empty()
+                && request.version_id.is_some_and(|id| !id.is_nil())
+                && !request.tier_free_version()
+                && !journal.matches_adoption_source(live)
+        });
+        if !unmatched {
+            continue;
+        }
+        for journal in receipts.clone().filter_map(|peer| peer.journal.as_ref()) {
+            let [request] = journal.requests.as_slice() else { continue };
+            if !request.deleted || !request.mark_deleted {
+                continue;
+            }
+            // Even a changed target digest or an unrepairable head does not
+            // make a member with an older suffix a foreign generation.
+            if live.len() < journal.original_versions.len() && journal.original_versions.ends_with(live) {
+                return VersionedAdoption::Retry;
+            }
+            // A finalized member can retain the marker after a partial purge.
+            // Distinguish that case from an unfinished creation or a replay
+            // witness that cannot prove what was applied locally.
+            let has_marker =
+                |peer: &DeleteRecoveryInspection| peer.current_versions.iter().any(|v| v.version_id == request.version_id);
+            if has_marker(copy)
+                && copies.iter().any(|peer| {
+                    peer.state != DeleteRecoveryState::Absent
+                        && (peer.state != DeleteRecoveryState::CommitFinished
+                            || !peer.commit_data_safe
+                            || peer
+                                .journal
+                                .as_ref()
+                                .is_none_or(|j| j.original_digest.is_none() || j.target_digest.is_none())
+                            || has_marker(peer))
+                })
+            {
+                return VersionedAdoption::Retry;
+            }
+        }
+        outcome = VersionedAdoption::Conflict;
+    }
+    outcome
 }
 
 fn has_conflicting_null_generation(
@@ -2113,18 +2152,18 @@ impl SetDisks {
                 let certified_same_transaction = authority.is_some();
                 let reference = authority.or(prepared).ok_or(DiskError::FileCorrupt)?;
                 let classify = classify_generation_conflicts && !dry_run && certified_same_transaction;
-                if classify && (has_unmatched_versioned_source(copies, incarnation)
-                    || has_conflicting_null_generation(copies, &receipts, reference))
-                {
-                    // A strict suffix can be repaired on a subsequent source heal,
-                    // even if this pass cannot run the single-transaction prerequisite.
-                    if marker_source_to_repair(copies, incarnation).is_some() {
+                if classify {
+                    let adoption = versioned_adoption(copies, incarnation);
+                    if adoption == VersionedAdoption::Retry {
                         summary.pending += 1;
-                    } else {
-                        conflicts.push(transaction);
+                        unresolved = true;
+                        continue;
                     }
-                    unresolved = true;
-                    continue;
+                    if adoption == VersionedAdoption::Conflict || has_conflicting_null_generation(copies, &receipts, reference) {
+                        conflicts.push(transaction);
+                        unresolved = true;
+                        continue;
+                    }
                 }
                 if dry_run {
                     if copies.iter().any(|copy| {
@@ -2290,7 +2329,11 @@ impl SetDisks {
                 // Finishing a sibling can change directory fingerprints without
                 // changing this decision. Never park on a stale generation.
                 if !mutated || fresh.len() != previous.len() || fresh.iter().zip(previous).any(|(now, old)|
-                    now.current_digest != old.current_digest || now.current_versions != old.current_versions || now.state != old.state || now.journal != old.journal
+                    now.current_digest != old.current_digest
+                        || now.current_versions != old.current_versions
+                        || now.state != old.state
+                        || now.commit_data_safe != old.commit_data_safe
+                        || now.journal != old.journal
                 ) {
                     summary.pending += 1;
                     continue;
@@ -4694,7 +4737,7 @@ mod tests {
         let mut partial_purge = vec![purged_witness; disks.len() - 1];
         partial_purge.push(states[1].clone());
         assert!(!applied_marker_on_all_drives(&partial_purge, Some(incarnation), disks.len()));
-        assert!(has_unmatched_versioned_source(&partial_purge, Some(incarnation)));
+        assert_eq!(versioned_adoption(&partial_purge, Some(incarnation)), VersionedAdoption::Conflict);
 
         let mut unfinished = states.clone();
         unfinished[2] = unfinished[0].clone();
@@ -4706,28 +4749,57 @@ mod tests {
         unsafe_commit[2].commit_data_safe = true;
         unsafe_commit[2].state = DeleteRecoveryState::NewPrepared;
         assert!(!applied_marker_on_all_drives(&unsafe_commit, Some(incarnation), disks.len()));
-        assert!(has_unmatched_versioned_source(&unfinished, Some(incarnation)));
+        // A marker on the returning drive is not evidence of a purge while
+        // another participant can still publish or finish the creation.
+        for state in [
+            DeleteRecoveryState::NewPrepared,
+            DeleteRecoveryState::QuorumCommitted,
+            DeleteRecoveryState::CommitFinished,
+        ] {
+            let mut partial = partial_purge.clone();
+            partial[0].state = state;
+            if state == DeleteRecoveryState::CommitFinished {
+                partial[0].journal.as_mut().unwrap().target_digest = None;
+            } else {
+                partial[0].current_digest = partial[0].journal.as_ref().unwrap().original_digest;
+            }
+            assert!(!applied_marker_on_all_drives(&partial, Some(incarnation), disks.len()));
+            assert_eq!(versioned_adoption(&partial, Some(incarnation)), VersionedAdoption::Retry, "{state:?}");
+        }
         let mut missing_marker = vec![stale; disks.len()];
         missing_marker[0] = states[0].clone();
 
         assert!(!applied_marker_on_all_drives(&missing_marker, Some(incarnation), disks.len()));
-        assert!(!has_unmatched_versioned_source(&missing_marker, Some(incarnation)));
+        assert_eq!(versioned_adoption(&missing_marker, Some(incarnation)), VersionedAdoption::Proceed);
+        // A sibling changed the live digest. A strict suffix is still
+        // retryable, even for heads the prerequisite healer cannot restore.
+        for (deleted, id) in [(false, Some(Uuid::new_v4())), (true, Some(Uuid::new_v4())), (false, None)] {
+            let mut suffix = missing_marker.clone();
+            let journal = suffix[0].journal.as_mut().unwrap();
+            let mut head = journal.original_versions[0].clone();
+            head.version_id = id;
+            head.deleted = deleted;
+            journal.original_versions.insert(0, head);
+            suffix[0].current_digest = Some([7; 32]);
+            assert!(marker_source_to_repair(&suffix, Some(incarnation)).is_none());
+            assert_eq!(versioned_adoption(&suffix, Some(incarnation)), VersionedAdoption::Retry);
+        }
         let mut divergent = missing_marker.clone();
         divergent[1].current_versions[0].metadata_digest[0] ^= 1;
-        assert!(has_unmatched_versioned_source(&divergent, Some(incarnation)));
-        assert!(!has_unmatched_versioned_source(&divergent, None));
-        assert!(!has_unmatched_versioned_source(&divergent, Some(Uuid::new_v4())));
-        assert!(!has_unmatched_versioned_source(&divergent[1..], Some(incarnation)));
+        assert_eq!(versioned_adoption(&divergent, Some(incarnation)), VersionedAdoption::Conflict);
+        assert_eq!(versioned_adoption(&divergent, None), VersionedAdoption::Proceed);
+        assert_eq!(versioned_adoption(&divergent, Some(Uuid::new_v4())), VersionedAdoption::Proceed);
+        assert_eq!(versioned_adoption(&divergent[1..], Some(incarnation)), VersionedAdoption::Proceed);
         let mut witness = divergent[0].clone();
         let journal = witness.journal.as_mut().unwrap();
         journal.original_digest = None;
         journal.target_digest = None;
         let mut mixed = vec![witness, divergent[1].clone()];
-        assert!(!has_unmatched_versioned_source(&mixed, Some(incarnation)));
+        assert_eq!(versioned_adoption(&mixed, Some(incarnation)), VersionedAdoption::Proceed);
         mixed.push(divergent[0].clone());
-        assert!(has_unmatched_versioned_source(&mixed, Some(incarnation)));
+        assert_eq!(versioned_adoption(&mixed, Some(incarnation)), VersionedAdoption::Conflict);
         mixed[0].journal.as_mut().unwrap().original_versions = mixed[1].current_versions.clone();
-        assert!(!has_unmatched_versioned_source(&mixed, Some(incarnation)));
+        assert_eq!(versioned_adoption(&mixed, Some(incarnation)), VersionedAdoption::Proceed);
         let mut purge = divergent.clone();
         let journal = purge[0].journal.as_mut().unwrap();
         journal.requests[0] = FileInfo {
@@ -4735,9 +4807,9 @@ mod tests {
             ..Default::default()
         };
         journal.deleted_versions = vec![version];
-        assert!(has_unmatched_versioned_source(&purge, Some(incarnation)));
+        assert_eq!(versioned_adoption(&purge, Some(incarnation)), VersionedAdoption::Conflict);
         purge[1] = missing_marker[1].clone();
-        assert!(!has_unmatched_versioned_source(&purge, Some(incarnation)));
+        assert_eq!(versioned_adoption(&purge, Some(incarnation)), VersionedAdoption::Proceed);
         tokio::fs::write(&metadata_paths[1], &applied[1])
             .await
             .expect("restore the applied marker on the second disk");
