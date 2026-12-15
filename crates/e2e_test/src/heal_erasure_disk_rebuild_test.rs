@@ -601,6 +601,56 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    fn wipe_windows_disk_contents(disk: &Path) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        use std::os::windows::fs::MetadataExt as _;
+        use walkdir::cursor::Cursor;
+        use walkdir::os::windows::MetadataExt as _;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        // RustFS can pin directories for the lifetime of the server. Delete via
+        // their parent handles, then independently check that no files remain.
+        for verify_only in [false, true] {
+            let root = disk.symlink_metadata()?;
+            if !root.is_dir() || root.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(Error::new(ErrorKind::InvalidData, "invalid fixture disk root"));
+            }
+            let mut cursor = Cursor::builder()
+                .follow_root_links(false)
+                .contents_first(true)
+                .min_depth(1)
+                .build(disk);
+            while let Some(entry) = cursor.next() {
+                let entry = entry.map_err(|err| {
+                    err.into_io_error()
+                        .unwrap_or_else(|| Error::other("fixture traversal failed"))
+                })?;
+                let parent = entry
+                    .parent()
+                    .ok_or_else(|| Error::other("missing fixture directory handle"))?;
+                let name = entry.dir_entry().file_name();
+                let metadata = parent.symlink_metadata(name)?;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(Error::new(ErrorKind::InvalidData, "unexpected reparse point in fixture disk"));
+                }
+                if verify_only {
+                    if !metadata.is_dir() {
+                        return Err(ErrorKind::DirectoryNotEmpty.into());
+                    }
+                } else if metadata.is_dir() {
+                    match parent.remove_dir(name) {
+                        Err(err) if err.raw_os_error() == Some(32) || err.kind() == ErrorKind::DirectoryNotEmpty => {}
+                        result => result?,
+                    }
+                } else {
+                    parent.remove_file(name)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Remove a disk directory underneath a running server. Background writers
     /// (scanner, usage cache, heal markers) can recreate entries between the
     /// recursive listing and the final `rmdir`, which surfaces as
@@ -609,10 +659,17 @@ mod tests {
     fn wipe_directory_while_server_runs(disk: &Path) -> std::io::Result<()> {
         let mut last_err = None;
         for _ in 0..20 {
-            match std::fs::remove_dir_all(disk) {
+            #[cfg(windows)]
+            let result = wipe_windows_disk_contents(disk);
+            #[cfg(not(windows))]
+            let result = std::fs::remove_dir_all(disk);
+            match result {
                 Ok(()) => return Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound && !disk.try_exists()? => return Ok(()),
+                Err(err)
+                    if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty)
+                        || (cfg!(windows) && err.raw_os_error() == Some(32)) =>
+                {
                     last_err = Some(err);
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
