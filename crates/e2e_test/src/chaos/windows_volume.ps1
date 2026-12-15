@@ -63,6 +63,171 @@ function Get-FixtureImage {
     $img
 }
 
+function Wait-FixtureDisk($ImageObj, [string]$ErrorMessage) {
+    for ($attempt = 0; $attempt -lt 50; $attempt++) {
+        $disks = @($ImageObj | Get-Disk -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ })
+        if ($disks.Count -eq 1) {
+            return $disks[0]
+        }
+        if ($disks.Count -gt 1) {
+            break
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    throw $ErrorMessage
+}
+
+function Wait-FixtureDataPartition($ImageObj) {
+    for ($attempt = 0; $attempt -lt 50; $attempt++) {
+        $parts = @(
+            $ImageObj |
+                Get-Disk -ErrorAction SilentlyContinue |
+                Get-Partition -ErrorAction SilentlyContinue |
+                Where-Object { $null -ne $_ -and $_.Type -eq 'IFS' }
+        )
+        if ($parts.Count -eq 1) {
+            return $parts[0]
+        }
+        if ($parts.Count -gt 1) {
+            break
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    throw 'Missing private image data partition'
+}
+
+function Test-MountPathAttached($Partition) {
+    if (![IO.Directory]::Exists($mount)) {
+        return $false
+    }
+    $mountInfo = [IO.DirectoryInfo]::new($mount)
+    if (($mountInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+        return $false
+    }
+    foreach ($ap in @($Partition.AccessPaths)) {
+        if ([string]::IsNullOrEmpty($ap) -or $ap.StartsWith('\\?\', [StringComparison]::Ordinal)) {
+            continue
+        }
+        $normalized = Resolve-LongPath ($ap.TrimEnd('\', '/'))
+        if ($normalized -ieq $mount) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Remove-HostTreeNoFollow([string]$RootPath) {
+    if (![IO.Directory]::Exists($RootPath)) {
+        return
+    }
+    $rootInfo = [IO.DirectoryInfo]::new($RootPath)
+    if (($rootInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing to traverse reparse point: $RootPath"
+    }
+    foreach ($dirPath in [IO.Directory]::EnumerateDirectories($RootPath)) {
+        Remove-HostTreeNoFollow $dirPath
+        $dirInfo = [IO.DirectoryInfo]::new($dirPath)
+        if (($dirInfo.Attributes -band [IO.FileAttributes]::ReadOnly) -ne 0) {
+            $dirInfo.Attributes = $dirInfo.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
+        }
+        [IO.Directory]::Delete($dirPath, $false)
+    }
+    foreach ($filePath in [IO.Directory]::EnumerateFiles($RootPath)) {
+        $fileInfo = [IO.FileInfo]::new($filePath)
+        if (($fileInfo.Attributes -band [IO.FileAttributes]::ReadOnly) -ne 0) {
+            $fileInfo.Attributes = $fileInfo.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
+        }
+        [IO.File]::Delete($filePath)
+    }
+}
+
+function Clear-DetachedMountDir {
+    if (![IO.Directory]::Exists($mount)) {
+        [IO.Directory]::CreateDirectory($mount) | Out-Null
+        return
+    }
+    $mountInfo = [IO.DirectoryInfo]::new($mount)
+    if (($mountInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 'Mount directory is unexpectedly a reparse point while detached'
+    }
+    Remove-HostTreeNoFollow $mount
+}
+
+function Invoke-DiskPartCreate([string]$ImagePath) {
+    $command = 'create vdisk file="' + $ImagePath + '" maximum=512 type=expandable'
+    if ($command -match '[^\x00-\x7f]') { throw 'DiskPart requires an ASCII fixture path' }
+
+    # Microsoft Learn requires at least 15 seconds between DiskPart scripts for
+    # complete shutdown of the previous execution. Serialize across processes
+    # and enforce the cooldown from the previous DiskPart exit timestamp.
+    $cooldownTicks = [TimeSpan]::FromSeconds(15).Ticks
+    $stampPath = Join-Path ([IO.Path]::GetTempPath()) 'rustfs-e2e-diskpart.last-exit'
+    $mutex = $null
+    $acquired = $false
+    try {
+        try {
+            $mutex = [System.Threading.Mutex]::new($false, 'Global\RustfsE2eDiskPartLock')
+        } catch [System.UnauthorizedAccessException] {
+            $mutex = [System.Threading.Mutex]::new($false, 'Local\RustfsE2eDiskPartLock')
+        }
+
+        $waitUntilTicks = $null
+        try {
+            $acquired = $mutex.WaitOne()
+        } catch [System.Threading.AbandonedMutexException] {
+            $acquired = $true
+            # Previous holder died inside the critical section; enforce a full cooldown.
+            $waitUntilTicks = [DateTime]::UtcNow.Ticks + $cooldownTicks
+        }
+
+        if ($null -eq $waitUntilTicks -and (Test-Path -LiteralPath $stampPath -PathType Leaf)) {
+            $raw = ([IO.File]::ReadAllText($stampPath)).Trim()
+            [long]$lastTicks = 0
+            if ([long]::TryParse($raw, [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$lastTicks)) {
+                $nowTicks = [DateTime]::UtcNow.Ticks
+                if ($lastTicks -gt $nowTicks) {
+                    $waitUntilTicks = $nowTicks + $cooldownTicks
+                } else {
+                    $waitUntilTicks = $lastTicks + $cooldownTicks
+                }
+            } else {
+                $waitUntilTicks = [DateTime]::UtcNow.Ticks + $cooldownTicks
+            }
+        }
+
+        if ($null -ne $waitUntilTicks) {
+            while ($true) {
+                $remainingTicks = $waitUntilTicks - [DateTime]::UtcNow.Ticks
+                if ($remainingTicks -le 0) {
+                    break
+                }
+                $waitMs = [int][Math]::Max(1, [Math]::Ceiling($remainingTicks / [double][TimeSpan]::TicksPerMillisecond))
+                Start-Sleep -Milliseconds $waitMs
+            }
+        }
+
+        try {
+            [IO.File]::WriteAllText($stampPath, [DateTime]::UtcNow.Ticks.ToString([Globalization.CultureInfo]::InvariantCulture))
+            @($command, 'exit') | & "$env:SystemRoot\System32\diskpart.exe"
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $ImagePath -PathType Leaf)) {
+                throw 'Could not create private VHDX'
+            }
+        } finally {
+            try {
+                [IO.File]::WriteAllText($stampPath, [DateTime]::UtcNow.Ticks.ToString([Globalization.CultureInfo]::InvariantCulture))
+            } catch {
+            }
+        }
+    } finally {
+        if ($acquired -and $null -ne $mutex) {
+            try { $mutex.ReleaseMutex() } catch {}
+        }
+        if ($null -ne $mutex) {
+            $mutex.Dispose()
+        }
+    }
+}
+
 function Switch-Route($newRoute, $parkedRoute) {
     [IO.Directory]::Move($route, $parkedRoute)
     try { [IO.Directory]::Move($newRoute, $route) }
@@ -96,15 +261,12 @@ switch ($env:RUSTFS_E2E_VHD_OP) {
     }
     'create' {
         [IO.Directory]::CreateDirectory($mount) | Out-Null
-        $command = 'create vdisk file="' + $image + '" maximum=512 type=expandable'
-        if ($command -match '[^\x00-\x7f]') { throw 'DiskPart requires an ASCII fixture path' }
-        @($command, 'exit') | & "$env:SystemRoot\System32\diskpart.exe"
-        if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $image -PathType Leaf)) { throw 'Could not create private VHDX' }
+        Invoke-DiskPartCreate $image
         Mount-DiskImage -ImagePath $image -NoDriveLetter | Out-Null
         $mounted = Get-FixtureImage
         if (!$mounted.Attached) { throw 'New image was not attached' }
-        $disk = $mounted | Get-Disk
-        if (@($disk).Count -ne 1 -or $disk.IsBoot -or $disk.IsSystem -or $disk.PartitionStyle -ne 'RAW' -or $disk.Size -ne 512MB) {
+        $disk = Wait-FixtureDisk $mounted 'Unexpected disk for new fixture image'
+        if ($disk.IsBoot -or $disk.IsSystem -or $disk.PartitionStyle -ne 'RAW' -or $disk.Size -ne 512MB) {
             throw 'Unexpected disk for new fixture image'
         }
         $part = Initialize-Disk -InputObject $disk -PartitionStyle MBR -PassThru |
@@ -133,19 +295,56 @@ switch ($env:RUSTFS_E2E_VHD_OP) {
         Mount-DiskImage -ImagePath $image -NoDriveLetter | Out-Null
         $attached = Get-FixtureImage
         if (!$attached.Attached) { throw 'Private image was not attached' }
-        if (![IO.Directory]::Exists($physical)) {
-            $part = $attached | Get-Disk | Get-Partition | Where-Object Type -eq 'IFS'
-            if (@($part).Count -ne 1) { throw 'Missing private image data partition' }
-            Add-PartitionAccessPath -InputObject $part -AccessPath $mount
+        $part = Wait-FixtureDataPartition $attached
+        if (!(Test-MountPathAttached $part)) {
+            # While detached, degraded writes against the server's pinned mount path
+            # can recreate host-side skeleton trees under $mount; clear them once we
+            # have verified $mount is an unattached ordinary directory.
+            for ($attempt = 0; $attempt -lt 3; $attempt++) {
+                Clear-DetachedMountDir
+                try {
+                    Add-PartitionAccessPath -InputObject $part -AccessPath $mount -ErrorAction Stop
+                    break
+                } catch {
+                    $err = $_
+                    $part = Wait-FixtureDataPartition (Get-FixtureImage)
+                    if (Test-MountPathAttached $part) {
+                        break
+                    }
+                    if ($attempt -eq 2) { throw $err }
+                    Start-Sleep -Milliseconds 100
+                }
+            }
         }
+        if (![IO.Directory]::Exists($physical)) { throw 'Private image data directory missing after attach' }
         if ([IO.Directory]::Exists($saved)) {
             Switch-Route $saved (Join-Path $dir 'used-spare-route')
         }
     }
     'cleanup' {
-        if ((Test-Path -LiteralPath $image -PathType Leaf) -and (Get-FixtureImage).Attached) {
-            Get-FixtureImage | Dismount-DiskImage | Out-Null
-            if ((Get-FixtureImage).Attached) { throw 'Private image is still attached' }
+        if (Test-Path -LiteralPath $image -PathType Leaf) {
+            $found = @()
+            try {
+                $found = @(Get-DiskImage -ImagePath $image -ErrorAction Stop | Where-Object { $null -ne $_ })
+            } catch {
+                # A partial/0-byte/corrupt VHDX from an aborted create cannot stay attached;
+                # attempt best-effort dismount so Rust cleanup can remove disk.vhdx.
+                try { Dismount-DiskImage -ImagePath $image -ErrorAction SilentlyContinue | Out-Null } catch {}
+                $found = @()
+            }
+            foreach ($img in $found) {
+                if ($img.Attached) {
+                    $img | Dismount-DiskImage | Out-Null
+                    $stillAttached = @(Get-DiskImage -ImagePath $image -ErrorAction Stop | Where-Object { $null -ne $_ -and $_.Attached })
+                    if ($stillAttached.Count -gt 0) { throw 'Private image is still attached' }
+                }
+            }
+        }
+        if ([IO.Directory]::Exists($mount)) {
+            $mountInfo = [IO.DirectoryInfo]::new($mount)
+            if (($mountInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                Remove-HostTreeNoFollow $mount
+            }
         }
     }
     default { throw 'Unknown fixture operation' }

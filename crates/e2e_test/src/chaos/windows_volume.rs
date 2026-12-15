@@ -100,7 +100,8 @@ impl RemovableDisk {
             .env("RUSTFS_E2E_SPARE_PARENT", &self.fixture_root)
             .stdin(Stdio::null())
             .spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let timeout_secs = if operation == "create" { 120 } else { 90 };
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         loop {
             if let Some(status) = child.try_wait()? {
                 if status.success() {
