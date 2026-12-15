@@ -83,13 +83,19 @@ jobs:
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
-          cache-shared-key: validation-package-hosted-x86_64-unknown-linux-gnu
+          cache-shared-key: validation-package-hosted-x86_64-unknown-linux-gnu-glibc-2.31
           cache-save-if: "false"
+          install-cross-tools: "true"
+          target: x86_64-unknown-linux-gnu
           install-build-packaging-tools: "false"
           install-test-tools: "false"
 
       - name: Build RustFS
-        run: cargo build --release --locked --target x86_64-unknown-linux-gnu -p rustfs --bins
+        # Match the nightly GNU baseline and the DEB's declared libc6 dependency.
+        run: cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.31 -p rustfs --bin rustfs
+
+      - name: Verify glibc symbol baseline
+        run: python3 scripts/release/check_glibc.py 2.31 target/x86_64-unknown-linux-gnu/release/rustfs
 
       - name: Build validation DEB
         shell: bash
