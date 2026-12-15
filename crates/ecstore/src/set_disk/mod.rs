@@ -5143,6 +5143,9 @@ pub struct SetDisks {
     get_object_metadata_cache: moka::future::Cache<GetObjectMetadataCacheKey, Arc<GetObjectMetadataCacheEntry>>,
     get_object_metadata_cache_hash_builder: std::collections::hash_map::RandomState,
     get_object_metadata_cache_generations: Arc<[AtomicU64]>,
+    /// Advisory only. A cold, stale or colliding hint can change where the
+    /// next shard is placed, never the version selected or committed.
+    versioned_put_history: moka::sync::Cache<u64, usize>,
     /// GET codecs keyed by every persisted layout dimension that affects
     /// decoding. Clones of a set share the memoized shells.
     erasure_cache: Arc<ErasureCache>,
@@ -6332,6 +6335,10 @@ impl SetDisks {
                 .time_to_live(GET_OBJECT_METADATA_CACHE_TTL)
                 .build(),
             get_object_metadata_cache_hash_builder: std::collections::hash_map::RandomState::new(),
+            versioned_put_history: moka::sync::Cache::builder()
+                .max_capacity(4096)
+                .time_to_idle(Duration::from_secs(300))
+                .build(),
             get_object_metadata_cache_generations: Arc::from(
                 (0..usize::from(GET_OBJECT_METADATA_CACHE_FENCE_SHARDS))
                     .map(|_| AtomicU64::new(0))
