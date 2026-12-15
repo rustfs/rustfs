@@ -455,7 +455,8 @@ class ValidationPackageTests(unittest.TestCase):
     def test_validation_package_checks_the_nightly_glibc_baseline_before_packaging(self):
         build = "\n".join(yaml_block(self.workflow.read_text().splitlines(), "build", 2))
         self.assertIn("--target x86_64-unknown-linux-gnu.2.31", build)
-        verification = "scripts/release/check_glibc.py 2.31 target/x86_64-unknown-linux-gnu/release/rustfs"
+        self.assertIn('LZMA_API_STATIC: "1"', build)
+        verification = 'scripts/release/check_glibc.py 2.31 "${binary}"'
         self.assertIn(verification, build)
         self.assertLess(build.index(verification), build.index("name: Build validation DEB"))
 

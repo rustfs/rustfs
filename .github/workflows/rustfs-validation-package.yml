@@ -92,10 +92,22 @@ jobs:
 
       - name: Build RustFS
         # Match the nightly GNU baseline and the DEB's declared libc6 dependency.
+        env:
+          # Build liblzma for the target instead of linking the host's newer library.
+          LZMA_API_STATIC: "1"
         run: cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.31 -p rustfs --bin rustfs
 
       - name: Verify glibc symbol baseline
-        run: python3 scripts/release/check_glibc.py 2.31 target/x86_64-unknown-linux-gnu/release/rustfs
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary=target/x86_64-unknown-linux-gnu/release/rustfs
+          python3 scripts/release/check_glibc.py 2.31 "${binary}"
+          dynamic_entries=$(readelf --dynamic --wide "${binary}")
+          if grep -Eq '\[liblzma\.so[^]]*\]' <<< "${dynamic_entries}"; then
+            echo "Validation RustFS must not depend on a host liblzma."
+            exit 1
+          fi
 
       - name: Build validation DEB
         shell: bash
