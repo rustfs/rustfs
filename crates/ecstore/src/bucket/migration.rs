@@ -15,6 +15,7 @@
 //! Migration of bucket metadata and IAM config from legacy format to RustFS format.
 
 use crate::bucket::metadata::BUCKET_METADATA_FILE;
+use crate::bucket::metadata_sys::acquire_transaction_lock_for_store;
 use crate::bucket::replication::ReplicationMigrationBridge;
 use crate::disk::{BUCKET_META_PREFIX, MIGRATING_META_BUCKET, RUSTFS_META_BUCKET};
 use crate::error::{Error, Result, is_err_strict_not_found, is_err_strict_volume_not_found, to_object_err};
@@ -22,9 +23,11 @@ use crate::object_api::{GetObjectReader, ObjectInfo, ObjectOptions, PutObjReader
 use crate::storage_api_contracts::{
     bucket::{BucketInfo, BucketOperations, BucketOptions},
     list::{ListOperations, StorageListObjectVersionsInfo, StorageListObjectsV2Info, StorageObjectInfoOrErr, StorageWalkOptions},
-    object::{DeletedObject, EcstoreObjectIO, EcstoreObjectOperations, ObjectIO, ObjectOperations, ObjectToDelete},
+    object::{DeletedObject, EcstoreObjectOperations, ObjectIO, ObjectOperations, ObjectToDelete},
     range::HTTPRangeSpec,
 };
+use crate::store::ECStore;
+use crate::store::await_bucket_namespace_operation;
 use http::HeaderMap;
 use rustfs_filemeta::FileInfo;
 use rustfs_policy::auth::UserIdentity;
@@ -253,26 +256,7 @@ fn normalize_bucket_meta_blob(path: &str, data: &[u8]) -> std::result::Result<Op
 /// Uses list_bucket (from disk volumes) to get bucket names, since list_objects_v2 on the legacy
 /// meta bucket may not work (legacy format differs from object layer expectations).
 /// Skips buckets that already exist in RustFS (idempotent).
-pub async fn try_migrate_bucket_metadata<S>(store: Arc<S>) -> Result<()>
-where
-    S: BucketOperations<Error = crate::error::Error>
-        + ObjectIO<
-            Error = crate::error::Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        > + ObjectOperations<
-            Error = crate::error::Error,
-            ObjectInfo = ObjectInfo,
-            ObjectOptions = ObjectOptions,
-            FileInfo = FileInfo,
-            ObjectToDelete = ObjectToDelete,
-            DeletedObject = DeletedObject,
-        >,
-{
+pub async fn try_migrate_bucket_metadata(store: Arc<ECStore>) -> Result<()> {
     let buckets_list = store
         .list_bucket(&BucketOptions {
             no_metadata: true,
@@ -287,25 +271,7 @@ where
 
 /// Migrate the already discovered startup candidates without repeating a
 /// majority-only namespace listing. Every migration write retains its quorum.
-pub async fn try_migrate_bucket_metadata_for_buckets<S>(store: Arc<S>, buckets: &[String]) -> Result<()>
-where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        > + ObjectOperations<
-            Error = Error,
-            ObjectInfo = ObjectInfo,
-            ObjectOptions = ObjectOptions,
-            FileInfo = FileInfo,
-            ObjectToDelete = ObjectToDelete,
-            DeletedObject = DeletedObject,
-        >,
-{
+pub async fn try_migrate_bucket_metadata_for_buckets(store: Arc<ECStore>, buckets: &[String]) -> Result<()> {
     if buckets.is_empty() {
         debug!("No migrating bucket metadata found");
         return Ok(());
@@ -322,12 +288,12 @@ where
 
     for bucket in buckets {
         let meta_path = format!("{BUCKET_META_PREFIX}{SLASH_SEPARATOR}{bucket}{SLASH_SEPARATOR}{BUCKET_METADATA_FILE}");
-        migrate_one_if_missing(store.clone(), &opts, &h, &meta_path, &format!("bucket metadata: {bucket}")).await?;
+        migrate_one_if_missing(&store, bucket, &opts, &h, &meta_path, &format!("bucket metadata: {bucket}")).await?;
 
         let resync_path = format!(
             "{BUCKET_META_PREFIX}{SLASH_SEPARATOR}{bucket}{SLASH_SEPARATOR}{REPLICATION_META_DIR}{SLASH_SEPARATOR}{RESYNC_META_FILE}"
         );
-        migrate_one_if_missing(store.clone(), &opts, &h, &resync_path, &format!("bucket replication resync: {bucket}")).await?;
+        migrate_one_if_missing(&store, bucket, &opts, &h, &resync_path, &format!("bucket replication resync: {bucket}")).await?;
     }
     Ok(())
 }
@@ -351,16 +317,14 @@ fn migration_write_error(err: Error, path: &str) -> Error {
     to_object_err(err, vec![RUSTFS_META_BUCKET, path])
 }
 
-async fn migrate_one_if_missing<S>(
-    store: Arc<S>,
+async fn migrate_one_if_missing(
+    store: &Arc<ECStore>,
+    bucket: &str,
     opts: &ObjectOptions,
     headers: &HeaderMap,
     path: &str,
     label: &str,
-) -> Result<()>
-where
-    S: EcstoreObjectIO + EcstoreObjectOperations,
-{
+) -> Result<()> {
     if migration_target_exists(store.as_ref(), path).await? {
         debug!("{label} already exists in RustFS, skip");
         return Ok(());
@@ -385,13 +349,74 @@ where
         .map_err(|_| MigrationMetadataError::Incompatible(path.to_owned()))?
         .unwrap_or(data);
 
+    // Other nodes may already serve requests while this one starts. Write under
+    // the locks that bucket creation, deletion and configuration writers hold,
+    // and only while the bucket exists and its record is still missing.
+    let lifecycle_guard = store.acquire_bucket_lifecycle_read_lock(bucket).await?;
+    let transaction_guard = await_bucket_namespace_operation(
+        Some(&lifecycle_guard),
+        bucket,
+        "bucket metadata migration transaction acquisition",
+        acquire_transaction_lock_for_store(store.clone(), bucket, "bucket_metadata_migration"),
+    )
+    .await
+    .map_err(|err| migration_lock_error(err, &lifecycle_guard, None, bucket, path))?;
+    // Startup listed this bucket at read quorum; recheck at the same quorum so
+    // a set with half its drives offline still migrates.
+    match store.check_bucket_presence_at_read_quorum(bucket).await {
+        Ok(()) => {}
+        Err(err) if is_err_strict_volume_not_found(&err) || is_err_strict_not_found(&err) => {
+            debug!("{label} skipped: the bucket was deleted");
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    }
+    if migration_target_exists(store.as_ref(), path).await? {
+        debug!("{label} was written by another writer, skip");
+        return Ok(());
+    }
+    if lifecycle_guard.is_lock_lost() || transaction_guard.is_lock_lost() {
+        return Err(migration_locks_lost(bucket, path));
+    }
+
+    // The commit fences on both guards, so a loss during the write fails it.
+    let mut opts = opts.clone();
+    opts.add_bucket_lifecycle_lock_guard(&lifecycle_guard);
+    opts.add_namespace_lock_guard(&transaction_guard);
     let mut put_data = PutObjReader::from_vec(data);
     store
-        .put_object(RUSTFS_META_BUCKET, path, &mut put_data, opts)
+        .put_object(RUSTFS_META_BUCKET, path, &mut put_data, &opts)
         .await
+        .map_err(|err| migration_lock_error(err, &lifecycle_guard, Some(&transaction_guard), bucket, path))
         .map_err(|err| migration_write_error(err, path))?;
     info!("Migrated {label}");
     Ok(())
+}
+
+/// A lost migration lock is transient: startup retries
+/// `NamespaceLockQuorumUnavailable`, so the node retries the bucket.
+fn migration_locks_lost(bucket: &str, path: &str) -> Error {
+    Error::NamespaceLockQuorumUnavailable {
+        mode: "bucket_metadata_migration",
+        bucket: bucket.to_owned(),
+        object: path.to_owned(),
+        required: 1,
+        achieved: 0,
+    }
+}
+
+fn migration_lock_error(
+    err: Error,
+    lifecycle_guard: &rustfs_lock::NamespaceLockGuard,
+    transaction_guard: Option<&rustfs_lock::NamespaceLockGuard>,
+    bucket: &str,
+    path: &str,
+) -> Error {
+    if lifecycle_guard.is_lock_lost() || transaction_guard.is_some_and(|guard| guard.is_lock_lost()) {
+        migration_locks_lost(bucket, path)
+    } else {
+        err
+    }
 }
 
 /// Migrates IAM config from legacy meta bucket `config/iam/` to RustFS meta bucket.
@@ -777,69 +802,16 @@ mod tests {
     async fn migrates_real_minio_bucket_metadata_end_to_end() {
         use crate::bucket::metadata::{BUCKET_METADATA_FILE, BucketMetadata};
         use crate::config::com::read_config;
-        use crate::disk::endpoint::Endpoint;
         use crate::disk::{BUCKET_META_PREFIX, MIGRATING_META_BUCKET, RUSTFS_META_BUCKET};
-        use crate::layout::endpoints::{EndpointServerPools, Endpoints, PoolEndpoints};
         use crate::object_api::{ObjectOptions, PutObjReader};
-        use crate::runtime::instance::InstanceContext;
-        use crate::storage_api_contracts::bucket::{BucketOperations, BucketOptions, MakeBucketOptions};
+        use crate::storage_api_contracts::bucket::{BucketOperations, MakeBucketOptions};
         use crate::storage_api_contracts::object::{ObjectIO, ObjectOperations};
-        use crate::store::{ECStore, init_local_disks_with_instance_ctx};
         use rustfs_utils::path::SLASH_SEPARATOR;
-        use std::sync::Arc;
         use tokio::fs;
-        use tokio_util::sync::CancellationToken;
-        use uuid::Uuid;
 
         let blob = decode_hex(include_str!("../../tests/fixtures/minio/bucket_metadata.blob.hex"));
 
-        // --- Stand up a throwaway 4-drive local ECStore. ---
-        let base = std::path::PathBuf::from(format!("/tmp/rustfs_minio_migrate_test_{}", Uuid::new_v4()));
-        let disk_paths: Vec<_> = (1..=4).map(|i| base.join(format!("disk{i}"))).collect();
-        for p in &disk_paths {
-            fs::create_dir_all(p).await.unwrap();
-        }
-        let mut endpoints = Vec::new();
-        for (i, p) in disk_paths.iter().enumerate() {
-            let mut ep = Endpoint::try_from(p.to_str().unwrap()).unwrap();
-            ep.set_pool_index(0);
-            ep.set_set_index(0);
-            ep.set_disk_index(i);
-            endpoints.push(ep);
-        }
-        let endpoint_pools = EndpointServerPools(vec![PoolEndpoints {
-            legacy: false,
-            set_count: 1,
-            drives_per_set: 4,
-            endpoints: Endpoints::from(endpoints),
-            cmd_line: "minio-migrate-test".to_string(),
-            platform: format!("OS: {} | Arch: {}", std::env::consts::OS, std::env::consts::ARCH),
-        }]);
-        // Isolated instance context: this test deletes its disks at the end,
-        // and dead entries in the shared registry break other cached envs.
-        let instance_ctx = Arc::new(InstanceContext::new());
-        init_local_disks_with_instance_ctx(&instance_ctx, endpoint_pools.clone())
-            .await
-            .unwrap();
-        let ecstore = ECStore::new_with_instance_ctx(
-            "127.0.0.1:0".parse().unwrap(),
-            endpoint_pools,
-            CancellationToken::new(),
-            instance_ctx,
-        )
-        .await
-        .unwrap();
-        let existing: Vec<String> = ecstore
-            .list_bucket(&BucketOptions {
-                no_metadata: true,
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|b| b.name)
-            .collect();
-        crate::bucket::metadata_sys::init_bucket_metadata_sys(ecstore.clone(), existing).await;
+        let (base, disk_paths, ecstore) = minio_migration_store().await;
 
         super::try_migrate_bucket_metadata(ecstore.clone())
             .await
@@ -919,5 +891,247 @@ mod tests {
         assert!(!bm.replication_config_xml.is_empty(), "replication present");
 
         fs::remove_dir_all(&base).await.ok();
+    }
+
+    /// Throwaway 4-drive local ECStore with an initialized bucket metadata system.
+    async fn minio_migration_store() -> (std::path::PathBuf, Vec<std::path::PathBuf>, std::sync::Arc<crate::store::ECStore>) {
+        use crate::disk::endpoint::Endpoint;
+        use crate::layout::endpoints::{EndpointServerPools, Endpoints, PoolEndpoints};
+        use crate::runtime::instance::InstanceContext;
+        use crate::storage_api_contracts::bucket::{BucketOperations, BucketOptions};
+        use crate::store::{ECStore, init_local_disks_with_instance_ctx};
+        use std::sync::Arc;
+        use tokio::fs;
+        use tokio_util::sync::CancellationToken;
+        use uuid::Uuid;
+
+        let base = std::path::PathBuf::from(format!("/tmp/rustfs_minio_migrate_test_{}", Uuid::new_v4()));
+        let disk_paths: Vec<_> = (1..=4).map(|i| base.join(format!("disk{i}"))).collect();
+        for p in &disk_paths {
+            fs::create_dir_all(p).await.unwrap();
+        }
+        let mut endpoints = Vec::new();
+        for (i, p) in disk_paths.iter().enumerate() {
+            let mut ep = Endpoint::try_from(p.to_str().unwrap()).unwrap();
+            ep.set_pool_index(0);
+            ep.set_set_index(0);
+            ep.set_disk_index(i);
+            endpoints.push(ep);
+        }
+        let endpoint_pools = EndpointServerPools(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: 4,
+            endpoints: Endpoints::from(endpoints),
+            cmd_line: "minio-migrate-test".to_string(),
+            platform: format!("OS: {} | Arch: {}", std::env::consts::OS, std::env::consts::ARCH),
+        }]);
+        // Isolated instance context: these tests delete their disks at the end,
+        // and dead entries in the shared registry break other cached envs.
+        let instance_ctx = Arc::new(InstanceContext::new());
+        init_local_disks_with_instance_ctx(&instance_ctx, endpoint_pools.clone())
+            .await
+            .unwrap();
+        let ecstore = ECStore::new_with_instance_ctx(
+            "127.0.0.1:0".parse().unwrap(),
+            endpoint_pools,
+            CancellationToken::new(),
+            instance_ctx,
+        )
+        .await
+        .unwrap();
+        let existing: Vec<String> = ecstore
+            .list_bucket(&BucketOptions {
+                no_metadata: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|b| b.name)
+            .collect();
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(ecstore.clone(), existing).await;
+        (base, disk_paths, ecstore)
+    }
+
+    /// A node that starts while another one already serves the bucket must not
+    /// overwrite a record that a configuration writer publishes under the
+    /// bucket metadata transaction lock.
+    #[tokio::test]
+    async fn minio_metadata_migration_yields_to_a_bucket_metadata_writer() {
+        use super::acquire_transaction_lock_for_store;
+        use crate::bucket::metadata::BUCKET_METADATA_FILE;
+        use crate::config::com::read_config;
+        use crate::disk::{BUCKET_META_PREFIX, MIGRATING_META_BUCKET, RUSTFS_META_BUCKET};
+        use crate::object_api::{ObjectOptions, PutObjReader};
+        use crate::storage_api_contracts::bucket::{BucketOperations, MakeBucketOptions};
+        use crate::storage_api_contracts::object::{ObjectIO, ObjectOperations};
+        use tokio::fs;
+
+        let blob = decode_hex(include_str!("../../tests/fixtures/minio/bucket_metadata.blob.hex"));
+        let (base, disk_paths, ecstore) = minio_migration_store().await;
+        let bucket = "racing";
+        let meta_path = format!("{BUCKET_META_PREFIX}/{bucket}/{BUCKET_METADATA_FILE}");
+        ecstore.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        ecstore
+            .delete_object(RUSTFS_META_BUCKET, &meta_path, ObjectOptions::default())
+            .await
+            .expect("start from a bucket without native metadata");
+        for p in &disk_paths {
+            fs::create_dir_all(p.join(MIGRATING_META_BUCKET)).await.ok();
+        }
+        ecstore
+            .put_object(
+                MIGRATING_META_BUCKET,
+                &meta_path,
+                &mut PutObjReader::from_vec(blob),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("seed .minio.sys bucket metadata");
+
+        let writer = acquire_transaction_lock_for_store(ecstore.clone(), bucket, "test_bucket_metadata_writer")
+            .await
+            .expect("bucket metadata writer");
+        let buckets = vec![bucket.to_owned()];
+        let migration_store = ecstore.clone();
+        let mut migration =
+            tokio::spawn(async move { super::try_migrate_bucket_metadata_for_buckets(migration_store, &buckets).await });
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut migration).await;
+        assert!(
+            early.is_err(),
+            "migration must wait for the bucket metadata writer, finished with {early:?}"
+        );
+
+        let native = b"native record written under the transaction lock".to_vec();
+        ecstore
+            .put_object(
+                RUSTFS_META_BUCKET,
+                &meta_path,
+                &mut PutObjReader::from_vec(native.clone()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("writer publishes the native record");
+        drop(writer);
+        tokio::time::timeout(std::time::Duration::from_secs(10), migration)
+            .await
+            .expect("migration finishes after the writer")
+            .expect("migration task")
+            .expect("migration skips the record the writer published");
+        assert_eq!(
+            read_config(ecstore.clone(), &meta_path).await.expect("read native record"),
+            native,
+            "migration must not overwrite the writer's record"
+        );
+
+        fs::remove_dir_all(&base).await.ok();
+    }
+
+    /// Seeds a bucket whose metadata exists only in `.minio.sys`.
+    async fn seed_legacy_only_bucket(
+        ecstore: &std::sync::Arc<crate::store::ECStore>,
+        disk_paths: &[std::path::PathBuf],
+        bucket: &str,
+    ) -> String {
+        use crate::bucket::metadata::BUCKET_METADATA_FILE;
+        use crate::disk::{BUCKET_META_PREFIX, MIGRATING_META_BUCKET, RUSTFS_META_BUCKET};
+        use crate::object_api::{ObjectOptions, PutObjReader};
+        use crate::storage_api_contracts::bucket::{BucketOperations, MakeBucketOptions};
+        use crate::storage_api_contracts::object::{ObjectIO, ObjectOperations};
+        let blob = decode_hex(include_str!("../../tests/fixtures/minio/bucket_metadata.blob.hex"));
+        let meta_path = format!("{BUCKET_META_PREFIX}/{bucket}/{BUCKET_METADATA_FILE}");
+        ecstore.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        ecstore
+            .delete_object(RUSTFS_META_BUCKET, &meta_path, ObjectOptions::default())
+            .await
+            .expect("start from a bucket without native metadata");
+        for p in disk_paths {
+            tokio::fs::create_dir_all(p.join(MIGRATING_META_BUCKET)).await.ok();
+        }
+        ecstore
+            .put_object(
+                MIGRATING_META_BUCKET,
+                &meta_path,
+                &mut PutObjReader::from_vec(blob),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("seed .minio.sys bucket metadata");
+        meta_path
+    }
+
+    /// A plain bucket deletion holds only the bucket lifecycle writer. The
+    /// migration must wait for it and then skip the deleted bucket instead of
+    /// writing a record for it.
+    #[tokio::test]
+    async fn minio_metadata_migration_skips_a_bucket_deleted_under_the_lifecycle_lock() {
+        use crate::storage_api_contracts::bucket::{BucketOperations, DeleteBucketOptions};
+        let (base, disk_paths, ecstore) = minio_migration_store().await;
+        let bucket = "racing";
+        let meta_path = seed_legacy_only_bucket(&ecstore, &disk_paths, bucket).await;
+
+        let deleter = ecstore
+            .acquire_bucket_lifecycle_write_lock(bucket)
+            .await
+            .expect("bucket deletion lifecycle lock");
+        let buckets = vec![bucket.to_owned()];
+        let migration_store = ecstore.clone();
+        let mut migration =
+            tokio::spawn(async move { super::try_migrate_bucket_metadata_for_buckets(migration_store, &buckets).await });
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut migration).await;
+        assert!(early.is_err(), "migration must wait for the bucket deletion, finished with {early:?}");
+
+        ecstore
+            .delete_bucket(
+                bucket,
+                &DeleteBucketOptions {
+                    no_lock: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("delete the bucket under the lifecycle lock");
+        drop(deleter);
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), migration)
+            .await
+            .expect("migration finishes after the deletion")
+            .expect("migration task")
+            .expect("migration skips the deleted bucket");
+        assert!(
+            !super::migration_target_exists(ecstore.as_ref(), &meta_path)
+                .await
+                .expect("probe native record"),
+            "migration must not write a record for a deleted bucket"
+        );
+
+        tokio::fs::remove_dir_all(&base).await.ok();
+    }
+
+    /// Startup lists buckets at read quorum. With the bucket volume on only
+    /// half of an even set, the migration must still find the bucket.
+    #[tokio::test]
+    async fn minio_metadata_migration_finds_a_bucket_at_read_quorum() {
+        let (base, disk_paths, ecstore) = minio_migration_store().await;
+        let bucket = "halfset";
+        let meta_path = seed_legacy_only_bucket(&ecstore, &disk_paths, bucket).await;
+        for p in &disk_paths[..2] {
+            tokio::fs::remove_dir_all(p.join(bucket))
+                .await
+                .expect("drop the bucket volume from half the set");
+        }
+
+        super::try_migrate_bucket_metadata_for_buckets(ecstore.clone(), &[bucket.to_owned()])
+            .await
+            .expect("migration succeeds at read quorum");
+        assert!(
+            super::migration_target_exists(ecstore.as_ref(), &meta_path)
+                .await
+                .expect("probe native record"),
+            "migration must write the record of a bucket present at read quorum"
+        );
+
+        tokio::fs::remove_dir_all(&base).await.ok();
     }
 }
