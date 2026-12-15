@@ -185,6 +185,28 @@ static FRESH_CAPACITY_PROBE_PERMIT: std::sync::LazyLock<Arc<Semaphore>> =
 
 const DELETED_OBJECTS_CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 5);
 const STALE_TMP_OBJECT_EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
+// Coalesce bursts of retired directories without adding a task or a timer per write.
+// Bound each early pass so one busy disk cannot monopolize the shared GC worker.
+const TRASH_BATCH_DELAY: Duration = Duration::from_millis(250);
+const TRASH_BATCH_LIMIT: usize = 256;
+
+enum DiskCleanup {
+    Periodic,
+    TrashBatch(Arc<Notify>),
+}
+
+impl DiskCleanup {
+    async fn next(interval: &mut tokio::time::Interval, pending: &Arc<Notify>) -> Self {
+        tokio::select! {
+            biased;
+            _ = interval.tick() => Self::Periodic,
+            _ = async {
+                pending.notified().await;
+                tokio::time::sleep(TRASH_BATCH_DELAY).await;
+            } => Self::TrashBatch(pending.clone()),
+        }
+    }
+}
 
 #[cfg(test)]
 tokio::task_local! {
@@ -9234,6 +9256,7 @@ pub struct LocalDisk {
     // pub format_last_check: Mutex<Option<OffsetDateTime>>,
     startup_cleanup_ready: Arc<AtomicU32>,
     startup_cleanup_notify: Arc<Notify>,
+    pending_trash: Arc<Notify>,
     exit_signal: Option<tokio::sync::broadcast::Sender<()>>,
     io_backend: Arc<dyn LocalIoBackend>,
     file_sync_permits: Arc<Semaphore>,
@@ -10145,6 +10168,7 @@ impl LocalDisk {
             current_dir: Arc::new(OnceLock::new()),
             startup_cleanup_ready,
             startup_cleanup_notify,
+            pending_trash: Arc::new(Notify::new()),
             exit_signal: None,
             io_backend: build_local_io_backend(
                 io_root.clone(),
@@ -10208,6 +10232,7 @@ impl LocalDisk {
             #[cfg(target_os = "linux")]
             disk.mount_lease.clone(),
             disk.multipart_index.clone(),
+            disk.pending_trash.clone(),
             exit_rx,
         ));
         debug!(
@@ -10227,6 +10252,7 @@ impl LocalDisk {
         publication_root: os::PublicationRoot,
         #[cfg(target_os = "linux")] mount_lease: Arc<std::fs::File>,
         multipart_index: Arc<multipart_index::IndexOwner>,
+        pending_trash: Arc<Notify>,
         mut exit_rx: tokio::sync::broadcast::Receiver<()>,
     ) {
         // The multipart index bootstrap rides this task instead of its own:
@@ -10244,7 +10270,7 @@ impl LocalDisk {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = interval.tick() => {
+                cleanup = DiskCleanup::next(&mut interval, &pending_trash) => {
                     let root = root.clone();
                     let publication_root = publication_root.clone();
                     #[cfg(target_os = "linux")]
@@ -10254,7 +10280,7 @@ impl LocalDisk {
                         // attached to the original mount after LocalDisk drops.
                         #[cfg(target_os = "linux")]
                         let _mount_lease = mount_lease;
-                        if let Err(err) = Self::cleanup_deleted_objects(root.clone(), &budget).await {
+                        if let Err(err) = Self::cleanup_deleted_objects(root.clone(), &budget, &cleanup).await {
                             error!(
                                 event = EVENT_DISK_LOCAL_BACKGROUND_CLEANUP,
                                 component = LOG_COMPONENT_ECSTORE,
@@ -10264,6 +10290,9 @@ impl LocalDisk {
                                 error = ?err,
                                 "Disk local background cleanup failed"
                             );
+                        }
+                        if matches!(cleanup, DiskCleanup::TrashBatch(_)) {
+                            return Ok(());
                         }
                         if let Err(err) = Self::cleanup_stale_tmp_objects(root.clone(), &publication_root, &budget).await {
                             error!(
@@ -10478,7 +10507,11 @@ impl LocalDisk {
         Ok(())
     }
 
-    async fn cleanup_deleted_objects(root: PathBuf, budget: &super::cleanup_runtime::GcBudget) -> Result<()> {
+    async fn cleanup_deleted_objects(
+        root: PathBuf,
+        budget: &super::cleanup_runtime::GcBudget,
+        cleanup: &DiskCleanup,
+    ) -> Result<()> {
         let trash = Self::meta_path(&root, RUSTFS_META_TMP_DELETED_BUCKET);
         let mut entries = match budget.step(async { Ok(fs::read_dir(&trash).await?) }).await {
             Ok(entries) => entries,
@@ -10490,6 +10523,7 @@ impl LocalDisk {
             }
         };
 
+        let mut processed = 0;
         loop {
             let more = budget
                 .step(async {
@@ -10502,6 +10536,14 @@ impl LocalDisk {
                 .await?;
             if !more {
                 break;
+            }
+            if let DiskCleanup::TrashBatch(pending) = cleanup {
+                processed += 1;
+                if processed == TRASH_BATCH_LIMIT {
+                    // There may be a tail even if the last writer has already stopped.
+                    pending.notify_one();
+                    break;
+                }
             }
         }
 
@@ -12034,8 +12076,6 @@ impl LocalDisk {
             return Ok(false);
         }
 
-        // TODO(backlog): make disk space checks and trash cleanup event-driven instead of poll-based
-
         let multipart_check = match prechecked_multipart {
             Some(prechecked) => prechecked,
             None => self.multipart_delete_check(delete_path, true)?,
@@ -12230,6 +12270,11 @@ impl LocalDisk {
             return Err(err);
         }
 
+        if recursive {
+            // Only the detached trash directory is swept. The worker never follows a
+            // source path, which may already belong to a newer generation.
+            self.pending_trash.notify_one();
+        }
         Ok(ancestors_pruned)
     }
 
