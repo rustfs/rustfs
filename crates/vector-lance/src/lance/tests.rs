@@ -36,7 +36,7 @@ fn dimension() -> NonZeroU32 {
 }
 
 async fn fixture() -> (Manifest, Bytes) {
-    let mut manifest = empty_manifest(dimension(), false, 1, HashMap::new()).unwrap();
+    let mut manifest = empty_manifest(dimension(), 1, HashMap::new()).unwrap();
     manifest.timestamp_nanos = 1_700_000_000_000_000_000;
     let bytes = encode_manifest(&mut manifest, None, None, write_manifest_file_to_path)
         .await
@@ -46,7 +46,7 @@ async fn fixture() -> (Manifest, Bytes) {
 
 async fn validate(bytes: Bytes) -> Result<ValidatedLanceManifest, LanceManifestError> {
     let identity = ManifestContentIdentity::from_bytes(&bytes);
-    ValidatedLanceManifest::read_and_validate(bytes, &identity, dimension(), false, 1, &HashMap::new(), 1024 * 1024).await
+    ValidatedLanceManifest::read_and_validate(bytes, &identity, dimension(), 1, &HashMap::new(), 1024 * 1024).await
 }
 
 #[tokio::test]
@@ -64,12 +64,12 @@ async fn binary_manifest_roundtrip() {
     assert_eq!(validated.manifest(), &manifest);
     assert_eq!(validated.exact_file(), &bytes);
     assert_eq!(validated.content_identity().content_length(), bytes.len() as u64);
-    assert_eq!(&validated.manifest().schema, &schema::vector_schema(dimension(), false).unwrap());
+    assert_eq!(&validated.manifest().schema, &schema::vector_schema(dimension()).unwrap());
 }
 
 #[tokio::test]
 async fn wrong_schema_rejected() {
-    let valid = ArrowSchema::from(&schema::vector_schema(dimension(), false).unwrap());
+    let valid = ArrowSchema::from(&schema::vector_schema(dimension()).unwrap());
     let base_fields: Vec<Field> = valid.fields().iter().map(|field| (**field).clone()).collect();
 
     let mut nullable_key = base_fields.clone();
@@ -95,7 +95,19 @@ async fn wrong_schema_rejected() {
     let mut swapped = base_fields.clone();
     swapped.swap(0, 1);
 
-    let wrong_fields = [nullable_key, wrong_dim, wrong_elem, wrong_meta, swapped];
+    let mut missing_terms = base_fields.clone();
+    missing_terms.pop();
+    let mut required_terms = base_fields;
+    required_terms[4] = Field::new("text_terms", DataType::Utf8, false);
+    let wrong_fields = [
+        nullable_key,
+        wrong_dim,
+        wrong_elem,
+        wrong_meta,
+        swapped,
+        missing_terms,
+        required_terms,
+    ];
     for fields in wrong_fields {
         let (mut manifest, _) = fixture().await;
         manifest.schema = Schema::try_from(&ArrowSchema::new(fields)).unwrap();
@@ -189,8 +201,7 @@ async fn same_size_candidate_replacement_rejected() {
     assert_eq!(original.len(), replacement.len());
     assert_ne!(original, replacement);
     let result =
-        ValidatedLanceManifest::read_and_validate(replacement, &identity, dimension(), false, 2, &HashMap::new(), 1024 * 1024)
-            .await;
+        ValidatedLanceManifest::read_and_validate(replacement, &identity, dimension(), 2, &HashMap::new(), 1024 * 1024).await;
     assert!(matches!(result, Err(LanceManifestError::DigestMismatch)));
 }
 
@@ -202,14 +213,13 @@ async fn exact_length_and_read_budget_enforced() {
         bytes.slice(..bytes.len() - 1),
         &identity,
         dimension(),
-        false,
         1,
         &HashMap::new(),
         1024 * 1024,
     )
     .await;
     assert!(matches!(result, Err(LanceManifestError::LengthMismatch { .. })));
-    let result = ValidatedLanceManifest::read_and_validate(bytes, &identity, dimension(), false, 1, &HashMap::new(), 1).await;
+    let result = ValidatedLanceManifest::read_and_validate(bytes, &identity, dimension(), 1, &HashMap::new(), 1).await;
     assert!(matches!(result, Err(LanceManifestError::ReadLimitExceeded { .. })));
 }
 
@@ -233,9 +243,9 @@ async fn unsupported_features_and_external_paths_rejected() {
 
 #[test]
 fn vector_dimension_limits_enforced() {
-    assert!(schema::vector_schema(NonZeroU32::new(4096).unwrap(), false).is_ok());
+    assert!(schema::vector_schema(NonZeroU32::new(4096).unwrap()).is_ok());
     assert!(matches!(
-        schema::vector_schema(NonZeroU32::new(4097).unwrap(), false),
+        schema::vector_schema(NonZeroU32::new(4097).unwrap()),
         Err(LanceManifestError::SchemaMismatch { .. })
     ));
 }
@@ -618,7 +628,7 @@ async fn descriptor_rejects_missing_optional_fields_and_reference_substitution()
     let resource = resource_identity();
     let index = index_spec();
     let metadata = manifest_metadata(&resource, &index).unwrap();
-    let mut manifest = empty_manifest(dimension(), false, 1, metadata.clone()).unwrap();
+    let mut manifest = empty_manifest(dimension(), 1, metadata.clone()).unwrap();
     let bytes = encode_manifest(&mut manifest, None, None, write_manifest_file_to_path)
         .await
         .unwrap();
@@ -995,7 +1005,7 @@ async fn catalog_vector_history_ignores_uncommitted_manifest() {
         .await
         .unwrap();
     let mut unpublished =
-        empty_manifest(dimension(), false, 999, manifest_metadata(&resource_identity(), &index_spec()).unwrap()).unwrap();
+        empty_manifest(dimension(), 999, manifest_metadata(&resource_identity(), &index_spec()).unwrap()).unwrap();
     let bytes = encode_manifest(&mut unpublished, None, None, write_manifest_file_to_path)
         .await
         .unwrap();
@@ -1042,6 +1052,26 @@ async fn catalog_vector_history_ignores_uncommitted_manifest() {
         .await
         .unwrap();
     assert_eq!(since.iter().map(|location| location.version).collect::<Vec<_>>(), vec![2]);
+    fixture
+        .adapter
+        .commit_empty_index(&access, fixture.request(5).await)
+        .await
+        .unwrap();
+    let bucket = access.bucket().storage_bucket_id().as_str();
+    let old_commit =
+        fixture
+            .store
+            .paths()
+            .commit_log_entry_path(bucket, access.table_id().as_str(), &uuid::Uuid::from_u128(4).to_string());
+    let key = (bucket.to_owned(), old_commit);
+    let reads = fixture.backend.state.lock().await.read_attempts.get(&key).copied();
+    let unchanged: Vec<_> = handler
+        .list_manifest_locations_since(&base, &store, 3)
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(unchanged.is_empty());
+    assert_eq!(fixture.backend.state.lock().await.read_attempts.get(&key).copied(), reads);
     let detached: Vec<_> = handler
         .list_detached_manifest_locations(&base, &store)
         .try_collect()
@@ -1079,7 +1109,7 @@ async fn catalog_prepared_manifest_rejects_stale_head_and_replacement() {
         .unwrap();
     let key = third.candidate_metadata().object_key().as_str();
     let mut replacement =
-        empty_manifest(dimension(), false, 4, manifest_metadata(&resource_identity(), &index_spec()).unwrap()).unwrap();
+        empty_manifest(dimension(), 4, manifest_metadata(&resource_identity(), &index_spec()).unwrap()).unwrap();
     let bytes = encode_manifest(&mut replacement, None, None, write_manifest_file_to_path)
         .await
         .unwrap();
@@ -1124,8 +1154,7 @@ async fn commit_after_checks_stable_predecessor_and_uses_writer() {
         version: predecessor.version,
         identity: "different-resource".into(),
     };
-    let mut manifest =
-        empty_manifest(dimension(), false, 2, manifest_metadata(&resource_identity(), &index_spec()).unwrap()).unwrap();
+    let mut manifest = empty_manifest(dimension(), 2, manifest_metadata(&resource_identity(), &index_spec()).unwrap()).unwrap();
     let result = handler
         .commit_after(
             &mut manifest,
@@ -3004,6 +3033,210 @@ async fn maintenance_request(
     }
 }
 
+type TestVectorAdapter = super::LanceManifestAdapter<crate::table_catalog::test_support::TestCatalogObjectBackend>;
+
+async fn text_request(
+    fixture: &CatalogFixture,
+    id: u128,
+) -> (
+    TestVectorAdapter,
+    crate::storage_api::vector::ManagedObjectAccess,
+    super::ManifestPrepareRequest,
+) {
+    let (adapter, access) = reopen_maintenance_adapter(fixture).await;
+    let resource = crate::table_catalog::CatalogResourceIdentity::try_new(
+        access.bucket().clone(),
+        access.table_id().clone(),
+        crate::table_catalog::CatalogFormat::Lance,
+    )
+    .unwrap();
+    let current = adapter.open_current(&access, &resource).await.unwrap();
+    let mut request = maintenance_request(fixture, &access, &current.info().index, id).await;
+    request.parts.operation = "text-build".into();
+    (adapter, access, request)
+}
+
+async fn update_fields(fixture: &CatalogFixture, id: u128, fields: &[(&str, Option<&str>)]) -> super::SearchConfiguration {
+    let (adapter, access, mut request) = text_request(fixture, id).await;
+    request.parts.operation = "update-metadata-configuration".into();
+    let fields = fields
+        .iter()
+        .map(|(key, language)| (key.to_string(), language.map(str::to_owned)))
+        .collect();
+    adapter
+        .update_metadata_configuration(&access, request, fields)
+        .await
+        .expect("publish metadata change")
+}
+
+async fn execute_text_batch(fixture: &CatalogFixture, id: u128) {
+    let (adapter, access, request) = text_request(fixture, id).await;
+    let snapshot = adapter.maintenance_base(&access, &request).await.expect("open checkpoint");
+    adapter.build_text_batch(snapshot, request).await.expect("commit checkpoint");
+}
+
+async fn verify_text_recovery(
+    adapter: &TestVectorAdapter,
+    recovery: super::ManifestPrepareRequest,
+    current: &super::ManifestPrepareRequest,
+) {
+    let head = &current.parts.expected_head;
+    let descriptor = head.format_descriptor().unwrap();
+    let reference = head.metadata().unwrap();
+    let request = || super::ManifestPrepareRequest {
+        parts: super::commit::clone_parts(&recovery.parts),
+        index: current.index.clone(),
+    };
+    let prepared = adapter
+        .prepare_exact_catalog_candidate(request(), reference, descriptor)
+        .await
+        .expect("reconstruct a committed checkpoint after restart");
+    assert_eq!(prepared.format_descriptor(), descriptor);
+    let base: LanceManifestDescriptorV1 =
+        serde_json::from_slice(recovery.parts.expected_head.format_descriptor().unwrap().payload()).unwrap();
+    let mut payload: LanceManifestDescriptorV1 = serde_json::from_slice(descriptor.payload()).unwrap();
+    assert_eq!(payload.numeric_eligible, base.numeric_eligible);
+    payload.numeric_eligible = Some(payload.numeric_eligible != Some(true));
+    let forged = crate::table_catalog::CatalogFormatDescriptor::try_new(
+        1,
+        crate::table_catalog::CatalogFormat::Lance,
+        descriptor.format_version(),
+        reference.clone(),
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        adapter.prepare_exact_catalog_candidate(request(), reference, &forged).await,
+        Err(LanceManifestError::ReferenceMismatch {
+            reason: "maintenance candidate differs from its logged descriptor"
+        })
+    ));
+}
+
+#[tokio::test]
+async fn text_build_reopens_checkpoints_and_preserves_concurrent_updates_and_history() {
+    let (fixture, _, _) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 3).await;
+    let (adapter, access, mut request) = text_request(&fixture, 700).await;
+    let resource = request.parts.resource_identity.clone();
+    request.parts.operation = "put-vectors".into();
+    let record = |key: &str, text: &str| {
+        dataset_record(key, [1., 2., 3.], Some(serde_json::json!({"private": [text, "other"], "body":"running"})))
+    };
+    let mut records = (0..32).map(|n| record(&format!("sample-{n}"), "common")).collect::<Vec<_>>();
+    records.extend([record("A", "amber"), record("B", "amber"), record("C", "fern")]);
+    let initial = adapter.put_vectors(&access, request, &records).await.unwrap();
+    let fields = &[("private", None), ("body", Some("en"))];
+    let (_, _, mut configuration) = text_request(&fixture, 701).await;
+    configuration.parts.operation = "update-metadata-configuration".into();
+    let search = update_fields(&fixture, 701, fields).await;
+    assert!(search.is_building("private") && search.is_building("body"));
+    let (adapter, access, stale) = text_request(&fixture, 702).await;
+    verify_text_recovery(&adapter, configuration, &stale).await;
+    let (_, _, recovery) = text_request(&fixture, 702).await;
+    let (other, _, competing) = text_request(&fixture, 703).await;
+    let base = adapter.maintenance_base(&access, &stale).await.unwrap();
+    let duplicate = other.maintenance_base(&access, &competing).await.unwrap();
+    let limit = NonZeroUsize::new(100).unwrap();
+    assert!(base.text_matches(&[("private", "amber")], limit, None).await.is_err());
+    adapter.build_text_batch(base, stale).await.unwrap();
+    assert!(other.build_text_batch(duplicate, competing).await.is_err());
+    let (adapter, access, mut request) = text_request(&fixture, 704).await;
+    let descriptor = request.parts.expected_head.format_descriptor().unwrap();
+    verify_text_recovery(&adapter, recovery, &request).await;
+    assert_eq!(
+        TestVectorAdapter::text_build_checkpoint(descriptor).unwrap(),
+        Some((uuid::Uuid::from_u128(701), 1))
+    );
+    request.parts.operation = "delete-vectors".into();
+    adapter
+        .delete_vectors(&access, request, &["A".into(), "B".into()])
+        .await
+        .unwrap();
+    let (adapter, access, mut request) = text_request(&fixture, 705).await;
+    request.parts.operation = "put-vectors".into();
+    adapter
+        .put_vectors(&access, request, &[record("A", "cedar"), record("D", "amber")])
+        .await
+        .unwrap();
+    execute_text_batch(&fixture, 706).await;
+    let (adapter, access, obsolete) = text_request(&fixture, 707).await;
+    let stale_activation = adapter.maintenance_base(&access, &obsolete).await.unwrap();
+    let (_, _, recovery) = text_request(&fixture, 708).await;
+    execute_text_batch(&fixture, 708).await;
+    let (latest, access, request) = text_request(&fixture, 709).await;
+    verify_text_recovery(&latest, recovery, &request).await;
+    let active = latest.open_current(&access, &resource).await.unwrap();
+    assert!(active.info().index.search.build.is_none());
+    for (text, key) in [("amber", "D"), ("cedar", "A"), ("fern", "C")] {
+        let hits = active.text_matches(&[("private", text)], limit, None).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, key);
+    }
+    assert_eq!(active.text_matches(&[("body", "run")], limit, None).await.unwrap().len(), 35);
+    let old = latest
+        .open_committed_version(&access, &resource, NonZeroU64::new(initial.info().manifest_version).unwrap())
+        .await
+        .unwrap();
+    assert!(old.info().index.search.fields.is_empty());
+    assert_eq!(old.get(&["B".into()], all_vector_fields()).await.unwrap().len(), 1);
+    let references = latest
+        .collect_references(
+            request.parts.expected_head.metadata().unwrap(),
+            request.parts.expected_head.format_descriptor().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(references.contains(&old.info().reference));
+    let removed = update_fields(&fixture, 710, &[("private", None)]).await;
+    assert!(removed.build.is_none());
+    let readded = update_fields(&fixture, 711, &[("private", None), ("body", None)]).await;
+    assert!(readded.is_building("body"));
+    assert!(adapter.build_text_batch(stale_activation, obsolete).await.is_err());
+    let (latest, access, _) = text_request(&fixture, 712).await;
+    let current = latest.open_current(&access, &resource).await.unwrap();
+    assert_eq!(current.text_matches(&[("private", "fern")], limit, None).await.unwrap().len(), 1);
+    assert!(
+        current
+            .text_matches(&[("private", "fern"), ("body", "run")], limit, None)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn text_empty_index_removal_and_readdition_use_the_same_nullable_column() {
+    let (fixture, _, _) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 3).await;
+    assert!(update_fields(&fixture, 720, &[("private", None)]).await.build.is_none());
+    assert!(update_fields(&fixture, 721, &[]).await.fields.is_empty());
+    let (adapter, access, mut request) = text_request(&fixture, 722).await;
+    request.parts.operation = "put-vectors".into();
+    let resource = request.parts.resource_identity.clone();
+    let records = [
+        dataset_record("key", [2., 3., 4.], Some(serde_json::json!({"private":"running"}))),
+        dataset_record("number", [1., 2., 3.], Some(serde_json::json!({"private":3}))),
+        dataset_record("missing", [4., 5., 6.], None),
+    ];
+    let snapshot = adapter.put_vectors(&access, request, &records).await.unwrap();
+    let limit = NonZeroUsize::new(3).unwrap();
+    assert!(snapshot.text_matches(&[("private", "running")], limit, None).await.is_err());
+    assert!(
+        update_fields(&fixture, 723, &[("private", Some("en"))])
+            .await
+            .is_building("private")
+    );
+    execute_text_batch(&fixture, 724).await;
+    execute_text_batch(&fixture, 725).await;
+    let (latest, access, _) = text_request(&fixture, 726).await;
+    let active = latest.open_current(&access, &resource).await.unwrap();
+    let hits = active.text_matches(&[("private", "run")], limit, None).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].key, "key");
+    assert_eq!(
+        active.get(&["key".to_owned()], all_vector_fields()).await.unwrap()[0].metadata,
+        records[0].metadata
+    );
+}
+
 fn ann_records(count: usize, dimensions: usize) -> Vec<super::VectorRecord> {
     (0..count)
         .map(|row| {
@@ -3393,6 +3626,32 @@ async fn maintenance_builds_and_refreshes_key_btree_for_ann_ineligible_vectors()
     let indices = refreshed.load_indices().await.unwrap();
     assert_ne!(Some(find_index(&indices, super::files::KEY_BTREE_INDEX_NAME)), previous_uuid);
     assert_eq!(find_index(&indices, super::files::ANN_INDEX_NAME), ann_uuid);
+
+    let key_uuid = find_index(&indices, super::files::KEY_BTREE_INDEX_NAME);
+    assert!(update_fields(&fixture, 99_995, &[("body", None)]).await.is_building("body"));
+    let (_, _, recovery) = text_request(&fixture, 99_996).await;
+    execute_text_batch(&fixture, 99_996).await;
+    let (reopened, access, mut request) = text_request(&fixture, 99_997).await;
+    verify_text_recovery(&reopened, recovery, &request).await;
+    request.parts.operation = "put-vectors".into();
+    let written = reopened
+        .put_vectors(
+            &access,
+            request,
+            &[dataset_record(
+                "key-1",
+                [1., 2., 3.],
+                Some(serde_json::json!({"body":"fresh"})),
+            )],
+        )
+        .await
+        .unwrap();
+    let indices = written.dataset.load_indices().await.unwrap();
+    assert_eq!(find_index(&indices, super::files::KEY_BTREE_INDEX_NAME), key_uuid);
+    assert_eq!(find_index(&indices, super::files::ANN_INDEX_NAME), ann_uuid);
+    let values = written.get(&["key-1".into()], all_vector_fields()).await.unwrap();
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].data.as_deref(), Some([1., 2., 3.].as_slice()));
 }
 
 #[tokio::test]
@@ -3728,7 +3987,8 @@ async fn maintenance_restart_revalidates_exact_compaction_candidates() {
     let absent = maintenance_request(&fixture, &access, &index, 91_003).await;
     assert!(
         adapter
-            .prepare_existing_maintenance_candidate(absent)
+            .managed_store_for_test()
+            .discover_exact_candidate(&adapter.maintenance_stage_candidate_key(&absent).unwrap())
             .await
             .unwrap()
             .is_none()
@@ -3795,14 +4055,16 @@ async fn maintenance_restart_revalidates_exact_compaction_candidates() {
 
     let (restarted, access) = reopen_maintenance_adapter(&fixture).await;
     let reserved = restarted
-        .prepare_existing_maintenance_candidate(reserved_request)
+        .prepare_exact_catalog_candidate(
+            reserved_request,
+            rewrite_request.parts.expected_head.metadata().unwrap(),
+            rewrite_request.parts.expected_head.format_descriptor().unwrap(),
+        )
         .await
-        .unwrap()
         .expect("exact reservation candidate");
     let rewrite = restarted
-        .prepare_existing_maintenance_candidate(rewrite_request)
+        .prepare_exact_catalog_candidate(rewrite_request, before.metadata(), before.format_descriptor())
         .await
-        .unwrap()
         .expect("exact rewrite candidate");
     assert_ne!(reserved.commit_id(), rewrite.commit_id());
     assert_eq!(rewrite.candidate_metadata(), &final_reference);
@@ -4178,7 +4440,7 @@ async fn d02_unchanged_head_keeps_manifest_version_mismatch() {
     let fixture = catalog_fixture().await;
     let request = fixture.request(703).await;
     let handler = fixture.adapter.handler(Some(request));
-    let mut manifest = empty_manifest(dimension(), false, 99, HashMap::new()).unwrap();
+    let mut manifest = empty_manifest(dimension(), 99, HashMap::new()).unwrap();
     let base = Path::from(resource_identity().dataset_prefix().trim_end_matches('/'));
     let error = handler
         .commit(

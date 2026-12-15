@@ -599,6 +599,56 @@ pub struct VectorMaintenanceExecutionContext<B: TableCatalogObjectBackend> {
 #[cfg(any(test, feature = "test-support"))]
 use super::fault_observation::{self, VectorMaintenanceObservedPhase as ObservedPhase};
 
+/// Execute one bounded metadata build batch. The checkpoint comes from discovery.
+/// A concurrent write may advance the head without changing that checkpoint. The
+/// worker rereads the head under the batch lock before deriving the durable job ID.
+/// A duplicate after publication skips the completed checkpoint.
+///
+/// # Errors
+/// Returns a typed error on failed admission, persistence or execution. A lost
+/// result is resolved using the committed descriptor on the next discovery pass.
+pub fn execute_vector_text_build<B: TableCatalogObjectBackend>(
+    store: ObjectTableCatalogStore<B>,
+    resource: VectorMaintenanceResourceV1,
+    checkpoint: (Uuid, u64),
+    policy: VectorMaintenancePolicyV1,
+    worker: VectorMaintenanceWorker,
+    context: VectorMaintenanceExecutionContext<B>,
+    mut control: VectorMaintenanceControl,
+) -> BoxFuture<'static, Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError>> {
+    Box::pin(async move {
+        control.check_admission()?;
+        context.source.check_admission(&context.identity).await?;
+        let identity = resource.identity()?;
+        let namespace = Namespace::parse(resource.namespace()).map_err(|e| TableCatalogStoreError::Invalid(e.to_string()))?;
+        let name = CatalogName::parse(resource.name()).map_err(|e| TableCatalogStoreError::Invalid(e.to_string()))?;
+        let batch = store.begin_vector_text_batch(&identity).await?;
+        control.text_batch_fence = Some(TableCatalogObjectMutationFence::from_signals([batch.lock_lost_signal()]));
+        control.check_admission()?;
+        let observed = store.read_vector_maintenance_resource(&identity, &namespace, &name).await?;
+        let Some(head) = observed.head().filter(|head| *head.state() == TableCatalogEntryState::Active) else {
+            return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
+        };
+        if context.source.text_build_checkpoint(head)? != Some(checkpoint) {
+            return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
+        }
+        let semantic = VectorMaintenanceSemanticSpec::try_new(
+            resource.clone(),
+            VectorMaintenanceKind::TextBuild,
+            VectorMaintenanceOrigin::MetadataUpdate,
+            VectorMaintenanceInputV1::try_new(Some(head.clone()), None, None)?,
+            context.identity.clone(),
+            None,
+            policy,
+        )?;
+        control.check_admission()?;
+        let job = store.create_vector_text_job(semantic).await?;
+        let result = execute_vector_maintenance_job(store, resource, *job.job().job_id(), worker, context, control).await;
+        drop(batch);
+        result
+    })
+}
+
 pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
     store: ObjectTableCatalogStore<B>,
     resource: VectorMaintenanceResourceV1,
@@ -640,6 +690,14 @@ pub fn execute_vector_maintenance_job<B: TableCatalogObjectBackend>(
         let observed = store
             .read_vector_maintenance_resource(&resource_identity, &namespace, &name)
             .await?;
+        if *snapshot.job().kind() == VectorMaintenanceKind::TextBuild && control.text_batch_fence.is_none() {
+            // Periodic recovery only resolves stale results. Execution always enters
+            // through execute_vector_text_build with the resource batch lock.
+            if snapshot.job().input().base_head().as_ref() == observed.head() {
+                return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
+            }
+            source.authorize_preparation(&identity, &resource).await?;
+        }
         let condition = VectorMaintenanceClaimCondition::from_snapshot(&snapshot, observed);
         control.check_admission()?;
         source.check_admission(&identity).await?;

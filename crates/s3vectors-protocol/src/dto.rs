@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! S3 Vectors wire types. Query and text search shapes follow botocore model 6fef750439c40925c6eb527933ebfa1def1fbf05.
+//! S3 Vectors wire types. Query and text search shapes follow botocore model d28159a14c35553d13ce1009327e382eea981cf2.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -589,6 +589,47 @@ json_object! {
 
 json_object! {
     pub struct UpdateIndexModeOutput {}
+}
+
+json_object! {
+    pub struct UpdateMetadataConfigurationInput {
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present")]
+        pub vector_bucket_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present")]
+        pub index_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present")]
+        pub index_arn: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present")]
+        pub add: Option<MetadataConfigurationAdd>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present")]
+        pub delete: Option<MetadataConfigurationDelete>,
+    }
+}
+
+json_object! {
+    pub struct MetadataConfigurationAdd {
+        #[serde(default)]
+        pub text_search_configurations: Vec<TextSearchConfiguration>,
+    }
+}
+
+json_object! {
+    pub struct MetadataConfigurationDelete {
+        #[serde(default)]
+        pub text_search_configurations: Vec<TextSearchConfigurationKey>,
+    }
+}
+
+json_object! {
+    pub struct TextSearchConfigurationKey {
+        pub metadata_key: String,
+    }
+}
+
+json_object! {
+    pub struct UpdateMetadataConfigurationOutput {
+        pub index_arn: String,
+    }
 }
 
 json_object! {

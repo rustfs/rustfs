@@ -148,6 +148,18 @@ impl<B: TableCatalogObjectBackend> VectorEngine<B> {
         })
     }
 
+    pub(crate) fn update_metadata_configuration<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
+        request: VectorPrepareRequest,
+        fields: BTreeMap<String, Option<String>>,
+    ) -> BoxFuture<'a, Result<(), VectorDatasetError>> {
+        Box::pin(async move {
+            self.inner.update_metadata_configuration(access, request, fields).await?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn put_vectors<'a>(
         &'a self,
         access: &'a ManagedObjectAccess,

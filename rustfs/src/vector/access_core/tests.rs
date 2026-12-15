@@ -20,7 +20,7 @@ async fn bucket_policy_has_deny(policy: &BucketPolicy, args: &BucketPolicyArgs<'
 }
 
 #[test]
-fn vector_action_plan_covers_all_21_actions_and_additional_combinations() {
+fn vector_action_plan_covers_all_actions_and_additional_combinations() {
     for operation in Operation::ALL {
         assert_eq!(<&str>::from(primary_action(operation)), format!("s3vectors:{}", operation.name()));
         assert_eq!(required_actions(&request_for(operation)), vec![primary_action(operation)]);
@@ -137,6 +137,32 @@ fn vector_condition_sources_keep_current_tags_separate_from_request_and_effectiv
 }
 
 #[test]
+fn metadata_updates_bind_the_selected_index_and_requested_change() {
+    let fixture = ResourceFixture::new();
+    let operation = Operation::UpdateMetadataConfiguration;
+    let target = fixture.target(operation);
+    let request = request_for(operation);
+    validate_target(&request, &target, REGION).expect("matching index name");
+    let binding = BoundVectorRequest::new(request.clone(), Some(fixture.resource.clone()));
+    let Request::UpdateMetadataConfiguration(mut input) = request else { unreachable!() };
+    input.add.as_mut().expect("add change").text_search_configurations[0].metadata_key = "other".into();
+    assert!(
+        binding
+            .require_same(&Request::UpdateMetadataConfiguration(input.clone()), Some(&fixture.resource))
+            .is_err()
+    );
+    input.vector_bucket_name = None;
+    input.index_name = None;
+    input.index_arn = Some(resource_arn(REGION, test_support::BUCKET, test_support::INDEX));
+    validate_target(&Request::UpdateMetadataConfiguration(input.clone()), &target, REGION).expect("matching index ARN");
+    input.index_arn = Some(resource_arn(REGION, test_support::BUCKET, "other"));
+    assert!(matches!(
+        validate_target(&Request::UpdateMetadataConfiguration(input), &target, REGION),
+        Err(VectorAccessError::ResourceMismatch)
+    ));
+}
+
+#[test]
 fn vector_binding_refuses_other_region_account_request_and_recreated_identities() {
     let fixture = ResourceFixture::new();
     let request = request_for(Operation::GetVectors);
@@ -171,7 +197,7 @@ fn vector_binding_refuses_other_region_account_request_and_recreated_identities(
 }
 
 #[tokio::test]
-async fn vector_bpa_and_bucket_deny_cover_all_21_actions_including_owner_policy_operations() {
+async fn vector_bpa_and_bucket_deny_cover_all_actions_including_owner_policy_operations() {
     let fixture = ResourceFixture::new();
     let groups = None;
     for operation in Operation::ALL {

@@ -18,5 +18,6 @@ pub(crate) mod gateway_error_bridge;
 
 #[allow(unused_imports)]
 pub(crate) use rustfs_s3vectors_protocol::{
-    ErrorCode, MAX_REQUEST_BODY_BYTES, Operation, ProtocolError, Request, Response, Route, dto, gateway,
+    ErrorCode, MAX_REQUEST_BODY_BYTES, MAX_TEXT_SEARCH_CONFIGURATIONS, Operation, ProtocolError, Request, Response, Route, dto,
+    gateway,
 };

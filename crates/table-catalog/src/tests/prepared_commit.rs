@@ -169,6 +169,15 @@ async fn prepared_fixture() -> PreparedFixture {
 }
 
 async fn prepared_candidate(fixture: &PreparedFixture, commit_id: &str, bytes: &[u8]) -> PreparedCatalogCommit {
+    prepared_candidate_for_operation(fixture, commit_id, bytes, "append").await
+}
+
+pub(crate) async fn prepared_candidate_for_operation(
+    fixture: &PreparedFixture,
+    commit_id: &str,
+    bytes: &[u8],
+    operation: &str,
+) -> PreparedCatalogCommit {
     use crate::storage_api::table::managed::ManagedTableId;
     let resource = CatalogResourceIdentity::try_new(
         fixture.bucket.clone(),
@@ -203,7 +212,7 @@ async fn prepared_candidate(fixture: &PreparedFixture, commit_id: &str, bytes: &
             )
             .unwrap(),
             commit_id: CatalogCommitId::try_new(commit_id.to_string()).unwrap(),
-            operation: "append".to_string(),
+            operation: operation.to_string(),
             idempotency_key: Some(commit_id.to_string()),
             writer: None,
         },

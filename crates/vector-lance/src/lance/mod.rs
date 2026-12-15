@@ -32,7 +32,7 @@ pub use dataset::{DatasetError, ProjectedVector, QueryMatch, VectorProjection, V
 pub use initial::{decode_initialization_payload, encode_initialization_payload, plan_initial_manifest};
 #[cfg(any(test, feature = "test-support"))]
 pub use schema::VectorDistanceMetric;
-pub use schema::{SearchConfiguration, VectorIndexManifestSpec, VectorIndexMode};
+pub use schema::{SearchConfiguration, TextBuild, VectorIndexManifestSpec, VectorIndexMode};
 mod text;
 pub use text::TextMatch;
 

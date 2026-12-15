@@ -85,6 +85,8 @@ pub const ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT: &str = "RUSTFS_S3VECTORS_
 #[derive(Clone, Debug)]
 pub struct VectorMaintenanceRuntimeConfig {
     pub enabled: bool,
+    /// A server-local signal for required metadata builds, independent of periodic maintenance.
+    pub text_build_notify: Option<Arc<tokio::sync::Notify>>,
     pub execution_account: String,
     pub discovery_interval: Duration,
     pub pass_admission_budget: Duration,
@@ -108,6 +110,7 @@ pub struct VectorMaintenanceRuntimeConfig {
 impl Default for VectorMaintenanceRuntimeConfig {
     fn default() -> Self {
         Self {
+            text_build_notify: None,
             enabled: rustfs_config::DEFAULT_S3VECTORS_MAINTENANCE_ENABLE.is_enabled(),
             execution_account: String::new(),
             discovery_interval: Duration::from_secs(300),
@@ -132,6 +135,20 @@ impl Default for VectorMaintenanceRuntimeConfig {
 }
 
 impl VectorMaintenanceRuntimeConfig {
+    /// Convert the runtime lease and retry settings into the persisted policy.
+    ///
+    /// # Errors
+    /// Rejects settings outside the supported job policy limits.
+    pub fn job_policy(&self) -> TableCatalogStoreResult<VectorMaintenancePolicyV1> {
+        VectorMaintenancePolicyV1::try_new(
+            self.lease_duration.as_secs(),
+            self.heartbeat_interval.as_secs(),
+            self.max_attempts.get(),
+            self.retry_initial_backoff.as_secs(),
+            self.retry_max_backoff.as_secs(),
+        )
+    }
+
     /// Parse one instance's persisted snapshot. IAM admission remains instance-bound.
     pub fn from_server_config(config: &rustfs_config::server_config::Config) -> TableCatalogStoreResult<Self> {
         let mut runtime = Self::default();
@@ -256,6 +273,7 @@ pub struct VectorMaintenanceDiscoveryBudget {
     cancellation: CancellationToken,
     deadline: Instant,
     remaining_calls: AtomicUsize,
+    pub(super) text_build_only: bool,
 }
 
 impl VectorMaintenanceDiscoveryBudget {
@@ -264,7 +282,13 @@ impl VectorMaintenanceDiscoveryBudget {
             cancellation,
             deadline,
             remaining_calls: AtomicUsize::new(calls.get()),
+            text_build_only: false,
         }
+    }
+
+    /// Whether discovery is restricted to user-requested metadata builds.
+    pub fn text_build_only(&self) -> bool {
+        self.text_build_only
     }
 
     pub fn try_start_call(&self) -> bool {
@@ -458,6 +482,7 @@ pub struct VectorMaintenanceControl {
     pub admission_deadline: Instant,
     pub budgets: Arc<VectorMaintenanceBudgets>,
     dispatch: Option<Arc<VectorMaintenanceDispatchGuard>>,
+    pub(super) text_batch_fence: Option<TableCatalogObjectMutationFence>,
 }
 
 impl VectorMaintenanceControl {
@@ -467,6 +492,7 @@ impl VectorMaintenanceControl {
             admission_deadline,
             budgets,
             dispatch: None,
+            text_batch_fence: None,
         }
     }
 
@@ -482,7 +508,13 @@ impl VectorMaintenanceControl {
     }
 
     pub fn check_admission(&self) -> Result<(), VectorMaintenanceBudgetError> {
-        if self.stop_new_work.is_cancelled() || Instant::now() >= self.admission_deadline {
+        if self.stop_new_work.is_cancelled()
+            || Instant::now() >= self.admission_deadline
+            || self
+                .text_batch_fence
+                .as_ref()
+                .is_some_and(|fence| fence.ensure_held().is_err())
+        {
             return Err(VectorMaintenanceBudgetError::Stopped);
         }
         Ok(())

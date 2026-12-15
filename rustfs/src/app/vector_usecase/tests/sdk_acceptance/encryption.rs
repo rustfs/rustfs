@@ -413,10 +413,50 @@ async fn success_case(
     index: Option<EncryptionConfiguration>,
     expected: EncryptionConfiguration,
 ) {
-    let arn = create_index(fixture, server, bucket, index, expected).await;
+    let arn = create_index(fixture, server, bucket, index, expected.clone()).await;
     put_and_read(server, &arn).await;
     assert_configuration_stability(fixture, server, &arn).await;
-    snapshot(fixture, &arn, true).await;
+    let configuration = aws_sdk_s3vectors::types::TextSearchConfiguration::builder()
+        .metadata_key("group")
+        .build()
+        .unwrap();
+    let updated = server
+        .client
+        .update_metadata_configuration()
+        .index_arn(&arn)
+        .add(
+            aws_sdk_s3vectors::types::MetadataConfigurationAdd::builder()
+                .text_search_configurations(configuration)
+                .build(),
+        )
+        .send()
+        .await
+        .expect("configure search on the encrypted index");
+    assert_eq!(updated.index_arn(), Some(arn.as_str()));
+    fixture.request.text_build_batch(&arn).await;
+    fixture.request.text_build_batch(&arn).await;
+    let (peer, slot) = SdkServer::start_uninstalled(&fixture.request).await;
+    let app = &fixture.request.app;
+    assert!(slot.install(Arc::new(AppContext::new(app.object_store(), app.iam(), app.kms()))));
+    let hits = peer
+        .client
+        .query_vectors()
+        .index_arn(&arn)
+        .top_k(2)
+        .query_texts(
+            aws_sdk_s3vectors::types::QueryText::builder()
+                .metadata_key("group")
+                .text("alpha")
+                .build()
+                .unwrap(),
+        )
+        .send()
+        .await
+        .expect("read the published build from another server");
+    assert_eq!(hits.vectors().len(), 1);
+    assert_eq!(hits.vectors()[0].key(), "alpha");
+    peer.finish().await;
+    assert_snapshot_encryption(&snapshot(fixture, &arn, true).await, &expected);
     server
         .client
         .tag_resource()

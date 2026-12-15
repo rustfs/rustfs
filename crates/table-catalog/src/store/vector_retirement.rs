@@ -1371,7 +1371,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     };
                     let job = decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&stored.data)?;
                     for attempt in 1..=job.policy.max_attempts {
-                        for stage in ["ann-build", "reserve-fragments", "rewrite"] {
+                        for stage in job.kind().engine_stages() {
                             if let Ok(stage_id) = vector_maintenance_stage_commit_id(*job.job_id(), attempt, stage) {
                                 protected_commit_ids.insert(stage_id.as_str().to_owned());
                             }
@@ -1737,11 +1737,10 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .collect::<Vec<_>>();
             vector_committed_history_versions(&entry, &logs)?;
             let history = TableCommitHistoryIndex::new(&entry, logs.iter());
-            let names: &[&str] = match original.job.kind {
-                VectorMaintenanceKind::AnnBuild => &["ann-build"],
-                VectorMaintenanceKind::Compaction => &["reserve-fragments", "rewrite"],
-                _ => return Err(maintenance_error("maintenance job recovery requires an engine task")),
-            };
+            let names: &[&str] = original.job.kind.engine_stages();
+            if names.is_empty() {
+                return Err(maintenance_error("maintenance job recovery requires an engine task"));
+            }
             if recovery.stages.iter().map(|stage| stage.stage.as_str()).collect::<Vec<_>>() != names {
                 return Err(maintenance_error("recovery omits an exact engine stage"));
             }
@@ -3378,7 +3377,7 @@ fn active_gc_requires_finalization_time_of_the_successor() {
 
 impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     /// GC proof limits apply only to maintenance readers; an incomplete history is never returned.
-    fn read_vector_maintenance_commit_logs_bounded<'a>(
+    pub(super) fn read_vector_maintenance_commit_logs_bounded<'a>(
         &'a self,
         entry: &'a TableEntry,
     ) -> BoxFuture<'a, TableCatalogStoreResult<Vec<CommitLogEntry>>> {

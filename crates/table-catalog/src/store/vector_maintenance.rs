@@ -24,6 +24,25 @@ pub struct VectorMaintenanceJobSnapshot {
     etag: String,
     observed_object: CatalogMetadataRef,
 }
+impl VectorMaintenanceJobV1 {
+    fn interrupted_text_batch(&self, now: OffsetDateTime) -> TableCatalogStoreResult<bool> {
+        if self.kind != VectorMaintenanceKind::TextBuild {
+            return Ok(false);
+        }
+        match self.state {
+            VectorMaintenanceJobState::Running => {
+                let lease = self
+                    .lease
+                    .as_ref()
+                    .ok_or_else(|| maintenance_error("running text build lacks lease"))?;
+                Ok(vector_maintenance_timestamp(&lease.expires_at)? <= now)
+            }
+            VectorMaintenanceJobState::RecoveryRequired => Ok(true),
+            _ => Ok(false),
+        }
+    }
+}
+
 impl VectorMaintenanceJobSnapshot {
     pub fn observed_object(&self) -> &CatalogMetadataRef {
         &self.observed_object
@@ -245,7 +264,7 @@ pub struct VectorMaintenanceAbsentStageCandidate {
 #[cfg(any(test, feature = "test-support"))]
 impl VectorMaintenanceAbsentStageCandidate {
     pub fn try_new(stage: String, object_key: CatalogObjectKey) -> TableCatalogStoreResult<Self> {
-        if !matches!(stage.as_str(), "ann-build" | "reserve-fragments" | "rewrite") {
+        if !matches!(stage.as_str(), "text-build" | "ann-build" | "reserve-fragments" | "rewrite") {
             return Err(maintenance_error("unknown absent candidate stage"));
         }
         Ok(Self { stage, object_key })
@@ -464,6 +483,36 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 TableCatalogStoreError::Conflict("maintenance resource differs from the installed Vector bucket".into())
             })
     }
+    // Both modes acquire this resource-local lock before lifecycle, dispatch and GC locks.
+    // Publication still checks the exact resource identity and Catalog version.
+    fn text_build_lock_path(&self, resource: &CatalogResourceIdentity) -> TableCatalogStoreResult<String> {
+        self.maintenance_bucket(resource)?;
+        Ok(format!("{}text-build.lock", self.paths.vector_maintenance_prefix(resource)?))
+    }
+
+    /// Hold across one foreground write attempt while a text build is pending.
+    /// Acquire before opening the write snapshot. Dropping the guard releases the shared lock.
+    ///
+    /// # Errors
+    /// Returns an error for a different Vector scope or a failed lock acquisition.
+    pub async fn begin_vector_text_write(
+        &self,
+        resource: &CatalogResourceIdentity,
+    ) -> TableCatalogStoreResult<TableCatalogLockGuard> {
+        self.backend
+            .acquire_read_lock(self.catalog_bucket(), &self.text_build_lock_path(resource)?)
+            .await
+    }
+
+    pub(crate) async fn begin_vector_text_batch(
+        &self,
+        resource: &CatalogResourceIdentity,
+    ) -> TableCatalogStoreResult<TableCatalogLockGuard> {
+        self.backend
+            .acquire_write_lock(self.catalog_bucket(), &self.text_build_lock_path(resource)?)
+            .await
+    }
+
     fn maintenance_read_ref<'a>(
         &'a self,
         reference: &'a CatalogMetadataRef,
@@ -912,6 +961,153 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             ))
         })
     }
+    pub(crate) fn create_vector_text_job(
+        &self,
+        semantic: VectorMaintenanceSemanticSpec,
+    ) -> BoxFuture<'_, TableCatalogStoreResult<VectorMaintenanceJobSnapshot>> {
+        Box::pin(async move {
+            let spec = VectorMaintenanceJobSpec::from_semantic(semantic.clone())?;
+            let job = self.create_vector_maintenance_job(spec).await?;
+            if job.job.attempt < job.job.policy.max_attempts || !job.job.interrupted_text_batch(OffsetDateTime::now_utc())? {
+                return Ok(job);
+            }
+            // A user-requested build outlives the retry budget of any one worker job.
+            // The batch lock and exact base head still fence a new execution. A fresh
+            // job gives it a distinct immutable candidate and commit identity.
+            let retry = VectorMaintenanceSemanticSpec {
+                origin: VectorMaintenanceOrigin::MetadataRetry(Uuid::new_v4()),
+                ..semantic
+            };
+            self.create_vector_maintenance_job(VectorMaintenanceJobSpec::from_semantic(retry)?)
+                .await
+        })
+    }
+
+    // Called with the original dispatch writer, GC reader and job writer held.
+    // Once an exact predecessor has been superseded, no later CAS from that
+    // attempt can succeed. Prove its actual outcome before releasing the job.
+    async fn resolve_superseded_text_batch(
+        &self,
+        current: &VectorMaintenanceJobSnapshot,
+        observed: &VectorMaintenanceResourceSnapshot,
+        fence: &TableCatalogObjectMutationFence,
+    ) -> TableCatalogStoreResult<VectorMaintenanceJobV1> {
+        let resource = &observed.resource;
+        let job = &current.job;
+        let object = self.maintenance_read_ref(&observed.observed_object).await?;
+        let entry = match observed.state {
+            VectorMaintenanceResourceState::Active => {
+                serde_json::from_slice::<TableEntry>(&object.data).map_err(|error| maintenance_error(&error.to_string()))?
+            }
+            VectorMaintenanceResourceState::Deleted => {
+                let intent = serde_json::from_slice::<VectorIndexDeleteIntent>(&object.data)
+                    .map_err(|error| maintenance_error(&error.to_string()))?;
+                self.verify_vector_deleted_history(&intent, None).await?;
+                intent.deleted_entry.clone()
+            }
+            _ => return Err(TableCatalogStoreError::Conflict("text build resource is transitioning".into())),
+        };
+        let logs = self.read_vector_maintenance_commit_logs_bounded(&entry).await?;
+        vector_committed_history_versions(&entry, &logs)?;
+        let id = vector_maintenance_stage_commit_id(job.job_id, job.attempt, "text-build")?;
+        let path = self
+            .paths
+            .commit_log_entry_path(resource.storage_bucket_id(), resource.table_id().as_str(), id.as_str());
+        let work = VectorMaintenanceWork {
+            snapshot: current.clone(),
+            lease: VectorMaintenanceLeaseToken::from_job(job)?,
+        };
+        let result = if let Some(stored) = self
+            .backend
+            .read_object_limited(self.catalog_bucket(), &path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
+            .await?
+        {
+            let log: CommitLogEntry =
+                serde_json::from_slice(&stored.data).map_err(|error| maintenance_error(&error.to_string()))?;
+            if log.commit_id != id.as_str() || log.operation != "text-build" || !logs.contains(&log) {
+                return Err(TableCatalogStoreError::Conflict("text build stage history changed".into()));
+            }
+            let history = TableCommitHistoryIndex::new(&entry, logs.iter());
+            if history.proves_committed(&log) {
+                let base = job
+                    .input
+                    .base_head
+                    .as_ref()
+                    .ok_or_else(|| maintenance_error("text build base missing"))?;
+                let next = VectorMaintenanceHeadV1::from_stage_commit(base, &log)?;
+                // History also proves a pointer update whose final receipt write
+                // was interrupted. Only the finalized object has a stable digest.
+                let stored = if log.status == CommitLogStatus::Staged {
+                    let mut committed = log;
+                    committed.status = CommitLogStatus::Committed;
+                    let idempotency = committed.idempotency_key.as_ref().map(|key| {
+                        self.paths
+                            .commit_idempotency_entry_path(&entry.table_bucket, &entry.table_id, key)
+                    });
+                    self.finalize_commit_log_with_fence(&path, idempotency.as_deref(), &committed, Some(fence))
+                        .await?;
+                    let saved = self
+                        .backend
+                        .read_object_limited(self.catalog_bucket(), &path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
+                        .await?
+                        .ok_or_else(|| TableCatalogStoreError::NotFound("finalized text build log".into()))?;
+                    let verified: CommitLogEntry =
+                        serde_json::from_slice(&saved.data).map_err(|error| maintenance_error(&error.to_string()))?;
+                    if verified != committed {
+                        return Err(TableCatalogStoreError::Conflict("finalized text build log changed".into()));
+                    }
+                    saved
+                } else {
+                    stored
+                };
+                let reference = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(path)?, &stored)?;
+                let stage = VectorMaintenanceStageResultV1::try_new(
+                    "text-build".into(),
+                    id,
+                    Some(base.clone()),
+                    Some(next.binding.metadata),
+                    VectorMaintenanceStageOutcome::Committed,
+                    Some((&reference).into()),
+                )?;
+                Some(VectorMaintenanceResultV1::try_for_work(
+                    &work,
+                    VectorMaintenanceResultEffect::Published,
+                    vec![stage],
+                    vec![(&reference).into()],
+                    vec![],
+                    vec![],
+                    None,
+                )?)
+            } else if log.status == CommitLogStatus::Failed {
+                None
+            } else {
+                return Err(TableCatalogStoreError::Conflict("text build publication is unresolved".into()));
+            }
+        } else if logs.iter().any(|log| log.commit_id == id.as_str()) {
+            return Err(TableCatalogStoreError::Conflict("text build stage disappeared".into()));
+        } else {
+            None
+        };
+        let result = match result {
+            Some(result) => result,
+            None => VectorMaintenanceResultV1::try_for_work(
+                &work,
+                VectorMaintenanceResultEffect::NoWork,
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                Some(VectorMaintenanceNoWorkReason::Superseded),
+            )?,
+        };
+        let mut next = job.clone();
+        next.updated_at = result.finished_at.clone();
+        self.store_maintenance_result(resource, &mut next, result, fence).await?;
+        let proof = serde_json::json!({"result":next.result_ref,"head":observed.head});
+        maintenance_stamp(&mut next, "RECOVER", Some(job.revision), proof)?;
+        Ok(next)
+    }
+
     pub fn claim_vector_maintenance_job<'a>(
         &'a self,
         resource: &'a CatalogResourceIdentity,
@@ -968,7 +1164,26 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let claim_digest = maintenance_digest(&payload)?;
             let now = OffsetDateTime::now_utc();
             use VectorMaintenanceJobState as S;
-            if job.state == S::Running {
+            // The dispatch writer excludes the previous executor. An unchanged exact
+            // head proves this text batch has not advanced the checkpoint. Retrying
+            // uses a new attempt-specific commit ID and never reuses candidate files.
+            let interrupted_text = job.interrupted_text_batch(now)?;
+            if interrupted_text && job.input.base_head.as_ref() != observed.head() {
+                if observed != condition.expected_resource
+                    || job.revision != condition.expected_revision
+                    || job.attempt != condition.expected_attempt
+                    || job.lease.as_ref().map(|lease| lease.lease_id) != condition.expected_lease_id
+                {
+                    return Ok(VectorMaintenanceClaimOutcome::NotEligible(VectorMaintenanceNotEligible::ResourceChanged));
+                }
+                let next = self.resolve_superseded_text_batch(&current, &observed, &fence).await?;
+                let finished = self
+                    .maintenance_write_job(&current, &next, lock.write_commit_guards(), &fence)
+                    .await?;
+                return Ok(VectorMaintenanceClaimOutcome::Replay(Box::new(finished)));
+            }
+            let retry_text = interrupted_text && job.attempt < job.policy.max_attempts;
+            if job.state == S::Running && !retry_text {
                 let lease = job
                     .lease
                     .as_ref()
@@ -987,7 +1202,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 return Ok(VectorMaintenanceClaimOutcome::NotEligible(VectorMaintenanceNotEligible::Owned));
             }
             match job.state {
-                S::RecoveryRequired => {
+                S::RecoveryRequired if !retry_text => {
                     return Ok(VectorMaintenanceClaimOutcome::NotEligible(VectorMaintenanceNotEligible::RecoveryRequired));
                 }
                 S::Succeeded | S::Failed | S::ManualReview | S::PartialRecovered => {
@@ -1121,17 +1336,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     prior_dispatch_jobs,
                 }),
             };
-            let snapshot = self.read_vector_maintenance_job_with_guard(&guard).await?;
-            if snapshot.job.state != VectorMaintenanceJobState::Running
-                || snapshot.job.lease.as_ref().is_none_or(|l| {
-                    !vector_maintenance_timestamp(&l.expires_at).is_ok_and(|time| time > OffsetDateTime::now_utc())
-                })
-            {
-                return Err(TableCatalogStoreError::Conflict(
-                    "maintenance dispatch lease is no longer eligible".into(),
-                ));
-            }
-            guard.check_held()?;
+            self.check_vector_maintenance_lease(&guard).await?;
             Ok(guard)
         })
     }
@@ -1155,6 +1360,25 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             Ok(snapshot)
         })
     }
+    /// Verify the current lease immediately before admitting a maintenance publication.
+    ///
+    /// # Errors
+    /// Rejects revoked, superseded or expired dispatches.
+    pub async fn check_vector_maintenance_lease(&self, guard: &VectorMaintenanceDispatchGuard) -> TableCatalogStoreResult<()> {
+        let snapshot = self.read_vector_maintenance_job_with_guard(guard).await?;
+        let lease = snapshot
+            .job
+            .lease
+            .as_ref()
+            .ok_or_else(|| maintenance_error("missing maintenance lease"))?;
+        if snapshot.job.state != VectorMaintenanceJobState::Running
+            || vector_maintenance_timestamp(&lease.expires_at)? <= OffsetDateTime::now_utc()
+        {
+            return Err(TableCatalogStoreError::Conflict("maintenance publication lease expired".into()));
+        }
+        guard.check_held()
+    }
+
     pub fn heartbeat_vector_maintenance_job<'a>(
         &'a self,
         guard: &'a VectorMaintenanceDispatchGuard,
@@ -1737,26 +1961,45 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     "partial recovery must update the original task through the recovery method",
                 ));
             }
-            for reference in result
-                .commit_refs
-                .iter()
-                .chain(&result.retirement_refs)
-                .chain(&result.output_refs)
-            {
-                if !reference
-                    .object_key
-                    .starts_with(&self.paths.vector_maintenance_prefix(&guard.lease().resource)?)
+            if job.kind == VectorMaintenanceKind::TextBuild {
+                let id = vector_maintenance_stage_commit_id(job.job_id, job.attempt, "text-build")?;
+                let resource = &guard.lease().resource;
+                let path =
+                    self.paths
+                        .commit_log_entry_path(resource.storage_bucket_id(), resource.table_id().as_str(), id.as_str());
+                let ([reference], [stage]) = (result.commit_refs.as_slice(), result.stages.as_slice()) else {
+                    return Err(maintenance_error("text build result requires one exact stage"));
+                };
+                if result.effect != VectorMaintenanceResultEffect::Published
+                    || !result.retirement_refs.is_empty()
+                    || !result.output_refs.is_empty()
+                    || reference.object_key != path
+                    || stage.commit_ref.as_ref() != Some(reference)
+                    || stage.expected_head != job.input.base_head
                 {
-                    return Err(maintenance_error("maintenance result reference is outside the resource"));
+                    return Err(maintenance_error("text build proof differs from the admitted batch"));
                 }
-                self.maintenance_read_ref(&CatalogMetadataRef::try_from(reference)?).await?;
+            } else {
+                for reference in result
+                    .commit_refs
+                    .iter()
+                    .chain(&result.retirement_refs)
+                    .chain(&result.output_refs)
+                {
+                    if !reference
+                        .object_key
+                        .starts_with(&self.paths.vector_maintenance_prefix(&guard.lease().resource)?)
+                    {
+                        return Err(maintenance_error("maintenance result reference is outside the resource"));
+                    }
+                    self.maintenance_read_ref(&CatalogMetadataRef::try_from(reference)?).await?;
+                }
             }
             if result.effect == VectorMaintenanceResultEffect::Published {
-                let expected: &[&str] = match job.kind {
-                    VectorMaintenanceKind::AnnBuild => &["ann-build"],
-                    VectorMaintenanceKind::Compaction => &["reserve-fragments", "rewrite"],
-                    _ => return Err(maintenance_error("only engine tasks publish Dataset results")),
-                };
+                let expected: &[&str] = job.kind.engine_stages();
+                if expected.is_empty() {
+                    return Err(maintenance_error("only engine tasks publish Dataset results"));
+                }
                 if result.stages.iter().map(|stage| stage.stage.as_str()).collect::<Vec<_>>() != expected {
                     return Err(maintenance_error("publication result does not contain all task stages"));
                 }
@@ -1774,40 +2017,91 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 if CatalogHead::from_vector_entry(&entry)?.resource_identity() != guard.lease().resource() {
                     return Err(TableCatalogStoreError::Conflict("maintenance publication resource changed".into()));
                 }
-                let records = self
-                    .read_table_commit_logs(&entry)
-                    .await?
-                    .into_iter()
-                    .map(|(_, log)| log)
-                    .collect::<Vec<_>>();
-                let history = TableCommitHistoryIndex::new(&entry, records.iter());
-                for stage in &result.stages {
-                    let reference = stage
-                        .commit_ref
-                        .as_ref()
-                        .ok_or_else(|| maintenance_error("published stage lacks commit reference"))?;
-                    let log_bytes = self.maintenance_read_ref(&CatalogMetadataRef::try_from(reference)?).await?;
-                    let log: CommitLogEntry =
-                        serde_json::from_slice(&log_bytes.data).map_err(|e| maintenance_error(&e.to_string()))?;
-                    self.paths.validate_commit_entry(
-                        &log,
-                        guard.lease().resource.storage_bucket_id(),
-                        guard.lease().resource.table_id().as_str(),
-                    )?;
-                    if log.commit_id != stage.commit_id
-                        || !history.proves_committed(&log)
-                        || stage.candidate.as_ref() != log.vector_commit_binding.as_ref().map(|b| &b.candidate_metadata)
-                    {
-                        return Err(TableCatalogStoreError::Conflict(
-                            "publication stage is not proven by complete Catalog history".into(),
-                        ));
-                    }
-                }
+                self.maintenance_verify_stages(&entry, job, &result.stages).await?;
             }
             self.maintenance_verify_control_result(guard, job, result).await?;
             guard.check_held()
         })
     }
+    async fn maintenance_verify_stages(
+        &self,
+        entry: &TableEntry,
+        job: &VectorMaintenanceJobV1,
+        stages: &[VectorMaintenanceStageResultV1],
+    ) -> TableCatalogStoreResult<()> {
+        let mut historical = Vec::new();
+        for stage in stages {
+            let reference = stage
+                .commit_ref
+                .as_ref()
+                .ok_or_else(|| maintenance_error("published stage lacks commit reference"))?;
+            let log_bytes = self.maintenance_read_ref(&CatalogMetadataRef::try_from(reference)?).await?;
+            let log: CommitLogEntry = serde_json::from_slice(&log_bytes.data).map_err(|e| maintenance_error(&e.to_string()))?;
+            self.paths.validate_commit_entry(&log, &entry.table_bucket, &entry.table_id)?;
+            if log.commit_id != stage.commit_id
+                || stage.candidate.as_ref() != log.vector_commit_binding.as_ref().map(|b| &b.candidate_metadata)
+            {
+                return Err(TableCatalogStoreError::Conflict("publication stage differs from its log".into()));
+            }
+            if job.kind == VectorMaintenanceKind::TextBuild {
+                if log.status != CommitLogStatus::Committed || log.operation != "text-build" {
+                    return Err(TableCatalogStoreError::Conflict("text build publication is not finalized".into()));
+                }
+                let base = job
+                    .input
+                    .base_head
+                    .as_ref()
+                    .ok_or_else(|| maintenance_error("text build base missing"))?;
+                let next = VectorMaintenanceHeadV1::from_stage_commit(base, &log)?;
+                // The exact predecessor, immutable receipt and live successor prove
+                // this batch without listing the growing Catalog commit history.
+                if table_matches_committed_log(entry, &log) {
+                    continue;
+                }
+                if entry.generation <= next.generation {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "text build successor differs from the current head".into(),
+                    ));
+                }
+            }
+            historical.push(log);
+        }
+        if !historical.is_empty() {
+            let records = self.read_table_commit_logs(entry).await?;
+            let history = TableCommitHistoryIndex::new(entry, records.iter().map(|(_, log)| log));
+            if !historical.iter().all(|log| history.proves_committed(log)) {
+                return Err(TableCatalogStoreError::Conflict(
+                    "publication stage is not proven by complete Catalog history".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn store_maintenance_result(
+        &self,
+        resource: &CatalogResourceIdentity,
+        next: &mut VectorMaintenanceJobV1,
+        result: VectorMaintenanceResultV1,
+        fence: &TableCatalogObjectMutationFence,
+    ) -> TableCatalogStoreResult<()> {
+        let bytes = encode_vector_maintenance_record(&result)?;
+        let sha = hex_simd::encode_to_string(Sha256::digest(&bytes), hex_simd::AsciiCase::Lower);
+        let path = format!(
+            "{}results/{}/attempt-{}/{sha}.json",
+            self.paths.vector_maintenance_prefix(resource)?,
+            table_catalog_path_hash(&next.job_id.to_string()),
+            next.attempt
+        );
+        let reference = self.maintenance_write_immutable(resource, path, bytes, fence).await?;
+        next.state = VectorMaintenanceJobState::Succeeded;
+        next.result_ref = Some((&reference).into());
+        next.finished_at = Some(result.finished_at);
+        next.failure = None;
+        next.next_retry_at = None;
+        Ok(())
+    }
+
     pub fn finish_vector_maintenance_job<'a>(
         &'a self,
         guard: &'a VectorMaintenanceDispatchGuard,
@@ -1888,20 +2182,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .chain(guard.retained_loss_signals().into_iter().map(Some)),
             );
             if let Some(result) = result {
-                let bytes = encode_vector_maintenance_record(&result)?;
-                let sha = hex_simd::encode_to_string(Sha256::digest(&bytes), hex_simd::AsciiCase::Lower);
-                let path = format!(
-                    "{}results/{}/attempt-{}/{sha}.json",
-                    self.paths.vector_maintenance_prefix(&lease.resource)?,
-                    table_catalog_path_hash(&lease.job_id.to_string()),
-                    lease.attempt
-                );
-                let reference = self.maintenance_write_immutable(&lease.resource, path, bytes, &fence).await?;
-                next.state = VectorMaintenanceJobState::Succeeded;
-                next.result_ref = Some((&reference).into());
-                next.finished_at = Some(result.finished_at);
-                next.failure = None;
-                next.next_retry_at = None;
+                self.store_maintenance_result(&lease.resource, &mut next, result, &fence)
+                    .await?;
             }
             maintenance_stamp(&mut next, "FINISH", Some(expected_revision), request_payload)?;
             let path = self.paths.vector_maintenance_job_path(&lease.resource, lease.job_id)?;
@@ -2165,13 +2447,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Box::pin(async move {
             self.maintenance_dispatch_matches(guard)?;
             let resource = original.job.resource.identity()?;
-            if &resource != guard.lease().resource()
-                || !matches!(
-                    (original.job.kind, stage),
-                    (VectorMaintenanceKind::AnnBuild, "ann-build")
-                        | (VectorMaintenanceKind::Compaction, "reserve-fragments" | "rewrite")
-                )
-            {
+            if &resource != guard.lease().resource() || !original.job.kind.engine_stages().contains(&stage) {
                 return Err(maintenance_error("stage query differs from its original job"));
             }
             let id = vector_maintenance_stage_commit_id(original.job.job_id, original.job.attempt, stage)?;
@@ -2487,6 +2763,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 continuation(after)
             } else {
                 match phase {
+                    VectorMaintenanceResourceDiscoveryPhase::Entries if budget.text_build_only() => None,
                     VectorMaintenanceResourceDiscoveryPhase::Entries => Some(VectorMaintenanceResourceCursor {
                         bucket: bucket.clone(),
                         phase: VectorMaintenanceResourceDiscoveryPhase::CreateIntents,

@@ -184,11 +184,10 @@ impl MaintenanceExecutor {
                     },
                 )
                 .await?;
-            let names: &[&str] = match original.job().kind() {
-                VectorMaintenanceKind::AnnBuild => &["ann-build"],
-                VectorMaintenanceKind::Compaction => &["reserve-fragments", "rewrite"],
-                _ => return Err(TableCatalogStoreError::Invalid("recovery source is not an engine task".into()).into()),
-            };
+            let names: &[&str] = original.job().kind().engine_stages();
+            if names.is_empty() {
+                return Err(TableCatalogStoreError::Invalid("recovery source is not an engine task".into()).into());
+            }
             let mut expected = original
                 .job()
                 .input()
@@ -215,23 +214,20 @@ impl MaintenanceExecutor {
                         CatalogHead::from_maintenance_snapshot(original.job().resource(), &expected)?.expected_head(),
                     )
                     .map_err(maintenance_execution_error)?;
-                let Some(prepared) = adapter
-                    .prepare_existing_maintenance_candidate(request)
-                    .await
-                    .map_err(maintenance_execution_error)?
-                else {
-                    return Err(TableCatalogStoreError::Conflict("published stage candidate is absent".into()).into());
-                };
-                let candidate = prepared.candidate_metadata().clone();
                 let next = VectorMaintenanceHeadV1::from_stage_commit(&expected, &log)?;
-                if CatalogMetadataRef::try_from(&next.binding().metadata)? != candidate
-                    || CatalogFormatDescriptor::try_from(&next.binding().descriptor)? != *prepared.format_descriptor()
-                {
-                    return Err(TableCatalogStoreError::Conflict("published stage candidate differs from its log".into()).into());
-                }
-                let copied = catalog
-                    .copy_vector_maintenance_source_with_guard(&dispatch, &reference)
-                    .await?;
+                let candidate = CatalogMetadataRef::try_from(&next.binding().metadata)?;
+                let descriptor = CatalogFormatDescriptor::try_from(&next.binding().descriptor)?;
+                let prepared = adapter
+                    .prepare_exact_catalog_candidate(request, &candidate, &descriptor)
+                    .await
+                    .map_err(maintenance_execution_error)?;
+                let copied = if *original.job().kind() == VectorMaintenanceKind::TextBuild {
+                    reference
+                } else {
+                    catalog
+                        .copy_vector_maintenance_source_with_guard(&dispatch, &reference)
+                        .await?
+                };
                 stages.push(VectorMaintenanceStageResultV1::try_new(
                     (*stage).into(),
                     prepared.commit_id().clone(),

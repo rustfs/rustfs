@@ -78,6 +78,7 @@ impl HealTopologyFingerprintCache {
 /// Late-bound, per-server handle to the application context.
 #[derive(Default)]
 pub struct ServerContextSlot {
+    pub(crate) text_build_notify: Arc<tokio::sync::Notify>,
     app_context: ArcSwapOption<AppContext>,
     instance_ctx: Option<Arc<InstanceContext>>,
     #[cfg(feature = "internode-transport")]
@@ -106,8 +107,13 @@ impl rustfs_table_catalog::CatalogServerContext for ServerContextSlot {
 }
 
 impl ServerContextSlot {
+    pub(crate) fn notify_text_build(&self) {
+        self.text_build_notify.notify_one();
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            text_build_notify: Arc::default(),
             app_context: ArcSwapOption::const_empty(),
             instance_ctx: None,
             #[cfg(feature = "internode-transport")]

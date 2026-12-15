@@ -25,6 +25,12 @@ pub(super) struct GcContinuation {
 
 #[async_trait::async_trait]
 impl VectorMaintenanceSource for MaintenanceSource {
+    fn text_build_checkpoint(&self, head: &VectorMaintenanceHeadV1) -> TableCatalogStoreResult<Option<(uuid::Uuid, u64)>> {
+        let descriptor = CatalogFormatDescriptor::try_from(&head.binding().descriptor)?;
+        LanceManifestAdapter::<super::super::Backend>::text_build_checkpoint(&descriptor)
+            .map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))
+    }
+
     async fn check_admission(&self, expected: &VectorMaintenanceExecutionIdentityV1) -> TableCatalogStoreResult<()> {
         if expected != &self.identity {
             return Err(TableCatalogStoreError::Conflict(
@@ -66,7 +72,9 @@ impl VectorMaintenanceSource for MaintenanceSource {
         let mut targets = Vec::new();
         let mut failures = Vec::new();
         let mut emitted_resources = Vec::new();
-        if let Some(scan) = self.gc_scan.lock().clone() {
+        if !budget.text_build_only()
+            && let Some(scan) = self.gc_scan.lock().clone()
+        {
             emitted_resources.push(scan.resource.identity()?);
             targets.push(VectorMaintenanceTarget::PrepareGc {
                 resource: scan.resource.clone(),
@@ -137,7 +145,8 @@ impl VectorMaintenanceSource for MaintenanceSource {
                     let target = *target;
                     let resource = match &target {
                         VectorMaintenanceTarget::NewJob(spec) => spec.resource(),
-                        VectorMaintenanceTarget::ExistingJob { resource, .. }
+                        VectorMaintenanceTarget::TextBuild { resource, .. }
+                        | VectorMaintenanceTarget::ExistingJob { resource, .. }
                         | VectorMaintenanceTarget::Preparation { resource, .. }
                         | VectorMaintenanceTarget::PrepareRecovery { resource, .. }
                         | VectorMaintenanceTarget::InspectRetirementRecovery { resource, .. }
@@ -357,6 +366,23 @@ impl MaintenanceSource {
                 active.current_resource = Some(resource);
                 active.resource_stage = VectorMaintenanceResourceStage::ExistingJobs;
             }
+            if budget.text_build_only() {
+                // Metadata builds only need active Catalog entries. Their committed
+                // descriptors are the durable queue, including after a restart.
+                let observed = active
+                    .current_resource
+                    .take()
+                    .ok_or_else(|| TableCatalogStoreError::Invalid("missing text build resource".into()))?;
+                active.resource_stage = VectorMaintenanceResourceStage::OrphanGc;
+                let Some(head) = observed.head().filter(|head| *head.state() == TableCatalogEntryState::Active) else {
+                    return Ok(Advance::Continue);
+                };
+                let Some(checkpoint) = self.text_build_checkpoint(head)? else {
+                    return Ok(Advance::Continue);
+                };
+                let resource = VectorMaintenanceResourceV1::try_new(observed.resource(), observed.namespace(), observed.name())?;
+                return Ok(Advance::Target(Box::new(VectorMaintenanceTarget::TextBuild { resource, checkpoint })));
+            }
             if active.resource_stage == VectorMaintenanceResourceStage::Recovery
                 && let Some(previous) = active.current_resource.as_ref()
                 && previous.state() == VectorMaintenanceResourceState::Deleted
@@ -415,6 +441,14 @@ impl MaintenanceSource {
                                     job_id: *job.job().job_id(),
                                     expected_revision: *job.job().revision(),
                                 })
+                            } else if *job.job().kind() == VectorMaintenanceKind::TextBuild {
+                                (observed.head() != job.job().input().base_head().as_ref()
+                                    && (*job.job().state() == VectorMaintenanceJobState::RecoveryRequired
+                                        || (*job.job().state() == VectorMaintenanceJobState::Running && expired)))
+                                    .then_some(VectorMaintenanceTarget::ExistingJob {
+                                        resource,
+                                        job_id: *job.job().job_id(),
+                                    })
                             } else if matches!(
                                 job.job().kind(),
                                 VectorMaintenanceKind::AnnBuild | VectorMaintenanceKind::Compaction
@@ -538,6 +572,7 @@ impl MaintenanceSource {
                         .head()
                         .filter(|head| *head.entry_version() == 4 && *head.state() == TableCatalogEntryState::Active)
                     {
+                        Some(head) if self.text_build_checkpoint(head)?.is_some() => None,
                         Some(head) => Some(VectorMaintenanceTarget::NewJob(Box::new(VectorMaintenanceSemanticSpec::try_new(
                             resource,
                             kind,

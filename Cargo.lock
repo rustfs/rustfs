@@ -12414,6 +12414,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "percent-encoding",
+ "proptest",
  "rand 0.10.5",
  "regex",
  "rustfs-gateway",

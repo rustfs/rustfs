@@ -49,7 +49,7 @@ pub(super) struct VectorManifestBindingV1 {
     dimension: u32,
     distance_metric: VectorDistanceMetric,
     #[serde(default, skip_serializing_if = "super::SearchConfiguration::is_default")]
-    search: super::SearchConfiguration,
+    pub(super) search: super::SearchConfiguration,
     non_filterable_metadata_keys: Vec<String>,
     #[serde(deserialize_with = "deserialize_sha256")]
     encryption_descriptor_sha256: String,
@@ -143,11 +143,43 @@ pub(super) struct LanceManifestDescriptorV1 {
 }
 
 impl LanceManifestDescriptorV1 {
+    pub(super) fn text_build_checkpoint(descriptor: &CatalogFormatDescriptor) -> Result<Option<(Uuid, u64)>, LanceManifestError> {
+        let decoded = Self::decode_envelope(descriptor)?;
+        Ok(decoded.binding.search.build.map(|build| (build.id, build.completed_batches)))
+    }
+
+    pub(super) fn index_for_version(&self, index: &VectorIndexManifestSpec) -> VectorIndexManifestSpec {
+        VectorIndexManifestSpec {
+            search: self.binding.search.clone(),
+            ..index.clone()
+        }
+    }
+
+    pub(super) fn decode_snapshot(
+        descriptor: &CatalogFormatDescriptor,
+        resource: &CatalogResourceIdentity,
+        index: &VectorIndexManifestSpec,
+    ) -> Result<Self, LanceManifestError> {
+        let decoded = Self::decode_envelope(descriptor)?;
+        let mut selected = decoded.index_for_version(index);
+        selected.search.mode = index.search.mode;
+        decoded.binding.validate(resource, &selected)?;
+        validate_manifest_path(resource, descriptor.metadata(), decoded.manifest_version, None)?;
+        Ok(decoded)
+    }
+
     pub(super) fn decode(
         descriptor: &CatalogFormatDescriptor,
         resource: &CatalogResourceIdentity,
         index: &VectorIndexManifestSpec,
     ) -> Result<Self, LanceManifestError> {
+        let decoded = Self::decode_envelope(descriptor)?;
+        decoded.binding.validate(resource, index)?;
+        validate_manifest_path(resource, descriptor.metadata(), decoded.manifest_version, None)?;
+        Ok(decoded)
+    }
+
+    fn decode_envelope(descriptor: &CatalogFormatDescriptor) -> Result<Self, LanceManifestError> {
         if descriptor.encoding_version() != 1
             || descriptor.format() != CatalogFormat::Lance
             || !matches!(descriptor.format_version(), 1 | 2)
@@ -180,13 +212,22 @@ impl LanceManifestDescriptorV1 {
                 reason: "descriptor requires unsupported Lance features",
             });
         }
-        decoded.binding.validate(resource, index)?;
+        decoded.binding.search.validate()?;
+        if decoded.binding.search.build.as_ref().is_some_and(|build| {
+            decoded
+                .manifest_version
+                .checked_sub(build.source_version)
+                .is_none_or(|distance| distance <= build.completed_batches)
+        }) {
+            return Err(LanceManifestError::CorruptManifest {
+                reason: "text checkpoint is ahead of its manifest version",
+            });
+        }
         if decoded.metadata != LanceMetadataReferenceV1::from(descriptor.metadata()) || decoded.metadata.body_revision.is_none() {
             return Err(LanceManifestError::ReferenceMismatch {
                 reason: "descriptor payload differs from its exact Catalog reference",
             });
         }
-        validate_manifest_path(resource, descriptor.metadata(), decoded.manifest_version, None)?;
         Ok(decoded)
     }
 
@@ -195,7 +236,7 @@ impl LanceManifestDescriptorV1 {
         definition: &crate::table_catalog::VectorIndexDefinitionV1,
     ) -> Result<VectorIndexManifestSpec, LanceManifestError> {
         definition.validate()?;
-        let decoded: Self = serde_json::from_slice(head.format_descriptor().payload())?;
+        let decoded = Self::decode_envelope(head.format_descriptor())?;
         let index = VectorIndexManifestSpec {
             schema_version: decoded.binding.index_schema_version,
             dimension: NonZeroU32::new(decoded.binding.dimension).ok_or(LanceManifestError::SchemaMismatch {
@@ -206,10 +247,13 @@ impl LanceManifestDescriptorV1 {
             non_filterable_metadata_keys: decoded.binding.non_filterable_metadata_keys.iter().cloned().collect(),
             encryption_descriptor_sha256: definition.effective_encryption.descriptor_sha256()?,
         };
-        Self::decode(head.format_descriptor(), head.resource_identity(), &index)?;
-        index.validate()?;
-        super::initial::encode_initialization_payload(&index)?;
+        decoded.binding.validate(head.resource_identity(), &index)?;
+        validate_manifest_path(head.resource_identity(), head.metadata(), decoded.manifest_version, None)?;
         Ok(index)
+    }
+
+    pub(super) fn search(&self) -> &super::SearchConfiguration {
+        &self.binding.search
     }
 
     pub(super) fn manifest_version(&self) -> u64 {
@@ -256,7 +300,7 @@ fn parse_uuid<E: serde::de::Error>(value: String) -> Result<Uuid, E> {
     Ok(parsed)
 }
 
-fn deserialize_uuid<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Uuid, D::Error> {
+pub(super) fn deserialize_uuid<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Uuid, D::Error> {
     parse_uuid(String::deserialize(deserializer)?)
 }
 
@@ -357,16 +401,29 @@ impl ValidatedLanceManifest {
                 content_sha256: *reference.content_sha256().as_bytes(),
             };
             let metadata = manifest_metadata(resource, index)?;
-            let mut validated = Self::read_and_validate(
-                bytes,
-                &identity,
-                index.dimension,
-                !index.search.fields.is_empty(),
-                version,
-                &metadata,
-                max_manifest_bytes,
-            )
-            .await?;
+            let mut validated =
+                Self::read_and_validate(bytes, &identity, index.dimension, version, &metadata, max_manifest_bytes).await?;
+            if let Some(max) = validated.manifest.max_fragment_id
+                && validated
+                    .manifest
+                    .fragments
+                    .iter()
+                    .any(|fragment| fragment.id > u64::from(max))
+            {
+                return Err(LanceManifestError::CorruptManifest {
+                    reason: "fragment identifier exceeds the allocated range",
+                });
+            }
+            if let Some(build) = &index.search.build
+                && validated
+                    .manifest
+                    .max_fragment_id()
+                    .is_none_or(|max| build.max_fragment_id > max)
+            {
+                return Err(LanceManifestError::CorruptManifest {
+                    reason: "text build exceeds the allocated fragment range",
+                });
+            }
             super::files::manifest_objects(validated.manifest(), resource)?;
             super::files::validate_indices(&validated.indices, validated.manifest(), index)?;
             validated.bound_reference = Some(reference.clone());
@@ -460,7 +517,6 @@ impl ValidatedLanceManifest {
         bytes: Bytes,
         expected_content: &'a ManifestContentIdentity,
         dimension: NonZeroU32,
-        searchable: bool,
         expected_version: u64,
         expected_metadata: &'a HashMap<String, String>,
         max_manifest_bytes: u64,
@@ -509,7 +565,7 @@ impl ValidatedLanceManifest {
                     reason: "data storage format must be lance 2.2",
                 });
             }
-            schema::validate_schema(&manifest.schema, dimension, searchable)?;
+            schema::validate_schema(&manifest.schema, dimension)?;
             if &manifest.table_metadata != expected_metadata {
                 return Err(LanceManifestError::ResourceMismatch {
                     reason: "table metadata differs from the expected resource and index configuration",
@@ -622,12 +678,11 @@ impl ValidatedLanceManifest {
 
 pub(super) fn empty_manifest(
     dimension: NonZeroU32,
-    searchable: bool,
     version: u64,
     table_metadata: HashMap<String, String>,
 ) -> Result<Manifest, LanceManifestError> {
     let mut manifest = Manifest::new(
-        schema::vector_schema(dimension, searchable)?,
+        schema::vector_schema(dimension)?,
         Arc::new(Vec::new()),
         DataStorageFormat::new(ConcreteFileVersion::V2_2),
         HashMap::new(),

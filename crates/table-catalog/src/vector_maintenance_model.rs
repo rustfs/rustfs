@@ -357,6 +357,7 @@ maintenance_record! { VectorMaintenanceInputV1 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum VectorMaintenanceKind {
+    TextBuild,
     AnnBuild,
     Compaction,
     CommitRecovery,
@@ -364,6 +365,18 @@ pub enum VectorMaintenanceKind {
     DeleteRecovery,
     HistoryGc,
     OrphanGc,
+}
+
+impl VectorMaintenanceKind {
+    /// Ordered Catalog publication stages for engine tasks, including recovery.
+    pub fn engine_stages(self) -> &'static [&'static str] {
+        match self {
+            Self::TextBuild => &["text-build"],
+            Self::AnnBuild => &["ann-build"],
+            Self::Compaction => &["reserve-fragments", "rewrite"],
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +395,8 @@ pub enum VectorMaintenanceJobState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum VectorMaintenanceOrigin {
+    MetadataUpdate,
+    MetadataRetry(Uuid),
     Periodic,
     Recovery,
 }
@@ -453,6 +468,7 @@ pub enum VectorMaintenanceResultEffect {
 pub enum VectorMaintenanceNoWorkReason {
     NotDue,
     NoCandidates,
+    Superseded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -967,6 +983,13 @@ impl VectorMaintenanceSemanticSpec {
         use VectorMaintenanceKind as K;
         use VectorMaintenanceSourceKind as S;
         let valid = match self.kind {
+            K::TextBuild => {
+                (self.origin == VectorMaintenanceOrigin::MetadataUpdate
+                    || matches!(self.origin, VectorMaintenanceOrigin::MetadataRetry(id) if !id.is_nil()))
+                    && head.is_some_and(|h| matches!(h.entry_version, 3 | 4) && h.state == TableCatalogEntryState::Active)
+                    && source.is_none()
+                    && self.input.plan_ref.is_none()
+            }
             K::AnnBuild | K::Compaction => {
                 head.is_some_and(|h| h.entry_version == 4 && h.state == TableCatalogEntryState::Active) && source.is_none()
             }
@@ -1009,7 +1032,7 @@ pub fn vector_maintenance_job_ids(spec: &VectorMaintenanceSemanticSpec) -> Table
 pub fn vector_maintenance_stage_commit_id(job_id: Uuid, attempt: u16, stage: &str) -> TableCatalogStoreResult<CatalogCommitId> {
     nonnil(job_id)?;
     ensure(
-        (1..=10).contains(&attempt) && matches!(stage, "ann-build" | "reserve-fragments" | "rewrite"),
+        (1..=10).contains(&attempt) && matches!(stage, "text-build" | "ann-build" | "reserve-fragments" | "rewrite"),
         "invalid maintenance stage identity",
     )?;
     let bytes = maintenance_canonical_bytes(&serde_json::json!({"job_id":job_id,"attempt":attempt,"stage":stage}))?;
@@ -1159,7 +1182,7 @@ impl VectorMaintenanceRecord for VectorMaintenanceJobV1 {
 impl VectorMaintenanceRecord for VectorMaintenanceStageResultV1 {
     fn validate(&self) -> TableCatalogStoreResult<()> {
         ensure(
-            matches!(self.stage.as_str(), "ann-build" | "reserve-fragments" | "rewrite"),
+            matches!(self.stage.as_str(), "text-build" | "ann-build" | "reserve-fragments" | "rewrite"),
             "invalid maintenance stage name",
         )?;
         let id = Uuid::parse_str(&self.commit_id).map_err(|_| invalid("invalid stage commit ID"))?;
@@ -1220,7 +1243,10 @@ impl VectorMaintenanceRecord for VectorMaintenanceResultV1 {
             )?;
         }
         if self.stages.len() == 1 {
-            ensure(self.stages[0].stage == "ann-build", "incomplete maintenance stage collection")?;
+            ensure(
+                matches!(self.stages[0].stage.as_str(), "ann-build" | "text-build"),
+                "incomplete maintenance stage collection",
+            )?;
         }
         use VectorMaintenanceResultEffect as E;
         match self.effect {
