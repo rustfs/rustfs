@@ -5461,7 +5461,8 @@ mod tests {
         let mut allocator = load_allocator_locked(Arc::clone(&job.store), &allocator_path)
             .await
             .expect("read allocator before preparation");
-        assert_eq!(allocator.generation, SHARDED_BOOTSTRAP_GENERATION);
+        assert_eq!(allocator.issued_bytes().expect("original donor credit"), 160);
+        assert!(allocator.grants.values().any(|grant| grant.initial_usage != 0));
         for grant in allocator.grants.values_mut() {
             grant.initial_usage = 0;
         }
