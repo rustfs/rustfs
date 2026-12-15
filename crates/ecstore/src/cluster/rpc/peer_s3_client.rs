@@ -436,6 +436,20 @@ impl S3PeerSys {
     }
 }
 
+/// Heal mode resolved from one existence probe of a bucket across all peers.
+#[derive(Debug, Clone, Copy)]
+pub struct HealBucketProbe {
+    opts: HealOpts,
+    all_pools_have_participants: bool,
+}
+
+impl HealBucketProbe {
+    /// Whether the heal resolved to remove the bucket volumes.
+    pub fn removes_volumes(&self) -> bool {
+        self.opts.remove
+    }
+}
+
 impl S3PeerSys {
     pub fn heal_bucket<'a>(&'a self, bucket: &'a str, opts: &'a HealOpts) -> BoxFuture<'a, Result<HealResultItem>> {
         Box::pin(async move { self.heal_bucket_with_fence(bucket, opts, &[]).await })
@@ -450,13 +464,23 @@ impl S3PeerSys {
         Box::pin(async move { self.heal_bucket_with_fence_inner(bucket, opts, fenced_pools, false).await })
     }
 
+    /// Dispatch a bucket heal from a coordinator that holds the movement gate.
+    /// `probe` reuses a mode the caller already resolved with
+    /// [`S3PeerSys::probe_heal_bucket`]; `None` probes here.
     pub fn heal_bucket_with_fence_from_movement_guarded_coordinator<'a>(
         &'a self,
         bucket: &'a str,
         opts: &'a HealOpts,
         fenced_pools: &'a [usize],
+        probe: Option<HealBucketProbe>,
     ) -> BoxFuture<'a, Result<HealResultItem>> {
-        Box::pin(async move { self.heal_bucket_with_fence_inner(bucket, opts, fenced_pools, true).await })
+        Box::pin(async move {
+            let probe = match probe {
+                Some(probe) => probe,
+                None => self.probe_heal_bucket(bucket, opts).await?,
+            };
+            self.dispatch_heal_bucket(bucket, probe, fenced_pools, true).await
+        })
     }
 
     fn heal_bucket_with_fence_inner<'a>(
@@ -467,10 +491,20 @@ impl S3PeerSys {
         movement_guard_held: bool,
     ) -> BoxFuture<'a, Result<HealResultItem>> {
         Box::pin(async move {
+            let probe = self.probe_heal_bucket(bucket, opts).await?;
+            self.dispatch_heal_bucket(bucket, probe, fenced_pools, movement_guard_held)
+                .await
+        })
+    }
+
+    /// Ask every peer whether the bucket exists and resolve the heal mode: a
+    /// heal without `recreate` removes the bucket volumes only when every pool
+    /// reports the bucket missing, and recreates them otherwise.
+    pub fn probe_heal_bucket<'a>(&'a self, bucket: &'a str, opts: &'a HealOpts) -> BoxFuture<'a, Result<HealBucketProbe>> {
+        Box::pin(async move {
             let mut opts = *opts;
             let mut futures = Vec::with_capacity(self.clients.len());
             for client in self.clients.iter() {
-                // client_clon
                 futures.push(async move { (client.get_bucket_info(bucket, &BucketOptions::default()).await).err() });
             }
             let errs = join_all(futures).await;
@@ -484,6 +518,25 @@ impl S3PeerSys {
             }
 
             resolve_heal_bucket_mode(&mut opts, &pool_errs)?;
+            Ok(HealBucketProbe {
+                opts,
+                all_pools_have_participants,
+            })
+        })
+    }
+
+    fn dispatch_heal_bucket<'a>(
+        &'a self,
+        bucket: &'a str,
+        probe: HealBucketProbe,
+        fenced_pools: &'a [usize],
+        movement_guard_held: bool,
+    ) -> BoxFuture<'a, Result<HealResultItem>> {
+        Box::pin(async move {
+            let HealBucketProbe {
+                opts,
+                all_pools_have_participants,
+            } = probe;
 
             let mut futures = Vec::new();
             let heal_bucket_results = Arc::new(RwLock::new(vec![HealResultItem::default(); self.clients.len()]));

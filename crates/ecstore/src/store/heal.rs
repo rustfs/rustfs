@@ -17,6 +17,7 @@ use crate::core::pools::{POOL_META_NAME, load_pool_meta_identity_observing};
 use crate::disk::{self, current_resource_unit, error::DiskError, with_optional_resource_unit};
 use crate::services::rebalance::{REBAL_META_NAME, RebalStatus};
 use crate::set_disk::get_lock_acquire_timeout;
+use crate::storage_api_contracts::bucket::BUCKET_LIFECYCLE_LOCK_OBJECT;
 use crate::storage_api_contracts::heal::HealOperations as _;
 use crate::storage_api_contracts::namespace::NamespaceLocking as _;
 use rustfs_common::mrf_channel::MrfDeleteMarkerPurge;
@@ -26,6 +27,32 @@ use tracing::{Instrument as _, trace};
 
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 const LOG_SUBSYSTEM_HEAL: &str = "heal";
+
+/// Whether the lifecycle writer a bucket heal took for remove mode has lost
+/// its quorum.
+fn bucket_heal_lifecycle_writer_lost(bucket: &str, guard: &NamespaceLockGuard) -> bool {
+    bucket_heal_writer_loss_injected(bucket) || guard.is_lock_lost()
+}
+
+#[cfg(not(test))]
+fn bucket_heal_writer_loss_injected(_bucket: &str) -> bool {
+    false
+}
+
+#[cfg(test)]
+fn bucket_heal_writer_loss_injected(bucket: &str) -> bool {
+    BUCKET_HEAL_WRITER_LOSS_HOOK
+        .lock()
+        .expect("bucket heal writer loss hook mutex")
+        .as_deref()
+        == Some(bucket)
+}
+
+/// Names a bucket whose bucket-heal lifecycle writer reports a lost quorum.
+#[cfg(test)]
+static BUCKET_HEAL_WRITER_LOSS_HOOK: std::sync::LazyLock<std::sync::Mutex<Option<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
 const EVENT_HEAL_ABANDONED_PARTS: &str = "heal_abandoned_parts";
 const EVENT_HEAL_FORMAT_COMPLETED: &str = "heal_format_completed";
 const EVENT_HEAL_OBJECT_STARTED: &str = "heal_object_started";
@@ -106,6 +133,32 @@ fn invalid_heal_pool_index(pool_idx: usize, pool_count: usize) -> Error {
         "pool".to_string(),
         format!("invalid heal pool index {pool_idx} for {pool_count} pools"),
     )
+}
+
+/// Refuses a heal aimed at a pool outside the layout or fenced by decommission.
+fn ensure_heal_pool_target(pool_meta: &crate::core::pools::PoolMeta, opts: &HealOpts) -> Result<()> {
+    let Some(pool_idx) = opts.pool else {
+        return Ok(());
+    };
+    if pool_idx >= pool_meta.pools.len() {
+        return Err(invalid_heal_pool_index(pool_idx, pool_meta.pools.len()));
+    }
+    if pool_meta.is_suspended(pool_idx) {
+        let complete = pool_meta.pools[pool_idx]
+            .decommission
+            .as_ref()
+            .is_some_and(|decommission| decommission.complete);
+        return Err(if complete {
+            StorageError::InvalidArgument(
+                "heal".to_string(),
+                "pool".to_string(),
+                format!("heal pool {pool_idx} has completed decommission"),
+            )
+        } else {
+            Error::SlowDown
+        });
+    }
+    Ok(())
 }
 
 fn is_pool_meta_object(bucket: &str, object: &str) -> bool {
@@ -1677,42 +1730,71 @@ impl ECStore {
         let span = tracing::info_span!("handle_heal_bucket", bucket, ?opts);
         Box::pin(
             async move {
+                // Without `recreate`, a bucket missing in every pool switches the heal to
+                // remove mode, which deletes the leftover bucket volumes. Probe without the
+                // lifecycle lock first: a bucket present in some pool heals with `recreate`
+                // and never removes anything, so it needs no writer. Only an absent bucket
+                // takes the lifecycle writer, as bucket creation and deletion do, and is
+                // probed again under it, so the absence probe and the deletion cannot
+                // interleave with either of them. An incarnation-bound heal already owns
+                // the lifecycle reader; it keeps it. The lifecycle lock comes before the
+                // movement snapshot, so the snapshot is released while the writer is taken.
                 let movement_gate = self.ctx.data_movement_operation_gate();
-                let _movement_guard = movement_gate.read().await;
+                let mut _movement_guard = movement_gate.read().await;
+                // Pool metadata that needs recovery and a fenced target pool block every
+                // bucket heal; report them before probing the peers, as the guarded checks
+                // below do.
+                self.pool_meta_save_gate
+                    .read()
+                    .await
+                    .ensure_write_safe("bucket heal cannot run while pool metadata requires recovery")?;
+                ensure_heal_pool_target(&*self.pool_meta.read().await, opts)?;
+                let (lifecycle_guard, probe) = if self.bucket_heal_may_remove_volumes(bucket, opts) {
+                    let probe = self.peer_sys.probe_heal_bucket(bucket, opts).await?;
+                    if probe.removes_volumes() {
+                        drop(_movement_guard);
+                        let guard = self.acquire_bucket_lifecycle_write_lock(bucket).await?;
+                        _movement_guard = movement_gate.read().await;
+                        (Some(guard), Some(self.peer_sys.probe_heal_bucket(bucket, opts).await?))
+                    } else {
+                        (None, Some(probe))
+                    }
+                } else {
+                    (None, None)
+                };
+                let ensure_lifecycle_held = || {
+                    if lifecycle_guard
+                        .as_ref()
+                        .is_some_and(|guard| bucket_heal_lifecycle_writer_lost(bucket, guard))
+                    {
+                        Err(StorageError::NamespaceLockQuorumUnavailable {
+                            mode: "bucket_heal_lifecycle_write",
+                            bucket: bucket.to_string(),
+                            object: BUCKET_LIFECYCLE_LOCK_OBJECT.to_string(),
+                            required: 1,
+                            achieved: 0,
+                        })
+                    } else {
+                        Ok(())
+                    }
+                };
                 let save_guard = self.pool_meta_save_gate.write().await;
                 save_guard.ensure_write_safe("bucket heal cannot run while pool metadata requires recovery")?;
                 let mut fenced_pools = BTreeSet::new();
                 {
                     let pool_meta = self.pool_meta.read().await;
                     fenced_pools.extend((0..pool_meta.pools.len()).filter(|pool_idx| pool_meta.is_suspended(*pool_idx)));
-                    if let Some(pool_idx) = opts.pool {
-                        if pool_idx >= pool_meta.pools.len() {
-                            return Err(invalid_heal_pool_index(pool_idx, pool_meta.pools.len()));
-                        }
-                        if pool_meta.is_suspended(pool_idx) {
-                            let complete = pool_meta.pools[pool_idx]
-                                .decommission
-                                .as_ref()
-                                .is_some_and(|decommission| decommission.complete);
-                            return Err(if complete {
-                                StorageError::InvalidArgument(
-                                    "heal".to_string(),
-                                    "pool".to_string(),
-                                    format!("heal pool {pool_idx} has completed decommission"),
-                                )
-                            } else {
-                                Error::SlowDown
-                            });
-                        }
-                    }
+                    ensure_heal_pool_target(&pool_meta, opts)?;
                 }
 
                 let dispatch_fenced_pools = fenced_pools.iter().copied().collect::<Vec<_>>();
                 drop(save_guard);
+                ensure_lifecycle_held()?;
                 let mut res = self
                     .peer_sys
-                    .heal_bucket_with_fence_from_movement_guarded_coordinator(bucket, opts, &dispatch_fenced_pools)
+                    .heal_bucket_with_fence_from_movement_guarded_coordinator(bucket, opts, &dispatch_fenced_pools, probe)
                     .await?;
+                ensure_lifecycle_held()?;
                 {
                     let pool_meta = self.pool_meta.read().await;
                     fenced_pools.extend((0..pool_meta.pools.len()).filter(|pool_idx| pool_meta.is_suspended(*pool_idx)));
@@ -1726,6 +1808,17 @@ impl ECStore {
             }
             .instrument(span),
         )
+    }
+
+    /// Whether a bucket heal can resolve to remove mode and then needs its own
+    /// lifecycle writer.
+    fn bucket_heal_may_remove_volumes(&self, bucket: &str, opts: &HealOpts) -> bool {
+        !opts.recreate
+            && !opts.dry_run
+            && !opts.no_lock
+            && !self.ctx.lock_manager().is_disabled()
+            && !super::utils::is_reserved_or_invalid_bucket(bucket, false)
+            && bucket_heal_scope(bucket).is_none_or(|scope| !std::ptr::eq(scope.store.as_ref(), self))
     }
 
     pub(super) fn handle_heal_object<'a>(
@@ -3495,6 +3588,151 @@ mod tests {
             heal_format_pool_skip_error(HealFormatPoolSkip::Completed),
             StorageError::NoHealRequired
         ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn bucket_heal_without_recreate_waits_for_an_in_flight_bucket_creation() {
+        let (_root, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("heal-remove-race-{}", Uuid::new_v4().simple());
+        let disks: Vec<_> = store.pools[0].disk_set[0]
+            .disks
+            .read()
+            .await
+            .iter()
+            .map(|disk| disk.clone().expect("online fixture disk"))
+            .collect();
+        assert_eq!(disks.len(), 4);
+
+        // A bucket creation holds the lifecycle writer while it makes the
+        // volume disk by disk. Stop it after the first disk.
+        let creation = store
+            .acquire_bucket_lifecycle_write_lock(&bucket)
+            .await
+            .expect("creation lifecycle writer");
+        disks[0].make_volume(&bucket).await.expect("first volume of the creation");
+
+        // Three of four disks lack the volume, so a heal without `recreate`
+        // resolves to remove mode for this bucket.
+        let heal_store = store.clone();
+        let heal_bucket = bucket.clone();
+        let mut heal = tokio::spawn(async move { heal_store.heal_bucket(&heal_bucket, &HealOpts::default()).await });
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut heal).await;
+        assert!(
+            early.is_err(),
+            "bucket heal must wait for the in-flight creation's lifecycle writer, finished with {early:?}"
+        );
+
+        for disk in &disks[1..] {
+            disk.make_volume(&bucket).await.expect("remaining volumes of the creation");
+        }
+        drop(creation);
+        tokio::time::timeout(std::time::Duration::from_secs(10), heal)
+            .await
+            .expect("bucket heal finishes after the creation")
+            .expect("bucket heal task")
+            .expect("bucket heal of the created bucket");
+        for (index, disk) in disks.iter().enumerate() {
+            disk.stat_volume(&bucket)
+                .await
+                .unwrap_or_else(|error| panic!("created bucket volume on disk {index} must survive the heal: {error:?}"));
+        }
+        shutdown.cancel();
+    }
+
+    async fn heal_fixture_disks(store: &ECStore) -> Vec<crate::disk::DiskStore> {
+        let disks: Vec<_> = store.pools[0].disk_set[0]
+            .disks
+            .read()
+            .await
+            .iter()
+            .map(|disk| disk.clone().expect("online fixture disk"))
+            .collect();
+        assert_eq!(disks.len(), 4);
+        disks
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn bucket_heal_of_a_present_bucket_does_not_take_the_lifecycle_writer() {
+        let (_root, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("heal-present-{}", Uuid::new_v4().simple());
+        let disks = heal_fixture_disks(&store).await;
+        // Present on a write quorum but missing on one disk: the heal resolves to
+        // `recreate` and must not wait for the lifecycle writer.
+        for disk in &disks[..3] {
+            disk.make_volume(&bucket).await.expect("bucket volume");
+        }
+
+        // An object commit holds the lifecycle reader for its whole commit; a
+        // writer would wait for it until the lock acquisition times out.
+        let reader = store
+            .acquire_bucket_lifecycle_read_lock(&bucket)
+            .await
+            .expect("lifecycle reader of an object commit");
+        tokio::time::timeout(std::time::Duration::from_secs(2), store.heal_bucket(&bucket, &HealOpts::default()))
+            .await
+            .expect("heal of a present bucket must not wait for the lifecycle writer")
+            .expect("heal of a present bucket");
+        drop(reader);
+        for (index, disk) in disks.iter().enumerate() {
+            disk.stat_volume(&bucket)
+                .await
+                .unwrap_or_else(|error| panic!("bucket volume on disk {index} must exist after the heal: {error:?}"));
+        }
+        shutdown.cancel();
+    }
+
+    struct BucketHealWriterLoss;
+
+    impl BucketHealWriterLoss {
+        fn install(bucket: &str) -> Self {
+            let mut slot = BUCKET_HEAL_WRITER_LOSS_HOOK
+                .lock()
+                .expect("bucket heal writer loss hook mutex");
+            assert!(slot.is_none(), "concurrent bucket heal writer loss hook");
+            *slot = Some(bucket.to_string());
+            Self
+        }
+    }
+
+    impl Drop for BucketHealWriterLoss {
+        fn drop(&mut self) {
+            *BUCKET_HEAL_WRITER_LOSS_HOOK
+                .lock()
+                .expect("bucket heal writer loss hook mutex") = None;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn bucket_heal_removal_refuses_retryably_when_the_lifecycle_writer_is_lost() {
+        let (_root, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("heal-writer-lost-{}", Uuid::new_v4().simple());
+        let disks = heal_fixture_disks(&store).await;
+        // One leftover volume: the bucket is missing in every pool, so the heal
+        // resolves to remove mode and takes the lifecycle writer.
+        disks[0].make_volume(&bucket).await.expect("leftover volume");
+
+        let loss = BucketHealWriterLoss::install(&bucket);
+        let err = store
+            .heal_bucket(&bucket, &HealOpts::default())
+            .await
+            .expect_err("a heal whose lifecycle writer is lost must not report success");
+        drop(loss);
+        assert!(
+            matches!(
+                &err,
+                StorageError::NamespaceLockQuorumUnavailable { mode: "bucket_heal_lifecycle_write", bucket: lost, .. }
+                    if *lost == bucket
+            ),
+            "a lost lifecycle writer must surface as a retryable lock quorum loss, got {err:?}"
+        );
+        disks[0]
+            .stat_volume(&bucket)
+            .await
+            .expect("a heal that lost its lifecycle writer must not remove the leftover volume");
+        shutdown.cancel();
     }
 
     async fn multi_pool_heal_store() -> (tempfile::TempDir, Arc<ECStore>, CancellationToken) {
