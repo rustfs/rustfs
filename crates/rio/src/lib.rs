@@ -96,6 +96,7 @@ macro_rules! delegate_reader_capabilities_generic_no_index {
     };
 }
 
+pub mod buffer_pool;
 mod limit_reader;
 
 pub use limit_reader::LimitReader;

@@ -1400,13 +1400,21 @@ impl InternodeDataTransport for TcpHttpInternodeDataTransport {
         let memory_reserver = http_writer_memory_reserver();
         let server_epoch = self.put_file_auth_capability(&request.endpoint).await?;
         let auth_scope = server_epoch.map(|server_epoch| (Uuid::new_v4(), server_epoch));
+        let size_hint = (!request.append && request.size >= 0).then(|| {
+            let base = usize::try_from(request.size).unwrap_or(usize::MAX);
+            if auth_scope.is_some() {
+                base.saturating_add(crate::storage_api_contracts::internode::PUT_FILE_AUTH_TRAILER_LEN)
+            } else {
+                base
+            }
+        });
         let url = build_put_file_stream_url(&request, auth_scope);
         let endpoint = request.endpoint;
         let mut headers = json_headers();
         build_auth_headers(&url, &Method::PUT, &mut headers)?;
         let writer = match memory_reserver {
             Some(reserve) => HttpWriter::new_with_memory_reserver(url.clone(), Method::PUT, headers, reserve).await?,
-            None => HttpWriter::new(url.clone(), Method::PUT, headers).await?,
+            None => HttpWriter::new_with_size_hint(url.clone(), Method::PUT, headers, size_hint).await?,
         };
         match auth_scope {
             Some((nonce, server_epoch)) => Ok(Box::new(PutFileAuthWriter::new(writer, url, nonce, endpoint, server_epoch))),
@@ -2045,6 +2053,44 @@ where
             }
             Poll::Pending => Poll::Pending,
         }
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.trailer.is_some() {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "cannot write after put_file auth trailer",
+            )));
+        }
+        match Pin::new(&mut self.inner).poll_write_vectored(cx, bufs) {
+            Poll::Ready(Ok(written)) => {
+                let mut rem = written;
+                for slice in bufs {
+                    if rem == 0 {
+                        break;
+                    }
+                    let take = rem.min(slice.len());
+                    if take > 0 {
+                        self.hasher.update(&slice[..take]);
+                        rem -= take;
+                    }
+                }
+                Poll::Ready(Ok(written))
+            }
+            Poll::Ready(Err(err)) => {
+                self.reject_server_epoch_on_conflict(&err);
+                Poll::Ready(Err(err))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -3579,6 +3625,97 @@ mod tests {
         let expected_digest = hex_simd::encode_to_string(Sha256::digest(b"hello world"), hex_simd::AsciiCase::Lower);
         let verified = crate::cluster::rpc::verify_put_file_auth_trailer(&url, &Method::PUT, nonce, trailer)
             .expect("emitted trailer should verify");
+        assert_eq!(verified, expected_digest);
+    }
+
+    #[tokio::test]
+    async fn put_file_auth_writer_vectored_partial_writes_hash_exact_written_prefix() {
+        use std::io::IoSlice;
+        use tokio::io::AsyncWriteExt;
+
+        struct MaxStepWriter {
+            buf: Vec<u8>,
+            max_step: usize,
+        }
+
+        impl AsyncWrite for MaxStepWriter {
+            fn poll_write(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, src: &[u8]) -> Poll<std::io::Result<usize>> {
+                let take = src.len().min(self.max_step);
+                self.buf.extend_from_slice(&src[..take]);
+                Poll::Ready(Ok(take))
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bufs: &[IoSlice<'_>],
+            ) -> Poll<std::io::Result<usize>> {
+                let mut left = self.max_step;
+                let mut written = 0usize;
+                for slice in bufs {
+                    if left == 0 {
+                        break;
+                    }
+                    let take = slice.len().min(left);
+                    self.buf.extend_from_slice(&slice[..take]);
+                    left -= take;
+                    written += take;
+                }
+                Poll::Ready(Ok(written))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let _ = rustfs_credentials::set_global_rpc_secret("put-file-auth-vectored-test-secret".to_string());
+        let nonce = Uuid::parse_str("21212121-2222-4333-8444-555555555555").expect("nonce");
+        let server_epoch = Uuid::parse_str("bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee").expect("server epoch");
+        let url = concat!(
+            "http://node1:9000/rustfs/rpc/put_file_stream_v1?disk=disk-a&volume=bucket&path=object%2Fpart.1",
+            "&append=false&size=15&put_file_auth=digest-trailer-v1&put_file_nonce=21212121-2222-4333-8444-555555555555"
+        )
+        .to_string();
+        let mut inner = MaxStepWriter {
+            buf: Vec::new(),
+            max_step: 6,
+        };
+
+        {
+            let mut writer =
+                PutFileAuthWriter::new(&mut inner, url.clone(), nonce, "http://node1:9000".to_string(), server_epoch);
+            assert!(writer.is_write_vectored());
+            let mut a: &[u8] = b"0123";
+            let mut b: &[u8] = b"456789abcde";
+            while !a.is_empty() || !b.is_empty() {
+                let slices = [IoSlice::new(a), IoSlice::new(b)];
+                let n = writer.write_vectored(&slices).await.expect("vectored step");
+                assert!(n > 0);
+                if n < a.len() {
+                    a = &a[n..];
+                } else {
+                    let rem = n - a.len();
+                    a = &[];
+                    b = &b[rem..];
+                }
+            }
+            writer.shutdown().await.expect("shutdown should write trailer");
+        }
+
+        assert_eq!(&inner.buf[..15], b"0123456789abcde");
+        let trailer = &inner.buf[15..];
+        let expected_digest = hex_simd::encode_to_string(Sha256::digest(b"0123456789abcde"), hex_simd::AsciiCase::Lower);
+        let verified = crate::cluster::rpc::verify_put_file_auth_trailer(&url, &Method::PUT, nonce, trailer)
+            .expect("vectored trailer should verify");
         assert_eq!(verified, expected_digest);
     }
 

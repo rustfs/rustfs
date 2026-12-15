@@ -21,11 +21,11 @@ use crate::storage::storage_api::rpc_consumer::http_service::{
     STREAM_RESPONSE_AUTH_ACCEPT_HEADER, STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_AUTH_V2,
     STREAM_RESPONSE_DATA_HEADER_LEN, STREAM_RESPONSE_EOF_FRAME_LEN, STREAM_RESPONSE_FRAME_MAX_PAYLOAD, StorageDiskRpcExt as _,
     StreamAuthMacTemplate, StreamAuthVersion, StreamResponseAuthDomain, WALK_DIR_STREAM_COMPLETION_V1, WalkDirOptions,
-    background_pipe, check_and_record_signed_rpc_nonce_for_peer, find_local_disk_by_ref_for_rpc,
+    background_pipe, can_coalesce_file_writer_bytes, check_and_record_signed_rpc_nonce_for_peer, find_local_disk_by_ref_for_rpc,
     find_local_disk_by_ref_for_scanner_rpc, rpc_background_admission, sign_ns_scanner_capability_with_usage_capabilities,
     sign_ns_scanner_tier_registry_preflight_capability, sign_ns_scanner_usage_watch_capability, sign_put_file_capability,
     try_reserve_internode_mmap_read_headroom, verify_put_file_auth_trailer, verify_rpc_signature, with_remote_background_io,
-    with_rpc_background_request,
+    with_rpc_background_request, write_file_writer_bytes,
 };
 #[cfg(test)]
 use crate::storage::storage_api::rpc_consumer::http_service::{
@@ -2582,13 +2582,13 @@ async fn write_verified_chunks<S, E, W>(mut body: S, writer: &mut W) -> Result<u
 where
     S: futures::TryStream<Ok = Bytes, Error = E> + Unpin,
     E: Into<BoxError>,
-    W: tokio::io::AsyncWrite + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + 'static,
 {
     // Keep the provider's registered window alive until the disk writer consumes it.
     let mut copied = 0_u64;
     while let Some(chunk) = body.try_next().await.map_err(Into::<BoxError>::into)? {
-        writer.write_all(&chunk).await?;
         let count = u64::try_from(chunk.len()).map_err(io::Error::other)?;
+        flush_put_file_bytes(writer, chunk).await?;
         copied = copied
             .checked_add(count)
             .ok_or_else(|| io::Error::other("stream length overflow"))?;
@@ -2773,28 +2773,136 @@ fn put_file_body_receive_error(error: impl Into<BoxError>) -> io::Error {
     io::Error::other(PutFileBodyError::Receive(error.into()))
 }
 
+const PUT_FILE_STAGING_MIN_POOL_BYTES: usize = 4 * 1024;
+const PUT_FILE_STAGING_POOL_MAX_PER_SHARD: usize = 2;
+const PUT_FILE_STAGING_POOL_MAX_BYTES_PER_SHARD: usize = 2 * 1024 * 1024;
+
+static PUT_FILE_STAGING_BUFFER_POOL: LazyLock<rustfs_rio::buffer_pool::ShardedBufferPool<BytesMut>> = LazyLock::new(|| {
+    rustfs_rio::buffer_pool::ShardedBufferPool::new(
+        PUT_FILE_STAGING_MIN_POOL_BYTES,
+        DEFAULT_READ_BUFFER_SIZE,
+        PUT_FILE_STAGING_POOL_MAX_PER_SHARD,
+        PUT_FILE_STAGING_POOL_MAX_BYTES_PER_SHARD,
+    )
+});
+
+struct PooledPutFilePendingBuf(BytesMut);
+
+impl PooledPutFilePendingBuf {
+    fn new() -> Self {
+        Self(BytesMut::new())
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn push_slice(&mut self, slice: &[u8], target_capacity: usize) {
+        if slice.is_empty() {
+            return;
+        }
+        if self.0.is_empty() && self.0.capacity() < target_capacity {
+            let previous =
+                std::mem::replace(&mut self.0, PUT_FILE_STAGING_BUFFER_POOL.checkout(target_capacity.max(slice.len())));
+            PUT_FILE_STAGING_BUFFER_POOL.checkin(previous);
+        }
+        self.0.extend_from_slice(slice);
+    }
+
+    fn take_frozen(&mut self) -> Bytes {
+        PUT_FILE_STAGING_BUFFER_POOL.into_pooled_bytes(std::mem::take(&mut self.0))
+    }
+}
+
+impl Drop for PooledPutFilePendingBuf {
+    fn drop(&mut self) {
+        PUT_FILE_STAGING_BUFFER_POOL.checkin(std::mem::take(&mut self.0));
+    }
+}
+
+fn writer_supports_put_file_coalescing<W>(writer: &mut W) -> bool
+where
+    W: tokio::io::AsyncWrite + Unpin + 'static,
+{
+    (writer as &mut dyn std::any::Any)
+        .downcast_mut::<crate::storage::storage_api::FileWriter>()
+        .is_some_and(can_coalesce_file_writer_bytes)
+}
+
+async fn flush_put_file_bytes<W>(writer: &mut W, payload: Bytes) -> io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin + 'static,
+{
+    if payload.is_empty() {
+        return Ok(());
+    }
+    if let Some(file_writer) = (writer as &mut dyn std::any::Any).downcast_mut::<crate::storage::storage_api::FileWriter>() {
+        return write_file_writer_bytes(file_writer, payload).await;
+    }
+    writer.write_all(&payload).await
+}
+
+#[cfg(test)]
 async fn write_body_chunks_to_writer<S, E, W>(body: S, writer: &mut W) -> io::Result<u64>
 where
     S: futures::TryStream<Ok = Bytes, Error = E> + Unpin,
     E: Into<BoxError>,
-    W: tokio::io::AsyncWrite + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + 'static,
+{
+    let coalesce_enabled = writer_supports_put_file_coalescing(writer);
+    write_body_chunks_with_coalescing(body, writer, coalesce_enabled).await
+}
+
+async fn write_body_chunks_with_coalescing<S, E, W>(body: S, writer: &mut W, coalesce_enabled: bool) -> io::Result<u64>
+where
+    S: futures::TryStream<Ok = Bytes, Error = E> + Unpin,
+    E: Into<BoxError>,
+    W: tokio::io::AsyncWrite + Unpin + 'static,
 {
     let mut body = body;
     let mut copied = 0_u64;
-    let mut pending = BytesMut::with_capacity(DEFAULT_READ_BUFFER_SIZE);
+    let mut pending = PooledPutFilePendingBuf::new();
 
-    while let Some(bytes) = body.try_next().await.map_err(put_file_body_receive_error)? {
+    loop {
+        let next_chunk = match body.try_next().await {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                if !pending.is_empty() {
+                    flush_put_file_bytes(writer, pending.take_frozen()).await?;
+                }
+                return Err(put_file_body_receive_error(err));
+            }
+        };
+        let Some(bytes) = next_chunk else {
+            break;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
         copied = copied.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-        pending.extend_from_slice(&bytes);
+        if !coalesce_enabled {
+            writer.write_all(&bytes).await?;
+            continue;
+        }
+        if pending.is_empty() && bytes.len() >= DEFAULT_READ_BUFFER_SIZE {
+            flush_put_file_bytes(writer, bytes).await?;
+            continue;
+        }
+        pending.push_slice(&bytes, DEFAULT_READ_BUFFER_SIZE);
 
         if pending.len() >= DEFAULT_READ_BUFFER_SIZE {
-            writer.write_all(&pending).await?;
-            pending.clear();
+            flush_put_file_bytes(writer, pending.take_frozen()).await?;
         }
     }
 
     if !pending.is_empty() {
-        writer.write_all(&pending).await?;
+        flush_put_file_bytes(writer, pending.take_frozen()).await?;
     }
 
     Ok(copied)
@@ -2810,10 +2918,27 @@ async fn write_put_file_body_chunks_to_writer<S, E, W>(
 where
     S: futures::TryStream<Ok = Bytes, Error = E> + Unpin,
     E: Into<BoxError>,
-    W: tokio::io::AsyncWrite + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + 'static,
+{
+    let coalesce_enabled = writer_supports_put_file_coalescing(writer);
+    write_put_file_body_chunks_with_coalescing(body, writer, query, auth_nonce, url, coalesce_enabled).await
+}
+
+async fn write_put_file_body_chunks_with_coalescing<S, E, W>(
+    body: S,
+    writer: &mut W,
+    query: &PutFileQuery,
+    auth_nonce: Option<uuid::Uuid>,
+    url: &str,
+    coalesce_enabled: bool,
+) -> io::Result<u64>
+where
+    S: futures::TryStream<Ok = Bytes, Error = E> + Unpin,
+    E: Into<BoxError>,
+    W: tokio::io::AsyncWrite + Unpin + 'static,
 {
     let Some(nonce) = auth_nonce else {
-        return write_body_chunks_to_writer(body, writer).await;
+        return write_body_chunks_with_coalescing(body, writer, coalesce_enabled).await;
     };
 
     let expected_size = (!query.append && query.size > 0)
@@ -2822,13 +2947,31 @@ where
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "put_file auth size cannot be represented"))
         })
         .transpose()?;
+    let coalesce_target = expected_size
+        .and_then(|size| usize::try_from(size).ok())
+        .map_or(DEFAULT_READ_BUFFER_SIZE, |size| {
+            size.clamp(PUT_FILE_STAGING_MIN_POOL_BYTES, DEFAULT_READ_BUFFER_SIZE)
+        });
     let mut body = body;
     let mut remaining = expected_size;
     let mut copied = 0_u64;
+    let mut pending = PooledPutFilePendingBuf::new();
     let mut trailer = Vec::with_capacity(PUT_FILE_AUTH_TRAILER_LEN);
     let mut hasher = Sha256Hasher::new();
 
-    while let Some(bytes) = body.try_next().await.map_err(put_file_body_receive_error)? {
+    loop {
+        let next_chunk = match body.try_next().await {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                if !pending.is_empty() {
+                    flush_put_file_bytes(writer, pending.take_frozen()).await?;
+                }
+                return Err(put_file_body_receive_error(err));
+            }
+        };
+        let Some(bytes) = next_chunk else {
+            break;
+        };
         if let Some(remaining) = remaining.as_mut() {
             let chunk_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             let data_len = usize::try_from((*remaining).min(chunk_len))
@@ -2842,7 +2985,16 @@ where
                     .ok_or_else(|| io::Error::other("put_file body length overflow"))?;
                 *remaining -=
                     u64::try_from(data_len).map_err(|_| io::Error::other("put_file body length cannot be represented"))?;
-                writer.write_all(&bytes[..data_len]).await?;
+                if !coalesce_enabled {
+                    writer.write_all(&bytes[..data_len]).await?;
+                } else if pending.is_empty() && (*remaining == 0 || data_len >= coalesce_target) {
+                    flush_put_file_bytes(writer, bytes.slice(..data_len)).await?;
+                } else {
+                    pending.push_slice(&bytes[..data_len], coalesce_target);
+                    if pending.len() >= coalesce_target || *remaining == 0 {
+                        flush_put_file_bytes(writer, pending.take_frozen()).await?;
+                    }
+                }
             }
 
             if data_len < bytes.len() {
@@ -2859,7 +3011,11 @@ where
             if write_len > 0 {
                 let buffered_write_len = write_len.min(trailer.len());
                 if buffered_write_len > 0 {
-                    writer.write_all(&trailer[..buffered_write_len]).await?;
+                    if coalesce_enabled {
+                        pending.push_slice(&trailer[..buffered_write_len], DEFAULT_READ_BUFFER_SIZE);
+                    } else {
+                        writer.write_all(&trailer[..buffered_write_len]).await?;
+                    }
                     hasher.update(&trailer[..buffered_write_len]);
                     copied = copied
                         .checked_add(
@@ -2872,8 +3028,15 @@ where
 
                 let chunk_write_len = write_len - buffered_write_len;
                 if chunk_write_len > 0 {
-                    writer.write_all(&bytes[..chunk_write_len]).await?;
+                    if coalesce_enabled {
+                        pending.push_slice(&bytes[..chunk_write_len], DEFAULT_READ_BUFFER_SIZE);
+                    } else {
+                        writer.write_all(&bytes[..chunk_write_len]).await?;
+                    }
                     hasher.update(&bytes[..chunk_write_len]);
+                }
+                if coalesce_enabled && pending.len() >= DEFAULT_READ_BUFFER_SIZE {
+                    flush_put_file_bytes(writer, pending.take_frozen()).await?;
                 }
                 copied = copied
                     .checked_add(
@@ -2886,6 +3049,10 @@ where
                 trailer.extend_from_slice(&bytes);
             }
         }
+    }
+
+    if !pending.is_empty() {
+        flush_put_file_bytes(writer, pending.take_frozen()).await?;
     }
 
     if remaining.is_some_and(|remaining| remaining != 0) {
@@ -4178,6 +4345,116 @@ mod tests {
         assert_eq!(out, b"hello world");
     }
 
+    #[tokio::test]
+    async fn put_file_coalescing_flushes_pending_disk_error_before_body_receive_error() {
+        struct DiskFullWriter;
+
+        impl tokio::io::AsyncWrite for DiskFullWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<io::Result<usize>> {
+                std::task::Poll::Ready(Err(io::Error::other(DiskError::DiskFull)))
+            }
+
+            fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let query = PutFileQuery {
+            disk: "disk-a".to_string(),
+            volume: "bucket".to_string(),
+            path: "object/part.1".to_string(),
+            append: false,
+            size: 16_384,
+            put_file_auth: Some("digest-trailer-v1".to_string()),
+            put_file_nonce: Some(uuid::Uuid::new_v4()),
+            put_file_server_epoch: Some(*super::PUT_FILE_CAPABILITY_SERVER_EPOCH),
+        };
+        let input = futures_util::stream::iter([
+            Ok::<Bytes, io::Error>(Bytes::from_static(&[0x5Au8; 4096])),
+            Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+        ]);
+        let mut writer = DiskFullWriter;
+        let err = super::write_put_file_body_chunks_with_coalescing(
+            input,
+            &mut writer,
+            &query,
+            query.put_file_nonce,
+            "/rustfs/rpc/put_file_auth_stream",
+            true,
+        )
+        .await
+        .expect_err("disk error on pending flush must win over subsequent body receive error");
+        let response = super::put_file_failure_response(PUT_FILE_AUTH_STREAM_PATH, "write_body", &query, &err);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn put_file_coalescing_is_enabled_for_foreground_writer_and_disabled_under_background_io() {
+        let (disk, _dir) = new_put_file_test_disk().await;
+        let mut fg_writer = disk
+            .create_file("", "bucket", "fg/part.1", 8192)
+            .await
+            .expect("foreground create_file should succeed");
+        assert!(
+            super::writer_supports_put_file_coalescing(&mut fg_writer),
+            "foreground LazyLocalFileWriter must enable coalescing"
+        );
+        let body = iter(vec![
+            Ok::<Bytes, io::Error>(Bytes::from_static(&[0x11u8; 4096])),
+            Ok(Bytes::from_static(&[0x22u8; 4096])),
+        ]);
+        let copied = write_body_chunks_to_writer(body, &mut fg_writer)
+            .await
+            .expect("foreground coalesced write should succeed");
+        fg_writer.shutdown().await.expect("shutdown should succeed");
+        assert_eq!(copied, 8192);
+        let stored = disk.read_all("bucket", "fg/part.1").await.expect("read_all should succeed");
+        assert_eq!(&stored[..4096], &[0x11u8; 4096]);
+        assert_eq!(&stored[4096..], &[0x22u8; 4096]);
+
+        let physical = rustfs_concurrency::adaptive::AdaptiveAdmission::new(std::num::NonZeroU16::MIN, 1);
+        crate::storage::storage_api::ecstore_disk::with_background_resource_unit(
+            physical.try_acquire().expect("physical admission"),
+            async {
+                let mut bg_writer = disk
+                    .create_file("", "bucket", "bg/part.1", 8192)
+                    .await
+                    .expect("background create_file should succeed");
+                assert!(
+                    !super::writer_supports_put_file_coalescing(&mut bg_writer),
+                    "background ResourceFileWriter must not stage into uncharged foreground pool"
+                );
+                let bg_body = iter(vec![
+                    Ok::<Bytes, io::Error>(Bytes::from_static(&[0x33u8; 4096])),
+                    Ok(Bytes::from_static(&[0x44u8; 4096])),
+                ]);
+                let bg_copied = write_body_chunks_to_writer(bg_body, &mut bg_writer)
+                    .await
+                    .expect("background direct write should succeed");
+                bg_writer.shutdown().await.expect("background shutdown should succeed");
+                assert_eq!(bg_copied, 8192);
+            },
+        )
+        .await;
+        let bg_stored = disk
+            .read_all("bucket", "bg/part.1")
+            .await
+            .expect("bg read_all should succeed");
+        assert_eq!(&bg_stored[..4096], &[0x33u8; 4096]);
+        assert_eq!(&bg_stored[4096..], &[0x44u8; 4096]);
+    }
+
     #[test]
     fn put_file_auth_nonce_accepts_v1_requests_with_non_nil_nonce() {
         let nonce = uuid::Uuid::new_v4();
@@ -4363,6 +4640,40 @@ mod tests {
 
         assert_eq!(copied, 17);
         assert_eq!(writer, b"unknown-size-data");
+    }
+
+    #[tokio::test]
+    async fn authenticated_create_coalesces_fragmented_chunks_onto_local_file_writer() {
+        let _ = rustfs_credentials::set_global_rpc_secret("put-file-auth-body-test-secret".to_string());
+        let (disk, _dir) = new_put_file_test_disk().await;
+        let nonce = uuid::Uuid::parse_str("67676767-6666-4777-8888-999999999999").expect("nonce");
+        let payload: Vec<u8> = (0..24_576).map(|i| ((i * 17) % 251) as u8).collect();
+        let url = format!(
+            "/rustfs/rpc/put_file_stream_v1?disk=disk-a&volume=bucket&path=object%2Fpart.1&append=false&size={}&put_file_auth=digest-trailer-v1&put_file_nonce={nonce}",
+            payload.len()
+        );
+        let signed_digest = hex_simd::encode_to_string(sha2::Sha256::digest(&payload), hex_simd::AsciiCase::Lower);
+        let trailer = build_put_file_auth_trailer(&url, &Method::PUT, nonce, &signed_digest).expect("trailer should build");
+        let query = PutFileQuery {
+            disk: "disk-a".to_string(),
+            volume: "bucket".to_string(),
+            path: "object/part.1".to_string(),
+            append: false,
+            size: i64::try_from(payload.len()).expect("size"),
+            put_file_auth: Some("digest-trailer-v1".to_string()),
+            put_file_nonce: Some(nonce),
+            put_file_server_epoch: None,
+        };
+        let mut wire = payload.clone();
+        wire.extend_from_slice(&trailer);
+        let chunks: Vec<Result<Bytes, io::Error>> = wire.chunks(1500).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
+
+        let copied = write_authenticated_put_file(&disk, iter(chunks), &query, nonce, &url)
+            .await
+            .expect("fragmented authenticated write should publish");
+        assert_eq!(copied, payload.len() as u64);
+        let stored = disk.read_all("bucket", "object/part.1").await.expect("read published shard");
+        assert_eq!(stored.as_ref(), payload.as_slice());
     }
 
     #[tokio::test]

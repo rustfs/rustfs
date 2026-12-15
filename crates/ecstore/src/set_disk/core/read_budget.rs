@@ -22,9 +22,10 @@
 //! Callers reserve bytes *before* allocating shard buffers and bind the
 //! resulting [`ReadMemoryPermit`] to the returned [`Bytes`] via
 //! [`Bytes::from_owner`]. Dropping or cancelling the reader (and its last slice)
-//! frees the buffer first and immediately returns the reserved bytes to the
-//! budget. When the budget cannot admit a request, callers fall back to the
-//! streaming reader path.
+//! drops the backing payload first — freeing unpooled allocations immediately or
+//! parking bounded slabs in `EC_VEC_POOL` — and then returns the reserved bytes
+//! to the in-flight budget. When the budget cannot admit a request, callers fall
+//! back to the streaming reader path.
 
 use bytes::Bytes;
 use rustfs_config::{DEFAULT_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES, ENV_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES};
@@ -267,6 +268,43 @@ impl ReadMemoryPermit {
         self.bytes
     }
 
+    /// Attempt to charge `additional` extra backing-capacity bytes to this permit
+    /// without blocking. Returns `false` and leaves the permit and budget unchanged
+    /// when admitting `additional` would overflow or exceed the configured ceiling.
+    #[cfg(any(unix, test))]
+    pub(crate) fn try_grow(&mut self, additional: usize) -> bool {
+        if additional == 0 {
+            return true;
+        }
+        let limit = self.budget.limit();
+        if limit == 0 {
+            return false;
+        }
+        let Some(new_permit_bytes) = self.bytes.checked_add(additional) else {
+            return false;
+        };
+        let mut current = self.budget.in_flight_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(additional) else {
+                return false;
+            };
+            if next > limit {
+                return false;
+            }
+            match self
+                .budget
+                .in_flight_bytes
+                .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    self.bytes = new_permit_bytes;
+                    return true;
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
     /// Carve `amount` bytes off this permit into a child permit while conserving
     /// the total reserved byte count across parent and child.
     fn split(&mut self, amount: usize) -> Option<Self> {
@@ -316,8 +354,9 @@ impl Drop for ReadMemoryPermit {
 
 /// Owner wrapper passed to [`Bytes::from_owner`].
 ///
-/// Field declaration order is significant: `data` is dropped first so heap
-/// memory is released before `_permit` refunds the global budget.
+/// Field declaration order is significant: `data` is dropped first (releasing
+/// unpooled heap memory or returning bounded slabs to `EC_VEC_POOL`) before
+/// `_permit` refunds the global in-flight read budget.
 struct BudgetedOwner<T> {
     data: T,
     _permit: ReadMemoryPermit,
@@ -398,6 +437,26 @@ mod tests {
         drop(p1);
         assert_eq!(budget.in_flight_bytes(), 424);
         drop(p2);
+        assert_eq!(budget.in_flight_bytes(), 0);
+    }
+
+    #[test]
+    fn permit_try_grow_charges_backing_capacity_and_rejects_overshoot() {
+        let budget = InFlightReadBudget::with_limit(65_536);
+        let mut permit = budget.try_reserve(4096).expect("initial logical reservation");
+        assert_eq!(budget.in_flight_bytes(), 4096);
+
+        // Grow to a 32 KiB pooled backing capacity: full 32 KiB is charged until drop.
+        assert!(permit.try_grow(32_768 - 4096));
+        assert_eq!(permit.bytes(), 32_768);
+        assert_eq!(budget.in_flight_bytes(), 32_768);
+
+        // Attempting to grow past the 64 KiB ceiling fails cleanly without overshoot.
+        assert!(!permit.try_grow(40_960));
+        assert_eq!(permit.bytes(), 32_768);
+        assert_eq!(budget.in_flight_bytes(), 32_768);
+
+        drop(permit);
         assert_eq!(budget.in_flight_bytes(), 0);
     }
 

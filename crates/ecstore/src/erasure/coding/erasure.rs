@@ -18,6 +18,9 @@
 
 use crate::disk::background_memory::{BackgroundBuffer, Reservation};
 use crate::disk::{BackgroundMemoryBudget, current_resource_unit};
+use crate::erasure::codec::buffer_pool::{
+    PooledEncodeBytesMut, checkout_encode_bytes_mut, freeze_pooled_encode_bytes_mut, return_encode_bytes_mut,
+};
 use crate::erasure::codec::shard_buf::ShardBytes;
 use bytes::{Bytes, BytesMut};
 use reed_solomon_simd;
@@ -38,8 +41,65 @@ pub(crate) struct EncodedBlock {
     shard_size: usize,
 }
 
+enum EncodedBlockBuffer {
+    Unpooled(BytesMut),
+    Pooled(PooledEncodeBytesMut),
+}
+
+impl EncodedBlockBuffer {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Unpooled(buf) => buf.as_ref(),
+            Self::Pooled(buf) => buf.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Unpooled(buf) => buf.as_mut(),
+            Self::Pooled(buf) => buf.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        match self {
+            Self::Unpooled(buf) => buf.truncate(len),
+            Self::Pooled(buf) => buf.truncate(len),
+        }
+    }
+
+    #[inline]
+    fn resize(&mut self, new_len: usize, value: u8) {
+        match self {
+            Self::Unpooled(buf) => buf.resize(new_len, value),
+            Self::Pooled(buf) => buf.resize(new_len, value),
+        }
+    }
+
+    #[inline]
+    fn freeze(self) -> Bytes {
+        match self {
+            Self::Unpooled(buf) => buf.freeze(),
+            Self::Pooled(buf) => freeze_pooled_encode_bytes_mut(buf),
+        }
+    }
+}
+
 pub(crate) struct MutableEncodedBlock {
-    data: BytesMut,
+    data: EncodedBlockBuffer,
     shard_size: usize,
 }
 
@@ -89,7 +149,7 @@ impl MutableEncodedBlock {
     pub(crate) fn shards(&self) -> impl ExactSizeIterator<Item = &[u8]> {
         debug_assert!(self.shard_size > 0, "only non-empty encoded blocks reach shard writers");
         debug_assert_eq!(self.data.len() % self.shard_size, 0);
-        self.data.chunks_exact(self.shard_size)
+        self.data.as_slice().chunks_exact(self.shard_size)
     }
 
     pub(crate) fn into_inline_shards(self) -> io::Result<Vec<Bytes>> {
@@ -114,18 +174,19 @@ impl MutableEncodedBlock {
 
         // Expand from the last shard so each move only overwrites raw shards
         // whose payload has already reached its final, hash-prefixed location.
+        let raw = data.as_mut_slice();
         for index in (0..shard_count).rev() {
             let source = index * self.shard_size;
             let frame = index * frame_size;
-            data.copy_within(source..source + self.shard_size, frame + hash_size);
-            let (hash, payload) = data[frame..frame + frame_size].split_at_mut(hash_size);
+            raw.copy_within(source..source + self.shard_size, frame + hash_size);
+            let (hash, payload) = raw[frame..frame + frame_size].split_at_mut(hash_size);
             hash.copy_from_slice(hash_algorithm.hash_encode(payload).as_ref());
         }
 
-        let mut data = data.freeze();
+        let shared = data.freeze();
         let mut shards = Vec::with_capacity(shard_count);
-        for _ in 0..shard_count {
-            shards.push(data.split_to(frame_size));
+        for index in 0..shard_count {
+            shards.push(shared.slice(index * frame_size..(index + 1) * frame_size));
         }
         Ok(shards)
     }
@@ -1326,9 +1387,9 @@ impl Erasure {
     }
 
     fn encode_data_block_inner(&self, data: &[u8]) -> io::Result<EncodedBlock> {
-        let mut data_buffer = BytesMut::with_capacity(self.encoded_capacity_for_data_len(data.len()));
+        let mut data_buffer = checkout_encode_bytes_mut(self.encoded_capacity_for_data_len(data.len()));
         data_buffer.extend_from_slice(data);
-        self.encode_buffer(data_buffer, data.len())
+        self.encode_pooled_bytes_mut_block(data_buffer, data.len())
     }
 
     /// Encode owned data, avoiding a copy when the caller already has a heap buffer.
@@ -1339,6 +1400,7 @@ impl Erasure {
             .map(|block| block.into_shards(self.total_shard_count()))
     }
 
+    #[cfg(test)]
     #[hotpath::measure(impl_type = "Erasure")]
     pub(crate) fn encode_data_owned_block(&self, data: Vec<u8>) -> io::Result<EncodedBlock> {
         self.encode_data_owned_block_inner(data)
@@ -1347,16 +1409,15 @@ impl Erasure {
     fn encode_data_owned_block_inner(&self, data: Vec<u8>) -> io::Result<EncodedBlock> {
         let data_len = data.len();
         // Try zero-copy: Vec<u8> -> Bytes -> BytesMut (succeeds when refcount == 1)
-        let data_buffer = match Bytes::from(data).try_into_mut() {
-            Ok(data_buffer) => data_buffer,
+        match Bytes::from(data).try_into_mut() {
+            Ok(data_buffer) => self.encode_buffer(data_buffer, data_len),
             Err(b) => {
-                // Rare path: refcount != 1, fall back to copy
-                let mut data_buffer = BytesMut::with_capacity(self.encoded_capacity_for_data_len(data_len));
+                // Rare path: refcount != 1, fall back to copy into a pooled slab
+                let mut data_buffer = checkout_encode_bytes_mut(self.encoded_capacity_for_data_len(data_len));
                 data_buffer.extend_from_slice(&b);
-                data_buffer
+                self.encode_pooled_bytes_mut_block(data_buffer, data_len)
             }
-        };
-        self.encode_buffer(data_buffer, data_len)
+        }
     }
 
     /// Encode data from an owned `BytesMut` buffer, avoiding the initial copy
@@ -1373,9 +1434,20 @@ impl Erasure {
             .map(|block| block.into_shards(self.total_shard_count()))
     }
 
+    #[cfg(test)]
     #[hotpath::measure(impl_type = "Erasure")]
     pub(crate) fn encode_data_bytes_mut_block(&self, data_buffer: BytesMut, data_len: usize) -> io::Result<EncodedBlock> {
         self.encode_buffer(data_buffer, data_len)
+    }
+
+    #[hotpath::measure(impl_type = "Erasure")]
+    pub(crate) fn encode_pooled_bytes_mut_block(
+        &self,
+        data_buffer: PooledEncodeBytesMut,
+        data_len: usize,
+    ) -> io::Result<EncodedBlock> {
+        self.encode_pooled_buffer_mut(data_buffer, data_len)
+            .map(MutableEncodedBlock::freeze)
     }
 
     fn encode_buffer(&self, data_buffer: BytesMut, data_len: usize) -> io::Result<EncodedBlock> {
@@ -1383,7 +1455,20 @@ impl Erasure {
     }
 
     #[hotpath::measure(impl_type = "Erasure")]
-    pub(crate) fn encode_buffer_mut(&self, mut data_buffer: BytesMut, data_len: usize) -> io::Result<MutableEncodedBlock> {
+    pub(crate) fn encode_buffer_mut(&self, data_buffer: BytesMut, data_len: usize) -> io::Result<MutableEncodedBlock> {
+        self.encode_block_storage(EncodedBlockBuffer::Unpooled(data_buffer), data_len)
+    }
+
+    #[hotpath::measure(impl_type = "Erasure")]
+    pub(crate) fn encode_pooled_buffer_mut(
+        &self,
+        data_buffer: PooledEncodeBytesMut,
+        data_len: usize,
+    ) -> io::Result<MutableEncodedBlock> {
+        self.encode_block_storage(EncodedBlockBuffer::Pooled(data_buffer), data_len)
+    }
+
+    fn encode_block_storage(&self, mut data_buffer: EncodedBlockBuffer, data_len: usize) -> io::Result<MutableEncodedBlock> {
         let shard_size_fn = if self.uses_legacy {
             calc_shard_size_legacy
         } else {
@@ -1391,8 +1476,15 @@ impl Erasure {
         };
         let per_shard_size = shard_size_fn(data_len, self.data_shards);
         if per_shard_size == 0 {
+            let empty_data = match data_buffer {
+                EncodedBlockBuffer::Unpooled(_) => EncodedBlockBuffer::Unpooled(BytesMut::new()),
+                EncodedBlockBuffer::Pooled(buf) => {
+                    return_encode_bytes_mut(buf);
+                    EncodedBlockBuffer::Pooled(PooledEncodeBytesMut::empty())
+                }
+            };
             return Ok(MutableEncodedBlock {
-                data: BytesMut::new(),
+                data: empty_data,
                 shard_size: 0,
             });
         }
@@ -1404,7 +1496,7 @@ impl Erasure {
         data_buffer.resize(need_total_size, 0u8);
 
         {
-            let data_slices: SmallVec<[&mut [u8]; 16]> = data_buffer.chunks_exact_mut(per_shard_size).collect();
+            let data_slices: SmallVec<[&mut [u8]; 16]> = data_buffer.as_mut_slice().chunks_exact_mut(per_shard_size).collect();
 
             if self.parity_shards > 0 {
                 if self.uses_legacy {
@@ -3044,6 +3136,34 @@ mod tests {
             std::mem::size_of::<EncodedBlock>(),
             std::mem::size_of::<Bytes>() + std::mem::size_of::<usize>(),
             "queue entries must contain one backing buffer handle, not per-shard handles"
+        );
+    }
+
+    #[test]
+    fn encode_data_bytes_mut_does_not_pool_caller_split_bytes_mut_tails() {
+        let erasure = Erasure::new(4, 2, 1024 * 1024);
+
+        // Split an 8 KiB tail off a 16 MiB allocation so `tail.capacity() == 8192`
+        // while `head` and `tail` share the 16 MiB backing slab. Once `shards` drops,
+        // `head` must become uniquely owned again (`try_into_mut().is_ok()`), proving
+        // without global-pool state that `EC_BYTES_MUT_POOL` retained no reference.
+        let mut backing = BytesMut::with_capacity(16 * 1024 * 1024);
+        backing.resize(16 * 1024 * 1024 - 8192, 0x11);
+        let head = backing.split().freeze();
+        let mut tail = backing;
+        assert_eq!(tail.capacity(), 8192);
+        tail.extend_from_slice(&[0x22u8; 4096]);
+
+        let shards = erasure
+            .encode_data_bytes_mut(tail, 4096)
+            .expect("split BytesMut encode should succeed");
+        let head = head
+            .try_into_mut()
+            .expect_err("backing slab is shared while encoded shard Bytes remain live");
+        drop(shards);
+        assert!(
+            head.try_into_mut().is_ok(),
+            "dropping encoded shards must release the split tail without parking the 16 MiB slab in EC_BYTES_MUT_POOL"
         );
     }
 

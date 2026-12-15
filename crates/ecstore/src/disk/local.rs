@@ -3082,12 +3082,48 @@ fn should_populate_mmap_read(length: usize) -> bool {
 cached_read_env! {
     #[cfg(any(unix, test))]
     fn local_read_copy_method() -> LocalReadCopyMethod = {
-        let method = rustfs_utils::get_env_str(ENV_RUSTFS_OBJECT_MMAP_READ_METHOD, RUSTFS_OBJECT_MMAP_READ_METHOD_MMAP_COPY);
+        let method = rustfs_utils::get_env_str(
+            ENV_RUSTFS_OBJECT_MMAP_READ_METHOD,
+            RUSTFS_OBJECT_MMAP_READ_METHOD_DIRECT_READ_COPY,
+        );
         match method.as_str() {
-            RUSTFS_OBJECT_MMAP_READ_METHOD_DIRECT_READ_COPY => LocalReadCopyMethod::DirectReadCopy,
-            _ => LocalReadCopyMethod::MmapCopy,
+            RUSTFS_OBJECT_MMAP_READ_METHOD_MMAP_COPY => LocalReadCopyMethod::MmapCopy,
+            _ => LocalReadCopyMethod::DirectReadCopy,
         }
     };
+}
+
+#[cfg(unix)]
+fn pread_exact_into_vec(file: &std::fs::File, mut offset: u64, length: usize, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    buf.clear();
+    if buf.capacity() < length {
+        buf.reserve_exact(length);
+    }
+    while buf.len() < length {
+        let filled = buf.len();
+        let remaining = length - filled;
+        let spare = &mut buf.spare_capacity_mut()[..remaining];
+        match rustix::io::pread(file, spare, offset) {
+            Ok((init, _)) => {
+                let n = init.len();
+                if n == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+                }
+                offset = offset
+                    .checked_add(n as u64)
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "pread offset overflow"))?;
+                // SAFETY: `rustix::io::pread` initialized the first `n` bytes of `spare`,
+                // which begins at `buf.as_mut_ptr().add(filled)`, and `filled + n <= length <= buf.capacity()`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    buf.set_len(filled + n);
+                }
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(std::io::Error::from(err)),
+        }
+    }
+    Ok(())
 }
 
 /// Runtime state for the true O_DIRECT read path (Linux only).
@@ -6081,6 +6117,21 @@ pub(crate) trait LocalIoBackend: Send + Sync + Debug + 'static {
         metrics: Option<MmapCopyStageMetrics>,
     ) -> Result<Bytes>;
 
+    /// Positioned whole-range read bound to `in_flight_permit` so pooled slab
+    /// capacity is normalized at allocation time before attaching backend guards.
+    async fn pread_bytes_budgeted(
+        &self,
+        volume: &str,
+        path: &str,
+        offset: usize,
+        length: usize,
+        in_flight_permit: crate::set_disk::read_budget::ReadMemoryPermit,
+        metrics: Option<MmapCopyStageMetrics>,
+    ) -> Result<Bytes> {
+        let bytes = self.pread_bytes(volume, path, offset, length, metrics).await?;
+        Ok(in_flight_permit.wrap_bytes(bytes))
+    }
+
     /// Open a bounded streaming reader over `offset..offset+length`
     /// (mirrors `read_file_stream`).
     async fn open_read_stream(&self, volume: &str, path: &str, offset: usize, length: usize) -> Result<FileReader>;
@@ -6319,22 +6370,26 @@ impl StdBackend {
         let f = super::fs::open_file(path.as_ref(), O_RDONLY).await.map_err(to_file_error)?;
         Ok(f)
     }
-}
 
-#[async_trait::async_trait]
-impl LocalIoBackend for StdBackend {
-    /// File read using mmap-then-copy on Unix or efficient read on non-Unix.
+    /// File read using positioned `pread` (default) or mmap-then-copy on Unix,
+    /// normalizing `in_flight_permit` at buffer-checkout time.
     // SAFETY: Unix unsafe calls in this function only query page size and mmap
     // a read-only file region after bounds and alignment are validated.
     #[allow(unsafe_code)]
-    async fn pread_bytes(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper carries optional permit and pool policy"
+    )]
+    async fn pread_bytes_with_permit(
         &self,
         volume: &str,
         path: &str,
         offset: usize,
         length: usize,
+        #[cfg_attr(not(unix), allow(unused_mut))] mut in_flight_permit: Option<crate::set_disk::read_budget::ReadMemoryPermit>,
+        #[cfg_attr(not(unix), allow(unused_variables))] allow_pool: bool,
         metrics: Option<MmapCopyStageMetrics>,
-    ) -> Result<Bytes> {
+    ) -> Result<(Bytes, Option<crate::set_disk::read_budget::ReadMemoryPermit>)> {
         let metrics = metrics.filter(|_| rustfs_io_metrics::get_stage_metrics_enabled());
         let metrics_enabled = metrics.is_some();
 
@@ -6356,6 +6411,7 @@ impl LocalIoBackend for StdBackend {
             #[allow(dead_code, reason = "mmap copy result slot kept beside the mapping it owns (backlog#1823)")]
             struct MmapCopyReadResult {
                 bytes: Bytes,
+                in_flight_permit: Option<crate::set_disk::read_budget::ReadMemoryPermit>,
                 access_check_duration: StdDuration,
                 path_resolve_duration: StdDuration,
                 metadata_lookup_duration: StdDuration,
@@ -6605,21 +6661,46 @@ impl LocalIoBackend for StdBackend {
                             bytes
                         }
                         LocalReadCopyMethod::DirectReadCopy => {
-                            use std::os::unix::fs::FileExt;
-
                             let direct_read_copy_start = metrics_enabled.then(StdInstant::now);
                             let direct_read_copy_faults_before = read_mmap_page_fault_counts(metrics_enabled);
-                            let mut buffer = vec![0; length];
-                            // Positioned read: cache hits share the cached descriptor,
-                            // so concurrent readers must not
-                            // touch the descriptor offset (rustfs/backlog#1801).
-                            file.read_exact_at(&mut buffer, offset_u64).map_err(DiskError::from)?;
+                            let mut use_pool = allow_pool && result_memory.is_none() && length > 0;
+                            let mut buffer = if use_pool {
+                                let candidate = crate::erasure::codec::buffer_pool::checkout_ec_vec(length);
+                                if candidate.capacity() > length
+                                    && let Some(permit) = in_flight_permit.as_mut()
+                                    && !permit.try_grow(candidate.capacity() - length)
+                                {
+                                    // Budget admitted `length` but cannot absorb pooled slack:
+                                    // return the pooled slab immediately and allocate exact
+                                    // capacity before reading so backend reservations stay intact.
+                                    crate::erasure::codec::buffer_pool::return_ec_vec(candidate);
+                                    use_pool = false;
+                                    Vec::with_capacity(length)
+                                } else {
+                                    candidate
+                                }
+                            } else {
+                                Vec::with_capacity(length)
+                            };
+                            // Positioned read into uninitialized spare capacity: cache hits share
+                            // the cached descriptor, so concurrent readers never touch the descriptor
+                            // offset (rustfs/backlog#1801) and skip zero-filling `length` bytes first.
+                            if let Err(err) = pread_exact_into_vec(file, offset_u64, length, &mut buffer) {
+                                if use_pool {
+                                    crate::erasure::codec::buffer_pool::return_ec_vec(buffer);
+                                }
+                                return Err(DiskError::from(err).into());
+                            }
                             let direct_read_copy_faults_after = read_mmap_page_fault_counts(metrics_enabled);
                             direct_read_copy_duration =
                                 direct_read_copy_start.map_or(StdDuration::ZERO, |started_at| started_at.elapsed());
                             direct_read_copy_fault_delta =
                                 mmap_page_fault_delta(direct_read_copy_faults_before, direct_read_copy_faults_after);
-                            Bytes::from(buffer)
+                            if use_pool {
+                                crate::erasure::codec::buffer_pool::into_bytes_from_pooled_vec(buffer)
+                            } else {
+                                Bytes::from(buffer)
+                            }
                         }
                     }
                 };
@@ -6660,6 +6741,7 @@ impl LocalIoBackend for StdBackend {
 
                 Ok::<MmapCopyReadResult, MmapCopyReadError>(MmapCopyReadResult {
                     bytes,
+                    in_flight_permit,
                     access_check_duration,
                     path_resolve_duration,
                     metadata_lookup_duration,
@@ -6790,6 +6872,7 @@ impl LocalIoBackend for StdBackend {
                 cache.insert_if_fresh(key, opened, gen_at_open).await;
             }
             let bytes = read_result.bytes;
+            let in_flight_permit = read_result.in_flight_permit;
 
             // Log successful mmap read metrics
             let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -6805,7 +6888,7 @@ impl LocalIoBackend for StdBackend {
                 "mmap_read_success"
             );
 
-            return Ok(bytes);
+            Ok((bytes, in_flight_permit))
         }
 
         // Non-Unix fallback: efficient read into Bytes
@@ -6877,8 +6960,42 @@ impl LocalIoBackend for StdBackend {
             let mut buffer = vec![0; length];
             f.read_exact(&mut buffer).await?;
 
-            Ok(Bytes::from(buffer))
+            Ok((Bytes::from(buffer), in_flight_permit))
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl LocalIoBackend for StdBackend {
+    async fn pread_bytes(
+        &self,
+        volume: &str,
+        path: &str,
+        offset: usize,
+        length: usize,
+        metrics: Option<MmapCopyStageMetrics>,
+    ) -> Result<Bytes> {
+        self.pread_bytes_with_permit(volume, path, offset, length, None, true, metrics)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
+    async fn pread_bytes_budgeted(
+        &self,
+        volume: &str,
+        path: &str,
+        offset: usize,
+        length: usize,
+        in_flight_permit: crate::set_disk::read_budget::ReadMemoryPermit,
+        metrics: Option<MmapCopyStageMetrics>,
+    ) -> Result<Bytes> {
+        let (bytes, permit) = self
+            .pread_bytes_with_permit(volume, path, offset, length, Some(in_flight_permit), true, metrics)
+            .await?;
+        Ok(match permit {
+            Some(permit) => permit.wrap_bytes(bytes),
+            None => bytes,
+        })
     }
 
     async fn open_read_stream(&self, volume: &str, path: &str, offset: usize, length: usize) -> Result<FileReader> {
@@ -8843,26 +8960,43 @@ impl UringBackend {
     fn wrap_result_bytes(&self, bytes: Bytes, reservation: Option<uring_result_budget::ResultBudgetReservation>) -> Bytes {
         uring_result_budget::BudgetedBytes::wrap(bytes, reservation)
     }
-}
 
-#[cfg(target_os = "linux")]
-#[async_trait::async_trait]
-impl LocalIoBackend for UringBackend {
-    async fn pread_bytes(
+    fn wrap_with_in_flight_permit(
+        bytes: Bytes,
+        in_flight_permit: Option<crate::set_disk::read_budget::ReadMemoryPermit>,
+    ) -> Bytes {
+        match in_flight_permit {
+            Some(permit) => permit.wrap_bytes(bytes),
+            None => bytes,
+        }
+    }
+
+    async fn pread_bytes_inner(
         &self,
         volume: &str,
         path: &str,
         offset: usize,
         length: usize,
+        in_flight_permit: Option<crate::set_disk::read_budget::ReadMemoryPermit>,
         metrics: Option<MmapCopyStageMetrics>,
     ) -> Result<Bytes> {
         let result_reservation = self.reserve_result_bytes(length)?;
+        // When `RUSTFS_IO_URING_READ_RESULT_BUDGET_BYTES` is active, disable pooled
+        // slack on `StdBackend` fallbacks so live storage matches `result_reservation`
+        // byte-for-byte without post-read copying or early reservation drop.
+        let allow_pool = result_reservation.is_none();
         // Latched off (backlog#1101): io_uring proved unusable on this disk, so
         // skip it entirely and read via StdBackend.
         if !self.active.load(Ordering::Relaxed) {
             self.record_uring_fallback();
-            let bytes = self.inner.pread_bytes(volume, path, offset, length, metrics).await?;
-            return Ok(self.wrap_result_bytes(bytes, result_reservation));
+            let (bytes, permit) = self
+                .inner
+                .pread_bytes_with_permit(volume, path, offset, length, in_flight_permit, allow_pool, metrics)
+                .await?;
+            return Ok(Self::wrap_with_in_flight_permit(
+                self.wrap_result_bytes(bytes, result_reservation),
+                permit,
+            ));
         }
 
         // O_DIRECT interop (backlog#1102): pick the read shape by eligibility
@@ -8876,7 +9010,12 @@ impl LocalIoBackend for UringBackend {
                 // for this read; the latching errnos already flipped the
                 // relevant per-disk latch inside `pread_uring_direct`.
                 match self.pread_uring_direct(volume, path, offset, length).await {
-                    Ok(bytes) => return Ok(self.wrap_result_bytes(bytes, result_reservation)),
+                    Ok(bytes) => {
+                        return Ok(Self::wrap_with_in_flight_permit(
+                            self.wrap_result_bytes(bytes, result_reservation),
+                            in_flight_permit,
+                        ));
+                    }
                     Err(DiskError::Io(error)) if super::io_admission::memory::is_memory_pressure(&error) => {
                         return Err(DiskError::Io(error));
                     }
@@ -8890,8 +9029,14 @@ impl LocalIoBackend for UringBackend {
                             );
                         }
                         self.record_uring_fallback();
-                        let bytes = self.inner.pread_bytes(volume, path, offset, length, metrics).await?;
-                        return Ok(self.wrap_result_bytes(bytes, result_reservation));
+                        let (bytes, permit) = self
+                            .inner
+                            .pread_bytes_with_permit(volume, path, offset, length, in_flight_permit, allow_pool, metrics)
+                            .await?;
+                        return Ok(Self::wrap_with_in_flight_permit(
+                            self.wrap_result_bytes(bytes, result_reservation),
+                            permit,
+                        ));
                     }
                 }
             }
@@ -8899,14 +9044,23 @@ impl LocalIoBackend for UringBackend {
             // aligned path, which itself degrades to buffered if the filesystem
             // rejects O_DIRECT. Not an io_uring downgrade — io_uring cannot
             // serve an O_DIRECT read here without polluting the page cache.
-            let bytes = self.inner.pread_bytes(volume, path, offset, length, metrics).await?;
-            return Ok(self.wrap_result_bytes(bytes, result_reservation));
+            let (bytes, permit) = self
+                .inner
+                .pread_bytes_with_permit(volume, path, offset, length, in_flight_permit, allow_pool, metrics)
+                .await?;
+            return Ok(Self::wrap_with_in_flight_permit(
+                self.wrap_result_bytes(bytes, result_reservation),
+                permit,
+            ));
         }
 
         // Non-O_DIRECT read: buffered io_uring, falling back to StdBackend on any
         // per-read error.
         match self.pread_uring(volume, path, offset, length).await {
-            Ok(bytes) => Ok(self.wrap_result_bytes(bytes, result_reservation)),
+            Ok(bytes) => Ok(Self::wrap_with_in_flight_permit(
+                self.wrap_result_bytes(bytes, result_reservation),
+                in_flight_permit,
+            )),
             Err(DiskError::Io(error)) if super::io_admission::memory::is_memory_pressure(&error) => Err(DiskError::Io(error)),
             Err(err) => {
                 if !self.fallback_logged.swap(true, Ordering::Relaxed) {
@@ -8920,10 +9074,44 @@ impl LocalIoBackend for UringBackend {
                     );
                 }
                 self.record_uring_fallback();
-                let bytes = self.inner.pread_bytes(volume, path, offset, length, metrics).await?;
-                Ok(self.wrap_result_bytes(bytes, result_reservation))
+                let (bytes, permit) = self
+                    .inner
+                    .pread_bytes_with_permit(volume, path, offset, length, in_flight_permit, allow_pool, metrics)
+                    .await?;
+                Ok(Self::wrap_with_in_flight_permit(
+                    self.wrap_result_bytes(bytes, result_reservation),
+                    permit,
+                ))
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait::async_trait]
+impl LocalIoBackend for UringBackend {
+    async fn pread_bytes(
+        &self,
+        volume: &str,
+        path: &str,
+        offset: usize,
+        length: usize,
+        metrics: Option<MmapCopyStageMetrics>,
+    ) -> Result<Bytes> {
+        self.pread_bytes_inner(volume, path, offset, length, None, metrics).await
+    }
+
+    async fn pread_bytes_budgeted(
+        &self,
+        volume: &str,
+        path: &str,
+        offset: usize,
+        length: usize,
+        in_flight_permit: crate::set_disk::read_budget::ReadMemoryPermit,
+        metrics: Option<MmapCopyStageMetrics>,
+    ) -> Result<Bytes> {
+        self.pread_bytes_inner(volume, path, offset, length, Some(in_flight_permit), metrics)
+            .await
     }
 
     async fn open_read_stream(&self, volume: &str, path: &str, offset: usize, length: usize) -> Result<FileReader> {
@@ -18943,8 +19131,9 @@ impl DiskAPI for LocalDisk {
         let in_flight_permit = crate::set_disk::read_budget::global_in_flight_read_budget()
             .try_reserve(length)
             .ok_or_else(crate::set_disk::read_budget::in_flight_read_budget_exhausted_error)?;
-        let bytes = self.io_backend.pread_bytes(volume, path, offset, length, metrics).await?;
-        Ok(in_flight_permit.wrap_bytes(bytes))
+        self.io_backend
+            .pread_bytes_budgeted(volume, path, offset, length, in_flight_permit, metrics)
+            .await
     }
 
     /// List a single directory. `count < 0` enumerates the *whole* directory in

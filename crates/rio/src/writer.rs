@@ -85,6 +85,26 @@ impl AsyncWrite for Writer {
         }
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Writer::Cursor(w) => Pin::new(w).poll_write_vectored(cx, bufs),
+            Writer::Http(w) => Pin::new(w).poll_write_vectored(cx, bufs),
+            Writer::Other(w) => Pin::new(w.as_mut()).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Writer::Cursor(w) => w.is_write_vectored(),
+            Writer::Http(w) => w.is_write_vectored(),
+            Writer::Other(w) => w.is_write_vectored(),
+        }
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
             Writer::Cursor(w) => Pin::new(w).poll_flush(cx),

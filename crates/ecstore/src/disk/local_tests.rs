@@ -18807,6 +18807,10 @@ fn should_populate_mmap_read_respects_env() {
 #[test]
 fn local_read_copy_method_respects_env() {
     temp_env::with_var_unset(ENV_RUSTFS_OBJECT_MMAP_READ_METHOD, || {
+        assert_eq!(local_read_copy_method(), LocalReadCopyMethod::DirectReadCopy);
+    });
+
+    temp_env::with_var(ENV_RUSTFS_OBJECT_MMAP_READ_METHOD, Some(RUSTFS_OBJECT_MMAP_READ_METHOD_MMAP_COPY), || {
         assert_eq!(local_read_copy_method(), LocalReadCopyMethod::MmapCopy);
     });
 
@@ -18819,7 +18823,7 @@ fn local_read_copy_method_respects_env() {
     );
 
     temp_env::with_var(ENV_RUSTFS_OBJECT_MMAP_READ_METHOD, Some("unknown"), || {
-        assert_eq!(local_read_copy_method(), LocalReadCopyMethod::MmapCopy);
+        assert_eq!(local_read_copy_method(), LocalReadCopyMethod::DirectReadCopy);
     });
 }
 
@@ -19003,6 +19007,142 @@ async fn read_file_mmap_copy_supports_direct_read_copy_method() {
             assert_eq!(data, Bytes::from_static(b"456789"));
         },
     )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_file_mmap_copy_pooled_direct_read_bounds_subrange_after_larger_buffer_reuse() {
+    use tempfile::tempdir;
+
+    let root_dir = tempdir().expect("tempdir should succeed");
+    let endpoint = Endpoint::try_from(root_dir.path().to_string_lossy().as_ref()).expect("endpoint should parse");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should be created");
+    disk.make_volume("test-volume").await.expect("volume should be created");
+    let full_payload: Vec<u8> = (0..16_384).map(|i| ((i * 31) % 251) as u8).collect();
+    disk.write_all("test-volume", "large.bin", Bytes::from(full_payload.clone()))
+        .await
+        .expect("write should succeed");
+
+    // Seed the pool with a 16 KiB read, drop it, then read an interior 6 KiB window
+    // to ensure `pread_exact_into_vec` never over-reads into larger spare capacity.
+    let first = disk
+        .read_file_mmap_copy("test-volume", "large.bin", 0, 16_384)
+        .await
+        .expect("full read should succeed");
+    assert_eq!(first.as_ref(), full_payload.as_slice());
+    drop(first);
+
+    let subrange = disk
+        .read_file_mmap_copy("test-volume", "large.bin", 4096, 6144)
+        .await
+        .expect("subrange read should succeed");
+    assert_eq!(subrange.as_ref(), &full_payload[4096..10_240]);
+
+    let oob = disk.read_file_mmap_copy("test-volume", "large.bin", 12_288, 8192).await;
+    assert!(matches!(oob, Err(DiskError::FileCorrupt)));
+}
+
+#[cfg(unix)]
+#[test]
+fn pread_exact_into_vec_reuses_capacity_for_subranges_and_errors_on_short_eof() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().expect("tempdir should succeed");
+    let file_path = dir.path().join("shard.bin");
+    let payload: Vec<u8> = (0..12_288).map(|i| ((i * 19 + 7) % 251) as u8).collect();
+    {
+        let mut f = std::fs::File::create(&file_path).expect("create should succeed");
+        f.write_all(&payload).expect("write should succeed");
+        f.sync_all().expect("sync should succeed");
+    }
+    let file = std::fs::File::open(&file_path).expect("open should succeed");
+
+    let mut buf = Vec::with_capacity(16_384);
+    let orig_ptr = buf.as_ptr();
+    super::pread_exact_into_vec(&file, 0, 12_288, &mut buf).expect("full pread should succeed");
+    assert_eq!(buf.as_ptr(), orig_ptr);
+    assert_eq!(buf.as_slice(), payload.as_slice());
+
+    super::pread_exact_into_vec(&file, 2048, 4096, &mut buf).expect("subrange pread should succeed");
+    assert_eq!(buf.as_ptr(), orig_ptr, "subrange pread must reuse existing Vec allocation");
+    assert_eq!(buf.as_slice(), &payload[2048..6144]);
+
+    let short = super::pread_exact_into_vec(&file, 10_240, 4096, &mut buf)
+        .expect_err("pread past physical EOF must return UnexpectedEof");
+    assert_eq!(short.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn read_file_mmap_copy_charges_pooled_backing_capacity_and_respects_tight_budget() {
+    use rustfs_config::ENV_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES;
+
+    let root_dir = tempfile::tempdir().expect("tempdir should succeed");
+    let endpoint = Endpoint::try_from(root_dir.path().to_string_lossy().as_ref()).expect("endpoint should parse");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should be created");
+    disk.make_volume("test-volume").await.expect("volume should be created");
+    let full_payload: Vec<u8> = (0..16_384).map(|i| ((i * 37 + 3) % 251) as u8).collect();
+    disk.write_all("test-volume", "budget.bin", Bytes::from(full_payload.clone()))
+        .await
+        .expect("write should succeed");
+
+    let budget = crate::set_disk::read_budget::global_in_flight_read_budget();
+    let pool = crate::erasure::codec::buffer_pool::ec_vec_pool();
+
+    // Roomy 64 KiB budget: a 6144-byte read either reuses a >= 8192 pooled slab
+    // or allocates a page-aligned 8192-byte slab, so `InFlightReadBudget` must
+    // charge the full >= 8192 backing capacity (strictly > logical 6144) while live.
+    temp_env::async_with_vars([(ENV_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES, Some("65536"))], async {
+        let seed = disk
+            .read_file_mmap_copy("test-volume", "budget.bin", 0, 16_384)
+            .await
+            .expect("seed read should succeed");
+        assert!(budget.in_flight_bytes() >= 16_384);
+        drop(seed);
+        assert_eq!(budget.in_flight_bytes(), 0);
+
+        let reused = disk
+            .read_file_mmap_copy("test-volume", "budget.bin", 2048, 6144)
+            .await
+            .expect("6 KiB read should reuse or allocate page-rounded pooled slab");
+        assert_eq!(reused.as_ref(), &full_payload[2048..8192]);
+        assert!(
+            budget.in_flight_bytes() >= 8192,
+            "pooled read must charge full backing capacity ({}) rather than logical 6144",
+            budget.in_flight_bytes()
+        );
+        drop(reused);
+        assert_eq!(budget.in_flight_bytes(), 0);
+    })
+    .await;
+
+    // Tight 7000-byte budget (< 8192 minimum page-aligned slab for 6144) with a
+    // 16 KiB slab parked in `EC_VEC_POOL`: `try_grow` rejects every pooled slab,
+    // returning the candidate slab to `EC_VEC_POOL` immediately and allocating an
+    // exact 6144-byte `Vec`.
+    crate::erasure::codec::buffer_pool::return_ec_vec(Vec::with_capacity(16_384));
+    let retained_before = pool.retained_bytes();
+    temp_env::async_with_vars([(ENV_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES, Some("7000"))], async {
+        let exact = disk
+            .read_file_mmap_copy("test-volume", "budget.bin", 4096, 6144)
+            .await
+            .expect("tight-budget read should fall back to exact Vec allocation");
+        assert_eq!(exact.as_ref(), &full_payload[4096..10_240]);
+        assert_eq!(
+            budget.in_flight_bytes(),
+            6144,
+            "tight budget must charge exact logical length without overshoot"
+        );
+        assert_eq!(
+            pool.retained_bytes(),
+            retained_before,
+            "rejected pooled candidate must be returned to EC_VEC_POOL immediately rather than held uncharged"
+        );
+        drop(exact);
+        assert_eq!(budget.in_flight_bytes(), 0);
+    })
     .await;
 }
 
