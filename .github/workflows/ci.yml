@@ -1135,6 +1135,16 @@ jobs:
           python3 ./scripts/check_test_wiring.py --check-profile e2e-smoke "${NEXTEST_LISTING}"
           ./scripts/check_security_smoke_count.sh check "${NEXTEST_LISTING}"
 
+      # The smoke step has already unpacked the test archive. Catch renamed
+      # or missing full-suite tests before merge without running the suite twice.
+      - name: Check full E2E membership on pull requests
+        if: github.event_name == 'pull_request'
+        env:
+          NEXTEST_LISTING: ${{ runner.temp }}/rustfs-e2e-full-list.json
+        run: |
+          cargo nextest list --profile e2e-full --cargo-metadata target/nextest/cargo-metadata.json --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" --message-format json > "$NEXTEST_LISTING"
+          python3 ./scripts/check_test_wiring.py --check-profile e2e-full "$NEXTEST_LISTING"
+
       # PR smoke subset of the in-repo e2e suite (backlog#1149 ci-4). The
       # profile.e2e-smoke default-filter in .config/nextest.toml is the single
       # wiring mechanism for e2e tests in CI — extend that filter instead of
@@ -1162,6 +1172,7 @@ jobs:
           path: |
             ${{ runner.temp }}/rustfs-e2e-smoke-logs/
             ${{ runner.temp }}/rustfs-e2e-smoke-list.json
+            ${{ runner.temp }}/rustfs-e2e-full-list.json
             artifacts/workspace
           if-no-files-found: warn
 
