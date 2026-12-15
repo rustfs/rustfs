@@ -12765,30 +12765,14 @@ impl LocalDisk {
 
         let meta_path = file_path.as_ref().join(STORAGE_FORMAT_FILE);
 
-        let res = {
-            if read_data {
-                let io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
-                self.read_all_data_with_dmtime(bucket, volume_dir, meta_path, io_permit).await
-            } else {
-                match self.read_metadata_with_dmtime(meta_path).await {
-                    Ok(res) => Ok(res),
-                    Err(err) => {
-                        if err == Error::FileNotFound
-                            && !skip_access_checks(volume_dir.as_ref().to_string_lossy().to_string().as_str())
-                            && let Err(e) = access(volume_dir.as_ref()).await
-                            && e.kind() == ErrorKind::NotFound
-                        {
-                            // warn!("read_metadata_with_dmtime os err {:?}", &aerr);
-                            return Err(DiskError::VolumeNotFound);
-                        }
-
-                        Err(err)
-                    }
-                }
-            }
+        let (buf, mtime) = if read_data {
+            let io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
+            self.read_all_data_with_dmtime(bucket, volume_dir, meta_path, io_permit)
+                .await?
+        } else {
+            self.read_metadata_with_dmtime(meta_path, volume_dir.as_ref().to_path_buf())
+                .await?
         };
-
-        let (buf, mtime) = res?;
         if buf.is_empty() {
             // A missing xl.meta is mapped by the open/read error above. A file
             // that exists but has no metadata bytes is corruption, not absence.
@@ -12799,22 +12783,26 @@ impl LocalDisk {
     }
 
     #[hotpath::measure(impl_type = "LocalDisk")]
-    async fn read_metadata_with_dmtime(&self, file_path: PathBuf) -> Result<(Vec<u8>, Option<OffsetDateTime>)> {
+    async fn read_metadata_with_dmtime(
+        &self,
+        file_path: PathBuf,
+        volume_dir: PathBuf,
+    ) -> Result<(Vec<u8>, Option<OffsetDateTime>)> {
         let io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
 
-        // HP-12 item 1 (sub-change A): fold the open + fstat + bounded xl.meta
-        // read into a single spawn_blocking dispatch instead of three separate
-        // async fs hops. The closure mirrors the previous async body one-to-one,
-        // including every error mapping, so the returned Result stays
-        // byte-for-byte equivalent (see read_xl_meta_no_data_sync equivalence
-        // tests in rustfs-filemeta):
-        //  - open failure     -> to_file_error (was fs::open_file(..).map_err(to_file_error))
-        //  - is_dir           -> Error::FileNotFound (NOT to_file_error(EISDIR))
-        //  - metadata failure -> to_file_error
-        //  - parse failure    -> propagated verbatim from read_xl_meta_no_data_sync (`?`)
-        let (data, modtime) = self.run_metadata_read(io_permit, file_path, read_metadata_only_std).await??;
-
-        Ok((data, modtime))
+        // A new PUT normally misses on every disk. Resolve the volume on the
+        // same worker, keeping the read permit through the last filesystem call.
+        self.run_metadata_read(io_permit, file_path, move |opened| {
+            let result = read_metadata_only_std(opened);
+            if matches!(&result, Err(Error::FileNotFound))
+                && !skip_access_checks(volume_dir.to_string_lossy())
+                && super::fs::access_std(&volume_dir).is_err_and(|err| err.kind() == ErrorKind::NotFound)
+            {
+                return Err(DiskError::VolumeNotFound);
+            }
+            result
+        })
+        .await?
     }
 
     async fn run_metadata_read<T: Send + 'static>(

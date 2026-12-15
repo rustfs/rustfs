@@ -3050,6 +3050,55 @@ async fn format_control_retirement_retries_directory_sync_after_source_disappear
     );
 }
 
+#[cfg(not(windows))]
+#[test]
+fn missing_metadata_finishes_on_the_original_read_worker() {
+    use os::prepared_publication_test_hooks::{Stage, install_at};
+    use tokio::sync::oneshot;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("metadata runtime");
+    runtime.block_on(async {
+        let directory = tempfile::tempdir().expect("metadata fixture");
+        let endpoint = Endpoint::try_from(directory.path().to_str().expect("UTF-8 fixture")).expect("endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("local disk");
+        let bucket = "metadata-worker-bucket";
+        let (volume, object) = disk.io_get_bucket_and_object_open_path(bucket, "missing").expect("paths");
+        fs::create_dir_all(&volume).await.expect("existing bucket");
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let (started_tx, started_rx) = oneshot::channel();
+        // Queue unrelated work behind the read and ahead of any second blocking dispatch.
+        let _hook = install_at(Stage::MetadataReadAfterRead, &object.join(STORAGE_FORMAT_FILE), move || {
+            drop(tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.blocking_recv();
+            }));
+        });
+        let result = timeout(Duration::from_secs(5), disk.read_raw(bucket, &volume, &object, false)).await;
+        let _ = release_tx.send(());
+        timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("blocking task did not run")
+            .expect("queued blocking task ran");
+        assert_eq!(
+            result
+                .expect("metadata miss must not queue a second task")
+                .expect_err("missing object"),
+            DiskError::FileNotFound
+        );
+        fs::remove_dir(&volume).await.expect("remove empty bucket");
+        assert_eq!(
+            disk.read_raw(bucket, &volume, &object, false)
+                .await
+                .expect_err("missing volume"),
+            DiskError::VolumeNotFound
+        );
+    });
+}
+
 #[tokio::test]
 async fn format_control_publication_keeps_metadata_reads_on_foreground_lane() {
     let directory = tempfile::tempdir().expect("format lane fixture");
