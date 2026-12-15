@@ -83,7 +83,9 @@ impl ShardBufferPool {
     #[inline]
     /// Returns `buf` to the slot; beyond `BUFFERS_PER_SLOT` the smallest
     /// buffer is dropped so a slot never holds more than two generations.
-    pub(crate) fn put(&mut self, index: usize, buf: ShardBuf) {
+    pub(crate) fn put(&mut self, index: usize, mut buf: ShardBuf) {
+        // Recycle the allocation without pinning a frame and its read budget.
+        buf.clear();
         self.ensure_slots(index + 1);
         let slot = &mut self.buffers[index];
         slot.push(buf);
@@ -154,6 +156,21 @@ mod tests {
         assert_eq!(reused.len(), 0);
         assert!(reused.capacity() >= capacity, "the allocation must be reused, not reallocated");
         assert_eq!(reused.as_ptr(), ptr, "same allocation");
+    }
+
+    #[test]
+    fn recycling_releases_the_shared_frame_but_keeps_the_buffer() {
+        let frame = bytes::Bytes::from(vec![42; 64]);
+        let mut pool = ShardBufferPool::new(1);
+        let mut buf = ShardBuf::with_heap_capacity(frame.len());
+        let scratch = buf.as_ptr();
+        buf.append_verified(frame.clone());
+        assert!(!frame.is_unique());
+        pool.put(0, buf);
+        assert!(frame.is_unique(), "the pool retained the underlying file read");
+        let recycled = pool.take(0, frame.len());
+        assert!(recycled.is_empty());
+        assert_eq!(recycled.as_ptr(), scratch);
     }
 
     #[test]

@@ -14,7 +14,7 @@
 
 use crate::disk::error::Error as DiskError;
 use crate::erasure::codec::buffer_pool::{get_ec_buffer, return_ec_buffer};
-use crate::erasure::codec::shard_buf::ShardAppend;
+use crate::erasure::codec::shard_buf::{ShardAppend, ShardBuf};
 use pin_project_lite::pin_project;
 use rustfs_utils::{HashAlgorithm, LogThrottle};
 use std::future::poll_fn;
@@ -648,6 +648,31 @@ where
     /// Return verified shard data, sharing its payload when it is one owned
     /// frame. Streaming sources and multi-frame reads use the ordinary decoder.
     pub(crate) async fn read_verified_shard(&mut self, want: usize) -> std::io::Result<bytes::Bytes> {
+        if let Some(data) = self.try_verified_frame(want).await? {
+            return Ok(data);
+        }
+
+        let mut data = Vec::new();
+        self.read_appending(&mut data, want).await?;
+        Ok(bytes::Bytes::from(data))
+    }
+
+    pub(super) async fn read_shard_buffer(&mut self, out: &mut ShardBuf, want: usize) -> std::io::Result<usize> {
+        // Preserve registered arena placement, instrumented paths, and the
+        // existing memory accounting for background and streaming readers.
+        if !out.is_arena()
+            && self.memory_budget.is_none()
+            && self.hash_algo.size() != 0
+            && !rustfs_io_metrics::get_stage_metrics_enabled()
+            && let Some(frame) = self.try_verified_frame(want).await?
+        {
+            out.append_verified(frame);
+            return Ok(want);
+        }
+        self.read_appending(out, want).await
+    }
+
+    async fn try_verified_frame(&mut self, want: usize) -> std::io::Result<Option<bytes::Bytes>> {
         if want <= self.frame_size {
             self.begin_read(want)?;
             let hash_size = self.hash_algo.size();
@@ -670,13 +695,10 @@ where
                     integrity.verify(&data).await?;
                 }
                 self.last_verify_duration = verify;
-                return Ok(data);
+                return Ok(Some(data));
             }
         }
-
-        let mut data = Vec::new();
-        self.read_appending(&mut data, want).await?;
-        Ok(bytes::Bytes::from(data))
+        Ok(None)
     }
 
     async fn read_appending_frame<B: ShardAppend>(&mut self, out: &mut B, want: usize) -> std::io::Result<usize> {
