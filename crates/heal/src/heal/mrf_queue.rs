@@ -1644,6 +1644,8 @@ impl MrfRuntime {
     }
 
     fn adopt_replayed_partial_writes(&mut self, intents: Vec<(MrfIntent, Option<ResponsibilityCheckpoint>)>) {
+        // Adopt the checkpoint before restoring its management history. A
+        // pending history read must block new admissions, not these owners.
         // The decoded checkpoint bounds replay; live admission subsequently
         // shares these limits with the ordinary pending queue.
         self.queue.capacity = self.queue.capacity.saturating_add(intents.len());
@@ -1708,7 +1710,10 @@ impl MrfRuntime {
             rustfs_common::mrf_channel::release_mrf_intent(&intent);
             return Err(MrfDurableAdmissionError::InvalidIdentity);
         }
-        if !self.replay_readable || self.partial_writes.pending_lifecycle_transition.is_some() {
+        if !self.replay_readable
+            || self.partial_writes.pending_lifecycle_transition.is_some()
+            || self.partial_writes.management_history.pending_replay.is_some()
+        {
             return Err(MrfDurableAdmissionError::Persistence);
         }
         self.partial_writes.admit_with_limits(
@@ -2289,7 +2294,6 @@ impl MrfRuntime {
         histogram!("rustfs_heal_mrf_flush_component_bytes", "component" => "lifecycle")
             .record(metric_f64(lifecycle_checkpoint.as_ref().map_or(0, |bytes| bytes.len())));
         let checkpoint_started = Instant::now();
-        let manifest_admitted = std::sync::atomic::AtomicBool::new(false);
         let (committed_persisted, committed_on_disk) = if authoritative.is_empty() && history.is_none() {
             (true, false)
         } else {
@@ -2308,12 +2312,7 @@ impl MrfRuntime {
                             .as_ref()
                             .map(|bytes| (&HISTORY_PATHS, snapshot::SnapshotPayload::Shared(bytes), HISTORY_MAX_BYTES)),
                     ),
-                |stage| {
-                    if guarded && matches!(stage, snapshot::SnapshotPublicationStage::Manifest) {
-                        manifest_admitted.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    std::future::ready(true)
-                },
+                |_| std::future::ready(true),
             )
             .await
             {
@@ -2322,10 +2321,7 @@ impl MrfRuntime {
                     self.next_checkpoint_sequence = publication.sequence.saturating_add(1);
                     (true, true)
                 }
-                Err(_) if guarded => {
-                    if !manifest_admitted.load(std::sync::atomic::Ordering::Relaxed) {
-                        return false;
-                    }
+                Err(snapshot::SnapshotError::ManifestOutcomeUnknown) if guarded => {
                     // A timed out disk worker may have finished its manifest CAS. Only
                     // the exact checkpoint can establish the result without another write.
                     let committed = match (&lifecycle_checkpoint, &history_bytes) {
@@ -2358,6 +2354,7 @@ impl MrfRuntime {
                     self.next_checkpoint_sequence = self.next_checkpoint_sequence.saturating_add(1);
                     (true, true)
                 }
+                Err(_) if guarded => return false,
                 Err(err) => {
                     tracing::warn!(
                         target: "rustfs::heal::mrf",
@@ -2618,7 +2615,8 @@ impl MrfRuntime {
         // would otherwise never rewrite, losing the periodic persist retry a
         // non-empty queue used to provide.
         if persisted {
-            self.dirty = self.partial_writes.management_history.pending_replay.is_some();
+            let history = &self.partial_writes.management_history;
+            self.dirty = history.pending_replay.is_some() || history.has_staged_records();
             self.partial_writes.mark_persisted();
         }
         self.journal_on_disk |= committed_on_disk || authoritative_persisted || legacy_persisted;
@@ -2949,8 +2947,8 @@ pub async fn replay_journal_once(manager: &Arc<HealManager>) -> usize {
         runtime_checkpoint: None,
         backoff_until,
     };
-    runtime.restore_management_history(replay.history, replay.cleanup);
     runtime.adopt_replayed_partial_writes(replay.partial_writes);
+    runtime.restore_management_history(replay.history, replay.cleanup);
     runtime.flush().await;
     runtime.dispatch(manager).await;
     replay.replayed
@@ -3371,8 +3369,8 @@ async fn run_mrf_consumer_with_stop(
     runtime.replay_cleanup = replay.cleanup;
     runtime.next_checkpoint_sequence = replay.next_checkpoint_sequence;
     runtime.lifecycle_format_version = replay.lifecycle_format_version;
-    runtime.restore_management_history(replay.history, replay.cleanup);
     runtime.adopt_replayed_partial_writes(replay.partial_writes);
+    runtime.restore_management_history(replay.history, replay.cleanup);
     // Anything still pending (e.g. the manager was full and backoff armed)
     // must be re-persisted by the next flush before replay can delete the
     // startup anchor.
@@ -4673,8 +4671,8 @@ mod tests {
             runtime_checkpoint: None,
             backoff_until,
         };
-        runtime.restore_management_history(replay.history, replay.cleanup);
         runtime.adopt_replayed_partial_writes(replay.partial_writes);
+        runtime.restore_management_history(replay.history, replay.cleanup);
         assert_eq!(runtime.partial_writes.depth(), 1, "durable replay must have one executable owner");
         assert!(
             runtime.durable_replay_anchors.is_empty(),
@@ -5729,8 +5727,8 @@ mod tests {
             runtime_checkpoint: None,
             backoff_until,
         };
-        runtime.restore_management_history(replay.history, replay.cleanup);
         runtime.adopt_replayed_partial_writes(replay.partial_writes);
+        runtime.restore_management_history(replay.history, replay.cleanup);
         assert_eq!(runtime.partial_writes.depth(), 1, "durable replay must have one executable owner");
         assert!(
             runtime.durable_replay_anchors.is_empty(),

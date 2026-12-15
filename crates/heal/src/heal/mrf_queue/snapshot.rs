@@ -40,6 +40,7 @@ use crate::heal::storage_api::owner::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
@@ -66,6 +67,8 @@ pub enum SnapshotError {
     Conflict,
     #[error("MRF checkpoint has no writable replica")]
     NoWritableReplica,
+    #[error("MRF checkpoint manifest CAS outcome is unknown")]
+    ManifestOutcomeUnknown,
     #[error("MRF lifecycle writer capability is unavailable")]
     WriterCapabilityUnavailable,
     #[error("MRF checkpoint storage is unavailable")]
@@ -626,6 +629,9 @@ where
     let payload = &payload;
     let companions = &companions;
     let commit_allowed = &commit_allowed;
+    // A cancelled disk future can leave a blocking CAS running. Count each
+    // admitted manifest independently until its outcome is definitive.
+    let unresolved = &AtomicUsize::new(0);
     let results = journal_disk_io_bounded(
         &disks,
         |disk| async move {
@@ -646,16 +652,20 @@ where
                 if !commit_allowed(SnapshotPublicationStage::Manifest).await {
                     return Err(SnapshotError::WriterCapabilityUnavailable);
                 }
-                Ok(matches!(
-                    cas_replace_expected(
-                        &disk,
-                        MANIFEST_PATHS[slot],
-                        expected_manifest.map(EcstoreDiskBytes::from),
-                        manifest.clone(),
-                    )
-                    .await?,
-                    EcstoreConditionalFileUpdate::Updated
-                ))
+                unresolved.fetch_add(1, Ordering::Relaxed);
+                let result = cas_replace_expected(
+                    &disk,
+                    MANIFEST_PATHS[slot],
+                    expected_manifest.map(EcstoreDiskBytes::from),
+                    manifest.clone(),
+                )
+                .await;
+                if result.is_ok()
+                    || matches!(&result, Err(SnapshotError::Disk(error)) if error.is_conditional_file_not_committed())
+                {
+                    unresolved.fetch_sub(1, Ordering::Relaxed);
+                }
+                Ok(matches!(result?, EcstoreConditionalFileUpdate::Updated))
             }
             .await;
             (payload_written, manifest_written)
@@ -678,6 +688,9 @@ where
         }
     }
     if manifest_replicas == 0 {
+        if unresolved.load(Ordering::Relaxed) != 0 {
+            return Err(SnapshotError::ManifestOutcomeUnknown);
+        }
         return Err(first_error.unwrap_or(SnapshotError::NoWritableReplica));
     }
     Ok(SnapshotPublication {
@@ -1899,6 +1912,48 @@ mod tests {
             .expect("read old anchor")
             .expect("snapshot");
         assert_eq!(recovered.manifest.sequence, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manifest_lock_contention_is_a_definite_failure_and_allows_retry() {
+        let root = TempDir::new().expect("test directory");
+        let store = disk(&root, "disk").await;
+        let disks = std::slice::from_ref(&store);
+        let owner = Uuid::new_v4();
+        commit(&store, 0, owner, 1, &payload("old")).await;
+        let next = payload("next");
+        let lock = std::fs::File::create(root.path().join("disk").join(RUSTFS_META_BUCKET).join(".rustfs-cas.lock"))
+            .expect("open CAS lock");
+        let result = publish_committed_snapshot_with_companion_guarded(
+            disks,
+            owner,
+            2,
+            SnapshotPayload::Borrowed(&next),
+            4096,
+            None,
+            |stage| {
+                if matches!(stage, SnapshotPublicationStage::Manifest) {
+                    lock.try_lock().expect("hold lock after staging");
+                }
+                std::future::ready(true)
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(SnapshotError::Disk(error)) if error.is_conditional_file_not_committed()));
+        drop(lock);
+        assert_eq!(
+            read_committed(disks, 4096)
+                .await
+                .expect("read")
+                .expect("old anchor")
+                .sequence(),
+            1
+        );
+        let published = publish_committed_snapshot(disks, owner, 2, &next, 4096)
+            .await
+            .expect("retry same sequence");
+        assert_eq!(published.sequence, 2);
     }
 
     #[tokio::test]

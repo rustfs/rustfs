@@ -845,8 +845,19 @@ fn unknown_source_deleted_bucket_writer_failed_companion_keeps_owner_until_bound
             .get_mut(&key)
             .expect("legacy entry")
             .next_attempt = Instant::now();
+        let frozen = Uuid::new_v4();
+        let later = Uuid::new_v4();
+        let now = runtime.clock().now_unix_millis();
+        runtime
+            .partial_writes
+            .management_history
+            .stage_terminal(frozen, "verified_absence", now);
         runtime.dispatch_partial_writes(&manager).await;
         assert!(runtime.partial_writes.pending_lifecycle_transition.is_some());
+        runtime
+            .partial_writes
+            .management_history
+            .stage_terminal(later, "repair_evidence", now);
         assert_eq!(runtime.runtime_checkpoint, Some(owner));
         assert_eq!(runtime.lifecycle_format_version, 1);
         assert_eq!(runtime.partial_writes.checkpoint_records(super::super::super::intent_digest), before);
@@ -906,6 +917,22 @@ fn unknown_source_deleted_bucket_writer_failed_companion_keeps_owner_until_bound
         assert_eq!(committed.format_version, 2);
         assert_eq!(committed.records[0].responsibility_id, before[0].responsibility_id);
         assert_eq!(committed.records[0].source_bucket_incarnation_id, None);
+        let history = &runtime.partial_writes.management_history;
+        assert!(history.diagnostics(frozen, now).terminal.is_some());
+        assert!(history.diagnostics(later, now).terminal.is_none());
+        assert!(runtime.dirty, "proof staged during the retry needs another checkpoint");
+        assert!(runtime.flush().await);
+        assert!(!runtime.dirty);
+        let persisted = crate::heal::mrf_queue::read_management_history(owner.0, owner.1 + 2, runtime.config.journal_max_bytes)
+            .await
+            .expect("read successor proofs");
+        let mut replayed = crate::heal::mrf_queue::management::ManagementHistory::default();
+        replayed.restore(Ok(persisted));
+        assert!(replayed.diagnostics(frozen, now).terminal.is_some());
+        assert_eq!(
+            replayed.diagnostics(later, now).terminal.expect("retained proof").state,
+            "repair_evidence"
+        );
     });
 }
 

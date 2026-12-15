@@ -608,6 +608,33 @@ mod tests {
         assert_eq!(READ_BUDGET.available_permits(), READ_CAPACITY);
 
         runtime.replay_readable = true;
+        let mut obstacles = Vec::new();
+        for disk in super::super::journal_disks().await {
+            let path = crate::heal::storage_api::EcstoreDiskAPI::path(disk.as_ref())
+                .join(crate::heal::RUSTFS_META_BUCKET)
+                .join(HISTORY_PATHS[0]);
+            std::fs::create_dir(&path).expect("block history staging");
+            obstacles.push(path);
+        }
+        assert!(!obstacles.is_empty());
+        let predecessor = runtime.runtime_checkpoint;
+        assert!(matches!(
+            runtime.guarded_action(&manager, request(revision.clone(), "operator")).await,
+            Err(MrfLifecycleControlError::Persistence)
+        ));
+        assert!(runtime.replay_readable);
+        assert_eq!(runtime.runtime_checkpoint, predecessor);
+        assert!(
+            runtime
+                .management_history()
+                .expect("readable")
+                .receipt(active, request_id, now_ms())
+                .action
+                .is_none()
+        );
+        for path in obstacles {
+            std::fs::remove_dir(path).expect("unblock history staging");
+        }
         runtime
             .guarded_action(&manager, request(revision.clone(), "operator"))
             .await
@@ -634,7 +661,18 @@ mod tests {
             Some(super::super::ReplayCleanup::Committed { owner, sequence }),
         );
         assert!(runtime.management_history().is_err(), "an unreadable companion cannot report absence");
+        let mut incoming = runtime.partial_writes.intents().next().expect("existing intent").clone();
+        incoming.object = Arc::from("new-during-replay");
+        let committed_snapshot = runtime.snapshot();
+        assert!(matches!(
+            runtime.admit_partial_write(incoming.clone(), None),
+            Err(super::super::MrfDurableAdmissionError::Persistence)
+        ));
+        assert_eq!(runtime.snapshot(), committed_snapshot, "failed admission cannot alter replay ownership");
         assert!(runtime.finish_management_replay().await, "retry reads the same committed companion");
+        runtime
+            .admit_partial_write(incoming, None)
+            .expect("admission resumes after replay");
         assert_eq!(
             runtime.runtime_checkpoint,
             Some((owner, sequence)),

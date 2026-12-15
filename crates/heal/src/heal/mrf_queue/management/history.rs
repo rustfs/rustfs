@@ -133,23 +133,7 @@ impl ManagementHistory {
     pub fn restore(&mut self, history: Result<Option<HistoryRecords>, SnapshotError>) {
         match history {
             Ok(records) => {
-                let records = records.unwrap_or_default();
-                if self.staged_action.as_ref().is_some_and(|staged| {
-                    records.actions.iter().any(|committed| {
-                        committed.action.responsibility_id == staged.action.responsibility_id
-                            && committed.request_id == staged.request_id
-                            && committed.request_digest == staged.request_digest
-                    })
-                }) {
-                    self.staged_action = None;
-                }
-                self.staged_terminals.retain(|staged| {
-                    !records
-                        .terminals
-                        .iter()
-                        .any(|terminal| terminal.responsibility_id == staged.responsibility_id)
-                });
-                self.committed = records;
+                self.committed(records.unwrap_or_default());
                 self.unreadable = false;
                 self.pending_replay = None;
             }
@@ -208,6 +192,7 @@ impl ManagementHistory {
     }
 
     pub fn stage_terminal(&mut self, id: Uuid, state: &str, now: u64) {
+        self.staged_terminals.retain(|proof| proof.responsibility_id != id);
         if self.staged_terminals.len() == MAX_RECORDS {
             self.staged_terminals.pop_front();
         }
@@ -220,10 +205,13 @@ impl ManagementHistory {
         });
     }
 
+    pub fn has_staged_records(&self) -> bool {
+        self.staged_action.is_some() || !self.staged_terminals.is_empty()
+    }
+
     pub fn needs_checkpoint(&self, now: u64) -> bool {
         !self.unreadable
-            && (self.staged_action.is_some()
-                || !self.staged_terminals.is_empty()
+            && (self.has_staged_records()
                 || self
                     .committed
                     .actions
@@ -241,10 +229,18 @@ impl ManagementHistory {
             return None;
         }
         let mut candidate = self.committed.clone();
-        candidate.actions.retain(|entry| within_retention(entry.accepted_at_ms, now));
-        candidate
-            .terminals
-            .retain(|entry| within_retention(entry.terminal.completed_at_ms, now));
+        // A clock step can make an expired record visible again after admission.
+        // The newly staged value wins by identity, independent of timestamps.
+        candidate.actions.retain(|entry| {
+            within_retention(entry.accepted_at_ms, now)
+                && self.staged_action.as_ref().is_none_or(|staged| {
+                    staged.action.responsibility_id != entry.action.responsibility_id || staged.request_id != entry.request_id
+                })
+        });
+        let replaced: HashSet<_> = self.staged_terminals.iter().map(|proof| proof.responsibility_id).collect();
+        candidate.terminals.retain(|entry| {
+            within_retention(entry.terminal.completed_at_ms, now) && !replaced.contains(&entry.responsibility_id)
+        });
         if let Some(action) = &self.staged_action {
             candidate.actions.push_back(action.clone());
         }
@@ -259,9 +255,26 @@ impl ManagementHistory {
     }
 
     pub fn committed(&mut self, records: HistoryRecords) {
+        // Lifecycle retries publish a frozen candidate. Acknowledge only the
+        // records in it, including when resolving a late commit by readback.
+        if self.staged_action.as_ref().is_some_and(|staged| {
+            records.actions.iter().any(|entry| {
+                entry.action.responsibility_id == staged.action.responsibility_id
+                    && entry.request_id == staged.request_id
+                    && entry.request_digest == staged.request_digest
+                    && entry.accepted_at_ms == staged.accepted_at_ms
+            })
+        }) {
+            self.staged_action = None;
+        }
+        if !self.staged_terminals.is_empty() {
+            fn identity(proof: &StoredTerminal) -> (Uuid, u64, &str) {
+                (proof.responsibility_id, proof.terminal.completed_at_ms, proof.terminal.state.as_str())
+            }
+            let published: HashSet<_> = records.terminals.iter().map(identity).collect();
+            self.staged_terminals.retain(|proof| !published.contains(&identity(proof)));
+        }
         self.committed = records;
-        self.staged_action = None;
-        self.staged_terminals.clear();
     }
 }
 
@@ -317,6 +330,42 @@ mod tests {
     }
 
     #[test]
+    fn clock_rollback_and_repeated_proofs_preserve_unique_checkpoint_keys() {
+        let owner = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let request = MrfManagementActionRequest {
+            responsibility_id: id,
+            request_id: Uuid::new_v4(),
+            expected_revision: "a".repeat(64),
+            actor: "operator".into(),
+            action: MrfManagementAction::Refresh {
+                expected_bucket_incarnation_id: None,
+            },
+        };
+        let mut history = ManagementHistory {
+            staged_action: Some(request.record(100).expect("first action")),
+            ..Default::default()
+        };
+        history.stage_terminal(id, "verified_absence", 100);
+        history.committed(history.candidate(100).expect("first checkpoint"));
+        let expired = 100 + RETENTION_MS;
+        assert!(history.find_action(id, request.request_id, expired).is_none());
+        history.staged_action = Some(request.record(expired).expect("reused request ID"));
+        history.stage_terminal(id, "scope_retired", expired);
+        history.stage_terminal(id, "repair_evidence", 99);
+        let bytes = history.candidate(99).expect("successor").encode(owner, 2).expect("encode");
+        let records = HistoryRecords::decode(&bytes, owner, 2)
+            .expect("unique keys")
+            .expect("matching generation");
+        assert_eq!(records.actions.len(), 1);
+        assert_eq!(records.actions[0].accepted_at_ms, expired);
+        assert_eq!(records.terminals.len(), 1);
+        assert_eq!(records.terminals[0].terminal.state, "repair_evidence");
+        history.committed(records);
+        assert!(!history.has_staged_records());
+    }
+
+    #[test]
     fn readback_of_a_late_commit_removes_only_already_persisted_terminals() {
         let id = Uuid::new_v4();
         let next = Uuid::new_v4();
@@ -324,11 +373,19 @@ mod tests {
         history.stage_terminal(id, "repair_evidence", 100);
         let committed = history.candidate(101).expect("staged history");
         history.stage_terminal(next, "scope_retired", 101);
+        history.stage_terminal(id, "verified_absence", 102);
         history.restore(Err(SnapshotError::Conflict));
         assert!(!history.is_readable());
         assert!(history.candidate(101).is_none());
         history.restore(Ok(Some(committed)));
+        assert_eq!(history.diagnostics(id, 102).terminal.expect("published proof").state, "repair_evidence");
         let successor = history.candidate(102).expect("next checkpoint");
+        assert!(
+            successor
+                .terminals
+                .iter()
+                .any(|entry| entry.responsibility_id == id && entry.terminal.state == "verified_absence")
+        );
         assert_eq!(
             successor
                 .terminals
