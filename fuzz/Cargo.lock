@@ -5266,15 +5266,6 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
-version = "0.41.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
-dependencies = [
- "memchr",
-]
-
-[[package]]
-name = "quick-xml"
 version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
@@ -5923,7 +5914,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "path-absolutize",
  "pin-project-lite",
- "quick-xml 0.42.0",
+ "quick-xml",
  "rand 0.10.5",
  "ratelimit",
  "reed-solomon-simd",
@@ -6048,7 +6039,7 @@ dependencies = [
  "hyper-util",
  "jiff",
  "libfuzzer-sys",
- "quick-xml 0.42.0",
+ "quick-xml",
  "rustfs-common",
  "rustfs-concurrency",
  "rustfs-ecstore",
@@ -6078,8 +6069,8 @@ dependencies = [
 
 [[package]]
 name = "rustfs-gateway-core"
-version = "0.67.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=d6629381b82e5fe110c1f20223e7e065805eeda5#d6629381b82e5fe110c1f20223e7e065805eeda5"
+version = "0.74.0"
+source = "git+https://github.com/rustfs/gateway.git?rev=d5703343ae9f21fcf721b5f73d946a288fda493e#d5703343ae9f21fcf721b5f73d946a288fda493e"
 dependencies = [
  "bytes",
  "futures-core",
@@ -6099,8 +6090,8 @@ dependencies = [
 
 [[package]]
 name = "rustfs-gateway-http"
-version = "0.1.4"
-source = "git+https://github.com/rustfs/gateway.git?rev=d6629381b82e5fe110c1f20223e7e065805eeda5#d6629381b82e5fe110c1f20223e7e065805eeda5"
+version = "0.2.0"
+source = "git+https://github.com/rustfs/gateway.git?rev=d5703343ae9f21fcf721b5f73d946a288fda493e#d5703343ae9f21fcf721b5f73d946a288fda493e"
 dependencies = [
  "hmac 0.13.0",
  "http",
@@ -6119,8 +6110,8 @@ dependencies = [
 
 [[package]]
 name = "rustfs-gateway-sig"
-version = "0.18.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=d6629381b82e5fe110c1f20223e7e065805eeda5#d6629381b82e5fe110c1f20223e7e065805eeda5"
+version = "0.19.0"
+source = "git+https://github.com/rustfs/gateway.git?rev=d5703343ae9f21fcf721b5f73d946a288fda493e#d5703343ae9f21fcf721b5f73d946a288fda493e"
 dependencies = [
  "http",
  "rustfs-gateway-http",
@@ -6131,8 +6122,8 @@ dependencies = [
 
 [[package]]
 name = "rustfs-gateway-stream"
-version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=d6629381b82e5fe110c1f20223e7e065805eeda5#d6629381b82e5fe110c1f20223e7e065805eeda5"
+version = "0.3.0"
+source = "git+https://github.com/rustfs/gateway.git?rev=d5703343ae9f21fcf721b5f73d946a288fda493e#d5703343ae9f21fcf721b5f73d946a288fda493e"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -6142,8 +6133,8 @@ dependencies = [
 
 [[package]]
 name = "rustfs-gateway-types"
-version = "0.44.0+aws.2026-10-02"
-source = "git+https://github.com/rustfs/gateway.git?rev=d6629381b82e5fe110c1f20223e7e065805eeda5#d6629381b82e5fe110c1f20223e7e065805eeda5"
+version = "0.49.0+aws.2026-12-10"
+source = "git+https://github.com/rustfs/gateway.git?rev=d5703343ae9f21fcf721b5f73d946a288fda493e#d5703343ae9f21fcf721b5f73d946a288fda493e"
 dependencies = [
  "bytes",
  "crc-fast",
@@ -6164,10 +6155,10 @@ dependencies = [
 
 [[package]]
 name = "rustfs-gateway-xml"
-version = "0.4.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=d6629381b82e5fe110c1f20223e7e065805eeda5#d6629381b82e5fe110c1f20223e7e065805eeda5"
+version = "0.5.0"
+source = "git+https://github.com/rustfs/gateway.git?rev=d5703343ae9f21fcf721b5f73d946a288fda493e#d5703343ae9f21fcf721b5f73d946a288fda493e"
 dependencies = [
- "quick-xml 0.41.0",
+ "quick-xml",
 ]
 
 [[package]]
@@ -6393,7 +6384,7 @@ dependencies = [
  "jiff",
  "metrics",
  "percent-encoding",
- "quick-xml 0.42.0",
+ "quick-xml",
  "rayon",
  "rustc-hash",
  "rustfs-config",
@@ -6551,7 +6542,7 @@ dependencies = [
  "hyper-util",
  "lazy_static",
  "md-5",
- "quick-xml 0.42.0",
+ "quick-xml",
  "rand 0.10.5",
  "rustfs-checksums",
  "rustfs-config",
@@ -6827,6 +6818,7 @@ dependencies = [
  "reqwest",
  "rustix",
  "serde",
+ "sha1 0.11.0",
  "sha2 0.11.3",
  "siphasher",
  "snap",
