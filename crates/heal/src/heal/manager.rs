@@ -3394,6 +3394,26 @@ impl HealManager {
         Ok(Some(report))
     }
 
+    pub(crate) async fn mrf_task_observation(&self, task_id: &str) -> Option<(HealRequestSource, &'static str)> {
+        let (source, status) = match self.lookup_memory_task_state(task_id, None).await {
+            TaskStateLookup::Active(task) => (task.source, task.get_status().await),
+            TaskStateLookup::Retrying(status, _, source) => (source, status),
+            TaskStateLookup::Queued(_, source) => (source, HealTaskStatus::Pending),
+            TaskStateLookup::Completed(completed) if completed.task_id == task_id => (completed.source, completed.status.clone()),
+            _ => return None,
+        };
+        let label = match status {
+            HealTaskStatus::Pending => "pending",
+            HealTaskStatus::Running => "running",
+            HealTaskStatus::Retrying { .. } => "retrying",
+            HealTaskStatus::Completed => "execution_completed",
+            HealTaskStatus::Failed { .. } => "failed",
+            HealTaskStatus::Cancelled => "cancelled",
+            HealTaskStatus::Timeout => "timed_out",
+        };
+        Some((source, label))
+    }
+
     /// Incremental variant of [`Self::get_task_report_for_path`] (HS-06).
     pub async fn get_task_report_for_path_since(
         &self,

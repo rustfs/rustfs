@@ -1843,9 +1843,10 @@ impl PeerRestClient {
     }
 
     /// Routes one authorized MRF operation without retrying ambiguous mutations.
-    /// `None` means the selected node predates this protocol; it is never an empty result.
+    /// `None` means the selected node lacks this protocol version or the RPC itself.
     pub fn mrf_lifecycle(
         &self,
+        protocol_version: u32,
         topology: String,
         node_id: String,
         command: Vec<u8>,
@@ -1853,14 +1854,12 @@ impl PeerRestClient {
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>>> {
         Box::pin(async move {
             use rustfs_protos::proto_gen::node_service::MrfLifecycleRequest;
-            use rustfs_protos::{
-                MRF_LIFECYCLE_MAX_COMMAND_BYTES, MRF_LIFECYCLE_MAX_MESSAGE_BYTES, MRF_LIFECYCLE_PROTOCOL_VERSION,
-            };
+            use rustfs_protos::{MRF_LIFECYCLE_MAX_COMMAND_BYTES, MRF_LIFECYCLE_MAX_MESSAGE_BYTES};
             if command.len() > MRF_LIFECYCLE_MAX_COMMAND_BYTES {
                 return Err(Error::other("MRF command exceeds size limit"));
             }
             let payload = MrfLifecycleRequest {
-                protocol_version: MRF_LIFECYCLE_PROTOCOL_VERSION,
+                protocol_version,
                 topology_fingerprint: topology,
                 node_id,
                 command: command.into(),
@@ -1876,7 +1875,7 @@ impl PeerRestClient {
                 .max_encoding_message_size(MRF_LIFECYCLE_MAX_MESSAGE_BYTES);
             let response = match client.mrf_lifecycle(request).await {
                 Ok(response) => response.into_inner(),
-                // RUSTFS_COMPAT_TODO(backlog-3177): old peers lack MRF management. Remove after every supported peer implements this RPC.
+                // RUSTFS_COMPAT_TODO(backlog-3177): older peers may not implement this MRF RPC version.
                 Err(status) if status.code() == tonic::Code::Unimplemented => return Ok(None),
                 Err(status) => return Err(status.into()),
             };
@@ -1884,7 +1883,7 @@ impl PeerRestClient {
                 .map_err(|_| Error::other("MRF response is too large to authenticate"))?;
             verify_tonic_rpc_response_proof(&canonical, &response.response_proof)
                 .map_err(|_| Error::other("MRF response authentication failed"))?;
-            if response.protocol_version != MRF_LIFECYCLE_PROTOCOL_VERSION {
+            if response.protocol_version != protocol_version {
                 return Err(Error::other("unsupported MRF response protocol"));
             }
             Ok(Some(response.result.to_vec()))

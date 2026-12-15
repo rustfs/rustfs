@@ -579,13 +579,13 @@ pub(super) enum SnapshotPublicationStage {
 /// Revalidate format authority before staging and before each manifest CAS.
 /// The caller must retain that authority until all admitted disk I/O finishes,
 /// including when its own waiter is cancelled.
-pub(super) async fn publish_committed_snapshot_with_companion_guarded<G, F>(
+pub(super) async fn publish_committed_snapshot_with_companion_guarded<'a, G, F>(
     disks: &[EcstoreDiskStore],
     owner: Uuid,
     sequence: u64,
     payload: SnapshotPayload<'_>,
     limit: usize,
-    companion: Option<(&[&str; 2], SnapshotPayload<'_>, usize)>,
+    companions: impl IntoIterator<Item = (&'a [&'a str; 2], SnapshotPayload<'a>, usize)>,
     commit_allowed: G,
 ) -> Result<SnapshotPublication, SnapshotError>
 where
@@ -616,12 +616,15 @@ where
     let slot = current.as_ref().map_or(0, |snapshot| 1usize.saturating_sub(snapshot.slot()));
     let manifest = EcstoreDiskBytes::from(Manifest::encode(owner, sequence, payload.as_ref())?);
     let payload = payload.into_shared();
-    let companion = companion.map(|(paths, bytes, limit)| (paths, bytes.into_shared(), limit));
+    let companions: Vec<_> = companions
+        .into_iter()
+        .map(|(paths, bytes, limit)| (paths, bytes.into_shared(), limit))
+        .collect();
     // Share encoded bodies across replicas; parallel fsync must not multiply
     // the large payload/lifecycle allocations. CAS steps stay ordered per disk.
     let manifest = &manifest;
     let payload = &payload;
-    let companion = &companion;
+    let companions = &companions;
     let commit_allowed = &commit_allowed;
     let results = journal_disk_io_bounded(
         &disks,
@@ -634,7 +637,7 @@ where
                     EcstoreConditionalFileUpdate::Updated => payload_written = true,
                     EcstoreConditionalFileUpdate::Missing | EcstoreConditionalFileUpdate::Mismatch => return Ok(false),
                 }
-                if let Some((companion_paths, companion_bytes, companion_limit)) = companion {
+                for (companion_paths, companion_bytes, companion_limit) in companions {
                     match cas_replace(&disk, companion_paths[slot], companion_bytes.clone(), *companion_limit).await? {
                         EcstoreConditionalFileUpdate::Updated => {}
                         EcstoreConditionalFileUpdate::Missing | EcstoreConditionalFileUpdate::Mismatch => return Ok(false),
@@ -699,6 +702,19 @@ pub async fn read_committed_companion(
     checkpoint_limit: usize,
     companion_limit: usize,
 ) -> Result<Option<Vec<u8>>, SnapshotError> {
+    read_matching_companion(disks, owner, sequence, companion_paths, checkpoint_limit, companion_limit, |_| Ok(true)).await
+}
+
+pub(super) async fn read_matching_companion(
+    disks: &[EcstoreDiskStore],
+    owner: Uuid,
+    sequence: u64,
+    companion_paths: &[&str; 2],
+    checkpoint_limit: usize,
+    companion_limit: usize,
+    matches_checkpoint: impl Fn(&[u8]) -> Result<bool, SnapshotError> + Sync,
+) -> Result<Option<Vec<u8>>, SnapshotError> {
+    let matches_checkpoint = &matches_checkpoint;
     let disks = distinct_journal_disks(disks.iter());
     let per_disk = journal_disk_io_all_bounded(&disks, |disk| async move {
         #[cfg(test)]
@@ -754,7 +770,13 @@ pub async fn read_committed_companion(
             };
         };
         match read_bounded(&disk, companion_paths[checkpoint_slot], companion_limit).await {
-            Ok(Some(companion)) => Ok(Some(companion)),
+            Ok(Some(companion)) => {
+                if matches_checkpoint(&companion)? {
+                    Ok(Some(companion))
+                } else {
+                    Ok(None)
+                }
+            }
             Ok(None) => match disk_error {
                 Some(error) => Err(error),
                 None => Ok(None),
