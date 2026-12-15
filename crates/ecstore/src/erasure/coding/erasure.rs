@@ -1891,14 +1891,39 @@ impl Erasure {
                     .encoder
                     .as_deref()
                     .ok_or_else(|| io::Error::other("missing Reed-Solomon encoder"))?;
-                let scratch_len = check_len.checked_mul(m).ok_or(io::ErrorKind::OutOfMemory)?;
+                // A healthy lockstep read normally opens one parity shard. Use
+                // its actual matrix row, including when a later row was chosen
+                // for locality. Generating the other rows only wastes scratch.
+                let single_row = if m > 1 && active_count == k + 1 && data_refs.len() == k {
+                    active_mask.iter().rposition(|&active| active).and_then(|idx| {
+                        rs.encoding_format()
+                            .matrix_row(idx)
+                            .filter(|row| row.len() == k)
+                            .map(|row| (idx, row))
+                    })
+                } else {
+                    None
+                };
+                let rows = if single_row.is_some() { 1 } else { m };
+                let scratch_len = check_len.checked_mul(rows).ok_or(io::ErrorKind::OutOfMemory)?;
                 let verify_with_buf = |buf: &mut [u8]| -> io::Result<Option<usize>> {
-                    let mut outputs: SmallVec<[&mut [u8]; 16]> = buf[..scratch_len].chunks_exact_mut(check_len).collect();
-                    rs.encode_sep(&data_refs, &mut outputs)
-                        .map_err(|_| io::Error::other("Reed-Solomon encode failed"))?;
-                    drop(outputs);
-                    for (p_offset, expected_parity) in buf[..scratch_len].chunks_exact(check_len).enumerate() {
-                        let idx = k + p_offset;
+                    let buf = &mut buf[..scratch_len];
+                    let first_row = if let Some((idx, coefficients)) = single_row {
+                        for (i, (&coefficient, data)) in coefficients.iter().zip(&data_refs).enumerate() {
+                            if i == 0 {
+                                rustfs_erasure_codec::galois_8::mul_slice(coefficient, data, buf);
+                            } else {
+                                rustfs_erasure_codec::galois_8::mul_slice_xor(coefficient, data, buf);
+                            }
+                        }
+                        idx
+                    } else {
+                        let mut outputs: SmallVec<[&mut [u8]; 16]> = buf.chunks_exact_mut(check_len).collect();
+                        rs.encode_sep(&data_refs, &mut outputs)
+                            .map_err(|_| io::Error::other("Reed-Solomon encode failed"))?;
+                        k
+                    };
+                    for (idx, expected_parity) in (first_row..).zip(buf.chunks_exact(check_len)) {
                         if active_mask[idx] {
                             let actual = shards[idx].ok_or_else(|| io::Error::other("missing active parity shard slice"))?;
                             let actual_window = &actual[offset..offset + check_len];
@@ -2285,6 +2310,41 @@ mod tests {
         })
         .await;
         assert_eq!(memory.snapshot().used, 0);
+    }
+
+    #[test]
+    fn one_active_parity_checks_the_selected_row_with_one_shard_of_scratch() {
+        use std::time::Duration;
+
+        // Exercise every position, including a parity shard that is not the
+        // first row and a nonzero localization window into the stripe.
+        let offset = 3;
+        let len = 251usize;
+        for (k, m) in [(2, 2), (4, 4), (8, 4), (8, 8), (12, 4)] {
+            let erasure = Erasure::new(k, m, k * 257);
+            let data: Vec<u8> = (0..k * 257).map(|i| (i * 13 + i / 97) as u8).collect();
+            let encoded = erasure.encode_data(&data).expect("encode full stripe");
+            let memory = BackgroundMemoryBudget::new();
+            memory.set_sampled_limit(len as u64, Duration::from_secs(30));
+            for parity in k..k + m {
+                let mut scratch = LocalizationScratch::new(Some(memory.clone()));
+                let mut shards: Vec<Option<&[u8]>> = encoded.iter().map(|shard| Some(shard.as_ref())).collect();
+                let active: Vec<bool> = (0..k + m).map(|idx| idx < k || idx == parity).collect();
+                let mismatch = erasure
+                    .find_first_slice_inconsistency(&shards, &active, offset, len, &mut scratch)
+                    .expect("one active parity must fit a single scratch row");
+                assert_eq!(mismatch, None, "healthy {k}+{m}, row {parity}");
+                assert_eq!(memory.snapshot().used, len as u64);
+                let mut damaged = encoded[parity].to_vec();
+                damaged[offset + len - 1] ^= 1;
+                shards[parity] = Some(&damaged);
+                let mismatch = erasure
+                    .find_first_slice_inconsistency(&shards, &active, offset, len, &mut scratch)
+                    .expect("check the same row for a mismatch");
+                assert_eq!(mismatch, Some(len - 1), "damaged {k}+{m}, row {parity}");
+            }
+            assert_eq!(memory.snapshot().used, 0);
+        }
     }
 
     #[tokio::test]
