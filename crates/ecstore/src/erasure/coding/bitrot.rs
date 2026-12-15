@@ -657,14 +657,19 @@ where
         Ok(bytes::Bytes::from(data))
     }
 
+    pub(crate) fn shareable_source(&self) -> Option<&R> {
+        (self.memory_budget.is_none()
+            && self.frame_size == self.shard_size
+            && self.hash_algo.size() != 0
+            && !rustfs_io_metrics::get_stage_metrics_enabled())
+        .then_some(&self.inner)
+    }
+
     pub(super) async fn read_shard_buffer(&mut self, out: &mut ShardBuf, want: usize) -> std::io::Result<usize> {
         // Preserve registered arena placement, instrumented paths, and the
         // existing memory accounting for background and streaming readers.
         if !out.is_arena()
-            && self.memory_budget.is_none()
-            && self.frame_size == self.shard_size
-            && self.hash_algo.size() != 0
-            && !rustfs_io_metrics::get_stage_metrics_enabled()
+            && self.shareable_source().is_some()
             && let Some(frame) = self.try_verified_frame(want).await?
         {
             out.append_verified(frame);
