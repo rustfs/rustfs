@@ -343,6 +343,38 @@ impl VersionCleanup {
     }
 }
 
+// The file body supplies its own timestamp. Only a historical lookup
+// needs the immediately newer version's time, even for a long history.
+enum SuccessorTime {
+    Canonical(i64),
+    Decoded(Option<OffsetDateTime>),
+}
+
+impl SuccessorTime {
+    fn decode(self) -> Result<Option<OffsetDateTime>> {
+        match self {
+            Self::Canonical(nanos) => FileMetaVersionHeader::canonical_mod_time(nanos),
+            Self::Decoded(time) => Ok(time),
+        }
+    }
+}
+
+struct FileInfoSelectionHeader {
+    version_id: Option<Uuid>,
+    free: bool,
+    mod_time: SuccessorTime,
+}
+
+impl From<&FileMetaVersionHeader> for FileInfoSelectionHeader {
+    fn from(header: &FileMetaVersionHeader) -> Self {
+        Self {
+            version_id: header.version_id,
+            free: header.free_version(),
+            mod_time: SuccessorTime::Decoded(header.mod_time),
+        }
+    }
+}
+
 struct FileInfoDecodeOptions {
     read_data: bool,
     include_free_versions: bool,
@@ -1259,7 +1291,9 @@ impl FileMeta {
     ) -> Result<FileInfo> {
         Self::select_and_decode_fileinfo(
             self.versions.len(),
-            self.versions.iter().map(|ver| Ok((ver.header.clone(), ver.meta.as_slice()))),
+            self.versions
+                .iter()
+                .map(|ver| Ok((FileInfoSelectionHeader::from(&ver.header), ver.meta.as_slice()))),
             self.data.as_slice(),
             volume,
             path,
@@ -1308,7 +1342,21 @@ impl FileMeta {
         let mut cur = Cursor::new(meta);
         Self::select_and_decode_fileinfo(
             versions_len,
-            (0..versions_len).map(|_| Self::read_next_shallow_slice(meta, &mut cur, header_ver)),
+            (0..versions_len).map(|_| {
+                let (raw, body) = Self::read_next_raw_slices(meta, &mut cur)?;
+                let header = if header_ver == 3
+                    && let Some(fields) = parse_canonical_v3_header_fields(raw)
+                {
+                    FileInfoSelectionHeader {
+                        version_id: Some(Uuid::from_bytes(fields.uuid_bytes)),
+                        free: fields.flags & XL_FLAG_FREE_VERSION != 0,
+                        mod_time: SuccessorTime::Canonical(fields.unix_nanos),
+                    }
+                } else {
+                    FileInfoSelectionHeader::from(&Self::decode_shallow_header(header_ver, raw)?)
+                };
+                Ok((header, body))
+            }),
             inline_buf,
             volume,
             path,
@@ -1327,7 +1375,7 @@ impl FileMeta {
         opts: FileInfoDecodeOptions,
     ) -> Result<FileInfo>
     where
-        I: IntoIterator<Item = Result<(FileMetaVersionHeader, &'a [u8])>>,
+        I: IntoIterator<Item = Result<(FileInfoSelectionHeader, &'a [u8])>>,
     {
         let vid = requested_version.unwrap_or_default();
         // A nil selector denotes the null version slot, which legacy metadata
@@ -1341,7 +1389,7 @@ impl FileMeta {
         };
 
         let mut is_latest = true;
-        let mut succ_mod_time = None;
+        let mut successor: Option<SuccessorTime> = None;
         let mut non_free_versions = versions_len;
 
         let mut found = false;
@@ -1351,7 +1399,7 @@ impl FileMeta {
         for item in versions {
             let (header, ver_meta) = item?;
 
-            if header.free_version() {
+            if header.free {
                 non_free_versions -= 1;
                 if opts.include_free_versions
                     && found_free_version.is_none()
@@ -1391,19 +1439,23 @@ impl FileMeta {
 
             if requested_version.is_some() && !matches_version(header.version_id) {
                 is_latest = false;
-                succ_mod_time = header.mod_time;
+                successor = Some(header.mod_time);
                 continue;
             }
 
             found = true;
+            let succ_mod_time = match successor.take() {
+                Some(time) => time.decode()?,
+                None => None,
+            };
 
             found_fi = Some(
                 FileMetaVersion::decode_fileinfo_from_slice(ver_meta, volume, path, opts.all_parts, opts.include_part_checksums)
                     .and_then(|mut fi| {
                         fi.is_latest = is_latest;
 
-                        if let Some(_d) = succ_mod_time {
-                            fi.successor_mod_time = succ_mod_time;
+                        if let Some(time) = succ_mod_time {
+                            fi.successor_mod_time = Some(time);
                         }
 
                         if opts.read_data && fi.inline_data() {
@@ -3208,6 +3260,53 @@ mod test {
     }
 
     #[test]
+    fn fileinfo_selection_keeps_successor_times_and_legacy_headers() {
+        let latest = Uuid::from_u128(11);
+        let older = Uuid::from_u128(12);
+        let now = OffsetDateTime::from_unix_timestamp_nanos(1_700_000_000_123_456_789).expect("test timestamp");
+        let mut fm = FileMeta::new();
+        for (idx, id) in [latest, older, Uuid::nil()].into_iter().enumerate() {
+            fm.add_version_filemata(version_for_ordering(
+                VersionType::Object,
+                id,
+                now - time::Duration::seconds(idx as i64),
+                idx as u8,
+            ))
+            .expect("add object version");
+        }
+
+        let raw = fm.marshal_msg().expect("encode version history");
+        for (bytes, selector) in [
+            (raw.as_slice(), String::new()),
+            (raw.as_slice(), older.to_string()),
+            (raw.as_slice(), Uuid::nil().to_string()),
+            (create_legacy_v1_object_xlmeta().expect("legacy object").as_slice(), String::new()),
+        ] {
+            let direct = get_file_info(
+                bytes,
+                "bucket",
+                "object",
+                &selector,
+                FileInfoOpts {
+                    data: true,
+                    include_free_versions: false,
+                    include_part_checksums: true,
+                },
+            )
+            .expect("direct fileinfo");
+            let loaded = FileMeta::load(bytes)
+                .expect("load metadata")
+                .into_fileinfo("bucket", "object", &selector, true, false, true)
+                .expect("materialized fileinfo");
+            assert_eq!(direct, loaded);
+            if selector == older.to_string() {
+                assert_eq!(direct.successor_mod_time, Some(now));
+                assert_eq!(direct.num_versions, 3);
+            }
+        }
+    }
+
+    #[test]
     fn nil_version_selector_matches_only_the_null_slot() {
         let mod_time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid test timestamp");
         let version_id = Uuid::new_v4();
@@ -4109,6 +4208,23 @@ mod test {
             ..Default::default()
         })
         .expect("delete marker should be added");
+
+        let raw = fm.marshal_msg().expect("encode free version");
+        let latest = get_file_info(
+            &raw,
+            "bucket",
+            "object",
+            "",
+            FileInfoOpts {
+                data: false,
+                include_free_versions: false,
+                include_part_checksums: false,
+            },
+        )
+        .expect("latest marker");
+        assert_eq!(latest.version_id, Some(delete_marker_id));
+        assert!(latest.deleted);
+        assert_eq!(latest.num_versions, 1);
 
         let versions = fm
             .get_file_info_versions("bucket", "object", false)

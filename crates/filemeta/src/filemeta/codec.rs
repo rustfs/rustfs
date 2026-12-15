@@ -289,12 +289,17 @@ impl FileMeta {
         header_ver: u8,
     ) -> Result<(FileMetaVersionHeader, &'a [u8])> {
         let (header_raw, ver_meta) = Self::read_next_raw_slices(meta, cur)?;
+        Ok((Self::decode_shallow_header(header_ver, header_raw)?, ver_meta))
+    }
+
+    #[inline]
+    pub(super) fn decode_shallow_header(header_ver: u8, header_raw: &[u8]) -> Result<FileMetaVersionHeader> {
         let mut header = FileMetaVersionHeader::default();
         header.unmarshal_v(header_ver, header_raw).map_err(|e| {
             error!("failed to unmarshal version header: {}", e);
             e
         })?;
-        Ok((header, ver_meta))
+        Ok(header)
     }
 
     #[hotpath::measure(impl_type = "FileMeta")]

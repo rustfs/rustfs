@@ -1715,6 +1715,15 @@ pub(crate) fn parse_canonical_v3_header_fields(buf: &[u8]) -> Option<CanonicalV3
 }
 
 impl FileMetaVersionHeader {
+    pub(super) fn canonical_mod_time(unix_nanos: i64) -> Result<Option<OffsetDateTime>> {
+        if unix_nanos == 0 {
+            return Ok(None);
+        }
+        let secs = unix_nanos.div_euclid(1_000_000_000);
+        let subsec_nanos = u32::try_from(unix_nanos.rem_euclid(1_000_000_000)).unwrap_or(0);
+        Ok(Some(OffsetDateTime::from_unix_timestamp(secs)?.replace_nanosecond(subsec_nanos)?))
+    }
+
     fn reset_for_unmarshal(&mut self) {
         self.version_id = None;
         self.mod_time = None;
@@ -1896,13 +1905,7 @@ impl FileMetaVersionHeader {
 
     pub fn unmarshal_msg(&mut self, buf: &[u8]) -> Result<u64> {
         if let Some(fields) = parse_canonical_v3_header_fields(buf) {
-            let mod_time = if fields.unix_nanos == 0 {
-                None
-            } else {
-                let secs = fields.unix_nanos.div_euclid(1_000_000_000);
-                let subsec_nanos = u32::try_from(fields.unix_nanos.rem_euclid(1_000_000_000)).unwrap_or(0);
-                Some(OffsetDateTime::from_unix_timestamp(secs)?.replace_nanosecond(subsec_nanos)?)
-            };
+            let mod_time = Self::canonical_mod_time(fields.unix_nanos)?;
             self.version_id = Some(Uuid::from_bytes(fields.uuid_bytes));
             self.mod_time = mod_time;
             self.signature = fields.signature;
