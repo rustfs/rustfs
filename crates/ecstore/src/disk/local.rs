@@ -10279,8 +10279,21 @@ impl LocalDisk {
                         // Queued/detached scans must keep /proc/self/fd paths
                         // attached to the original mount after LocalDisk drops.
                         #[cfg(target_os = "linux")]
-                        let _mount_lease = mount_lease;
-                        if let Err(err) = Self::cleanup_deleted_objects(root.clone(), &budget, &cleanup).await {
+                        let _mount_lease = mount_lease.clone();
+                        let deleted = match &cleanup {
+                            #[cfg(unix)]
+                            DiskCleanup::TrashBatch(pending) if budget.allows_unmetered_batch() => {
+                                let trash = Self::meta_path(&root, RUSTFS_META_TMP_DELETED_BUCKET);
+                                let pending = pending.clone();
+                                spawn_blocking_with_disk_io_permit(None, move || {
+                                    #[cfg(target_os = "linux")]
+                                    let _mount_lease = mount_lease;
+                                    Self::cleanup_unmetered_trash_batch(&trash, &pending)
+                                }).await.map_err(DiskError::from)?
+                            }
+                            _ => Self::cleanup_deleted_objects(root.clone(), &budget, &cleanup).await,
+                        };
+                        if let Err(err) = deleted {
                             error!(
                                 event = EVENT_DISK_LOCAL_BACKGROUND_CLEANUP,
                                 component = LOG_COMPONENT_ECSTORE,
@@ -10504,6 +10517,34 @@ impl LocalDisk {
             Some(owner),
         )
         .await?;
+        Ok(())
+    }
+
+    // A bounded wake-up scan can remove a whole batch with one blocking dispatch.
+    // Periodic scans, isolated GC and Windows namespace leases still yield per entry.
+    #[cfg(unix)]
+    fn cleanup_unmetered_trash_batch(trash: &Path, pending: &Notify) -> Result<()> {
+        let mut entries = match std::fs::read_dir(trash) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        for _ in 0..TRASH_BATCH_LIMIT {
+            let Some(entry) = entries.next().transpose()? else {
+                return Ok(());
+            };
+            let result = match entry.file_type() {
+                Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(entry.path()),
+                Ok(_) => std::fs::remove_file(entry.path()),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = result
+                && err.kind() != ErrorKind::NotFound
+            {
+                return Err(err.into());
+            }
+        }
+        pending.notify_one();
         Ok(())
     }
 

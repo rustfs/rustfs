@@ -12814,6 +12814,33 @@ async fn trash_notifications_coalesce_without_postponing_the_periodic_sweep() {
     assert!(matches!(DiskCleanup::next(&mut interval, &pending).await, DiskCleanup::Periodic));
 }
 
+#[cfg(unix)]
+#[test]
+fn unmetered_trash_batch_removes_files_and_directories_and_requeues_the_tail() {
+    let root = tempfile::tempdir().expect("disk root");
+    let trash = LocalDisk::meta_path(root.path(), RUSTFS_META_TMP_DELETED_BUCKET);
+    let pending = Notify::new();
+    LocalDisk::cleanup_unmetered_trash_batch(&trash, &pending).expect("absent trash root");
+    assert!(futures::FutureExt::now_or_never(pending.notified()).is_none());
+
+    std::fs::create_dir_all(&trash).expect("trash root");
+    for i in 0..=TRASH_BATCH_LIMIT {
+        let entry = trash.join(i.to_string());
+        if i < 2 {
+            std::fs::create_dir(&entry).expect("retired data directory");
+            std::fs::write(entry.join("part.1"), b"old").expect("retired part");
+        } else {
+            std::fs::write(entry, b"old").expect("retired file");
+        }
+    }
+    LocalDisk::cleanup_unmetered_trash_batch(&trash, &pending).expect("first batch");
+    assert_eq!(std::fs::read_dir(&trash).expect("trash root").count(), 1);
+    assert!(futures::FutureExt::now_or_never(pending.notified()).is_some());
+    LocalDisk::cleanup_unmetered_trash_batch(&trash, &pending).expect("tail");
+    assert_eq!(std::fs::read_dir(&trash).expect("trash root").count(), 0);
+    assert!(futures::FutureExt::now_or_never(pending.notified()).is_none());
+}
+
 #[tokio::test]
 async fn trash_batch_yields_and_reschedules_the_tail_without_a_new_write() {
     let root = tempfile::tempdir().expect("disk root");

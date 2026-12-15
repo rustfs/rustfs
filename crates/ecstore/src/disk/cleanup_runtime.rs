@@ -96,6 +96,12 @@ pub(crate) struct GcBudget {
 }
 
 impl GcBudget {
+    /// An isolated scan must relinquish its disk slot between entries.
+    #[cfg(unix)]
+    pub(super) fn allows_unmetered_batch(&self) -> bool {
+        self.gates.is_none()
+    }
+
     pub(crate) async fn step<F, T>(&self, future: F) -> super::error::Result<T>
     where
         F: Future<Output = super::error::Result<T>>,
@@ -996,6 +1002,8 @@ mod tests {
         let budget = GcBudget {
             gates: Some((runtime.disk_admission.clone(), runtime.disk_execution.clone())),
         };
+        #[cfg(unix)]
+        assert!(!budget.allows_unmetered_batch());
         let gc = budget.step(async { Ok(7) });
         tokio::pin!(gc);
         assert!(
