@@ -3499,6 +3499,10 @@ impl RemoteDisk {
         &self.addr
     }
 
+    pub(crate) fn peer_reply_progress(&self) -> u64 {
+        self.peer_health.dispatch_progress()
+    }
+
     /// On-demand bounded recovery probe used only when a read is about to fail read quorum due to
     /// `FaultyDisk` remote drives (e.g., drives waiting in `Returning` right after a rolling restart).
     #[cfg(test)]

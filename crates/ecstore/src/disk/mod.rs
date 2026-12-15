@@ -421,6 +421,17 @@ impl Disk {
         }
     }
 
+    /// Counter of replies from the peer serving a remote disk; `None` for local disks.
+    /// Any RPC reply from that peer, for any of its disks, advances it.
+    pub(crate) fn peer_reply_progress(&self) -> Option<u64> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote(disk) => Some(disk.peer_reply_progress()),
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => None,
+        }
+    }
+
     /// Returns true when the volume contains only directories. Checks the volume
     /// without removing anything. Unreadable or unverified volumes return an error.
     pub async fn is_bucket_directory_empty(&self, volume: &str) -> Result<bool> {

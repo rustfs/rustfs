@@ -40,14 +40,14 @@ use super::super::ENV_RUSTFS_GET_METADATA_TWO_PHASE_READ_PLAN_ENABLE;
 use super::super::get_metadata_slowtail_fault_delay;
 use super::super::{
     Bytes, CHECK_PART_DISK_NOT_FOUND, DeleteOptions, DiskError, DiskStore, EVENT_SET_DISK_ORPHAN_PURGE_SKIPPED,
-    EVENT_SET_DISK_RENAME_TAIL_DRAIN_FAILED, EVENT_SET_DISK_WRITE, Error, FileInfo, FileMeta, FileMetaShallowVersion,
-    GetCodecStreamingFallbackReason, GetObjectMetadataCacheEntry, HTTPPreconditions, HashAlgorithm, HealAdmissionResult,
-    HealChannelPriority, HealRequestSource, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_SET_DISK, MultipartWriteQuorumContext,
-    OBJECT_OP_IGNORED_ERRS, ObjectInfo, ObjectOptions, ObjectPartInfo, OffsetDateTime, RUSTFS_META_BUCKET,
-    RUSTFS_META_MULTIPART_BUCKET, RawFileInfo, ReadMultipleReq, ReadMultipleResp, Result, SLASH_SEPARATOR, STORAGE_FORMAT_FILE,
-    SetDisks, SnapshotLeaseToken, StorageError, UpdateMetadataOpts, Uuid, capacity_scope_from_disks, current_dirty_generation,
-    debug, disk, file_info_is_valid_for_metadata, info, is_object_dangling, issue3031_diag_enabled, join_all, join_errs,
-    log_multipart_write_quorum_failure, merge_file_meta_versions, path_join_buf, record_global_dirty_scope,
+    EVENT_SET_DISK_RENAME_SILENT_PEER_DETACHED, EVENT_SET_DISK_RENAME_TAIL_DRAIN_FAILED, EVENT_SET_DISK_WRITE, Error, FileInfo,
+    FileMeta, FileMetaShallowVersion, GetCodecStreamingFallbackReason, GetObjectMetadataCacheEntry, HTTPPreconditions,
+    HashAlgorithm, HealAdmissionResult, HealChannelPriority, HealRequestSource, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_SET_DISK,
+    MultipartWriteQuorumContext, OBJECT_OP_IGNORED_ERRS, ObjectInfo, ObjectOptions, ObjectPartInfo, OffsetDateTime,
+    RUSTFS_META_BUCKET, RUSTFS_META_MULTIPART_BUCKET, RawFileInfo, ReadMultipleReq, ReadMultipleResp, Result, SLASH_SEPARATOR,
+    STORAGE_FORMAT_FILE, SetDisks, SnapshotLeaseToken, StorageError, UpdateMetadataOpts, Uuid, capacity_scope_from_disks,
+    current_dirty_generation, debug, disk, file_info_is_valid_for_metadata, info, is_object_dangling, issue3031_diag_enabled,
+    join_all, join_errs, log_multipart_write_quorum_failure, merge_file_meta_versions, path_join_buf, record_global_dirty_scope,
     reduce_read_quorum_errs, reduce_write_quorum_errs, send_heal_request_with_admission, should_prevent_write, to_object_err,
     warn,
 };
@@ -3897,6 +3897,91 @@ impl SlotRenameOutcome {
     }
 }
 
+/// Unresolved slots of a full-tail fan-out after write quorum. A rename
+/// already written to a connection whose peer stopped answering (packets
+/// dropped) waits for the transport keepalive, long after the post-quorum
+/// dispatch deadline. A peer that replies to any RPC is alive, so its renames
+/// keep draining, and local disks always drain.
+struct SilentPeerTail {
+    disks: Arc<Vec<Option<DiskStore>>>,
+    /// Reply progress of each slot's peer when the current window began; `None` for local disks.
+    progress: smallvec::SmallVec<[Option<u64>; MAX_ERASURE_SET_DRIVE_COUNT]>,
+    resolved: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>,
+}
+
+impl SilentPeerTail {
+    fn new(disks: Arc<Vec<Option<DiskStore>>>) -> Self {
+        let progress = disks.iter().map(Self::reply_progress).collect();
+        // Absent disks resolve before any rename is dispatched.
+        let resolved = disks.iter().map(Option::is_none).collect();
+        Self {
+            disks,
+            progress,
+            resolved,
+        }
+    }
+
+    fn reply_progress(disk: &Option<DiskStore>) -> Option<u64> {
+        disk.as_ref().and_then(|disk| disk.peer_reply_progress())
+    }
+
+    fn resolve(&mut self, slot: usize) {
+        if let Some(resolved) = self.resolved.get_mut(slot) {
+            *resolved = true;
+        }
+    }
+
+    /// True when every unresolved slot is a remote disk whose peer has not
+    /// replied since the window began. Otherwise starts a new window.
+    fn unresolved_peers_silent(&mut self) -> bool {
+        let silent = self
+            .disks
+            .iter()
+            .zip(&self.progress)
+            .zip(&self.resolved)
+            .all(|((disk, before), resolved)| *resolved || (before.is_some() && Self::reply_progress(disk) == *before));
+        if !silent {
+            for ((disk, before), resolved) in self.disks.iter().zip(self.progress.iter_mut()).zip(&self.resolved) {
+                if !*resolved {
+                    *before = Self::reply_progress(disk);
+                }
+            }
+        }
+        silent
+    }
+
+    /// Debug record of a fan-out that stops waiting for silent peers.
+    fn record_detach(&self, dst: (&str, &str), since_quorum: Duration) {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        let unresolved = || {
+            self.disks
+                .iter()
+                .zip(&self.resolved)
+                .enumerate()
+                .filter(|(_, (_, resolved))| !**resolved)
+        };
+        let slots: smallvec::SmallVec<[usize; MAX_ERASURE_SET_DRIVE_COUNT]> = unresolved().map(|(slot, _)| slot).collect();
+        let mut peers: Vec<String> = unresolved()
+            .filter_map(|(_, (disk, _))| disk.as_ref().map(|disk| disk.host_name()))
+            .collect();
+        peers.sort_unstable();
+        peers.dedup();
+        debug!(
+            event = EVENT_SET_DISK_RENAME_SILENT_PEER_DETACHED,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_SET_DISK,
+            bucket = %dst.0,
+            object = %dst.1,
+            slots = ?slots,
+            peers = ?peers,
+            since_quorum_ms = since_quorum.as_millis() as u64,
+            "rename fan-out stopped waiting for silent peers after write quorum"
+        );
+    }
+}
+
 #[derive(Default)]
 struct RenameFanoutPlan {
     batch_slot_mask: u16,
@@ -6289,6 +6374,10 @@ impl SetDisks {
             };
             // A full-tail caller still owns staging cleanup. Keep dispatched work
             // joined while allowing cold peers to exhaust the separate dispatch deadline.
+            // After that deadline, stop waiting only for renames whose peers stay silent.
+            let mut silent_peer_tail =
+                (require_tail_drain && dispatch_deadline_tx.is_some()).then(|| SilentPeerTail::new(Arc::clone(&fanout_disks)));
+            let watch_silent_peers = silent_peer_tail.is_some();
             let allow_post_quorum_completion_grace = !require_tail_drain
                 && Self::allow_rename_post_quorum_completion_grace(
                     is_meta_bucket,
@@ -6314,17 +6403,30 @@ impl SetDisks {
             let mut successful = 0;
             let mut post_quorum_completion_deadline: Option<tokio::time::Instant> = None;
             let mut post_quorum_detached = false;
+            let mut detached_drain: Option<tokio::task::JoinHandle<()>> = None;
+            let record_silent_detach = |tail: &Option<SilentPeerTail>, deadline: tokio::time::Instant| {
+                if let Some(tail) = tail.as_ref() {
+                    // The silent-peer window first arms at quorum plus the dispatch grace.
+                    let since_quorum =
+                        (tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_DISPATCH_GRACE).saturating_duration_since(deadline);
+                    tail.record_detach((&fanout_paths.dst_bucket, &fanout_paths.dst_object), since_quorum);
+                }
+            };
+            let mut quorum_deadline: Option<tokio::time::Instant> = None;
             const PUT_RENAME_POST_QUORUM_COMPLETION_GRACE: Duration = Duration::from_millis(250);
             let mut accept = |outcome: SlotRenameOutcome| -> Option<tokio::time::Instant> {
                 let mut armed_deadline = None;
                 if matches!(&outcome.completion, Ok(Ok(_))) {
                     successful += 1;
                     if successful == write_quorum {
+                        let dispatch_deadline_at = tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_DISPATCH_GRACE;
                         if let Some(tx) = dispatch_deadline_tx.as_ref() {
-                            tx.send_replace(Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_DISPATCH_GRACE));
+                            tx.send_replace(Some(dispatch_deadline_at));
                         }
                         if allow_post_quorum_completion_grace {
                             armed_deadline = Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_COMPLETION_GRACE);
+                        } else if watch_silent_peers {
+                            armed_deadline = Some(dispatch_deadline_at);
                         }
                     }
                 }
@@ -6362,8 +6464,18 @@ impl SetDisks {
                             biased;
                             item = tasks.join_next() => item,
                             _ = tokio::time::sleep_until(deadline) => {
+                                if let Some(tail) = silent_peer_tail.as_mut()
+                                    && !tail.unresolved_peers_silent()
+                                {
+                                    post_quorum_completion_deadline =
+                                        Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_DISPATCH_GRACE);
+                                    continue;
+                                }
                                 if !tasks.is_empty() {
                                     post_quorum_detached = true;
+                                    if let Some(deadline) = quorum_deadline {
+                                        record_silent_detach(&silent_peer_tail, deadline);
+                                    }
                                 }
                                 break;
                             }
@@ -6373,20 +6485,24 @@ impl SetDisks {
                     };
                     let Some(joined) = joined else { break };
                     // A missing outcome still has the original conservative rollback state.
-                    if let Ok(outcome) = joined
-                        && let Some(deadline) = accept(outcome)
-                    {
-                        post_quorum_completion_deadline = Some(deadline);
+                    if let Ok(outcome) = joined {
+                        if let Some(tail) = silent_peer_tail.as_mut() {
+                            tail.resolve(outcome.slot);
+                        }
+                        if let Some(deadline) = accept(outcome) {
+                            post_quorum_completion_deadline = Some(deadline);
+                            quorum_deadline = Some(deadline);
+                        }
                     }
                 }
                 if post_quorum_detached {
                     let detached_scope = _fanout_publication_scope.clone();
                     let detached_guard = _namespace_commit_guard.clone();
-                    tokio::spawn(async move {
+                    detached_drain = Some(tokio::spawn(async move {
                         let _scope = detached_scope;
                         let _guard = detached_guard;
                         while tasks.join_next().await.is_some() {}
-                    });
+                    }));
                 }
             } else {
                 let RenameOutcomeProducers {
@@ -6399,7 +6515,17 @@ impl SetDisks {
                             biased;
                             item = outcome_rx.recv() => item,
                             _ = tokio::time::sleep_until(deadline) => {
+                                if let Some(tail) = silent_peer_tail.as_mut()
+                                    && !tail.unresolved_peers_silent()
+                                {
+                                    post_quorum_completion_deadline =
+                                        Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_DISPATCH_GRACE);
+                                    continue;
+                                }
                                 post_quorum_detached = true;
+                                if let Some(deadline) = quorum_deadline {
+                                    record_silent_detach(&silent_peer_tail, deadline);
+                                }
                                 break;
                             }
                         }
@@ -6407,26 +6533,30 @@ impl SetDisks {
                         outcome_rx.recv().await
                     };
                     let Some(outcome) = received else { break };
+                    if let Some(tail) = silent_peer_tail.as_mut() {
+                        tail.resolve(outcome.slot);
+                    }
                     if let Some(deadline) = accept(outcome) {
                         post_quorum_completion_deadline = Some(deadline);
+                        quorum_deadline = Some(deadline);
                     }
                 }
                 if post_quorum_detached {
                     let detached_scope = _fanout_publication_scope.clone();
                     let detached_guard = _namespace_commit_guard.clone();
-                    tokio::spawn(async move {
+                    detached_drain = Some(tokio::spawn(async move {
                         let _scope = detached_scope;
                         let _guard = detached_guard;
                         while outcome_rx.recv().await.is_some() {}
                         while tasks.join_next().await.is_some() {}
-                    });
+                    }));
                 } else {
                     while tasks.join_next().await.is_some() {}
                 }
             }
             #[cfg(test)]
             rollback_fault_injection::after_fanout(&fanout_paths.dst_object);
-            (results, fanout_file_infos, post_quorum_detached)
+            (results, fanout_file_infos, detached_drain)
         };
         let fanout_future = crate::disk::with_detached_disk_io_context(fanout_future);
         let fanout = if protected_multipart {
@@ -6458,7 +6588,7 @@ impl SetDisks {
             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_QUORUM_WAIT,
             quorum_wait_started,
         );
-        let (results, file_infos, post_quorum_detached) = match fanout_result {
+        let (results, file_infos, detached_drain) = match fanout_result {
             Ok(result) => result,
             Err(_) => {
                 drop(disk_snapshot);
@@ -6568,7 +6698,7 @@ impl SetDisks {
                 }
             }
         }
-        if post_quorum_detached {
+        if detached_drain.is_some() {
             for (idx, seen) in seen_slots.iter().enumerate() {
                 if !*seen {
                     errs[idx] = Some(DiskError::Timeout);
@@ -6716,6 +6846,7 @@ impl SetDisks {
         }
 
         let convergence = signatures.convergence(&errs);
+        let convergence_for_tail = convergence.clone();
         let old_current_size = Self::reduce_common_old_current_size(&old_current_sizes, write_quorum);
         let old_current_source_quorum_checked = old_current_source_checked_count >= write_quorum;
         let old_current_source = if old_current_source_quorum_checked {
@@ -6725,7 +6856,7 @@ impl SetDisks {
             None
         };
         #[cfg(test)]
-        if !post_quorum_detached {
+        if detached_drain.is_none() {
             assert_eq!(Arc::strong_count(&disk_snapshot), 1, "joined producers must release the reuse snapshot");
         }
         let online_disks = Self::reuse_completed_rename_disks(disk_snapshot, &errs);
@@ -6767,8 +6898,33 @@ impl SetDisks {
             old_current_source_all_successful_checked,
             old_current_source,
             committed_file_info,
-            tail_drain: None,
+            tail_drain: Self::full_tail_drain_after_detach(
+                detached_drain.filter(|_| require_tail_drain),
+                convergence_for_tail,
+                old_current_source_all_successful_checked,
+            ),
         })
+    }
+
+    /// A full-tail caller that stopped waiting for silent peers keeps the
+    /// in-flight renames as its tail: the caller's guards and staging cleanup
+    /// wait for them, and the repair is submitted only after they resolve.
+    fn full_tail_drain_after_detach(
+        detached_drain: Option<tokio::task::JoinHandle<()>>,
+        convergence: RenameConvergence,
+        old_current_source_all_successful_checked: bool,
+    ) -> Option<tokio::task::JoinHandle<Option<RenameTailOutcome>>> {
+        let detached_drain = detached_drain?;
+        Some(tokio::spawn(async move {
+            // A failed drain still resolved its renames; the convergence stays conservative.
+            let _ = detached_drain.await;
+            Some(RenameTailOutcome {
+                convergence,
+                cleanup: Vec::new(),
+                old_current_source_all_successful_checked,
+                all_online_local_succeeded: false,
+            })
+        }))
     }
 
     fn old_current_source_can_change(
@@ -14661,7 +14817,7 @@ mod tests {
             .expect("construct remote disk"),
         );
         let file_infos = rename_commit_fileinfos(object, DISKS, "bounded-connect-etag");
-        let commit = temp_env::async_with_vars([(rustfs_config::ENV_INTERNODE_CONNECT_TIMEOUT_SECS, Some("15"))], async {
+        let mut commit = temp_env::async_with_vars([(rustfs_config::ENV_INTERNODE_CONNECT_TIMEOUT_SECS, Some("15"))], async {
             tokio::time::timeout(
                 Duration::from_secs(5),
                 SetDisks::rename_data_owned_with_fence(
@@ -14681,8 +14837,18 @@ mod tests {
         })
         .await;
         assert_eq!(commit.convergence, RenameConvergence::PartialCommit);
-        assert!(commit.needs_immediate_heal());
-        assert!(commit.tail_drain.is_none());
+        // The dial deadline and the silent-peer window end together. If the
+        // fan-out stops first, the aborted dial resolves its tail at once.
+        if let Some(tail) = commit.tail_drain.take() {
+            let outcome = tokio::time::timeout(Duration::from_secs(1), tail)
+                .await
+                .expect("an aborted dial must not hold the tail")
+                .expect("tail task joins")
+                .expect("the tail reports convergence");
+            assert!(outcome.convergence.needs_heal());
+        } else {
+            assert!(commit.needs_immediate_heal());
+        }
         assert!(std::ptr::eq(commit.capacity_disks(), commit.online_disks.as_slice()));
         assert!(commit.capacity_disks()[3].is_none(), "failed disks are excluded after the full join");
         for dir in dirs.iter().take(3) {
@@ -14693,6 +14859,263 @@ mod tests {
                 .expect("quorum metadata survives reopening");
             assert_eq!(stored.metadata.get("etag").map(String::as_str), Some("bounded-connect-etag"));
         }
+    }
+
+    /// An HTTP/2 peer that accepts every internode RPC but answers only
+    /// `MakeVolume`. Its renames stay in flight on an established connection,
+    /// as when a node's packets are dropped after the request was written,
+    /// until the returned sender releases them with an `UNAVAILABLE` status.
+    async fn spawn_peer_that_never_answers_renames() -> (String, Arc<std::sync::atomic::AtomicUsize>, watch::Sender<bool>) {
+        use hyper::{body::Frame, service::service_fn};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        // Internode requests are signed before dispatch; the peer does not verify them.
+        crate::runtime::sources::ensure_test_rpc_secret();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind silent peer");
+        let addr = listener.local_addr().expect("silent peer address");
+        let renames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let received = renames.clone();
+        let (release, released) = watch::channel(false);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let received = received.clone();
+                let released = released.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: http::Request<hyper::body::Incoming>| {
+                        let path = request.uri().path();
+                        let make_volume = path.ends_with("/MakeVolume");
+                        if path.contains("RenameData") {
+                            received.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        let mut released = released.clone();
+                        async move {
+                            let mut trailers = http::HeaderMap::new();
+                            let frames: Vec<std::result::Result<Frame<bytes::Bytes>, std::convert::Infallible>> = if make_volume {
+                                // MakeVolumeResponse { success: true } in one uncompressed gRPC frame.
+                                trailers.insert("grpc-status", "0".parse().expect("gRPC status"));
+                                let data = bytes::Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01]);
+                                vec![Ok(Frame::data(data)), Ok(Frame::trailers(trailers))]
+                            } else {
+                                let _ = released.wait_for(|released| *released).await;
+                                trailers.insert("grpc-status", "14".parse().expect("gRPC status"));
+                                vec![Ok(Frame::trailers(trailers))]
+                            };
+                            let mut response =
+                                http::Response::new(http_body_util::StreamBody::new(futures::stream::iter(frames)));
+                            response
+                                .headers_mut()
+                                .insert("content-type", "application/grpc".parse().expect("content type"));
+                            Ok::<_, std::convert::Infallible>(response)
+                        }
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        (format!("http://{addr}/data/rustfs"), renames, release)
+    }
+
+    async fn remote_rename_test_disk(peer: &str, disk_idx: usize) -> DiskStore {
+        let endpoint = crate::disk::endpoint::Endpoint {
+            url: url::Url::parse(&format!("{peer}{disk_idx}")).expect("remote peer URL"),
+            is_local: false,
+            pool_idx: 0,
+            set_idx: 0,
+            disk_idx: disk_idx as i32,
+        };
+        crate::disk::new_disk(
+            &endpoint,
+            &crate::disk::DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("construct remote disk")
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(capacity_dirty_scope)]
+    async fn full_tail_rename_stops_waiting_for_a_peer_that_never_answers_after_quorum() {
+        const DISKS: usize = 4;
+        let bucket = "rename-silent-peer-bucket";
+        let object = "rename-silent-peer-object";
+        let (dirs, mut disks) = call_counter_local_disks(bucket, DISKS).await;
+        prepare_rename_source_dirs(&dirs, &disks, "source").await;
+        let (peer, renames, release) = spawn_peer_that_never_answers_renames().await;
+        disks[DISKS - 1] = Some(remote_rename_test_disk(&peer, DISKS - 1).await);
+        let file_infos = rename_commit_fileinfos(object, DISKS, "silent-peer-etag");
+        let commit = tokio::time::timeout(
+            Duration::from_secs(5),
+            SetDisks::rename_data_owned_with_fence(
+                &disks,
+                (RUSTFS_META_TMP_BUCKET, "source"),
+                file_infos,
+                (bucket, object),
+                false,
+                RenameDataFenceOptions::new(3, None)
+                    .with_quorum_bounded_dispatch(true)
+                    .with_required_tail_drain(true),
+            ),
+        )
+        .await
+        .expect("a full-tail rename must not wait for an in-flight RPC to a silent peer after quorum")
+        .expect("three durable renames must satisfy write quorum");
+        assert_eq!(
+            renames.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the rename must be in flight on the peer's connection, not waiting to dial"
+        );
+        assert_silent_peer_commit_keeps_tail(commit, &[DISKS - 1], release).await;
+        drop(dirs);
+    }
+
+    /// The caller returns with the silent slots excluded, but its tail owns
+    /// the in-flight renames: guards, staging cleanup and repair wait for them.
+    async fn assert_silent_peer_commit_keeps_tail(mut commit: RenameDataCommit, silent: &[usize], release: watch::Sender<bool>) {
+        assert_eq!(commit.convergence, RenameConvergence::PartialCommit);
+        for slot in silent {
+            assert!(commit.online_disks[*slot].is_none(), "silent slot {slot} is excluded from the commit");
+        }
+        assert!(!commit.needs_immediate_heal(), "the repair waits for the in-flight renames");
+        let mut tail = commit
+            .tail_drain
+            .take()
+            .expect("the in-flight renames stay owned by the caller's tail");
+        assert!(
+            tokio::time::timeout(PUT_RENAME_POST_QUORUM_DISPATCH_GRACE, &mut tail)
+                .await
+                .is_err(),
+            "the tail must not resolve while a rename to the silent peer is in flight"
+        );
+        release.send_replace(true);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), tail)
+            .await
+            .expect("the tail resolves once the silent peer's renames resolve")
+            .expect("tail task joins")
+            .expect("the tail reports convergence");
+        assert!(outcome.convergence.needs_heal(), "the silent slots are repaired after the tail");
+        assert!(outcome.cleanup.is_empty(), "the committed old data dir is reclaimed by the caller");
+        assert!(!outcome.all_online_local_succeeded, "the staging directory is removed after the tail");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(capacity_dirty_scope)]
+    async fn batched_full_tail_rename_stops_waiting_for_a_silent_peer_serving_two_disks() {
+        const DISKS: usize = 5;
+        let bucket = "rename-silent-batch-bucket";
+        let object = "rename-silent-batch-object";
+        temp_env::async_with_vars([("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", Some("true"))], async {
+            let (dirs, mut disks) = call_counter_local_disks(bucket, DISKS).await;
+            prepare_rename_source_dirs(&dirs, &disks, "source").await;
+            let (peer, renames, release) = spawn_peer_that_never_answers_renames().await;
+            disks[DISKS - 2] = Some(remote_rename_test_disk(&peer, DISKS - 2).await);
+            disks[DISKS - 1] = Some(remote_rename_test_disk(&peer, DISKS - 1).await);
+            let file_infos = rename_commit_fileinfos(object, DISKS, "silent-batch-etag");
+            let plan = SetDisks::plan_rename_fanout(&disks, &file_infos, None, RUSTFS_META_TMP_BUCKET, bucket, object);
+            assert_eq!(plan.batch_groups.len(), 1, "both disks of the peer form one batch group");
+            assert_eq!(plan.batch_groups[0].slots, vec![DISKS - 2, DISKS - 1]);
+            let started = tokio::time::Instant::now();
+            let commit = tokio::time::timeout(
+                Duration::from_secs(5),
+                SetDisks::rename_data_owned_with_fence(
+                    &disks,
+                    (RUSTFS_META_TMP_BUCKET, "source"),
+                    file_infos,
+                    (bucket, object),
+                    false,
+                    RenameDataFenceOptions::new(3, None)
+                        .with_quorum_bounded_dispatch(true)
+                        .with_required_tail_drain(true),
+                ),
+            )
+            .await
+            .expect("a batched full-tail rename must not wait for a silent peer after quorum")
+            .expect("three durable renames must satisfy write quorum");
+            assert!(
+                started.elapsed() < PUT_RENAME_POST_QUORUM_DISPATCH_GRACE * 3,
+                "the caller returns about one window after quorum, took {:?}",
+                started.elapsed()
+            );
+            assert_eq!(
+                renames.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "both renames must be in flight in one batch stream on the peer's connection"
+            );
+            assert_silent_peer_commit_keeps_tail(commit, &[DISKS - 2, DISKS - 1], release).await;
+            drop(dirs);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(capacity_dirty_scope)]
+    async fn full_tail_rename_keeps_draining_a_peer_that_still_answers() {
+        const DISKS: usize = 4;
+        let bucket = "rename-live-peer-bucket";
+        let object = "rename-live-peer-object";
+        let (dirs, mut disks) = call_counter_local_disks(bucket, DISKS).await;
+        prepare_rename_source_dirs(&dirs, &disks, "source").await;
+        let (peer, renames, release) = spawn_peer_that_never_answers_renames().await;
+        let remote = remote_rename_test_disk(&peer, DISKS - 1).await;
+        disks[DISKS - 1] = Some(remote.clone());
+        let file_infos = rename_commit_fileinfos(object, DISKS, "live-peer-etag");
+        let mut rename = std::pin::pin!(SetDisks::rename_data_owned_with_fence(
+            &disks,
+            (RUSTFS_META_TMP_BUCKET, "source"),
+            file_infos,
+            (bucket, object),
+            false,
+            RenameDataFenceOptions::new(3, None)
+                .with_quorum_bounded_dispatch(true)
+                .with_required_tail_drain(true),
+        ));
+        // The peer keeps answering other RPCs, several times per post-quorum window.
+        let started = tokio::time::Instant::now();
+        let answered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let answers = tokio::spawn({
+            let answered = answered.clone();
+            async move {
+                let mut pace = tokio::time::interval(Duration::from_millis(100));
+                loop {
+                    pace.tick().await;
+                    remote.make_volume("live-peer").await.expect("the live peer answers");
+                    answered.lock().expect("answer log").push(tokio::time::Instant::now());
+                }
+            }
+        });
+        // Poll the real rename without cancelling it.
+        let early = tokio::time::timeout(PUT_RENAME_POST_QUORUM_DISPATCH_GRACE * 3, rename.as_mut()).await;
+        let observed_until = tokio::time::Instant::now();
+        answers.abort();
+        let _ = answers.await;
+        let commit = match early {
+            Ok(result) => {
+                // Only a stalled runtime can leave a whole window without a recorded answer.
+                let answered = answered.lock().expect("answer log").clone();
+                let longest_gap = std::iter::once(started)
+                    .chain(answered)
+                    .chain(std::iter::once(observed_until))
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .map(|pair| pair[1].saturating_duration_since(pair[0]))
+                    .max()
+                    .unwrap_or_default();
+                assert!(
+                    longest_gap >= PUT_RENAME_POST_QUORUM_DISPATCH_GRACE,
+                    "a full-tail rename stopped waiting for a peer that still answers (longest gap {longest_gap:?})"
+                );
+                result.expect("three durable renames must satisfy write quorum")
+            }
+            Err(_) => tokio::time::timeout(Duration::from_secs(5), rename)
+                .await
+                .expect("once the peer stops answering, the rename stops waiting for it")
+                .expect("three durable renames must satisfy write quorum"),
+        };
+        assert_eq!(renames.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_silent_peer_commit_keeps_tail(commit, &[DISKS - 1], release).await;
+        drop(dirs);
     }
 
     #[tokio::test]
