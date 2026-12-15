@@ -1875,7 +1875,7 @@ impl PeerRestClient {
                 .max_encoding_message_size(MRF_LIFECYCLE_MAX_MESSAGE_BYTES);
             let response = match client.mrf_lifecycle(request).await {
                 Ok(response) => response.into_inner(),
-                // RUSTFS_COMPAT_TODO(backlog-3177): older peers may not implement this MRF RPC version.
+                // RUSTFS_COMPAT_TODO(backlog-3177): Remove after every supported cluster member implements the authenticated MRF management RPC.
                 Err(status) if status.code() == tonic::Code::Unimplemented => return Ok(None),
                 Err(status) => return Err(status.into()),
             };
