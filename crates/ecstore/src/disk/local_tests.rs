@@ -2398,9 +2398,12 @@ mod windows_trash_cleanup {
             .open(&target)
             .expect("hold the trash file without delete sharing");
 
-        let result =
-            LocalDisk::cleanup_deleted_objects(root.path().to_path_buf(), &crate::disk::cleanup_runtime::GcBudget::default())
-                .await;
+        let result = LocalDisk::cleanup_deleted_objects(
+            root.path().to_path_buf(),
+            &crate::disk::cleanup_runtime::GcBudget::default(),
+            &DiskCleanup::Periodic,
+        )
+        .await;
         // Release the handle before assertions so TempDir can clean up even
         // if a future implementation incorrectly swallows the deletion error.
         drop(guard);
@@ -2441,9 +2444,13 @@ async fn startup_cleanup_barrier_and_tmp_trash_cleanup_cover_noop_and_delete_pat
     )
     .await
     .expect("missing tmp path should be a cleanup no-op");
-    LocalDisk::cleanup_deleted_objects(dir.path().join("missing-root"), &crate::disk::cleanup_runtime::GcBudget::default())
-        .await
-        .expect("missing trash path should be a cleanup no-op");
+    LocalDisk::cleanup_deleted_objects(
+        dir.path().join("missing-root"),
+        &crate::disk::cleanup_runtime::GcBudget::default(),
+        &DiskCleanup::Periodic,
+    )
+    .await
+    .expect("missing trash path should be a cleanup no-op");
 
     let tmp_root = dir.path().join(RUSTFS_META_TMP_BUCKET);
     let stale_dir = tmp_root.join("stale-upload");
@@ -2471,9 +2478,13 @@ async fn startup_cleanup_barrier_and_tmp_trash_cleanup_cover_noop_and_delete_pat
     fs::create_dir_all(trash_root.join("trash-dir"))
         .await
         .expect("trash dir should be created");
-    LocalDisk::cleanup_deleted_objects(dir.path().to_path_buf(), &crate::disk::cleanup_runtime::GcBudget::default())
-        .await
-        .expect("trash cleanup should remove files and directories");
+    LocalDisk::cleanup_deleted_objects(
+        dir.path().to_path_buf(),
+        &crate::disk::cleanup_runtime::GcBudget::default(),
+        &DiskCleanup::Periodic,
+    )
+    .await
+    .expect("trash cleanup should remove files and directories");
     assert!(
         fs::read_dir(&trash_root)
             .await
@@ -12761,6 +12772,7 @@ async fn background_cleanup_keeps_mount_lease_after_disk_drop() {
         disk.publication_root.clone(),
         disk.mount_lease.clone(),
         disk.multipart_index.clone(),
+        disk.pending_trash.clone(),
         exited,
     ));
     tokio::task::yield_now().await;
@@ -12779,6 +12791,52 @@ async fn background_cleanup_keeps_mount_lease_after_disk_drop() {
     assert_eq!(fs::read(&live_file).await.unwrap(), b"live");
     exit.send(()).unwrap();
     timeout(Duration::from_secs(20), cleanup).await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn trash_notifications_coalesce_without_postponing_the_periodic_sweep() {
+    let pending = Arc::new(Notify::new());
+    let start = Instant::now();
+    let mut interval = interval_at(start + DELETED_OBJECTS_CLEANUP_INTERVAL, DELETED_OBJECTS_CLEANUP_INTERVAL);
+    for _ in 0..100 {
+        pending.notify_one();
+    }
+    assert!(matches!(DiskCleanup::next(&mut interval, &pending).await, DiskCleanup::TrashBatch(_)));
+    assert!(start.elapsed() >= TRASH_BATCH_DELAY);
+    assert!(start.elapsed() < DELETED_OBJECTS_CLEANUP_INTERVAL);
+    assert!(
+        timeout(TRASH_BATCH_DELAY * 2, DiskCleanup::next(&mut interval, &pending))
+            .await
+            .is_err()
+    );
+    tokio::time::advance(DELETED_OBJECTS_CLEANUP_INTERVAL - start.elapsed()).await;
+    pending.notify_one();
+    assert!(matches!(DiskCleanup::next(&mut interval, &pending).await, DiskCleanup::Periodic));
+}
+
+#[tokio::test]
+async fn trash_batch_yields_and_reschedules_the_tail_without_a_new_write() {
+    let root = tempfile::tempdir().expect("disk root");
+    let trash = LocalDisk::meta_path(root.path(), RUSTFS_META_TMP_DELETED_BUCKET);
+    std::fs::create_dir_all(&trash).expect("trash root");
+    for i in 0..=TRASH_BATCH_LIMIT {
+        std::fs::write(trash.join(i.to_string()), b"old").expect("trash entry");
+    }
+    let pending = Arc::new(Notify::new());
+    let budget = crate::disk::cleanup_runtime::GcBudget::default();
+    let batch = DiskCleanup::TrashBatch(pending.clone());
+    LocalDisk::cleanup_deleted_objects(root.path().to_path_buf(), &budget, &batch)
+        .await
+        .expect("first batch");
+    assert_eq!(std::fs::read_dir(&trash).expect("trash directory").count(), 1);
+    timeout(Duration::from_secs(1), pending.notified())
+        .await
+        .expect("tail notification");
+    LocalDisk::cleanup_deleted_objects(root.path().to_path_buf(), &budget, &batch)
+        .await
+        .expect("tail");
+    assert_eq!(std::fs::read_dir(&trash).expect("trash directory").count(), 0);
+    assert!(futures::FutureExt::now_or_never(pending.notified()).is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -19729,6 +19787,58 @@ async fn orphan_data_dir_cleanup_propagates_parent_directory_sync_failure() {
         os::fsync_dir_recorder::take_failure(&parent).is_none(),
         "the rmdir must attempt parent synchronization"
     );
+}
+
+#[tokio::test]
+async fn retired_data_wakes_trash_cleanup_but_leaves_tmp_and_leased_data_alone() {
+    let root = tempfile::tempdir().expect("disk root");
+    let endpoint = Endpoint::try_from(root.path().to_string_lossy().as_ref()).expect("local endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk");
+    let volume = "overwrite-test";
+    ensure_test_volume(&disk, volume).await;
+    let tmp = LocalDisk::meta_path(root.path(), RUSTFS_META_TMP_BUCKET).join("stale");
+    fs::create_dir_all(&tmp).await.expect("staging directory");
+    fs::write(tmp.join("part.1"), b"staging").await.expect("staged part");
+    backdate_mtime(&tmp, STALE_TMP_OBJECT_EXPIRY + Duration::from_secs(60));
+
+    let trash = LocalDisk::meta_path(root.path(), RUSTFS_META_TMP_DELETED_BUCKET);
+    let backlog = trash.join(Uuid::new_v4().to_string());
+    fs::create_dir_all(&backlog).await.expect("previously retired shard");
+    fs::write(backlog.join("part.1"), b"old").await.expect("old shard");
+    let leased = format!("object/{}", Uuid::new_v4());
+    let retired = format!("object/{}", Uuid::new_v4());
+    for dir in [&leased, &retired] {
+        disk.write_all(volume, &format!("{dir}/part.1"), Bytes::from_static(b"reader"))
+            .await
+            .expect("write part");
+    }
+    let token = disk.acquire_snapshot_lease(volume, &leased).await.expect("snapshot");
+    let options = DeleteOptions {
+        recursive: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        disk.delete_data_dir(volume, &leased, options.clone()).await.expect("defer"),
+        DataDirDeleteStatus::Deferred
+    );
+    assert_eq!(
+        disk.delete_data_dir(volume, &retired, options).await.expect("retire"),
+        DataDirDeleteStatus::Deleted
+    );
+    timeout(Duration::from_secs(10), async {
+        while std::fs::read_dir(&trash).expect("trash root").next().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("overwritten shards should drain before the five-minute sweep");
+    assert!(!backlog.exists());
+    assert_eq!(fs::read(tmp.join("part.1")).await.expect("scheduled cleanup only"), b"staging");
+    assert_eq!(
+        disk.read_all(volume, &format!("{leased}/part.1")).await.expect("leased part"),
+        b"reader"[..]
+    );
+    disk.release_snapshot_lease(volume, &leased, token).await.expect("release");
 }
 
 #[tokio::test]
