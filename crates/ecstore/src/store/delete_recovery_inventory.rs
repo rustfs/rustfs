@@ -266,7 +266,7 @@ impl ECStore {
                 InventorySession {
                     store: self.id,
                     bucket: bucket.to_owned(),
-                    incarnation: self.bucket_incarnation_id_from_disk(bucket).await?,
+                    incarnation: self.bucket_incarnation_id(bucket).await?,
                     source: DeleteResidueSource::default(),
                     physical: None,
                     incomplete_sources: 0,
@@ -378,6 +378,31 @@ mod tests {
         for marker in markers {
             assert!(std::fs::read(marker).expect("retain legacy marker bytes").is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn delete_residue_inventory_migrates_legacy_bucket_without_incarnation_sidecar() {
+        let bucket = "legacy-residue-inventory";
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        store.background_cancel_token().expect("fixture background token").cancel();
+        tokio::task::yield_now().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        for dir in &dirs {
+            std::fs::create_dir_all(dir.path().join(bucket)).expect("create legacy bucket directory");
+        }
+
+        let page = store
+            .list_delete_residue_candidates(bucket, None, 4)
+            .await
+            .expect("legacy bucket without an incarnation sidecar must be migrated by the inventory");
+        assert!(!page.incarnation.is_nil());
+        assert_eq!(
+            store
+                .bucket_incarnation_id_from_disk(bucket)
+                .await
+                .expect("inventory migration must persist the incarnation sidecar"),
+            page.incarnation
+        );
     }
 
     #[tokio::test]
