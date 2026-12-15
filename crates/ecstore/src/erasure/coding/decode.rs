@@ -438,9 +438,9 @@ where
     }
     let read_start = metrics_path.map(|_| Instant::now());
     let read_result = if read_timeout.is_zero() {
-        reader.read_appending(&mut buf, shard_size).await
+        reader.read_shard_buffer(&mut buf, shard_size).await
     } else {
-        match tokio::time::timeout(read_timeout, reader.read_appending(&mut buf, shard_size)).await {
+        match tokio::time::timeout(read_timeout, reader.read_shard_buffer(&mut buf, shard_size)).await {
             Ok(result) => result,
             Err(_) => {
                 let timeout_error = io::Error::new(ErrorKind::TimedOut, "shard read timed out");
@@ -3764,6 +3764,54 @@ mod tests {
             assert_eq!(second_storage.1, first_storage.1, "error slots must reuse their allocation");
             assert_eq!(second.into_parts().0.len(), total_shards);
         }
+    }
+
+    #[tokio::test]
+    async fn empty_quantized_read_leaves_the_next_frame_intact() {
+        let algo = HashAlgorithm::HighwayHash256S;
+        let mut writer = BitrotWriter::new(Cursor::new(Vec::<u8>::new()), 4, algo.clone());
+        writer.write(b"data").await.expect("encode frame");
+        let wire = bytes::Bytes::from(writer.into_inner().into_inner());
+        let mut reader = BitrotReader::new_with_frame_size(Cursor::new(wire), 8, 4, algo, false);
+        let mut shard = ShardBuf::with_heap_capacity(8);
+        assert_eq!(reader.read_shard_buffer(&mut shard, 0).await.expect("empty read"), 0);
+        assert_eq!(reader.last_frame_count(), 0);
+        assert_eq!(reader.read_shard_buffer(&mut shard, 4).await.expect("short shard"), 4);
+        assert_eq!(shard.as_slice(), b"data");
+        assert_eq!(reader.last_frame_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn verified_local_shard_keeps_the_frame_until_the_first_write() {
+        let algo = HashAlgorithm::HighwayHash256S;
+        let payload = vec![0x5a; 16 * 1024];
+        let mut writer = BitrotWriter::new(Cursor::new(Vec::<u8>::new()), payload.len(), algo.clone());
+        writer.write(&payload).await.expect("encode frame");
+        let frame = bytes::Bytes::from(writer.into_inner().into_inner());
+        let body = frame.slice(algo.size()..);
+
+        for timeout in [Duration::ZERO, Duration::from_secs(5)] {
+            let mut reader = BitrotReader::new(Cursor::new(frame.clone()), payload.len(), algo.clone(), false);
+            let spare = ShardBuf::with_heap_capacity(payload.len());
+            let original = spare.as_ptr();
+            let (result, retired) =
+                read_shard_result(0, ShardReadCost::Local, &mut reader, Some(spare), payload.len(), 2, timeout, None).await;
+            let mut shard = result.expect("sound shard");
+            assert!(!retired);
+            assert_eq!(shard.as_slice(), payload);
+            assert_eq!(shard.as_ptr(), body.as_ptr(), "the verified frame was copied");
+            shard[1] ^= 1;
+            assert_eq!(shard.as_ptr(), original, "reconstruction reuses the reserved buffer");
+            assert_eq!(shard[1], 0x5b);
+            assert_eq!(body.as_ref(), payload);
+        }
+
+        let mut bad = frame.to_vec();
+        bad[algo.size()] ^= 1;
+        let mut reader = BitrotReader::new(Cursor::new(bytes::Bytes::from(bad)), payload.len(), algo, false);
+        let (result, _) =
+            read_shard_result(0, ShardReadCost::Local, &mut reader, None, payload.len(), 2, Duration::ZERO, None).await;
+        assert!(result.is_err(), "a damaged frame cannot enter the stripe");
     }
 
     #[tokio::test]
