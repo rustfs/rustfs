@@ -3101,7 +3101,7 @@ fn materialized_copy_options(source: &HashMap<String, String>, dst_opts: &Object
     }
 }
 
-fn materialized_copy_user_defined(source: &HashMap<String, String>) -> HashMap<String, String> {
+pub(crate) fn materialized_copy_user_defined(source: &HashMap<String, String>) -> HashMap<String, String> {
     let mut metadata = source.clone();
     for suffix in [
         rustfs_utils::http::SUFFIX_INLINE_DATA,
