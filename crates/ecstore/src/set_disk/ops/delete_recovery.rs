@@ -542,7 +542,7 @@ fn select_adoption_authority<'a>(
 
 /// A missing receipt is not enough. Require a live, incompatible history
 /// and a certified versioned request that no receipt can safely replay.
-fn has_conflicting_versioned_adoption(copies: &[DeleteRecoveryInspection], incarnation: Option<Uuid>) -> bool {
+fn has_unmatched_versioned_source(copies: &[DeleteRecoveryInspection], incarnation: Option<Uuid>) -> bool {
     let Some(incarnation) = incarnation.filter(|id| !id.is_nil()) else {
         return false;
     };
@@ -1972,7 +1972,7 @@ impl SetDisks {
             .collect::<Vec<_>>();
         let mut unresolved = false;
         let mut mutated = false;
-        let mut final_conflict = None;
+        let mut conflicts = Vec::new();
         // Each transaction still needs its own inspection and fingerprint. Only
         // reuse the live successor check across file-only cleanup of that key.
         let mut verified_successor = None;
@@ -2113,27 +2113,17 @@ impl SetDisks {
                 let certified_same_transaction = authority.is_some();
                 let reference = authority.or(prepared).ok_or(DiskError::FileCorrupt)?;
                 let classify = classify_generation_conflicts && !dry_run && certified_same_transaction;
-                let versioned_conflict = classify && has_conflicting_versioned_adoption(copies, incarnation);
-                if versioned_conflict || (classify && has_conflicting_null_generation(copies, &receipts, reference))
+                if classify && (has_unmatched_versioned_source(copies, incarnation)
+                    || has_conflicting_null_generation(copies, &receipts, reference))
                 {
-                    // A stale settlement fingerprint alone is retryable. Confirm the same
-                    // evidence on every participant under the key and transaction fences.
-                    let fresh = inspect(&disks, bucket, object, transaction, work_budget.as_deref())
-                        .await
-                        .into_iter()
-                        .collect::<Result<Vec<_>>>()?;
-                    if !can_commit() || fresh != *copies {
-                        return Err(DiskError::OutdatedXLMeta);
+                    // A strict suffix can be repaired on a subsequent source heal,
+                    // even if this pass cannot run the single-transaction prerequisite.
+                    if marker_source_to_repair(copies, incarnation).is_some() {
+                        summary.pending += 1;
+                    } else {
+                        conflicts.push(transaction);
                     }
-                    summary.blocked += 1;
                     unresolved = true;
-                    if versioned_conflict {
-                        // This inspection follows all preceding settlements. Stop before
-                        // another sibling can invalidate the decision or remove evidence.
-                        final_conflict = Some(transaction);
-                        break;
-                    }
-                    summary.conflicting_transaction.get_or_insert(transaction);
                     continue;
                 }
                 if dry_run {
@@ -2287,9 +2277,32 @@ impl SetDisks {
                 }
             }
         }
-        // A sibling settlement may have changed the live generation after inspection.
-        if final_conflict.is_some() || mutated {
-            summary.conflicting_transaction = final_conflict;
+        // A conflict prevents key-wide GC, but other transactions can still
+        // settle. Confirm the conflicting evidence after those settlements.
+        for transaction in conflicts {
+            let previous = all_states.get(&transaction).ok_or(DiskError::FileCorrupt)?;
+            let fresh = inspect(&disks, bucket, object, transaction, work_budget.as_deref())
+                .await.into_iter().collect::<Result<Vec<_>>>()?;
+            if !can_commit() {
+                return Err(DiskError::OutdatedXLMeta);
+            }
+            if fresh != *previous {
+                // Finishing a sibling can change directory fingerprints without
+                // changing this decision. Never park on a stale generation.
+                if !mutated || fresh.len() != previous.len() || fresh.iter().zip(previous).any(|(now, old)|
+                    now.current_digest != old.current_digest || now.current_versions != old.current_versions || now.state != old.state || now.journal != old.journal
+                ) {
+                    summary.pending += 1;
+                    continue;
+                }
+                let confirmed = inspect(&disks, bucket, object, transaction, work_budget.as_deref())
+                    .await.into_iter().collect::<Result<Vec<_>>>()?;
+                if !can_commit() || confirmed != fresh {
+                    return Err(DiskError::OutdatedXLMeta);
+                }
+            }
+            summary.blocked += 1;
+            summary.conflicting_transaction.get_or_insert(transaction);
         }
         if !unresolved && !dry_run {
             // GC is a key-wide barrier: every predecessor must have settled
@@ -3741,6 +3754,16 @@ mod tests {
                 );
             }
             set.disks.write().await[3] = Some(disks[3].clone());
+            if shape == "live-backup" {
+                // With prerequisite repair disabled the older suffix must be
+                // retried, so that a later full heal can restore the source.
+                let mut context = DeleteRecoveryContext::new(Some(incarnation), &|| true);
+                context.classify_generation_conflicts = true;
+                context.repair_marker_source = false;
+                let report = set.recover_delete_object(bucket, "object", context).await.unwrap();
+                assert_eq!(report.conflicting_transaction, None);
+                assert_eq!(report.pending, 1);
+            }
             let mut first_info = disks[3]
                 .read_version("", bucket, "object", &first.to_string(), &ReadOptions::default())
                 .await
@@ -3863,6 +3886,24 @@ mod tests {
                 assert!(result.is_err() || result.unwrap().error.is_some(), "{shape} must fail safely");
                 for (dir, expected) in dirs.iter().zip(before) {
                     assert_eq!(snapshot(&dir.path().join(bucket).join("object")), expected, "{shape}");
+                }
+                if shape == "foreign" {
+                    // A later certified purge can finish even though the marker
+                    // cannot be adopted. Keep the witness behind the key barrier.
+                    let later = applied_at(&store, &disks, bucket, Some(oldest), disks.len(), Uuid::max()).await;
+                    for disk in &disks {
+                        publish(disk, bucket, later).await;
+                    }
+                    let mut context = DeleteRecoveryContext::new(Some(incarnation), &|| true);
+                    context.classify_generation_conflicts = true;
+                    let report = set.recover_delete_object(bucket, "object", context).await.unwrap();
+                    assert_eq!(report.committed, 1);
+                    assert_eq!(report.blocked, 1);
+                    assert!(report.conflicting_transaction.is_some_and(|id| id != later));
+                    for disk in &disks {
+                        let after = disk.inspect_delete_transaction(bucket, "object", later).await.unwrap();
+                        assert_eq!(after.state, DeleteRecoveryState::CommitFinished);
+                    }
                 }
             }
         }
@@ -4653,7 +4694,7 @@ mod tests {
         let mut partial_purge = vec![purged_witness; disks.len() - 1];
         partial_purge.push(states[1].clone());
         assert!(!applied_marker_on_all_drives(&partial_purge, Some(incarnation), disks.len()));
-        assert!(has_conflicting_versioned_adoption(&partial_purge, Some(incarnation)));
+        assert!(has_unmatched_versioned_source(&partial_purge, Some(incarnation)));
 
         let mut unfinished = states.clone();
         unfinished[2] = unfinished[0].clone();
@@ -4665,28 +4706,28 @@ mod tests {
         unsafe_commit[2].commit_data_safe = true;
         unsafe_commit[2].state = DeleteRecoveryState::NewPrepared;
         assert!(!applied_marker_on_all_drives(&unsafe_commit, Some(incarnation), disks.len()));
-        assert!(has_conflicting_versioned_adoption(&unfinished, Some(incarnation)));
+        assert!(has_unmatched_versioned_source(&unfinished, Some(incarnation)));
         let mut missing_marker = vec![stale; disks.len()];
         missing_marker[0] = states[0].clone();
 
         assert!(!applied_marker_on_all_drives(&missing_marker, Some(incarnation), disks.len()));
-        assert!(!has_conflicting_versioned_adoption(&missing_marker, Some(incarnation)));
+        assert!(!has_unmatched_versioned_source(&missing_marker, Some(incarnation)));
         let mut divergent = missing_marker.clone();
         divergent[1].current_versions[0].metadata_digest[0] ^= 1;
-        assert!(has_conflicting_versioned_adoption(&divergent, Some(incarnation)));
-        assert!(!has_conflicting_versioned_adoption(&divergent, None));
-        assert!(!has_conflicting_versioned_adoption(&divergent, Some(Uuid::new_v4())));
-        assert!(!has_conflicting_versioned_adoption(&divergent[1..], Some(incarnation)));
+        assert!(has_unmatched_versioned_source(&divergent, Some(incarnation)));
+        assert!(!has_unmatched_versioned_source(&divergent, None));
+        assert!(!has_unmatched_versioned_source(&divergent, Some(Uuid::new_v4())));
+        assert!(!has_unmatched_versioned_source(&divergent[1..], Some(incarnation)));
         let mut witness = divergent[0].clone();
         let journal = witness.journal.as_mut().unwrap();
         journal.original_digest = None;
         journal.target_digest = None;
         let mut mixed = vec![witness, divergent[1].clone()];
-        assert!(!has_conflicting_versioned_adoption(&mixed, Some(incarnation)));
+        assert!(!has_unmatched_versioned_source(&mixed, Some(incarnation)));
         mixed.push(divergent[0].clone());
-        assert!(has_conflicting_versioned_adoption(&mixed, Some(incarnation)));
+        assert!(has_unmatched_versioned_source(&mixed, Some(incarnation)));
         mixed[0].journal.as_mut().unwrap().original_versions = mixed[1].current_versions.clone();
-        assert!(!has_conflicting_versioned_adoption(&mixed, Some(incarnation)));
+        assert!(!has_unmatched_versioned_source(&mixed, Some(incarnation)));
         let mut purge = divergent.clone();
         let journal = purge[0].journal.as_mut().unwrap();
         journal.requests[0] = FileInfo {
@@ -4694,9 +4735,9 @@ mod tests {
             ..Default::default()
         };
         journal.deleted_versions = vec![version];
-        assert!(has_conflicting_versioned_adoption(&purge, Some(incarnation)));
+        assert!(has_unmatched_versioned_source(&purge, Some(incarnation)));
         purge[1] = missing_marker[1].clone();
-        assert!(!has_conflicting_versioned_adoption(&purge, Some(incarnation)));
+        assert!(!has_unmatched_versioned_source(&purge, Some(incarnation)));
         tokio::fs::write(&metadata_paths[1], &applied[1])
             .await
             .expect("restore the applied marker on the second disk");
