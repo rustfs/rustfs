@@ -284,7 +284,7 @@ mod tests {
         let base_log = format!("{scratch}/codec_compat_baseline_{run_id}.log");
         let codec_log = format!("{scratch}/codec_compat_codec_{run_id}.log");
 
-        let mut harness = DiskFaultHarness::new(4).await?;
+        let mut harness = DiskFaultHarness::with_live_removable_disk(4).await?;
         // Capture ecstore debug logs so we can count the legacy duplex marker.
         harness.set_env("RUST_LOG", "rustfs=info,rustfs_ecstore=debug");
 
@@ -527,6 +527,7 @@ mod tests {
         // Best-effort cleanup of the capture logs.
         let _ = std::fs::remove_file(&base_log);
         let _ = std::fs::remove_file(&codec_log);
+        harness.finish_live_removable_test()?;
         Ok(())
     }
 }
