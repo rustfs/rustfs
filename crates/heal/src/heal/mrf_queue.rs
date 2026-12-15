@@ -3015,6 +3015,7 @@ async fn run_mrf_consumer_with_stop(
     let mut observed_online_drives: HashMap<(u32, u32), usize> = HashMap::new();
     let mut held_probe = tokio::task::JoinSet::new();
     let mut retirement_probe = tokio::task::JoinSet::new();
+    let mut online_drive_probe = tokio::task::JoinSet::new();
     let mut next_held_probe = heal_runtime.now_instant();
     let peer_recovery_notify = Arc::new(tokio::sync::Notify::new());
     let durable_discharge_notify = Arc::new(tokio::sync::Notify::new());
@@ -3218,27 +3219,37 @@ async fn run_mrf_consumer_with_stop(
                 };
                 counter!("rustfs_heal_mrf_held_absence_probe_total", "result" => result).increment(1);
             }
+            Some(result) = online_drive_probe.join_next(), if !online_drive_probe.is_empty() => {
+                let Ok(counts) = result else {
+                    continue;
+                };
+                let mut recovered_scopes = HashSet::new();
+                for (scope, online_count) in counts {
+                    if let Some(previous) = observed_online_drives.insert(scope, online_count)
+                        && online_count > previous
+                    {
+                        recovered_scopes.insert(scope);
+                    }
+                }
+                if runtime.partial_writes.depth() > 0 && !recovered_scopes.is_empty() {
+                    let in_flight = manager.try_in_flight_durable_mrf_anchors();
+                    runtime
+                        .partial_writes
+                        .wake_recovered_scopes(&recovered_scopes, in_flight.as_ref());
+                    // The inline count used to wake and dispatch in the same tick.
+                    runtime.dispatch(manager.as_ref()).await;
+                }
+            }
             _ = flush_tick.tick() => {
                 runtime.discharge_durable_replay_anchors();
-                if runtime.partial_writes.depth() > 0 {
-                    let mut recovered_scopes = HashSet::new();
-                    for (scope, online_count) in manager.online_drive_counts_by_set().await {
-                        if let Some(previous) = observed_online_drives.insert(scope, online_count)
-                            && online_count > previous
-                        {
-                            recovered_scopes.insert(scope);
-                        }
-                    }
-                    if !recovered_scopes.is_empty() {
-                        let in_flight = manager.try_in_flight_durable_mrf_anchors();
-                        runtime
-                            .partial_writes
-                            .wake_recovered_scopes(&recovered_scopes, in_flight.as_ref());
-                    }
-                } else if !observed_online_drives.is_empty() {
-                    for (scope, online_count) in manager.online_drive_counts_by_set().await {
-                        observed_online_drives.insert(scope, online_count);
-                    }
+                // Counting online drives waits for every drive, including a peer that
+                // no longer answers. Run it beside the loop so durable admissions,
+                // which committed writes await, are not queued behind it.
+                if online_drive_probe.is_empty()
+                    && (runtime.partial_writes.depth() > 0 || !observed_online_drives.is_empty())
+                {
+                    let manager = manager.clone();
+                    online_drive_probe.spawn(async move { manager.online_drive_counts_by_set().await });
                 }
                 let now = heal_runtime.now_instant();
                 let can_probe = runtime.replay_readable && held_probe.is_empty() && now >= next_held_probe;
@@ -3542,6 +3553,7 @@ mod tests {
     mod flush_metrics_tests;
     mod lifecycle_replay_tests;
     mod lifecycle_v2_reader_tests;
+    mod online_drive_probe_tests;
     mod owned_shutdown_tests;
 
     #[tokio::test(start_paused = true)]
