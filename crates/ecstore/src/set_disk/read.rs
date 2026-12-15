@@ -72,9 +72,10 @@ fn parse_plain_md5_hex(etag: &str) -> Option<[u8; 16]> {
 
 // Keep the same per-part ceiling as the exact-quorum staging path.
 const MAX_STAGED_MD5_BYTES: usize = 8 * 1024 * 1024;
-// Larger parts may defer only by retaining already verified slices. They
-// still reserve the whole prefix against the same in-flight read budget.
+// Larger parts must retain verified slices. Batch reads already pay for
+// their backing bytes, but still bound the work to replay on late loss.
 const MAX_SHARED_MD5_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PREPAID_MD5_BYTES: usize = 64 * 1024 * 1024;
 
 // At most 8 KiB of Bytes handles on a 64-bit host, even for a one-byte sink.
 const MAX_PREFIX_VIEWS: usize = 256;
@@ -109,7 +110,12 @@ impl PartMd5Mode {
         if part_length <= block_size {
             return Self::SingleStripe;
         }
-        if part_length > MAX_SHARED_MD5_BYTES {
+        if part_length > MAX_SHARED_MD5_BYTES
+            && (!data_shards_budgeted
+                || part_length > MAX_PREPAID_MD5_BYTES
+                || readers.is_empty()
+                || (part_length - 1) / block_size > MAX_PREFIX_VIEWS / readers.len())
+        {
             return Self::Eager;
         }
         // The decoder sets a sticky exact-quorum signal before emitting a stripe. Only
@@ -12737,6 +12743,42 @@ mod tests {
         assert!((LEN + 1..=LEN + 16 * 1024).contains(&budget.in_flight_bytes()));
         assert!(budget.try_reserve(LEN).is_none());
         drop(mode);
+        assert_eq!(budget.in_flight_bytes(), 0);
+    }
+
+    #[test]
+    fn degraded_part_md5_writer_limits_prepaid_parts_by_frame_count() {
+        use crate::io_support::bitrot::ShardReader;
+
+        const BLOCK: usize = 1024 * 1024;
+        const LEN: usize = 24 * BLOCK;
+        let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(LEN + 16 * 1024);
+        let readers = [0x5a, 0xa5].map(|fill| {
+            let data = budget
+                .try_reserve(LEN / 2)
+                .expect("batch read permit")
+                .wrap_vec(vec![fill; LEN / 2]);
+            Some(ObjectBitrotReader::new(
+                ShardReader::InMemory(std::io::Cursor::new(data)),
+                BLOCK / 2,
+                rustfs_utils::HashAlgorithm::HighwayHash256S,
+                false,
+            ))
+        });
+        assert!(
+            matches!(PartMd5Mode::for_readers(LEN, BLOCK, &budget, &readers, true), PartMd5Mode::Shared { .. }),
+            "a paid prefix with 46 views should fit"
+        );
+        assert!(matches!(
+            PartMd5Mode::for_readers(LEN, BLOCK / 8, &budget, &readers, true),
+            PartMd5Mode::Eager
+        ));
+        assert!(matches!(
+            PartMd5Mode::for_readers(64 * BLOCK + 1, BLOCK, &budget, &readers, true),
+            PartMd5Mode::Eager
+        ));
+        assert_eq!(budget.in_flight_bytes(), LEN);
+        drop(readers);
         assert_eq!(budget.in_flight_bytes(), 0);
     }
 
