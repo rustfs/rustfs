@@ -72,6 +72,10 @@ fn parse_plain_md5_hex(etag: &str) -> Option<[u8; 16]> {
 
 // Keep the same per-part ceiling as the exact-quorum staging path.
 const MAX_STAGED_MD5_BYTES: usize = 8 * 1024 * 1024;
+// Larger parts must retain verified slices. Batch reads already pay for
+// their backing bytes, but still bound the work to replay on late loss.
+const MAX_SHARED_MD5_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PREPAID_MD5_BYTES: usize = 64 * 1024 * 1024;
 
 // At most 8 KiB of Bytes handles on a 64-bit host, even for a one-byte sink.
 const MAX_PREFIX_VIEWS: usize = 256;
@@ -98,6 +102,7 @@ impl PartMd5Mode {
         block_size: usize,
         budget: &Arc<super::read_budget::InFlightReadBudget>,
         readers: &[Option<ObjectBitrotReader>],
+        data_shards_budgeted: bool,
     ) -> Self {
         if block_size == 0 {
             return Self::Eager;
@@ -105,16 +110,18 @@ impl PartMd5Mode {
         if part_length <= block_size {
             return Self::SingleStripe;
         }
-        if part_length > MAX_STAGED_MD5_BYTES {
+        if part_length > MAX_SHARED_MD5_BYTES
+            && (!data_shards_budgeted
+                || part_length > MAX_PREPAID_MD5_BYTES
+                || readers.is_empty()
+                || (part_length - 1) / block_size > MAX_PREFIX_VIEWS / readers.len())
+        {
             return Self::Eager;
         }
         // The decoder sets a sticky exact-quorum signal before emitting a stripe. Only
         // bytes preceding the final stripe can be needed retroactively. Never wait for
         // memory or displace the streaming fallback to avoid speculative hashing.
         let prefix_len = (part_length - 1) / block_size * block_size;
-        let Some(permit) = budget.try_reserve(prefix_len) else {
-            return Self::Eager;
-        };
         if !readers.is_empty()
             && let Some(sources) = readers
                 .iter()
@@ -124,6 +131,16 @@ impl PartMd5Mode {
                 })
                 .collect::<Option<Vec<_>>>()
         {
+            // Slicing a batch pread retains the original permit until the last
+            // view drops. Only the additional Bytes handles need a new charge.
+            let charge = if data_shards_budgeted {
+                (MAX_PREFIX_VIEWS + sources.len()) * size_of::<Bytes>()
+            } else {
+                prefix_len
+            };
+            let Some(permit) = budget.try_reserve(charge) else {
+                return Self::Eager;
+            };
             return Self::Shared {
                 sources,
                 views: Vec::new(),
@@ -131,6 +148,12 @@ impl PartMd5Mode {
                 _permit: permit,
             };
         }
+        if part_length > MAX_STAGED_MD5_BYTES {
+            return Self::Eager;
+        }
+        let Some(permit) = budget.try_reserve(prefix_len) else {
+            return Self::Eager;
+        };
         let mut prefix = Vec::new();
         if prefix.try_reserve_exact(prefix_len).is_err() {
             return Self::Eager;
@@ -144,7 +167,7 @@ impl PartMd5Mode {
 
     #[cfg(test)]
     fn for_part(part_length: usize, block_size: usize, budget: &Arc<super::read_budget::InFlightReadBudget>) -> Self {
-        Self::for_readers(part_length, block_size, budget, &[])
+        Self::for_readers(part_length, block_size, budget, &[], false)
     }
 }
 
@@ -2942,12 +2965,17 @@ impl SetDisks {
                 }
                 outcome
             } else if let Some(expected_digest) = expected_part_md5 {
-                let mode = PartMd5Mode::for_readers(
-                    part_length,
-                    erasure.block_size,
-                    super::read_budget::global_in_flight_read_budget(),
-                    readers.get(..erasure.data_shards).unwrap_or_default(),
-                );
+                let mode = if total_readable_shards == erasure.data_shards {
+                    PartMd5Mode::Eager
+                } else {
+                    PartMd5Mode::for_readers(
+                        part_length,
+                        erasure.block_size,
+                        super::read_budget::global_in_flight_read_budget(),
+                        readers.get(..erasure.data_shards).unwrap_or_default(),
+                        reader_setup.data_shards_budgeted,
+                    )
+                };
                 let exact_quorum_signal = AtomicBool::new(false);
                 let mut hashing_writer = DegradedPartMd5Writer::new(&mut *writer, &exact_quorum_signal, mode);
                 let mut outcome = erasure
@@ -12686,6 +12714,115 @@ mod tests {
         assert_eq!(budget.in_flight_bytes(), 0);
     }
 
+    #[test]
+    fn degraded_part_md5_writer_does_not_charge_local_shard_payload_twice() {
+        use crate::io_support::bitrot::ShardReader;
+
+        const BLOCK: usize = 1024 * 1024;
+        const LEN: usize = 4 * BLOCK;
+        let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(LEN + 16 * 1024);
+        let data = budget.try_reserve(LEN).expect("batch read permit").wrap_vec(vec![0x5a; LEN]);
+        let readers = [Some(ObjectBitrotReader::new(
+            ShardReader::InMemory(std::io::Cursor::new(data)),
+            BLOCK,
+            rustfs_utils::HashAlgorithm::HighwayHash256S,
+            false,
+        ))];
+
+        assert!(matches!(
+            PartMd5Mode::for_readers(LEN, BLOCK, &budget, &readers, false),
+            PartMd5Mode::Eager
+        ));
+        assert!(matches!(PartMd5Mode::for_readers(LEN, BLOCK, &budget, &[], true), PartMd5Mode::Eager));
+        let mode = PartMd5Mode::for_readers(LEN, BLOCK, &budget, &readers, true);
+        assert!(
+            matches!(mode, PartMd5Mode::Shared { .. }),
+            "a budgeted local read should share its own frames"
+        );
+        drop(readers);
+        assert!((LEN + 1..=LEN + 16 * 1024).contains(&budget.in_flight_bytes()));
+        assert!(budget.try_reserve(LEN).is_none());
+        drop(mode);
+        assert_eq!(budget.in_flight_bytes(), 0);
+    }
+
+    #[test]
+    fn degraded_part_md5_writer_limits_prepaid_parts_by_frame_count() {
+        use crate::io_support::bitrot::ShardReader;
+
+        const BLOCK: usize = 1024 * 1024;
+        const LEN: usize = 24 * BLOCK;
+        let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(LEN + 16 * 1024);
+        let readers = [0x5a, 0xa5].map(|fill| {
+            let data = budget
+                .try_reserve(LEN / 2)
+                .expect("batch read permit")
+                .wrap_vec(vec![fill; LEN / 2]);
+            Some(ObjectBitrotReader::new(
+                ShardReader::InMemory(std::io::Cursor::new(data)),
+                BLOCK / 2,
+                rustfs_utils::HashAlgorithm::HighwayHash256S,
+                false,
+            ))
+        });
+        assert!(
+            matches!(PartMd5Mode::for_readers(LEN, BLOCK, &budget, &readers, true), PartMd5Mode::Shared { .. }),
+            "a paid prefix with 46 views should fit"
+        );
+        assert!(matches!(
+            PartMd5Mode::for_readers(LEN, BLOCK / 8, &budget, &readers, true),
+            PartMd5Mode::Eager
+        ));
+        assert!(matches!(
+            PartMd5Mode::for_readers(64 * BLOCK + 1, BLOCK, &budget, &readers, true),
+            PartMd5Mode::Eager
+        ));
+        assert_eq!(budget.in_flight_bytes(), LEN);
+        drop(readers);
+        assert_eq!(budget.in_flight_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn degraded_part_md5_writer_defers_large_parts_only_with_shared_frames() {
+        use crate::io_support::bitrot::ShardReader;
+        const BLOCK: usize = 1024 * 1024;
+        const LEN: usize = 16 * BLOCK;
+        let mut data = vec![0x5a; LEN];
+        data[LEN - 1] = 0xa5;
+        let src = Bytes::from(data);
+        let readers = [Some(ObjectBitrotReader::new(
+            ShardReader::InMemory(std::io::Cursor::new(src.clone())),
+            BLOCK,
+            rustfs_utils::HashAlgorithm::HighwayHash256S,
+            false,
+        ))];
+        let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(LEN);
+        assert!(matches!(PartMd5Mode::for_part(LEN, BLOCK, &budget), PartMd5Mode::Eager));
+        assert!(matches!(
+            PartMd5Mode::for_readers(LEN + 1, BLOCK, &budget, &readers, false),
+            PartMd5Mode::Eager
+        ));
+        let mode = PartMd5Mode::for_readers(LEN, BLOCK, &budget, &readers, false);
+        assert!(matches!(mode, PartMd5Mode::Shared { .. }), "large verified frames should be shared");
+        assert_eq!(budget.in_flight_bytes(), LEN - BLOCK);
+        assert!(matches!(
+            PartMd5Mode::for_readers(LEN, BLOCK, &budget, &readers, false),
+            PartMd5Mode::Eager
+        ));
+
+        let exact = AtomicBool::new(false);
+        let mut sink = tokio::io::sink();
+        let mut writer = DegradedPartMd5Writer::new(&mut sink, &exact, mode);
+        for stripe in src[..LEN - BLOCK].chunks(BLOCK) {
+            writer.write_all(stripe).await.expect("healthy stripe");
+        }
+        assert_eq!(writer.hasher.finalize_bytes(), rustfs_utils::hash::FastMd5::digest(&[]));
+        exact.store(true, Ordering::Relaxed);
+        writer.write_all(&src[LEN - BLOCK..]).await.expect("degraded stripe");
+        assert_eq!(budget.in_flight_bytes(), 0);
+        assert_eq!(writer.finish_digest(), Some(rustfs_utils::hash::FastMd5::digest(&src)));
+    }
+
     #[tokio::test]
     async fn degraded_part_md5_writer_keeps_accepted_frame_views_until_late_loss() {
         use crate::io_support::bitrot::ShardReader;
@@ -12697,7 +12834,7 @@ mod tests {
             false,
         );
         let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(8);
-        let mode = PartMd5Mode::for_readers(9, 4, &budget, &[Some(reader)]);
+        let mode = PartMd5Mode::for_readers(9, 4, &budget, &[Some(reader)], false);
         let exact = AtomicBool::new(false);
         let mut out = Vec::new();
         let mut writer = DegradedPartMd5Writer::new(&mut out, &exact, mode);
@@ -12747,7 +12884,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(128);
-        let mode = PartMd5Mode::for_readers(input.len(), erasure.block_size, &budget, &readers[..2]);
+        let mode = PartMd5Mode::for_readers(input.len(), erasure.block_size, &budget, &readers[..2], false);
         assert!(matches!(mode, PartMd5Mode::Shared { .. }));
         let exact = AtomicBool::new(false);
         let mut output = Vec::new();
@@ -12785,7 +12922,7 @@ mod tests {
                 HashAlgorithm::HighwayHash256S,
                 false,
             );
-            let mode = PartMd5Mode::for_readers(block + 1, block, &budget, &[Some(reader)]);
+            let mode = PartMd5Mode::for_readers(block + 1, block, &budget, &[Some(reader)], false);
             let exact = AtomicBool::new(false);
             let mut out = Vec::new();
             let mut writer = DegradedPartMd5Writer::new(&mut out, &exact, mode);
