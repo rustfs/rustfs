@@ -16,6 +16,7 @@
 
 use super::*;
 use crate::app::RequestEnvelope;
+use crate::app::object_traffic_health::ObjectTrafficProgressGuard;
 use crate::app::storage_api::object_usecase::access::authorize_missing_object_disclosure;
 use crate::app::storage_api::object_usecase::bucket::replication::{ProxyTargetClient, get_read_proxy_targets};
 use crate::on_demand_migration::{OdmStateError, PolicyConfig, SourceErrorPolicy, SourceHead};
@@ -1169,12 +1170,41 @@ pub(super) async fn resolve_put_object_expiration(bucket: &str, obj_info: &Objec
 
 pub(super) static IO_QUEUE_CONGESTION_WARN_THROTTLE: rustfs_utils::LogThrottle = rustfs_utils::LogThrottle::new(5_000);
 
-pub(super) async fn track_object_read_setup<F>(health: Option<&ObjectTrafficHealth>, future: F) -> F::Output
-where
-    F: std::future::Future,
-{
-    let _progress = health.and_then(ObjectTrafficHealth::track_read_storage);
-    future.await
+pin_project! {
+    // An async wrapper reserves space for both the incoming reader and the
+    // copy suspended at await. Poll the reader in place and keep its guard
+    // alive until it completes or is dropped on cancellation.
+    struct TrackedReadSetup<'a, F> {
+        #[pin]
+        read: futures::future::Fuse<F>,
+        health: Option<&'a ObjectTrafficHealth>,
+        progress: Option<ObjectTrafficProgressGuard<'a>>,
+    }
+}
+
+impl<F: std::future::Future> std::future::Future for TrackedReadSetup<'_, F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        if let Some(health) = this.health.take() {
+            *this.progress = health.track_read_storage();
+        }
+        let output = std::task::ready!(this.read.poll(cx));
+        *this.progress = None;
+        Poll::Ready(output)
+    }
+}
+
+pub(super) fn track_object_read_setup<F: std::future::Future>(
+    health: Option<&ObjectTrafficHealth>,
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    TrackedReadSetup {
+        read: future.fuse(),
+        health,
+        progress: None,
+    }
 }
 
 impl DefaultObjectUsecase {
@@ -1375,6 +1405,43 @@ mod tests {
     };
     use rustfs_utils::http::headers::AMZ_ENCRYPTION_AES;
     use std::sync::Arc;
+
+    #[test]
+    fn read_setup_keeps_one_copy_of_the_reader_future() {
+        let frame = [7u8; 8192];
+        let read = async move {
+            std::future::pending::<()>().await;
+            std::hint::black_box(frame);
+        };
+        let inner = size_of_val(&read);
+        let tracked = track_object_read_setup(None, read);
+        let outer = size_of_val(&tracked);
+        assert!(inner >= 8192);
+        assert!(outer <= inner + 128, "tracking grew a {inner} byte read to {outer} bytes");
+    }
+
+    #[test]
+    fn read_setup_tracks_from_first_poll_until_completion_or_cancellation() {
+        let health = ObjectTrafficHealth::enabled_for_test(Duration::ZERO);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut waiting = Box::pin(track_object_read_setup(Some(&health), std::future::pending::<()>()));
+        assert!(!health.read_storage_stalled_for_test());
+        for _ in 0..2 {
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            assert!(health.read_storage_stalled_for_test());
+        }
+        drop(waiting);
+        assert!(!health.read_storage_stalled_for_test());
+
+        for result in [Ok(42), Err("read failed")] {
+            let mut read = std::pin::pin!(track_object_read_setup(Some(&health), async {
+                assert!(health.read_storage_stalled_for_test());
+                result
+            }));
+            assert_eq!(read.as_mut().poll(&mut cx), Poll::Ready(result));
+            assert!(!health.read_storage_stalled_for_test());
+        }
+    }
 
     #[test]
     fn decoded_content_length_has_the_original_error_message() {
