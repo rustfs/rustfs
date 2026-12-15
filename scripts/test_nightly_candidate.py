@@ -436,7 +436,7 @@ class ValidationPackageTests(unittest.TestCase):
         build = "\n".join(yaml_block(lines, "build", 2))
         publish = "\n".join(yaml_block(lines, "publish", 2))
         self.assertIn("uses: ./.github/actions/setup", build)
-        self.assertIn("cargo build", build)
+        self.assertIn("cargo zigbuild", build)
         self.assertNotIn("secrets.", build)
         self.assertNotIn("id-token: write", build)
         self.assertIn("needs: [resolve-source, build]", publish)
@@ -451,6 +451,13 @@ class ValidationPackageTests(unittest.TestCase):
         prepare = publish.split("      - name: Upload validation package to immutable R2 path")[0]
         self.assertNotIn("secrets.", prepare)
         self.assertIn("secrets.R2_SECRET_ACCESS_KEY", publish)
+
+    def test_validation_package_checks_the_nightly_glibc_baseline_before_packaging(self):
+        build = "\n".join(yaml_block(self.workflow.read_text().splitlines(), "build", 2))
+        self.assertIn("--target x86_64-unknown-linux-gnu.2.31", build)
+        verification = "scripts/release/check_glibc.py 2.31 target/x86_64-unknown-linux-gnu/release/rustfs"
+        self.assertIn(verification, build)
+        self.assertLess(build.index(verification), build.index("name: Build validation DEB"))
 
     def test_staging_rejects_nonregular_empty_or_extra_artifact_entries(self):
         incoming = self.fixture.root / "validation-package-input"
