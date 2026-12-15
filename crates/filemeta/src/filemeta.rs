@@ -375,8 +375,11 @@ impl From<&FileMetaVersionHeader> for FileInfoSelectionHeader {
     }
 }
 
-struct FileInfoDecodeOptions {
+const MAX_RETAINED_INLINE_METADATA: usize = 1024;
+
+struct FileInfoDecodeOptions<'a> {
     read_data: bool,
+    inline_owner: Option<&'a Bytes>,
     include_free_versions: bool,
     all_parts: bool,
     include_part_checksums: bool,
@@ -429,10 +432,6 @@ impl FileMeta {
             data_key_for_version(version_id, &mut buf),
             legacy_data_key_for_version(version_id),
         )
-    }
-
-    fn find_inline_data_in_slice(inline_data: &[u8], version_id: Option<Uuid>) -> Result<Option<Vec<u8>>> {
-        Ok(Self::find_inline_data_slice(inline_data, version_id)?.map(<[u8]>::to_vec))
     }
 
     // Find version
@@ -1254,6 +1253,7 @@ impl FileMeta {
             version_id,
             FileInfoDecodeOptions {
                 read_data,
+                inline_owner: None,
                 include_free_versions,
                 all_parts,
                 include_part_checksums: true,
@@ -1275,6 +1275,7 @@ impl FileMeta {
             version_id,
             FileInfoDecodeOptions {
                 read_data,
+                inline_owner: None,
                 include_free_versions,
                 all_parts: true,
                 include_part_checksums: false,
@@ -1287,7 +1288,7 @@ impl FileMeta {
         volume: &str,
         path: &str,
         version_id: &str,
-        opts: FileInfoDecodeOptions,
+        opts: FileInfoDecodeOptions<'_>,
     ) -> Result<FileInfo> {
         Self::select_and_decode_fileinfo(
             self.versions.len(),
@@ -1315,7 +1316,7 @@ impl FileMeta {
         volume: &str,
         path: &str,
         version_id: &str,
-        opts: FileInfoDecodeOptions,
+        opts: FileInfoDecodeOptions<'_>,
     ) -> Result<FileInfo> {
         let vid = Self::parse_version_selector(version_id)?;
 
@@ -1372,7 +1373,7 @@ impl FileMeta {
         volume: &str,
         path: &str,
         requested_version: Option<Uuid>,
-        opts: FileInfoDecodeOptions,
+        opts: FileInfoDecodeOptions<'_>,
     ) -> Result<FileInfo>
     where
         I: IntoIterator<Item = Result<(FileInfoSelectionHeader, &'a [u8])>>,
@@ -1459,7 +1460,13 @@ impl FileMeta {
                         }
 
                         if opts.read_data && fi.inline_data() {
-                            fi.data = Self::find_inline_data_in_slice(inline_data, fi.version_id)?.map(bytes::Bytes::from);
+                            fi.data =
+                                Self::find_inline_data_slice(inline_data, fi.version_id)?.map(|shard| match opts.inline_owner {
+                                    Some(file) if file.len() - shard.len() <= MAX_RETAINED_INLINE_METADATA => {
+                                        file.slice_ref(shard)
+                                    }
+                                    _ => Bytes::copy_from_slice(shard),
+                                });
                         }
 
                         Ok(fi)
@@ -3391,6 +3398,74 @@ mod test {
         // Test version merge functionality
         let merged = merge_file_meta_versions(1, false, 0, std::slice::from_ref(&fm.versions));
         assert!(!merged.is_empty(), "Merged output should contain versions");
+    }
+
+    #[test]
+    fn owned_read_reuses_only_a_dominant_inline_shard() -> Result<()> {
+        let options = |data| FileInfoOpts {
+            data,
+            include_free_versions: false,
+            include_part_checksums: false,
+        };
+        for (size, spare, shared) in [(65536, 0, true), (65536, 1, true), (65536, 2, false), (2048, 0, false)] {
+            let mut meta = FileMeta::new();
+            let mut fi = FileInfo::new("key", 2, 1);
+            fi.mod_time = Some(OffsetDateTime::from_unix_timestamp(1_700_000_000)?);
+            fi.set_inline_data();
+            fi.data = Some(Bytes::from(vec![0x52; size]));
+            meta.add_version(fi)?;
+            let mut raw = meta.marshal_msg()?;
+            let expected = get_file_info(&raw, "bucket", "key", "", options(true))?;
+            let mut file = Vec::with_capacity(raw.len() + spare);
+            file.extend_from_slice(&raw);
+            let address = file.as_ptr_range();
+            let actual = get_file_info_from_vec(file, "bucket", "key", "", options(true))?;
+            assert_eq!(actual.data, expected.data);
+            assert_eq!(actual.num_versions, expected.num_versions);
+            let shard = actual.data.expect("inline shard");
+            assert_eq!(address.contains(&shard.as_ptr()), shared, "size {size}, spare {spare}");
+            let header = get_file_info_from_vec(raw.clone(), "bucket", "key", "", options(false))?;
+            assert!(header.data.is_none());
+            raw.pop();
+            assert!(matches!(
+                get_file_info_from_vec(raw, "bucket", "key", "", options(true)),
+                Err(Error::FileCorrupt)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn owned_read_does_not_hold_the_other_inline_versions() -> Result<()> {
+        let mut meta = FileMeta::new();
+        for ordinal in 1..=2 {
+            let mut fi = FileInfo::new("key", 2, 1);
+            fi.mod_time = Some(OffsetDateTime::from_unix_timestamp(ordinal)?);
+            fi.version_id = Some(Uuid::from_u128(ordinal as u128));
+            fi.set_inline_data();
+            fi.data = Some(Bytes::from(vec![ordinal as u8; 32 * 1024]));
+            meta.add_version(fi)?;
+        }
+        for (selector, value) in [(Uuid::from_u128(1).to_string(), 1), (String::new(), 2)] {
+            let raw = meta.marshal_msg()?.into_boxed_slice().into_vec();
+            let address = raw.as_ptr_range();
+            let info = get_file_info_from_vec(
+                raw,
+                "bucket",
+                "key",
+                &selector,
+                FileInfoOpts {
+                    data: true,
+                    include_free_versions: false,
+                    include_part_checksums: true,
+                },
+            )?;
+            let shard = info.data.expect("selected shard");
+            assert_eq!(shard.as_ref(), vec![value; 32 * 1024]);
+            assert!(!address.contains(&shard.as_ptr()));
+            assert_eq!(info.num_versions, 2);
+        }
+        Ok(())
     }
 
     #[test]

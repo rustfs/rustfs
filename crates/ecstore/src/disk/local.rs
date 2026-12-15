@@ -20011,8 +20011,8 @@ impl DiskAPI for LocalDisk {
 
         let decode_start = get_stage_timer_if_enabled(stage_metrics_enabled);
         let file_info_result: Result<FileInfo> = (|| {
-            let fi = get_file_info(
-                &data,
+            let fi = rustfs_filemeta::get_file_info_from_vec(
+                data,
                 volume,
                 path,
                 version_id,

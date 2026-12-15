@@ -4387,19 +4387,32 @@ pub struct FileInfoOpts {
     pub include_part_checksums: bool,
 }
 
+/// Decode a local file and reuse its buffer for a large inline shard. Limit the
+/// retained metadata to 1 KiB and avoid pinning spare capacity on oversized reads.
+pub fn get_file_info_from_vec(buf: Vec<u8>, volume: &str, path: &str, version_id: &str, opts: FileInfoOpts) -> Result<FileInfo> {
+    // A local read reserves one extra byte for EOF. Keep at most one eighth
+    // of the file as metadata, even when the inline shard itself is tiny.
+    if !opts.data || buf.len() < 8 * MAX_RETAINED_INLINE_METADATA || buf.capacity() - buf.len() > 1 {
+        return get_file_info(&buf, volume, path, version_id, opts);
+    }
+    let file = Bytes::from(buf);
+    FileMeta::decode_fileinfo_from_buf(&file, volume, path, version_id, opts.decode_options(Some(&file)))
+}
+
 pub fn get_file_info(buf: &[u8], volume: &str, path: &str, version_id: &str, opts: FileInfoOpts) -> Result<FileInfo> {
-    FileMeta::decode_fileinfo_from_buf(
-        buf,
-        volume,
-        path,
-        version_id,
+    FileMeta::decode_fileinfo_from_buf(buf, volume, path, version_id, opts.decode_options(None))
+}
+
+impl FileInfoOpts {
+    fn decode_options(self, inline_owner: Option<&Bytes>) -> FileInfoDecodeOptions<'_> {
         FileInfoDecodeOptions {
-            read_data: opts.data,
-            include_free_versions: opts.include_free_versions,
+            read_data: self.data,
+            inline_owner,
+            include_free_versions: self.include_free_versions,
             all_parts: true,
-            include_part_checksums: opts.include_part_checksums,
-        },
-    )
+            include_part_checksums: self.include_part_checksums,
+        }
+    }
 }
 
 async fn read_more<R: AsyncRead + Unpin>(
