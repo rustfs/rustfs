@@ -1815,6 +1815,31 @@ impl FileMetaVersionHeader {
         Ok(wr)
     }
 
+    pub(super) fn append_bin_to(&self, wr: &mut Vec<u8>) -> Result<()> {
+        let ty = self.version_type.to_u8();
+        if (ty | self.flags | self.ec_n | self.ec_m) < 0x80 {
+            // Bin8 containing the exact 38-byte layout read by parse_canonical_v3_header_fields.
+            let mut bin = [0; 40];
+            bin[..5].copy_from_slice(&[0xc4, 38, 0x97, 0xc4, 16]);
+            bin[5..21].copy_from_slice(self.version_id.unwrap_or_default().as_bytes());
+            bin[21] = 0xd3;
+            let nanos = self.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH).unix_timestamp_nanos() as i64;
+            bin[22..30].copy_from_slice(&nanos.to_be_bytes());
+            bin[30..32].copy_from_slice(&[0xc4, 4]);
+            bin[32..36].copy_from_slice(&self.signature);
+            bin[36..].copy_from_slice(&[ty, self.flags, self.ec_n, self.ec_m]);
+            wr.extend_from_slice(&bin);
+            return Ok(());
+        }
+
+        // Larger values need a uint8 marker, so backfill the variable length.
+        rmp::encode::write_bin_len(wr, 0)?;
+        let start = wr.len();
+        self.encode_to(wr)?;
+        wr[start - 1] = u8::try_from(wr.len() - start).map_err(Error::other)?;
+        Ok(())
+    }
+
     pub fn encode_to<W: std::io::Write>(&self, wr: &mut W) -> Result<()> {
         // array len 7
         rmp::encode::write_array_len(wr, 7)?;
@@ -5186,6 +5211,33 @@ mod tests {
         assert_eq!(decoded.flags, expected.flags);
         assert_eq!(decoded.ec_n, 0);
         assert_eq!(decoded.ec_m, 0);
+    }
+
+    #[test]
+    fn shallow_header_bin_matches_the_messagepack_encoder() -> Result<()> {
+        let check = |header: FileMetaVersionHeader| -> Result<()> {
+            let mut expected = vec![0xaa];
+            rmp::encode::write_bin(&mut expected, &header.marshal_msg()?)?;
+            let mut actual = vec![0xaa];
+            header.append_bin_to(&mut actual)?;
+            assert_eq!(actual, expected, "{header:?}");
+            Ok(())
+        };
+
+        check(FileMetaVersionHeader::default())?;
+        check(sample_header())?;
+        for (flags, ec_n, ec_m) in [(127, 127, 127), (128, 1, 2), (3, 128, 4), (5, 6, 128), (255, 255, 255)] {
+            check(FileMetaVersionHeader {
+                version_id: Some(Uuid::nil()),
+                mod_time: Some(OffsetDateTime::from_unix_timestamp_nanos(-1)?),
+                version_type: VersionType::Delete,
+                flags,
+                ec_n,
+                ec_m,
+                ..sample_header()
+            })?;
+        }
+        Ok(())
     }
 
     #[test]
