@@ -70,26 +70,82 @@ fn parse_plain_md5_hex(etag: &str) -> Option<[u8; 16]> {
     decoded.try_into().ok()
 }
 
+// Keep the same per-part ceiling as the exact-quorum staging path.
+const MAX_STAGED_MD5_BYTES: usize = 8 * 1024 * 1024;
+
+enum PartMd5Mode {
+    Eager,
+    SingleStripe,
+    Deferred {
+        prefix: Vec<u8>,
+        prefix_len: usize,
+        _permit: super::read_budget::ReadMemoryPermit,
+    },
+}
+
+impl PartMd5Mode {
+    fn for_part(part_length: usize, block_size: usize, budget: &Arc<super::read_budget::InFlightReadBudget>) -> Self {
+        if block_size == 0 {
+            return Self::Eager;
+        }
+        if part_length <= block_size {
+            return Self::SingleStripe;
+        }
+        if part_length > MAX_STAGED_MD5_BYTES {
+            return Self::Eager;
+        }
+        // The decoder sets a sticky exact-quorum signal before emitting a stripe. Only
+        // bytes preceding the final stripe can be needed retroactively. Never wait for
+        // memory or displace the streaming fallback to avoid speculative hashing.
+        let prefix_len = (part_length - 1) / block_size * block_size;
+        let Some(permit) = budget.try_reserve(prefix_len) else {
+            return Self::Eager;
+        };
+        let mut prefix = Vec::new();
+        if prefix.try_reserve_exact(prefix_len).is_err() {
+            return Self::Eager;
+        }
+        Self::Deferred {
+            prefix,
+            prefix_len,
+            _permit: permit,
+        }
+    }
+}
+
 struct DegradedPartMd5Writer<'a, W> {
     inner: &'a mut W,
     exact_quorum: &'a AtomicBool,
-    single_stripe: bool,
+    mode: PartMd5Mode,
     hasher: rustfs_utils::hash::FastMd5,
 }
 
 impl<'a, W> DegradedPartMd5Writer<'a, W> {
-    fn new(inner: &'a mut W, exact_quorum: &'a AtomicBool, single_stripe: bool) -> Self {
+    fn new(inner: &'a mut W, exact_quorum: &'a AtomicBool, mode: PartMd5Mode) -> Self {
         Self {
             inner,
             exact_quorum,
-            single_stripe,
+            mode,
             hasher: rustfs_utils::hash::FastMd5::new(),
         }
     }
 
     #[inline]
-    fn should_hash(&self) -> bool {
-        !self.single_stripe || self.exact_quorum.load(Ordering::Relaxed)
+    fn accepted(&mut self, bytes: &[u8]) {
+        if !matches!(self.mode, PartMd5Mode::Eager) {
+            if !self.exact_quorum.load(Ordering::Relaxed) {
+                if let PartMd5Mode::Deferred { prefix, prefix_len, .. } = &mut self.mode {
+                    let keep = bytes.len().min(*prefix_len - prefix.len());
+                    prefix.extend_from_slice(&bytes[..keep]);
+                }
+                return;
+            }
+            if let PartMd5Mode::Deferred { prefix, .. } = &self.mode {
+                self.hasher.update(prefix);
+            }
+            self.mode = PartMd5Mode::Eager;
+        }
+        self.hasher.update(bytes);
     }
 
     fn finish_digest(self) -> Option<[u8; 16]> {
@@ -105,9 +161,8 @@ where
         let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &poll
             && *n > 0
-            && self.should_hash()
         {
-            self.hasher.update(&buf[..*n]);
+            self.accepted(&buf[..*n]);
         }
         poll
     }
@@ -124,7 +179,6 @@ where
         let poll = Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs);
         if let Poll::Ready(Ok(n)) = &poll
             && *n > 0
-            && self.should_hash()
         {
             let mut left = *n;
             for slice in bufs {
@@ -132,7 +186,7 @@ where
                     break;
                 }
                 let take = slice.len().min(left);
-                self.hasher.update(&slice[..take]);
+                self.accepted(&slice[..take]);
                 left -= take;
             }
         }
@@ -2789,7 +2843,7 @@ impl SetDisks {
                 ..
             } = if let Some(expected_digest) = expected_part_md5
                 && total_readable_shards == erasure.data_shards
-                && part_length <= 8 * 1024 * 1024
+                && part_length <= MAX_STAGED_MD5_BYTES
             {
                 use tokio::io::AsyncWriteExt as _;
 
@@ -2819,11 +2873,10 @@ impl SetDisks {
                 }
                 outcome
             } else if let Some(expected_digest) = expected_part_md5 {
-                let single_stripe = erasure.block_size > 0
-                    && part_offset / erasure.block_size
-                        == part_offset.saturating_add(part_length.saturating_sub(1)) / erasure.block_size;
+                let mode =
+                    PartMd5Mode::for_part(part_length, erasure.block_size, super::read_budget::global_in_flight_read_budget());
                 let exact_quorum_signal = AtomicBool::new(false);
-                let mut hashing_writer = DegradedPartMd5Writer::new(&mut *writer, &exact_quorum_signal, single_stripe);
+                let mut hashing_writer = DegradedPartMd5Writer::new(&mut *writer, &exact_quorum_signal, mode);
                 let mut outcome = erasure
                     .clone()
                     .decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal(
@@ -12542,6 +12595,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn degraded_part_md5_writer_avoids_hashing_a_healthy_multi_stripe_part() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let exact_quorum = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(8);
+        let mode = PartMd5Mode::for_part(9, 4, &budget);
+        assert_eq!(budget.in_flight_bytes(), 8);
+        let mut writer = DegradedPartMd5Writer::new(&mut out, &exact_quorum, mode);
+        writer.write_all(b"abcd").await.expect("first stripe");
+        writer.write_all(b"efgh").await.expect("second stripe");
+        writer.write_all(b"i").await.expect("last stripe");
+        assert_eq!(writer.hasher.finalize_bytes(), rustfs_utils::hash::FastMd5::digest(&[]));
+        assert_eq!(writer.finish_digest(), None);
+        assert_eq!(out, b"abcdefghi");
+        assert_eq!(budget.in_flight_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn degraded_part_md5_writer_charges_only_accepted_bytes_before_late_degradation() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(8);
+        let exact_quorum = AtomicBool::new(false);
+        let mut output = [0; 9];
+        let mut sink = std::io::Cursor::new(&mut output[..]);
+        let mode = PartMd5Mode::for_part(9, 4, &budget);
+        let mut writer = DegradedPartMd5Writer::new(&mut sink, &exact_quorum, mode);
+        writer.write_all(b"abcd").await.expect("first stripe");
+        let bufs = [IoSlice::new(b"e"), IoSlice::new(b"fgh")];
+        assert_eq!(writer.write_vectored(&bufs).await.expect("second stripe"), 4);
+        assert_eq!(budget.in_flight_bytes(), 8);
+        exact_quorum.store(true, Ordering::Relaxed);
+        let last = [IoSlice::new(b"i"), IoSlice::new(b"unwritten")];
+        assert_eq!(writer.write_vectored(&last).await.expect("short write"), 1);
+        assert_eq!(budget.in_flight_bytes(), 0);
+        assert_eq!(writer.finish_digest(), Some(rustfs_utils::hash::FastMd5::digest(b"abcdefghi")));
+        assert_eq!(&output, b"abcdefghi");
+    }
+
+    #[tokio::test]
+    async fn degraded_part_md5_writer_falls_back_without_read_budget_and_releases_on_drop() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(4);
+        let exact_quorum = AtomicBool::new(false);
+        let mut first = tokio::io::sink();
+        let held = DegradedPartMd5Writer::new(&mut first, &exact_quorum, PartMd5Mode::for_part(8, 4, &budget));
+        assert_eq!(budget.in_flight_bytes(), 4);
+        assert!(matches!(PartMd5Mode::for_part(4, 4, &budget), PartMd5Mode::SingleStripe));
+        let mode = PartMd5Mode::for_part(8, 4, &budget);
+        assert!(matches!(mode, PartMd5Mode::Eager));
+        drop(held);
+        assert_eq!(budget.in_flight_bytes(), 0);
+        assert!(matches!(PartMd5Mode::for_part(8, 0, &budget), PartMd5Mode::Eager));
+        assert!(matches!(PartMd5Mode::for_part(usize::MAX, 1, &budget), PartMd5Mode::Eager));
+        let mut out = Vec::new();
+        let mut writer = DegradedPartMd5Writer::new(&mut out, &exact_quorum, mode);
+        writer.write_all(b"abcd").await.expect("healthy stripe");
+        exact_quorum.store(true, Ordering::Relaxed);
+        writer.write_all(b"efgh").await.expect("degraded stripe");
+        assert_eq!(writer.finish_digest(), Some(rustfs_utils::hash::FastMd5::digest(b"abcdefgh")));
+    }
+
+    #[tokio::test]
     async fn degraded_part_md5_writer_skips_single_stripe_surplus_and_preserves_multi_stripe_midstream_degradation() {
         let erasure = coding::Erasure::new(2, 2, 64);
         let shard_size = erasure.shard_size();
@@ -12572,7 +12690,7 @@ mod tests {
         // 1. Real single-stripe decode with surplus shards (4 > 2): skips MD5 (`finish_digest() == None`).
         let exact_quorum = AtomicBool::new(false);
         let mut out = Vec::new();
-        let mut writer = DegradedPartMd5Writer::new(&mut out, &exact_quorum, true);
+        let mut writer = DegradedPartMd5Writer::new(&mut out, &exact_quorum, PartMd5Mode::SingleStripe);
         let outcome = erasure
             .decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal(
                 &mut writer,
@@ -12594,7 +12712,7 @@ mod tests {
         // 2. Real single-stripe decode at exact quorum (2 == 2): signal fires before emit so full MD5 is computed.
         let exact_quorum = AtomicBool::new(false);
         let mut out = Vec::new();
-        let mut writer = DegradedPartMd5Writer::new(&mut out, &exact_quorum, true);
+        let mut writer = DegradedPartMd5Writer::new(&mut out, &exact_quorum, PartMd5Mode::SingleStripe);
         let outcome = erasure
             .decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal(
                 &mut writer,
@@ -12619,7 +12737,9 @@ mod tests {
         let expected_two_stripe = rustfs_utils::hash::FastMd5::digest(&two_stripe_payload);
         let exact_quorum = AtomicBool::new(false);
         let mut out = Vec::new();
-        let mut writer = DegradedPartMd5Writer::new(&mut out, &exact_quorum, false);
+        let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(64);
+        let mode = PartMd5Mode::for_part(two_stripe_payload.len(), erasure.block_size, &budget);
+        let mut writer = DegradedPartMd5Writer::new(&mut out, &exact_quorum, mode);
         let outcome = erasure
             .decode_with_stripe_handles_and_reopeners_and_exact_quorum_signal(
                 &mut writer,
