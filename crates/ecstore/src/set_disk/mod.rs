@@ -1012,6 +1012,30 @@ fn adaptive_duplex_buffer_size(object_size: i64) -> usize {
     target.min(object_cap.max(64 * KB)).min(configured)
 }
 
+fn adaptive_get_duplex_capacity(
+    object_size: i64,
+    class: GetCodecStreamingObjectClass,
+    opts: &ObjectOptions,
+    disks: &[Option<DiskStore>],
+    budget: &read_budget::InFlightReadBudget,
+) -> usize {
+    let capacity = adaptive_duplex_buffer_size(object_size);
+    // The producer has not started yet. Reservations here belong to other
+    // reads. Keep the larger read-ahead window for an isolated request.
+    if (2_097_153..=8_388_608).contains(&object_size)
+        && class == GetCodecStreamingObjectClass::PlainSinglePart
+        && opts.part_number.is_none()
+        && opts.get_object_sink.is_none()
+        && disks.len() >= 4
+        && budget.in_flight_bytes() >= 2 * 1024 * 1024
+        && disks.iter().all(|disk| disk.as_ref().is_some_and(|disk| disk.is_local()))
+    {
+        capacity.min(256 * 1024)
+    } else {
+        capacity
+    }
+}
+
 // ============================================================================
 // GET Optimization Configuration
 //
