@@ -1360,6 +1360,75 @@ fn test_build_join_peers_does_not_downgrade_local_https_tls_modes() {
     }
 }
 
+fn ilm_expiry_group_state(enabled: bool) -> (PeerInfo, SiteReplicationState) {
+    let local = PeerInfo {
+        deployment_id: "local-deployment".to_string(),
+        replicate_ilm_expiry: enabled,
+        ..peer("local", "https://local.example.com")
+    };
+    let member = PeerInfo {
+        deployment_id: "member-deployment".to_string(),
+        replicate_ilm_expiry: enabled,
+        ..peer("member", "https://member.example.com")
+    };
+    let state = SiteReplicationState {
+        peers: BTreeMap::from([
+            ("local-deployment".to_string(), local.clone()),
+            ("member-deployment".to_string(), member),
+        ]),
+        ..SiteReplicationState::default()
+    };
+    (local, state)
+}
+
+fn grow_sites() -> Vec<PeerSite> {
+    ["local", "member", "new"]
+        .into_iter()
+        .map(|name| PeerSite {
+            name: name.to_string(),
+            endpoint: format!("https://{name}.example.com"),
+            ..PeerSite::default()
+        })
+        .collect()
+}
+
+fn ilm_expiry_by_name(peers: &BTreeMap<String, PeerInfo>) -> BTreeMap<String, bool> {
+    peers
+        .values()
+        .map(|peer| (peer.name.clone(), peer.replicate_ilm_expiry))
+        .collect()
+}
+
+// Growing a group that replicates ILM expiry without repeating `replicateILMExpiry` keeps the
+// setting on every current member, the local one included, and the new site takes it too.
+#[test]
+fn test_build_join_peers_grow_keeps_group_ilm_expiry_replication() {
+    let (local, state) = ilm_expiry_group_state(true);
+
+    let peers = build_join_peers(&state, &local, grow_sites(), false);
+
+    assert_eq!(
+        ilm_expiry_by_name(&peers),
+        BTreeMap::from([
+            ("local".to_string(), true),
+            ("member".to_string(), true),
+            ("new".to_string(), true)
+        ])
+    );
+}
+
+// Add can turn the setting on for the whole group but never off; a group without it stays without.
+#[test]
+fn test_build_join_peers_grow_applies_requested_ilm_expiry_replication() {
+    let (local, state) = ilm_expiry_group_state(false);
+
+    let unchanged = build_join_peers(&state, &local, grow_sites(), false);
+    let enabled = build_join_peers(&state, &local, grow_sites(), true);
+
+    assert!(unchanged.values().all(|peer| !peer.replicate_ilm_expiry));
+    assert!(enabled.values().all(|peer| peer.replicate_ilm_expiry));
+}
+
 #[test]
 fn test_build_join_peers_explicitly_disables_existing_remote_tls_settings() {
     let local_peer = PeerInfo {
@@ -4377,6 +4446,109 @@ fn test_validate_add_preflight_topology_rejects_grow_when_member_disagrees_on_gr
         .expect_err("a member holding another view of the group should fail");
 
     assert!(err.to_string().contains("site `https://member.example.com` is already"));
+}
+
+// A grow of {local, member} to {local, member, new} sent to `member` updated `local` (which now holds
+// the grown group) and then failed, on `new` or on its own commit. Retrying at `local`, a member of the
+// group being grown, must be admitted whether `new` already joined or not.
+#[test]
+fn test_validate_add_preflight_topology_admits_retrying_a_partial_grow_from_an_updated_member() {
+    let grown = ["local-dep", "member-dep", "new-dep"];
+    for new_site in [
+        preflight_site("new", "https://new.example.com", "new-dep", 0),
+        grouped_preflight_site("new", &grown),
+    ] {
+        let infos = vec![
+            grouped_preflight_site("local", &grown),
+            grouped_preflight_site("member", &["local-dep", "member-dep"]),
+            new_site,
+        ];
+
+        validate_add_preflight_topology(&infos, &local_group_member())
+            .expect("a retry at a member that already holds the grown group should be admitted");
+    }
+}
+
+// A site new to the group that already took the grown group from the coordinator is not a member of
+// the group being grown, so it cannot finish the grow; a current member can.
+#[test]
+fn test_validate_add_preflight_topology_rejects_retrying_a_partial_grow_from_a_new_site() {
+    let grown = ["local-dep", "member-dep", "other-dep"];
+    let infos = vec![
+        grouped_preflight_site("local", &grown),
+        grouped_preflight_site("member", &["member-dep", "other-dep"]),
+        grouped_preflight_site("other", &grown),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_group_member())
+        .expect_err("a site that is not a member of the group being grown should not grow it");
+
+    assert!(err.to_string().contains("site `https://member.example.com` is already"));
+    assert!(err.to_string().contains("only a site currently in that group can grow it"));
+}
+
+// Two groups that are each contained in the request are still two groups: merging them is refused.
+#[test]
+fn test_validate_add_preflight_topology_rejects_merging_two_groups() {
+    let infos = vec![
+        grouped_preflight_site("local", &["local-dep", "member-dep"]),
+        grouped_preflight_site("member", &["local-dep", "member-dep"]),
+        grouped_preflight_site("new", &["new-dep", "other-dep"]),
+        grouped_preflight_site("other", &["new-dep", "other-dep"]),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_group_member()).expect_err("merging two groups should fail");
+
+    assert!(err.to_string().contains("site `https://new.example.com` is already"));
+}
+
+// The same holds when the local site already took the grown group: an earlier group of other sites
+// next to the one being grown is refused.
+#[test]
+fn test_validate_add_preflight_topology_rejects_partial_grow_next_to_another_group() {
+    let grown = ["local-dep", "member-dep", "new-dep", "other-dep"];
+    let infos = vec![
+        grouped_preflight_site("local", &grown),
+        grouped_preflight_site("member", &["local-dep", "member-dep"]),
+        grouped_preflight_site("new", &["new-dep", "other-dep"]),
+        grouped_preflight_site("other", &["new-dep", "other-dep"]),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_group_member()).expect_err("a second earlier group should fail");
+
+    assert!(err.to_string().contains("site `https://new.example.com` is already"));
+}
+
+// A site whose reported group leaves itself out is not a member of anything it could grow into.
+#[test]
+fn test_validate_add_preflight_topology_rejects_site_missing_from_its_own_group() {
+    let group = ["local-dep", "member-dep"];
+    let infos = vec![
+        grouped_preflight_site("local", &group),
+        grouped_preflight_site("member", &group),
+        grouped_preflight_site("new", &group),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_group_member())
+        .expect_err("a site reporting a group without itself should fail");
+
+    assert!(err.to_string().contains("site `https://new.example.com` is already"));
+}
+
+// A member that left on its own reports no group; the others still list it. The request is not sent
+// to a site of the group, so it is refused there.
+#[test]
+fn test_validate_add_preflight_topology_rejects_grow_from_member_without_group() {
+    let infos = vec![
+        preflight_site("local", "https://local.example.com", "local-dep", 0),
+        grouped_preflight_site("member", &["local-dep", "member-dep"]),
+        preflight_site("new", "https://new.example.com", "new-dep", 0),
+    ];
+
+    let err =
+        validate_add_preflight_topology(&infos, &local_group_member()).expect_err("a site holding no group should not grow one");
+
+    assert!(err.to_string().contains("only a site currently in that group can grow it"));
 }
 
 // Only the group this site belongs to can be grown from here: a group the local site is not part

@@ -1447,24 +1447,52 @@ fn validate_add_preflight_topology(infos: &[SiteReplicationAddPreflightInfo], lo
     }
 
     let requested: BTreeSet<String> = infos.iter().map(|info| info.deployment_id.clone()).collect();
-    // A request listing every member of the group this site replicates with, plus new sites, grows
-    // that group. Its members are not being admitted, so they may still report the group as it is
-    // now. Every other site that reports a peer set must report the requested one: a site of
-    // another group stays out, and so does a member whose view of the group differs from this
-    // site's. A group this site is not part of cannot be grown from here.
-    let local_group = infos
+    // A request may form the requested group, finish forming it, or grow one existing group: list
+    // every member of that group plus new sites. A grow that fails part way leaves the sites it
+    // reached on the requested group and the rest on the group as it was, so every site that reports
+    // a group must report either the requested one or one and the same earlier group, contained in
+    // the request and listing the site itself. A group reaching beyond the request, a second earlier
+    // group (two groups merged, or members disagreeing on theirs) and a site missing from the group
+    // it reports are refused.
+    let mut earlier_group: Option<(&SiteReplicationAddPreflightInfo, &BTreeSet<String>)> = None;
+    for info in infos
         .iter()
-        .find(|info| info.deployment_id == local_peer.deployment_id && info.enabled)
-        .map(|info| &info.peer_deployment_ids)
-        .filter(|group| group.is_subset(&requested));
-    for info in infos.iter().filter(|info| info.enabled) {
-        let in_local_group =
-            local_group.is_some_and(|group| *group == info.peer_deployment_ids && group.contains(&info.deployment_id));
-        if !info.peer_deployment_ids.is_empty() && info.peer_deployment_ids != requested && !in_local_group {
+        .filter(|info| info.enabled && !info.peer_deployment_ids.is_empty())
+    {
+        let group = &info.peer_deployment_ids;
+        if *group == requested {
+            continue;
+        }
+        let consistent = group.contains(&info.deployment_id)
+            && group.is_subset(&requested)
+            && earlier_group.is_none_or(|(_, earlier)| earlier == group);
+        if !consistent {
             return Err(s3_error!(
                 InvalidRequest,
                 "site `{}` is already configured with a different site replication peer set",
                 info.endpoint
+            ));
+        }
+        earlier_group = Some((info, group));
+    }
+
+    // An earlier group is grown only by one of its members, whether that member still reports it or
+    // already took the requested group from an interrupted grow: the join carries the receiving
+    // site's records of the current members, and a site outside the group (one that never joined
+    // it, or a new site that took the grown group) holds no authoritative copy of them.
+    if let Some((reporter, earlier)) = earlier_group {
+        let local_is_member = infos.iter().any(|info| {
+            info.deployment_id == local_peer.deployment_id
+                && info.enabled
+                && !info.peer_deployment_ids.is_empty()
+                && earlier.contains(&info.deployment_id)
+        });
+        if !local_is_member {
+            return Err(s3_error!(
+                InvalidRequest,
+                "site `{}` is already configured with a different site replication peer set; only a site currently in that \
+                 group can grow it",
+                reporter.endpoint
             ));
         }
     }
@@ -1554,6 +1582,10 @@ fn build_join_peers(
 ) -> BTreeMap<String, PeerInfo> {
     let mut peers = BTreeMap::new();
     let mut seen_endpoints = HashSet::new();
+    // ILM expiry replication is one setting of the group, in effect while any peer carries it. Add
+    // can turn it on but never off (that is an edit), so a grow that leaves the flag out keeps the
+    // group's setting on every peer, the local one and the new sites included.
+    let replicate_ilm_expiry = replicate_ilm_expiry || (state.enabled() && site_replication_state_replicates_ilm_expiry(state));
 
     let mut normalized_local = local_peer.clone();
     if let Some(local_site) = sites
