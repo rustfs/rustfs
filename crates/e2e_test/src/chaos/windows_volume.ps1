@@ -1,6 +1,41 @@
 # Operate only on the image and paths owned by this instance of DiskFaultHarness.
 $ErrorActionPreference = 'Stop'
-$dir = $env:RUSTFS_E2E_VHD_DIR
+
+function Resolve-LongPath([string]$Path) {
+    $full = [IO.Path]::GetFullPath($Path)
+    if ($full.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+        $full = '\\' + $full.Substring(8)
+    } elseif ($full.StartsWith('\\?\', [StringComparison]::Ordinal)) {
+        $full = $full.Substring(4)
+    }
+    $root = [IO.Path]::GetPathRoot($full)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $full
+    }
+    if ($root.Length -ge 2 -and $root[1] -eq ':') {
+        $root = $root.Substring(0, 1).ToUpperInvariant() + $root.Substring(1)
+    }
+    $current = $root
+    $rest = $full.Substring($root.Length).TrimEnd('\', '/')
+    if ([string]::IsNullOrEmpty($rest)) {
+        return $current
+    }
+    foreach ($segment in ($rest -split '[\\/]+')) {
+        if ([string]::IsNullOrEmpty($segment)) { continue }
+        $matched = $null
+        try {
+            $entries = @([IO.Directory]::GetFileSystemEntries($current, $segment))
+            if ($entries.Count -eq 1) {
+                $matched = $entries[0]
+            }
+        } catch {
+        }
+        $current = if ($matched) { $matched } else { [IO.Path]::Combine($current, $segment) }
+    }
+    $current
+}
+
+$dir = Resolve-LongPath $env:RUSTFS_E2E_VHD_DIR
 $image = Join-Path $dir 'disk.vhdx'
 $mount = Join-Path $dir 'mount'
 $route = Join-Path $dir 'route'
@@ -8,11 +43,24 @@ $saved = Join-Path $dir 'original-route'
 $physical = Join-Path $mount 'disk0'
 
 function Get-FixtureImage {
-    $found = @(Get-DiskImage -ImagePath $image)
-    if ($found.Count -ne 1 -or $found[0].ImagePath -ne $image -or $found[0].Size -ne 512MB) {
+    $found = @(Get-DiskImage -ImagePath $image | Where-Object { $null -ne $_ })
+    if ($found.Count -ne 1) {
         throw 'Unexpected image for private fixture'
     }
-    $found[0]
+    $img = $found[0]
+    if ([string]::IsNullOrEmpty($img.ImagePath) -or (Resolve-LongPath $img.ImagePath) -ne $image) {
+        throw 'Unexpected image for private fixture'
+    }
+    $validSize = if ($img.Attached) {
+        $img.Size -eq 512MB
+    } else {
+        $null -eq $img.Size -or $img.Size -eq 0 -or $img.Size -eq 512MB
+    }
+    $validFileSize = $null -eq $img.FileSize -or $img.FileSize -gt 0
+    if (!$validSize -or !$validFileSize) {
+        throw 'Unexpected image for private fixture'
+    }
+    $img
 }
 
 function Switch-Route($newRoute, $parkedRoute) {
@@ -77,13 +125,16 @@ switch ($env:RUSTFS_E2E_VHD_OP) {
         # interval keeps the junction pointing at the missing original medium.
         if ((Get-FixtureImage).Attached) { throw 'Original disk must be detached' }
         $spare = Join-Path $dir 'spare-route'
-        New-Item -ItemType Junction -Path $spare -Target $env:RUSTFS_E2E_SPARE_PARENT | Out-Null
+        $spareTarget = Resolve-LongPath $env:RUSTFS_E2E_SPARE_PARENT
+        New-Item -ItemType Junction -Path $spare -Target $spareTarget | Out-Null
         Switch-Route $spare $saved
     }
     'attach' {
         Mount-DiskImage -ImagePath $image -NoDriveLetter | Out-Null
+        $attached = Get-FixtureImage
+        if (!$attached.Attached) { throw 'Private image was not attached' }
         if (![IO.Directory]::Exists($physical)) {
-            $part = Get-FixtureImage | Get-Disk | Get-Partition | Where-Object Type -eq 'IFS'
+            $part = $attached | Get-Disk | Get-Partition | Where-Object Type -eq 'IFS'
             if (@($part).Count -ne 1) { throw 'Missing private image data partition' }
             Add-PartitionAccessPath -InputObject $part -AccessPath $mount
         }

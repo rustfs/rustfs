@@ -28,11 +28,35 @@ pub(super) struct RemovableDisk {
     original_format: Option<Vec<u8>>,
 }
 
+fn strip_verbatim_prefix(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_str()?;
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return Some(PathBuf::from(format!(r"\\{unc}")));
+    }
+    if let Some(dos) = raw.strip_prefix(r"\\?\") {
+        let bytes = dos.as_bytes();
+        if bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':') {
+            return Some(PathBuf::from(dos));
+        }
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+fn normalize_existing_dir(path: &Path) -> PathBuf {
+    // Expand 8.3 short segments without passing `\\?\` to diskpart or Add-PartitionAccessPath.
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|canonical| strip_verbatim_prefix(&canonical))
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 impl RemovableDisk {
     pub(super) fn create(fixture_root: &Path) -> ChaosResult<Self> {
         // Keep the VHD outside the server fixture: its Drop stops the server
         // before this guard detaches the image and removes its private files.
         let parent = fixture_root.parent().ok_or("fixture root needs a parent")?;
+        let parent = normalize_existing_dir(parent);
         let directory = parent.join(format!("rustfs-removable-{}", Uuid::new_v4()));
         let mut disk = Self {
             directory,
@@ -146,5 +170,25 @@ impl Drop for RemovableDisk {
         if let Err(err) = self.cleanup() {
             eprintln!("retaining private VHD fixture {} after cleanup failure: {err}", self.directory.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_verbatim_prefix;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn strip_verbatim_prefix_handles_dos_unc_and_volume_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Users\runneradmin\AppData\Local\Temp")),
+            Some(PathBuf::from(r"C:\Users\runneradmin\AppData\Local\Temp"))
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\temp")),
+            Some(PathBuf::from(r"\\server\share\temp"))
+        );
+        assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\Volume{1234}\temp")), None);
+        assert_eq!(strip_verbatim_prefix(Path::new(r"C:\tmp")), Some(PathBuf::from(r"C:\tmp")));
     }
 }
