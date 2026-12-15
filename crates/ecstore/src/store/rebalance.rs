@@ -1163,8 +1163,21 @@ impl ECStore {
         exact: &ObjectInfo,
         errs: Vec<PoolErr>,
     ) -> Result<ObjectInfo> {
-        self.reconcile_decommission_capacity_before_exact_delete(bucket, object, opts, exact)
+        let shared_release_fence = self
+            .reconcile_decommission_capacity_before_exact_delete(bucket, object, opts, exact)
             .await?;
+        // Retain the pool.bin reader across the multi-pool loop only when the
+        // caller already owns the outer object write lock (`opts.no_lock`).
+        // Otherwise drop it before acquiring per-pool object locks so
+        // `object -> pool.bin` lock order is never inverted (e.g.
+        // `expected_current_version_id`), and never hold it on single-pool setups.
+        let mut shared_release_fence =
+            if !self.single_pool() && opts.no_lock && super::object::delete_only_releases_capacity(opts) {
+                shared_release_fence
+            } else {
+                drop(shared_release_fence);
+                None
+            };
 
         let mut results = Vec::with_capacity(errs.len());
 
@@ -1174,19 +1187,26 @@ impl ECStore {
                 results.push(Err(StorageError::ErasureWriteQuorum));
                 continue;
             }
+            if shared_release_fence
+                .as_ref()
+                .is_some_and(crate::core::pools::PoolMetaReleaseFence::is_lock_lost)
+            {
+                shared_release_fence = None;
+            }
             let pool = self.pools[idx].clone();
             results.push(
-                self.run_external_decommission_capacity_object_delete(
+                self.run_external_decommission_capacity_object_delete_with_release_fence(
                     idx,
                     bucket,
-                    object,
-                    object,
+                    (object, object),
                     opts.clone(),
+                    shared_release_fence.as_ref(),
                     |opts| async move { pool.delete_object(bucket, object, opts).await },
                 )
                 .await,
             );
         }
+        drop(shared_release_fence);
 
         resolve_rebalance_delete_from_all_pools_results(results, bucket, object)
     }
