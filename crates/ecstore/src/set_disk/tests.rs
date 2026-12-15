@@ -1844,15 +1844,16 @@ async fn test_new_ns_lock_distributed_read_succeeds_with_two_lockers_one_offline
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[serial]
+// Exercise the quorum result without charging time spent descheduled on a busy runner.
+#[tokio::test(start_paused = true)]
 async fn test_new_ns_lock_distributed_write_fails_with_two_lockers_one_offline() {
-    let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
+    let ctx = Arc::new(InstanceContext::new());
+    ctx.update_erasure_type(SetupType::DistErasure).await;
 
     let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
     let healthy_client: Arc<dyn LockClient> = Arc::new(LocalClient::with_manager(manager));
     let failing_client: Arc<dyn LockClient> = Arc::new(FailingClient);
-    let set_disks = make_test_set_disks(vec![healthy_client, failing_client]).await;
+    let set_disks = make_test_set_disks_with_ctx(vec![healthy_client, failing_client], ctx).await;
 
     let err = set_disks
         .new_ns_lock("bucket", "object")
@@ -1862,10 +1863,15 @@ async fn test_new_ns_lock_distributed_write_fails_with_two_lockers_one_offline()
         .await
         .expect_err("write lock should fail with one healthy locker");
 
-    let err_str = err.to_string().to_lowercase();
     assert!(
-        err_str.contains("quorum") || err_str.contains("not reached"),
-        "expected quorum error, got: {err}"
+        matches!(
+            err,
+            LockError::QuorumNotReached {
+                required: 2,
+                achieved: 1
+            }
+        ),
+        "expected one vote for a two-voter write quorum, got: {err:?}"
     );
 }
 
