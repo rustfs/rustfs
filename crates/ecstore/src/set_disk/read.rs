@@ -77,7 +77,7 @@ const MAX_STAGED_MD5_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SHARED_MD5_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PREPAID_MD5_BYTES: usize = 64 * 1024 * 1024;
 
-// At most 8 KiB of Bytes handles on a 64-bit host, even for a one-byte sink.
+// Ordinarily at most 8 KiB of Bytes handles on a 64-bit host, even for a one-byte sink.
 const MAX_PREFIX_VIEWS: usize = 256;
 
 enum PartMd5Mode {
@@ -86,6 +86,7 @@ enum PartMd5Mode {
     Shared {
         sources: Vec<Bytes>,
         views: Vec<Bytes>,
+        view_limit: usize,
         remaining: usize,
         _permit: super::read_budget::ReadMemoryPermit,
     },
@@ -110,18 +111,26 @@ impl PartMd5Mode {
         if part_length <= block_size {
             return Self::SingleStripe;
         }
-        if part_length > MAX_SHARED_MD5_BYTES
-            && (!data_shards_budgeted
-                || part_length > MAX_PREPAID_MD5_BYTES
-                || readers.is_empty()
-                || (part_length - 1) / block_size > MAX_PREFIX_VIEWS / readers.len())
-        {
-            return Self::Eager;
+        let prefix_stripes = (part_length - 1) / block_size;
+        let mut view_limit = MAX_PREFIX_VIEWS;
+        if part_length > MAX_SHARED_MD5_BYTES {
+            if !data_shards_budgeted || part_length > MAX_PREPAID_MD5_BYTES || readers.is_empty() {
+                return Self::Eager;
+            }
+            let frames = prefix_stripes.saturating_mul(readers.len());
+            if frames > MAX_PREFIX_VIEWS {
+                // A 64 MiB part with 1 MiB stripes may need up to 16 views per stripe.
+                // Pay for the vector's growth up front, without expanding the short-write path.
+                if prefix_stripes > 64 || frames > 1024 {
+                    return Self::Eager;
+                }
+                view_limit = frames.next_power_of_two();
+            }
         }
         // The decoder sets a sticky exact-quorum signal before emitting a stripe. Only
         // bytes preceding the final stripe can be needed retroactively. Never wait for
         // memory or displace the streaming fallback to avoid speculative hashing.
-        let prefix_len = (part_length - 1) / block_size * block_size;
+        let prefix_len = prefix_stripes * block_size;
         if !readers.is_empty()
             && let Some(sources) = readers
                 .iter()
@@ -134,7 +143,7 @@ impl PartMd5Mode {
             // Slicing a batch pread retains the original permit until the last
             // view drops. Only the additional Bytes handles need a new charge.
             let charge = if data_shards_budgeted {
-                (MAX_PREFIX_VIEWS + sources.len()) * size_of::<Bytes>()
+                (view_limit + sources.len()) * size_of::<Bytes>()
             } else {
                 prefix_len
             };
@@ -144,6 +153,7 @@ impl PartMd5Mode {
             return Self::Shared {
                 sources,
                 views: Vec::new(),
+                view_limit,
                 remaining: prefix_len,
                 _permit: permit,
             };
@@ -204,6 +214,7 @@ impl<'a, W> DegradedPartMd5Writer<'a, W> {
                 PartMd5Mode::Shared {
                     sources,
                     views,
+                    view_limit,
                     remaining,
                     ..
                 } => {
@@ -217,7 +228,7 @@ impl<'a, W> DegradedPartMd5Writer<'a, W> {
                         // Bound the list even if the downstream takes one byte at a time.
                         let piece = &bytes[..keep];
                         let range = piece.as_ptr_range();
-                        if views.len() < MAX_PREFIX_VIEWS
+                        if views.len() < *view_limit
                             && let Some(source) = sources.iter().find(|src| {
                                 let owner = src.as_ptr_range();
                                 owner.start <= range.start && range.end <= owner.end
@@ -12743,6 +12754,66 @@ mod tests {
         assert!((LEN + 1..=LEN + 16 * 1024).contains(&budget.in_flight_bytes()));
         assert!(budget.try_reserve(LEN).is_none());
         drop(mode);
+        assert_eq!(budget.in_flight_bytes(), 0);
+    }
+
+    #[test]
+    fn degraded_part_md5_writer_replays_wide_prepaid_stripes_on_late_loss() {
+        use crate::io_support::bitrot::ShardReader;
+        const SHARDS: usize = 12;
+        const STRIPES: usize = 24;
+        const FRAME: usize = 80 * 1024;
+        const BLOCK: usize = FRAME * SHARDS;
+        const LEN: usize = STRIPES * BLOCK;
+        let charge = (512 + SHARDS) * size_of::<Bytes>();
+        let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(LEN + charge);
+        let sources: Vec<_> = (0..SHARDS)
+            .map(|index| {
+                budget
+                    .try_reserve(STRIPES * FRAME)
+                    .expect("shard permit")
+                    .wrap_vec(vec![index as u8; STRIPES * FRAME])
+            })
+            .collect();
+        let readers: Vec<_> = sources
+            .iter()
+            .map(|source| {
+                Some(ObjectBitrotReader::new(
+                    ShardReader::InMemory(std::io::Cursor::new(source.clone())),
+                    FRAME,
+                    HashAlgorithm::HighwayHash256S,
+                    false,
+                ))
+            })
+            .collect();
+        let other = budget.try_reserve(1).expect("another request");
+        assert!(matches!(
+            PartMd5Mode::for_readers(LEN, BLOCK, &budget, &readers, true),
+            PartMd5Mode::Eager
+        ));
+        drop(other);
+        let mode = PartMd5Mode::for_readers(LEN, BLOCK, &budget, &readers, true);
+        assert!(matches!(mode, PartMd5Mode::Shared { .. }), "276 paid frame views should fit");
+        assert_eq!(budget.in_flight_bytes(), LEN + charge);
+        drop(readers);
+
+        let exact = AtomicBool::new(false);
+        let mut sink = tokio::io::sink();
+        let mut writer = DegradedPartMd5Writer::new(&mut sink, &exact, mode);
+        let mut expected = rustfs_utils::hash::FastMd5::new();
+        for stripe in 0..STRIPES {
+            if stripe == STRIPES - 1 {
+                assert_eq!(writer.hasher.finalize_bytes(), rustfs_utils::hash::FastMd5::digest(&[]));
+                exact.store(true, Ordering::Relaxed);
+            }
+            for source in &sources {
+                let bytes = &source[stripe * FRAME..(stripe + 1) * FRAME];
+                writer.accepted(bytes);
+                expected.update(bytes);
+            }
+        }
+        assert_eq!(writer.finish_digest(), Some(expected.finalize()));
+        drop(sources);
         assert_eq!(budget.in_flight_bytes(), 0);
     }
 
