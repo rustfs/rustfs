@@ -349,6 +349,19 @@ impl Config {
         }
     }
 
+    /// Smaller shards cost more to open as separate files than they save on
+    /// metadata rewrites. For larger ones, estimate the inline payload of a
+    /// history of similarly sized versions. Explicit limits always win.
+    pub(crate) fn versioned_inline_history_fits(&self, shard_size: i64, prior_versions: usize) -> bool {
+        const MIN_SHARD_SIZE: i64 = 8 * 1024;
+        const INLINE_HISTORY_BUDGET: usize = 512 * 1024;
+        if self.inline_block_explicit || self.inline_block() != DEFAULT_INLINE_BLOCK || shard_size < MIN_SHARD_SIZE {
+            return true;
+        }
+        usize::try_from(shard_size)
+            .is_ok_and(|size| size.saturating_mul(prior_versions.saturating_add(1)) <= INLINE_HISTORY_BUDGET)
+    }
+
     pub fn capacity_optimized(&self) -> bool {
         if !self.initialized {
             false
@@ -700,6 +713,32 @@ mod tests {
             .expect("storage class should resolve");
             assert_eq!(config.degraded_put_parity_enabled(), enabled, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn versioned_inline_history_preserves_explicit_limits_and_handles_large_counts() {
+        let default = Config::default();
+        assert!(default.versioned_inline_history_fits(16 * 1024, 31));
+        assert!(!default.versioned_inline_history_fits(16 * 1024, 32));
+        assert!(default.versioned_inline_history_fits(8 * 1024, 63));
+        assert!(!default.versioned_inline_history_fits(8 * 1024, 64));
+        assert!(default.versioned_inline_history_fits(0, usize::MAX));
+        assert!(default.versioned_inline_history_fits(2048, usize::MAX));
+        assert!(!default.versioned_inline_history_fits(16 * 1024, usize::MAX));
+        assert!(!default.versioned_inline_history_fits(i64::MAX, usize::MAX));
+        let custom = Config {
+            initialized: true,
+            inline_block: 64 * 1024,
+            ..Default::default()
+        };
+        assert!(custom.versioned_inline_history_fits(8192, 128));
+        let explicit = Config {
+            initialized: true,
+            inline_block: DEFAULT_INLINE_BLOCK,
+            inline_block_explicit: true,
+            ..Default::default()
+        };
+        assert!(explicit.versioned_inline_history_fits(16 * 1024, 128));
     }
 
     #[test]
