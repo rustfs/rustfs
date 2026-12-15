@@ -126,6 +126,13 @@ impl BucketQuota {
 
     pub fn new(quota: Option<u64>) -> Self {
         let now = OffsetDateTime::now_utc();
+        // Windows cannot preload libfaketime. Only the parity test build can
+        // supply the release writer's creation time as the quota clock input.
+        #[cfg(all(windows, feature = "e2e-test-hooks"))]
+        let now = std::env::var("RUSTFS_E2E_QUOTA_CREATED_AT")
+            .ok()
+            .and_then(|value| OffsetDateTime::parse(&value, &time::format_description::well_known::Rfc3339).ok())
+            .unwrap_or(now);
         Self {
             quota,
             quota_type: QuotaType::Hard,
