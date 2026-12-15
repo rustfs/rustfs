@@ -723,6 +723,77 @@ async fn scanner_recovery_intent_startup_pages_past_terminal_records() {
     assert_eq!(replayable, vec![pending_id]);
 }
 
+async fn restart_with_intent_replicas(id: &str, payload: Vec<u8>, copies: usize) -> (tempfile::TempDir, Arc<ECStore>) {
+    use crate::storage_api::scan::ObjectIO as _;
+
+    let (dir, store) = setup_scanner_cycle_store().await;
+    let path = format!(".usage.v2.recovery-intents/{id}.json");
+    let opts = ObjectOptions {
+        max_parity: true,
+        write_completion: WriteCompletion::TailDrained,
+        ..Default::default()
+    };
+    store
+        .put_object(RUSTFS_META_BUCKET, &path, &mut PutObjReader::from_vec(payload), &opts)
+        .await
+        .expect("persist intent on all disks before taking replicas offline");
+    for disk in copies..4 {
+        let replica = dir
+            .path()
+            .join(format!("pool0/disk{disk}"))
+            .join(RUSTFS_META_BUCKET)
+            .join(&path);
+        tokio::fs::rename(replica, dir.path().join(format!("offline-{disk}")))
+            .await
+            .expect("move replica outside the set");
+    }
+    (dir, restart_scanner_cycle_store_from(&store).await)
+}
+
+#[tokio::test]
+#[serial]
+async fn scanner_recovery_intent_startup_discovers_a_pending_record_with_one_missing_replica() {
+    let id = "a".repeat(64);
+    let pending = synthetic_recovery_intent_record(id.clone(), "accepted");
+    let (_dir, restarted) = restart_with_intent_replicas(&id, serde_json::to_vec(&pending).expect("intent"), 3).await;
+    let record = get_scanner_usage_recovery_intent(restarted.clone(), &id)
+        .await
+        .expect("read intent")
+        .expect("intent still has quorum");
+    assert_eq!(record.state, "accepted");
+    let replayable = scanner_usage_recovery_intents_for_startup(&CancellationToken::new(), restarted)
+        .await
+        .expect("discover pending intent");
+    assert_eq!(replayable, vec![id]);
+}
+
+#[tokio::test]
+#[serial]
+async fn scanner_recovery_intent_startup_rejects_a_corrupt_record_with_one_missing_replica() {
+    let id = "b".repeat(64);
+    let (_dir, restarted) = restart_with_intent_replicas(&id, b"{corrupt".to_vec(), 3).await;
+    let error = get_scanner_usage_recovery_intent(restarted.clone(), &id)
+        .await
+        .expect_err("quorum read should detect corrupt bytes");
+    assert!(error.to_string().contains("scanner recovery intent is invalid"), "{error}");
+    let error = scanner_usage_recovery_intents_for_startup(&CancellationToken::new(), restarted)
+        .await
+        .expect_err("startup must report the same corruption");
+    assert!(error.to_string().contains("scanner recovery intent is invalid"), "{error}");
+}
+
+#[tokio::test]
+#[serial]
+async fn scanner_recovery_intent_startup_does_not_replay_a_lone_replica() {
+    let id = "c".repeat(64);
+    let pending = synthetic_recovery_intent_record(id.clone(), "accepted");
+    let (_dir, restarted) = restart_with_intent_replicas(&id, serde_json::to_vec(&pending).expect("intent"), 1).await;
+    let replayable = scanner_usage_recovery_intents_for_startup(&CancellationToken::new(), restarted)
+        .await
+        .expect("a lone stale replica does not constitute a committed intent");
+    assert!(replayable.is_empty());
+}
+
 #[tokio::test]
 #[serial]
 async fn scanner_recovery_intent_startup_rejects_corrupt_pending_record() {
