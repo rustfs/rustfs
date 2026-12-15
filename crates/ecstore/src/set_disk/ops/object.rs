@@ -19935,6 +19935,8 @@ mod inline_put_commit_path_tests {
         make_bucket(&disks, bucket).await;
         let options = ObjectOptions {
             versioned: true,
+            // The placement checks read each disk directly, including the last rename past quorum.
+            write_completion: WriteCompletion::TailDrained,
             ..Default::default()
         };
         let mut versions = Vec::new();
