@@ -361,9 +361,17 @@ async fn list_objects_shared_corpus_cross_subdirectory_limit() {
 #[tokio::test]
 async fn list_objects_shared_corpus_max_and_max_plus_one() {
     let max = usize::try_from(MAX_OBJECT_LIST).expect("maximum LIST size should be positive");
-    for count in [max, max + 1] {
-        let keys: Vec<_> = (0..count).map(|index| format!("bulk/key-{index:04}")).collect();
-        let fixture = Fixture::new(&format!("list-corpus-max-{count}"), namespace(&keys), true).await;
+    let keys: Vec<_> = (0..=max).map(|index| format!("bulk/key-{index:04}")).collect();
+    let mut objects = namespace(&keys);
+    let extra = objects.pop().expect("the corpus includes one key beyond the limit");
+    let mut fixture = Fixture::new("list-corpus-max", objects, true).await;
+    for append in [None, Some(extra)] {
+        if let Some(object) = append {
+            for disk_index in 0..fixture.dirs.len() {
+                fixture.write_metadata(disk_index, &object).await;
+            }
+            fixture.objects.push(object);
+        }
         fixture.assert_walk("bulk/", None, None, max).await;
         let names: Vec<_> = fixture
             .disk_walk(WalkDirOptions {
