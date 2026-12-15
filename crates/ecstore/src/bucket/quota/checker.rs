@@ -99,7 +99,7 @@ impl QuotaChecker {
     ) -> Result<QuotaCheckResult, QuotaError> {
         let quota = self.read_quota_config(bucket).await?;
         let observed = self
-            .check_quota_with_config(bucket, operation, operation_size, false, quota)
+            .check_quota_with_config(bucket, &operation, operation_size, false, quota)
             .await;
         let should_activate = match &observed {
             Ok(result) => {
@@ -143,14 +143,14 @@ impl QuotaChecker {
         force_usage_calculation: bool,
     ) -> Result<QuotaCheckResult, QuotaError> {
         let quota_config = self.get_quota_config(bucket).await?;
-        self.check_quota_with_config(bucket, operation, operation_size, force_usage_calculation, quota_config)
+        self.check_quota_with_config(bucket, &operation, operation_size, force_usage_calculation, quota_config)
             .await
     }
 
     async fn check_quota_with_config(
         &self,
         bucket: &str,
-        operation: QuotaOperation,
+        operation: &QuotaOperation,
         operation_size: u64,
         force_usage_calculation: bool,
         quota_config: BucketQuota,
