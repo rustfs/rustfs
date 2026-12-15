@@ -3259,6 +3259,61 @@ mod test {
         assert_eq!(selected.version_id, None);
     }
 
+    fn check_version_frames(buf: &[u8], offset: u64) {
+        fn read_one<'a>(cur: &mut Cursor<&'a [u8]>) -> Option<&'a [u8]> {
+            let len = rmp::decode::read_bin_len(cur).ok()? as usize;
+            let start = cur.position() as usize;
+            let bytes = cur.get_ref().get(start..start.checked_add(len)?)?;
+            cur.set_position((start + len) as u64);
+            Some(bytes)
+        }
+
+        let mut cur = Cursor::new(buf);
+        cur.set_position(offset);
+        let mut reference = cur.clone();
+        let expected = read_one(&mut reference).and_then(|h| read_one(&mut reference).map(|b| (h, b)));
+        let actual = FileMeta::read_next_raw_slices(buf, &mut cur).ok();
+        assert_eq!(actual, expected);
+        assert_eq!(cur.position(), reference.position());
+    }
+
+    #[test]
+    fn raw_version_slices_keep_frame_boundaries_and_partial_cursor_positions() {
+        for header in [0, 38, 255, 256] {
+            for body in [0, 1, 255, 256, 513, 65536] {
+                let mut bytes = vec![0xff];
+                rmp::encode::write_bin(&mut bytes, &vec![1; header]).expect("header");
+                let split = bytes.len();
+                rmp::encode::write_bin(&mut bytes, &vec![2; body]).expect("body");
+                let end = bytes.len();
+                bytes.extend_from_slice(&[0xc4, 0, 0xc4, 0]);
+                for len in (1..=split + 2).chain(end - 1..=bytes.len()) {
+                    check_version_frames(&bytes[..len], 1);
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn version_frames_match_the_decoder_with_partial_or_invalid_bodies(
+            header in vec(any::<u8>(), 0..300),
+            body in vec(any::<u8>(), 0..600),
+            cut in 0usize..920,
+            marker in any::<u8>(),
+        ) {
+            let mut buf = vec![0; 3];
+            rmp::encode::write_bin(&mut buf, &header).expect("header");
+            let split = buf.len();
+            rmp::encode::write_bin(&mut buf, &body).expect("body");
+            check_version_frames(&buf[..cut.min(buf.len())], 3);
+            buf[split] = marker;
+            check_version_frames(&buf, 3);
+            buf[3] = marker;
+            check_version_frames(&buf, 3);
+        }
+    }
+
     #[test]
     fn fileinfo_selection_keeps_successor_times_and_legacy_headers() {
         let latest = Uuid::from_u128(11);
