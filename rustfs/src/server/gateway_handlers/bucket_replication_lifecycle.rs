@@ -229,7 +229,11 @@ impl Served for dto::PutBucketLifecycleConfiguration {
         Box::pin(async move {
             let dates = request.context().lifecycle_request_dates().cloned();
             let input = request.into_input();
-            let prepared = prepare_lifecycle_configuration(input.lifecycle_configuration, dates.as_deref());
+            let prepared = prepare_lifecycle_configuration(
+                input.lifecycle_configuration,
+                dates.as_deref(),
+                input.transition_default_minimum_object_size.as_ref(),
+            );
             let output = DefaultBucketUsecase::with_context(context)
                 .execute_put_bucket_lifecycle_configuration(envelope, input.bucket.as_str(), prepared)
                 .await?;

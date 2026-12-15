@@ -43,12 +43,16 @@ fn date_from_gateway(value: Option<Timestamp>, source_date: Option<&str>) -> std
 pub(crate) fn prepare_lifecycle_configuration(
     configuration: Option<dto::BucketLifecycleConfiguration>,
     dates: Option<&LifecycleRequestDates>,
+    minimum: Option<&dto::TransitionDefaultMinimumObjectSize>,
 ) -> PreparedLifecycleConfiguration {
     let Some(configuration) = configuration else {
         return PreparedLifecycleConfiguration::Missing;
     };
     if validate_lifecycle_rule_status(configuration.rules.iter().map(|rule| rule.status.as_str())).is_err() {
         return PreparedLifecycleConfiguration::InvalidStatus;
+    }
+    if minimum.is_some_and(|value| !value.is_known()) {
+        return PreparedLifecycleConfiguration::InvalidTransitionMinimum;
     }
     PreparedLifecycleConfiguration::Prepared(lifecycle_configuration_from_gateway(configuration, dates))
 }
@@ -176,13 +180,13 @@ mod tests {
         };
         assert!(lifecycle_configuration_from_gateway(configuration.clone(), None).is_err());
         assert!(matches!(
-            prepare_lifecycle_configuration(Some(configuration.clone()), None),
+            prepare_lifecycle_configuration(Some(configuration.clone()), None, None),
             PreparedLifecycleConfiguration::InvalidStatus
         ));
 
         configuration.rules[1].status = "Disabled".into();
         assert!(matches!(
-            prepare_lifecycle_configuration(Some(configuration), None),
+            prepare_lifecycle_configuration(Some(configuration), None, None),
             PreparedLifecycleConfiguration::Prepared(Err(_))
         ));
     }

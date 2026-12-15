@@ -709,6 +709,26 @@ fn gateway_lifecycle_put_keeps_transition_fields() {
         let root = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
         assert_eq!(put_lifecycle(&root, WRITER_BUCKET, EVERY_MEMBER).await, Ok(()));
         assert_eq!(stored_lifecycle(WRITER_BUCKET).await, EVERY_MEMBER_STORED);
+        let with_minimum = |value: &'static str, document: &'static str| {
+            root.put_bucket_lifecycle_configuration()
+                .bucket(WRITER_BUCKET)
+                .lifecycle_configuration(lifecycle_document())
+                .customize()
+                .mutate_request(move |request| {
+                    send_document(request, document);
+                    request
+                        .headers_mut()
+                        .insert("x-amz-transition-default-minimum-object-size", value);
+                })
+        };
+        for value in ["varies_by_storage_class", "all_storage_classes_128K"] {
+            assert_eq!(outcome(with_minimum(value, EVERY_MEMBER).send().await), Ok(()), "{value}");
+        }
+        for value in ["all_storage_classes_128k", "varies_by_storage_class_extra", "unknown"] {
+            let put = with_minimum(value, VALID_DAY);
+            assert_eq!(answer(outcome(put.send().await)), refused("InvalidArgument", 400), "{value}");
+            assert_eq!(stored_lifecycle(WRITER_BUCKET).await, EVERY_MEMBER_STORED, "{value}");
+        }
         server.shutdown().await;
     });
 }
