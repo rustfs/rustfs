@@ -755,6 +755,8 @@ pub(in crate::set_disk) struct BitrotReaderSetup {
     pub(in crate::set_disk) ready_count: usize,
     pub(in crate::set_disk) failed_count: usize,
     pub(in crate::set_disk) deferred_count: usize,
+    /// Every data reader holds its own batch pread permit in the Bytes owner.
+    pub(in crate::set_disk) data_shards_budgeted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -915,6 +917,7 @@ impl BitrotReaderSetup {
             ready_count: 0,
             failed_count: 0,
             deferred_count: 0,
+            data_shards_budgeted: false,
         }
     }
 
@@ -1655,6 +1658,12 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
     if !selected_recorded {
         record_decision(LocalBatchReadDecision::Selected);
     }
+    // Only charge the shared payload once. Missing or deferred data slots
+    // do not carry a batch permit and must use the normal read budget.
+    setup.data_shards_budgeted = setup
+        .ready
+        .get(..data_shards)
+        .is_some_and(|slots| slots.iter().all(|ready| *ready));
     BatchPreadOutcome::Selected(Box::new(setup))
 }
 
@@ -11640,6 +11649,8 @@ mod tests {
                     None,
                 )
                 .await;
+                assert!(first.data_shards_budgeted);
+                assert!(!second.data_shards_budgeted);
                 assert_eq!(budget.in_flight_bytes(), 4096, "exhausted budget must never overshoot");
                 assert!(
                     second
