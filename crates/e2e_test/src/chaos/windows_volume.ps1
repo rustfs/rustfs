@@ -286,10 +286,22 @@ switch ($env:RUSTFS_E2E_VHD_OP) {
         # Only the writer-race test opens a replacement tree. The ordinary offline
         # interval keeps the junction pointing at the missing original medium.
         if ((Get-FixtureImage).Attached) { throw 'Original disk must be detached' }
+        if ([IO.Directory]::Exists($saved)) { throw 'Replacement route is already staged' }
         $spare = Join-Path $dir 'spare-route'
         $spareTarget = Resolve-LongPath $env:RUSTFS_E2E_SPARE_PARENT
         New-Item -ItemType Junction -Path $spare -Target $spareTarget | Out-Null
-        Switch-Route $spare $saved
+        try {
+            Switch-Route $spare $saved
+        } catch {
+            $err = $_
+            try {
+                if ([IO.Directory]::Exists($spare)) {
+                    [IO.Directory]::Delete($spare, $false)
+                }
+            } catch {
+            }
+            throw $err
+        }
     }
     'attach' {
         Mount-DiskImage -ImagePath $image -NoDriveLetter | Out-Null
@@ -323,17 +335,17 @@ switch ($env:RUSTFS_E2E_VHD_OP) {
                         break
                     }
                 }
-                if ([IO.Directory]::Exists($mount) -and
-                    (([IO.DirectoryInfo]::new($mount).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
-                    if (Test-MountPathAttached $part) {
-                        break
-                    }
-                    [IO.Directory]::Delete($mount, $false)
-                    [IO.Directory]::CreateDirectory($mount) | Out-Null
-                } else {
-                    Clear-DetachedMountDir
-                }
                 try {
+                    if ([IO.Directory]::Exists($mount) -and
+                        (([IO.DirectoryInfo]::new($mount).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                        if (Test-MountPathAttached $part) {
+                            break
+                        }
+                        [IO.Directory]::Delete($mount, $false)
+                        [IO.Directory]::CreateDirectory($mount) | Out-Null
+                    } else {
+                        Clear-DetachedMountDir
+                    }
                     Add-PartitionAccessPath -InputObject $part -AccessPath $mount -ErrorAction Stop
                     break
                 } catch {

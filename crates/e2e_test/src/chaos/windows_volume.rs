@@ -24,6 +24,7 @@ use uuid::Uuid;
 pub(super) struct RemovableDisk {
     directory: PathBuf,
     directory_pin: Option<File>,
+    dir_created: bool,
     fixture_root: PathBuf,
     original_format: Option<Vec<u8>>,
 }
@@ -61,10 +62,12 @@ impl RemovableDisk {
         let mut disk = Self {
             directory,
             directory_pin: None,
+            dir_created: false,
             fixture_root: fixture_root.to_owned(),
             original_format: None,
         };
         disk.run("secure")?;
+        disk.dir_created = true;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -110,8 +113,14 @@ impl RemovableDisk {
                 return Err(format!("private VHD {operation} at {} failed ({status})", self.directory.display()).into());
             }
             if Instant::now() >= deadline {
-                child.kill()?;
-                child.wait()?;
+                let _ = Command::new("taskkill.exe")
+                    .args(["/F", "/T", "/PID", &child.id().to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err(format!("private VHD {operation} at {} timed out", self.directory.display()).into());
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -144,6 +153,15 @@ impl RemovableDisk {
 
     pub(super) fn cleanup(&mut self) -> ChaosResult<()> {
         if self.directory_pin.is_none() {
+            if !self.dir_created {
+                return Ok(());
+            }
+            if let Err(err) = std::fs::remove_dir(&self.directory)
+                && err.kind() != ErrorKind::NotFound
+            {
+                return Err(err.into());
+            }
+            self.dir_created = false;
             return Ok(());
         }
         self.run("cleanup")?;
@@ -162,7 +180,13 @@ impl RemovableDisk {
             return Err(err.into());
         }
         drop(self.directory_pin.take());
-        Ok(std::fs::remove_dir(&self.directory)?)
+        if let Err(err) = std::fs::remove_dir(&self.directory)
+            && err.kind() != ErrorKind::NotFound
+        {
+            return Err(err.into());
+        }
+        self.dir_created = false;
+        Ok(())
     }
 }
 
