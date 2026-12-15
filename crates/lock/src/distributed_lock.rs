@@ -3672,19 +3672,22 @@ impl DistributedLock {
                 }
             }
 
+            let mut follower_round_expired = false;
             while !round.pending.is_empty() && round.grants.len() < required_quorum {
                 if round.grants.len() + round.pending.len() < required_quorum {
                     break;
                 }
-                let next = tokio::select! {
+                let joined = tokio::select! {
                     biased;
-                    _ = self.runtime.sleep_until(phase2_deadline) => break,
-                    res = round.pending.join_next() => res,
+                    _ = self.runtime.sleep_until(phase2_deadline) => Ok(None),
+                    Some(res) = round.pending.join_next() => res,
                 };
-                let Some(joined) = next else { break };
                 match joined {
                     // A scheduled vote can observe the deadline before the timer wakes this round.
-                    Ok(None) => break,
+                    Ok(None) => {
+                        follower_round_expired = true;
+                        break;
+                    }
                     Ok(Some((idx, Ok(resp)))) if resp.success => {
                         let cache_fence_stamp = resp.cache_fence_stamp;
                         let lock_id = resp
@@ -3748,7 +3751,8 @@ impl DistributedLock {
             }
 
             let phase2_failed_count = failed_peers.iter().filter(|&&failed| failed).count();
-            if peer_count.saturating_sub(phase2_failed_count) >= required_quorum {
+            // An incomplete retry does not show that a previously unreachable quorum recovered.
+            if !follower_round_expired && peer_count.saturating_sub(phase2_failed_count) >= required_quorum {
                 quorum_impossible_observed = false;
             }
             had_contention = true;
@@ -6208,6 +6212,41 @@ mod tests {
                 Arc::new(SequencedClient::new(plans, Arc::new(Mutex::new(Vec::new())))) as Arc<dyn LockClient>
             })
             .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canonical_writer_distinguishes_expired_follower_retries_from_contention() {
+        let slow = AcquirePlan::Success {
+            delay: Duration::from_secs(1),
+        };
+        let contended = AcquirePlan::Failure {
+            error: "Lock acquisition timeout",
+            delay: Duration::ZERO,
+        };
+        for (retry, expires) in [(contended, false), (slow, true)] {
+            let resource = ObjectKey::new("bucket", "retry");
+            let mut clients = clients_with_initial_quorum_loss(&[retry; 32]);
+            // Keep the coordinator available so both retries reach the follower phase.
+            let coordinator = super::fnv1a_64_coordinator_index("test", &resource, clients.len());
+            let seen = Arc::default();
+            clients[0] = Arc::new(SequencedClient::new(Vec::new(), Arc::clone(&seen)));
+            clients.swap(0, coordinator);
+            let lock = DistributedLock::new("test".to_string(), clients, 3).with_canonical_coordinator(true);
+            let request =
+                LockRequest::new(resource, LockType::Exclusive, "owner").with_acquire_timeout(Duration::from_millis(100));
+
+            let result = lock.acquire_guard(&request).await;
+
+            assert!(seen.lock().expect("recorded coordinator requests").len() >= 2);
+            if expires {
+                assert!(
+                    matches!(result, Err(LockError::QuorumNotReached { required: 3, .. })),
+                    "an incomplete follower round must not hide the previous quorum failure: {result:?}"
+                );
+            } else {
+                assert!(matches!(result, Ok(None)), "definitive contention must replace quorum loss: {result:?}");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
