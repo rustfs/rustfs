@@ -804,8 +804,8 @@ mod tests {
         buf.clear();
         buf.append_verified(frame.clone());
         let rest = buf.split_off(4);
-        assert_eq!(rest.as_slice(), b"fied");
-        assert_eq!(buf.into_vec(), b"veri");
+        assert_eq!(rest.as_slice(), &frame[4..]);
+        assert_eq!(buf.into_vec(), &frame[..4]);
         let arena = SlabArena::new(1, 16);
         let mut registered = arena_buf(&arena, 16);
         registered.append_verified(frame.clone());
