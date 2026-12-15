@@ -357,24 +357,6 @@ failures = [
 expires = 2027-02-01
 
 [[ruling]]
-case = "c-lock-0011"
-ledger = "rustfs/backlog#2684"
-reason = "Official 1.0.5 parity: ObjectLockConfigurationNotFoundError XML omits the HostId element."
-failures = [
-  "[expect/body.exact_utf8] at /expect/body: exchange #1, attempt 1: bodies differ at byte 206 (expected 242 bytes, observed 213 bytes)\n    expected: …ACTED__</RequestId><HostId>__REDACTED__</HostId></Error>\n    observed: …ACTED__</RequestId></Error>",
-]
-expires = 2027-02-01
-
-[[ruling]]
-case = "c-lock-0029"
-ledger = "rustfs/backlog#2684"
-reason = "Official 1.0.5 parity: NoSuchBucket XML on GetObjectLockConfiguration omits the HostId element."
-failures = [
-  "[expect/body.exact_utf8] at /expect/body: exchange #1, attempt 1: bodies differ at byte 161 (expected 197 bytes, observed 168 bytes)\n    expected: …ACTED__</RequestId><HostId>__REDACTED__</HostId></Error>\n    observed: …ACTED__</RequestId></Error>",
-]
-expires = 2027-02-01
-
-[[ruling]]
 case = "c-naming-0033"
 ledger = "rustfs/backlog#2684"
 reason = "Official 1.0.5 parity: escaped slash in the first path segment fails signature verification (403 SignatureDoesNotMatch) before bucket-name validation."
