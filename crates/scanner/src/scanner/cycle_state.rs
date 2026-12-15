@@ -18,7 +18,7 @@ use crate::data_usage_define::{
     DATA_USAGE_BLOOM_RECOVERY_PATH, DATA_USAGE_RECOVERY_PATH, usage_floor_primary_read_error_allows_backup,
 };
 use crate::storage_api::owner::ObjectIO as _;
-use rustfs_filemeta::MetaCacheEntry;
+use rustfs_filemeta::MetaCacheEntries;
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicU64;
 use tokio::io::AsyncReadExt as _;
@@ -976,16 +976,21 @@ pub(super) async fn scanner_usage_recovery_intents_for_startup(
                     min_disks: read_quorum,
                     report_not_found: true,
                     per_disk_limit: i32::try_from(SCANNER_RECOVERY_INTENT_STARTUP_PAGE_SIZE).unwrap_or(i32::MAX),
-                    agreed: Some(Box::new(move |entry: MetaCacheEntry| {
+                    // List names even when a replica is missing or stale. Only the
+                    // subsequent quorum read decides which record can be replayed.
+                    preserve_replica_metadata: true,
+                    partial: Some(Box::new(move |entries: MetaCacheEntries, _| {
                         let page_entries = page_entries_for_set.clone();
                         Box::pin(async move {
-                            if scanner_recovery_intent_id_from_entry_name(&entry.name).is_some() {
+                            // The merge groups replicas by name, including exact matches.
+                            if let Some(entry) = entries.0.into_iter().flatten().next()
+                                && scanner_recovery_intent_id_from_entry_name(&entry.name).is_some()
+                            {
                                 page_entries
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                                     .push(entry.name);
                             }
-                            Ok(())
                         })
                     })),
                     ..Default::default()
