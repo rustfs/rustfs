@@ -547,9 +547,6 @@ fn has_conflicting_versioned_adoption(copies: &[DeleteRecoveryInspection], incar
         return false;
     };
     let receipts = copies.iter().filter(|copy| receipt(copy.state));
-    let unfinished = receipts
-        .clone()
-        .any(|peer| peer.state == DeleteRecoveryState::QuorumCommitted);
     // A replay witness can carry the full request without local source
     // bytes. Require at least one original receipt, and agreement from all.
     if !receipts
@@ -570,15 +567,8 @@ fn has_conflicting_versioned_adoption(copies: &[DeleteRecoveryInspection], incar
                     && !journal.original_versions.is_empty()
                     && request.version_id.is_some_and(|id| !id.is_nil())
                     && !request.tier_free_version()
-                    // An unfinished quorum decision must still pass adoption even
-                    // when its marker ID exists in a later history. Its presence
-                    // alone proves neither settlement nor a compatible source.
-                    && (unfinished
-                        || !(request.deleted && request.mark_deleted)
-                        || !copy
-                            .current_versions
-                            .iter()
-                            .any(|version| version.version_id == request.version_id))
+                    // The all-drive marker check already ran. A marker on just
+                    // this drive can be stale after a later partial purge.
                     && !journal.matches_adoption_source(&copy.current_versions)
             })
     })
@@ -4654,8 +4644,18 @@ mod tests {
             .inspect_delete_transaction(bucket, "object", transaction)
             .await
             .expect("inspect the disk missing the marker");
+        // The last drive finalized creation and missed the subsequent purge.
+        // The finished witnesses no longer contain the marker, so the fast path
+        // cannot settle it and adoption would replay against a foreign head.
+        let mut purged_witness = states[0].clone();
+        purged_witness.current_versions = stale.current_versions.clone();
+        purged_witness.current_digest = stale.current_digest;
+        let mut partial_purge = vec![purged_witness; disks.len() - 1];
+        partial_purge.push(states[1].clone());
+        assert!(!applied_marker_on_all_drives(&partial_purge, Some(incarnation), disks.len()));
+        assert!(has_conflicting_versioned_adoption(&partial_purge, Some(incarnation)));
+
         let mut unfinished = states.clone();
-        assert!(!has_conflicting_versioned_adoption(&unfinished, Some(incarnation)));
         unfinished[2] = unfinished[0].clone();
         unfinished[2].state = DeleteRecoveryState::QuorumCommitted;
         assert!(applied_marker_on_all_drives(&unfinished, Some(incarnation), disks.len()));
@@ -4666,8 +4666,9 @@ mod tests {
         unsafe_commit[2].state = DeleteRecoveryState::NewPrepared;
         assert!(!applied_marker_on_all_drives(&unsafe_commit, Some(incarnation), disks.len()));
         assert!(has_conflicting_versioned_adoption(&unfinished, Some(incarnation)));
-        let mut missing_marker = states;
-        missing_marker[1] = stale;
+        let mut missing_marker = vec![stale; disks.len()];
+        missing_marker[0] = states[0].clone();
+
         assert!(!applied_marker_on_all_drives(&missing_marker, Some(incarnation), disks.len()));
         assert!(!has_conflicting_versioned_adoption(&missing_marker, Some(incarnation)));
         let mut divergent = missing_marker.clone();
