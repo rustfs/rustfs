@@ -228,7 +228,11 @@ mod tests {
             let release = artifact.join(format!("release-{i}"));
             cluster.set_node_capture_log_path(i, log.to_string_lossy())?;
             cluster.set_node_env(i, "RUSTFS_E2E_STARTUP_CAS_RELEASE", release.to_string_lossy())?;
-            endpoints.push(format!("http://{}{}", cluster.nodes[i].address, cluster.nodes[i].data_dir));
+            endpoints.push(format!(
+                "http://{}{}",
+                cluster.nodes[i].address,
+                crate::common::volume_url_path(&cluster.nodes[i].data_dir)
+            ));
             disks.push(disk);
             logs.push(log);
             releases.0.push(release);
@@ -1053,7 +1057,7 @@ mod tests {
                     cluster.nodes[node]
                         .data_dirs
                         .iter()
-                        .map(|disk| format!("http://{}{disk}", cluster.nodes[node].address))
+                        .map(|disk| format!("http://{}{}", cluster.nodes[node].address, crate::common::volume_url_path(disk)))
                         .collect(),
                 );
                 result.logs.push(log);

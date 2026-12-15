@@ -1948,20 +1948,29 @@ mod upgrade_write_readiness_tests {
 }
 
 async fn stop_scanner_handoff_server(env: &mut RustFSTestEnvironment) -> TestResult {
-    let process = env.process.as_mut().ok_or("handoff server is not running")?;
-    signal_process(process.id(), "TERM")?;
-    tokio::time::timeout(Duration::from_secs(90), async {
-        loop {
-            if let Some(status) = process.try_wait()? {
-                assert!(status.success(), "handoff shutdown failed: {status}");
-                return Ok::<(), BoxError>(());
+    #[cfg(windows)]
+    {
+        env.process.as_ref().ok_or("handoff server is not running")?;
+        crate::common::stop_windows_child(&mut env.process, Duration::from_secs(90)).await?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let process = env.process.as_mut().ok_or("handoff server is not running")?;
+        signal_process(process.id(), "TERM")?;
+        tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                if let Some(status) = process.try_wait()? {
+                    assert!(status.success(), "handoff shutdown failed: {status}");
+                    return Ok::<(), BoxError>(());
+                }
+                sleep(Duration::from_millis(50)).await;
             }
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
-    env.process.take();
-    Ok(())
+        })
+        .await??;
+        env.process.take();
+        Ok(())
+    }
 }
 
 fn scanner_handoff_identity(env: &RustFSTestEnvironment) -> Result<String, BoxError> {
@@ -1990,6 +1999,10 @@ async fn scanner_read_only_handoff_requires_explicit_opt_in() -> TestResult {
     const HANDOFF: &str = "RUSTFS_SCANNER_READ_ONLY_HANDOFF";
     assert!(std::env::var_os(HANDOFF).is_none(), "this scenario tests the unset default");
     let mut env = RustFSTestEnvironment::new().await?;
+    #[cfg(windows)]
+    {
+        env.private_console = true;
+    }
     let marker = Path::new(&env.temp_dir).join(".rustfs.sys/unclean-shutdown");
     env.start_rustfs_server_without_cleanup(vec![]).await?;
     stop_scanner_handoff_server(&mut env).await?;
@@ -2021,6 +2034,10 @@ async fn scanner_read_only_handoff_requires_explicit_opt_in() -> TestResult {
 async fn assert_scanner_handoff_prepares_legacy_rollback(previous_binary: &Path) -> TestResult {
     const HANDOFF: &str = "RUSTFS_SCANNER_READ_ONLY_HANDOFF";
     let mut env = RustFSTestEnvironment::new().await?;
+    #[cfg(windows)]
+    {
+        env.private_console = true;
+    }
     let marker = Path::new(&env.temp_dir).join(".rustfs.sys/unclean-shutdown");
     if binary_source_revision(previous_binary).await? == BETA11_COMMIT {
         // 1.0.0-beta.11 predates pool.bin v3 written for fresh current deployments;
