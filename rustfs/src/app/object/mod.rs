@@ -386,10 +386,10 @@ impl DefaultObjectUsecase {
     }
 
     async fn recover_quota_before_copy_locks(&self, bucket: &str) -> rustfs_s3_types::S3Result<()> {
-        if let Some(metadata_sys) = self.bucket_metadata_sys() {
-            if let Err(err) = QuotaChecker::new(metadata_sys).recover_quota_before_copy(bucket).await {
-                map_quota_check_outcome(bucket, Err(err))?;
-            }
+        if let Some(metadata_sys) = self.bucket_metadata_sys()
+            && let Err(err) = QuotaChecker::new(metadata_sys).recover_quota_before_copy(bucket).await
+        {
+            map_quota_check_outcome(bucket, Err(err))?;
         }
         Ok(())
     }
