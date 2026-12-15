@@ -439,7 +439,13 @@ class NextestSetupScriptTests(unittest.TestCase):
                     shutil.copyfile(archive, consumer_archive)
                     selected = [([Template(word).substitute({**environment, **variables}) for word in command], variables)
                                 for command, variables in commands(job, environment)]
-                    self.assertEqual(len(selected), 5 if job == "workspace-tests" else 2)
+                    if job == "e2e-tests":
+                        self.assertEqual(
+                            [(cmd[2], cmd[cmd.index("--profile") + 1]) for cmd, _ in selected],
+                            [("list", "e2e-smoke"), ("list", "e2e-full"), ("run", "e2e-smoke")],
+                        )
+                    else:
+                        self.assertEqual(len(selected), 5 if job == "workspace-tests" else 2)
                     self.assertEqual(selected[0][0][:3], ["cargo", "nextest", "list"])
                     listed = nextest(*selected[0][0][2:], variables=selected[0][1])
                     self.assertEqual(listed.returncode, 0, listed.stderr)
@@ -455,6 +461,10 @@ class NextestSetupScriptTests(unittest.TestCase):
                             self.assertEqual(variables["RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY"], "true")
                             self.assertIn("-E", command)
                         if command[2] == "list":
+                            if job == "e2e-tests":
+                                # The full listing checks membership. The run still uses the smoke inventory.
+                                self.assertEqual(len(artifact.selected_tests(json.loads(executed.stdout))), 1)
+                                continue
                             self.assertEqual(profile, "vector-kms")
                             listing_file.write_text(executed.stdout)
                             continue
