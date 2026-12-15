@@ -3606,9 +3606,11 @@ impl DefaultObjectUsecase {
             )
             .await?,
         );
+        // Keep one metadata future in the GET frame. Passing it by value to
+        // the progress tracker reserves a second slot even when caching is off.
         let mut initial_metadata = track_object_read_setup(
             object_traffic_health.as_deref(),
-            store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts),
+            std::pin::pin!(store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts)),
         )
         .await
         .map_err(map_get_object_reader_error)?;
@@ -3622,7 +3624,7 @@ impl DefaultObjectUsecase {
             rs = None;
             initial_metadata = track_object_read_setup(
                 object_traffic_health.as_deref(),
-                store.prepare_get_object_reader(bucket, key, None, HeaderMap::new(), opts),
+                std::pin::pin!(store.prepare_get_object_reader(bucket, key, None, HeaderMap::new(), opts)),
             )
             .await
             .map_err(map_get_object_reader_error)?;
