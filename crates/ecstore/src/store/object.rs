@@ -16900,10 +16900,32 @@ mod missing_key_delete_quorum_tests {
             let completed_available = completed_guard.is_ok();
             drop(completed_guard);
             assert!(!delete.is_finished(), "the unrelated disk operation must still be pending");
+            // The remove hook proves the production settlement timer is armed.
+            // Let sibling disks finish their real I/O before advancing this test's clock.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while disks[1..]
+                    .iter()
+                    .flatten()
+                    .any(|disk| disk.metrics_snapshot().expect("local disk metrics").total_waiting > 0)
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("sibling disks must drain");
+            let timeouts = local.metrics_snapshot().total_errors_timeout;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(30)).await;
+            tokio::time::resume();
             let (_, errors, _) = tokio::time::timeout(Duration::from_secs(40), delete)
                 .await
                 .expect("real settlement timeout must return")
                 .expect("delete task");
+            assert_eq!(
+                local.metrics_snapshot().total_errors_timeout,
+                timeouts + 1,
+                "the blocked drive must time out"
+            );
             assert!(errors.iter().all(Option::is_none), "certified batch response: {errors:?}");
             assert!(
                 store.ctx.namespace_commits_pending(),
