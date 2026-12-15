@@ -14,7 +14,9 @@
 
 //! Compare bytes produced by S3 writes to independent, single-drive volumes.
 
-use crate::common::{RustFSTestEnvironment, admin_request, rustfs_binary_path, signed_s3_request_with_headers};
+use crate::common::{
+    RustFSTestEnvironment, admin_request, rustfs_binary_path, rustfs_binary_path_with_features, signed_s3_request_with_headers,
+};
 use crate::dual_stack_differential::reference::binary_version;
 use crate::fake_s3_target::{FAKE_ACCESS_KEY, FAKE_SECRET_KEY, FakeS3Target};
 use crate::on_demand_migration::common::{ODM_ADMIN_ROUTE, ODM_MODULE_SWITCH_ENV, OdmSourceSpec};
@@ -533,18 +535,21 @@ fn save_xml_samples(root: &Path, side: &str, snapshot: &Snapshot) -> Result<(), 
     Ok(())
 }
 
+/// Resolve the candidate server, verifying `e2e-test-hooks` in the run receipt when clock replay hooks are required.
+fn candidate_binary(require_hooks: bool) -> PathBuf {
+    if require_hooks {
+        rustfs_binary_path_with_features(Some("e2e-test-hooks"))
+    } else {
+        rustfs_binary_path()
+    }
+}
+
 #[tokio::test]
 async fn persistence_byte_parity() -> Result<(), Error> {
     let reference_binary = PathBuf::from(
         std::env::var_os("RUSTFS_PERSISTENCE_REFERENCE_BINARY").ok_or("missing pinned RUSTFS_PERSISTENCE_REFERENCE_BINARY")?,
     );
-    #[cfg(windows)]
-    if !crate::common::requested_rustfs_build_features()
-        .is_some_and(|features| features.split(',').any(|feature| feature == "e2e-test-hooks"))
-    {
-        return Err("Windows persistence parity requires a server built with e2e-test-hooks".into());
-    }
-    let candidate = rustfs_binary_path();
+    let candidate = candidate_binary(cfg!(windows));
     if binary_version(&reference_binary).await? == binary_version(&candidate).await? {
         return Err("reference and candidate binaries report identical build identities".into());
     }
@@ -660,5 +665,71 @@ fn version_comparison_preserves_unknown_fields_and_absent_values() -> Result<(),
     sample["FutureEnvelope"] = serde_json::json!(1);
     assert_ne!(fields(&sample)?, with_value);
     assert!(fields(&serde_json::json!({"V2Obj": {"MTime": 1}})).is_err());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_candidate_checks_receipt_features_even_when_build_features_env_is_all() -> Result<(), Error> {
+    const CHILD_ENV: &str = "RUSTFS_PERSISTENCE_HOOKS_RECEIPT_TEST_CHILD";
+    if let Some(mode) = std::env::var_os(CHILD_ENV) {
+        let resolved = candidate_binary(true);
+        if mode == "require-pass" {
+            assert_eq!(resolved, std::env::current_exe()?.canonicalize()?);
+        }
+        return Ok(());
+    }
+
+    let directory = tempfile::tempdir()?;
+    let executable = std::env::current_exe()?;
+    let canonical_exe = executable.canonicalize()?;
+    let metadata = canonical_exe.metadata()?;
+    let modified_ns = metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let workspace = crate::common::workspace_root().canonicalize()?;
+
+    let write_receipt = |name: &str, features: &[&str]| -> Result<PathBuf, Error> {
+        let path = directory.path().join(name);
+        let record = serde_json::json!({
+            "schema": 1,
+            "workspace": workspace,
+            "binary": canonical_exe,
+            "size": metadata.len(),
+            "modified_ns": modified_ns,
+            "features": features,
+        });
+        std::fs::write(&path, serde_json::to_vec(&record)?)?;
+        Ok(path)
+    };
+
+    let run_child = |mode: &str, receipt: &Path| {
+        std::process::Command::new(&executable)
+            .args([
+                "--exact",
+                "persistence_parity::windows_candidate_checks_receipt_features_even_when_build_features_env_is_all",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, mode)
+            .env("CARGO_BIN_EXE_rustfs", &executable)
+            .env("RUSTFS_E2E_BINARY_RECEIPT", receipt)
+            .env("RUSTFS_BUILD_FEATURES", "all")
+            .output()
+    };
+
+    let with_hooks = write_receipt("with-hooks.json", &["default", "e2e-test-hooks"])?;
+    let pass = run_child("require-pass", &with_hooks)?;
+    assert!(
+        pass.status.success(),
+        "receipt with e2e-test-hooks should succeed even when RUSTFS_BUILD_FEATURES=all: {}",
+        String::from_utf8_lossy(&pass.stderr)
+    );
+
+    let without_hooks = write_receipt("without-hooks.json", &["default"])?;
+    let fail = run_child("require-fail", &without_hooks)?;
+    assert!(!fail.status.success(), "receipt missing e2e-test-hooks must fail");
+    assert!(
+        String::from_utf8_lossy(&fail.stderr).contains("E2E server is missing a requested build feature"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&fail.stderr)
+    );
     Ok(())
 }
