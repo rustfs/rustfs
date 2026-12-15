@@ -75,7 +75,7 @@ const MAX_STAGED_MD5_BYTES: usize = 8 * 1024 * 1024;
 // Larger parts must retain verified slices. Batch reads already pay for
 // their backing bytes, but still bound the work to replay on late loss.
 const MAX_SHARED_MD5_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PREPAID_MD5_BYTES: usize = 64 * 1024 * 1024;
+const MAX_REPLAY_MD5_BYTES: usize = 64 * 1024 * 1024;
 
 // Ordinarily at most 8 KiB of Bytes handles on a 64-bit host, even for a one-byte sink.
 const MAX_PREFIX_VIEWS: usize = 256;
@@ -114,14 +114,15 @@ impl PartMd5Mode {
         let prefix_stripes = (part_length - 1) / block_size;
         let mut view_limit = MAX_PREFIX_VIEWS;
         if part_length > MAX_SHARED_MD5_BYTES {
-            if !data_shards_budgeted || part_length > MAX_PREPAID_MD5_BYTES || readers.is_empty() {
+            if !data_shards_budgeted || readers.is_empty() {
                 return Self::Eager;
             }
-            let frames = prefix_stripes.saturating_mul(readers.len());
+            let replay_stripes = prefix_stripes.min(MAX_REPLAY_MD5_BYTES.div_ceil(block_size));
+            let frames = replay_stripes.saturating_mul(readers.len());
             if frames > MAX_PREFIX_VIEWS {
-                // A 64 MiB part with 1 MiB stripes may need up to 16 views per stripe.
+                // A 64 MiB replay window with 1 MiB stripes may need 16 views per stripe.
                 // Pay for the vector's growth up front, without expanding the short-write path.
-                if prefix_stripes > 64 || frames > 1024 {
+                if replay_stripes > 64 || frames > 1024 {
                     return Self::Eager;
                 }
                 view_limit = frames.next_power_of_two();
@@ -140,6 +141,14 @@ impl PartMd5Mode {
                 })
                 .collect::<Option<Vec<_>>>()
         {
+            // A short batch cannot cover the part, even before accounting for frame headers.
+            if data_shards_budgeted
+                && sources
+                    .iter()
+                    .any(|source| source.len() < part_length.div_ceil(sources.len()))
+            {
+                return Self::Eager;
+            }
             // Slicing a batch pread retains the original permit until the last
             // view drops. Only the additional Bytes handles need a new charge.
             let charge = if data_shards_budgeted {
@@ -199,7 +208,7 @@ impl<'a, W> DegradedPartMd5Writer<'a, W> {
     }
 
     #[inline]
-    fn accepted(&mut self, bytes: &[u8]) {
+    fn accepted(&mut self, mut bytes: &[u8]) {
         if !matches!(self.mode, PartMd5Mode::Eager) {
             let exact = self.exact_quorum.load(Ordering::Relaxed);
             match &mut self.mode {
@@ -219,6 +228,15 @@ impl<'a, W> DegradedPartMd5Writer<'a, W> {
                     ..
                 } => {
                     if !exact {
+                        // Hash the leading bytes in order, then defer only the bounded tail
+                        // of the prefix. A single accepted write can span both regions.
+                        let eager = remaining.saturating_sub(MAX_REPLAY_MD5_BYTES).min(bytes.len());
+                        if eager != 0 {
+                            let (head, tail) = bytes.split_at(eager);
+                            self.hasher.update(head);
+                            *remaining -= eager;
+                            bytes = tail;
+                        }
                         let keep = bytes.len().min(*remaining);
                         if keep == 0 {
                             return;
@@ -12814,6 +12832,53 @@ mod tests {
         }
         assert_eq!(writer.finish_digest(), Some(expected.finalize()));
         drop(sources);
+        assert_eq!(budget.in_flight_bytes(), 0);
+    }
+
+    #[test]
+    fn degraded_part_md5_writer_bounds_replay_across_a_partial_write() {
+        use crate::io_support::bitrot::ShardReader;
+        use rustfs_utils::hash::FastMd5;
+
+        const BLOCK: usize = 1024 * 1024;
+        const LEN: usize = 67 * BLOCK;
+        let charge = 257 * size_of::<Bytes>();
+        let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(LEN + charge);
+        let mut data = vec![0x5a; LEN];
+        data[2 * BLOCK - 1] = 1;
+        data[2 * BLOCK] = 2;
+        data[66 * BLOCK] = 3;
+        let source = budget.try_reserve(LEN).expect("batch read permit").wrap_vec(data);
+        let readers = [Some(ObjectBitrotReader::new(
+            ShardReader::InMemory(std::io::Cursor::new(source.clone())),
+            BLOCK,
+            HashAlgorithm::HighwayHash256S,
+            false,
+        ))];
+        assert!(matches!(
+            PartMd5Mode::for_readers(LEN, BLOCK, &budget, &readers, false),
+            PartMd5Mode::Eager
+        ));
+        let mode = PartMd5Mode::for_readers(LEN, BLOCK, &budget, &readers, true);
+        assert!(matches!(mode, PartMd5Mode::Shared { .. }), "bounded replay should fit");
+        drop(readers);
+        assert_eq!(budget.in_flight_bytes(), LEN + charge);
+
+        let exact = AtomicBool::new(false);
+        let mut sink = tokio::io::sink();
+        let mut writer = DegradedPartMd5Writer::new(&mut sink, &exact, mode);
+        writer.accepted(&source[..2 * BLOCK + 1]);
+        writer.accepted(&source[2 * BLOCK + 1..66 * BLOCK]);
+        assert_eq!(writer.hasher.finalize_bytes(), FastMd5::digest(&source[..2 * BLOCK]));
+        assert!(matches!(
+            &writer.mode,
+            PartMd5Mode::Shared { views, remaining: 0, .. }
+                if views.len() == 2 && views.iter().map(Bytes::len).sum::<usize>() == 64 * BLOCK
+        ));
+        exact.store(true, Ordering::Relaxed);
+        writer.accepted(&source[66 * BLOCK..]);
+        assert_eq!(writer.finish_digest(), Some(FastMd5::digest(&source)));
+        drop(source);
         assert_eq!(budget.in_flight_bytes(), 0);
     }
 
