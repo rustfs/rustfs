@@ -51,6 +51,7 @@ pub(super) fn spawn_expiry_scan(store: Arc<ECStore>, bucket: String, request_con
 pub(crate) enum PreparedLifecycleConfiguration {
     Missing,
     InvalidStatus,
+    InvalidTransitionMinimum,
     Prepared(std::io::Result<PersistedLifecycleConfiguration>),
 }
 
@@ -242,8 +243,8 @@ impl DefaultBucketUsecase {
     /// Validates and persists a lifecycle configuration fenced to the authorized bucket incarnation.
     ///
     /// # Errors
-    /// Returns the original configuration validation or storage error. Missing configuration is
-    /// `InvalidArgument`; invalid status is `MalformedXML`; conversion errors are `InternalError`.
+    /// Returns the original configuration validation or storage error. Missing configuration or an
+    /// unknown transition minimum is `InvalidArgument`; invalid status is `MalformedXML`; conversion errors are `InternalError`.
     #[instrument(level = "debug", skip(self, envelope, bucket, prepared_configuration))]
     pub(crate) async fn execute_put_bucket_lifecycle_configuration(
         &self,
@@ -264,6 +265,9 @@ impl DefaultBucketUsecase {
                             PreparedLifecycleConfiguration::Missing => return Err(rustfs_s3_types::s3_error!(InvalidArgument)),
                             PreparedLifecycleConfiguration::InvalidStatus => {
                                 return Err(rustfs_s3_types::s3_error!(MalformedXML, "Malformed XML: {ERR_LIFECYCLE_RULE_STATUS}"));
+                            }
+                            PreparedLifecycleConfiguration::InvalidTransitionMinimum => {
+                                return Err(rustfs_s3_types::s3_error!(InvalidArgument, "Invalid x-amz-transition-default-minimum-object-size"));
                             }
                             PreparedLifecycleConfiguration::Prepared(result) => result,
                         };
