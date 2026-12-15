@@ -133,7 +133,6 @@ impl InFlightReadBudget {
     }
 
     /// Currently reserved in-flight bytes.
-    #[cfg(test)]
     pub(crate) fn in_flight_bytes(&self) -> usize {
         self.in_flight_bytes.load(Ordering::Acquire)
     }

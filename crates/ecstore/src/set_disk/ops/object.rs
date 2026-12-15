@@ -45,7 +45,7 @@ use super::super::{
     ReplicationObjectBridge, Result, SET_DISK_COMMIT_TAIL_WARN_THRESHOLD_MS, SLASH_SEPARATOR, SUFFIX_ACTUAL_SIZE,
     SUFFIX_COMPRESSION, SUFFIX_COMPRESSION_SIZE, SUFFIX_RESTORE_COPYBACK, SUFFIX_RESTORE_OPERATION_ID,
     SUFFIX_RESTORE_WORKER_LOCK, SetDisks, SmallWritePath, StorageError, TRANSITION_COMPLETE, UpdateMetadataOpts, Uuid,
-    WriteLayout, adaptive_duplex_buffer_size, build_get_object_info, build_inline_bitrot_readers_with_frame_size,
+    WriteLayout, adaptive_get_duplex_capacity, build_get_object_info, build_inline_bitrot_readers_with_frame_size,
     check_object_lock_delete, check_object_lock_for_deletion_with_state, check_object_lock_retention_update,
     classify_get_codec_streaming_object_class, classify_put_write_path, classify_storage_error,
     collect_inline_data_shard_fileinfos_by_index, contains_key_str, debug, delete_file_info_version_id, disk,
@@ -3702,7 +3702,13 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
 
         record_get_object_reader_path_observation(GET_OBJECT_PATH_LEGACY_DUPLEX, object_class, size_bucket);
 
-        let duplex_buffer_size = adaptive_duplex_buffer_size(object_info.size);
+        let duplex_buffer_size = adaptive_get_duplex_capacity(
+            object_info.size,
+            object_class,
+            opts,
+            disks,
+            crate::set_disk::read_budget::global_in_flight_read_budget(),
+        );
         let (rd, wd) = tokio::io::duplex(duplex_buffer_size);
         debug!(bucket, object, duplex_buffer_size, "Created duplex pipe for object data transfer");
         // A caller-provided sink replaces the pipe's write end: the producer writes
