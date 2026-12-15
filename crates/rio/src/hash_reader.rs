@@ -588,6 +588,9 @@ impl HashReaderMut for HashReader {
 
 impl AsyncRead for HashReader {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.project();
 
         let before = buf.filled().len();
@@ -875,6 +878,28 @@ mod tests {
         let etag = hash_reader.try_resolve_etag();
         assert!(etag.is_none());
         assert_eq!(buf, data);
+    }
+
+    #[tokio::test]
+    async fn zero_capacity_read_does_not_finalize_the_content_hash() {
+        use sha2::{Digest, Sha256};
+
+        let data = b"split body";
+        let size = data.len() as i64;
+        let expected = hex_simd::encode_to_string(Sha256::digest(data), hex_simd::AsciiCase::Lower);
+        let mut reader = HashReader::from_stream(BufReader::new(Cursor::new(&data[..])), size, size, None, Some(expected), true)
+            .expect("hash reader");
+        let mut prefix = [0; 3];
+        reader.read_exact(&mut prefix).await.expect("read prefix");
+        let mut full = ReadBuf::new(&mut prefix);
+        full.advance(3);
+        std::future::poll_fn(|cx| Pin::new(&mut reader).poll_read(cx, &mut full))
+            .await
+            .expect("a full destination is not EOF");
+        assert_eq!(full.filled(), &data[..3]);
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.expect("verify the complete body");
+        assert_eq!(rest, &data[3..]);
     }
 
     #[tokio::test]

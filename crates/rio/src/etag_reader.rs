@@ -165,7 +165,7 @@ where
 {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         let mut this = self.project();
-        if *this.finished {
+        if *this.finished || buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
         if matches!(this.md5_offload, Some(Md5Offload::Pending)) {
@@ -317,6 +317,22 @@ mod tests {
     use rand::RngExt;
     use std::io::Cursor;
     use tokio::io::{AsyncReadExt, BufReader};
+
+    #[tokio::test]
+    async fn zero_capacity_read_keeps_the_etag_stream_open() {
+        let data = b"split body";
+        let expected = hex_simd::encode_to_string(Md5::digest(data), hex_simd::AsciiCase::Lower);
+        for offload in [false, true] {
+            let mut reader = EtagReader::new(Cursor::new(&data[..]), None).with_md5_offload(offload);
+            let mut prefix = [0; 3];
+            reader.read_exact(&mut prefix).await.expect("read prefix");
+            assert_eq!(reader.read(&mut []).await.expect("empty read"), 0);
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).await.expect("read suffix");
+            assert_eq!(rest, &data[prefix.len()..], "offload={offload}");
+            assert_eq!(reader.get_etag(), expected);
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn offloaded_md5_matches_inline_md5_across_many_reads() {
