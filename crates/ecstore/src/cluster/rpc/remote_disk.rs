@@ -1336,7 +1336,12 @@ impl RenameBatchCallGuard {
         }
     }
 
-    fn into_stream(mut self, inner: Streaming<RenameDataBatchResult>, expected_mask: u16) -> RemoteRenameBatchStream {
+    fn into_stream(
+        mut self,
+        inner: Streaming<RenameDataBatchResult>,
+        expected_mask: u16,
+        dispatch_deadline: Option<RenameDispatchDeadline>,
+    ) -> RemoteRenameBatchStream {
         debug_assert_eq!(self.dispatch_state, RenameAdmissionDispatchState::MayHavePublished);
         RemoteRenameBatchStream {
             inner,
@@ -1344,6 +1349,7 @@ impl RenameBatchCallGuard {
             seen_mask: 0,
             admission: self.admission.take(),
             deadline: self.deadline,
+            dispatch_deadline,
             terminal: false,
             stream_started_at: rustfs_io_metrics::put_stage_metrics_enabled().then(Instant::now),
             first_item_at: None,
@@ -1384,6 +1390,7 @@ pub(crate) struct RemoteRenameBatchStream {
     seen_mask: u16,
     admission: Option<RenameAdmissionGrant>,
     deadline: tokio::time::Instant,
+    dispatch_deadline: Option<RenameDispatchDeadline>,
     terminal: bool,
     stream_started_at: Option<Instant>,
     first_item_at: Option<Instant>,
@@ -1406,15 +1413,25 @@ impl RemoteRenameBatchStream {
         if self.terminal {
             return Ok(None);
         }
-        let response = match tokio::time::timeout_at(self.deadline, self.inner.message()).await {
-            Err(_) => return Err(self.terminate_ambiguous(DiskError::Timeout)),
-            Ok(Err(status)) => return Err(self.terminate_ambiguous(status.into())),
-            Ok(Ok(None)) if self.seen_mask == self.expected_mask => {
+        let dispatch_deadline = self.dispatch_deadline.clone();
+        let response = tokio::select! {
+            biased;
+            response = tokio::time::timeout_at(self.deadline, self.inner.message()) => match response {
+                Err(_) => return Err(self.terminate_ambiguous(DiskError::Timeout)),
+                Ok(Err(status)) => return Err(self.terminate_ambiguous(status.into())),
+                Ok(Ok(response)) => response,
+            },
+            () = wait_for_rename_dispatch_deadline(dispatch_deadline) => {
+                return Err(self.terminate_ambiguous(DiskError::Timeout));
+            }
+        };
+        let response = match response {
+            None if self.seen_mask == self.expected_mask => {
                 self.terminal = true;
                 return Ok(None);
             }
-            Ok(Ok(None)) => return Err(self.terminate_ambiguous(DiskError::Unexpected)),
-            Ok(Ok(Some(response))) => response,
+            None => return Err(self.terminate_ambiguous(DiskError::Unexpected)),
+            Some(response) => response,
         };
         let Ok(slot) = usize::try_from(response.item_index) else {
             return Err(self.terminate_ambiguous(DiskError::Unexpected));
@@ -4862,22 +4879,38 @@ fn bind_rename_data_request_body(
     }
 }
 
-// Dropping preparation is safe only before the mutation enters the transport.
-async fn before_rename_dispatch<T>(mut deadline: Option<RenameDispatchDeadline>, prepare: impl Future<Output = T>) -> Option<T> {
+/// Whether the fanout already published a post-quorum deadline that has elapsed.
+fn rename_dispatch_deadline_reached(deadline: Option<&RenameDispatchDeadline>) -> bool {
+    deadline
+        .and_then(|deadline| *deadline.borrow())
+        .is_some_and(|at| tokio::time::Instant::now() >= at)
+}
+
+/// Resolves when the fanout's post-quorum deadline has elapsed; without one it never resolves.
+async fn wait_for_rename_dispatch_deadline(mut deadline: Option<RenameDispatchDeadline>) {
     let Some(deadline) = deadline.as_mut() else {
-        return Some(prepare.await);
+        std::future::pending::<()>().await;
+        return;
     };
+    let at = deadline.wait_for(Option::is_some).await.ok().and_then(|deadline| *deadline);
+    if let Some(at) = at {
+        if at > tokio::time::Instant::now() {
+            time::sleep_until(at).await;
+        }
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+// Dropping preparation is safe only before the mutation enters the transport.
+async fn before_rename_dispatch<T>(deadline: Option<RenameDispatchDeadline>, prepare: impl Future<Output = T>) -> Option<T> {
+    if deadline.is_none() {
+        return Some(prepare.await);
+    }
     tokio::select! {
         biased;
         result = prepare => Some(result),
-        () = async {
-            let at = deadline.wait_for(Option::is_some).await.ok().and_then(|deadline| *deadline);
-            if let Some(at) = at {
-                time::sleep_until(at).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => None,
+        () = wait_for_rename_dispatch_deadline(deadline) => None,
     }
 }
 
@@ -4923,6 +4956,7 @@ impl RemoteDisk {
         if let Some(error) = self.offline_bypass_error() {
             return Err(RenameBatchStartError::NotDispatched(error));
         }
+        let post_dispatch_deadline = dispatch_deadline.clone();
         let prepared = before_rename_dispatch(dispatch_deadline, async {
             let routing = super::client::node_service_rename_batch_client(
                 &self.addr,
@@ -4978,13 +5012,14 @@ impl RemoteDisk {
             .map_err(Error::other)
             .map_err(RenameBatchStartError::NotDispatched)?;
         let call_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if call_timeout == Duration::ZERO {
+        if call_timeout == Duration::ZERO || rename_dispatch_deadline_reached(post_dispatch_deadline.as_ref()) {
             guard.release_without_quarantine();
             return Err(RenameBatchStartError::NotDispatched(DiskError::Timeout));
         }
         guard.mark_dispatched();
-        let response = match self
-            .execute_peer_batch_with_timeout(
+        let response = match tokio::select! {
+            biased;
+            result = self.execute_peer_batch_with_timeout(
                 "rename_data_batch",
                 || async {
                     match client.rename_data_batch(request).await {
@@ -4994,9 +5029,9 @@ impl RemoteDisk {
                     }
                 },
                 call_timeout,
-            )
-            .await
-        {
+            ) => result,
+            () = wait_for_rename_dispatch_deadline(post_dispatch_deadline.clone()) => Err(DiskError::Timeout),
+        } {
             Err(DiskError::UnsupportedDisk) => {
                 guard.release_without_quarantine();
                 return Err(RenameBatchStartError::UnsupportedBeforeStream);
@@ -5004,7 +5039,7 @@ impl RemoteDisk {
             Err(error) => return Err(RenameBatchStartError::MayHavePublished(error)),
             Ok(response) => response,
         };
-        Ok(guard.into_stream(response.into_inner(), expected_mask))
+        Ok(guard.into_stream(response.into_inner(), expected_mask, post_dispatch_deadline))
     }
 
     pub(crate) async fn rename_data_borrowed_with_fence(
@@ -5073,6 +5108,7 @@ impl RemoteDisk {
         );
 
         let mut dispatch_expired = false;
+        let post_dispatch_deadline = dispatch_deadline.clone();
         let result = Self::execute_with_timeout_for_op(
             self,
             "rename_data",
@@ -5102,6 +5138,11 @@ impl RemoteDisk {
                     return Err(DiskError::DiskOngoingReq);
                 };
                 let (mut client, mut policy, mut rename_admission_guard) = prepared?;
+                if rename_dispatch_deadline_reached(post_dispatch_deadline.as_ref()) {
+                    rename_admission_guard.release_without_quarantine();
+                    dispatch_expired = true;
+                    return Err(DiskError::DiskOngoingReq);
+                }
                 let msgpack_encode_started = collect_prepare_timing.then(Instant::now);
                 let file_info_bin = Bytes::from(encode_file_info_msgpack(fi)?);
                 rustfs_io_metrics::record_put_object_stage_duration_from(
@@ -5181,28 +5222,44 @@ impl RemoteDisk {
                         rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_PREPARE,
                         attempt_prepare_started,
                     );
+                    if rename_dispatch_deadline_reached(post_dispatch_deadline.as_ref()) {
+                        if retried_dual_write {
+                            return Err(DiskError::Timeout);
+                        }
+                        rename_admission_guard.release_without_quarantine();
+                        dispatch_expired = true;
+                        return Err(DiskError::DiskOngoingReq);
+                    }
                     rename_admission_guard.mark_dispatched();
-                    let result = rustfs_io_metrics::observe_put_stage_future(
-                        async {
-                            if multipart_rename {
-                                client.rename_multipart_data(request).await
-                            } else if pool_meta_cas {
-                                client.rename_data_with_pool_meta_cas(request).await
-                            } else if quota_fenced {
-                                client.rename_data_with_quota_fence(request).await
-                            } else if incarnation_bound {
-                                client.rename_data_at_incarnation(request).await
-                            } else {
-                                client.rename_data(request).await
-                            }
-                        },
-                        rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC_AWAIT,
-                        rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC_AWAIT_POLL_PENDING_COUNT,
-                        rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC_AWAIT_FIRST_PENDING_TO_READY,
-                    )
-                    .await;
+                    let mut post_quorum_expired = false;
+                    let result = tokio::select! {
+                        biased;
+                        result = rustfs_io_metrics::observe_put_stage_future(
+                            async {
+                                if multipart_rename {
+                                    client.rename_multipart_data(request).await
+                                } else if pool_meta_cas {
+                                    client.rename_data_with_pool_meta_cas(request).await
+                                } else if quota_fenced {
+                                    client.rename_data_with_quota_fence(request).await
+                                } else if incarnation_bound {
+                                    client.rename_data_at_incarnation(request).await
+                                } else {
+                                    client.rename_data(request).await
+                                }
+                            },
+                            rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC_AWAIT,
+                            rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC_AWAIT_POLL_PENDING_COUNT,
+                            rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC_AWAIT_FIRST_PENDING_TO_READY,
+                        ) => result,
+                        () = wait_for_rename_dispatch_deadline(post_dispatch_deadline.clone()) => {
+                            post_quorum_expired = true;
+                            Err(tonic::Status::deadline_exceeded("rename data post-quorum deadline elapsed"))
+                        }
+                    };
                     match result {
                         Ok(response) => break response,
+                        Err(_) if post_quorum_expired => return Err(DiskError::Timeout),
                         Err(_) if !retried_dual_write && policy.retry_dual_write_after_local_rejection() => {
                             retried_dual_write = true;
                         }
@@ -8227,7 +8284,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rename_dispatch_budget_does_not_cancel_a_dispatched_rpc() {
+    async fn rename_post_quorum_deadline_allows_a_dispatched_reply_before_it_expires() {
+        use futures::FutureExt as _;
+
+        runtime_sources::ensure_test_rpc_secret();
+        let peer = TestGrpcPeer::spawn(Bytes::new(), Bytes::new())
+            .await
+            .expect("bind rename peer");
+        peer.peer.serve_rename_data();
+        let gate = Arc::new(TestFormatReadGate::default());
+        *peer.peer.rename_data_reply_gate.lock().expect("rename reply gate") = Some(gate.clone());
+        let disk = remote_disk_for_addr(&peer.addr).await;
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let file_info = sample_rename_data_file_info();
+        let mut rename = std::pin::pin!(disk.rename_data_observed(
+            "tmp",
+            "source",
+            &file_info,
+            "bucket",
+            "object",
+            RenameDataGuards {
+                dispatch_deadline: Some(rx),
+                ..Default::default()
+            },
+        ));
+        time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                () = gate.entered.notified() => {},
+                _ = rename.as_mut() => panic!("rename completed before the peer received it"),
+            }
+        })
+        .await
+        .expect("peer should receive the authenticated mutation");
+
+        tx.send_replace(Some(time::Instant::now() + Duration::from_secs(5)));
+        assert!(
+            rename.as_mut().now_or_never().is_none(),
+            "a reply that arrives before the post-quorum deadline must still be joined"
+        );
+        gate.release.cancel();
+        let observed = rename.await;
+        assert!(!observed.rejected_before_publication());
+        observed.result.expect("remote rename should return success");
+        peer.stop().await;
+    }
+
+    #[tokio::test]
+    async fn rename_post_quorum_deadline_stops_waiting_for_a_dispatched_reply_that_never_arrives() {
         use futures::FutureExt as _;
 
         runtime_sources::ensure_test_rpc_secret();
@@ -8261,11 +8364,20 @@ mod tests {
         .expect("peer should receive the authenticated mutation");
 
         tx.send_replace(Some(time::Instant::now()));
-        assert!(rename.as_mut().now_or_never().is_none(), "the dispatched mutation must continue to drain");
+        let observed = rename
+            .as_mut()
+            .now_or_never()
+            .expect("the post-quorum deadline must stop waiting for a dispatched reply");
+        assert!(
+            !observed.rejected_before_publication(),
+            "a dispatched request may have published and must stay commit-ambiguous"
+        );
+        assert!(
+            matches!(observed.result, Err(DiskError::Timeout)),
+            "the expired post-quorum wait must report a timeout: {:?}",
+            observed.result
+        );
         gate.release.cancel();
-        let observed = rename.await;
-        assert!(!observed.rejected_before_publication());
-        observed.result.expect("remote rename should return success");
         peer.stop().await;
     }
 
@@ -17145,6 +17257,7 @@ mod tests {
             seen_mask: 0b0001,
             admission: Some(admission),
             deadline: tokio::time::Instant::now(),
+            dispatch_deadline: None,
             terminal: false,
             stream_started_at: None,
             first_item_at: None,
@@ -17160,6 +17273,57 @@ mod tests {
             gate.available_permits(),
             rustfs_protos::INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT - 3,
             "only the three missing item permits remain quarantined"
+        );
+
+        let hold = get_max_timeout_duration();
+        tokio::time::advance(hold - Duration::from_nanos(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(gate.available_permits(), rustfs_protos::INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT - 3);
+        tokio::time::advance(Duration::from_nanos(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(gate.available_permits(), rustfs_protos::INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rename_batch_stream_post_quorum_deadline_quarantines_missing_items() {
+        use tonic::codec::Codec;
+
+        let gate = peer_rename_admission("http://rename-batch-deadline-peer", true).expect("enabled rename gate");
+        let permit = Arc::clone(&gate).acquire_many_owned(4).await.expect("batch permits");
+        let mut admission = RenameAdmissionGrant {
+            permit: Some(permit),
+            batch: true,
+        };
+        assert!(admission.release_one(), "the completed first item releases its permit");
+        let mut codec = tonic_prost::ProstCodec::<RenameDataBatchResult, RenameDataBatchResult>::default();
+        let pending_body = http_body_util::StreamBody::new(futures::stream::pending::<
+            std::result::Result<http_body::Frame<Bytes>, std::io::Error>,
+        >());
+        let inner = Streaming::new_response(codec.decoder(), pending_body, http::StatusCode::OK, None, None);
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let mut stream = RemoteRenameBatchStream {
+            inner,
+            expected_mask: 0b1111,
+            seen_mask: 0b0001,
+            admission: Some(admission),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+            dispatch_deadline: Some(rx),
+            terminal: false,
+            stream_started_at: None,
+            first_item_at: None,
+        };
+
+        tx.send_replace(Some(time::Instant::now()));
+        let error = match stream.next_outcome().await {
+            Err(error) => error,
+            Ok(_) => panic!("the post-quorum deadline must stop waiting for an unanswered batch item"),
+        };
+        assert!(matches!(error, DiskError::Timeout), "the expired batch wait must time out: {error:?}");
+        tokio::task::yield_now().await;
+        assert_eq!(
+            gate.available_permits(),
+            rustfs_protos::INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT - 3,
+            "only the three unanswered item permits remain quarantined"
         );
 
         let hold = get_max_timeout_duration();
@@ -17190,6 +17354,7 @@ mod tests {
             seen_mask: 0b0001,
             admission: Some(admission),
             deadline: tokio::time::Instant::now(),
+            dispatch_deadline: None,
             terminal: false,
             stream_started_at: None,
             first_item_at: None,
