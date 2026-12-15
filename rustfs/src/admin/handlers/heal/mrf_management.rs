@@ -13,18 +13,22 @@ const SUMMARY_NODE_BUDGET: usize = 32;
 const PAGE_NODE_BUDGET: usize = 4;
 
 pub(super) fn register(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    for (method, path, handler) in [
-        (Method::GET, "", &SummaryHandler as &dyn Operation),
-        (Method::GET, "/responsibilities", &ListHandler(CursorKind::Responsibilities)),
-        (Method::GET, "/active", &ListHandler(CursorKind::Active)),
-        (Method::GET, "/responsibilities/{node_id}/{id}", &GetHandler::Responsibility),
-        (Method::GET, "/responsibilities/{node_id}/{id}/diagnostics", &GetHandler::Diagnostics),
-        (Method::GET, "/responsibilities/{node_id}/{id}/actions/{request_id}", &GetHandler::Receipt),
-        (Method::POST, "/responsibilities/actions", &ActionHandler::Legacy),
-        (Method::POST, "/responsibilities/actions/v2", &ActionHandler::Guarded),
-    ] {
-        r.insert(method, &format!("{ADMIN_PREFIX}{ROOT}{path}"), AdminOperation(handler))?;
-    }
+    r.insert(Method::GET, &format!("{ADMIN_PREFIX}{ROOT}"), AdminOperation(&SummaryHandler))?;
+    r.insert(
+        Method::GET,
+        &format!("{ADMIN_PREFIX}{ROOT}/responsibilities"),
+        AdminOperation(&ListHandler),
+    )?;
+    r.insert(
+        Method::GET,
+        &format!("{ADMIN_PREFIX}{ROOT}/responsibilities/{{node_id}}/{{id}}"),
+        AdminOperation(&GetHandler),
+    )?;
+    r.insert(
+        Method::POST,
+        &format!("{ADMIN_PREFIX}{ROOT}/responsibilities/actions"),
+        AdminOperation(&ActionHandler),
+    )?;
     Ok(())
 }
 
@@ -299,6 +303,7 @@ fn parse_query(uri: &Uri, route: &Route, kind: CursorKind) -> S3Result<(usize, O
             return Err(invalid_cursor());
         }
         match key.as_ref() {
+            "view" if kind == CursorKind::Active && value == "active" => {}
             "limit" => {
                 limit = value.parse().map_err(|_| invalid_cursor())?;
                 if !(1..=maximum).contains(&limit) {
@@ -354,21 +359,25 @@ fn invalid_cursor() -> rustfs_s3_types::S3Error {
     admin_error(S3ErrorCode::InvalidArgument, "invalid MRF page or topology changed; restart observation")
 }
 
-fn reject_query(uri: &Uri) -> S3Result<()> {
-    if uri.query().is_some_and(|query| !query.is_empty()) {
-        return Err(invalid_cursor());
+fn list_kind(uri: &Uri) -> CursorKind {
+    if url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .any(|(key, value)| key == "view" && value == "active")
+    {
+        CursorKind::Active
+    } else {
+        CursorKind::Responsibilities
     }
-    Ok(())
 }
 
-struct ListHandler(CursorKind);
+struct ListHandler;
 #[async_trait::async_trait]
 impl Operation for ListHandler {
     async fn call(&self, req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
         validate_heal_admin_request(&req).await?;
         let started = mrf::now_ms();
         let route = Route::prepare(&req)?;
-        let (mut index, mut after, limit) = parse_query(req.uri(), &route, self.0)?;
+        let kind = list_kind(req.uri());
+        let (mut index, mut after, limit) = parse_query(req.uri(), &route, kind)?;
         let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
         let mut remaining = limit;
         let mut nodes = Vec::new();
@@ -377,7 +386,7 @@ impl Operation for ListHandler {
             && remaining > 0
             && tokio::time::Instant::now() < deadline
         {
-            let operation = if self.0 == CursorKind::Active {
+            let operation = if kind == CursorKind::Active {
                 MrfOperation::ListActive {
                     cursor: after,
                     limit: remaining,
@@ -410,7 +419,7 @@ impl Operation for ListHandler {
             index += 1;
             after = None;
         }
-        let next_cursor = continuation(&route, index, after, self.0)?;
+        let next_cursor = continuation(&route, index, after, kind)?;
         response(&route, started, nodes, next_cursor)
     }
 }
@@ -507,10 +516,31 @@ fn valid_page(
     snapshot.next_cursor.is_none() || (!snapshot.responsibilities.is_empty() && snapshot.next_cursor == previous)
 }
 
-enum GetHandler {
-    Responsibility,
-    Diagnostics,
-    Receipt,
+struct GetHandler;
+
+fn detail_operation(uri: &Uri, id: Uuid) -> S3Result<MrfOperation> {
+    let mut view = None;
+    let mut request_id = None;
+    for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
+        match key.as_ref() {
+            "view" if view.is_none() => view = Some(value),
+            "request_id" if request_id.is_none() => {
+                request_id = Some(
+                    Uuid::parse_str(&value)
+                        .ok()
+                        .filter(|request_id| !request_id.is_nil())
+                        .ok_or_else(invalid_cursor)?,
+                );
+            }
+            _ => return Err(invalid_cursor()),
+        }
+    }
+    match (view.as_deref(), request_id) {
+        (None, None) => Ok(MrfOperation::Get { id }),
+        (Some("diagnostics"), None) => Ok(MrfOperation::Diagnostics { id }),
+        (Some("receipt"), Some(request_id)) => Ok(MrfOperation::Receipt { id, request_id }),
+        _ => Err(invalid_cursor()),
+    }
 }
 
 fn parse_id(params: &Params<'_, '_>, name: &str) -> S3Result<Uuid> {
@@ -525,18 +555,10 @@ fn parse_id(params: &Params<'_, '_>, name: &str) -> S3Result<Uuid> {
 impl Operation for GetHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         validate_heal_admin_request(&req).await?;
-        reject_query(req.uri())?;
+        let id = parse_id(&params, "id")?;
+        let operation = detail_operation(req.uri(), id)?;
         let route = Route::prepare(&req)?;
         let target = route.target(params.get("node_id").unwrap_or_default())?;
-        let id = parse_id(&params, "id")?;
-        let operation = match self {
-            Self::Responsibility => MrfOperation::Get { id },
-            Self::Diagnostics => MrfOperation::Diagnostics { id },
-            Self::Receipt => MrfOperation::Receipt {
-                id,
-                request_id: parse_id(&params, "request_id")?,
-            },
-        };
         let started = mrf::now_ms();
         let node = route.observe(target, operation, QUERY_TIMEOUT).await;
         response(&route, started, vec![node], None)
@@ -558,16 +580,21 @@ struct RoutedGuardedAction {
     request: MrfLegacyResponsibilityActionRequest,
 }
 
-enum ActionHandler {
-    Legacy,
-    Guarded,
+struct ActionHandler;
+
+fn guarded_action_query(uri: &Uri) -> S3Result<bool> {
+    match uri.query().unwrap_or_default() {
+        "" => Ok(false),
+        "version=2" => Ok(true),
+        _ => Err(invalid_cursor()),
+    }
 }
 
 #[async_trait::async_trait]
 impl Operation for ActionHandler {
     async fn call(&self, mut req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
         let actor = authenticate_heal_admin_request(&req).await?;
-        reject_query(req.uri())?;
+        let guarded = guarded_action_query(req.uri())?;
         let route = Route::prepare(&req)?;
         let bytes = req
             .take_body()
@@ -576,8 +603,8 @@ impl Operation for ActionHandler {
             .map_err(|_| admin_error(S3ErrorCode::InvalidRequest, "MRF action body too large or unreadable"))?;
         let invalid_body = |_| admin_error(S3ErrorCode::InvalidRequest, "invalid MRF action");
         let invalid_action = |reason| admin_error(S3ErrorCode::InvalidRequest, reason);
-        let (node_id, operation) = match self {
-            Self::Legacy => {
+        let (node_id, operation) = match guarded {
+            false => {
                 let action: RoutedAction = serde_json::from_slice(&bytes).map_err(invalid_body)?;
                 validate_mrf_legacy_responsibility_action(&action.request).map_err(invalid_action)?;
                 (
@@ -588,7 +615,7 @@ impl Operation for ActionHandler {
                     },
                 )
             }
-            Self::Guarded => {
+            true => {
                 let action: RoutedGuardedAction = serde_json::from_slice(&bytes).map_err(invalid_body)?;
                 mrf::validate_guarded_action(&action.request, &action.expected_revision).map_err(invalid_action)?;
                 (
@@ -837,7 +864,9 @@ mod tests {
             assert!(parse_query(&uri, &route, CursorKind::Summary).is_err());
             assert!(parse_query(&uri, &route, CursorKind::Active).is_err());
             let cursor = continuation(&route, 32, after, CursorKind::Active).unwrap().unwrap();
-            let uri: Uri = format!("{ROOT}/active?cursor={cursor}&limit=1").parse().unwrap();
+            let uri: Uri = format!("{ROOT}/responsibilities?view=active&cursor={cursor}&limit=1")
+                .parse()
+                .unwrap();
             assert_eq!(parse_query(&uri, &route, CursorKind::Active).unwrap(), (32, after, 1));
             assert!(parse_query(&uri, &route, CursorKind::Responsibilities).is_err());
             let cursor = continuation(&route, 32, after, CursorKind::Summary).unwrap().unwrap();
@@ -1177,33 +1206,29 @@ mod tests {
     async fn cluster_management_routes_require_handler_authentication() {
         let mut router = S3Router::new(false);
         register(&mut router).expect("register MRF cluster routes");
-        assert_eq!(router.registered_routes().len(), 8);
+        assert_eq!(router.registered_routes().len(), 4);
         for prefix in ["/rustfs/admin", "/minio/admin"] {
             let handlers: [(Method, &str, &dyn Operation); 8] = [
                 (Method::GET, "", &SummaryHandler),
-                (Method::GET, "/responsibilities", &ListHandler(CursorKind::Responsibilities)),
-                (Method::GET, "/active", &ListHandler(CursorKind::Active)),
+                (Method::GET, "/responsibilities", &ListHandler),
+                (Method::GET, "/responsibilities?view=active", &ListHandler),
+                (Method::GET, "/responsibilities/node/00000000-0000-4000-8000-000000000001", &GetHandler),
                 (
                     Method::GET,
-                    "/responsibilities/node/00000000-0000-4000-8000-000000000001",
-                    &GetHandler::Responsibility,
+                    "/responsibilities/node/00000000-0000-4000-8000-000000000001?view=diagnostics",
+                    &GetHandler,
                 ),
                 (
                     Method::GET,
-                    "/responsibilities/node/00000000-0000-4000-8000-000000000001/diagnostics",
-                    &GetHandler::Diagnostics,
+                    "/responsibilities/node/00000000-0000-4000-8000-000000000001?view=receipt&request_id=00000000-0000-4000-8000-000000000002",
+                    &GetHandler,
                 ),
-                (
-                    Method::GET,
-                    "/responsibilities/node/00000000-0000-4000-8000-000000000001/actions/00000000-0000-4000-8000-000000000002",
-                    &GetHandler::Receipt,
-                ),
-                (Method::POST, "/responsibilities/actions", &ActionHandler::Legacy),
-                (Method::POST, "/responsibilities/actions/v2", &ActionHandler::Guarded),
+                (Method::POST, "/responsibilities/actions", &ActionHandler),
+                (Method::POST, "/responsibilities/actions?version=2", &ActionHandler),
             ];
             for (method, suffix, handler) in handlers {
                 let path = format!("{prefix}{ROOT}{suffix}");
-                assert!(router.contains_compatible_route(method.clone(), &path));
+                assert!(router.contains_compatible_route(method.clone(), path.split('?').next().unwrap()));
                 let req = TestRequest::new(method, path).build();
                 let error = handler
                     .call(req, Params::new())
@@ -1255,25 +1280,21 @@ mod tests {
 
             let handlers: [(Method, &str, &dyn Operation); 8] = [
                 (Method::GET, "", &SummaryHandler),
-                (Method::GET, "/responsibilities", &ListHandler(CursorKind::Responsibilities)),
-                (Method::GET, "/active", &ListHandler(CursorKind::Active)),
+                (Method::GET, "/responsibilities", &ListHandler),
+                (Method::GET, "/responsibilities?view=active", &ListHandler),
+                (Method::GET, "/responsibilities/node/00000000-0000-4000-8000-000000000001", &GetHandler),
                 (
                     Method::GET,
-                    "/responsibilities/node/00000000-0000-4000-8000-000000000001",
-                    &GetHandler::Responsibility,
+                    "/responsibilities/node/00000000-0000-4000-8000-000000000001?view=diagnostics",
+                    &GetHandler,
                 ),
                 (
                     Method::GET,
-                    "/responsibilities/node/00000000-0000-4000-8000-000000000001/diagnostics",
-                    &GetHandler::Diagnostics,
+                    "/responsibilities/node/00000000-0000-4000-8000-000000000001?view=receipt&request_id=00000000-0000-4000-8000-000000000002",
+                    &GetHandler,
                 ),
-                (
-                    Method::GET,
-                    "/responsibilities/node/00000000-0000-4000-8000-000000000001/actions/00000000-0000-4000-8000-000000000002",
-                    &GetHandler::Receipt,
-                ),
-                (Method::POST, "/responsibilities/actions", &ActionHandler::Legacy),
-                (Method::POST, "/responsibilities/actions/v2", &ActionHandler::Guarded),
+                (Method::POST, "/responsibilities/actions", &ActionHandler),
+                (Method::POST, "/responsibilities/actions?version=2", &ActionHandler),
             ];
             for (method, suffix, handler) in handlers {
                 let req = TestRequest::new(method, format!("{ADMIN_PREFIX}{ROOT}{suffix}"))
@@ -1296,6 +1317,30 @@ mod tests {
                 publish_test_app_context(previous);
             }
         });
+    }
+
+    #[test]
+    fn enhanced_views_require_an_unambiguous_selection() {
+        let id = Uuid::from_u128(1);
+        let receipt = Uuid::from_u128(2);
+        let select = |query: &str| detail_operation(&format!("/responsibility{query}").parse().unwrap(), id);
+        assert!(matches!(select("").unwrap(), MrfOperation::Get { id: found } if found == id));
+        assert!(matches!(select("?view=diagnostics").unwrap(), MrfOperation::Diagnostics { id: found } if found == id));
+        assert!(matches!(
+            select(&format!("?request_id={receipt}&view=receipt")).unwrap(),
+            MrfOperation::Receipt { id: found, request_id } if found == id && request_id == receipt
+        ));
+        for query in [
+            "?view=receipt",
+            "?view=diagnostics&view=receipt",
+            "?view=diagnostics&request_id=invalid",
+            "?view=other",
+        ] {
+            assert!(select(query).is_err(), "{query}");
+        }
+        assert!(!guarded_action_query(&"/actions".parse().unwrap()).unwrap());
+        assert!(guarded_action_query(&"/actions?version=2".parse().unwrap()).unwrap());
+        assert!(guarded_action_query(&"/actions?version=2&version=1".parse().unwrap()).is_err());
     }
 
     #[test]
