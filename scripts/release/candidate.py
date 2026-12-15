@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 import zipfile
@@ -29,6 +30,7 @@ TARGETS = ("linux-x86_64-musl", "linux-aarch64-musl", "linux-x86_64-gnu", "linux
 LINUX = TARGETS[:4]
 DESKTOP = TARGETS[4:]
 MAX_MEMBER = 2 * 1024**3
+ARTIFACT_VISIBILITY_RETRIES = 5
 RECIPE_PATHS = (
     ".github/workflows/build.yml",
     ".github/workflows/release-candidate.yml",
@@ -330,12 +332,27 @@ def artifact_list(run_id):
     raise ValueError("too many candidate artifacts")
 
 
+def artifact_stream(artifact_id, retries_used):
+    # The listing can become visible before the ZIP. Keep the validated ID
+    # and spend only the remaining listing retries on opening that ZIP.
+    path = f"repos/{REPOSITORY}/actions/artifacts/{artifact_id}/zip"
+    while True:
+        try:
+            return github_stream(path)
+        except urllib.error.HTTPError as error:
+            if error.code != 404 or retries_used >= ARTIFACT_VISIBILITY_RETRIES:
+                raise
+            error.close()
+        time.sleep(2 ** retries_used)
+        retries_used += 1
+
+
 def download_artifact(run, name, destination):
     # A finalized upload can take time to appear in the REST listing. Retry only
     # absence; ambiguous identities and invalid metadata must fail immediately.
-    for attempt in range(6):
+    for attempt in range(ARTIFACT_VISIBILITY_RETRIES + 1):
         matches = [item for item in artifact_list(run["id"]) if item.get("name") == name]
-        if matches or attempt == 5:
+        if matches or attempt == ARTIFACT_VISIBILITY_RETRIES:
             break
         time.sleep(2 ** attempt)
     require(len(matches) == 1, "candidate artifact is absent or ambiguous")
@@ -344,7 +361,7 @@ def download_artifact(run, name, destination):
     destination.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as temp:
         archive_path = Path(temp) / "artifact.zip"
-        with archive_path.open("wb") as stream, github_stream(f"repos/{REPOSITORY}/actions/artifacts/{artifact['id']}/zip") as response:
+        with archive_path.open("wb") as stream, artifact_stream(artifact["id"], attempt) as response:
             received = 0
             for chunk in iter(lambda: response.read(1024 * 1024), b""):
                 received += len(chunk)

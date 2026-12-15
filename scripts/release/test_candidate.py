@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -53,7 +54,7 @@ class TransportTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "unsafe"):
                         candidate.download_artifact(run, "candidate", temp)
 
-    def test_download_waits_for_artifact_metadata_visibility(self):
+    def test_download_waits_for_metadata_then_retries_the_same_archive(self):
         import hashlib
         run = {"id": 70, "head_sha": "a" * 40}
         stream = io.BytesIO()
@@ -62,14 +63,32 @@ class TransportTests(unittest.TestCase):
         content = stream.getvalue()
         artifact = {"id": 90, "name": "candidate", "expired": False, "workflow_run": run,
                     "size_in_bytes": len(content), "digest": "sha256:" + hashlib.sha256(content).hexdigest()}
+        missing = urllib.error.HTTPError("https://example.invalid/archive", 404, "Not Found", {}, None)
         with tempfile.TemporaryDirectory() as temp, \
                 patch.object(candidate, "artifact_list", side_effect=[[], [artifact]]) as listing, \
                 patch("time.sleep") as sleep, \
-                patch.object(candidate, "github_stream", return_value=io.BytesIO(content)):
+                patch.object(candidate, "github_stream", side_effect=[missing, io.BytesIO(content)]) as download:
             self.assertEqual(candidate.download_artifact(run, "candidate", temp), artifact)
             self.assertEqual((Path(temp) / "record.json").read_bytes(), b"accepted")
             self.assertEqual(listing.call_count, 2)
-            sleep.assert_called_once_with(1)
+            self.assertEqual([call.args[0] for call in download.call_args_list], ["repos/rustfs/rustfs/actions/artifacts/90/zip"] * 2)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+
+    def test_archive_retry_shares_the_listing_budget_and_only_retries_not_found(self):
+        run = {"id": 70, "head_sha": "a" * 40}
+        artifact = {"id": 90, "name": "candidate", "expired": False, "workflow_run": run,
+                    "size_in_bytes": 100, "digest": "sha256:" + "0" * 64}
+        for code, delays in ((404, [1, 2, 4, 8, 16]), (403, [1])):
+            errors = [urllib.error.HTTPError("https://example.invalid/archive", code, "unavailable", {}, None) for _ in delays]
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as temp, \
+                    patch.object(candidate, "artifact_list", side_effect=[[], [artifact]]), \
+                    patch("time.sleep") as sleep, patch.object(candidate, "github_stream", side_effect=errors) as download:
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    candidate.download_artifact(run, "candidate", temp)
+                self.assertIs(caught.exception, errors[-1])
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], delays)
+                self.assertEqual(download.call_count, len(errors))
+                self.assertEqual(list(Path(temp).iterdir()), [])
 
     def test_missing_artifact_remains_a_bounded_failure(self):
         run = {"id": 70, "head_sha": "a" * 40}
