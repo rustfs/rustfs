@@ -1019,7 +1019,8 @@ impl LocalDisk {
                                 .iter()
                                 .any(|v| v.header.version_id.unwrap_or_default() != version_id)
                         {
-                            nmeta.data.update(old_inline_buf);
+                            // Keep the validated tail alive without copying every previous inline shard.
+                            nmeta.data = old_file.bytes.slice_ref(old_inline_buf).into();
                         }
                         xlmeta = nmeta;
                     } else {

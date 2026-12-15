@@ -14,6 +14,7 @@
 
 use crate::error::{Error, Result};
 use crate::filemeta::msgp_decode::{MAX_MSGP_ELEMENT_SIZE, prealloc_hint};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::HashSet;
@@ -21,7 +22,26 @@ use std::io::Cursor;
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct InlineData(Vec<u8>);
+pub struct InlineData(#[serde(with = "inline_sequence")] Bytes);
+
+// Bytes defaults to a binary blob. Preserve the Vec<u8> sequence used by older Serde readers.
+mod inline_sequence {
+    use super::*;
+
+    pub(super) fn serialize<S: serde::Serializer>(value: &Bytes, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        value.as_ref().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Bytes, D::Error> {
+        Vec::<u8>::deserialize(deserializer).map(Bytes::from)
+    }
+}
+
+impl From<Bytes> for InlineData {
+    fn from(bytes: Bytes) -> Self {
+        Self(bytes)
+    }
+}
 
 const INLINE_DATA_VER: u8 = 1;
 type InlineEntries<'a> = SmallVec<[(&'a str, &'a [u8]); 4]>;
@@ -152,11 +172,28 @@ impl InlineData {
     fn encode_entries<'a>(entries: &[(&'a str, &'a [u8])], appended: Option<(&'a str, &'a [u8])>) -> Result<Self> {
         let count = u32::try_from(entries.len() + usize::from(appended.is_some())).map_err(Error::other)?;
         let items = entries.iter().copied().chain(appended);
-        let capacity = items.clone().try_fold(6_usize, |size, (key, value)| {
-            // A string and binary value each need at most five header bytes.
+        // Bytes can adopt a full Vec without allocating a separate owner. Include the
+        // version byte and the exact MessagePack map, string and binary prefix lengths.
+        let map_prefix = match count {
+            0..=15 => 1,
+            16..=65535 => 3,
+            _ => 5,
+        };
+        let capacity = items.clone().try_fold(1_usize + map_prefix, |size, (key, value)| {
+            let key_prefix = match key.len() {
+                0..=31 => 1,
+                32..=255 => 2,
+                256..=65535 => 3,
+                _ => 5,
+            };
+            let value_prefix = match value.len() {
+                0..=255 => 2,
+                256..=65535 => 3,
+                _ => 5,
+            };
             size.checked_add(key.len())
                 .and_then(|size| size.checked_add(value.len()))
-                .and_then(|size| size.checked_add(10))
+                .and_then(|size| size.checked_add(key_prefix + value_prefix))
                 .ok_or_else(|| Error::other("InlineData encoded size overflow"))
         })?;
         let mut encoded = Vec::with_capacity(capacity);
@@ -166,17 +203,17 @@ impl InlineData {
             rmp::encode::write_str(&mut encoded, key)?;
             rmp::encode::write_bin(&mut encoded, value)?;
         }
-        Ok(Self(encoded))
+        Ok(Self(encoded.into()))
     }
 
     pub fn new() -> Self {
-        Self(Vec::new())
+        Self(Bytes::new())
     }
     pub fn update(&mut self, buf: &[u8]) {
-        self.0 = buf.to_vec()
+        self.0 = Bytes::copy_from_slice(buf)
     }
     pub fn as_slice(&self) -> &[u8] {
-        self.0.as_slice()
+        self.0.as_ref()
     }
     pub fn version_ok(&self) -> bool {
         Self::version_ok_slice(&self.0)
@@ -372,6 +409,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_inline_slice_keeps_its_owner_and_detaches_on_replacement() {
+        let file = Bytes::from(b"header\x01\x81\xa1a\xc4\x01A".to_vec());
+        let tail = file.slice(6..);
+        let mut data = InlineData::from(tail.clone());
+        assert_eq!(data.as_slice().as_ptr(), tail.as_ptr());
+        let saved = data.clone();
+        drop(file);
+        drop(tail);
+        data.replace("a", b"B".to_vec()).expect("replace inline value");
+        assert_eq!(data.as_slice(), b"\x01\x81\xa1a\xc4\x01B");
+        assert_eq!(saved.as_slice(), b"\x01\x81\xa1a\xc4\x01A");
+    }
+
+    #[test]
+    fn encoded_inline_maps_have_no_spare_capacity_at_msgpack_boundaries() {
+        let check = |entries: &[(&str, &[u8])]| {
+            let data = InlineData::encode_entries(entries, None).expect("encode inline map");
+            let raw = Vec::from(data.0);
+            assert_eq!(raw.len(), raw.capacity(), "inline data should fit one allocation");
+        };
+        for count in [0, 1, 15, 16, 65535, 65536] {
+            check(&vec![("k", b"".as_slice()); count]);
+        }
+        for len in [1, 31, 32, 255, 256, 65535, 65536] {
+            let key = "k".repeat(len);
+            check(&[(&key, &vec![1; len])]);
+        }
+    }
+
+    #[test]
+    fn inline_serde_matches_the_legacy_byte_sequence() {
+        for raw in [b"".as_slice(), b"\x01\x81\xa1a\xc4\x03\x00\x80\xff"] {
+            let data = InlineData::from(Bytes::copy_from_slice(raw));
+            let legacy = rmp_serde::to_vec(&raw.to_vec()).expect("legacy sequence");
+            assert_eq!(rmp_serde::to_vec(&data).expect("inline sequence"), legacy);
+            assert_eq!(rmp_serde::from_slice::<InlineData>(&legacy).expect("legacy read"), data);
+            assert_eq!(serde_json::to_vec(&data).expect("JSON"), serde_json::to_vec(raw).expect("legacy JSON"));
+        }
+    }
+
+    #[test]
     fn inline_lookup_prefers_primary_and_only_uses_fallback_after_a_valid_scan() {
         let raw = b"\x01\x83\xa1a\xc4\x01A\xa1a\xc4\x01B\xa1n\xc4\x01N";
         assert_eq!(InlineData::find_slice_in_raw(raw, "n", Some("a")).unwrap(), Some(b"N".as_slice()));
@@ -382,7 +460,7 @@ mod tests {
     #[test]
     fn inline_replace_preserves_order_duplicate_keys_and_wire_bytes() {
         let old = b"\x01\x83\xa1a\xc4\x01A\xa1b\xc4\x01B\xa1a\xc4\x01C";
-        let data = InlineData(old.to_vec());
+        let data = InlineData(Bytes::from_static(old));
 
         let replaced = data.with_replaced("a", b"new", None).expect("replace both matching entries");
         assert_eq!(replaced.as_slice(), b"\x01\x83\xa1a\xc4\x03new\xa1b\xc4\x01B\xa1a\xc4\x03new");
@@ -391,7 +469,7 @@ mod tests {
         assert_eq!(appended.as_slice(), b"\x01\x84\xa1a\xc4\x01A\xa1b\xc4\x01B\xa1a\xc4\x01C\xa1c\xc4\x00");
         assert_eq!(data.as_slice(), old);
 
-        let mut truncated = InlineData(old[..old.len() - 1].to_vec());
+        let mut truncated = InlineData(Bytes::copy_from_slice(&old[..old.len() - 1]));
         assert!(truncated.replace("a", b"new".to_vec()).is_err());
         assert_eq!(truncated.as_slice(), &old[..old.len() - 1]);
     }
@@ -411,7 +489,7 @@ mod tests {
     #[test]
     fn remove_two_keeps_empty_inline_maps_unchanged() {
         for wire in [&[][..], &[INLINE_DATA_VER][..], &[INLINE_DATA_VER, 0x80][..]] {
-            let mut data = InlineData(wire.to_vec());
+            let mut data = InlineData(Bytes::copy_from_slice(wire));
             assert!(!data.remove_two(Uuid::nil(), Uuid::from_u128(1)).expect("empty map"));
             assert_eq!(data.as_slice(), wire);
         }
