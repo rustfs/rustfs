@@ -274,6 +274,27 @@ pub(crate) fn as_lazy_local_file_writer_mut(writer: &mut dyn DiskFileWriter) -> 
     inner_any.downcast_mut::<local::LazyLocalFileWriter>()
 }
 
+/// Returns `true` when the current task is outside any background resource scope
+/// so foreground `FileWriter`s (`LazyLocalFileWriter` and foreground `O_DIRECT`)
+/// can coalesce small network chunks via [`write_file_writer_bytes`] without
+/// allocating uncharged staging memory during background jobs.
+pub fn can_coalesce_file_writer_bytes(_writer: &mut FileWriter) -> bool {
+    current_resource_unit().is_none()
+}
+
+/// Write an owned `Bytes` chunk to a `FileWriter`, handing ownership directly to
+/// `LazyLocalFileWriter::write_all_bytes` when backed by a local disk so staging
+/// writes avoid `AsyncWrite::poll_write`'s intermediate `Bytes::copy_from_slice`.
+pub async fn write_file_writer_bytes(writer: &mut FileWriter, payload: Bytes) -> std::io::Result<()> {
+    if payload.is_empty() {
+        return Ok(());
+    }
+    if let Some(local) = as_lazy_local_file_writer_mut(writer.as_mut()) {
+        return local.write_all_bytes(payload).await;
+    }
+    tokio::io::AsyncWriteExt::write_all(writer, &payload).await
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotLeaseToken(Uuid);
 

@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::erasure::codec::buffer_pool::ec_vec_pool;
 use crate::erasure::codec::shard_buf::ShardBuf;
+use rustfs_rio::buffer_pool::ShardedBufferPool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RustfsCodecDecodeWorkspace {
@@ -39,17 +41,36 @@ impl RustfsCodecDecodeWorkspace {
 /// cost more than the overlap saved.
 const BUFFERS_PER_SLOT: usize = 2;
 
-#[derive(Debug, Default)]
 pub(crate) struct ShardBufferPool {
     buffers: Vec<Vec<ShardBuf>>,
+    pool: &'static ShardedBufferPool<Vec<u8>>,
+}
+
+impl std::fmt::Debug for ShardBufferPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardBufferPool")
+            .field("buffers", &self.buffers)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for ShardBufferPool {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl ShardBufferPool {
     #[inline]
     pub(crate) fn new(slot_count: usize) -> Self {
+        Self::with_pool(slot_count, ec_vec_pool())
+    }
+
+    #[inline]
+    pub(crate) fn with_pool(slot_count: usize, pool: &'static ShardedBufferPool<Vec<u8>>) -> Self {
         let mut buffers = Vec::with_capacity(slot_count);
         buffers.resize_with(slot_count, Vec::new);
-        Self { buffers }
+        Self { buffers, pool }
     }
 
     #[inline]
@@ -72,7 +93,10 @@ impl ShardBufferPool {
     #[inline]
     pub(crate) fn take(&mut self, index: usize, len: usize) -> ShardBuf {
         self.ensure_slots(index + 1);
-        let mut buf = self.buffers[index].pop().unwrap_or_else(|| ShardBuf::with_capacity(len));
+        let pool = self.pool;
+        let mut buf = self.buffers[index]
+            .pop()
+            .unwrap_or_else(|| ShardBuf::with_capacity_in_pool(len, pool));
         buf.clear();
         if buf.capacity() < len {
             buf.reserve_exact(len - buf.len());
@@ -82,11 +106,13 @@ impl ShardBufferPool {
 
     #[inline]
     /// Returns `buf` to the slot; beyond `BUFFERS_PER_SLOT` the smallest
-    /// buffer is dropped so a slot never holds more than two generations.
+    /// buffer is recycled to the cross-request shard pool so a slot never
+    /// holds more than two generations.
     pub(crate) fn put(&mut self, index: usize, mut buf: ShardBuf) {
         // Recycle the allocation without pinning a frame and its read budget.
         buf.clear();
         self.ensure_slots(index + 1);
+        let pool = self.pool;
         let slot = &mut self.buffers[index];
         slot.push(buf);
         if slot.len() > BUFFERS_PER_SLOT {
@@ -96,7 +122,9 @@ impl ShardBufferPool {
                 .min_by_key(|(_, buf)| buf.capacity())
                 .map(|(i, _)| i)
                 .unwrap_or(0);
-            slot.swap_remove(smallest);
+            if let Some(vec) = slot.swap_remove(smallest).into_recyclable_heap_vec() {
+                pool.checkin(vec);
+            }
         }
     }
 
@@ -110,6 +138,18 @@ impl ShardBufferPool {
     #[cfg(test)]
     fn stored_capacity(&self, index: usize) -> Option<usize> {
         self.buffers.get(index).and_then(|slot| slot.last().map(ShardBuf::capacity))
+    }
+}
+
+impl Drop for ShardBufferPool {
+    fn drop(&mut self) {
+        for mut slot in self.buffers.drain(..) {
+            for buf in slot.drain(..) {
+                if let Some(vec) = buf.into_recyclable_heap_vec() {
+                    self.pool.checkin(vec);
+                }
+            }
+        }
     }
 }
 
@@ -194,5 +234,52 @@ mod tests {
 
         assert_eq!(grown.len(), 0);
         assert!(grown.capacity() >= 8, "a too-small reused slot must grow to the requested capacity");
+    }
+
+    #[test]
+    fn dropping_shard_buffer_pool_recycles_page_sized_heap_buffers_across_requests() {
+        use std::sync::LazyLock;
+
+        static TEST_POOL: LazyLock<ShardedBufferPool<Vec<u8>>> =
+            LazyLock::new(|| ShardedBufferPool::new(4096, 1024 * 1024, 4, 2 * 1024 * 1024));
+
+        let mut first_pool = ShardBufferPool::with_pool(1, &TEST_POOL);
+        let mut buf = first_pool.take(0, 65_536);
+        buf.extend_from_slice(&[0x7Cu8; 16_384]);
+        let original_cap = buf.capacity();
+        let original_ptr = buf.as_slice().as_ptr();
+        first_pool.put(0, buf);
+        assert_eq!(TEST_POOL.retained_bytes(), 0);
+        drop(first_pool);
+        assert_eq!(
+            TEST_POOL.retained_bytes(),
+            original_cap,
+            "dropping ShardBufferPool must return heap slabs to its backing ShardedBufferPool"
+        );
+
+        let mut second_pool = ShardBufferPool::with_pool(1, &TEST_POOL);
+        let recycled = second_pool.take(0, 65_536);
+        assert_eq!(recycled.len(), 0);
+        assert_eq!(recycled.capacity(), original_cap);
+        assert_eq!(
+            recycled.as_slice().as_ptr(),
+            original_ptr,
+            "second ShardBufferPool must reuse the exact slab returned on drop"
+        );
+        assert_eq!(TEST_POOL.retained_bytes(), 0);
+        let frame = bytes::Bytes::from(vec![0x5Au8; 1024]);
+        let mut recycled = recycled;
+        recycled.append_verified(frame.clone());
+        assert!(!frame.is_unique());
+        let raw_vec = recycled
+            .into_recyclable_heap_vec()
+            .expect("heap shard must yield its recyclable scratch Vec");
+        assert!(
+            frame.is_unique(),
+            "into_recyclable_heap_vec must drop attached verified frames without copying"
+        );
+        assert!(raw_vec.is_empty());
+        assert_eq!(raw_vec.as_ptr(), original_ptr);
+        TEST_POOL.checkin(raw_vec);
     }
 }

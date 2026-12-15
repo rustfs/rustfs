@@ -21,6 +21,7 @@ use crate::diagnostics::get::{
 };
 use crate::disk::error::Error as DiskError;
 use crate::erasure::codec::bridge::{ErasureDecodeEngine, GET_RECONSTRUCT_OUTCOME_SKIP_DATA_COMPLETE};
+use crate::erasure::codec::buffer_pool::{checkout_ec_vec, return_ec_vec};
 use crate::set_disk::shard_source::{ShardStripeSource, StripeReadState};
 use std::collections::VecDeque;
 use std::io;
@@ -225,7 +226,11 @@ where
     }
 
     fn push_reusable_output_buf(&mut self, mut buf: Vec<u8>) {
-        if buf.capacity() == 0 || self.reusable_output_bufs.len() >= self.max_reusable_output_bufs() {
+        if buf.capacity() == 0 {
+            return;
+        }
+        if self.reusable_output_bufs.len() >= self.max_reusable_output_bufs() {
+            return_ec_vec(buf);
             return;
         }
         buf.clear();
@@ -488,7 +493,17 @@ async fn run_fill_worker<S, E>(
             reusable_buffers: request.reusable_buffers,
         })
         .await;
-        let _ = response.send(result);
+        if let Err(unsent) = response.send(result) {
+            if let Ok(Some(buf)) = unsent.result {
+                return_ec_vec(buf);
+            }
+            for buf in unsent.queued_buffers {
+                return_ec_vec(buf);
+            }
+            for buf in unsent.reusable_buffers {
+                return_ec_vec(buf);
+            }
+        }
     }
 }
 
@@ -528,7 +543,9 @@ where
     let mut state = source.read_next_stripe().await;
     record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_STRIPE_READ, stripe_read_stage_start);
     let decode_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-    let mut output_buf = reusable_buffers.pop().unwrap_or_default();
+    let mut output_buf = reusable_buffers
+        .pop()
+        .unwrap_or_else(|| checkout_ec_vec(engine.block_size().min(remaining)));
     let result = match decode_stripe_into(
         metrics_path,
         stage_metrics_enabled,
@@ -560,7 +577,9 @@ where
             let mut state = source.read_next_stripe().await;
             record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_STRIPE_READ, stripe_read_stage_start);
             let decode_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-            let mut queued_buf = reusable_buffers.pop().unwrap_or_default();
+            let mut queued_buf = reusable_buffers
+                .pop()
+                .unwrap_or_else(|| checkout_ec_vec(engine.block_size().min(remaining_after_first)));
             let queued_result = decode_stripe_into(
                 metrics_path,
                 stage_metrics_enabled,
@@ -612,6 +631,13 @@ where
         }
         if let Some(worker) = self.worker.take() {
             worker.task.abort();
+        }
+        return_ec_vec(std::mem::take(&mut self.output_buf));
+        for buf in self.reusable_output_bufs.drain(..) {
+            return_ec_vec(buf);
+        }
+        for buf in self.prefetched_bufs.drain(..) {
+            return_ec_vec(buf);
         }
     }
 }

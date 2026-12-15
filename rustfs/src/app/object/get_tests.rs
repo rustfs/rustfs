@@ -5898,6 +5898,44 @@ async fn get_object_reader_stream_bounds_multi_chunk_final_read() {
     assert_eq!(body, vec![b'a'; 65]);
 }
 
+#[test]
+fn pooled_get_stream_read_buf_never_returns_split_tails_and_recycles_full_windows() {
+    use std::sync::LazyLock;
+
+    static TEST_POOL: LazyLock<rustfs_rio::buffer_pool::ShardedBufferPool<bytes::BytesMut>> =
+        LazyLock::new(|| rustfs_rio::buffer_pool::ShardedBufferPool::new(4096, 1024 * 1024, 2, 2 * 1024 * 1024));
+
+    let mut read_buf = PooledGetStreamReadBuf::with_pool(&TEST_POOL);
+    read_buf.ensure_capacity(16_384);
+    let orig_ptr = read_buf.inner.as_ptr();
+    let orig_cap = read_buf.capacity();
+    read_buf.inner.extend_from_slice(&[0xABu8; 16_384]);
+
+    // Full-window read detaches the unsplit buffer and returns it once `chunk` drops.
+    let chunk = read_buf.take_chunk(16_384, 32_768);
+    assert_eq!(TEST_POOL.retained_bytes(), 0);
+    drop(chunk);
+    assert_eq!(TEST_POOL.retained_bytes(), orig_cap);
+
+    // Partial read splits the slab (`offset > 0`): dropping `read_buf` and `partial`
+    // must NOT park the split tail in `TEST_POOL`.
+    read_buf.ensure_capacity(16_384);
+    assert_eq!(read_buf.inner.as_ptr(), orig_ptr);
+    read_buf.inner.extend_from_slice(&[0xCDu8; 4096]);
+    let partial = read_buf.take_chunk(16_384, 32_768);
+    assert_eq!(partial.len(), 4096);
+    drop(partial);
+    drop(read_buf);
+    assert_eq!(TEST_POOL.retained_bytes(), 0, "split tail must never be checked back into the pool");
+
+    // Terminal `clear_and_release` on an unsplit buffer returns it to the pool.
+    let mut eof_buf = PooledGetStreamReadBuf::with_pool(&TEST_POOL);
+    eof_buf.ensure_capacity(8192);
+    let eof_cap = eof_buf.capacity();
+    eof_buf.clear_and_release();
+    assert_eq!(TEST_POOL.retained_bytes(), eof_cap);
+}
+
 // Serial with the capture test below: both drive the same short-EOF log
 // callsite, and `tracing` caches callsite interest process-wide. Running
 // this one concurrently on a thread with no subscriber re-caches that

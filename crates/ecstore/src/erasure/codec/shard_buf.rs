@@ -341,8 +341,12 @@ impl ShardBuf {
     }
 
     /// An empty buffer with room for `capacity` bytes: an arena block when an
-    /// arena is installed and the block fits, otherwise heap memory.
+    /// arena is installed and the block fits, otherwise a pooled or fresh heap allocation.
     pub fn with_capacity(capacity: usize) -> Self {
+        Self::with_capacity_in_pool(capacity, crate::erasure::codec::buffer_pool::ec_vec_pool())
+    }
+
+    pub(crate) fn with_capacity_in_pool(capacity: usize, pool: &rustfs_rio::buffer_pool::ShardedBufferPool<Vec<u8>>) -> Self {
         if let Some(arena) = shard_arena()
             && capacity <= arena.block_len()
             && let Some(block) = arena.alloc()
@@ -351,7 +355,7 @@ impl ShardBuf {
                 storage: Storage::Arena { block, len: 0 },
             };
         }
-        Self::with_heap_capacity(capacity)
+        Self::from_vec(pool.checkout(capacity))
     }
 
     /// An empty heap buffer with room for `capacity` bytes.
@@ -364,6 +368,16 @@ impl ShardBuf {
     pub fn from_vec(vec: Vec<u8>) -> Self {
         Self {
             storage: Storage::Heap(HeapShard::new(vec)),
+        }
+    }
+
+    /// Extracts the underlying scratch `Vec<u8>` for pool recycling (dropping any
+    /// attached `Bytes` frame without copying), or returns `None` (releasing the
+    /// arena block back to its arena) when arena-backed.
+    pub(crate) fn into_recyclable_heap_vec(self) -> Option<Vec<u8>> {
+        match self.storage {
+            Storage::Heap(heap) => Some(heap.buffer),
+            Storage::Arena { .. } => None,
         }
     }
 
