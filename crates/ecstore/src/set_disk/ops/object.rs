@@ -12013,7 +12013,60 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             // Self-copy with a data reader: write tier data back locally (de-tiering).
             // Handles `mc cp --storage-class STANDARD obj obj` on a transitioned object.
             if let Some(mut put_reader) = src_info.put_object_reader.take() {
+                // A rewrite replaces the version's payload and metadata, so it
+                // is never admitted onto an actively locked version, even for
+                // an authorized replication request. The narrow lock-category
+                // update a locked replica may take is the metadata-only path's
+                // to make; a rewrite would re-derive payload-bound metadata
+                // (encryption material, tier state) the locked version keeps.
+                // The slot judged is the one `put_object` replaces.
+                let replaced_version_id = dst_opts.version_id.clone().or_else(|| {
+                    (!dst_opts.versioned
+                        && dst_opts
+                            .object_lock_config_snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| !matches!(snapshot.state(), ObjectLockConfigState::ConfirmedAbsent)))
+                    .then(|| Uuid::nil().to_string())
+                });
+                if let Some(version_id) = replaced_version_id
+                    && !is_meta_bucketname(dst_bucket)
+                {
+                    let object_lock_config = dst_opts
+                        .object_lock_config_snapshot
+                        .as_deref()
+                        .ok_or_else(|| Error::other("destructive copy is missing its Object Lock configuration snapshot"))?;
+                    let current = self
+                        .get_object_info(
+                            dst_bucket,
+                            dst_object,
+                            &ObjectOptions {
+                                version_id: Some(version_id),
+                                no_lock: true,
+                                metadata_cache_safe: false,
+                                versioned: dst_opts.versioned,
+                                version_suspended: dst_opts.version_suspended,
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    match current {
+                        Ok(existing)
+                            if check_object_lock_for_deletion_with_state(object_lock_config.state(), &existing, false)?
+                                .is_some() =>
+                        {
+                            return Err(StorageError::PrefixAccessDenied(dst_bucket.to_string(), dst_object.to_string()));
+                        }
+                        Ok(_) => {}
+                        Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                // The copy assembled the destination metadata on the source:
+                // content headers, tags, lock state, and the encryption
+                // material sealing the rewritten bytes. The destination
+                // options carry none of it.
                 let mut put_opts = dst_opts.clone();
+                put_opts.user_defined = crate::store::materialized_copy_user_defined(&src_info.user_defined);
                 put_opts.inherit_shard_integrity(src_info);
                 return self.put_object(dst_bucket, dst_object, &mut put_reader, &put_opts).await;
             }
@@ -18825,6 +18878,104 @@ mod replication_lww_tests {
             Some("blue"),
             "an unlocked version still takes the whole replacement metadata"
         );
+    }
+
+    /// The copy source of a same-version self-copy that rewrites the payload
+    /// (an encrypted or tiered source cannot take the metadata-only commit).
+    async fn rewriting_copy_source(set_disks: &Arc<SetDisks>, bucket: &str, object: &str, version_id: &str) -> ObjectInfo {
+        let mut source = version_info(set_disks, bucket, object, version_id).await;
+        source.metadata_only = false;
+        let tags = source.user_tags.to_string();
+        let user_defined = Arc::make_mut(&mut source.user_defined);
+        user_defined.insert("x-amz-meta-color".to_string(), "blue".to_string());
+        // The copy handler carries the effective tags in the metadata map.
+        if !tags.is_empty() {
+            user_defined.insert(AMZ_OBJECT_TAGGING.to_string(), tags);
+        }
+        source.put_object_reader = Some(PutObjReader::from_vec(b"rewritten-body".to_vec()));
+        source
+    }
+
+    /// A rewriting self-copy onto a version locked only by a legal hold must
+    /// not clear the hold. The rewrite replaces the whole version, so it is
+    /// refused on a locked version instead of being judged from metadata it
+    /// may not carry.
+    #[tokio::test]
+    async fn replication_rewriting_copy_onto_legal_hold_version_is_refused() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "lww-copy-rewrite-held";
+        let object = "object";
+        let version_id = Uuid::new_v4().to_string();
+        make_bucket(&disk_stores, bucket).await;
+        let mut held = HashMap::new();
+        held.insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(), "ON".to_string());
+        insert_str(&mut held, SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, T_OLD.to_string());
+        put_version(&set_disks, bucket, object, &version_id, &versioned_opts(&version_id, held)).await;
+        let seeded = version_info(&set_disks, bucket, object, &version_id).await;
+
+        let mut source = rewriting_copy_source(&set_disks, bucket, object, &version_id).await;
+        let err = set_disks
+            .copy_object(
+                bucket,
+                object,
+                bucket,
+                object,
+                &mut source,
+                &versioned_opts(&version_id, HashMap::new()),
+                &replication_copy_opts(&version_id, T_NEW),
+            )
+            .await
+            .expect_err("a rewriting copy must not replace a version under legal hold");
+        assert!(matches!(err, StorageError::PrefixAccessDenied(_, _)), "unexpected error: {err}");
+
+        let info = version_info(&set_disks, bucket, object, &version_id).await;
+        assert_eq!(
+            info.user_defined
+                .get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD)
+                .map(String::as_str),
+            Some("ON"),
+            "the legal hold must survive a refused rewrite"
+        );
+        assert_eq!(info.user_defined, seeded.user_defined);
+        assert_eq!(info.etag, seeded.etag);
+        assert_eq!(info.mod_time, seeded.mod_time);
+    }
+
+    /// A rewriting self-copy onto an unlocked version writes the metadata the
+    /// copy assembled, not the destination options' (empty) metadata map:
+    /// dropping it would lose tags, content headers, lock state, and the
+    /// encryption material sealing the rewritten bytes.
+    #[tokio::test]
+    async fn replication_rewriting_copy_onto_unlocked_version_keeps_copy_metadata() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "lww-copy-rewrite-unlocked";
+        let object = "object";
+        let version_id = Uuid::new_v4().to_string();
+        make_bucket(&disk_stores, bucket).await;
+        let mut seeded = HashMap::new();
+        seeded.insert("content-type".to_string(), "text/plain".to_string());
+        seeded.insert(AMZ_OBJECT_TAGGING.to_string(), "team=storage".to_string());
+        put_version(&set_disks, bucket, object, &version_id, &versioned_opts(&version_id, seeded)).await;
+
+        let mut source = rewriting_copy_source(&set_disks, bucket, object, &version_id).await;
+        set_disks
+            .copy_object(
+                bucket,
+                object,
+                bucket,
+                object,
+                &mut source,
+                &versioned_opts(&version_id, HashMap::new()),
+                &replication_copy_opts(&version_id, T_NEW),
+            )
+            .await
+            .expect("a rewriting copy reaches an unlocked version");
+
+        let info = version_info(&set_disks, bucket, object, &version_id).await;
+        assert_eq!(info.size, b"rewritten-body".len() as i64, "the rewrite replaces the payload");
+        assert_eq!(info.user_defined.get("x-amz-meta-color").map(String::as_str), Some("blue"));
+        assert_eq!(info.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(info.user_tags.as_str(), "team=storage");
     }
 }
 

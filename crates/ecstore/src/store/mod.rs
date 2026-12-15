@@ -465,7 +465,7 @@ mod object;
 pub use object::DeleteAfterObjectLockSnapshotBarrier;
 pub(crate) use object::{
     DecommissionFixedReadAnchor, ObjectLockDiagGuard, RemoteTuplePublicationCommitGuard, RemoteTuplePublicationFence,
-    SourceCleanupMutationFence, tiered_data_movement_source_matches,
+    SourceCleanupMutationFence, materialized_copy_user_defined, tiered_data_movement_source_matches,
 };
 pub use object::{
     PrepareSelectObjectSnapshotError, PreparedGetObjectReader, SelectObjectSnapshot, SelectObjectSnapshotReadError,
