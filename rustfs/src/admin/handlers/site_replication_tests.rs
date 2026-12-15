@@ -650,6 +650,61 @@ async fn durable_iam_state_apply_iam_item_serializes_a_concurrent_older_grant_an
     clear_seeded_state().await;
 }
 
+/// A user item as a MinIO peer marshals it: every change slot present, the unused ones null.
+fn minio_user_item(access_key: &str, user_req: serde_json::Value, updated_at: OffsetDateTime) -> SRIAMItem {
+    let updated_at = updated_at
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("format updatedAt");
+    serde_json::from_value(serde_json::json!({
+        "type": "iam-user",
+        "name": "",
+        "policy": null,
+        "policyMapping": null,
+        "groupInfo": null,
+        "credentialChange": null,
+        "serviceAccountChange": null,
+        "stsCredential": null,
+        "iamUser": { "accessKey": access_key, "isDeleteReq": false, "userReq": user_req },
+        "externalUser": null,
+        "updatedAt": updated_at
+    }))
+    .expect("a MinIO user item must deserialize")
+}
+
+/// MinIO replicates `mc admin user disable` and `enable` as a user item whose request carries the
+/// status alone (`secretKey` is marshalled with `omitempty`). The member changes the account
+/// status and keeps the secret key it already holds.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_apply_minio_status_only_user_item_keeps_the_secret_key() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let access_key = "sr-minio-status-account";
+    let secret_key = "minio-status-secret-123";
+    let created_at = OffsetDateTime::now_utc() - time::Duration::hours(2);
+    apply_iam_item(minio_user_item(
+        access_key,
+        serde_json::json!({ "secretKey": secret_key, "status": "enabled" }),
+        created_at,
+    ))
+    .await
+    .expect("create");
+
+    for (minutes, status, stored) in [(10, "disabled", "off"), (20, "enabled", "on")] {
+        let changed_at = created_at + time::Duration::minutes(minutes);
+        apply_iam_item(minio_user_item(access_key, serde_json::json!({ "status": status }), changed_at))
+            .await
+            .unwrap_or_else(|err| panic!("the `{status}` change must apply: {err:?}"));
+        let identity = iam.get_user(access_key).await.expect("user");
+        assert_eq!(identity.credentials.status, stored, "{status}");
+        assert_eq!(identity.credentials.secret_key, secret_key, "`{status}` must not touch the secret key");
+        assert_eq!(identity.update_at, Some(changed_at), "{status}");
+    }
+
+    clear_seeded_state().await;
+}
+
 /// Review finding on rustfs#7195: a replicated delete followed by the
 /// delayed delivery of the older create must not resurrect the entity,
 /// and the mark that fences it is committed by the same transaction that
@@ -1303,6 +1358,75 @@ fn test_build_join_peers_does_not_downgrade_local_https_tls_modes() {
         assert_eq!(local.ca_cert_pem, ca_cert_pem);
         assert!(validate_join_peer_snapshot(&peers).is_ok());
     }
+}
+
+fn ilm_expiry_group_state(enabled: bool) -> (PeerInfo, SiteReplicationState) {
+    let local = PeerInfo {
+        deployment_id: "local-deployment".to_string(),
+        replicate_ilm_expiry: enabled,
+        ..peer("local", "https://local.example.com")
+    };
+    let member = PeerInfo {
+        deployment_id: "member-deployment".to_string(),
+        replicate_ilm_expiry: enabled,
+        ..peer("member", "https://member.example.com")
+    };
+    let state = SiteReplicationState {
+        peers: BTreeMap::from([
+            ("local-deployment".to_string(), local.clone()),
+            ("member-deployment".to_string(), member),
+        ]),
+        ..SiteReplicationState::default()
+    };
+    (local, state)
+}
+
+fn grow_sites() -> Vec<PeerSite> {
+    ["local", "member", "new"]
+        .into_iter()
+        .map(|name| PeerSite {
+            name: name.to_string(),
+            endpoint: format!("https://{name}.example.com"),
+            ..PeerSite::default()
+        })
+        .collect()
+}
+
+fn ilm_expiry_by_name(peers: &BTreeMap<String, PeerInfo>) -> BTreeMap<String, bool> {
+    peers
+        .values()
+        .map(|peer| (peer.name.clone(), peer.replicate_ilm_expiry))
+        .collect()
+}
+
+// Growing a group that replicates ILM expiry without repeating `replicateILMExpiry` keeps the
+// setting on every current member, the local one included, and the new site takes it too.
+#[test]
+fn test_build_join_peers_grow_keeps_group_ilm_expiry_replication() {
+    let (local, state) = ilm_expiry_group_state(true);
+
+    let peers = build_join_peers(&state, &local, grow_sites(), false);
+
+    assert_eq!(
+        ilm_expiry_by_name(&peers),
+        BTreeMap::from([
+            ("local".to_string(), true),
+            ("member".to_string(), true),
+            ("new".to_string(), true)
+        ])
+    );
+}
+
+// Add can turn the setting on for the whole group but never off; a group without it stays without.
+#[test]
+fn test_build_join_peers_grow_applies_requested_ilm_expiry_replication() {
+    let (local, state) = ilm_expiry_group_state(false);
+
+    let unchanged = build_join_peers(&state, &local, grow_sites(), false);
+    let enabled = build_join_peers(&state, &local, grow_sites(), true);
+
+    assert!(unchanged.values().all(|peer| !peer.replicate_ilm_expiry));
+    assert!(enabled.values().all(|peer| peer.replicate_ilm_expiry));
 }
 
 #[test]
@@ -2118,20 +2242,24 @@ async fn test_site_replicator_policy_allows_object_lock_replication() {
     );
 }
 
-/// The shipped replicator policy with the governance-bypass action taken out: what a site that
-/// created the account before the grant existed still has in IAM.
-fn site_replicator_policy_without_governance_bypass() -> Policy {
+/// The shipped replicator policy with one action taken out: what a site that created the account
+/// before that grant existed still has in IAM.
+fn site_replicator_policy_without(action_name: &str) -> Policy {
     let mut value = serde_json::to_value(site_replicator_service_account_policy().expect("policy should parse"))
         .expect("policy should serialize");
     let mut removed = 0;
     for statement in value["Statement"].as_array_mut().expect("statements") {
         let actions = statement["Action"].as_array_mut().expect("actions");
         let before = actions.len();
-        actions.retain(|action| action != "s3:BypassGovernanceRetention");
+        actions.retain(|action| action != action_name);
         removed += before - actions.len();
     }
-    assert_eq!(removed, 1, "exactly the governance-bypass action is removed");
-    serde_json::from_value(value).expect("policy without governance bypass should parse")
+    assert_eq!(removed, 1, "exactly {action_name} is removed");
+    serde_json::from_value(value).expect("policy without the removed action should parse")
+}
+
+fn site_replicator_policy_without_governance_bypass() -> Policy {
+    site_replicator_policy_without("s3:BypassGovernanceRetention")
 }
 
 // An account whose stored policy predates the governance-bypass grant is refreshed by the reconciler.
@@ -2168,6 +2296,81 @@ async fn test_site_replicator_policy_without_governance_bypass_is_not_current() 
     assert!(without_bypass.is_allowed(&generate_data_key).await);
 
     assert!(!site_replicator_policy_is_current(Some(&without_bypass)).await);
+}
+
+// A MinIO source site refuses to set up replication for an object-lock bucket until it has read the
+// destination's lock configuration with the replication account, and it reports a refused read as
+// a destination without object locking. The grant is the read alone, on bucket resources.
+#[tokio::test]
+async fn test_site_replicator_policy_allows_reading_bucket_object_lock_configuration() {
+    let policy = site_replicator_service_account_policy().expect("site replicator policy should parse");
+    let groups: Option<Vec<String>> = None;
+    let claims = HashMap::new();
+    let conditions = HashMap::new();
+    let read_lock_config = rustfs_policy::policy::Args {
+        account: SITE_REPLICATOR_SERVICE_ACCOUNT,
+        groups: &groups,
+        action: Action::S3Action(S3Action::GetBucketObjectLockConfigurationAction),
+        conditions: &conditions,
+        is_owner: false,
+        claims: &claims,
+        deny_only: false,
+        bucket: "photos",
+        object: "",
+    };
+    assert!(
+        policy.is_allowed(&read_lock_config).await,
+        "site replicator must be allowed to read the destination bucket's object-lock configuration"
+    );
+
+    let write_lock_config = rustfs_policy::policy::Args {
+        action: Action::S3Action(S3Action::PutBucketObjectLockConfigurationAction),
+        ..read_lock_config
+    };
+    assert!(
+        !policy.is_allowed(&write_lock_config).await,
+        "reading the lock configuration must not come with the right to change it"
+    );
+}
+
+// An account whose stored policy predates the object-lock configuration read is refreshed by the reconciler.
+#[tokio::test]
+async fn test_site_replicator_policy_without_object_lock_configuration_read_is_not_current() {
+    let shipped = site_replicator_service_account_policy().expect("policy should parse");
+    assert!(site_replicator_policy_is_current(Some(&shipped)).await);
+
+    let without_lock_read = site_replicator_policy_without("s3:GetBucketObjectLockConfiguration");
+
+    // The grants added earlier are all still there, so only the missing read can make it stale.
+    let groups: Option<Vec<String>> = None;
+    let claims = HashMap::new();
+    let conditions = HashMap::new();
+    let force_delete = rustfs_policy::policy::Args {
+        account: SITE_REPLICATOR_SERVICE_ACCOUNT,
+        groups: &groups,
+        action: Action::S3Action(S3Action::ForceDeleteObjectAction),
+        conditions: &conditions,
+        is_owner: false,
+        claims: &claims,
+        deny_only: false,
+        bucket: "photos",
+        object: "image.jpg",
+    };
+    let generate_data_key = rustfs_policy::policy::Args {
+        action: Action::KmsAction(rustfs_policy::policy::action::KmsAction::GenerateDataKeyAction),
+        bucket: "",
+        object: "any-key",
+        ..force_delete
+    };
+    let bypass_governance = rustfs_policy::policy::Args {
+        action: Action::S3Action(S3Action::BypassGovernanceRetentionAction),
+        ..force_delete
+    };
+    assert!(without_lock_read.is_allowed(&force_delete).await);
+    assert!(without_lock_read.is_allowed(&generate_data_key).await);
+    assert!(without_lock_read.is_allowed(&bypass_governance).await);
+
+    assert!(!site_replicator_policy_is_current(Some(&without_lock_read)).await);
 }
 
 /// The IAM decision the receiving site makes when it probes `s3:BypassGovernanceRetention` for a
@@ -2268,6 +2471,101 @@ async fn durable_iam_state_reconcile_grants_governance_bypass_to_a_stale_site_re
     assert!(
         stored_site_replicator_may_bypass_governance().await,
         "the refreshed account must pass the governance-bypass probe"
+    );
+
+    iam.delete_service_account(SITE_REPLICATOR_SERVICE_ACCOUNT, false)
+        .await
+        .expect("remove the replicator account");
+    clear_seeded_state().await;
+}
+
+// A site upgraded from a build without the object-lock configuration read keeps the old policy in
+// IAM, so a MinIO peer still cannot set up replication for its object-lock buckets. The reconcile
+// pass has to add the read in place: same parent, and the same secret, which every peer's bucket
+// targets were created with.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_reconcile_grants_object_lock_configuration_read_to_a_stale_site_replicator_account() {
+    publish_ready_iam_context().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let root = rustfs_credentials::get_global_action_cred()
+        .expect("root credentials should be published")
+        .access_key;
+    let secret = "stale-replicator-secret-123";
+
+    let _ = iam.delete_service_account(SITE_REPLICATOR_SERVICE_ACCOUNT, false).await;
+    iam.new_service_account(
+        &root,
+        None,
+        rustfs_iam::sys::NewServiceAccountOpts {
+            session_policy: Some(site_replicator_policy_without("s3:GetBucketObjectLockConfiguration")),
+            access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            secret_key: secret.to_string(),
+            allow_site_replicator_account: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create the replicator account with its pre-grant policy");
+    save_site_replication_state(&SiteReplicationState {
+        service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+        service_account_parent: root.clone(),
+        peers: BTreeMap::from([
+            (
+                "site-a".to_string(),
+                PeerInfo {
+                    deployment_id: "site-a".to_string(),
+                    ..peer("site-a", "https://a.example:9000")
+                },
+            ),
+            (
+                "site-b".to_string(),
+                PeerInfo {
+                    deployment_id: "site-b".to_string(),
+                    ..peer("site-b", "https://b.example:9000")
+                },
+            ),
+        ]),
+        ..Default::default()
+    })
+    .await
+    .expect("seed enabled site replication state");
+
+    reconcile_site_replicator_service_account()
+        .await
+        .expect("reconcile the replicator account");
+
+    let (credentials, stored_policy) = iam
+        .get_service_account(SITE_REPLICATOR_SERVICE_ACCOUNT)
+        .await
+        .expect("replicator account");
+    assert_eq!(credentials.parent_user, root, "an in-place policy refresh keeps the parent binding");
+    assert_eq!(
+        iam.get_site_replicator_service_account_secret(SITE_REPLICATOR_SERVICE_ACCOUNT)
+            .await
+            .expect("replicator secret"),
+        secret,
+        "an in-place policy refresh keeps the secret the peers' bucket targets hold"
+    );
+    let stored_policy = stored_policy.expect("the refreshed account carries an embedded policy");
+    let groups: Option<Vec<String>> = None;
+    let claims = HashMap::new();
+    let conditions = HashMap::new();
+    assert!(
+        stored_policy
+            .is_allowed(&rustfs_policy::policy::Args {
+                account: SITE_REPLICATOR_SERVICE_ACCOUNT,
+                groups: &groups,
+                action: Action::S3Action(S3Action::GetBucketObjectLockConfigurationAction),
+                conditions: &conditions,
+                is_owner: false,
+                claims: &claims,
+                deny_only: false,
+                bucket: "photos",
+                object: "",
+            })
+            .await,
+        "the refreshed account must be allowed to read a bucket's object-lock configuration"
     );
 
     iam.delete_service_account(SITE_REPLICATOR_SERVICE_ACCOUNT, false)
@@ -3877,6 +4175,65 @@ fn test_validate_add_preflight_topology_rejects_idp_mismatch() {
 // case) must be admitted when their bucket sets are merge-safe, instead
 // of the historical unconditional "only one site may hold data" rejection
 // that made `replicate remove` a one-way door.
+fn preflight_site_reporting_idp(name: &str, deployment_id: &str, idp_body: &str) -> SiteReplicationAddPreflightInfo {
+    let settings: IDPSettings = serde_json::from_str(idp_body).expect("peer IDP settings should deserialize");
+    let mut site = preflight_site(name, &format!("https://{name}.example.com"), deployment_id, 0);
+    site.idp_settings = idp_settings_value(&settings).expect("IDP settings should convert to a comparable value");
+    site
+}
+
+// A MinIO site reports its IDP settings in madmin-go's shape: every field
+// present, and the nil OpenID role map as null. A RustFS site without
+// providers must still be allowed to form a group with it.
+#[test]
+fn test_validate_add_preflight_topology_accepts_minio_peer_without_idp() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let mut local = preflight_site("local", "https://local.example.com", "local-dep", 0);
+    local.idp_settings = idp_settings_value(&IDPSettings::default()).expect("local IDP settings should convert");
+    let remote = preflight_site_reporting_idp(
+        "minio",
+        "minio-dep",
+        r#"{"LDAP":{"IsLDAPEnabled":false,"LDAPUserDNSearchBase":"","LDAPUserDNSearchFilter":"","LDAPGroupSearchBase":"","LDAPGroupSearchFilter":""},"OpenID":{"Enabled":false,"Region":"","Roles":null,"ClaimProvider":{"ClaimName":"","ClaimUserinfoEnabled":false,"RolePolicy":"","ClientID":"","HashedClientSecret":""}}}"#,
+    );
+    let infos = vec![local, remote];
+
+    validate_add_preflight_topology(&infos, &local_peer).expect("a MinIO peer without an IDP matches a RustFS site without one");
+}
+
+// Tolerating the null role map must not hide a real difference: a MinIO
+// peer with LDAP or OpenID configured is still rejected by a site without.
+#[test]
+fn test_validate_add_preflight_topology_rejects_minio_peer_with_different_idp() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let mut local = preflight_site("local", "https://local.example.com", "local-dep", 0);
+    local.idp_settings = idp_settings_value(&IDPSettings::default()).expect("local IDP settings should convert");
+
+    let ldap_peer = preflight_site_reporting_idp(
+        "minio-ldap",
+        "minio-ldap-dep",
+        r#"{"LDAP":{"IsLDAPEnabled":true,"LDAPUserDNSearchBase":"dc=example,dc=com","LDAPUserDNSearchFilter":"(uid=%s)","LDAPGroupSearchBase":"","LDAPGroupSearchFilter":""},"OpenID":{"Enabled":false,"Region":"","Roles":null,"ClaimProvider":{"ClaimName":"","ClaimUserinfoEnabled":false,"RolePolicy":"","ClientID":"","HashedClientSecret":""}}}"#,
+    );
+    let err = validate_add_preflight_topology(&[local.clone(), ldap_peer], &local_peer).expect_err("LDAP mismatch should fail");
+    assert!(err.to_string().contains("IDP settings mismatch"), "{err}");
+    assert!(err.to_string().contains("LDAP.IsLDAPEnabled"), "{err}");
+
+    let openid_peer = preflight_site_reporting_idp(
+        "minio-openid",
+        "minio-openid-dep",
+        r#"{"LDAP":{"IsLDAPEnabled":false,"LDAPUserDNSearchBase":"","LDAPUserDNSearchFilter":"","LDAPGroupSearchBase":"","LDAPGroupSearchFilter":""},"OpenID":{"Enabled":true,"Region":"us-east-1","Roles":{"arn:minio:iam:::role/corp":{"ClaimName":"","ClaimUserinfoEnabled":false,"RolePolicy":"readwrite","ClientID":"client-b","HashedClientSecret":"hash-b"}},"ClaimProvider":{"ClaimName":"","ClaimUserinfoEnabled":false,"RolePolicy":"","ClientID":"","HashedClientSecret":""}}}"#,
+    );
+    let err = validate_add_preflight_topology(&[local, openid_peer], &local_peer).expect_err("OpenID mismatch should fail");
+    assert!(err.to_string().contains("IDP settings mismatch"), "{err}");
+    assert!(err.to_string().contains("OpenID."), "{err}");
+    assert!(!err.to_string().contains("hash-b"), "{err}");
+}
+
 #[test]
 fn test_validate_add_preflight_topology_accepts_compatible_non_empty_sites() {
     let local_peer = PeerInfo {
@@ -4002,6 +4359,211 @@ fn test_validate_add_preflight_topology_rejects_existing_peer_set_mismatch() {
     let infos = vec![local, remote];
 
     let err = validate_add_preflight_topology(&infos, &local_peer).expect_err("peer set mismatch should fail");
+
+    assert!(err.to_string().contains("different site replication peer set"));
+}
+
+/// A preflight answer from a site that already replicates with `peer_deployment_ids`.
+fn grouped_preflight_site(name: &str, peer_deployment_ids: &[&str]) -> SiteReplicationAddPreflightInfo {
+    let mut site = preflight_site(name, &format!("https://{name}.example.com"), &format!("{name}-dep"), 0);
+    site.enabled = true;
+    site.peer_deployment_ids = peer_deployment_ids.iter().map(|id| id.to_string()).collect();
+    site
+}
+
+fn local_group_member() -> PeerInfo {
+    PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    }
+}
+
+#[test]
+fn test_validate_add_preflight_topology_admits_growing_the_local_group() {
+    let group = ["local-dep", "member-dep"];
+    let infos = vec![
+        grouped_preflight_site("local", &group),
+        grouped_preflight_site("member", &group),
+        preflight_site("new", "https://new.example.com", "new-dep", 0),
+    ];
+
+    validate_add_preflight_topology(&infos, &local_group_member())
+        .expect("a request listing every current member plus a new site grows the group");
+}
+
+// A grow that reached some sites before it failed is finished by sending the same request again.
+#[test]
+fn test_validate_add_preflight_topology_admits_retrying_a_partial_grow() {
+    let grown = ["local-dep", "member-dep", "new-dep"];
+    let infos = vec![
+        grouped_preflight_site("local", &["local-dep", "member-dep"]),
+        grouped_preflight_site("member", &grown),
+        grouped_preflight_site("new", &grown),
+    ];
+
+    validate_add_preflight_topology(&infos, &local_group_member()).expect("the repeated request should be admitted");
+}
+
+#[test]
+fn test_validate_add_preflight_topology_rejects_grow_omitting_a_current_member() {
+    let group = ["local-dep", "member-dep", "left-out-dep"];
+    let infos = vec![
+        grouped_preflight_site("local", &group),
+        grouped_preflight_site("member", &group),
+        preflight_site("new", "https://new.example.com", "new-dep", 0),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_group_member())
+        .expect_err("a request that overlaps the current group only in part should fail");
+
+    assert!(err.to_string().contains("different site replication peer set"));
+}
+
+#[test]
+fn test_validate_add_preflight_topology_rejects_grow_with_site_of_another_group() {
+    let group = ["local-dep", "member-dep"];
+    let infos = vec![
+        grouped_preflight_site("local", &group),
+        grouped_preflight_site("member", &group),
+        grouped_preflight_site("new", &["new-dep", "elsewhere-dep"]),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_group_member())
+        .expect_err("a new site that replicates with another group should fail");
+
+    assert!(err.to_string().contains("site `https://new.example.com` is already"));
+}
+
+#[test]
+fn test_validate_add_preflight_topology_rejects_grow_when_member_disagrees_on_group() {
+    let infos = vec![
+        grouped_preflight_site("local", &["local-dep", "member-dep"]),
+        grouped_preflight_site("member", &["local-dep", "member-dep", "elsewhere-dep"]),
+        preflight_site("new", "https://new.example.com", "new-dep", 0),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_group_member())
+        .expect_err("a member holding another view of the group should fail");
+
+    assert!(err.to_string().contains("site `https://member.example.com` is already"));
+}
+
+// A grow of {local, member} to {local, member, new} sent to `member` updated `local` (which now holds
+// the grown group) and then failed, on `new` or on its own commit. Retrying at `local`, a member of the
+// group being grown, must be admitted whether `new` already joined or not.
+#[test]
+fn test_validate_add_preflight_topology_admits_retrying_a_partial_grow_from_an_updated_member() {
+    let grown = ["local-dep", "member-dep", "new-dep"];
+    for new_site in [
+        preflight_site("new", "https://new.example.com", "new-dep", 0),
+        grouped_preflight_site("new", &grown),
+    ] {
+        let infos = vec![
+            grouped_preflight_site("local", &grown),
+            grouped_preflight_site("member", &["local-dep", "member-dep"]),
+            new_site,
+        ];
+
+        validate_add_preflight_topology(&infos, &local_group_member())
+            .expect("a retry at a member that already holds the grown group should be admitted");
+    }
+}
+
+// A site new to the group that already took the grown group from the coordinator is not a member of
+// the group being grown, so it cannot finish the grow; a current member can.
+#[test]
+fn test_validate_add_preflight_topology_rejects_retrying_a_partial_grow_from_a_new_site() {
+    let grown = ["local-dep", "member-dep", "other-dep"];
+    let infos = vec![
+        grouped_preflight_site("local", &grown),
+        grouped_preflight_site("member", &["member-dep", "other-dep"]),
+        grouped_preflight_site("other", &grown),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_group_member())
+        .expect_err("a site that is not a member of the group being grown should not grow it");
+
+    assert!(err.to_string().contains("site `https://member.example.com` is already"));
+    assert!(err.to_string().contains("only a site currently in that group can grow it"));
+}
+
+// Two groups that are each contained in the request are still two groups: merging them is refused.
+#[test]
+fn test_validate_add_preflight_topology_rejects_merging_two_groups() {
+    let infos = vec![
+        grouped_preflight_site("local", &["local-dep", "member-dep"]),
+        grouped_preflight_site("member", &["local-dep", "member-dep"]),
+        grouped_preflight_site("new", &["new-dep", "other-dep"]),
+        grouped_preflight_site("other", &["new-dep", "other-dep"]),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_group_member()).expect_err("merging two groups should fail");
+
+    assert!(err.to_string().contains("site `https://new.example.com` is already"));
+}
+
+// The same holds when the local site already took the grown group: an earlier group of other sites
+// next to the one being grown is refused.
+#[test]
+fn test_validate_add_preflight_topology_rejects_partial_grow_next_to_another_group() {
+    let grown = ["local-dep", "member-dep", "new-dep", "other-dep"];
+    let infos = vec![
+        grouped_preflight_site("local", &grown),
+        grouped_preflight_site("member", &["local-dep", "member-dep"]),
+        grouped_preflight_site("new", &["new-dep", "other-dep"]),
+        grouped_preflight_site("other", &["new-dep", "other-dep"]),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_group_member()).expect_err("a second earlier group should fail");
+
+    assert!(err.to_string().contains("site `https://new.example.com` is already"));
+}
+
+// A site whose reported group leaves itself out is not a member of anything it could grow into.
+#[test]
+fn test_validate_add_preflight_topology_rejects_site_missing_from_its_own_group() {
+    let group = ["local-dep", "member-dep"];
+    let infos = vec![
+        grouped_preflight_site("local", &group),
+        grouped_preflight_site("member", &group),
+        grouped_preflight_site("new", &group),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_group_member())
+        .expect_err("a site reporting a group without itself should fail");
+
+    assert!(err.to_string().contains("site `https://new.example.com` is already"));
+}
+
+// A member that left on its own reports no group; the others still list it. The request is not sent
+// to a site of the group, so it is refused there.
+#[test]
+fn test_validate_add_preflight_topology_rejects_grow_from_member_without_group() {
+    let infos = vec![
+        preflight_site("local", "https://local.example.com", "local-dep", 0),
+        grouped_preflight_site("member", &["local-dep", "member-dep"]),
+        preflight_site("new", "https://new.example.com", "new-dep", 0),
+    ];
+
+    let err =
+        validate_add_preflight_topology(&infos, &local_group_member()).expect_err("a site holding no group should not grow one");
+
+    assert!(err.to_string().contains("only a site currently in that group can grow it"));
+}
+
+// Only the group this site belongs to can be grown from here: a group the local site is not part
+// of stays closed, even when the request lists all of its members.
+#[test]
+fn test_validate_add_preflight_topology_rejects_joining_a_group_from_outside() {
+    let group = ["member-dep", "other-dep"];
+    let infos = vec![
+        preflight_site("local", "https://local.example.com", "local-dep", 0),
+        grouped_preflight_site("member", &group),
+        grouped_preflight_site("other", &group),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_group_member())
+        .expect_err("a group that does not include the local site should fail");
 
     assert!(err.to_string().contains("different site replication peer set"));
 }

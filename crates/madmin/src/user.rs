@@ -23,9 +23,11 @@ use crate::BackendInfo;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub enum AccountStatus {
-    #[serde(rename = "enabled")]
+    // `on` and `off` are how MinIO's credential store spells the status; site replication replays
+    // an existing user to a joining peer with that spelling.
+    #[serde(rename = "enabled", alias = "on")]
     Enabled,
-    #[serde(rename = "disabled")]
+    #[serde(rename = "disabled", alias = "off")]
     #[default]
     Disabled,
 }
