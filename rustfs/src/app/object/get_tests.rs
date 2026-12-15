@@ -24,6 +24,17 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, ReadBuf};
 
+#[test]
+fn get_validation_borrows_the_request_names() {
+    let input = get_object_input("get-test", "photos/2026/冬.jpg", None).into();
+    let validated = DefaultObjectUsecase::validate_get_object_request(&input).expect("valid GET");
+
+    assert_eq!(validated.bucket, input.bucket);
+    assert_eq!(validated.key, input.key);
+    assert_eq!(validated.bucket.as_ptr(), input.bucket.as_ptr(), "GET validation copied the bucket");
+    assert_eq!(validated.key.as_ptr(), input.key.as_ptr(), "GET validation copied the key");
+}
+
 #[tokio::test]
 async fn conditional_reader_scope_keeps_large_futures_off_the_request_stack() {
     let input = GetObjectFields::from(gateway_dto::GetObjectInput::default());

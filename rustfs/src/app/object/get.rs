@@ -330,9 +330,9 @@ struct GetObjectRequestTimeout<'a> {
     policy: &'a GetObjectTimeoutPolicy,
 }
 
-struct GetObjectRequestContext {
-    bucket: String,
-    key: String,
+struct GetObjectRequestContext<'a> {
+    bucket: &'a str,
+    key: &'a str,
     part_number: Option<usize>,
     rs: Option<HTTPRangeSpec>,
     opts: ObjectOptions,
@@ -340,9 +340,9 @@ struct GetObjectRequestContext {
 
 /// Request fields that passed the cheap GET validations, ready for the
 /// bucket-metadata work in [`DefaultObjectUsecase::prepare_get_object_request_context`].
-struct GetObjectValidatedRequest {
-    bucket: String,
-    key: String,
+struct GetObjectValidatedRequest<'a> {
+    bucket: &'a str,
+    key: &'a str,
     version_id: Option<String>,
     part_number: Option<usize>,
     rs: Option<HTTPRangeSpec>,
@@ -3377,15 +3377,14 @@ impl DefaultObjectUsecase {
 
     /// Cheap request-shape validations, run before the bucket-existence store
     /// lookup so invalid requests keep their InvalidArgument precedence.
-    fn validate_get_object_request(input: &GetObjectFields) -> S3Result<GetObjectValidatedRequest> {
-        // Clone only the fields this path needs instead of the whole input.
-        let bucket = input.bucket.clone();
-        let key = input.key.clone();
+    fn validate_get_object_request(input: &GetObjectFields) -> S3Result<GetObjectValidatedRequest<'_>> {
+        let bucket = input.bucket.as_str();
+        let key = input.key.as_str();
         let version_id = input.version_id.clone();
         let part_number = input.part_number;
         let range = input.range;
 
-        validate_object_key(&key, "GET")?;
+        validate_object_key(key, "GET")?;
 
         let part_number = parse_part_number_i32_to_usize(part_number, "GET")?;
 
@@ -3404,10 +3403,10 @@ impl DefaultObjectUsecase {
         })
     }
 
-    async fn prepare_get_object_request_context(
-        validated: GetObjectValidatedRequest,
+    async fn prepare_get_object_request_context<'a>(
+        validated: GetObjectValidatedRequest<'a>,
         headers: &HeaderMap,
-    ) -> S3Result<GetObjectRequestContext> {
+    ) -> S3Result<GetObjectRequestContext<'a>> {
         let GetObjectValidatedRequest {
             bucket,
             key,
@@ -3416,10 +3415,10 @@ impl DefaultObjectUsecase {
             rs,
         } = validated;
 
-        let mut opts: ObjectOptions = get_opts(&bucket, &key, version_id, part_number, headers)
+        let mut opts: ObjectOptions = get_opts(bucket, key, version_id, part_number, headers)
             .await
             .map_err(ApiError::from)?;
-        if is_lockless_cache_bucket(&bucket) {
+        if is_lockless_cache_bucket(bucket) {
             // Content-addressed cache objects never change once written, so the
             // read needs neither the object read lock nor a fresh metadata quorum.
             opts.no_lock = true;
@@ -5426,7 +5425,7 @@ impl DefaultObjectUsecase {
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_BUCKET_VALIDATION, bucket_validation_start);
 
         if validated.version_id.is_none()
-            && let Some(kind) = veeam_sosapi::handled_kind(&validated.key)
+            && let Some(kind) = veeam_sosapi::handled_kind(validated.key)
         {
             let served = self
                 .serve_veeam_sosapi_get(&envelope, &input, &store, kind, validated.part_number, validated.rs.as_ref())
@@ -5444,15 +5443,20 @@ impl DefaultObjectUsecase {
         }
 
         let request_context_start = stage_metrics_enabled.then(std::time::Instant::now);
-        let request_context = match Self::prepare_get_object_request_context(validated, envelope.headers()).await {
+        let GetObjectRequestContext {
+            bucket,
+            key,
+            part_number,
+            rs,
+            opts,
+        } = match Self::prepare_get_object_request_context(validated, envelope.headers()).await {
             Ok(request_context) => request_context,
             Err(err) => {
                 lifecycle.finish_err();
                 return Err(err);
             }
         };
-        let bucket = input.bucket.clone();
-        prepare_odm_read_generation(&store, &mut envelope, &bucket).await;
+        prepare_odm_read_generation(&store, &mut envelope, bucket).await;
         if let Some(request_context_start) = request_context_start {
             rustfs_io_metrics::record_get_object_stage_duration(
                 "s3_handler",
@@ -5460,13 +5464,6 @@ impl DefaultObjectUsecase {
                 request_context_start.elapsed().as_secs_f64(),
             );
         }
-        let GetObjectRequestContext {
-            bucket,
-            key,
-            part_number,
-            rs,
-            opts,
-        } = request_context;
         drop(object_metadata_progress);
 
         let manager = get_concurrency_manager();
@@ -5480,8 +5477,8 @@ impl DefaultObjectUsecase {
                 store.clone(),
                 &wrapper,
                 &timeout_config,
-                &bucket,
-                &key,
+                bucket,
+                key,
                 rs.clone(),
                 &opts,
                 part_number,
@@ -5502,10 +5499,10 @@ impl DefaultObjectUsecase {
                 let marker_error = if known_purge {
                     None
                 } else {
-                    match Self::proxy_get_object_to_replication_targets(&store, &envelope, &input, &bucket, &key, &opts).await {
+                    match Self::proxy_get_object_to_replication_targets(&store, &envelope, &input, bucket, key, &opts).await {
                         Ok(Some(output)) => {
                             lifecycle.finish_ok();
-                            let mut response = read_answer(&bucket, envelope.method(), envelope.headers(), output).await;
+                            let mut response = read_answer(bucket, envelope.method(), envelope.headers(), output).await;
                             inject_accept_ranges_header(&mut response.headers);
                             return Ok(response);
                         }
@@ -5525,8 +5522,8 @@ impl DefaultObjectUsecase {
                     .on_demand_migration_get(
                         &envelope,
                         &store,
-                        &bucket,
-                        &key,
+                        bucket,
+                        key,
                         rs.as_ref(),
                         &opts,
                         part_number,
@@ -5543,7 +5540,7 @@ impl DefaultObjectUsecase {
                     }
                     Some(OdmGetOutcome::Respond(Ok(output))) => {
                         lifecycle.finish_ok();
-                        let mut response = read_answer(&bucket, envelope.method(), envelope.headers(), *output).await;
+                        let mut response = read_answer(bucket, envelope.method(), envelope.headers(), *output).await;
                         mark_on_demand_migration_response(&mut response.headers);
                         return Ok(response);
                     }
@@ -5561,8 +5558,8 @@ impl DefaultObjectUsecase {
                                 store.clone(),
                                 &wrapper,
                                 &timeout_config,
-                                &bucket,
-                                &key,
+                                bucket,
+                                key,
                                 rs,
                                 &opts,
                                 part_number,
@@ -5582,7 +5579,7 @@ impl DefaultObjectUsecase {
         let prepared_read = match prepared_read {
             Ok(prepared_read) => prepared_read,
             Err(err) => {
-                let err = enrich_delete_marker_read_error(&store, &bucket, &key, &opts, err).await;
+                let err = enrich_delete_marker_read_error(&store, bucket, key, &opts, err).await;
                 lifecycle.finish_err();
                 return finish_object_read_error(&mut envelope, err).await;
             }
@@ -5633,8 +5630,8 @@ impl DefaultObjectUsecase {
                 #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
                 rdma_sink,
                 manager,
-                &bucket,
-                &key,
+                bucket,
+                key,
                 input.version_id.is_some(),
                 info,
                 final_stream,
@@ -5664,8 +5661,8 @@ impl DefaultObjectUsecase {
                         get_object_resume_control(
                             GetObjectResumeContext::new(
                                 store,
-                                &bucket,
-                                &key,
+                                bucket,
+                                key,
                                 opts,
                                 envelope.headers(),
                                 info,
@@ -5704,7 +5701,7 @@ impl DefaultObjectUsecase {
 
         let response_finalize_start = stage_metrics_enabled.then(std::time::Instant::now);
         let response = Self::finalize_get_object_response(
-            &bucket,
+            bucket,
             envelope.method(),
             envelope.headers(),
             effective_ec_block_size,
