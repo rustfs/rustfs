@@ -247,6 +247,26 @@ impl FileMeta {
 
     #[inline]
     pub(super) fn read_next_raw_slices<'a>(meta: &'a [u8], cur: &mut Cursor<&'a [u8]>) -> Result<(&'a [u8], &'a [u8])> {
+        // Bin8 and Bin16 are the common version frames. A wide or incomplete
+        // frame follows the cursor path, including its precise errors and progress.
+        #[inline]
+        fn short_bin(buf: &[u8]) -> Option<(&[u8], &[u8])> {
+            let (len, bytes) = match buf {
+                [0xc4, n, bytes @ ..] => (usize::from(*n), bytes),
+                [0xc5, hi, lo, bytes @ ..] => (usize::from(u16::from_be_bytes([*hi, *lo])), bytes),
+                _ => return None,
+            };
+            bytes.split_at_checked(len)
+        }
+
+        if let Ok(start) = usize::try_from(cur.position())
+            && let Some((header, rest)) = meta.get(start..).and_then(short_bin)
+            && let Some((body, remaining)) = short_bin(rest)
+        {
+            cur.set_position((meta.len() - remaining.len()) as u64);
+            return Ok((header, body));
+        }
+
         let bin_len = rmp::decode::read_bin_len(cur).map_err(|e| {
             error!("failed to read binary length for version header: {}", e);
             Error::other(format!("failed to read binary length for version header: {e}"))
