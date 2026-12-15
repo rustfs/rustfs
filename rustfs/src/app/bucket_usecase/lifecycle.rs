@@ -128,6 +128,17 @@ fn lifecycle_has_transition_rules(config: &PersistedLifecycleConfiguration) -> b
     })
 }
 
+fn lifecycle_expiry_time() -> time::OffsetDateTime {
+    // Windows parity runs supply the reference writer's clock input.
+    #[cfg(all(windows, feature = "e2e-test-hooks"))]
+    if let Ok(value) = std::env::var("RUSTFS_E2E_LIFECYCLE_EXPIRY_TIME")
+        && let Ok(instant) = time::OffsetDateTime::parse(&value, &time::format_description::well_known::Rfc3339)
+    {
+        return instant;
+    }
+    time::OffsetDateTime::now_utc()
+}
+
 fn lifecycle_has_expiry_rules(config: &PersistedLifecycleConfiguration) -> bool {
     config.rules.iter().any(|rule| {
         rule.status == "Enabled"
@@ -308,7 +319,7 @@ impl DefaultBucketUsecase {
                             Ok((previous, _)) => {
                                 if lifecycle_rules_have_expiry(&input_cfg) || lifecycle_rules_have_expiry(&previous) {
                                     Some(
-                                        time::OffsetDateTime::now_utc()
+                                        lifecycle_expiry_time()
                                             .format(&time::format_description::well_known::Rfc3339)
                                             .map_err(to_internal_error)?,
                                     )
@@ -321,7 +332,7 @@ impl DefaultBucketUsecase {
                             Err(_) => {
                                 if lifecycle_rules_have_expiry(&input_cfg) {
                                     Some(
-                                        time::OffsetDateTime::now_utc()
+                                        lifecycle_expiry_time()
                                             .format(&time::format_description::well_known::Rfc3339)
                                             .map_err(to_internal_error)?,
                                     )
