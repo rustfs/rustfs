@@ -16,7 +16,7 @@ use super::harness::{
     TestResult, assert_object_bytes, cluster_admin_ok, configure_node_logs, payload_for, retrying_put, sha256_hex, unique_bucket,
     wait_until,
 };
-use crate::common::{ClusterTopology, RustFSTestClusterEnvironment};
+use crate::common::{ClusterTopology, RustFSTestClusterEnvironment, upgrade_volume_url_path};
 use crate::rpc_fault_proxy::{RpcFaultProxy, RpcPause};
 use crate::storage_api::multipart_fence_acceptance::{LOCK_DIAGNOSTICS_FILTER, RUSTFS_META_MULTIPART_BUCKET};
 use aws_sdk_s3::{
@@ -68,7 +68,7 @@ async fn fixture_from_binary(
             volumes.extend(
                 node.data_dirs
                     .iter()
-                    .map(|root| format!("http://localhost:{}{root}", address.port())),
+                    .map(|root| format!("http://localhost:{}{}", address.port(), upgrade_volume_url_path(root))),
             );
         }
         cluster.set_env("RUSTFS_VOLUMES", volumes.join(" "));
@@ -1649,7 +1649,7 @@ async fn mixed_version_failed_complete_requires_current_coordinator_for_abort() 
         let expected: std::collections::HashSet<_> = peer
             .data_dirs
             .iter()
-            .map(|root| format!("http://localhost:{}{root}", address.port()))
+            .map(|root| format!("http://localhost:{}{}", address.port(), upgrade_volume_url_path(root)))
             .collect();
         assert_eq!(
             observer.unsupported_source_inspection_routes(),

@@ -554,11 +554,13 @@ impl PeerBucketRun {
         let volumes = (0..4)
             .flat_map(|drive| {
                 let peer_addresses = &peer_addresses;
-                dist.cluster
-                    .nodes
-                    .iter()
-                    .enumerate()
-                    .map(move |(index, node)| format!("http://{}{}", peer_addresses[index], node.data_dirs[drive]))
+                dist.cluster.nodes.iter().enumerate().map(move |(index, node)| {
+                    format!(
+                        "http://{}{}",
+                        peer_addresses[index],
+                        crate::common::volume_url_path(&node.data_dirs[drive])
+                    )
+                })
             })
             .collect::<Vec<_>>()
             .join(" ");
@@ -640,8 +642,9 @@ impl PeerBucketRun {
                 .flat_map(|(node_index, node)| {
                     let peer_addresses = &peer_addresses;
                     node.data_dirs.iter().filter_map(move |path| {
-                        (endpoint.trim_end_matches('/') == format!("http://{}{}", peer_addresses[node_index], path))
-                            .then_some((node_index, path))
+                        (endpoint.trim_end_matches('/')
+                            == format!("http://{}{}", peer_addresses[node_index], crate::common::volume_url_path(path)))
+                        .then_some((node_index, path))
                     })
                 })
                 .collect::<Vec<_>>();
