@@ -2955,7 +2955,53 @@ async fn test_replication_check_reloads_target_without_region_after_restart() ->
 }
 
 #[tokio::test]
-async fn test_replication_check_rejects_target_without_object_lock() -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn test_set_remote_target_rejects_unlocked_target_for_locked_source() -> Result<(), Box<dyn Error + Send + Sync>> {
+    init_logging();
+
+    let mut source_env = RustFSTestEnvironment::new().await?;
+    source_env
+        .start_rustfs_server_with_env(vec![], LOOPBACK_REPLICATION_TARGET_ENV)
+        .await?;
+
+    let mut target_env = RustFSTestEnvironment::new().await?;
+    target_env.start_rustfs_server_without_cleanup(vec![]).await?;
+
+    let source_bucket = "replication-target-lock-src";
+    let target_bucket = "replication-target-lock-dst";
+
+    let source_client = source_env.create_s3_client();
+    let target_client = target_env.create_s3_client();
+
+    source_client
+        .create_bucket()
+        .bucket(source_bucket)
+        .object_lock_enabled_for_bucket(true)
+        .send()
+        .await?;
+    target_client.create_bucket().bucket(target_bucket).send().await?;
+
+    enable_bucket_versioning(&source_env, source_bucket).await?;
+    enable_bucket_versioning(&target_env, target_bucket).await?;
+
+    let err = set_replication_target(&source_env, source_bucket, &target_env, target_bucket)
+        .await
+        .expect_err("a target bucket without Object Lock must be refused for a locked source bucket");
+    let err = err.to_string();
+
+    assert!(err.contains("400 Bad Request"), "unexpected set remote target error: {err}");
+    assert!(
+        err.contains("ReplicationDestinationMissingLockError"),
+        "unexpected set remote target error: {err}"
+    );
+
+    Ok(())
+}
+
+/// Registration refuses an unlocked target, but the target bucket can still
+/// lose Object Lock afterwards (deleted and recreated without it). The
+/// replication check must report that instead of trusting the registration.
+#[tokio::test]
+async fn test_replication_check_rejects_target_that_lost_object_lock() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
     let mut source_env = RustFSTestEnvironment::new().await?;
@@ -2978,7 +3024,12 @@ async fn test_replication_check_rejects_target_without_object_lock() -> Result<(
         .object_lock_enabled_for_bucket(true)
         .send()
         .await?;
-    target_client.create_bucket().bucket(target_bucket).send().await?;
+    target_client
+        .create_bucket()
+        .bucket(target_bucket)
+        .object_lock_enabled_for_bucket(true)
+        .send()
+        .await?;
 
     enable_bucket_versioning(&source_env, source_bucket).await?;
     enable_bucket_versioning(&target_env, target_bucket).await?;
@@ -2986,15 +3037,22 @@ async fn test_replication_check_rejects_target_without_object_lock() -> Result<(
     let target_arn = set_replication_target(&source_env, source_bucket, &target_env, target_bucket).await?;
     put_bucket_replication(&source_env, source_bucket, &target_arn).await?;
 
+    target_client.delete_bucket().bucket(target_bucket).send().await?;
+    target_client.create_bucket().bucket(target_bucket).send().await?;
+    enable_bucket_versioning(&target_env, target_bucket).await?;
+
     let response = run_replication_check(&source_env, source_bucket).await?;
     let status = response.status();
     let body = response.text().await?;
 
     assert_eq!(status, StatusCode::OK);
     let payload: serde_json::Value = serde_json::from_str(&body)?;
-    assert_eq!(payload["Status"], "FAILED");
-    assert_eq!(payload["Targets"][0]["Status"], "FAILED");
-    assert_eq!(payload["Targets"][0]["Phases"]["ObjectLock"]["Status"], "FAILED");
+    assert_eq!(payload["Status"], "FAILED", "unexpected response: {body}");
+    assert_eq!(payload["Targets"][0]["Status"], "FAILED", "unexpected response: {body}");
+    assert_eq!(
+        payload["Targets"][0]["Phases"]["ObjectLock"]["Status"], "FAILED",
+        "unexpected response: {body}"
+    );
     assert!(
         payload["Targets"][0]["Phases"]["ObjectLock"]["Error"]
             .as_str()
@@ -3002,7 +3060,7 @@ async fn test_replication_check_rejects_target_without_object_lock() -> Result<(
             .contains("object lock"),
         "unexpected response: {body}"
     );
-    assert_eq!(payload["Targets"][0]["Phases"]["Put"]["Status"], "SKIPPED");
+    assert_eq!(payload["Targets"][0]["Phases"]["Put"]["Status"], "SKIPPED", "unexpected response: {body}");
 
     Ok(())
 }

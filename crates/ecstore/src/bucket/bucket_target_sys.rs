@@ -14,7 +14,9 @@
 
 use crate::bucket::metadata::BucketMetadata;
 use crate::bucket::metadata_sys::get_bucket_targets_config;
+use crate::bucket::metadata_sys::get_object_lock_config;
 use crate::bucket::metadata_sys::get_replication_config;
+use crate::bucket::object_lock::ObjectLockApi;
 use crate::bucket::remote_s3_client::{
     PathStyle, REPLICATION_TARGET_RETRY_POLICY, RemoteCredentials, RemoteS3EndpointSpec, RemoteS3RetryPolicy,
     UploadResponseDeadline, build_remote_s3_client,
@@ -25,6 +27,7 @@ use crate::bucket::target::ARN;
 use crate::bucket::target::BucketTargetType;
 use crate::bucket::target::{self, BucketTarget, BucketTargets, Credentials};
 use crate::bucket::versioning_sys::BucketVersioningSys;
+use crate::error::Error as StorageError;
 use crate::runtime::sources as runtime_sources;
 use aws_sdk_s3::config::interceptors::BeforeDeserializationInterceptorContextRef;
 use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
@@ -47,7 +50,7 @@ use aws_sdk_s3::types::{
     ChecksumAlgorithm, ChecksumMode, CompletedMultipartUpload, CompletedPart, ObjectLockLegalHoldStatus, ObjectLockRetentionMode,
     ServerSideEncryption,
 };
-use aws_sdk_s3::types::{ObjectLockLegalHold, ObjectLockRetention};
+use aws_sdk_s3::types::{ObjectLockEnabled, ObjectLockLegalHold, ObjectLockRetention};
 use aws_sdk_s3::{Client as S3Client, operation::head_object::HeadObjectOutput};
 use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
 use futures::future::BoxFuture;
@@ -303,6 +306,24 @@ pub static GLOBAL_BUCKET_TARGET_SYS: OnceLock<BucketTargetSys> = OnceLock::new()
 
 fn replication_target_versioning_enabled(versioning: Option<&BucketVersioningStatus>) -> bool {
     matches!(versioning, Some(BucketVersioningStatus::Enabled))
+}
+
+/// Whether the replication source bucket has Object Lock enabled.
+async fn source_object_lock_enabled(bucket: &str) -> Result<bool, BucketTargetError> {
+    match get_object_lock_config(bucket).await {
+        Ok((config, _)) => Ok(config.enabled()),
+        Err(StorageError::ConfigNotFound) => Ok(false),
+        Err(err) => Err(BucketTargetError::Io(std::io::Error::other(err))),
+    }
+}
+
+/// S3 services answer a GetObjectLockConfiguration request for a bucket
+/// created without Object Lock with an error instead of an empty document.
+fn object_lock_configuration_absent(err: &S3ClientError) -> bool {
+    matches!(
+        err.code.as_deref(),
+        Some("ObjectLockConfigurationNotFoundError" | "ObjectLockConfigurationNotFound")
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -1098,6 +1119,36 @@ impl BucketTargetSys {
                     return Err(BucketTargetError::BucketRemoteTargetNotVersioned {
                         bucket: target.target_bucket.to_string(),
                     });
+                }
+
+                // Retention and legal holds replicate with each version, and a
+                // target bucket without Object Lock refuses them. Only a locked
+                // source asks, so an unlocked one sends nothing new.
+                if source_object_lock_enabled(bucket).await? {
+                    match target_client.object_lock_enabled(&target.target_bucket).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(BucketTargetError::BucketRemoteTargetObjectLockNotEnabled {
+                                bucket: target.target_bucket.clone(),
+                            });
+                        }
+                        // Target credentials scoped to replication may not read
+                        // this configuration, and not every S3 service serves it.
+                        // Only a confirmed absence refuses the target; an
+                        // unanswered probe keeps it. The remote message can echo
+                        // request details, so only its code is logged.
+                        Err(err) => {
+                            warn!(
+                                event = "replication_target_object_lock_unknown",
+                                result = "accepted",
+                                bucket = %bucket,
+                                target_bucket = %target.target_bucket,
+                                endpoint = %target.endpoint,
+                                remote_code = err.code.as_deref().unwrap_or("none"),
+                                "target bucket Object Lock state could not be read; target accepted without the check"
+                            );
+                        }
+                    }
                 }
             }
 
@@ -2434,6 +2485,31 @@ impl TargetClient {
         })
     }
 
+    /// Whether the target bucket has Object Lock enabled.
+    ///
+    /// # Errors
+    ///
+    /// Any failure other than the target's "no Object Lock configuration"
+    /// answer, which leaves the state unknown.
+    pub fn object_lock_enabled<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<bool, S3ClientError>> {
+        Box::pin(async move {
+            match self.client.get_object_lock_configuration().bucket(bucket).send().await {
+                Ok(res) => Ok(res
+                    .object_lock_configuration()
+                    .and_then(|config| config.object_lock_enabled())
+                    .is_some_and(|state| *state == ObjectLockEnabled::Enabled)),
+                Err(e) => {
+                    let err = S3ClientError::from(e);
+                    if object_lock_configuration_absent(&err) {
+                        Ok(false)
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        })
+    }
+
     pub fn head_object<'a>(
         &'a self,
         bucket: &'a str,
@@ -3547,6 +3623,10 @@ pub enum BucketTargetError {
     BucketRemoteTargetNotVersioned {
         bucket: String,
     },
+    /// The source bucket has Object Lock and the target bucket does not.
+    BucketRemoteTargetObjectLockNotEnabled {
+        bucket: String,
+    },
     BucketRemoteRemoveDisallowed {
         bucket: String,
     },
@@ -3587,6 +3667,9 @@ impl fmt::Display for BucketTargetError {
             }
             BucketTargetError::BucketRemoteTargetNotVersioned { bucket } => {
                 write!(f, "Remote target bucket not versioned: {bucket}")
+            }
+            BucketTargetError::BucketRemoteTargetObjectLockNotEnabled { bucket } => {
+                write!(f, "Remote target bucket does not have Object Lock enabled: {bucket}")
             }
             BucketTargetError::BucketRemoteRemoveDisallowed { bucket } => {
                 write!(f, "Remote target removal disallowed for bucket: {bucket}")
