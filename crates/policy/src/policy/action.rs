@@ -344,6 +344,8 @@ pub enum S3VectorsAction {
     UntagResourceAction,
     #[strum(serialize = "s3vectors:UpdateIndexMode")]
     UpdateIndexModeAction,
+    #[strum(serialize = "s3vectors:UpdateMetadataConfiguration")]
+    UpdateMetadataConfigurationAction,
 }
 
 #[derive(Serialize, Deserialize, Hash, PartialEq, Eq, Clone, IntoStaticStr, Debug, Copy, EnumString)]

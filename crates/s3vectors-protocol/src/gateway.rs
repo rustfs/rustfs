@@ -30,7 +30,7 @@ use std::sync::Arc;
 pub const MAX_BODY_BYTES: u64 = super::MAX_REQUEST_BODY_BYTES as u64;
 const SERVICE: SigService = SigService::S3Vectors;
 const EVIDENCE: &[&str] = &[
-    "https://github.com/boto/botocore/blob/053554bf4606d7affaad0d40e9f3367b7a7ff771/botocore/data/s3vectors/2025-07-15/service-2.json",
+    "https://github.com/boto/botocore/blob/d28159a14c35553d13ce1009327e382eea981cf2/botocore/data/s3vectors/2025-07-15/service-2.json",
 ];
 
 /// The application must implement both methods using its real IAM and Vector Service.
@@ -70,7 +70,7 @@ const fn spec(name: &'static str) -> OperationSpec {
         .build()
 }
 
-const NAMES: [&str; 21] = [
+const NAMES: [&str; Operation::ALL.len()] = [
     "s3vectors:CreateIndex",
     "s3vectors:CreateVectorBucket",
     "s3vectors:DeleteIndex",
@@ -92,6 +92,7 @@ const NAMES: [&str; 21] = [
     "s3vectors:TagResource",
     "s3vectors:UntagResource",
     "s3vectors:UpdateIndexMode",
+    "s3vectors:UpdateMetadataConfiguration",
 ];
 
 /// The independent service's early gate only admits operations this backend handles.
@@ -100,8 +101,8 @@ pub fn serves(operation: &str) -> bool {
     NAMES.contains(&operation)
 }
 
-const OPERATIONS: [Operation; 21] = Operation::ALL;
-static SPECS: [OperationSpec; 21] = [
+const OPERATIONS: [Operation; Operation::ALL.len()] = Operation::ALL;
+static SPECS: [OperationSpec; Operation::ALL.len()] = [
     spec(NAMES[0]),
     spec(NAMES[1]),
     spec(NAMES[2]),
@@ -123,8 +124,9 @@ static SPECS: [OperationSpec; 21] = [
     spec(NAMES[18]),
     spec(NAMES[19]),
     spec(NAMES[20]),
+    spec(NAMES[21]),
 ];
-static FLOORS: [OperationFloor; 21] = [
+static FLOORS: [OperationFloor; Operation::ALL.len()] = [
     OperationFloor::builtin_presigned(NAMES[0], SERVICE).require_sigv4_under_every_policy(),
     OperationFloor::builtin_presigned(NAMES[1], SERVICE).require_sigv4_under_every_policy(),
     OperationFloor::builtin_presigned(NAMES[2], SERVICE).require_sigv4_under_every_policy(),
@@ -146,6 +148,7 @@ static FLOORS: [OperationFloor; 21] = [
     OperationFloor::builtin_presigned(NAMES[18], SERVICE).require_sigv4_under_every_policy(),
     OperationFloor::builtin_presigned(NAMES[19], SERVICE).require_sigv4_under_every_policy(),
     OperationFloor::builtin_presigned(NAMES[20], SERVICE).require_sigv4_under_every_policy(),
+    OperationFloor::builtin_presigned(NAMES[21], SERVICE).require_sigv4_under_every_policy(),
 ];
 
 impl<const N: usize> GatewayOperation for Action<N> {
@@ -283,6 +286,10 @@ const ROWS_19: &[ClaimedRow] = &[ClaimedRow {
     selector: &[Predicate::Method(Method::DELETE)],
 }];
 const SELECTOR_20: &[Predicate] = &[Predicate::Method(Method::POST), Predicate::PathLiteral("/UpdateIndexMode")];
+const SELECTOR_21: &[Predicate] = &[
+    Predicate::Method(Method::POST),
+    Predicate::PathLiteral("/UpdateMetadataConfiguration"),
+];
 
 static OVERLAY: DialectOverlay = DialectOverlay {
     name: "rustfs-s3vectors",
@@ -503,6 +510,16 @@ static OVERLAY: DialectOverlay = DialectOverlay {
             anonymous: false,
             evidence: EVIDENCE,
         },
+        OverlayRow {
+            name: NAMES[21],
+            precedence: 50,
+            selector: r#"Method(POST) ∧ PathLiteral("/UpdateMetadataConfiguration")"#,
+            action: NAMES[21],
+            resource: ResourceShape::Service,
+            success_status: 200,
+            anonymous: false,
+            evidence: EVIDENCE,
+        },
     ],
 };
 
@@ -634,6 +651,12 @@ pub fn dialect() -> Result<Dialect, Vec<DialectError>> {
             path_shape: "/UpdateIndexMode",
             shadows: &[],
         })
+        .declare::<Action<21>>(DialectRoute {
+            precedence: 50,
+            selector: SELECTOR_21,
+            path_shape: "/UpdateMetadataConfiguration",
+            shadows: &[],
+        })
         .build()
 }
 
@@ -663,7 +686,8 @@ pub fn register<S: VectorGatewayService>(
         .register::<Action<17>, _>(Arc::clone(&backend))
         .register::<Action<18>, _>(Arc::clone(&backend))
         .register::<Action<19>, _>(Arc::clone(&backend))
-        .register::<Action<20>, _>(Arc::clone(&backend)))
+        .register::<Action<20>, _>(Arc::clone(&backend))
+        .register::<Action<21>, _>(backend))
 }
 
 #[cfg(test)]

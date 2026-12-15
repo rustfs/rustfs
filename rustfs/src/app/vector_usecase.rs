@@ -499,7 +499,12 @@ impl DefaultVectorUsecase {
                             );
                         }
                         match execution.map_err(|error| service_error_for_operation(operation, error))? {
-                            VectorExecution::Complete(response) => Ok(response),
+                            VectorExecution::Complete(response) => {
+                                if matches!(response, Response::UpdateMetadataConfiguration(_)) {
+                                    self.server.notify_text_build();
+                                }
+                                Ok(response)
+                            }
                             VectorExecution::QueryVectors(prepared) => Ok(Response::QueryVectors(
                                 prepared
                                     .into_output()

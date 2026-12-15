@@ -25,7 +25,7 @@ mod validation;
 
 pub use error::{ErrorCode, ProtocolError};
 pub use route::Route;
-pub use validation::MAX_REQUEST_BODY_BYTES;
+pub use validation::{MAX_REQUEST_BODY_BYTES, MAX_TEXT_SEARCH_CONFIGURATIONS};
 
 use dto::*;
 use http::{HeaderValue, StatusCode};
@@ -54,10 +54,11 @@ pub enum Operation {
     TagResource,
     UntagResource,
     UpdateIndexMode,
+    UpdateMetadataConfiguration,
 }
 
 impl Operation {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::CreateIndex,
         Self::CreateVectorBucket,
         Self::DeleteIndex,
@@ -79,6 +80,7 @@ impl Operation {
         Self::TagResource,
         Self::UntagResource,
         Self::UpdateIndexMode,
+        Self::UpdateMetadataConfiguration,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -103,6 +105,7 @@ impl Operation {
             Self::TagResource => "TagResource",
             Self::UntagResource => "UntagResource",
             Self::UpdateIndexMode => "UpdateIndexMode",
+            Self::UpdateMetadataConfiguration => "UpdateMetadataConfiguration",
         }
     }
 }
@@ -130,6 +133,7 @@ pub enum Request {
     TagResource(TagResourceInput),
     UntagResource(UntagResourceInput),
     UpdateIndexMode(UpdateIndexModeInput),
+    UpdateMetadataConfiguration(UpdateMetadataConfigurationInput),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -155,6 +159,7 @@ pub enum Response {
     TagResource(TagResourceOutput),
     UntagResource(UntagResourceOutput),
     UpdateIndexMode(UpdateIndexModeOutput),
+    UpdateMetadataConfiguration(UpdateMetadataConfigurationOutput),
 }
 
 impl Request {
@@ -181,6 +186,7 @@ impl Request {
             Self::TagResource(_) => Operation::TagResource,
             Self::UntagResource(_) => Operation::UntagResource,
             Self::UpdateIndexMode(_) => Operation::UpdateIndexMode,
+            Self::UpdateMetadataConfiguration(_) => Operation::UpdateMetadataConfiguration,
         }
     }
     fn validate(&self, region: &str) -> Result<(), ProtocolError> {
@@ -206,6 +212,7 @@ impl Request {
             Self::TagResource(input) => input.validate("", region),
             Self::UntagResource(input) => input.validate("", region),
             Self::UpdateIndexMode(input) => input.validate("", region),
+            Self::UpdateMetadataConfiguration(input) => input.validate("", region),
         }
     }
 }
@@ -234,6 +241,7 @@ impl Response {
             Self::TagResource(_) => Ok(Vec::new()),
             Self::UntagResource(_) => Ok(Vec::new()),
             Self::UpdateIndexMode(_) => Ok(Vec::new()),
+            Self::UpdateMetadataConfiguration(output) => serde_json::to_vec(output),
         };
         result.map_err(|_| ProtocolError::new(ErrorCode::InternalServer, "Unable to serialize response"))
     }

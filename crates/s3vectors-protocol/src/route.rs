@@ -89,6 +89,7 @@ impl Route {
             Operation::PutVectors => Request::PutVectors(deserialize_body(body)?),
             Operation::QueryVectors => Request::QueryVectors(deserialize_body(body)?),
             Operation::UpdateIndexMode => Request::UpdateIndexMode(deserialize_body(body)?),
+            Operation::UpdateMetadataConfiguration => Request::UpdateMetadataConfiguration(deserialize_body(body)?),
             Operation::TagResource => {
                 #[derive(Deserialize)]
                 struct TagBody {

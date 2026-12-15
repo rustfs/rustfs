@@ -148,9 +148,13 @@ pub(super) async fn search(
     }
     let mut stats = BTreeMap::new();
     for &(key, text) in fields {
-        let code = config.fields.get(key).ok_or(DatasetError::InvalidColumn {
-            column: TEXT_TERMS_COLUMN,
-        })?;
+        let code = config
+            .fields
+            .get(key)
+            .filter(|_| !config.is_building(key))
+            .ok_or(DatasetError::InvalidColumn {
+                column: TEXT_TERMS_COLUMN,
+            })?;
         let mut terms = Frequencies::new();
         count_terms(&mut analyzer(code.as_deref())?, text, &mut terms);
         if !terms.is_empty() {

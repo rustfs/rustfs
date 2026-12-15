@@ -13,6 +13,8 @@ mod recovery;
 mod runtime;
 mod source;
 
+#[cfg(test)]
+pub(crate) use runtime::run_text_build_batch;
 pub(crate) use runtime::spawn;
 
 use crate::app::object::ManagedMaintenanceIdentityRef;
@@ -472,6 +474,7 @@ impl crate::vector::lance::MaintenancePublicationAuthorizer for MaintenancePubli
                 reason: "maintenance publication has another resource lifetime",
             });
         }
+        self.catalog.check_vector_maintenance_lease(&self.dispatch).await?;
         self.access
             .check(candidate.object_key().as_str(), ManagedObjectOperation::CreateOnly)?;
         self.source
@@ -629,7 +632,7 @@ impl crate::table_catalog::VectorMaintenanceExecutor<super::Backend> for Mainten
     ) -> Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError> {
         use crate::table_catalog::VectorMaintenanceKind;
         match work.snapshot().job().kind() {
-            VectorMaintenanceKind::AnnBuild | VectorMaintenanceKind::Compaction => {
+            VectorMaintenanceKind::TextBuild | VectorMaintenanceKind::AnnBuild | VectorMaintenanceKind::Compaction => {
                 self.execute_lance(catalog, work, control).await
             }
             VectorMaintenanceKind::CreateRecovery => self.execute_create_recovery(catalog, work, control).await,

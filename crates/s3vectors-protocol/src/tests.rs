@@ -32,7 +32,7 @@ fn assert_validation(action: &str, body: Value) {
 }
 
 #[test]
-fn all_twenty_one_routes_use_model_http_bindings() {
+fn all_routes_use_model_http_bindings() {
     let post = [
         "CreateIndex",
         "CreateVectorBucket",
@@ -52,8 +52,9 @@ fn all_twenty_one_routes_use_model_http_bindings() {
         "PutVectors",
         "QueryVectors",
         "UpdateIndexMode",
+        "UpdateMetadataConfiguration",
     ];
-    assert_eq!(Operation::ALL.len(), 21);
+    assert_eq!(Operation::ALL.len(), 22);
     for name in post {
         let path = format!("/{name}");
         assert_eq!(Route::recognize(&Method::POST, &path).unwrap().operation().name(), name);
@@ -377,6 +378,11 @@ fn every_operation_parses_a_valid_input_and_serializes_its_output() {
         json!({"vectorBucketArn":bucket_arn,"defaultIndexMode":"ENHANCED"}),
         json!({})
     );
+    operation!(
+        UpdateMetadataConfiguration,
+        json!({"indexArn":INDEX_ARN,"add":{"textSearchConfigurations":[{"metadataKey":"body","language":"fr"}]}}),
+        json!({"indexArn":INDEX_ARN})
+    );
     operation!(UpdateIndexMode, json!({"indexArn":INDEX_ARN,"indexMode":"ENHANCED"}), json!({}));
     let path = "/tags/arn%3Aaws%3As3vectors%3Aus-east-1%3A%3Abucket%2Ftest-bucket";
     let tagged = Route::recognize(&Method::POST, path)
@@ -562,6 +568,86 @@ fn metadata_configuration_is_bounded_and_unique() {
     for keys in [vec!["same"; 2], vec!["key"; 11], vec![""]] {
         input["metadataConfiguration"]["nonFilterableMetadataKeys"] = json!(keys);
         assert_validation("CreateIndex", input.clone());
+    }
+}
+
+#[test]
+fn metadata_updates_require_one_selector_and_one_nonempty_change() {
+    let action = "UpdateMetadataConfiguration";
+    let fields = json!({"textSearchConfigurations":[{"metadataKey":"body"}]});
+    for input in [
+        json!({"add":fields}),
+        json!({"indexArn":INDEX_ARN}),
+        json!({"indexArn":INDEX_ARN,"add":fields,"delete":fields}),
+        json!({"indexArn":INDEX_ARN,"add":fields,"delete":null}),
+        json!({"indexArn":INDEX_ARN,"indexName":"index.one","add":fields}),
+        json!({"indexArn":INDEX_ARN,"vectorBucketName":null,"add":fields}),
+        json!({"indexName":"index.one","add":fields}),
+        json!({"vectorBucketName":"test-bucket","delete":fields}),
+        json!({"indexArn":"arn:aws:s3vectors:us-west-2::bucket/test-bucket/index/index.one","delete":fields}),
+    ] {
+        assert_validation(action, input);
+    }
+    for operation in ["add", "delete"] {
+        let mut keys = vec![json!({"metadataKey":"字".repeat(63)})];
+        keys.extend((1..10).map(|i| json!({"metadataKey": i.to_string()})));
+        assert!(parse(action, json!({"indexArn":INDEX_ARN,(operation):{"textSearchConfigurations":keys}})).is_ok());
+        keys.push(json!({"metadataKey":"extra"}));
+        for change in [
+            Value::Null,
+            json!({}),
+            json!({"textSearchConfigurations":null}),
+            json!({"textSearchConfigurations":[]}),
+            json!({"textSearchConfigurations":[null]}),
+            json!({"textSearchConfigurations":[{}]}),
+            json!({"textSearchConfigurations":[{"metadataKey":null}]}),
+            json!({"textSearchConfigurations":[{"metadataKey":""}]}),
+            json!({"textSearchConfigurations":[{"metadataKey":"字".repeat(64)}]}),
+            json!({"textSearchConfigurations":keys}),
+            json!({"textSearchConfigurations":[{"metadataKey":"body"},{"metadataKey":"body"}]}),
+        ] {
+            assert_validation(action, json!({"indexArn":INDEX_ARN,(operation):change}));
+        }
+    }
+    for member in [
+        json!({"status":"ACTIVE"}),
+        json!({"status":"BUILDING"}),
+        json!({"status":null}),
+        json!({"language":null}),
+        json!({"language":"xx"}),
+    ] {
+        let mut field = member;
+        field["metadataKey"] = json!("body");
+        assert_validation(action, json!({"indexArn":INDEX_ARN,"add":{"textSearchConfigurations":[field]}}));
+    }
+    let input = json!({"vectorBucketName":"test-bucket","indexName":"index.one","unknown":true,
+        "delete":{"textSearchConfigurations":[{"metadataKey":"body","language":"xx","status":"ACTIVE"}]}});
+    let Request::UpdateMetadataConfiguration(request) = parse(action, input).expect("unknown delete members") else {
+        panic!("unexpected operation")
+    };
+    assert_eq!(
+        serde_json::to_value(request).expect("serialize modeled members"),
+        json!({"vectorBucketName":"test-bucket","indexName":"index.one","delete":fields})
+    );
+    assert!(serde_json::from_value::<UpdateMetadataConfigurationOutput>(json!({})).is_err());
+}
+
+proptest::proptest! {
+    #[test]
+    fn metadata_update_bounds_count_unicode_characters_and_fields(
+        length in 0usize..=66,
+        count in 0usize..=12,
+        malformed in proptest::bool::ANY,
+    ) {
+        let fields: Vec<_> = (0..count).map(|i| {
+            let key = if i == 0 { "字".repeat(length) } else { format!("key-{i}") };
+            if malformed && i == 0 { json!({"metadataKey":[key]}) } else { json!({"metadataKey":key}) }
+        }).collect();
+        for operation in ["add", "delete"] {
+            let input = json!({"indexArn":INDEX_ARN,(operation):{"textSearchConfigurations":fields}});
+            let result = parse("UpdateMetadataConfiguration", input);
+            proptest::prop_assert_eq!(result.is_ok(), !malformed && (1..=63).contains(&length) && (1..=10).contains(&count));
+        }
     }
 }
 
@@ -860,6 +946,11 @@ fn every_modeled_structure_rejects_sequence_deserialization() {
         UntagResourceOutput,
         UpdateIndexModeInput,
         UpdateIndexModeOutput,
+        UpdateMetadataConfigurationInput,
+        UpdateMetadataConfigurationOutput,
+        MetadataConfigurationAdd,
+        MetadataConfigurationDelete,
+        TextSearchConfigurationKey,
         ValidationExceptionField,
         VectorBucket,
         VectorBucketSummary,

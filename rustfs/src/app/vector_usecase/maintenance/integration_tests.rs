@@ -69,6 +69,142 @@ pub(super) async fn fixture() -> (Fixture, MaintenanceExecutor, Arc<Catalog>, Ve
 
 #[test]
 #[serial_test::serial]
+fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_disabled() {
+    use std::num::{NonZeroU16, NonZeroUsize};
+    use tokio::time::{Duration, Instant, timeout};
+
+    temp_env::with_vars(
+        [
+            (rustfs_config::ENV_S3VECTORS_ENABLE, Some("true")),
+            (ENV_S3VECTORS_MAINTENANCE_ENABLE, None),
+            (ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT, None),
+        ],
+        || {
+            run_large_stack_test("vector-required-text-maintenance", || async {
+                let (fixture, _, catalog, initial, _) = fixture().await;
+                let resource = initial.head().resource_identity();
+                let bucket = resource.vector_bucket().expect("Vector bucket");
+                let public_name = bucket.public_name().as_str();
+                let read = async || {
+                    let (_, entry) = catalog
+                        .begin_vector_operation(bucket, initial.head().namespace(), initial.head().name())
+                        .await
+                        .expect("read current index");
+                    entry
+                };
+                let put = async |key: &str| {
+                    fixture
+                        .execute(Request::PutVectors(
+                            serde_json::from_value(json!({
+                                "vectorBucketName":public_name, "indexName":"maintenance.index",
+                                "vectors":[{"key":key,"data":{"float32":[0.0,1.0]},"metadata":{"body":"amber"}}]
+                            }))
+                            .expect("parse put"),
+                        ))
+                        .await
+                        .expect("put vector");
+                };
+                let add = async |field: &str| {
+                    fixture
+                        .execute(Request::UpdateMetadataConfiguration(
+                            serde_json::from_value(json!({
+                                "vectorBucketName":public_name, "indexName":"maintenance.index",
+                                "add":{"textSearchConfigurations":[{"metadataKey":field}]}
+                            }))
+                            .expect("parse metadata update"),
+                        ))
+                        .await
+                        .expect("submit metadata update");
+                };
+                put("before").await;
+                add("body").await;
+                let discovered = read().await;
+                put("after-discovery").await;
+                let (first, second) = tokio::join!(
+                    run_text_build_batch(fixture.app.clone(), catalog.clone(), &discovered),
+                    run_text_build_batch(fixture.app.clone(), catalog.clone(), &discovered)
+                );
+                let results = [first.expect("worker one"), second.expect("worker two")];
+                assert_eq!(
+                    results
+                        .iter()
+                        .filter(|result| matches!(
+                            result,
+                            VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::Succeeded)
+                        ))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    results
+                        .iter()
+                        .filter(|result| matches!(
+                            result,
+                            VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged)
+                        ))
+                        .count(),
+                    1
+                );
+                let checkpoint = |entry: &VectorCatalogEntry| {
+                    LanceManifestAdapter::<Backend>::text_build_checkpoint(entry.head().format_descriptor())
+                        .expect("decode checkpoint")
+                };
+                let pending = read().await;
+                assert_eq!(checkpoint(&pending).expect("one batch completed").1, 1);
+                let shutdown = CancellationToken::new();
+                // A fresh server slot has no pending notification from the accepted API call.
+                let reopened = crate::runtime_sources::ServerContextSlot::new();
+                assert!(reopened.install(fixture.app.clone()));
+                let runtime = spawn(reopened.clone(), None, &shutdown);
+                let wait_active = async || {
+                    timeout(Duration::from_secs(60), async {
+                        loop {
+                            let entry = read().await;
+                            if checkpoint(&entry).is_none() {
+                                assert_eq!(
+                                    *VectorMaintenanceHeadV1::from_entry(&entry)
+                                        .expect("active head")
+                                        .entry_version(),
+                                    3
+                                );
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("background build reaches ACTIVE");
+                };
+                wait_active().await;
+                add("title").await;
+                reopened.notify_text_build();
+                wait_active().await;
+                crate::startup_shutdown::stop_catalog_background_task(Some(runtime))
+                    .await
+                    .expect("drain required jobs");
+                let budget = VectorMaintenanceDiscoveryBudget::new(
+                    CancellationToken::new(),
+                    Instant::now() + Duration::from_secs(30),
+                    NonZeroUsize::new(64).unwrap(),
+                );
+                let (jobs, next) = catalog
+                    .list_vector_maintenance_jobs(resource, None, NonZeroU16::new(16).unwrap(), &budget)
+                    .await
+                    .expect("read build jobs")
+                    .into_parts();
+                assert!(next.is_none());
+                assert!(jobs.len() >= 4);
+                for job in jobs {
+                    assert_eq!(*job.job().kind(), VectorMaintenanceKind::TextBuild);
+                    assert_eq!(*job.job().state(), VectorMaintenanceJobState::Succeeded);
+                }
+            })
+        },
+    );
+}
+
+#[test]
+#[serial_test::serial]
 fn vector_maintenance_preparation_uses_real_iam_and_preserves_manifest() {
     run_large_stack_test("vector-maintenance-preparation", || async {
         let (_fixture, executor, catalog, before, control) = fixture().await;

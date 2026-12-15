@@ -77,6 +77,12 @@ pub struct LanceManifestAdapter<B: TableCatalogObjectBackend> {
     inner: Arc<AdapterState<B>>,
 }
 
+#[derive(Default)]
+struct WriteMetadata {
+    numeric_eligible: Option<bool>,
+    search: Option<super::SearchConfiguration>,
+}
+
 struct AdapterState<B: TableCatalogObjectBackend> {
     catalog: Arc<ObjectTableCatalogStore<B>>,
     objects: Arc<ManagedObjectStore>,
@@ -505,6 +511,15 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         )
     }
 
+    /// Check the versioned descriptor for required background work. Opening the
+    /// dataset additionally verifies resource ownership and the exact manifest.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid descriptor or checkpoint.
+    pub fn text_build_checkpoint(descriptor: &CatalogFormatDescriptor) -> Result<Option<(uuid::Uuid, u64)>, LanceManifestError> {
+        LanceManifestDescriptorV1::text_build_checkpoint(descriptor)
+    }
+
     pub fn index_from_catalog(
         entry: &crate::table_catalog::VectorCatalogEntry,
     ) -> Result<VectorIndexManifestSpec, LanceManifestError> {
@@ -559,7 +574,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             .await?;
             let proof = self
                 .inner
-                .validate_candidate_dataset_files(&mut validated, &reference, None, Some(true))
+                .validate_candidate_dataset_files(&mut validated, &reference, None, &request.index.search, Some(true))
                 .await?;
             let prepared = validated.into_prepared(request.parts, &request.index, reference)?;
             Ok(if let Some(proof) = proof {
@@ -581,12 +596,21 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         let version = self.inner.successor_version(&request)?;
         let mut manifest = empty_manifest(
             request.index.dimension,
-            !request.index.search.fields.is_empty(),
             version,
             manifest_metadata(&request.parts.resource_identity, &request.index)?,
         )?;
         self.inner
-            .prepare_manifest(&request, &mut manifest, None, None, Some(true), write_manifest_file_to_path)
+            .prepare_manifest(
+                &request,
+                &mut manifest,
+                None,
+                None,
+                &WriteMetadata {
+                    numeric_eligible: Some(true),
+                    search: None,
+                },
+                write_manifest_file_to_path,
+            )
             .await
     }
 
@@ -601,7 +625,6 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         let version = self.inner.successor_version(&request)?;
         let mut manifest = empty_manifest(
             request.index.dimension,
-            !request.index.search.fields.is_empty(),
             version,
             manifest_metadata(&request.parts.resource_identity, &request.index)?,
         )?;
@@ -728,14 +751,15 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                     reason: "loaded Dataset differs from the exact selected Catalog reference",
                 });
             }
-            schema::validate_schema(dataset.schema(), self.inner.index.dimension, !self.inner.index.search.fields.is_empty())?;
+            let index = self.inner.descriptor(descriptor)?.index_for_version(&self.inner.index);
+            schema::validate_schema(dataset.schema(), index.dimension)?;
             Ok(DatasetSnapshot {
                 dataset: Arc::new(dataset),
                 owner: self.inner.clone(),
                 info: CommittedManifestInfo {
                     reference: reference.clone(),
                     manifest_version: version,
-                    index: self.inner.index.clone(),
+                    index,
                 },
                 descriptor_numeric_eligible,
                 descriptor_ann_partitions,
@@ -841,8 +865,81 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 .ok_or(LanceManifestError::ReferenceMismatch {
                     reason: "Dataset writes require an existing Catalog descriptor",
                 })?;
-            let version = self.inner.descriptor(descriptor)?.manifest_version();
+            let version = LanceManifestDescriptorV1::decode(descriptor, &self.inner.resource, &request.index)?.manifest_version();
             self.open_selected(reference, descriptor, version, computation_base).await
+        })
+    }
+
+    /// Commit the complete target field set against the selected Catalog head.
+    /// Existing rows remain readable while the versioned checkpoint is present.
+    ///
+    /// # Errors
+    /// Invalid changes and stale heads fail before publication. On an uncertain
+    /// commit outcome, re-read the head before retrying the update.
+    pub fn update_metadata_configuration<'a>(
+        &'a self,
+        access: &'a ManagedObjectAccess,
+        request: ManifestPrepareRequest,
+        fields: BTreeMap<String, Option<String>>,
+    ) -> BoxFuture<'a, Result<super::SearchConfiguration, DatasetError>> {
+        Box::pin(async move {
+            let snapshot = self.write_base(access, &request).await?;
+            let id =
+                uuid::Uuid::parse_str(request.parts.commit_id.as_str()).map_err(|_| LanceManifestError::ReferenceMismatch {
+                    reason: "invalid configuration change identity",
+                })?;
+            let search = self.inner.index.search.updated(fields, id, snapshot.dataset.manifest())?;
+            self.commit_search(snapshot.dataset, request, search.clone()).await?;
+            Ok(search)
+        })
+    }
+
+    async fn commit_search(
+        &self,
+        dataset: Arc<Dataset>,
+        request: ManifestPrepareRequest,
+        search: super::SearchConfiguration,
+    ) -> Result<Arc<CatalogCommitHandler<B>>, DatasetError> {
+        let index = VectorIndexManifestSpec {
+            search,
+            ..request.index.clone()
+        };
+        let metadata = super::manifest::manifest_metadata(&self.inner.resource, &index)?;
+        let mut handler = self.handler(Some(request));
+        handler.write_metadata.search = Some(index.search);
+        let handler = Arc::new(handler);
+        dataset::commit_search(dataset, metadata, handler.clone()).await?;
+        Ok(handler)
+    }
+
+    pub(super) fn build_text_batch<'a>(
+        &'a self,
+        snapshot: DatasetSnapshot<B>,
+        request: ManifestPrepareRequest,
+    ) -> BoxFuture<'a, Result<Arc<CatalogCommitHandler<B>>, DatasetError>> {
+        Box::pin(async move {
+            let search = &snapshot.info.index.search;
+            let build = search.build.as_ref().ok_or(LanceManifestError::ExpectedHeadConflict)?;
+            // Reserve for the projected records, decoded metadata, and term dictionaries.
+            let _memory = self.inner.objects.budget_memory(64 * 1024 * 1024)?;
+            let records = dataset::text_build_batch(&snapshot.dataset, build.max_fragment_id).await?;
+            self.inner.objects.check_admission()?;
+            if records.is_empty() {
+                return self.commit_search(snapshot.dataset, request, search.after_batch(true)?).await;
+            }
+            let mut handler = self.handler(Some(request));
+            handler.write_metadata.search = Some(search.after_batch(false)?);
+            let index = snapshot.info.index;
+            let batch = tokio::task::spawn_blocking(move || dataset::record_batch(&records, &index))
+                .await
+                .map_err(|source| LanceManifestError::Storage {
+                    operation: "compute historical text terms",
+                    source: Box::new(source),
+                })??;
+            let _batch = self.inner.objects.budget_batch(batch.get_array_memory_size() as u64)?;
+            let handler = Arc::new(handler);
+            dataset::put(snapshot.dataset, batch, handler.clone()).await?;
+            Ok(handler)
         })
     }
 
@@ -889,7 +986,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 .iter()
                 .all(|record| dataset::numeric_vector_eligible(&record.data, self.inner.index.distance_metric));
             let mut raw_handler = self.handler(Some(request));
-            raw_handler.batch_numeric_eligible = Some(batch_eligible);
+            raw_handler.write_metadata.numeric_eligible = Some(batch_eligible);
             let handler = Arc::new(raw_handler);
             let dataset = dataset::put(snapshot.dataset.clone(), batch, handler.clone()).await?;
             self.committed_snapshot(dataset, &handler)
@@ -1016,7 +1113,14 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         transaction: Option<Transaction>,
     ) -> Result<PreparedCatalogCommit, LanceManifestError> {
         self.inner
-            .prepare_manifest(request, manifest, indices, transaction, None, write_manifest_file_to_path)
+            .prepare_manifest(
+                request,
+                manifest,
+                indices,
+                transaction,
+                &WriteMetadata::default(),
+                write_manifest_file_to_path,
+            )
             .await
     }
 
@@ -1042,7 +1146,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         CatalogCommitHandler {
             adapter: self.inner.clone(),
             attempt,
-            batch_numeric_eligible: None,
+            write_metadata: WriteMetadata::default(),
             published: Arc::new(OnceLock::new()),
             published_ann_proof: Arc::new(OnceLock::new()),
             published_head: Arc::new(OnceLock::new()),
@@ -1239,7 +1343,7 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
                 return Ok(result);
             }
 
-            let versions = self.owner.committed_versions().await?;
+            let versions = self.owner.committed_versions_since(None).await?;
             let mut tracked_id = current_index.uuid;
             let mut source_version = None;
             for (reference, descriptor) in versions.iter().rev() {
@@ -1422,7 +1526,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
     }
 
     fn descriptor(&self, descriptor: &CatalogFormatDescriptor) -> Result<LanceManifestDescriptorV1, LanceManifestError> {
-        LanceManifestDescriptorV1::decode(descriptor, &self.resource, &self.index)
+        LanceManifestDescriptorV1::decode_snapshot(descriptor, &self.resource, &self.index)
     }
 
     fn successor_version(&self, request: &ManifestPrepareRequest) -> Result<u64, LanceManifestError> {
@@ -1463,11 +1567,18 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
         .boxed()
     }
 
-    fn committed_versions<'a>(
+    fn committed_versions_since<'a>(
         &'a self,
+        since: Option<u64>,
     ) -> BoxFuture<'a, Result<Vec<(CatalogMetadataRef, CatalogFormatDescriptor)>, LanceManifestError>> {
         async move {
             let head = self.head().await?;
+            // Lance checks for intervening transactions before each commit.
+            if let Some(version) = since
+                && self.descriptor(head.format_descriptor())?.manifest_version() == version
+            {
+                return Ok(Vec::new());
+            }
             let history = if let Some(guard) = &self.guard {
                 self.catalog.read_committed_history_with_guard(guard, &head).await?
             } else {
@@ -1486,7 +1597,11 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                     });
                 }
             }
-            Ok(versions.into_values().collect())
+            Ok(versions
+                .into_iter()
+                .filter(|(version, _)| since.is_none_or(|start| *version > start))
+                .map(|(_, pair)| pair)
+                .collect())
         }
         .boxed()
     }
@@ -1496,7 +1611,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
         requested: u64,
     ) -> BoxFuture<'a, Result<(CatalogMetadataRef, CatalogFormatDescriptor), LanceManifestError>> {
         async move {
-            for (reference, descriptor) in self.committed_versions().await? {
+            for (reference, descriptor) in self.committed_versions_since(None).await? {
                 if self.descriptor(&descriptor)?.manifest_version() == requested {
                     return Ok((reference, descriptor));
                 }
@@ -1550,7 +1665,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 object.into_bytes(),
                 reference,
                 &self.resource,
-                &self.index,
+                &decoded.index_for_version(&self.index),
                 decoded.manifest_version(),
                 self.limits.max_manifest_bytes.get(),
             )
@@ -1607,7 +1722,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 object.into_bytes(),
                 reference,
                 &self.resource,
-                &self.index,
+                &decoded.index_for_version(&self.index),
                 decoded.manifest_version(),
                 self.limits.max_manifest_bytes.get(),
             )
@@ -1637,7 +1752,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 }
             }
             let proof = if validate_candidate_files {
-                self.validate_candidate_dataset_files(&mut validated, reference, base_descriptor, None)
+                self.validate_candidate_dataset_files(&mut validated, reference, base_descriptor, decoded.search(), None)
                     .await?
             } else {
                 self.bind_committed_dataset_files(&mut validated, reference).await?
@@ -1726,6 +1841,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
         validated: &'a mut ValidatedLanceManifest,
         reference: &'a CatalogMetadataRef,
         base_descriptor: Option<&'a LanceManifestDescriptorV1>,
+        search: &'a super::SearchConfiguration,
         batch_numeric_eligible: Option<bool>,
     ) -> BoxFuture<'a, Result<Option<CatalogRetirementValidation>, LanceManifestError>> {
         Box::pin(async move {
@@ -1813,6 +1929,8 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                         ),
                         _ => base_eligible,
                     },
+                    // Text checkpoints rewrite terms without changing vector values or the live key set.
+                    Some(Operation::Update(_)) if base_descriptor.is_some_and(|base| base.search() != search) => base_eligible,
                     Some(Operation::Update(update)) => match batch_numeric_eligible {
                         Some(false) => Some(false),
                         Some(true) => match base_eligible {
@@ -1933,7 +2051,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
         manifest: &'a mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         transaction: Option<Transaction>,
-        batch_numeric_eligible: Option<bool>,
+        write_metadata: &'a WriteMetadata,
         writer: ManifestWriter,
     ) -> BoxFuture<'a, Result<PreparedCatalogCommit, LanceManifestError>> {
         Box::pin(async move {
@@ -1951,6 +2069,14 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 .format_descriptor()
                 .map(|descriptor| self.descriptor(descriptor))
                 .transpose()?;
+            let mut index = request.index.clone();
+            if let Some(search) = &write_metadata.search {
+                index.search = search.clone();
+                if search.build.as_ref().is_some_and(|build| build.completed_batches > 0) {
+                    // The row rewrite and its checkpoint must be one Catalog publication.
+                    manifest.table_metadata = super::manifest::manifest_metadata(&self.resource, &index)?;
+                }
+            }
             let staged_transaction = self.resolve_staged_transaction(manifest, transaction.as_ref()).await?;
             if let Some(staged) = staged_transaction.as_ref() {
                 self.validate_maintenance_base(request, manifest, indices.as_deref().unwrap_or_default(), staged)
@@ -1974,13 +2100,19 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 object.into_bytes(),
                 &reference,
                 &self.resource,
-                &request.index,
+                &index,
                 expected_version,
                 self.limits.max_manifest_bytes.get(),
             )
             .await?;
             let proof = self
-                .validate_candidate_dataset_files(&mut validated, &reference, base_descriptor.as_ref(), batch_numeric_eligible)
+                .validate_candidate_dataset_files(
+                    &mut validated,
+                    &reference,
+                    base_descriptor.as_ref(),
+                    &index.search,
+                    write_metadata.numeric_eligible,
+                )
                 .await?;
             validated.retain_format_version(
                 request
@@ -1989,7 +2121,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                     .format_descriptor()
                     .map_or(1, CatalogFormatDescriptor::format_version),
             );
-            let prepared = validated.into_prepared(clone_parts(&request.parts), &request.index, reference)?;
+            let prepared = validated.into_prepared(clone_parts(&request.parts), &index, reference)?;
             Ok(if let Some(proof) = proof {
                 prepared.with_retirement_validation(proof)?
             } else {
@@ -2075,7 +2207,7 @@ impl CommitHandler for CandidateValidationHandler {
 pub(super) struct CatalogCommitHandler<B: TableCatalogObjectBackend> {
     adapter: Arc<AdapterState<B>>,
     attempt: Option<ManifestPrepareRequest>,
-    batch_numeric_eligible: Option<bool>,
+    write_metadata: WriteMetadata,
     published: Arc<OnceLock<CommittedManifestInfo>>,
     published_ann_proof: Arc<OnceLock<(Option<bool>, Option<u32>)>>,
     published_head: Arc<OnceLock<crate::table_catalog::CatalogExpectedHead>>,
@@ -2103,11 +2235,8 @@ impl<B: TableCatalogObjectBackend> CatalogCommitHandler<B> {
         Box::pin(async move {
             self.adapter.check_base(base)?;
             let mut locations = Vec::new();
-            for (reference, descriptor) in self.adapter.committed_versions().await? {
-                let location = self.adapter.location(&reference, &descriptor)?;
-                if since.is_none_or(|version| location.version > version) {
-                    locations.push(location);
-                }
+            for (reference, descriptor) in self.adapter.committed_versions_since(since).await? {
+                locations.push(self.adapter.location(&reference, &descriptor)?);
             }
             if descending {
                 locations.sort_by_key(|location| std::cmp::Reverse(location.version));
@@ -2131,7 +2260,7 @@ impl<B: TableCatalogObjectBackend> CatalogCommitHandler<B> {
             })?;
             let prepared = self
                 .adapter
-                .prepare_manifest(request, manifest, indices, transaction, self.batch_numeric_eligible, writer)
+                .prepare_manifest(request, manifest, indices, transaction, &self.write_metadata, writer)
                 .await
                 .map_err(to_commit_error)?;
             let reference = prepared.candidate_metadata().clone();
@@ -2223,7 +2352,7 @@ impl<B: TableCatalogObjectBackend> CatalogCommitHandler<B> {
             let info = CommittedManifestInfo {
                 reference,
                 manifest_version: location.version,
-                index: self.adapter.index.clone(),
+                index: decoded_descriptor.index_for_version(&self.adapter.index),
             };
             if let Err(repeated) = self.published.set(info)
                 && self.published.get().is_none_or(|previous| {
@@ -2325,7 +2454,7 @@ impl<B: TableCatalogObjectBackend> CommitHandler for CatalogCommitHandler<B> {
         let handler = Self {
             adapter: self.adapter.clone(),
             attempt: None,
-            batch_numeric_eligible: None,
+            write_metadata: WriteMetadata::default(),
             published: Arc::new(OnceLock::new()),
             published_ann_proof: Arc::new(OnceLock::new()),
             published_head: Arc::new(OnceLock::new()),
@@ -2351,7 +2480,7 @@ impl<B: TableCatalogObjectBackend> CommitHandler for CatalogCommitHandler<B> {
         let handler = Self {
             adapter: self.adapter.clone(),
             attempt: None,
-            batch_numeric_eligible: None,
+            write_metadata: WriteMetadata::default(),
             published: Arc::new(OnceLock::new()),
             published_ann_proof: Arc::new(OnceLock::new()),
             published_head: Arc::new(OnceLock::new()),
@@ -2485,7 +2614,7 @@ pub(super) fn persisted_indices_match(left: &[IndexMetadata], right: &[IndexMeta
         })
 }
 
-fn clone_parts(parts: &CatalogCommitParts) -> CatalogCommitParts {
+pub(super) fn clone_parts(parts: &CatalogCommitParts) -> CatalogCommitParts {
     CatalogCommitParts {
         resource_identity: parts.resource_identity.clone(),
         namespace: parts.namespace.clone(),
@@ -2696,7 +2825,7 @@ impl<B: TableCatalogObjectBackend> CommitHandler for CompactionCommitHandler<B> 
                     parts,
                     index: self.reserve.adapter.index.clone(),
                 }),
-                batch_numeric_eligible: None,
+                write_metadata: WriteMetadata::default(),
                 published: Arc::new(OnceLock::new()),
                 published_ann_proof: Arc::new(OnceLock::new()),
                 published_head: Arc::new(OnceLock::new()),
@@ -2754,13 +2883,16 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
             use lance_table::transaction::Operation;
             let transaction = lance_table::transaction::Transaction::try_from(transaction.as_pb().clone())
                 .map_err(|source| LanceManifestError::engine("decode maintenance transaction", source))?;
-            if !matches!(
-                transaction.operation,
-                Operation::CreateIndex { .. } | Operation::ReserveFragments { .. } | Operation::Rewrite { .. }
-            ) {
+            let expected = &request.parts.expected_head;
+            let text_change = matches!(request.parts.operation.as_str(), "text-build" | "update-metadata-configuration");
+            if !text_change
+                && !matches!(
+                    transaction.operation,
+                    Operation::CreateIndex { .. } | Operation::ReserveFragments { .. } | Operation::Rewrite { .. }
+                )
+            {
                 return Ok(());
             }
-            let expected = &request.parts.expected_head;
             let base = self
                 .validate_reference(
                     expected.metadata().ok_or(LanceManifestError::ReferenceMismatch {
@@ -2771,6 +2903,65 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                     })?,
                 )
                 .await?;
+            if text_change {
+                let descriptor =
+                    self.descriptor(expected.format_descriptor().ok_or(LanceManifestError::ReferenceMismatch {
+                        reason: "text source descriptor is absent",
+                    })?)?;
+                let mut index = descriptor.index_for_version(&self.index);
+                let source = base.manifest();
+                let invalid = || LanceManifestError::ReferenceMismatch {
+                    reason: "text change differs from its source version",
+                };
+                let metadata_only = matches!(transaction.operation, Operation::UpdateConfig { .. });
+                if transaction.read_version != source.version
+                    || candidate.schema != source.schema
+                    || candidate.config != source.config
+                    || candidate.data_storage_format != source.data_storage_format
+                    || (metadata_only
+                        && (candidate.fragments != source.fragments
+                            || candidate.max_fragment_id != source.max_fragment_id
+                            || !persisted_indices_match(base.indices(), indices)))
+                {
+                    return Err(invalid());
+                }
+                if request.parts.operation == "text-build" {
+                    let build = index.search.build.as_ref().ok_or_else(invalid)?;
+                    let pending = |manifest: &Manifest| {
+                        manifest
+                            .fragments
+                            .iter()
+                            .filter(|f| f.id <= build.max_fragment_id)
+                            .try_fold(0usize, |sum, f| sum.checked_add(f.num_rows()?))
+                            .ok_or_else(invalid)
+                    };
+                    let remaining = pending(source)?;
+                    if (remaining == 0 && !metadata_only)
+                        || (remaining > 0
+                            && (!matches!(transaction.operation, Operation::Update { .. }) || pending(candidate)? >= remaining))
+                    {
+                        return Err(invalid());
+                    }
+                    index.search = index.search.after_batch(remaining == 0)?;
+                } else {
+                    if !metadata_only {
+                        return Err(invalid());
+                    }
+                    let binding = candidate
+                        .table_metadata
+                        .get(super::manifest::VECTOR_BINDING_KEY)
+                        .ok_or_else(invalid)?;
+                    let fields = serde_json::from_str::<super::manifest::VectorManifestBindingV1>(binding)?
+                        .search
+                        .fields;
+                    let id = uuid::Uuid::parse_str(request.parts.commit_id.as_str()).map_err(|_| invalid())?;
+                    index.search = index.search.updated(fields, id, source)?;
+                }
+                if candidate.table_metadata != super::manifest::manifest_metadata(&self.resource, &index)? {
+                    return Err(invalid());
+                }
+                return Ok(());
+            }
             if candidate.schema != base.manifest().schema
                 || candidate.table_metadata != base.manifest().table_metadata
                 || candidate.config != base.manifest().config
@@ -3038,11 +3229,16 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                     reason: VectorMaintenanceFailureCode::ResourceChanged,
                 });
             }
-            let stage = match job.kind() {
-                VectorMaintenanceKind::AnnBuild => "ann-build",
-                VectorMaintenanceKind::Compaction => "reserve-fragments",
-                _ => return Err(TableCatalogStoreError::Invalid("Lance compute requires ANN or Compaction work".into()).into()),
-            };
+            let stage = *job
+                .kind()
+                .engine_stages()
+                .first()
+                .ok_or_else(|| TableCatalogStoreError::Invalid("Lance compute requires an engine job".into()))?;
+            if *job.kind() == VectorMaintenanceKind::Compaction && self.inner.index.search.build.is_some() {
+                return self
+                    .maintenance_no_work(&work, VectorMaintenanceNoWorkReason::NoCandidates)
+                    .await;
+            }
             if self
                 .inner
                 .catalog
@@ -3087,6 +3283,16 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 .await
                 .map_err(maintenance_execution_error)?;
             let outcome = match job.kind() {
+                VectorMaintenanceKind::TextBuild => {
+                    let handler = self
+                        .build_text_batch(snapshot, request)
+                        .await
+                        .map_err(maintenance_execution_error)?;
+                    vec![
+                        self.maintenance_stage_result(&work, &control, stage, base_record.clone(), &handler)
+                            .await?,
+                    ]
+                }
                 VectorMaintenanceKind::AnnBuild => {
                     #[cfg(any(test, feature = "test-support"))]
                     let fault_context =
@@ -3255,11 +3461,15 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             {
                 return Err(TableCatalogStoreError::Unavailable("stage log does not prove the publication".into()).into());
             }
-            let reference = self
-                .inner
-                .catalog
-                .copy_vector_maintenance_source_with_guard(control.dispatch_guard()?, &reference)
-                .await?;
+            let reference = if *work.snapshot().job().kind() == VectorMaintenanceKind::TextBuild {
+                // Bucket retirement verifies this attempt's canonical commit log path.
+                reference
+            } else {
+                self.inner
+                    .catalog
+                    .copy_vector_maintenance_source_with_guard(control.dispatch_guard()?, &reference)
+                    .await?
+            };
             Ok(VectorMaintenanceStageResultV1::try_new(
                 stage.to_owned(),
                 vector_maintenance_stage_commit_id(*work.snapshot().job().job_id(), *work.snapshot().job().attempt(), stage)?,
@@ -3327,7 +3537,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                     .map(|version| (version.metadata().clone(), version.format_descriptor().clone()))
                     .collect::<Vec<_>>()
             } else {
-                self.inner.committed_versions().await?
+                self.inner.committed_versions_since(None).await?
             };
             if !roots.iter().any(|(root, _)| root == reference) {
                 roots.push((reference.clone(), descriptor.clone()));
@@ -3466,6 +3676,15 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 .format_descriptor()
                 .map(|desc| self.inner.descriptor(desc))
                 .transpose()?;
+            let text_change = matches!(request.parts.operation.as_str(), "update-metadata-configuration" | "text-build");
+            if !text_change
+                && let Some(base) = &base_descriptor
+                && self.inner.descriptor(descriptor)?.search() != base.search()
+            {
+                return Err(LanceManifestError::ReferenceMismatch {
+                    reason: "candidate changed the search configuration",
+                });
+            }
             let (validated, proof) = self
                 .inner
                 .validate_reference_internal(reference, descriptor, None, !unchanged, base_descriptor.as_ref())
@@ -3487,6 +3706,14 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 let transaction = validated.transaction().cloned().ok_or(LanceManifestError::CorruptManifest {
                     reason: "Dataset recovery candidate has no transaction",
                 })?;
+                if text_change || super::files::is_maintenance_transaction(&transaction) {
+                    let selected = self.inner.descriptor(descriptor)?.index_for_version(&self.inner.index);
+                    if validated.format_descriptor(&self.inner.resource, &selected, reference)? != *descriptor {
+                        return Err(LanceManifestError::ReferenceMismatch {
+                            reason: "maintenance candidate differs from its logged descriptor",
+                        });
+                    }
+                }
                 self.inner
                     .validate_maintenance_base(
                         &request,
@@ -3528,74 +3755,6 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 Vec::new(),
             )?
             .with_retirement_validation(proof)?)
-        })
-    }
-
-    /// Reconstruct preparation from immutable candidate bytes; never rerun native work during recovery.
-    pub fn prepare_existing_maintenance_candidate<'a>(
-        &'a self,
-        request: ManifestPrepareRequest,
-    ) -> BoxFuture<'a, Result<Option<PreparedCatalogCommit>, LanceManifestError>> {
-        Box::pin(async move {
-            self.inner.check_request(&request)?;
-            let version = self.inner.successor_version(&request)?;
-            let key = CatalogObjectKey::try_new(format!(
-                "{}_versions/{}/{}.manifest",
-                self.inner.resource.dataset_prefix(),
-                request.parts.commit_id.as_str(),
-                version
-            ))?;
-            let Some(reference) = self.inner.objects.discover_exact_candidate(&key).await? else {
-                return Ok(None);
-            };
-            let base_descriptor = request
-                .parts
-                .expected_head
-                .format_descriptor()
-                .map(|desc| self.inner.descriptor(desc))
-                .transpose()?;
-            let object = self.inner.objects.read_exact(&reference).await?;
-            let mut validated = ValidatedLanceManifest::read_bound(
-                object.into_bytes(),
-                &reference,
-                &self.inner.resource,
-                &self.inner.index,
-                version,
-                self.inner.limits.max_manifest_bytes.get(),
-            )
-            .await?;
-            let proof = self
-                .inner
-                .validate_candidate_dataset_files(&mut validated, &reference, base_descriptor.as_ref(), None)
-                .await?;
-            let transaction = validated.transaction().cloned().ok_or(LanceManifestError::CorruptManifest {
-                reason: "maintenance candidate has no transaction",
-            })?;
-            self.inner
-                .validate_maintenance_base(&request, validated.manifest(), validated.indices(), &Transaction::from(transaction))
-                .await?;
-            validated.retain_format_version(2);
-            let proof = match proof {
-                Some(proof) => proof,
-                None => {
-                    let guard = self.inner.guard.as_ref().ok_or(LanceManifestError::ResourceMismatch {
-                        reason: "candidate recovery requires a Catalog guard",
-                    })?;
-                    self.inner
-                        .catalog
-                        .validate_vector_references_with_guard(
-                            guard,
-                            &reference,
-                            &self.inner.reference_identities(&validated, &reference)?,
-                        )
-                        .await?
-                }
-            };
-            Ok(Some(
-                validated
-                    .into_prepared(request.parts, &request.index, reference)?
-                    .with_retirement_validation(proof)?,
-            ))
         })
     }
 }
@@ -3708,13 +3867,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
     ) -> Result<ManifestPrepareRequest, LanceManifestError> {
         use crate::table_catalog::*;
         let job = original.job();
-        if job.resource().identity()? != self.inner.resource
-            || !matches!(
-                (job.kind(), stage),
-                (VectorMaintenanceKind::AnnBuild, "ann-build")
-                    | (VectorMaintenanceKind::Compaction, "reserve-fragments" | "rewrite")
-            )
-        {
+        if job.resource().identity()? != self.inner.resource || !job.kind().engine_stages().contains(&stage) {
             return Err(LanceManifestError::ResourceMismatch {
                 reason: "maintenance stage differs from the original immutable job",
             });

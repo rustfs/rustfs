@@ -146,6 +146,7 @@ pub(crate) fn primary_action(operation: Operation) -> S3VectorsAction {
         Operation::TagResource => A::TagResourceAction,
         Operation::UntagResource => A::UntagResourceAction,
         Operation::UpdateIndexMode => A::UpdateIndexModeAction,
+        Operation::UpdateMetadataConfiguration => A::UpdateMetadataConfigurationAction,
     }
 }
 
@@ -241,6 +242,7 @@ pub(crate) fn validate_target(request: &Request, target: &VectorTarget<'_>, regi
         Request::PutVectors(input) => index_input!(input),
         Request::QueryVectors(input) => index_input!(input),
         Request::UpdateIndexMode(input) => index_input!(input),
+        Request::UpdateMetadataConfiguration(input) => index_input!(input),
         Request::ListTagsForResource(input) => {
             matches!(target, VectorTarget::Bucket(_) | VectorTarget::Index { .. })
                 && input.resource_arn == resource_arn(region, bucket, index)
