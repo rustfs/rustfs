@@ -4991,10 +4991,21 @@ impl SetDisks {
             Err(err) if is_err_object_not_found(err) || is_err_version_not_found(err) => (None, None),
             Err(err) => return Err(err.clone()),
         };
+        let versions = head.as_ref().map_or(0, |snapshot| snapshot.fi().num_versions);
         if let Some(conditions) = &opts.http_preconditions {
             let info = head.map(|h| h.into_object_info(bucket, object, true));
             if let Some(err) = Self::evaluate_write_precondition(info, conditions, bucket, object, opts) {
                 return Err(err);
+            }
+        }
+        // Estimate the depth after this PUT using the existing locked read.
+        // A failed commit can only affect a later choice of staging layout.
+        if opts.versioned && !opts.version_suspended {
+            let hash = self.get_object_metadata_cache_hash(bucket, object);
+            if versions > 1 {
+                self.versioned_put_history.insert(hash, versions.saturating_add(1));
+            } else {
+                self.versioned_put_history.invalidate(&hash);
             }
         }
         Ok(SinglePoolPutHead {
@@ -5297,7 +5308,7 @@ impl SetDisks {
             // Known unprotected streams may span bounded inline frames. The
             // direct encoder remains single-block, and transformed/protected
             // writes keep their existing admission contract.
-            let is_inline_buffer = should_inline_put(
+            let inline_eligible = should_inline_put(
                 &storage_class_config,
                 &erasure,
                 put_object_size,
@@ -5305,6 +5316,23 @@ impl SetDisks {
                 opts.versioned,
                 protect_write,
             );
+            // Inline versions travel with xl.meta on every later rewrite.
+            // Use the previous count only to select the staging layout. The
+            // locked predecessor read below still decides the commit.
+            let is_inline_buffer = if inline_eligible
+                && opts.versioned
+                && !opts.version_suspended
+                && !protect_write
+                && put_object_size > 0
+                && multipool_store.is_none()
+                && write_context.acquires_namespace()
+                && Self::orders_single_pool_versions(bucket, opts, &write_context)
+            {
+                self.versioned_put_history.get(&self.get_object_metadata_cache_hash(bucket, object))
+                    .is_none_or(|count| storage_class_config.versioned_inline_history_fits(shard_file_size_raw, count, shuffle_disks.len()))
+            } else {
+                inline_eligible
+            };
             let multi_block_inline =
                 is_inline_buffer && usize::try_from(put_object_size).is_ok_and(|size| size > erasure.block_size);
 
@@ -19378,6 +19406,109 @@ mod inline_put_commit_path_tests {
             .await
             .expect("inline EC8+4 object should stream");
         assert_eq!(restored, payload);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn versioned_put_limits_repeated_inline_growth_and_keeps_old_versions_readable() {
+        check_versioned_snapshot_placement(4, 32 * 1024, 32).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn single_disk_versioned_put_keeps_the_first_mebibyte_inline() {
+        check_versioned_snapshot_placement(1, 16 * 1024, 64).await;
+    }
+
+    async fn check_versioned_snapshot_placement(disk_count: usize, snapshot_size: usize, inline_versions: u8) {
+        let (_dirs, disks, set) = hermetic_set_disks(disk_count).await;
+        let config = lookup_config_for_pools_without_env(&KVS::new(), &[disk_count]).expect("default storage class");
+        set.set_test_storage_class_config(config);
+        let bucket = "inline-history";
+        let object = "snapshots/head";
+        make_bucket(&disks, bucket).await;
+        let options = ObjectOptions {
+            versioned: true,
+            ..Default::default()
+        };
+        let mut versions = Vec::new();
+        for seq in 0..inline_versions + 2 {
+            let mut reader = PutObjReader::from_vec(vec![seq; snapshot_size]);
+            let info = set
+                .put_object(bucket, object, &mut reader, &options)
+                .await
+                .expect("write snapshot");
+            versions.push(info.version_id.expect("version identifier").to_string());
+        }
+
+        for disk in &disks {
+            let first = disk
+                .read_version("", bucket, object, &versions[0], &ReadOptions::default())
+                .await
+                .expect("first version");
+            let latest = disk
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("latest version");
+            assert!(first.inline_data());
+            assert_eq!(latest.num_versions, usize::from(inline_versions) + 2);
+            let short = disk
+                .read_version("", bucket, object, &versions[usize::from(inline_versions) - 1], &ReadOptions::default())
+                .await
+                .expect("last short-history version");
+            assert!(short.inline_data(), "short histories lost inline placement");
+            let first_external = disk
+                .read_version("", bucket, object, &versions[usize::from(inline_versions)], &ReadOptions::default())
+                .await
+                .expect("first version beyond the inline budget");
+            assert!(!first_external.inline_data());
+            assert!(
+                !latest.inline_data(),
+                "the next shard should not keep expanding the shared inline payload"
+            );
+        }
+
+        for (seq, version) in versions.into_iter().enumerate() {
+            let read = ObjectOptions {
+                version_id: Some(version),
+                versioned: true,
+                ..Default::default()
+            };
+            let mut reader = set
+                .get_object_reader(bucket, object, None, HeaderMap::new(), &read)
+                .await
+                .expect("open version");
+            let mut body = Vec::new();
+            reader.stream.read_to_end(&mut body).await.expect("read version");
+            assert_eq!(body, vec![seq as u8; snapshot_size]);
+        }
+
+        // A different key, a small next shard and an explicit per-shard limit
+        // must all keep their normal placement, even after a deep history.
+        for (key, size) in [("snapshots/new", snapshot_size), (object, 1024)] {
+            let mut reader = PutObjReader::from_vec(vec![42; size]);
+            set.put_object(bucket, key, &mut reader, &options)
+                .await
+                .expect("small history");
+            let latest = disks[0]
+                .read_version("", bucket, key, "", &ReadOptions::default())
+                .await
+                .expect("latest placement");
+            assert!(latest.inline_data());
+        }
+        let explicit =
+            temp_env::with_var(INLINE_BLOCK_ENV, Some("128KiB"), || lookup_config_for_pools(&KVS::new(), &[disk_count]))
+                .expect("explicit inline budget");
+        set.set_test_storage_class_config(explicit);
+        let mut reader = PutObjReader::from_vec(vec![43; snapshot_size]);
+        set.put_object(bucket, object, &mut reader, &options)
+            .await
+            .expect("explicit placement");
+        let latest = disks[0]
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("explicit placement");
+        assert!(latest.inline_data());
     }
 
     #[tokio::test]
