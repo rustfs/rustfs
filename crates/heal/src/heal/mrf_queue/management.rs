@@ -3,7 +3,9 @@
 
 //! Bounded runtime observations. These values never authorize lifecycle changes or prove retirement.
 
-use super::{GLOBAL_MRF_LIFECYCLE_SENDER, MrfLegacyResponsibility, MrfLifecycleCommand, MrfLifecycleControlError, MrfRuntime};
+use super::{
+    GLOBAL_MRF_LIFECYCLE_SENDER, HealManager, MrfLegacyResponsibility, MrfLifecycleCommand, MrfLifecycleControlError, MrfRuntime,
+};
 use rustfs_heal_contracts::heal_channel::HealRequestSource;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -292,12 +294,28 @@ pub async fn list_active_responsibilities(
 /// Returns a typed error for an invalid ID, a saturated queue or an unavailable owner.
 pub async fn diagnostics(id: Uuid) -> Result<MrfManagementDiagnostics, MrfLifecycleControlError> {
     validate_id(id)?;
-    query(|permit, response| MrfLifecycleCommand::Diagnostics {
-        id,
-        response,
-        _permit: permit,
-    })
-    .await
+    let DiagnosticsSnapshot {
+        mut diagnostics,
+        manager,
+        permit: _permit,
+    } = query(|permit, response| MrfLifecycleCommand::Diagnostics { id, response, permit }).await?;
+    // Scheduler locks are acquired by the caller after the MRF owner returns
+    // its snapshot. Keep the read permit until enrichment finishes.
+    for attempt in &mut diagnostics.attempts {
+        if let Some(task) = &attempt.task_id
+            && let Some((source, status)) = manager.mrf_task_observation(task).await
+        {
+            attempt.task_source = Some(source.as_str().into());
+            attempt.task_status = Some(status.into());
+        }
+    }
+    Ok(diagnostics)
+}
+
+pub(super) struct DiagnosticsSnapshot {
+    pub(super) diagnostics: MrfManagementDiagnostics,
+    pub(super) manager: Arc<HealManager>,
+    pub(super) permit: OwnedSemaphorePermit,
 }
 
 /// Reads the receipt associated with one previously submitted guarded request.
@@ -428,8 +446,10 @@ mod tests {
             .prefix("mrf_management_queries")
             .build()
             .await;
-        let manager =
-            HealManager::new_without_root_recovery_for_test(Arc::new(ECStoreHealStorage::new(env.ecstore.clone())), None);
+        let manager = Arc::new(HealManager::new_without_root_recovery_for_test(
+            Arc::new(ECStoreHealStorage::new(env.ecstore.clone())),
+            None,
+        ));
         let mut runtime = MrfRuntime {
             queue: MrfQueue::new(4, 8192),
             partial_writes: PartialWrites::default(),
@@ -494,6 +514,33 @@ mod tests {
             Err(MrfLifecycleControlError::Busy)
         ));
         drop(permits);
+
+        let mut request = crate::heal::task::HealRequest::object("management".into(), "active".into(), None);
+        request.source = HealRequestSource::Mrf;
+        let task_id = request.id.clone();
+        manager.submit_heal_request(request).await.expect("queue the observed task");
+        runtime.partial_writes.management_history.record_attempt(
+            active,
+            MrfManagementAttempt {
+                task_id: Some(task_id.clone()),
+                source: "mrf".into(),
+                admission: "accepted".into(),
+                observed_at_ms: now_ms(),
+                task_source: None,
+                task_status: None,
+            },
+        );
+        let mut query = Box::pin(diagnostics(active));
+        assert!(futures::poll!(&mut query).is_pending());
+        let command = receiver.recv().await.expect("queued diagnostics");
+        runtime.handle_lifecycle_command(&manager, command).await;
+        assert_eq!(READ_BUDGET.available_permits(), READ_CAPACITY - 1, "the caller still owns the read slot");
+        let observed = query.await.expect("enriched diagnostics");
+        assert_eq!(READ_BUDGET.available_permits(), READ_CAPACITY);
+        assert_eq!(observed.attempts.len(), 1);
+        assert_eq!(observed.attempts[0].task_id.as_deref(), Some(task_id.as_str()));
+        assert_eq!(observed.attempts[0].task_source.as_deref(), Some("mrf"));
+        assert_eq!(observed.attempts[0].task_status.as_deref(), Some("pending"));
 
         let (observed, ()) = tokio::join!(responsibility(active), async {
             let command = receiver.recv().await.expect("queued Get");

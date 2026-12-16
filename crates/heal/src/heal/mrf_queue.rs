@@ -257,8 +257,8 @@ enum MrfLifecycleCommand {
     },
     Diagnostics {
         id: Uuid,
-        response: tokio::sync::oneshot::Sender<Result<management::MrfManagementDiagnostics, MrfLifecycleControlError>>,
-        _permit: tokio::sync::OwnedSemaphorePermit,
+        response: tokio::sync::oneshot::Sender<Result<management::DiagnosticsSnapshot, MrfLifecycleControlError>>,
+        permit: tokio::sync::OwnedSemaphorePermit,
     },
     ActionReceipt {
         id: Uuid,
@@ -2028,7 +2028,7 @@ impl MrfRuntime {
         result
     }
 
-    async fn handle_lifecycle_command(&mut self, manager: &HealManager, command: MrfLifecycleCommand) {
+    async fn handle_lifecycle_command(&mut self, manager: &Arc<HealManager>, command: MrfLifecycleCommand) {
         match command {
             MrfLifecycleCommand::BlockDeleteGenerationConflict { anchor, transaction } => {
                 self.partial_writes.park_delete_generation_conflict(&anchor, transaction);
@@ -2079,24 +2079,13 @@ impl MrfRuntime {
                 }
                 return;
             }
-            MrfLifecycleCommand::Diagnostics { id, response, _permit } => {
+            MrfLifecycleCommand::Diagnostics { id, response, permit } => {
                 if !response.is_closed() {
-                    let mut result = self
-                        .management_history()
-                        .map(|history| history.diagnostics(id, self.clock().now_unix_millis()));
-                    if let Ok(diagnostics) = &mut result {
-                        for attempt in &mut diagnostics.attempts {
-                            if response.is_closed() {
-                                break;
-                            }
-                            if let Some(task) = &attempt.task_id
-                                && let Some((source, status)) = manager.mrf_task_observation(task).await
-                            {
-                                attempt.task_source = Some(source.as_str().into());
-                                attempt.task_status = Some(status.into());
-                            }
-                        }
-                    }
+                    let result = self.management_history().map(|history| management::DiagnosticsSnapshot {
+                        diagnostics: history.diagnostics(id, self.clock().now_unix_millis()),
+                        manager: Arc::clone(manager),
+                        permit,
+                    });
                     let _ = response.send(result);
                 }
                 return;
@@ -2905,13 +2894,10 @@ impl MrfRuntime {
             proved.insert(anchor.clone(), disposition);
         }) != 0
         {
-            let remaining: HashSet<_> = anchors.into_iter().collect();
             let previous_replay_anchor_count = self.durable_replay_anchors.len();
-            self.durable_replay_anchors.retain(|anchor| remaining.contains(anchor));
+            self.durable_replay_anchors.retain(|anchor| !proved.contains_key(anchor));
             let replay_anchors_changed = self.durable_replay_anchors.len() != previous_replay_anchor_count;
-            self.partial_writes
-                .stage_terminal_proofs(&proved, self.clock().now_unix_millis());
-            let partial_writes_changed = self.partial_writes.retain_unproven(&remaining);
+            let partial_writes_changed = self.partial_writes.discharge_proved(&proved, self.clock().now_unix_millis());
             self.dirty |= replay_anchors_changed || partial_writes_changed;
         }
         // Exact discharge takes precedence over held notices from this batch.
@@ -3555,7 +3541,7 @@ async fn run_mrf_consumer_with_stop(
                         }
                         return;
                     };
-                    runtime.handle_lifecycle_command(manager.as_ref(), command).await;
+                    runtime.handle_lifecycle_command(&manager, command).await;
                 }
                 _ = flush_tick.tick() => {
                     runtime.flush().await;
@@ -3608,7 +3594,7 @@ async fn run_mrf_consumer_with_stop(
                     }
                     return;
                 };
-                runtime.handle_lifecycle_command(manager.as_ref(), command).await;
+                runtime.handle_lifecycle_command(&manager, command).await;
             }
             _ = peer_recovery_notify.notified() => {
                 runtime.backoff_until = None;

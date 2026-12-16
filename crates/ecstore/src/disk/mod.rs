@@ -366,6 +366,27 @@ pub enum Disk {
 }
 
 impl Disk {
+    /// Compare and update a local checkpoint file with cancellation fenced
+    /// under the same directory lock as publication. If cancellation races
+    /// with publication past that fence, the caller still needs readback.
+    ///
+    /// # Errors
+    /// Returns a disk error on failed publication or use on a remote disk.
+    pub async fn compare_and_update_local_file_while_waiting(
+        &self,
+        volume: &str,
+        path: &str,
+        expected: Option<Bytes>,
+        replacement: Option<Bytes>,
+    ) -> Result<ConditionalFileUpdate> {
+        if !self.is_local() {
+            return Err(DiskError::MethodNotAllowed);
+        }
+        local::CANCEL_CONDITIONAL_FILE_ON_DROP
+            .scope((), self.compare_and_update_file(volume, path, expected, replacement))
+            .await
+    }
+
     /// Open format metadata through the control transport, including before shard I/O is available.
     pub(crate) async fn read_format_control(&self, volume: &str, path: &str) -> Result<FileReader> {
         match self {

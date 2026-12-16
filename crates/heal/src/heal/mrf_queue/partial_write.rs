@@ -1660,15 +1660,18 @@ impl PartialWrites {
         ready
     }
 
-    pub(super) fn stage_terminal_proofs(
+    pub(super) fn discharge_proved(
         &mut self,
         proved: &HashMap<MrfDurableRepairAnchor, MrfVerifiedRepairDisposition>,
         now: u64,
-    ) {
-        for (anchor, disposition) in proved {
-            let key = PartialWriteKey::from_anchor(anchor);
-            let Some(entry) = self.entries.get(&key).filter(|entry| entry.anchor.as_ref() == Some(anchor)) else {
-                continue;
+    ) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| {
+            // The stored anchor includes the exact lease and incarnation.
+            // An unbound legacy entry can have a valid retirement anchor
+            // without changing its source key.
+            let Some((anchor, disposition)) = entry.anchor.as_ref().and_then(|anchor| proved.get_key_value(anchor)) else {
+                return true;
             };
             let state = match disposition {
                 MrfVerifiedRepairDisposition::Repaired | MrfVerifiedRepairDisposition::VerifiedHealthy => "repair_evidence",
@@ -1682,21 +1685,10 @@ impl PartialWrites {
                 }
             };
             self.management_history.stage_terminal(entry.responsibility_id, state, now);
-        }
-    }
-
-    pub(super) fn retain_unproven(&mut self, remaining: &HashSet<MrfDurableRepairAnchor>) -> bool {
-        let before = self.entries.len();
-        let cost = &mut self.cost;
-        let index = &mut self.index;
-        self.entries.retain(|_, entry| {
-            let keep = entry.anchor.as_ref().is_none_or(|anchor| remaining.contains(anchor));
-            if !keep {
-                index.remove(entry);
-                *cost = cost.replace(Self::entry_cost(entry), ResponsibilityCost::default());
-                release_mrf_intent(&entry.intent);
-            }
-            keep
+            self.index.remove(entry);
+            self.cost = self.cost.replace(Self::entry_cost(entry), ResponsibilityCost::default());
+            release_mrf_intent(&entry.intent);
+            false
         });
         if before == self.entries.len() {
             return false;
@@ -1978,7 +1970,11 @@ mod tests {
         assert_eq!(writes.lifecycle_summary().operator_accepted_count, 1);
         assert!(writes.restore_operator_state(id, previous, audit));
         assert_eq!(writes.lifecycle_summary(), summary);
-        assert!(writes.retain_unproven(&HashSet::new()));
+        let proved = anchors
+            .into_iter()
+            .map(|anchor| (anchor, MrfVerifiedRepairDisposition::Repaired))
+            .collect();
+        assert!(writes.discharge_proved(&proved, unix_now_ms()));
         assert!(writes.index.parked.is_empty());
         assert_eq!(writes.lifecycle_summary(), PartialWriteLifecycleSummary::default());
         assert!(writes.responsibility(id).is_none());
@@ -3605,15 +3601,16 @@ mod tests {
             .admit(second, 1, 4096)
             .expect("replacement should share the bounded slot");
         assert!(!writes.entries[&key].persisted, "a previous checkpoint does not admit the new generation");
+        let stale_proof = HashMap::from([(old_anchor, MrfVerifiedRepairDisposition::Repaired)]);
         assert!(
-            !writes.retain_unproven(&HashSet::new()),
+            !writes.discharge_proved(&stale_proof, unix_now_ms()),
             "an old proof cannot remove a generation without an anchor"
         );
         writes.entries.get_mut(&key).expect("replacement should exist").anchor = Some(new_anchor.clone());
-        assert!(!writes.retain_unproven(&HashSet::from([new_anchor])));
+        assert!(!writes.discharge_proved(&stale_proof, unix_now_ms()));
         assert_eq!(writes.depth(), 1, "unproven replacement must remain even after exhausting hint attempts");
         assert!(
-            writes.retain_unproven(&HashSet::new()),
+            writes.discharge_proved(&HashMap::from([(new_anchor, MrfVerifiedRepairDisposition::Repaired)]), unix_now_ms()),
             "only the replacement's matched proof releases it"
         );
         assert_eq!(writes.bytes(), 0);

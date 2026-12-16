@@ -528,6 +528,7 @@ async fn legacy_generation_unknown_retires_when_the_observed_generation_is_delet
     let mut writes = PartialWrites::default();
     let key = admit(&mut writes, &bucket, "legacy-object", None, true);
     let entry = writes.entries.get_mut(&key).expect("retained legacy fixture");
+    let responsibility_id = entry.responsibility_id;
     writes.index.transition(
         entry,
         ResponsibilityState::LegacyGenerationUnknown {
@@ -553,8 +554,33 @@ async fn legacy_generation_unknown_retires_when_the_observed_generation_is_delet
     assert_eq!(events[0].bucket_incarnation_id, observed);
     let mut anchors: Vec<_> = writes.anchors().cloned().collect();
     assert_eq!(anchors.len(), 1, "the retiring entry gains an exact absence anchor");
+    let anchor = anchors[0].clone();
     assert_eq!(consume_verified_mrf_repair_events(&mut anchors, &events), 1);
-    let remaining: HashSet<_> = anchors.into_iter().collect();
-    assert!(writes.retain_unproven(&remaining));
+    let now = unix_now_ms();
+    let proved = HashMap::from([(anchor, events[0].disposition)]);
+    assert!(writes.discharge_proved(&proved, now));
     assert_eq!(writes.depth(), 0, "the deleted observed generation discharges the legacy responsibility");
+    assert!(
+        writes
+            .management_history
+            .diagnostics(responsibility_id, now)
+            .terminal
+            .is_none()
+    );
+
+    use crate::heal::mrf_queue::management::{HistoryRecords, ManagementHistory};
+    let owner = Uuid::new_v4();
+    let bytes = writes
+        .management_history
+        .candidate(now)
+        .expect("retirement evidence staged")
+        .encode(owner, 1)
+        .expect("encode companion");
+    let mut replay = ManagementHistory::default();
+    replay.restore(HistoryRecords::decode(&bytes, owner, 1));
+    let terminal = replay
+        .diagnostics(responsibility_id, now)
+        .terminal
+        .expect("retirement evidence after replay");
+    assert_eq!(terminal.state, "scope_retired");
 }

@@ -572,7 +572,8 @@ async fn cas_replace_expected(
         );
         return Err(SnapshotError::Disk(EcstoreDiskError::Timeout));
     }
-    let result = EcstoreDiskAPI::compare_and_update_file(disk.as_ref(), RUSTFS_META_BUCKET, path, expected, Some(replacement))
+    let result = disk
+        .compare_and_update_local_file_while_waiting(RUSTFS_META_BUCKET, path, expected, Some(replacement))
         .await
         .map_err(SnapshotError::Disk);
     #[cfg(test)]
@@ -587,7 +588,7 @@ async fn cas_delete_expected(
     path: &str,
     expected: EcstoreDiskBytes,
 ) -> Result<EcstoreConditionalFileUpdate, SnapshotError> {
-    EcstoreDiskAPI::compare_and_update_file(disk.as_ref(), RUSTFS_META_BUCKET, path, Some(expected), None)
+    disk.compare_and_update_local_file_while_waiting(RUSTFS_META_BUCKET, path, Some(expected), None)
         .await
         .map_err(SnapshotError::Disk)
 }

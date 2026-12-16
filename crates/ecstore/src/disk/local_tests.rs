@@ -25243,6 +25243,99 @@ async fn conditional_file_delete_dir_fsync_failure_restores_previous_bytes() {
 }
 
 #[cfg(unix)]
+#[test]
+fn cancelled_mrf_payload_cas_cannot_overwrite_the_reused_slot() {
+    use crate::disk::{Disk, disk_store::LocalDiskWrapper};
+
+    const PAYLOAD: &str = ".heal-mrf-snapshot.1.bin";
+    const HISTORY: &str = ".heal-mrf-management.1.bin";
+    const MANIFEST: &str = ".heal-mrf-commit.1.bin";
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("single native worker for the cancelled writer");
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().expect("local disk");
+        let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 path")).expect("endpoint");
+        let local = LocalDisk::new(&endpoint, false).await.expect("disk");
+        ensure_test_volume(&local, RUSTFS_META_BUCKET).await;
+        let path = local.io_get_object_path(RUSTFS_META_BUCKET, PAYLOAD).expect("payload path");
+        let disk = Disk::Local(Box::new(LocalDiskWrapper::new(Arc::new(local), false)));
+        let old = Bytes::from_static(b"payload that can occur in different generations");
+        let new_history = Bytes::from_static(b"successor history");
+        let new_manifest = Bytes::from_static(b"successor manifest over the original payload");
+        assert_eq!(
+            disk.compare_and_update_local_file_while_waiting(RUSTFS_META_BUCKET, PAYLOAD, None, Some(old.clone()))
+                .await
+                .expect("initialize reusable payload"),
+            ConditionalFileUpdate::Updated
+        );
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel::<()>();
+        set_owned_file_before_open(&path, move || {
+            let _ = entered_tx.send(());
+            let _ = resume.recv();
+        });
+        let mut delayed = Box::pin(disk.compare_and_update_local_file_while_waiting(
+            RUSTFS_META_BUCKET,
+            PAYLOAD,
+            Some(old.clone()),
+            Some(Bytes::from_static(b"abandoned payload")),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut delayed => panic!("old CAS must wait before acquiring its lock: {result:?}"),
+                entered = entered_rx => entered.expect("native worker reached the pause"),
+            }
+        })
+        .await
+        .expect("worker enters the disk boundary");
+        drop(delayed);
+
+        // Reuse the slot with exactly the old payload bytes and a new history
+        // and manifest. Its worker runs independently of the paused writer.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("successor runtime")
+                        .block_on(async {
+                            for (path, expected, body) in [
+                                (PAYLOAD, Some(old.clone()), old.clone()),
+                                (HISTORY, None, new_history.clone()),
+                                (MANIFEST, None, new_manifest.clone()),
+                            ] {
+                                assert_eq!(
+                                    disk.compare_and_update_local_file_while_waiting(
+                                        RUSTFS_META_BUCKET,
+                                        path,
+                                        expected,
+                                        Some(body)
+                                    )
+                                    .await
+                                    .expect("publish successor slot"),
+                                    ConditionalFileUpdate::Updated
+                                );
+                            }
+                        });
+                })
+                .join()
+                .expect("successor committed while the old writer waited");
+        });
+        drop(release);
+        tokio::task::spawn_blocking(|| ())
+            .await
+            .expect("cancelled native writer finished");
+        for (path, expected) in [(PAYLOAD, old), (HISTORY, new_history), (MANIFEST, new_manifest)] {
+            assert_eq!(disk.read_all(RUSTFS_META_BUCKET, path).await.expect("read committed slot"), expected);
+        }
+    });
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn conditional_file_update_returns_would_block_when_marker_lock_is_contended() {
     use rustix::fs::{FlockOperation, flock};
