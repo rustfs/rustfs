@@ -817,6 +817,9 @@ fn service_error(operation: Operation, error: VectorServiceError) -> ProtocolErr
         VectorServiceError::Dataset(crate::vector::lance::DatasetError::DuplicateInputKey { position }) => {
             ProtocolError::validation(format!("vectors[{position}].key"), "duplicate vector key in request batch")
         }
+        VectorServiceError::Dataset(crate::vector::lance::DatasetError::TextSearchRequiresNewIndex) => {
+            ProtocolError::validation("add.textSearchConfigurations", "Full-text search requires recreating this legacy index")
+        }
         VectorServiceError::Dataset(crate::vector::lance::DatasetError::InvalidQueryLimit) => {
             ProtocolError::validation("topK", "query topK exceeds supported bounds")
         }

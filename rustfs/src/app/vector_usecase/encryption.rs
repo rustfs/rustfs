@@ -299,6 +299,13 @@ mod tests {
         );
         assert_field(
             service_error_for_operation(
+                Operation::UpdateMetadataConfiguration,
+                VectorServiceError::Dataset(crate::vector::lance::DatasetError::TextSearchRequiresNewIndex),
+            ),
+            "add.textSearchConfigurations",
+        );
+        assert_field(
+            service_error_for_operation(
                 Operation::QueryVectors,
                 VectorServiceError::Dataset(crate::vector::lance::DatasetError::InvalidQueryLimit),
             ),
