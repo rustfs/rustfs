@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Converts gateway lifecycle input to the native persisted shape before validation.
+//! Checks incoming lifecycle rules and converts them to the native persisted shape.
 //! It preserves request-local dates and their precision for validation in the use case.
 
 use crate::app::bucket_usecase::{PreparedLifecycleConfiguration, validate_lifecycle_rule_status};
@@ -45,7 +45,7 @@ pub(crate) fn prepare_lifecycle_configuration(
     dates: Option<&LifecycleRequestDates>,
     minimum: Option<&dto::TransitionDefaultMinimumObjectSize>,
 ) -> PreparedLifecycleConfiguration {
-    let Some(configuration) = configuration else {
+    let Some(mut configuration) = configuration else {
         return PreparedLifecycleConfiguration::Missing;
     };
     if validate_lifecycle_rule_status(configuration.rules.iter().map(|rule| rule.status.as_str())).is_err() {
@@ -54,7 +54,32 @@ pub(crate) fn prepare_lifecycle_configuration(
     if minimum.is_some_and(|value| !value.is_known()) {
         return PreparedLifecycleConfiguration::InvalidTransitionMinimum;
     }
-    PreparedLifecycleConfiguration::Prepared(lifecycle_configuration_from_gateway(configuration, dates))
+    if let Some(dates) = dates {
+        for (index, rule) in configuration.rules.iter_mut().enumerate() {
+            if let Some(expiration) = &mut rule.expiration {
+                use_local_clock(&mut expiration.date, dates.expiration(index));
+            }
+            for (position, transition) in rule.transitions.iter_mut().enumerate() {
+                use_local_clock(&mut transition.date, dates.transition(index, position));
+            }
+        }
+    }
+    let validation = rustfs_gateway::validate_lifecycle(&configuration);
+    let converted = lifecycle_configuration_from_gateway(configuration, dates);
+    PreparedLifecycleConfiguration::Prepared(converted.map(|config| (config, validation)))
+}
+
+// RustFS checks midnight in the supplied offset. The gateway checks the UTC clock,
+// so project the same wall time for that check only. Conversion uses the source text.
+fn use_local_clock(date: &mut Option<Timestamp>, source: Option<&str>) {
+    if let (Some(date), Some(source)) = (date, source)
+        && !source.ends_with('Z')
+        && let Ok(local) = OffsetDateTime::parse(source, &Rfc3339)
+        && let Ok(clock) =
+            Timestamp::from_secs_nanos(local.replace_offset(time::UtcOffset::UTC).unix_timestamp(), local.nanosecond())
+    {
+        *date = clock;
+    }
 }
 
 fn lifecycle_configuration_from_gateway(

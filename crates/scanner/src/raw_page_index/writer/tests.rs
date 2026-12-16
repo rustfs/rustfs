@@ -121,6 +121,61 @@ fn raw_enumeration_writer_rejects_complete_source_drift_after_observation_floor(
 }
 
 #[test]
+fn raw_enumeration_writer_checks_the_name_on_a_hash_collision() {
+    let index = RawEnumerationPageIndex::new("bucket", 2).expect("index");
+    let mut writer = RawEnumerationPageWriter::new(index).expect("writer");
+    writer.record_entry("a").expect("first name");
+    writer.record_entry("b").expect("seal page");
+
+    let mut names = SealedNames::default();
+    let hash = names.hasher.hash_one("b");
+    names.slots.insert_unique(hash, (0, 0), |_| hash);
+    assert_eq!(names.ordinal(&writer.inner, "b"), None);
+    assert!(names.insert(&writer.inner, (0, 1)));
+    assert_eq!(names.ordinal(&writer.inner, "b"), Some(1));
+    assert!(!names.insert(&writer.inner, (0, 1)));
+}
+
+#[test]
+fn raw_enumeration_writer_replays_interleaved_names_across_short_pages() {
+    let mut index = RawEnumerationPageIndex::new("bucket", 8).expect("index");
+    index
+        .ingest_partial_owner_entries(["b", "d"].map(str::to_owned), 2, 0)
+        .expect("partial page");
+    let mut index = checkpoint(index);
+    let generation = index.generation().expect("sealed generation");
+    index
+        .ingest_owner_entries(["a", "b", "c", "d", "e"].map(str::to_owned), 3, generation)
+        .expect("terminal builder");
+
+    for restored in [index.clone(), checkpoint(index)] {
+        compare_with_cumulative_ingestion(restored.clone(), &["e", "b", "c", "d", "a"]);
+        compare_with_cumulative_ingestion(restored, &["e", "b", "c", "d", "b"]);
+    }
+}
+
+#[test]
+fn planner_validates_a_cold_snapshot_once_and_drops_the_proof_on_mutation() {
+    let mut writer = RawEnumerationPageWriter::new(RawEnumerationPageIndex::new("bucket", 64).expect("index")).expect("writer");
+    for ordinal in 0..1024 {
+        writer.record_entry(&format!("key-{ordinal}")).expect("record key");
+    }
+    let live = writer.checkpoint().expect("seal checkpoint");
+    let encoded = rmp_serde::to_vec_named(&live).expect("encode checkpoint");
+    let mut cold: RawEnumerationPageIndex = rmp_serde::from_slice(&encoded).expect("decode checkpoint");
+    assert_eq!(cold, live);
+    RAW_PAGE_DIGEST_ENTRIES.set(0);
+    assert!(cold.is_valid_for_restore());
+    assert!(cold.clone().is_valid_for_restore());
+    assert_eq!(RAW_PAGE_DIGEST_ENTRIES.get(), 1024);
+    assert_eq!(rmp_serde::to_vec_named(&cold).expect("encode verified checkpoint"), encoded);
+    cold.ingest_partial_owner_entries(["new-key".to_owned()], 1, cold.generation().expect("generation"))
+        .expect("stage one name");
+    assert!(cold.valid.get().is_none());
+    assert!(cold.is_valid_for_restore());
+}
+
+#[test]
 fn raw_enumeration_writer_rejects_corruption_at_restore() {
     let mut writer = RawEnumerationPageWriter::new(RawEnumerationPageIndex::new("bucket", 2).expect("index")).expect("writer");
     for entry in ["a", "b", "c"] {
@@ -150,7 +205,8 @@ fn raw_enumeration_writer_rejects_corruption_at_restore() {
             _ => unreachable!(),
         }
         let bytes = rmp_serde::to_vec(&corrupt).expect("encode damaged checkpoint");
-        let restored = rmp_serde::from_slice(&bytes).expect("decode untrusted checkpoint");
+        let restored: RawEnumerationPageIndex = rmp_serde::from_slice(&bytes).expect("decode untrusted checkpoint");
+        assert!(!restored.is_valid_for_restore(), "planner accepted corruption case {case}");
         assert!(
             matches!(RawEnumerationPageWriter::new(restored), Err(RawEnumerationPageIndexError::CorruptIndex)),
             "corruption case {case} must not become trusted runtime state"

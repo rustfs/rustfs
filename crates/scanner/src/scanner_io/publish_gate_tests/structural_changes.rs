@@ -90,7 +90,7 @@ async fn changed_pool_membership_epoch_and_tier_reject_obsolete_coverage() {
             tier_registry_generation: Some(identity.tier_registry_generation),
             checkpoint_identity: Some(identity),
             checkpoint_plan_digest: Some(TEST_COVERAGE_DIGEST),
-            completed_checkpoint_cycle_floor: Some(7),
+            completed_checkpoint_cycle_floor: Some(ScannerPublicationFloor::Published(7)),
         };
         let state =
             current_cache_root_or_prepare_with_generation(&mut candidate, bucket, source, 9, 12, TEST_PLAN_DIGEST, options);

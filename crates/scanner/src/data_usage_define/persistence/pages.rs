@@ -395,18 +395,29 @@ impl DataUsageCache {
     }
 }
 
-pub(super) async fn decode<S: ScannerObjectIO>(store: Arc<S>, load_name: &str, bytes: &[u8]) -> StorageResult<DataUsageCache> {
-    if !is_manifest(bytes) {
-        return DataUsageCache::unmarshal(bytes).map_err(|_| invalid("invalid scanner cache"));
+pub(super) async fn decode_inline(bytes: Vec<u8>) -> StorageResult<DataUsageCache> {
+    let large = bytes.len() > PAGE_MAX;
+    let decode = move || DataUsageCache::unmarshal(&bytes).map_err(|_| invalid("invalid scanner cache"));
+    if large { super::codec::run(decode).await } else { decode() }
+}
+
+pub(super) async fn decode<S: ScannerObjectIO>(store: Arc<S>, load_name: &str, bytes: Vec<u8>) -> StorageResult<DataUsageCache> {
+    if !is_manifest(&bytes) {
+        return decode_inline(bytes).await;
     }
     let name = load_name.strip_suffix(".bkp").unwrap_or(load_name);
     let bucket = bucket_cache_name(name)
         .and_then(|name| name.split_once('/'))
         .ok_or_else(|| invalid("misplaced scanner checkpoint"))?
         .0;
-    let head = read_envelope(bytes, bucket)?;
+    let (head, bytes) = if bytes.len() > PAGE_MAX {
+        let bucket = bucket.to_owned();
+        super::codec::run(move || Ok((read_envelope(&bytes, &bucket)?, bytes))).await?
+    } else {
+        (read_envelope(&bytes, bucket)?, bytes)
+    };
     let Some(manifest) = head.header.manifest() else {
-        return DataUsageCache::unmarshal(bytes).map_err(|_| invalid("invalid inline scanner checkpoint"));
+        return decode_inline(bytes).await;
     };
     let cache = restore::restore(store, load_name, manifest).await?;
     if cache.info.name != bucket

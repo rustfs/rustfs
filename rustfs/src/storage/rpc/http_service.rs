@@ -19,9 +19,9 @@ use crate::storage::storage_api::rpc_consumer::http_service::{
     InternodeReadHeadroomPermit, NS_SCANNER_PROTOCOL_VERSION, NsScannerCapabilityResponse, PUT_FILE_AUTH_TRAILER_LEN,
     PUT_FILE_AUTH_V1, PUT_FILE_CAPABILITY_VERSION, PutFileCapabilityResponse, RemoteBackgroundIo,
     STREAM_RESPONSE_AUTH_ACCEPT_HEADER, STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_AUTH_V2,
-    STREAM_RESPONSE_DATA_HEADER_LEN, STREAM_RESPONSE_EOF_FRAME_LEN, STREAM_RESPONSE_FRAME_MAX_PAYLOAD, StorageDiskRpcExt as _,
-    StreamAuthMacTemplate, StreamAuthVersion, StreamResponseAuthDomain, WALK_DIR_STREAM_COMPLETION_V1, WalkDirOptions,
-    background_pipe, can_coalesce_file_writer_bytes, check_and_record_signed_rpc_nonce_for_peer, find_local_disk_by_ref_for_rpc,
+    STREAM_RESPONSE_FRAME_MAX_PAYLOAD, StorageDiskRpcExt as _, StreamAuthVersion, StreamResponseAuthDomain,
+    StreamResponseAuthSealer, StreamResponseAuthVersion, WALK_DIR_STREAM_COMPLETION_V1, WalkDirOptions, background_pipe,
+    can_coalesce_file_writer_bytes, check_and_record_signed_rpc_nonce_for_peer, find_local_disk_by_ref_for_rpc,
     find_local_disk_by_ref_for_scanner_rpc, rpc_background_admission, sign_ns_scanner_capability_with_usage_capabilities,
     sign_ns_scanner_tier_registry_preflight_capability, sign_ns_scanner_usage_watch_capability, sign_put_file_capability,
     try_reserve_internode_mmap_read_headroom, verify_put_file_auth_trailer, verify_rpc_signature, with_remote_background_io,
@@ -32,7 +32,8 @@ use crate::storage::storage_api::rpc_consumer::http_service::{
     INTERNODE_MMAP_READ_MAX_BYTES, NS_SCANNER_BODY_SHA256_QUERY, NS_SCANNER_CAPABILITY_CHALLENGE_QUERY, NS_SCANNER_CYCLE_QUERY,
     NS_SCANNER_LEADER_EPOCH_QUERY, NS_SCANNER_REQUEST_ID_QUERY, NS_SCANNER_SERVER_EPOCH_QUERY, NS_SCANNER_SESSION_ID_QUERY,
     NS_SCANNER_SESSION_SEQUENCE_QUERY, NS_SCANNER_TIER_REGISTRY_GENERATION_QUERY, PUT_FILE_CAPABILITY_CHALLENGE_QUERY,
-    PUT_FILE_CAPABILITY_QUERY, STREAM_RESPONSE_AUTH_NONCE_QUERY, STREAM_RESPONSE_AUTH_QUERY, WALK_DIR_BODY_SHA256_QUERY,
+    PUT_FILE_CAPABILITY_QUERY, STREAM_RESPONSE_AUTH_NONCE_QUERY, STREAM_RESPONSE_AUTH_QUERY, STREAM_RESPONSE_DATA_HEADER_LEN,
+    STREAM_RESPONSE_EOF_FRAME_LEN, StreamAuthMacTemplate, WALK_DIR_BODY_SHA256_QUERY,
     global_internode_in_flight_read_budget_used_bytes, verify_stream_auth_data_frame, verify_stream_auth_eof_frame,
 };
 use crate::storage::storage_api::runtime_sources_consumer::runtime_sources;
@@ -388,7 +389,7 @@ struct WalkDirQuery {
 #[derive(Clone, Debug)]
 struct StreamResponseAuthContext {
     domain: StreamResponseAuthDomain,
-    version: StreamAuthVersion,
+    version: StreamResponseAuthVersion,
     url: String,
     method: Method,
     nonce: uuid::Uuid,
@@ -405,10 +406,11 @@ fn negotiate_stream_response_auth_version(headers: &HeaderMap) -> StreamAuthVers
     }
 }
 
-fn stream_response_auth_header_value(version: StreamAuthVersion) -> &'static str {
-    match version {
-        StreamAuthVersion::V1 => STREAM_RESPONSE_AUTH_V1,
-        StreamAuthVersion::V2 => STREAM_RESPONSE_AUTH_V2,
+fn response_framing(query: Option<&str>, negotiated: StreamAuthVersion) -> StreamResponseAuthVersion {
+    if query == Some(STREAM_RESPONSE_AUTH_V2) {
+        StreamResponseAuthVersion::QueryV2
+    } else {
+        StreamResponseAuthVersion::Hmac(negotiated)
     }
 }
 
@@ -427,7 +429,7 @@ fn parse_stream_response_auth(
             }
             Ok(None)
         }
-        Some(STREAM_RESPONSE_AUTH_V1) => {
+        Some(STREAM_RESPONSE_AUTH_V1 | STREAM_RESPONSE_AUTH_V2) => {
             let nonce = stream_auth_nonce
                 .filter(|nonce| !nonce.is_nil())
                 .ok_or_else(|| io::Error::other("Invalid stream response auth nonce"))?;
@@ -440,10 +442,9 @@ fn parse_stream_response_auth(
 struct AuthenticatedResponseStream<S> {
     inner: Pin<Box<S>>,
     auth: StreamResponseAuthContext,
-    mac_template: Option<StreamAuthMacTemplate>,
+    sealer: Option<StreamResponseAuthSealer>,
     seq: u64,
     total_bytes: u64,
-    hasher: Sha256Hasher,
     pending_frames: std::collections::VecDeque<Bytes>,
     done: bool,
 }
@@ -453,21 +454,27 @@ impl<S> AuthenticatedResponseStream<S> {
         Self {
             inner: Box::pin(inner),
             auth,
-            mac_template: None,
+            sealer: None,
             seq: 0,
             total_bytes: 0,
-            hasher: Sha256Hasher::new(),
             pending_frames: std::collections::VecDeque::new(),
             done: false,
         }
     }
 
-    fn mac_template(&mut self) -> io::Result<&StreamAuthMacTemplate> {
-        if self.mac_template.is_none() {
-            let template = StreamAuthMacTemplate::new(self.auth.domain, &self.auth.url, &self.auth.method, self.auth.nonce)?;
-            self.mac_template = Some(template);
+    fn sealer(&mut self) -> io::Result<&mut StreamResponseAuthSealer> {
+        if self.sealer.is_none() {
+            self.sealer = Some(StreamResponseAuthSealer::new(
+                self.auth.version,
+                self.auth.domain,
+                &self.auth.url,
+                &self.auth.method,
+                self.auth.nonce,
+            )?);
         }
-        Ok(self.mac_template.as_ref().expect("stream auth MAC template initialized"))
+        self.sealer
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing stream response auth sealer"))
     }
 }
 
@@ -493,7 +500,7 @@ where
                     if bytes.is_empty() {
                         continue;
                     }
-                    if let Err(err) = this.mac_template() {
+                    if let Err(err) = this.sealer() {
                         this.done = true;
                         return Poll::Ready(Some(Err(err)));
                     }
@@ -503,9 +510,9 @@ where
                         } else {
                             bytes.split_to(STREAM_RESPONSE_AUTH_TX_CHUNK_SIZE)
                         };
-                        let header = match this
-                            .mac_template
-                            .as_ref()
+                        let (header, header_len) = match this
+                            .sealer
+                            .as_mut()
                             .expect("stream auth MAC template initialized")
                             .encode_data_header(this.seq, &chunk)
                         {
@@ -515,19 +522,16 @@ where
                                 return Poll::Ready(Some(Err(err)));
                             }
                         };
-                        match this.auth.version {
-                            StreamAuthVersion::V1 => this.hasher.update(&chunk),
-                            StreamAuthVersion::V2 => this.hasher.update(&header[21..53]),
-                        }
+                        let header = &header[..header_len];
                         this.total_bytes = this.total_bytes.saturating_add(chunk.len() as u64);
                         this.seq = this.seq.saturating_add(1);
                         if chunk.len() <= 4096 {
                             let mut combined = BytesMut::with_capacity(header.len() + chunk.len());
-                            combined.extend_from_slice(&header);
+                            combined.extend_from_slice(header);
                             combined.extend_from_slice(&chunk);
                             this.pending_frames.push_back(combined.freeze());
                         } else {
-                            this.pending_frames.push_back(Bytes::copy_from_slice(&header));
+                            this.pending_frames.push_back(Bytes::copy_from_slice(header));
                             this.pending_frames.push_back(chunk);
                         }
                     }
@@ -542,15 +546,12 @@ where
                 }
                 Poll::Ready(None) => {
                     this.done = true;
-                    let digest: [u8; 32] = this.hasher.clone().finalize();
-                    let version = this.auth.version;
                     let seq = this.seq;
                     let total_bytes = this.total_bytes;
-                    let template = match this.mac_template() {
-                        Ok(template) => template,
+                    let eof = match this.sealer().and_then(|sealer| sealer.encode_eof_frame(seq, total_bytes)) {
+                        Ok(eof) => eof,
                         Err(err) => return Poll::Ready(Some(Err(err))),
                     };
-                    let eof = template.encode_eof_frame_for_version(version, seq, total_bytes, &digest);
                     return Poll::Ready(Some(Ok(Bytes::copy_from_slice(&eof))));
                 }
             }
@@ -1216,7 +1217,7 @@ async fn handle_read_file(req: Request<Incoming>, is_background: bool) -> Respon
 
     let stream_auth = stream_auth_nonce.map(|nonce| StreamResponseAuthContext {
         domain: StreamResponseAuthDomain::ReadFileStream,
-        version: stream_auth_version,
+        version: response_framing(query.stream_auth.as_deref(), stream_auth_version),
         url: request_url,
         method: request_method.clone(),
         nonce,
@@ -1226,9 +1227,7 @@ async fn handle_read_file(req: Request<Incoming>, is_background: bool) -> Respon
 }
 
 struct AuthenticatedBytesAuthState {
-    template: StreamAuthMacTemplate,
-    version: StreamAuthVersion,
-    hasher: Sha256Hasher,
+    sealer: StreamResponseAuthSealer,
     next_seq: u64,
     total_bytes: u64,
     pending_payload: Option<Bytes>,
@@ -1271,7 +1270,7 @@ impl Stream for AuthenticatedBytesStream {
         if !this.bytes.is_empty() {
             let take = this.bytes.len().min(STREAM_RESPONSE_AUTH_TX_CHUNK_SIZE);
             let chunk = this.bytes.split_to(take);
-            let header = match state.template.encode_data_header(state.next_seq, &chunk) {
+            let (header, header_len) = match state.sealer.encode_data_header(state.next_seq, &chunk) {
                 Ok(header) => header,
                 Err(err) => {
                     this.bytes = Bytes::new();
@@ -1279,20 +1278,13 @@ impl Stream for AuthenticatedBytesStream {
                     return Poll::Ready(Some(Err(err)));
                 }
             };
-            match state.version {
-                StreamAuthVersion::V1 => state.hasher.update(&chunk),
-                StreamAuthVersion::V2 => state.hasher.update(&header[21..53]),
-            }
             state.next_seq = state.next_seq.saturating_add(1);
             state.pending_payload = Some(chunk);
-            return Poll::Ready(Some(Ok(Bytes::copy_from_slice(&header))));
+            return Poll::Ready(Some(Ok(Bytes::copy_from_slice(&header[..header_len]))));
         }
         if !state.eof_emitted {
             state.eof_emitted = true;
-            let digest = state.hasher.clone().finalize();
-            let eof = state
-                .template
-                .encode_eof_frame_for_version(state.version, state.next_seq, state.total_bytes, &digest);
+            let eof = state.sealer.encode_eof_frame(state.next_seq, state.total_bytes)?;
             return Poll::Ready(Some(Ok(Bytes::copy_from_slice(&eof))));
         }
         Poll::Ready(None)
@@ -1326,26 +1318,24 @@ fn read_file_bytes_response_with_auth_and_metrics(
         return Ok(response);
     };
 
-    let template = StreamAuthMacTemplate::new(auth.domain, &auth.url, &auth.method, auth.nonce)?;
-    let header_value = stream_response_auth_header_value(auth.version);
+    let sealer = StreamResponseAuthSealer::new(auth.version, auth.domain, &auth.url, &auth.method, auth.nonce)?;
+    let header_value = auth.version.header_value();
     let total_bytes = bytes.len() as u64;
     let num_frames = bytes.len().div_ceil(STREAM_RESPONSE_AUTH_TX_CHUNK_SIZE);
     let wire_len = bytes
         .len()
         .checked_add(
             num_frames
-                .checked_mul(STREAM_RESPONSE_DATA_HEADER_LEN)
+                .checked_mul(auth.version.data_header_len())
                 .ok_or_else(|| io::Error::other("authenticated wire length overflow"))?,
         )
-        .and_then(|n| n.checked_add(STREAM_RESPONSE_EOF_FRAME_LEN))
+        .and_then(|n| n.checked_add(auth.version.eof_frame_len()))
         .ok_or_else(|| io::Error::other("authenticated wire length overflow"))?;
 
     let body = Body::from_stream(AuthenticatedBytesStream {
         bytes,
         auth: Some(AuthenticatedBytesAuthState {
-            template,
-            version: auth.version,
-            hasher: Sha256Hasher::new(),
+            sealer,
             next_seq: 0,
             total_bytes,
             pending_payload: None,
@@ -1379,7 +1369,7 @@ where
     if let Some(auth) = stream_auth {
         let buffer_size = read_file_stream_buffer_size(length).min(STREAM_RESPONSE_AUTH_TX_CHUNK_SIZE);
         let stream = read_file_body_stream_with_buffer_size(reader, length, INTERNODE_OPERATION_READ_FILE_STREAM, buffer_size);
-        let header_value = stream_response_auth_header_value(auth.version);
+        let header_value = auth.version.header_value();
         let auth_stream = AuthenticatedResponseStream::new(stream, auth);
         let mut response = Response::new(Body::from_stream(auth_stream));
         response
@@ -1704,14 +1694,12 @@ async fn handle_walk_dir(
 
     let stream_auth = stream_auth_nonce.map(|nonce| StreamResponseAuthContext {
         domain: StreamResponseAuthDomain::WalkDir,
-        version: stream_auth_version,
+        version: response_framing(query.stream_auth.as_deref(), stream_auth_version),
         url: request_url,
         method: request_method,
         nonce,
     });
-    let stream_auth_header = stream_auth
-        .as_ref()
-        .map(|auth| stream_response_auth_header_value(auth.version));
+    let stream_auth_header = stream_auth.as_ref().map(|auth| auth.version.header_value());
     let body = walk_dir_response_body_with_auth_and_shutdown(
         propagate_completion_errors,
         preflight_missing_path_error,
@@ -2285,10 +2273,9 @@ where
         None => match completion_rx.await {
             Ok(Ok(())) => match stream_auth {
                 Some(auth) => {
-                    let digest = sha256(&[]);
-                    let template =
-                        StreamAuthMacTemplate::new(auth.domain, &auth.url, &auth.method, auth.nonce).map_err(DiskError::other)?;
-                    let eof = template.encode_eof_frame_for_version(auth.version, 0, 0, &digest);
+                    let sealer = StreamResponseAuthSealer::new(auth.version, auth.domain, &auth.url, &auth.method, auth.nonce)
+                        .map_err(DiskError::other)?;
+                    let eof = sealer.encode_eof_frame(0, 0).map_err(DiskError::other)?;
                     Ok(Body::from(Bytes::copy_from_slice(&eof)))
                 }
                 None => Ok(Body::empty()),
@@ -6071,7 +6058,7 @@ mod tests {
         );
         let read_ctx = super::StreamResponseAuthContext {
             domain: StreamResponseAuthDomain::ReadFileStream,
-            version: super::StreamAuthVersion::V1,
+            version: super::StreamResponseAuthVersion::Hmac(super::StreamAuthVersion::V1),
             url: read_url.clone(),
             method: Method::GET,
             nonce: read_nonce,
@@ -6124,7 +6111,7 @@ mod tests {
         );
         let walk_ctx = super::StreamResponseAuthContext {
             domain: StreamResponseAuthDomain::WalkDir,
-            version: super::StreamAuthVersion::V1,
+            version: super::StreamResponseAuthVersion::Hmac(super::StreamAuthVersion::V1),
             url: walk_url.clone(),
             method: Method::GET,
             nonce: walk_nonce,
@@ -6167,6 +6154,34 @@ mod tests {
         assert!(super::parse_stream_response_auth(Some(STREAM_RESPONSE_AUTH_V1), Some(uuid::Uuid::nil()), false).is_err());
         assert!(super::parse_stream_response_auth(Some("framed-v99"), Some(read_nonce), false).is_err());
 
+        // 1.1.0 sends the framing choice in the query instead of the accept header.
+        let v2_query = Some(super::STREAM_RESPONSE_AUTH_V2);
+        assert_eq!(
+            super::parse_stream_response_auth(v2_query, Some(read_nonce), true).unwrap(),
+            Some(read_nonce)
+        );
+        assert!(super::parse_stream_response_auth(v2_query, Some(uuid::Uuid::nil()), false).is_err());
+        let query_mode = super::response_framing(v2_query, super::StreamAuthVersion::V1);
+        assert_eq!(query_mode, super::StreamResponseAuthVersion::QueryV2);
+        assert_eq!(super::response_framing(v2_query, super::StreamAuthVersion::V2), query_mode);
+        let query_ctx = super::StreamResponseAuthContext {
+            domain: StreamResponseAuthDomain::ReadFileStream,
+            version: query_mode,
+            url: read_url.replace("framed-v1", "framed-v2"),
+            method: Method::GET,
+            nonce: read_nonce,
+        };
+        let payload = Bytes::from_static(b"hello world");
+        let response = super::read_file_bytes_response_with_auth(payload.clone(), Some(query_ctx.clone())).unwrap();
+        let wire_len = query_mode.data_header_len() + payload.len() + query_mode.eof_frame_len();
+        assert_eq!(response.headers()[http::header::CONTENT_LENGTH], wire_len.to_string());
+        let wire = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(wire.len(), wire_len);
+        assert_eq!(&wire[..8], query_mode.magic());
+        assert_eq!(&wire[query_mode.data_header_len()..][..payload.len()], payload.as_ref());
+        let streamed = super::read_file_response_with_auth(std::io::Cursor::new(payload), 11, Some(query_ctx));
+        assert_eq!(streamed.into_body().collect().await.unwrap().to_bytes(), wire);
+
         // V2 negotiation emits framed-v2 header and hashes per-frame 32-byte MAC into EOF digest.
         let mut accept_headers = HeaderMap::new();
         assert_eq!(
@@ -6184,7 +6199,7 @@ mod tests {
 
         let read_v2_ctx = super::StreamResponseAuthContext {
             domain: StreamResponseAuthDomain::ReadFileStream,
-            version: super::StreamAuthVersion::V2,
+            version: super::StreamResponseAuthVersion::Hmac(super::StreamAuthVersion::V2),
             url: read_url.clone(),
             method: Method::GET,
             nonce: read_nonce,
@@ -6218,7 +6233,7 @@ mod tests {
         let large_payload = vec![0x5Au8; large_len];
         let large_ctx = super::StreamResponseAuthContext {
             domain: StreamResponseAuthDomain::ReadFileStream,
-            version: super::StreamAuthVersion::V2,
+            version: super::StreamResponseAuthVersion::Hmac(super::StreamAuthVersion::V2),
             url: read_url.clone(),
             method: Method::GET,
             nonce: read_nonce,
@@ -6252,7 +6267,7 @@ mod tests {
             for payload in [b"hello world".to_vec(), vec![0x3Cu8; 5 * 1024], vec![0x5Au8; large_len]] {
                 let ctx = super::StreamResponseAuthContext {
                     domain: StreamResponseAuthDomain::ReadFileStream,
-                    version,
+                    version: super::StreamResponseAuthVersion::Hmac(version),
                     url: read_url.clone(),
                     method: Method::GET,
                     nonce: read_nonce,
@@ -6348,7 +6363,7 @@ mod tests {
         let make_ctx = |url: &str| {
             Some(super::StreamResponseAuthContext {
                 domain: StreamResponseAuthDomain::ReadFileStream,
-                version: super::StreamAuthVersion::V2,
+                version: super::StreamResponseAuthVersion::Hmac(super::StreamAuthVersion::V2),
                 url: url.to_string(),
                 method: Method::GET,
                 nonce,
