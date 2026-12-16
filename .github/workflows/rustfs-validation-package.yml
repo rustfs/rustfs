@@ -55,6 +55,6 @@ jobs:
           if [[ "$REGRESSION_SUITE" == quota-forward ]]; then
             filter='test(/sharded_bootstrap/) | test(/sharded_reservation_recovers_an_empty_requester/) | test(/sharded_same_size_overwrite/) | test(/reporting_retirement/)'
           else
-            filter='test(native_version_adoption_requires_an_exact_local_miss) | test(/lost.*reply/)'
+            filter='test(/native_version_adoption_requires/) | test(/lost.*reply/)'
           fi
           cargo nextest run --locked -p rustfs-ecstore --lib --no-tests fail -E "$filter"
