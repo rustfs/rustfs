@@ -564,14 +564,24 @@ async fn put_bucket_replication_rules(
     bucket: &str,
     target_arns: &[&str],
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let rules: Vec<(&str, &str)> = target_arns.iter().map(|arn| (*arn, "Enabled")).collect();
+    put_bucket_replication_rules_with_status(env, bucket, &rules).await
+}
+
+/// One rule per `(target ARN, rule status)`, in priority order.
+async fn put_bucket_replication_rules_with_status(
+    env: &RustFSTestEnvironment,
+    bucket: &str,
+    target_rules: &[(&str, &str)],
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut rules = String::new();
-    for (idx, target_arn) in target_arns.iter().enumerate() {
+    for (idx, (target_arn, rule_status)) in target_rules.iter().enumerate() {
         rules.push_str(&format!(
             r#"
   <Rule>
     <ID>rule-{}</ID>
     <Priority>{}</Priority>
-    <Status>Enabled</Status>
+    <Status>{}</Status>
     <DeleteMarkerReplication>
       <Status>Enabled</Status>
     </DeleteMarkerReplication>
@@ -584,6 +594,7 @@ async fn put_bucket_replication_rules(
   </Rule>"#,
             idx + 1,
             idx + 1,
+            rule_status,
             target_arn
         ));
     }
@@ -11894,14 +11905,20 @@ async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestRe
         .await?;
     wait_for_source_delete_marker_replication_failed(&source_env, source_bucket, marker_key).await?;
 
-    // Point the rule at the current target only. The old target is still
+    // Replicate to the current target only; a disabled rule still names the
+    // old one, which does not stop its removal. The old target is still
     // defined, so a rule may name it again: until it is deleted, its FAILED
     // must keep the version unreplicated even after the current target holds it.
     let current_address = current.address();
     let current_arn =
         set_replication_target_with_options(&source_env, source_bucket, target_options(&current_address, current_bucket)).await?;
     assert_ne!(current_arn, removed_arn);
-    put_bucket_replication(&source_env, source_bucket, &current_arn).await?;
+    put_bucket_replication_rules_with_status(
+        &source_env,
+        source_bucket,
+        &[(current_arn.as_str(), "Enabled"), (removed_arn.as_str(), "Disabled")],
+    )
+    .await?;
     let wait = async {
         while current.stored_versions(current_bucket, key).is_empty() {
             sleep(Duration::from_millis(200)).await;

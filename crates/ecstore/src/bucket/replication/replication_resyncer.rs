@@ -71,6 +71,7 @@ use super::replication_target_boundary::{
     replication_target_head_is_newer_null_version, resolve_read_api_version_id, ssec_passthrough_evidence_present,
     ssec_passthrough_gate, version_identity_capability_from_put, version_identity_drifted,
 };
+use super::replication_target_config_bridge::ReplicationTargetConfigBridge;
 use super::replication_versioning_boundary::ReplicationVersioningStore;
 use super::runtime_boundary as runtime_sources;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
@@ -3436,7 +3437,10 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
             } else {
                 deleted_target_arns(&bucket, &previous_state, &rinfos).await
             };
-            let expected_targets = expected_targets - drop_deleted_target_results(&mut rinfos, &gone_targets);
+            let dropped_results = drop_deleted_target_results(&mut rinfos, &gone_targets);
+            let expected_targets = expected_targets - dropped_results;
+            // Every target this attempt was for is gone: nothing more is owed.
+            let every_target_gone = dropped_results > 0 && expected_targets == 0;
 
             // The watcher exists to purge a replicated marker once the SOURCE marker
             // vanishes. A version purge is that purge already (its failures reach the
@@ -3480,7 +3484,12 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
             note_replication_terminal_failure(&bucket, &dobj.delete_object.object_name, delete_version_id.as_deref(), &rinfos);
 
             let mut drs = get_replication_state(&rinfos, &previous_state, delete_version_id);
-            drs.retain_replication_targets(|arn| !gone_targets.contains(arn));
+            drop_deleted_target_statuses(&mut drs, &gone_targets);
+            if every_target_gone && drs.targets.is_empty() {
+                // No status to record (an MRF replay reconstructs the state
+                // blank), and writing back none would remove the marker.
+                return DeleteReplicationAttempt::Completed;
+            }
             // Only this attempt can acknowledge delivery. The merged state may
             // also contain IDs and successful statuses from an earlier run.
             if let Some(delivery) = resync_marker {
@@ -3600,6 +3609,9 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 // The targets were driven, but the result never reached the source
                 // metadata, so a scanner pass would still see the pre-attempt state.
                 return DeleteReplicationAttempt::SourceDeferred;
+            }
+            if every_target_gone {
+                return DeleteReplicationAttempt::Completed;
             }
             DeleteReplicationAttempt::from_finished(replicate_delete_outcome(
                 expected_targets,
@@ -4297,21 +4309,21 @@ fn unavailable_delete_target_info(dobj: &DeletedObjectReplicationInfo, arn: &str
     rinfo
 }
 
-/// The targets that are gone from the bucket — named by no rule and no
-/// longer defined as a bucket target — among those in the version's state and
-/// this attempt's results. Such a target never reports again, so its last
-/// status (often FAILED) would pin the composite status forever: HEAD would
-/// keep reporting it and the scanner would requeue the version on every
-/// cycle. A target whose rule was dropped but which is still defined is not
-/// gone: a rule may name it again, and the versions it never received must
-/// then still read as unreplicated.
+/// The targets that are gone from the bucket — replicated to by no enabled
+/// rule and no longer defined as a bucket target — among those in the
+/// version's state and this attempt's results. Such a target never reports
+/// again, so its last status (often FAILED) would pin the composite status
+/// forever: HEAD would keep reporting it and the scanner would requeue the
+/// version on every cycle. A target whose rule was dropped but which is still
+/// defined is not gone: a rule may name it again, and the versions it never
+/// received must then still read as unreplicated. Only enabled rules count,
+/// matching what target removal checks: a target named only by a disabled
+/// rule may be removed.
 ///
 /// Targets this attempt reached are never gone, even if the configuration
 /// read is older than the decision that chose them; a target that had no
 /// client (deleted after the work was queued) can be. Nothing is gone when
-/// the configuration or the target list cannot be read, or when every target
-/// would be: a version with no replication status left is written back
-/// without one, and a delete marker without one is removed instead of kept.
+/// the configuration or the target list cannot be read.
 async fn deleted_target_arns(bucket: &str, previous: &ReplicationState, rinfos: &ReplicatedInfos) -> HashSet<String> {
     let known: HashSet<&str> = previous
         .targets
@@ -4329,8 +4341,10 @@ async fn deleted_target_arns(bucket: &str, previous: &ReplicationState, rinfos: 
     if known.is_subset(&reached) {
         return HashSet::new();
     }
-    let Some(mut retained) = configured_replication_arns(bucket).await else {
-        return HashSet::new();
+    let mut retained = match get_replication_config(bucket).await {
+        Ok(Some(config)) => ReplicationTargetConfigBridge::rule_target_arns(&config),
+        Ok(None) => HashSet::new(),
+        Err(_) => return HashSet::new(),
     };
     match ReplicationTargetStore::list_bucket_targets(bucket).await {
         Ok(targets) => retained.extend(targets.targets.into_iter().map(|target| target.arn)),
@@ -4342,15 +4356,27 @@ async fn deleted_target_arns(bucket: &str, previous: &ReplicationState, rinfos: 
 }
 
 /// The decision behind [`deleted_target_arns`]: every known target that this
-/// attempt did not reach and that is neither configured nor defined, unless
-/// that would be every known target.
+/// attempt did not reach and that is neither configured nor defined.
 fn gone_target_arns(known: &HashSet<&str>, reached: &HashSet<&str>, retained: &HashSet<String>) -> HashSet<String> {
-    let gone: HashSet<String> = known
+    known
         .iter()
         .filter(|arn| !reached.contains(**arn) && !retained.contains(**arn))
         .map(|arn| (*arn).to_owned())
-        .collect();
-    if gone.len() == known.len() { HashSet::new() } else { gone }
+        .collect()
+}
+
+/// Drop the statuses of gone targets from a version's state, unless that
+/// would leave it with none: a version written back with no replication
+/// status keeps its stale status on disk, and a delete marker written back
+/// without one is removed from the source. Returns whether anything was
+/// dropped.
+fn drop_deleted_target_statuses(state: &mut ReplicationState, gone: &HashSet<String>) -> bool {
+    if gone.is_empty() || state.targets.keys().all(|arn| gone.contains(arn)) {
+        return false;
+    }
+    let before = state.targets.len();
+    state.retain_replication_targets(|arn| !gone.contains(arn));
+    state.targets.len() != before
 }
 
 /// Remove the results of targets that are gone (see [`deleted_target_arns`])
@@ -5602,7 +5628,10 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
             let gone_targets = deleted_target_arns(&bucket, &previous_state, &rinfos).await;
             let target_count = target_count - drop_deleted_target_results(&mut rinfos, &gone_targets);
             let missing_target_outcome = rinfos.targets.len() != target_count;
-            if rinfos.targets.iter().all(ReplicatedTargetInfo::is_empty) {
+            // An attempt whose only targets are gone has no result to record,
+            // but the version may still carry their statuses beside others.
+            let prunes_previous_state = drop_deleted_target_statuses(&mut previous_state.clone(), &gone_targets);
+            if rinfos.targets.iter().all(ReplicatedTargetInfo::is_empty) && !prunes_previous_state {
                 let disposition = if missing_target_outcome {
                     ReplicationAttemptDisposition::Retry
                 } else {
@@ -5613,7 +5642,7 @@ pub(crate) fn replicate_object_with_outcome<S: ReplicationStorage>(
             let version_id = roi.version_id.map(|v| v.to_string());
 
             let mut merged_state = get_replication_state(&rinfos, &previous_state, version_id.clone());
-            merged_state.retain_replication_targets(|arn| !gone_targets.contains(arn));
+            drop_deleted_target_statuses(&mut merged_state, &gone_targets);
             let replication_status = merged_state.composite_replication_status();
             let new_replication_internal = merged_state.replication_status_internal.clone();
             let mut object_info = roi.to_object_info();
@@ -7558,12 +7587,49 @@ mod tests {
     }
 
     #[test]
-    fn no_target_is_gone_when_every_target_would_be() {
+    fn every_unreached_unconfigured_target_is_gone() {
+        // An MRF replay reconstructs the version's state blank, so its only
+        // known target is the one it was for.
+        assert_eq!(
+            gone_target_arns(&arn_set(&["old"]), &arn_set(&[]), &owned_arn_set(&[])),
+            owned_arn_set(&["old"])
+        );
+    }
+
+    fn state_with(statuses: &[(&str, ReplicationStatusType)]) -> ReplicationState {
+        let mut state = ReplicationState::default();
+        for (arn, status) in statuses {
+            state.targets.insert((*arn).to_owned(), status.clone());
+        }
+        state.replication_status_internal = Some(
+            statuses
+                .iter()
+                .map(|(arn, status)| format!("{arn}={};", status.as_str()))
+                .collect(),
+        );
+        state
+    }
+
+    #[test]
+    fn dropping_gone_statuses_keeps_the_rest() {
+        let mut state = state_with(&[
+            ("old", ReplicationStatusType::Failed),
+            ("new", ReplicationStatusType::Completed),
+        ]);
+        assert!(drop_deleted_target_statuses(&mut state, &owned_arn_set(&["old"])));
+        assert_eq!(state.composite_replication_status(), ReplicationStatusType::Completed);
+        assert!(!state.targets.contains_key("old"));
+    }
+
+    #[test]
+    fn dropping_gone_statuses_never_leaves_none() {
         // A version written back with no replication status keeps its stale
-        // status, and a delete marker without one is removed: never prune the
-        // last target, including when the bucket has no targets left.
-        assert!(gone_target_arns(&arn_set(&["old"]), &arn_set(&[]), &owned_arn_set(&[])).is_empty());
-        assert!(gone_target_arns(&arn_set(&["old", "older"]), &arn_set(&[]), &owned_arn_set(&[])).is_empty());
+        // status on disk, and a delete marker without one is removed.
+        let mut state = state_with(&[("old", ReplicationStatusType::Failed)]);
+        assert!(!drop_deleted_target_statuses(&mut state, &owned_arn_set(&["old"])));
+        assert_eq!(state.composite_replication_status(), ReplicationStatusType::Failed);
+        let mut blank = ReplicationState::default();
+        assert!(!drop_deleted_target_statuses(&mut blank, &owned_arn_set(&["old"])));
     }
 
     #[test]
