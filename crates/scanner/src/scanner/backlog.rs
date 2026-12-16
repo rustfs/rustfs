@@ -2846,13 +2846,18 @@ mod tests {
                 .await
                 .expect("bootstrap ultra-wide 36-set pool with bounded 3-set cohort");
             assert_eq!(controller.loaded.replica_count, 3);
-            let set_indices: Vec<usize> = controller.loaded.replicas.iter().map(|r| r.id.set_index).collect();
-            assert_eq!(set_indices, vec![0, 18, 35]);
+            // Selection is ordered, but the concurrent reads can finish in any order.
+            let writable = store.scanner_pause_backlog_writable_set_disks().await;
+            let selected = select_scanner_pause_backlog_cohort_from_sets(&writable);
+            assert_eq!(selected.iter().map(|set| set.set_index).collect::<Vec<_>>(), [0, 18, 35]);
+            let expected = [0, 18, 35].map(|index| native_replica_id(&store, 0, index));
+            assert_eq!(scanner_pause_backlog_replica_ids(&controller.loaded.replicas), expected);
             assert!(controller.loaded.all_current_replicas_stable());
             let reloaded = load_scanner_pause_backlog(Arc::clone(&store))
                 .await
                 .expect("reload bounded 3-set cohort");
             assert_eq!(reloaded.replica_count, 3);
+            assert_eq!(scanner_pause_backlog_replica_ids(&reloaded.replicas), expected);
             assert_eq!(reloaded.ledger, controller.loaded.ledger);
             drop(controller);
             shutdown_native_retirement_store(store).await;

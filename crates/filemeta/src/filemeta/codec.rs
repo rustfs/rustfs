@@ -247,6 +247,26 @@ impl FileMeta {
 
     #[inline]
     pub(super) fn read_next_raw_slices<'a>(meta: &'a [u8], cur: &mut Cursor<&'a [u8]>) -> Result<(&'a [u8], &'a [u8])> {
+        // Bin8 and Bin16 are the common version frames. A wide or incomplete
+        // frame follows the cursor path, including its precise errors and progress.
+        #[inline]
+        fn short_bin(buf: &[u8]) -> Option<(&[u8], &[u8])> {
+            let (len, bytes) = match buf {
+                [0xc4, n, bytes @ ..] => (usize::from(*n), bytes),
+                [0xc5, hi, lo, bytes @ ..] => (usize::from(u16::from_be_bytes([*hi, *lo])), bytes),
+                _ => return None,
+            };
+            bytes.split_at_checked(len)
+        }
+
+        if let Ok(start) = usize::try_from(cur.position())
+            && let Some((header, rest)) = meta.get(start..).and_then(short_bin)
+            && let Some((body, remaining)) = short_bin(rest)
+        {
+            cur.set_position((meta.len() - remaining.len()) as u64);
+            return Ok((header, body));
+        }
+
         let bin_len = rmp::decode::read_bin_len(cur).map_err(|e| {
             error!("failed to read binary length for version header: {}", e);
             Error::other(format!("failed to read binary length for version header: {e}"))
@@ -289,12 +309,17 @@ impl FileMeta {
         header_ver: u8,
     ) -> Result<(FileMetaVersionHeader, &'a [u8])> {
         let (header_raw, ver_meta) = Self::read_next_raw_slices(meta, cur)?;
+        Ok((Self::decode_shallow_header(header_ver, header_raw)?, ver_meta))
+    }
+
+    #[inline]
+    pub(super) fn decode_shallow_header(header_ver: u8, header_raw: &[u8]) -> Result<FileMetaVersionHeader> {
         let mut header = FileMetaVersionHeader::default();
         header.unmarshal_v(header_ver, header_raw).map_err(|e| {
             error!("failed to unmarshal version header: {}", e);
             e
         })?;
-        Ok((header, ver_meta))
+        Ok(header)
     }
 
     #[hotpath::measure(impl_type = "FileMeta")]
@@ -778,12 +803,7 @@ impl FileMeta {
         rmp::encode::write_sint(&mut wr, self.versions.len() as i64)?;
 
         for ver in self.versions.iter() {
-            // A shallow header fits in Bin8. Backfill its length after encoding.
-            rmp::encode::write_bin_len(&mut wr, 0)?;
-            let header_start = wr.len();
-            ver.header.encode_to(&mut wr)?;
-            wr[header_start - 1] = u8::try_from(wr.len() - header_start).map_err(Error::other)?;
-
+            ver.header.append_bin_to(&mut wr)?;
             rmp::encode::write_bin(&mut wr, &ver.meta)?;
         }
 

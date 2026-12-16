@@ -543,6 +543,17 @@ impl DefaultObjectUsecase {
         .await
         .map_err(ApiError::from)?;
         apply_bucket_generation_guard(&envelope, &bucket, &mut dst_opts)?;
+        // Same rule as the replication PUT: an inbound replication copy may
+        // weaken active GOVERNANCE retention only when the caller itself
+        // holds `s3:BypassGovernanceRetention`, probed quietly.
+        let replication_governance_bypass = (dst_opts.replication_request
+            && dst_opts.replication_retention_timestamp.is_some()
+            && Self::replication_put_may_bypass_governance(&mut envelope).boxed().await?)
+            .then_some(crate::app::storage_api::object_meta_usecase::contract::ObjectLockRetentionOptions {
+                mode: None,
+                retain_until: None,
+                bypass_governance: true,
+            });
 
         let cp_src_dst_same = path_join_buf(&[&src_bucket, &src_key]) == path_join_buf(&[&bucket, &key]);
         let backslash_is_separator = cfg!(target_os = "windows");
@@ -647,7 +658,27 @@ impl DefaultObjectUsecase {
             }
             Some(match make_boxed_future(|| store.get_object_info(&bucket, &key, &current_opts)).await {
                 Ok(existing_obj_info) => {
-                    validate_existing_object_lock_for_write(&object_lock_config_state, &existing_obj_info, &dst_opts)?;
+                    if dst_opts.replication_request {
+                        // An inbound replication copy carries the source's lock
+                        // state in its Object Lock headers. The WORM gate must
+                        // judge that state, as it does for the replication PUT,
+                        // instead of reading the copy as a write that clears
+                        // every lock.
+                        let gate_opts = ObjectOptions {
+                            eval_metadata: build_put_like_object_lock_metadata_native(
+                                &bucket,
+                                &object_lock_config_state,
+                                object_lock_legal_hold_status.clone(),
+                                object_lock_mode.clone(),
+                                object_lock_retain_until_date,
+                            )?,
+                            object_lock_retention: replication_governance_bypass.clone(),
+                            ..dst_opts.clone()
+                        };
+                        validate_existing_object_lock_for_write(&object_lock_config_state, &existing_obj_info, &gate_opts)?;
+                    } else {
+                        validate_existing_object_lock_for_write(&object_lock_config_state, &existing_obj_info, &dst_opts)?;
+                    }
                     if let Some(expected) = expected_current_version_id.as_deref()
                         && existing_obj_info.version_id.unwrap_or_default().to_string() != expected
                     {
@@ -774,6 +805,13 @@ impl DefaultObjectUsecase {
             && !rewrites_preserved_version
         {
             src_info.metadata_only = true;
+            // The set layer judges a metadata-only replication copy against
+            // the lock state assembled below. A copy that rewrites the object
+            // is refused on a locked version there, so it never carries the
+            // bypass.
+            if replication_governance_bypass.is_some() {
+                dst_opts.object_lock_retention = replication_governance_bypass;
+            }
         }
 
         // Extract user_defined from Arc for mutation; it will be re-wrapped after all edits.
@@ -842,7 +880,12 @@ impl DefaultObjectUsecase {
         }
         src_info.user_tags = Arc::new(effective_tags);
 
-        let has_explicit_object_lock_retention = object_lock_mode.is_some() || object_lock_retain_until_date.is_some();
+        // As on the replication PUT, a source retention timestamp is the
+        // source's retention decision even when it carries no retention (a
+        // clear): bucket default retention must not stand in for it.
+        let has_explicit_object_lock_retention = object_lock_mode.is_some()
+            || object_lock_retain_until_date.is_some()
+            || has_replication_retention_update(envelope.headers(), dst_opts.replication_request);
         remove_object_lock_metadata_for_copy(&mut user_defined);
         if let Some(object_lock_metadata) = build_put_like_object_lock_metadata_native(
             &bucket,
@@ -2882,5 +2925,612 @@ mod tests {
             )
             .await
             .expect("clean up hoisted copy precondition bucket");
+    }
+
+    const LOCK_T_OLD: &str = "2026-01-01T00:00:00Z";
+    const LOCK_T_NEW: &str = "2099-01-01T00:00:00Z";
+
+    async fn seed_locked_replica(store: &ECStore, bucket: &str, key: &str, payload: &[u8], lock: &[(&str, &str)]) -> ObjectInfo {
+        seed_replica_at(store, bucket, key, payload, lock, None).await
+    }
+
+    /// `mod_time` backdates the version past any bucket default retention
+    /// period, so only its own lock metadata can lock it.
+    async fn seed_replica_at(
+        store: &ECStore,
+        bucket: &str,
+        key: &str,
+        payload: &[u8],
+        lock: &[(&str, &str)],
+        mod_time: Option<OffsetDateTime>,
+    ) -> ObjectInfo {
+        use rustfs_utils::http::metadata_compat::{SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP};
+
+        let mut user_defined: HashMap<String, String> = lock
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        user_defined.insert("content-type".to_owned(), "text/plain".to_owned());
+        insert_str(&mut user_defined, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, LOCK_T_OLD.to_owned());
+        insert_str(&mut user_defined, SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, LOCK_T_OLD.to_owned());
+        store
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(payload.to_vec()),
+                &ObjectOptions {
+                    versioned: true,
+                    user_defined,
+                    mod_time,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed locked replica version")
+    }
+
+    async fn locked_replica_info(store: &ECStore, bucket: &str, key: &str, version_id: &str) -> ObjectInfo {
+        store
+            .get_object_info(
+                bucket,
+                key,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(version_id.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("load replica version")
+    }
+
+    fn lock_value<'a>(info: &'a ObjectInfo, name: &str) -> Option<&'a str> {
+        info.user_defined.get(name).map(String::as_str)
+    }
+
+    const ALLOW_ALL: &str =
+        r#"{"Effect":"Allow","Principal":{"AWS":"*"},"Action":["s3:*"],"Resource":["arn:aws:s3:::BUCKET/*"]}"#;
+    const DENY_BYPASS: &str = r#"{"Effect":"Deny","Principal":{"AWS":"*"},"Action":["s3:BypassGovernanceRetention"],"Resource":["arn:aws:s3:::BUCKET/*"]}"#;
+
+    async fn set_policy(bucket: &str, statements: &str) {
+        let policy_json = format!(r#"{{"Version":"2012-10-17","Statement":[{statements}]}}"#).replace("BUCKET", bucket);
+        let mut metadata = (*crate::storage::get_bucket_metadata(bucket)
+            .await
+            .expect("load bucket metadata"))
+        .clone();
+        metadata.policy_config = Some(serde_json::from_str(&policy_json).expect("parse bucket policy"));
+        metadata.policy_config_json = policy_json.into_bytes();
+        crate::storage::storage_api::set_bucket_metadata(bucket.to_owned(), metadata)
+            .await
+            .expect("publish bucket policy");
+    }
+
+    // The headers a MinIO source sends with a metadata-only replication copy.
+    fn source_headers(replication_request: bool, retention_timestamp: Option<&str>, hold_timestamp: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if replication_request {
+            headers.insert("x-minio-source-replication-request", HeaderValue::from_static("true"));
+        }
+        headers.insert("x-amz-bucket-replication-status", HeaderValue::from_static("REPLICA"));
+        headers.insert("x-minio-source-mtime", HeaderValue::from_static("2001-01-01T00:00:00Z"));
+        for (name, timestamp) in [
+            ("x-minio-source-replication-retention-timestamp", retention_timestamp),
+            ("x-minio-source-replication-legalhold-timestamp", hold_timestamp),
+        ] {
+            if let Some(timestamp) = timestamp {
+                headers.insert(name, HeaderValue::from_str(timestamp).expect("timestamp header"));
+            }
+        }
+        headers
+    }
+
+    struct ReplicationCopy<'a> {
+        key: &'a str,
+        version_id: &'a str,
+        authorized: bool,
+        headers: HeaderMap,
+        retention: Option<(&'a str, &'a str)>,
+        legal_hold: Option<&'a str>,
+        // An SSE-C destination forces a full rewrite instead of the
+        // metadata-only commit.
+        rewrites_object: bool,
+    }
+
+    async fn replication_copy(
+        usecase: &DefaultObjectUsecase,
+        bucket: &str,
+        request: ReplicationCopy<'_>,
+    ) -> S3Result<CopyObjectWriteOutput> {
+        let mut envelope = copy_envelope(request.headers);
+        envelope.install_req_info(crate::storage::req_info::ReqInfo {
+            bucket: Some(bucket.to_owned()),
+            object: Some(request.key.to_owned()),
+            version_id: Some(request.version_id.to_owned()),
+            replication_request_authorized: request.authorized,
+            ..Default::default()
+        });
+        let mut input = copy_input(bucket, request.key, request.key, Some(request.version_id.to_owned()));
+        input.version_id = Some(request.version_id.to_owned());
+        input.tagging_directive = Some("REPLACE".to_owned());
+        if let Some((mode, retain_until)) = request.retention {
+            input.object_lock_mode = Some(mode.to_owned());
+            input.object_lock_retain_until_date = Some(
+                OffsetDateTime::parse(retain_until, &time::format_description::well_known::Rfc3339).expect("valid RFC3339 date"),
+            );
+        }
+        input.object_lock_legal_hold_status = request.legal_hold.map(str::to_owned);
+        if request.rewrites_object {
+            input.sse_customer_algorithm = Some("AES256".to_owned());
+            input.sse_customer_key = Some("KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=".to_owned());
+            input.sse_customer_key_md5 = Some("SaaDheEjzuynJH8eW6AEpQ==".to_owned());
+        }
+        Box::pin(usecase.execute_copy_object_owned(envelope, input)).await
+    }
+
+    /// A MinIO source replicates a retention or legal-hold change as a
+    /// metadata-only self-copy of the version. A locked replica takes it under
+    /// the rules of the replication PUT; each rejected request below differs
+    /// from an admitted one in a single respect.
+    #[test]
+    #[serial_test::serial]
+    fn replication_copy_updates_locked_replica_only_with_valid_source_lock_decision() {
+        crate::app::gating_test_env::run_large_stack_test("replication-copy-worm", || async {
+            use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+            use rustfs_utils::http::metadata_compat::{
+                SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, get_str,
+            };
+
+            let (store, context) = real_store_test_context().await;
+            let bucket = format!("repl-copy-worm-{}", Uuid::new_v4().simple());
+            store
+                .make_bucket(
+                    &bucket,
+                    &MakeBucketOptions {
+                        lock_enabled: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("create Object Lock bucket");
+            let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
+            set_policy(&bucket, ALLOW_ALL).await;
+
+            let compliance_key = "compliance-evidence.bin";
+            let compliance_payload = b"original compliance evidence";
+            let seeded_compliance = seed_locked_replica(
+                &store,
+                &bucket,
+                compliance_key,
+                compliance_payload,
+                &[
+                    (AMZ_OBJECT_LOCK_MODE_LOWER, "COMPLIANCE"),
+                    (AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER, "2099-01-01T00:00:00Z"),
+                    (AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER, "ON"),
+                ],
+            )
+            .await;
+            let compliance_vid = seeded_compliance.version_id.expect("compliance version id").to_string();
+            let compliance_extension = Some(("COMPLIANCE", "2100-01-01T00:00:00Z"));
+            let both_timestamps = || source_headers(true, Some(LOCK_T_NEW), Some(LOCK_T_NEW));
+
+            // 1. Rejected: the admitted request of step 2 with one thing changed.
+            let rejected = [
+                (
+                    "replication headers the caller is not authorized to send",
+                    false,
+                    both_timestamps(),
+                    compliance_extension,
+                    Some("OFF"),
+                ),
+                (
+                    "no replication request marker",
+                    true,
+                    source_headers(false, Some(LOCK_T_NEW), Some(LOCK_T_NEW)),
+                    compliance_extension,
+                    Some("OFF"),
+                ),
+                (
+                    "no source retention timestamp",
+                    true,
+                    source_headers(true, None, Some(LOCK_T_NEW)),
+                    compliance_extension,
+                    Some("OFF"),
+                ),
+                (
+                    "no source legal-hold timestamp",
+                    true,
+                    source_headers(true, Some(LOCK_T_NEW), None),
+                    compliance_extension,
+                    Some("OFF"),
+                ),
+                (
+                    "shortened COMPLIANCE retention",
+                    true,
+                    both_timestamps(),
+                    Some(("COMPLIANCE", "2098-01-01T00:00:00Z")),
+                    Some("ON"),
+                ),
+                (
+                    "COMPLIANCE downgraded to GOVERNANCE",
+                    true,
+                    both_timestamps(),
+                    Some(("GOVERNANCE", "2100-01-01T00:00:00Z")),
+                    Some("ON"),
+                ),
+                ("removed COMPLIANCE retention", true, both_timestamps(), None, Some("ON")),
+                ("legal hold dropped without a status", true, both_timestamps(), compliance_extension, None),
+            ];
+            for (case, authorized, headers, retention, legal_hold) in rejected {
+                let err = replication_copy(
+                    &usecase,
+                    &bucket,
+                    ReplicationCopy {
+                        key: compliance_key,
+                        version_id: &compliance_vid,
+                        authorized,
+                        headers,
+                        retention,
+                        legal_hold,
+                        rewrites_object: false,
+                    },
+                )
+                .await
+                .expect_err(case);
+                // Without replication authorization the request may not even
+                // address the destination version.
+                let expected = if authorized {
+                    S3ErrorCode::AccessDenied
+                } else {
+                    S3ErrorCode::InvalidArgument
+                };
+                assert_eq!(err.code(), &expected, "{case}");
+            }
+            let untouched = locked_replica_info(&store, &bucket, compliance_key, &compliance_vid).await;
+            assert_eq!(
+                untouched.user_defined, seeded_compliance.user_defined,
+                "rejected copies must not change the replica"
+            );
+            assert_eq!(untouched.mod_time, seeded_compliance.mod_time);
+
+            // 2. Admitted: COMPLIANCE extension with a legal-hold release.
+            replication_copy(
+                &usecase,
+                &bucket,
+                ReplicationCopy {
+                    key: compliance_key,
+                    version_id: &compliance_vid,
+                    authorized: true,
+                    headers: both_timestamps(),
+                    retention: compliance_extension,
+                    legal_hold: Some("OFF"),
+                    rewrites_object: false,
+                },
+            )
+            .await
+            .expect("a COMPLIANCE extension with a legal-hold release reaches the locked replica");
+            let updated = locked_replica_info(&store, &bucket, compliance_key, &compliance_vid).await;
+            assert_eq!(lock_value(&updated, AMZ_OBJECT_LOCK_MODE_LOWER), Some("COMPLIANCE"));
+            assert_eq!(
+                lock_value(&updated, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER),
+                Some("2100-01-01T00:00:00Z")
+            );
+            assert_eq!(lock_value(&updated, AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER), Some("OFF"));
+            assert_eq!(
+                get_str(&updated.user_defined, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP).as_deref(),
+                Some(LOCK_T_NEW)
+            );
+            assert_eq!(
+                get_str(&updated.user_defined, SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP).as_deref(),
+                Some(LOCK_T_NEW)
+            );
+            assert_eq!(updated.etag, seeded_compliance.etag);
+            assert_eq!(updated.mod_time, seeded_compliance.mod_time, "a locked version keeps its mod_time");
+            assert_eq!(updated.size, seeded_compliance.size);
+            assert_eq!(
+                read_store_object_bytes(
+                    &store,
+                    &bucket,
+                    compliance_key,
+                    &ObjectOptions {
+                        versioned: true,
+                        version_id: Some(compliance_vid.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await,
+                compliance_payload,
+                "a locked version keeps its payload"
+            );
+
+            // 3. GOVERNANCE: extending needs no bypass; shortening needs the
+            //    caller's own s3:BypassGovernanceRetention.
+            let governance_key = "governance-evidence.bin";
+            let seeded_governance = seed_locked_replica(
+                &store,
+                &bucket,
+                governance_key,
+                b"original governance evidence",
+                &[
+                    (AMZ_OBJECT_LOCK_MODE_LOWER, "GOVERNANCE"),
+                    (AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER, "2099-01-01T00:00:00Z"),
+                ],
+            )
+            .await;
+            let governance_vid = seeded_governance.version_id.expect("governance version id").to_string();
+            let governance_copy = |retain_until: &'static str| ReplicationCopy {
+                key: governance_key,
+                version_id: &governance_vid,
+                authorized: true,
+                headers: source_headers(true, Some(LOCK_T_NEW), None),
+                retention: Some(("GOVERNANCE", retain_until)),
+                legal_hold: None,
+                rewrites_object: false,
+            };
+
+            set_policy(&bucket, &format!("{ALLOW_ALL},{DENY_BYPASS}")).await;
+            let err = replication_copy(&usecase, &bucket, governance_copy("2098-01-01T00:00:00Z"))
+                .await
+                .expect_err("shortening GOVERNANCE without BypassGovernanceRetention must be denied");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            replication_copy(&usecase, &bucket, governance_copy("2100-01-01T00:00:00Z"))
+                .await
+                .expect("a GOVERNANCE extension reaches the locked replica without bypass");
+            let extended = locked_replica_info(&store, &bucket, governance_key, &governance_vid).await;
+            assert_eq!(
+                lock_value(&extended, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER),
+                Some("2100-01-01T00:00:00Z")
+            );
+            assert_eq!(extended.mod_time, seeded_governance.mod_time);
+
+            set_policy(&bucket, ALLOW_ALL).await;
+            replication_copy(&usecase, &bucket, governance_copy("2098-01-01T00:00:00Z"))
+                .await
+                .expect("shortening GOVERNANCE with BypassGovernanceRetention updates the replica");
+            let shortened = locked_replica_info(&store, &bucket, governance_key, &governance_vid).await;
+            assert_eq!(lock_value(&shortened, AMZ_OBJECT_LOCK_MODE_LOWER), Some("GOVERNANCE"));
+            assert_eq!(
+                lock_value(&shortened, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER),
+                Some("2098-01-01T00:00:00Z")
+            );
+            assert_eq!(shortened.etag, seeded_governance.etag);
+            assert_eq!(shortened.mod_time, seeded_governance.mod_time);
+
+            // 4. A copy that rewrites the object commits without the request's
+            //    lock state. The caller's bypass permission must not turn it
+            //    into a retention clear: the locked version stays as it is.
+            let err = replication_copy(
+                &usecase,
+                &bucket,
+                ReplicationCopy {
+                    rewrites_object: true,
+                    ..governance_copy("2100-01-01T00:00:00Z")
+                },
+            )
+            .await
+            .expect_err("a rewriting replication copy onto a locked version must be denied");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            let kept = locked_replica_info(&store, &bucket, governance_key, &governance_vid).await;
+            assert_eq!(kept.user_defined, shortened.user_defined, "a denied rewrite must not change the replica");
+            assert_eq!(kept.etag, seeded_governance.etag);
+
+            // 5. A version locked only by a legal hold: the request keeps the
+            //    hold ON, so the handler admits it, but the rewrite must not
+            //    commit a version that silently drops the hold.
+            let held_key = "held-evidence.bin";
+            let seeded_held = seed_locked_replica(
+                &store,
+                &bucket,
+                held_key,
+                b"original held evidence",
+                &[(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER, "ON")],
+            )
+            .await;
+            let held_vid = seeded_held.version_id.expect("held version id").to_string();
+            let err = replication_copy(
+                &usecase,
+                &bucket,
+                ReplicationCopy {
+                    key: held_key,
+                    version_id: &held_vid,
+                    authorized: true,
+                    headers: both_timestamps(),
+                    retention: None,
+                    legal_hold: Some("ON"),
+                    rewrites_object: true,
+                },
+            )
+            .await
+            .expect_err("a rewriting replication copy onto a held version must be denied");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            let still_held = locked_replica_info(&store, &bucket, held_key, &held_vid).await;
+            assert_eq!(lock_value(&still_held, AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER), Some("ON"));
+            assert_eq!(still_held.user_defined, seeded_held.user_defined);
+            assert_eq!(still_held.etag, seeded_held.etag);
+        });
+    }
+
+    /// Bucket default retention is applied when a version is created. A
+    /// replication copy that carries the source's retention decision updates
+    /// an existing version and must not mint a fresh default retention the
+    /// source never had.
+    #[test]
+    #[serial_test::serial]
+    fn replication_copy_with_retention_decision_does_not_apply_bucket_default_retention() {
+        crate::app::gating_test_env::run_large_stack_test("replication-copy-default-retention", || async {
+            use crate::app::storage_api::test::bucket::metadata::OBJECT_LOCK_CONFIG;
+            use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+
+            let (store, context) = real_store_test_context().await;
+            let bucket = format!("repl-copy-default-{}", Uuid::new_v4().simple());
+            store
+                .make_bucket(
+                    &bucket,
+                    &MakeBucketOptions {
+                        lock_enabled: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("create Object Lock bucket");
+            metadata_sys::update(
+                &bucket,
+                OBJECT_LOCK_CONFIG,
+                b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>1</Days></DefaultRetention></Rule></ObjectLockConfiguration>".to_vec(),
+            )
+            .await
+            .expect("install bucket default retention");
+            set_policy(&bucket, ALLOW_ALL).await;
+            let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
+            // Older than the default retention period: only the version's own
+            // lock metadata can lock it.
+            let created = Some(
+                OffsetDateTime::parse("2020-01-01T00:00:00Z", &time::format_description::well_known::Rfc3339)
+                    .expect("valid RFC3339 date"),
+            );
+
+            // (key, seeded lock, request legal hold, request headers)
+            let cases = [
+                // The source cleared its retention; nothing locks the replica.
+                ("cleared.bin", None, None, source_headers(true, Some(LOCK_T_NEW), None)),
+                // A legal-hold-only change; the hold locks the replica.
+                (
+                    "held.bin",
+                    Some((AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER, "ON")),
+                    Some("ON"),
+                    source_headers(true, Some(LOCK_T_NEW), Some(LOCK_T_NEW)),
+                ),
+            ];
+            for (key, seeded_lock, legal_hold, headers) in cases {
+                let lock: Vec<(&str, &str)> = seeded_lock.into_iter().collect();
+                let seeded = seed_replica_at(&store, &bucket, key, b"replica body", &lock, created).await;
+                let version_id = seeded.version_id.expect("replica version id").to_string();
+                replication_copy(
+                    &usecase,
+                    &bucket,
+                    ReplicationCopy {
+                        key,
+                        version_id: &version_id,
+                        authorized: true,
+                        headers,
+                        retention: None,
+                        legal_hold,
+                        rewrites_object: false,
+                    },
+                )
+                .await
+                .unwrap_or_else(|err| panic!("{key}: replication copy should be admitted: {err}"));
+
+                let info = locked_replica_info(&store, &bucket, key, &version_id).await;
+                assert_eq!(lock_value(&info, AMZ_OBJECT_LOCK_MODE_LOWER), None, "{key}: no retention mode");
+                assert_eq!(
+                    lock_value(&info, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER),
+                    None,
+                    "{key}: no retain-until date"
+                );
+                assert_eq!(lock_value(&info, AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER), legal_hold, "{key}: legal hold");
+            }
+        });
+    }
+
+    /// The request a MinIO source sends for a metadata-only replication copy,
+    /// through the whole request path: signed headers, authorization, handler.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn minio_replication_copy_request_updates_locked_replica_through_the_gateway() {
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+
+        let (store, context) = real_store_test_context().await;
+        let slot = crate::app::runtime_sources::ServerContextSlot::new();
+        assert!(slot.install(Arc::clone(&context)));
+        let gateway = crate::server::TestGateway::over(&context, slot);
+        let bucket = format!("repl-copy-wire-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(
+                &bucket,
+                &MakeBucketOptions {
+                    lock_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create Object Lock bucket");
+
+        let retained_key = "retained.txt";
+        let seeded_retained = seed_locked_replica(
+            &store,
+            &bucket,
+            retained_key,
+            b"retained replica",
+            &[
+                (AMZ_OBJECT_LOCK_MODE_LOWER, "GOVERNANCE"),
+                (AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER, "2099-01-01T00:00:00Z"),
+            ],
+        )
+        .await;
+        let retained_vid = seeded_retained.version_id.expect("retained version id").to_string();
+        let held_key = "held.txt";
+        let seeded_held =
+            seed_locked_replica(&store, &bucket, held_key, b"held replica", &[(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER, "ON")]).await;
+        let held_vid = seeded_held.version_id.expect("held version id").to_string();
+
+        let send = |key: &'static str, version_id: String, replication_request: bool, lock: Vec<(&'static str, &'static str)>| {
+            let mut headers = vec![
+                ("x-amz-copy-source", format!("{bucket}/{key}?versionId={version_id}")),
+                ("x-amz-tagging-directive", "REPLACE".to_owned()),
+                ("x-amz-bucket-replication-status", "REPLICA".to_owned()),
+                ("x-minio-source-mtime", "2001-01-01T00:00:00.123456789Z".to_owned()),
+                ("content-type", "text/plain".to_owned()),
+            ];
+            if replication_request {
+                headers.push(("x-minio-source-replication-request", "true".to_owned()));
+            }
+            headers.extend(lock.into_iter().map(|(name, value)| (name, value.to_owned())));
+            let target = format!("/{bucket}/{key}?versionId={version_id}");
+            let gateway = &gateway;
+            async move { gateway.signed(Method::PUT, &target, headers, Bytes::new()).await }
+        };
+        let extension = vec![
+            ("x-amz-object-lock-mode", "GOVERNANCE"),
+            ("x-amz-object-lock-retain-until-date", "2100-01-01T00:00:00.000Z"),
+            ("x-minio-source-replication-retention-timestamp", "2099-01-01T00:00:00.123456789Z"),
+        ];
+
+        // Without the replication request marker the same headers are an
+        // ordinary overwrite of a retained version.
+        let refused = send(retained_key, retained_vid.clone(), false, extension.clone())
+            .await
+            .expect("unmarked copy response");
+        assert_eq!(refused.status(), http::StatusCode::FORBIDDEN);
+        let untouched = locked_replica_info(&store, &bucket, retained_key, &retained_vid).await;
+        assert_eq!(
+            lock_value(&untouched, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER),
+            Some("2099-01-01T00:00:00Z")
+        );
+
+        let extended = send(retained_key, retained_vid.clone(), true, extension)
+            .await
+            .expect("retention extension response");
+        assert_eq!(extended.status(), http::StatusCode::OK);
+        let info = locked_replica_info(&store, &bucket, retained_key, &retained_vid).await;
+        assert_eq!(lock_value(&info, AMZ_OBJECT_LOCK_MODE_LOWER), Some("GOVERNANCE"));
+        assert_eq!(lock_value(&info, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER), Some("2100-01-01T00:00:00Z"));
+        assert_eq!(info.etag, seeded_retained.etag);
+        assert_eq!(info.mod_time, seeded_retained.mod_time, "a locked version keeps its mod_time");
+
+        let released = send(
+            held_key,
+            held_vid.clone(),
+            true,
+            vec![
+                ("x-amz-object-lock-legal-hold", "OFF"),
+                ("x-minio-source-replication-legalhold-timestamp", "2099-01-01T00:00:00.123456789Z"),
+            ],
+        )
+        .await
+        .expect("legal-hold release response");
+        assert_eq!(released.status(), http::StatusCode::OK);
+        let info = locked_replica_info(&store, &bucket, held_key, &held_vid).await;
+        assert_eq!(lock_value(&info, AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER), Some("OFF"));
+        assert_eq!(info.mod_time, seeded_held.mod_time);
     }
 }

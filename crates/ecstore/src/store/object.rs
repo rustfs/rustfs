@@ -2211,8 +2211,16 @@ fn should_delete_from_all_pools(opts: &ObjectOptions, pool_count: usize) -> bool
     pool_count > 0 && delete_only_releases_capacity(opts)
 }
 
-fn delete_only_releases_capacity(opts: &ObjectOptions) -> bool {
+pub(super) fn delete_only_releases_capacity(opts: &ObjectOptions) -> bool {
     !opts.versioned && !opts.version_suspended || opts.version_id.is_some()
+}
+
+#[derive(Clone, Copy)]
+enum ExternalDecommissionCapacityMode<'a> {
+    Mutation,
+    Release {
+        borrowed_fence: Option<&'a crate::core::pools::PoolMetaReleaseFence>,
+    },
 }
 
 fn store_delete_object_lock_state<'a>(
@@ -3126,7 +3134,7 @@ fn materialized_copy_options(source: &HashMap<String, String>, dst_opts: &Object
     }
 }
 
-fn materialized_copy_user_defined(source: &HashMap<String, String>) -> HashMap<String, String> {
+pub(crate) fn materialized_copy_user_defined(source: &HashMap<String, String>) -> HashMap<String, String> {
     let mut metadata = source.clone();
     for suffix in [
         rustfs_utils::http::SUFFIX_INLINE_DATA,
@@ -4220,7 +4228,7 @@ impl ECStore {
             bucket,
             (lock_object, target_object),
             opts,
-            false,
+            ExternalDecommissionCapacityMode::Mutation,
             operation,
         )
         .await
@@ -4239,16 +4247,37 @@ impl ECStore {
         F: FnOnce(ObjectOptions) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let capacity_releasing = delete_only_releases_capacity(&opts);
-        self.run_external_decommission_capacity_object_operation(
+        self.run_external_decommission_capacity_object_delete_with_release_fence(
             target_pool_idx,
             bucket,
             (lock_object, target_object),
             opts,
-            capacity_releasing,
+            None,
             operation,
         )
         .await
+    }
+
+    pub(super) async fn run_external_decommission_capacity_object_delete_with_release_fence<T, F, Fut>(
+        &self,
+        target_pool_idx: usize,
+        bucket: &str,
+        objects: (&str, &str),
+        opts: ObjectOptions,
+        borrowed_fence: Option<&crate::core::pools::PoolMetaReleaseFence>,
+        operation: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(ObjectOptions) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let mode = if delete_only_releases_capacity(&opts) {
+            ExternalDecommissionCapacityMode::Release { borrowed_fence }
+        } else {
+            ExternalDecommissionCapacityMode::Mutation
+        };
+        self.run_external_decommission_capacity_object_operation(target_pool_idx, bucket, objects, opts, mode, operation)
+            .await
     }
 
     async fn run_external_decommission_capacity_object_operation<T, F, Fut>(
@@ -4257,7 +4286,7 @@ impl ECStore {
         bucket: &str,
         objects: (&str, &str),
         mut opts: ObjectOptions,
-        capacity_releasing: bool,
+        mode: ExternalDecommissionCapacityMode<'_>,
         operation: F,
     ) -> Result<T>
     where
@@ -4268,6 +4297,12 @@ impl ECStore {
         if self.single_pool() {
             return operation(opts).await;
         }
+        let reuse_release_fence = matches!(
+            mode,
+            ExternalDecommissionCapacityMode::Release {
+                borrowed_fence: Some(fence)
+            } if opts.no_lock && !fence.is_lock_lost()
+        );
         let guard = if opts.no_lock {
             None
         } else {
@@ -4277,11 +4312,13 @@ impl ECStore {
             opts.no_lock = true;
             Some(guard)
         };
-        let capacity_guard = if capacity_releasing {
-            self.acquire_decommission_capacity_release_fence().await?
-        } else {
-            self.acquire_external_decommission_capacity_fence(&[target_pool_idx], DecommissionCapacityAdmission::Mutation)
-                .await?
+        let capacity_guard = match mode {
+            ExternalDecommissionCapacityMode::Release { .. } if reuse_release_fence => None,
+            ExternalDecommissionCapacityMode::Release { .. } => Some(self.acquire_decommission_capacity_release_fence().await?),
+            ExternalDecommissionCapacityMode::Mutation => Some(
+                self.acquire_external_decommission_capacity_fence(&[target_pool_idx], DecommissionCapacityAdmission::Mutation)
+                    .await?,
+            ),
         };
         let result = operation(opts).await;
         drop(capacity_guard);
@@ -7229,12 +7266,15 @@ impl ECStore {
         opts.tier_delete_journal_api = tier_journal_api;
         // Lock order: lifecycle (owned or borrowed), metadata, then data objects.
         // A borrowed guard must not queue another reader behind a lifecycle writer.
+        let mut borrowed_lifecycle_guard = None;
         let _bucket_lifecycle_guard = if let Some(guard) = lifecycle_owner {
             if let Err(error) = self.validate_bucket_incarnation_fence(&guard, bucket) {
                 return return_batch_delete_lock_error_with_accounting(&objects, error);
             }
             guard.attach_to_object_options(&mut opts);
-            opts.delete_mutation_owner = Some(Arc::new((opts.delete_mutation_owner.take(), guard)));
+            let guard = Arc::new(guard);
+            opts.delete_mutation_owner = Some(Arc::new((opts.delete_mutation_owner.take(), Arc::clone(&guard))));
+            borrowed_lifecycle_guard = Some(guard);
             None
         } else if is_meta_bucketname(bucket) {
             None
@@ -7274,31 +7314,42 @@ impl ECStore {
         if let Some(guard) = _object_lock_metadata_guard.as_ref() {
             opts.add_namespace_lock_guard(guard);
         }
-        let current_bucket_incarnation_id =
-            if let Some(metadata_guard) = _object_lock_metadata_guard.as_ref() {
-                let (state, incarnation_id, config_revision) =
-                    match get_delete_config_from_disk_in(&self.ctx, bucket, None, None, opts.lifecycle_expiry_policy.as_ref())
-                        .await
-                    {
-                        Ok(snapshot) => snapshot,
-                        Err(err) => return return_batch_delete_lock_error_with_accounting(objects.as_slice(), err),
-                    };
-                opts.object_lock_config_snapshot =
-                    Some(Arc::new(ObjectLockConfigSnapshot::for_store_bucket_under_lifecycle_fence(
-                        self.id,
-                        bucket,
-                        incarnation_id,
-                        config_revision,
-                        state,
-                        opts.bucket_lifecycle_lock_fence
-                            .clone()
-                            .unwrap_or_else(NamespaceLockFence::new),
-                        Arc::clone(metadata_guard),
-                    )));
-                Some(incarnation_id)
-            } else {
-                None
+        let current_bucket_incarnation_id = if let Some(metadata_guard) = _object_lock_metadata_guard.as_ref() {
+            let lifecycle_guard_ref = _bucket_lifecycle_guard.as_deref().or_else(|| {
+                borrowed_lifecycle_guard
+                    .as_deref()
+                    .and_then(|guard| guard.namespace_lock_guard())
+            });
+            let guard_ref = lifecycle_guard_ref.unwrap_or_else(|| metadata_guard.as_ref());
+            let fence = lifecycle_guard_ref
+                .and_then(|lifecycle_guard| BucketAuthorityFence::from_guards(bucket, lifecycle_guard, metadata_guard));
+            let (state, incarnation_id, config_revision) = match get_delete_config_from_disk_in(
+                &self.ctx,
+                bucket,
+                Some(guard_ref),
+                fence.as_ref(),
+                opts.lifecycle_expiry_policy.as_ref(),
+            )
+            .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(err) => return return_batch_delete_lock_error_with_accounting(objects.as_slice(), err),
             };
+            opts.object_lock_config_snapshot = Some(Arc::new(ObjectLockConfigSnapshot::for_store_bucket_under_lifecycle_fence(
+                self.id,
+                bucket,
+                incarnation_id,
+                config_revision,
+                state,
+                opts.bucket_lifecycle_lock_fence
+                    .clone()
+                    .unwrap_or_else(NamespaceLockFence::new),
+                Arc::clone(metadata_guard),
+            )));
+            Some(incarnation_id)
+        } else {
+            None
+        };
         if let (Some(expected), Some(current)) = (opts.expected_bucket_incarnation_id, current_bucket_incarnation_id)
             && expected != current
         {
@@ -16922,10 +16973,32 @@ mod missing_key_delete_quorum_tests {
             let completed_available = completed_guard.is_ok();
             drop(completed_guard);
             assert!(!delete.is_finished(), "the unrelated disk operation must still be pending");
+            // The remove hook proves the production settlement timer is armed.
+            // Let sibling disks finish their real I/O before advancing this test's clock.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while disks[1..]
+                    .iter()
+                    .flatten()
+                    .any(|disk| disk.metrics_snapshot().expect("local disk metrics").total_waiting > 0)
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("sibling disks must drain");
+            let timeouts = local.metrics_snapshot().total_errors_timeout;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(30)).await;
+            tokio::time::resume();
             let (_, errors, _) = tokio::time::timeout(Duration::from_secs(40), delete)
                 .await
                 .expect("real settlement timeout must return")
                 .expect("delete task");
+            assert_eq!(
+                local.metrics_snapshot().total_errors_timeout,
+                timeouts + 1,
+                "the blocked drive must time out"
+            );
             assert!(errors.iter().all(Option::is_none), "certified batch response: {errors:?}");
             assert!(
                 store.ctx.namespace_commits_pending(),

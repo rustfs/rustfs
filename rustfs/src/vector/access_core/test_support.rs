@@ -64,6 +64,10 @@ pub(crate) fn request_for(operation: Operation) -> Request {
             index["indexMode"] = json!("ENHANCED");
             parse(operation, index)
         }
+        Operation::UpdateMetadataConfiguration => {
+            index["add"] = json!({"textSearchConfigurations":[{"metadataKey":"body"}]});
+            parse(operation, index)
+        }
         Operation::TagResource => Request::TagResource(dto::TagResourceInput {
             resource_arn: resource_arn(REGION, BUCKET, INDEX),
             tags: BTreeMap::from([("project".into(), "search".into())]),

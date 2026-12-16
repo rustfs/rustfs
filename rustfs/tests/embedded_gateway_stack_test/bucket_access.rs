@@ -690,9 +690,15 @@ async fn versioning_writes_preserve_refusal_order_and_stored_bytes(server: RustF
         .await
         .expect("versioning extensions");
     assert_eq!(stored_versioning(OTHER).await, STORED_EXTENSIONS);
-    put_versioning_document(&root, OTHER, "Enabled")
+    let bare = put_versioning_document(&root, OTHER, "Enabled")
         .await
-        .expect("bare versioning status");
+        .expect_err("a bare status is not a versioning document");
+    assert_eq!(refusal(bare.as_ref()), (Some("MalformedXML".into()), Some(400)));
+    assert_eq!(stored_versioning(OTHER).await, STORED_EXTENSIONS);
+
+    put_versioning_document(&root, OTHER, VERSIONING_ENABLED)
+        .await
+        .expect("valid versioning document after the rejected write");
     assert_eq!(stored_versioning(OTHER).await, VERSIONING_ENABLED.as_bytes());
     server.shutdown().await;
 }

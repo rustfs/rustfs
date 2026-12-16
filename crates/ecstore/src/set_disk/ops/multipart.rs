@@ -3024,6 +3024,9 @@ impl SetDisks {
             storage_class,
             max_parts,
             part_number_marker,
+            // S3 always returns NextPartNumberMarker: 0 for an empty page, otherwise the last
+            // returned part number.
+            next_part_number_marker: Some(0),
             checksum_algorithm,
             checksum_type,
             user_defined: {
@@ -3120,9 +3123,7 @@ impl SetDisks {
             });
         }
 
-        if ret.is_truncated {
-            ret.next_part_number_marker = ret.parts.last().map(|v| v.part_num);
-        }
+        ret.next_part_number_marker = Some(ret.parts.last().map_or(0, |v| v.part_num));
 
         ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
         Ok(ret)
@@ -4989,12 +4990,20 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             }
             let checksums = data.as_hash_reader().content_crc();
 
+            let mod_time = OffsetDateTime::now_utc();
+            // The Windows parity fixture replays each reference part's clock
+            // independently, before the normal metadata encoder runs.
+            #[cfg(all(windows, feature = "e2e-test-hooks"))]
+            let mod_time = std::env::var(format!("RUSTFS_E2E_PART_{part_id}_MOD_TIME"))
+                .ok()
+                .and_then(|value| OffsetDateTime::parse(&value, &time::format_description::well_known::Rfc3339).ok())
+                .unwrap_or(mod_time);
             let part_info = ObjectPartInfo {
                 etag: etag.clone(),
                 encrypted_etag,
                 number: part_id,
                 size: w_size,
-                mod_time: Some(OffsetDateTime::now_utc()),
+                mod_time: Some(mod_time),
                 actual_size,
                 index: index_op,
                 checksums: if checksums.is_empty() { None } else { Some(checksums) },

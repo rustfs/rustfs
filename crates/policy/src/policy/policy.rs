@@ -4583,6 +4583,89 @@ mod test {
         assert!(statement.get("Action").is_none());
     }
 
+    #[test]
+    fn minio_documented_replication_policies_parse() {
+        let source = br#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["admin:SetBucketTarget","admin:GetBucketTarget"],"Sid":"EnableRemoteBucketConfiguration"},
+            {"Effect":"Allow","Action":["s3:GetReplicationConfiguration","s3:ListBucket","s3:ListBucketMultipartUploads",
+                "s3:GetBucketLocation","s3:GetBucketVersioning","s3:GetObjectRetention","s3:GetObjectLegalHold",
+                "s3:PutReplicationConfiguration"],
+             "Resource":["arn:aws:s3:::*"],"Sid":"EnableReplicationRuleConfiguration"}
+        ]}"#;
+        let target = br#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["s3:GetReplicationConfiguration","s3:ListBucket","s3:ListBucketMultipartUploads",
+                "s3:GetBucketLocation","s3:GetBucketVersioning","s3:GetBucketObjectLockConfiguration",
+                "s3:GetEncryptionConfiguration"],
+             "Resource":["arn:aws:s3:::*"],"Sid":"EnableReplicationOnBucket"},
+            {"Effect":"Allow","Action":["s3:GetReplicationConfiguration","s3:ReplicateTags","s3:AbortMultipartUpload",
+                "s3:GetObject","s3:GetObjectVersion","s3:GetObjectVersionTagging","s3:PutObject","s3:PutObjectRetention",
+                "s3:PutBucketObjectLockConfiguration","s3:PutObjectLegalHold","s3:DeleteObject","s3:ReplicateObject",
+                "s3:ReplicateDelete"],
+             "Resource":["arn:aws:s3:::*"],"Sid":"EnableReplicatingDataIntoBucket"}
+        ]}"#;
+
+        Policy::parse_config(source).expect("MinIO documented source-side replication policy parses");
+        Policy::parse_config(target).expect("MinIO documented target-side replication policy parses");
+
+        let misspelled = String::from_utf8_lossy(target).replace("s3:GetEncryptionConfiguration", "s3:GetEncryptionConfig");
+        assert!(Policy::parse_config(misspelled.as_bytes()).is_err(), "unknown actions stay rejected");
+    }
+
+    #[tokio::test]
+    async fn encryption_configuration_action_aliases_preserve_policy_semantics() {
+        let get = Args {
+            account: "user",
+            groups: &None,
+            action: Action::S3Action(S3Action::GetBucketEncryptionAction),
+            bucket: "bucket",
+            conditions: &HashMap::new(),
+            is_owner: false,
+            object: "",
+            claims: &HashMap::new(),
+            deny_only: false,
+        };
+        let put = Args {
+            action: Action::S3Action(S3Action::PutBucketEncryptionAction),
+            ..get.clone()
+        };
+        let list = Args {
+            action: Action::S3Action(S3Action::ListBucketAction),
+            ..get.clone()
+        };
+
+        let read_only = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:GetEncryptionConfiguration","Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("policy naming s3:GetEncryptionConfiguration parses");
+        assert!(read_only.is_allowed(&get).await);
+        assert!(!read_only.is_allowed(&put).await);
+        assert!(!read_only.is_allowed(&list).await);
+
+        let write_only = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:PutEncryptionConfiguration","Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("policy naming s3:PutEncryptionConfiguration parses");
+        assert!(write_only.is_allowed(&put).await);
+        assert!(!write_only.is_allowed(&get).await);
+
+        let stored = serde_json::to_value(crate::policy::PolicyDoc::new(read_only)).expect("serialize stored IAM policy");
+        assert_eq!(stored["Policy"]["Statement"][0]["Action"], serde_json::json!(["s3:GetBucketEncryption"]));
+
+        let existing_allow_alias_deny = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["s3:GetBucketEncryption","s3:PutBucketEncryption"],"Resource":"arn:aws:s3:::bucket"},
+                {"Effect":"Deny","Action":"s3:PutEncryptionConfiguration","Resource":"arn:aws:s3:::bucket"}
+            ]}"#,
+        )
+        .expect("policy mixing both spellings parses");
+        assert!(existing_allow_alias_deny.is_allowed(&get).await);
+        assert!(!existing_allow_alias_deny.is_allowed(&put).await);
+    }
+
     #[tokio::test]
     async fn force_delete_actions_require_an_explicit_grant() {
         let wildcard = Policy::parse_config(

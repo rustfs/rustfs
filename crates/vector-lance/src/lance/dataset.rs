@@ -233,18 +233,19 @@ pub(super) fn record_batch(records: &[VectorRecord], index: &VectorIndexManifest
     let vector_field = Arc::new(Field::new("item", DataType::Float32, false));
     let data = Float32Array::from_iter_values(records.iter().flat_map(|record| record.data.iter().copied()));
     let vectors = FixedSizeListArray::try_new(vector_field, dimension, Arc::new(data), None)?;
-    let searchable = !index.search.fields.is_empty();
-    let schema = Arc::new(arrow_vector_schema(index.dimension, searchable)?);
-    let mut columns: Vec<ArrayRef> = vec![
+    let schema = Arc::new(arrow_vector_schema(index.dimension)?);
+    let terms = if index.search.fields.is_empty() {
+        StringArray::new_null(records.len())
+    } else {
+        super::text::index_batch(records, &index.search)?
+    };
+    let columns: Vec<ArrayRef> = vec![
         Arc::new(StringArray::from_iter_values(records.iter().map(|record| record.key.as_str()))),
         Arc::new(vectors),
         Arc::new(filter_builder.finish()),
         Arc::new(payload_builder.finish()),
+        Arc::new(terms),
     ];
-    if searchable {
-        let terms = super::text::index_batch(records, &index.search)?;
-        columns.push(Arc::new(terms));
-    }
     Ok(RecordBatch::try_new(schema, columns)?)
 }
 
@@ -295,6 +296,96 @@ pub(super) fn delete<'a>(
         }
         Ok(Some(commit.execute(uncommitted.transaction).await?))
     })
+}
+
+/// Publish only the new table binding. All data files and existing index
+/// coverage stay attached to their original fragments.
+pub(super) async fn commit_search(
+    dataset: Arc<Dataset>,
+    metadata: std::collections::HashMap<String, String>,
+    handler: Arc<dyn CommitHandler>,
+) -> Result<(), DatasetError> {
+    use lance::dataset::transaction::{Operation, Transaction, translate_config_updates};
+    let operation = Operation::UpdateConfig {
+        config_updates: None,
+        table_metadata_updates: Some(translate_config_updates(&metadata, &[])),
+        schema_metadata_updates: None,
+        field_metadata_updates: Default::default(),
+    };
+    let transaction = Transaction::new(dataset.manifest().version, operation, None);
+    commit_builder(dataset, handler).execute(transaction).await?;
+    Ok(())
+}
+
+/// Rewrite only live rows from fragments that predate the build. RewriteRows
+/// allocates new fragment IDs, so a concurrent put or delete can only reduce
+/// the remaining population. Compaction is excluded until activation.
+pub(super) async fn text_build_batch(dataset: &Dataset, max_fragment_id: u64) -> Result<Vec<VectorRecord>, DatasetError> {
+    let fragments = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .filter(|fragment| fragment.id <= max_fragment_id)
+        .take(32)
+        .cloned()
+        .collect::<Vec<_>>();
+    if fragments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let projection = VectorProjection {
+        data: true,
+        metadata: true,
+    };
+    let mut scanner = dataset.scan();
+    scanner
+        .with_fragments(fragments)
+        .project(&projection.columns())?
+        .scan_in_order(true)
+        .use_scalar_index(false)
+        .batch_size(32)
+        .batch_size_bytes(2 * 1024 * 1024)
+        .batch_readahead(1)
+        .fragment_readahead(1)
+        .io_buffer_size(8 * 1024 * 1024)
+        .limit(Some(32), None)?;
+    let batch = scanner.try_into_batch().await?;
+    if batch.num_rows() == 0 {
+        return Err(LanceManifestError::CorruptManifest {
+            reason: "pending text fragments contain no live rows",
+        }
+        .into());
+    }
+    // Large non-filterable JSON arrays can expand substantially when decoded.
+    // Leave the remaining source rows for the next committed batch.
+    let mut metadata_bytes = 0usize;
+    let mut rows = 0;
+    for row in 0..batch.num_rows() {
+        for column in [FILTER_METADATA_COLUMN, PAYLOAD_METADATA_COLUMN] {
+            let array = batch.column_by_name(column).ok_or(DatasetError::InvalidColumn { column })?;
+            if let Some(bytes) = array_json_bytes(array, row, column)? {
+                metadata_bytes = metadata_bytes.saturating_add(bytes.len());
+            }
+        }
+        if metadata_bytes > 1024 * 1024 {
+            break;
+        }
+        rows += 1;
+    }
+    if rows == 0 {
+        return Err(DatasetError::InvalidColumn {
+            column: PAYLOAD_METADATA_COLUMN,
+        });
+    }
+    decode_records(&batch.slice(0, rows), projection)?
+        .into_iter()
+        .map(|record| {
+            Ok(VectorRecord {
+                key: record.key,
+                data: record.data.ok_or(DatasetError::InvalidColumn { column: VECTOR_COLUMN })?,
+                metadata: record.metadata,
+            })
+        })
+        .collect()
 }
 
 fn commit_builder(dataset: Arc<Dataset>, handler: Arc<dyn CommitHandler>) -> CommitBuilder<'static> {
@@ -1117,7 +1208,7 @@ mod unit_tests {
     }
 
     #[test]
-    fn four_column_metadata_split_and_merge_is_lossless_across_all_shapes() {
+    fn five_column_metadata_split_and_merge_is_lossless_across_all_shapes() {
         let spec = test_spec(&["chunk_text", "raw_blob"]);
         let large_chunk = "x".repeat(60_000);
         let records = vec![
@@ -1158,7 +1249,9 @@ mod unit_tests {
         ];
 
         let batch = record_batch(&records, &spec).unwrap();
-        assert_eq!(batch.num_columns(), 4);
+        assert_eq!(batch.num_columns(), 5);
+        let terms = column_array::<StringArray>(&batch, super::super::schema::TEXT_TERMS_COLUMN).unwrap();
+        assert_eq!(terms.null_count(), records.len());
 
         let filter_col = batch
             .column_by_name(FILTER_METADATA_COLUMN)

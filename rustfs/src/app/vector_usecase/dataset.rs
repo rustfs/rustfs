@@ -238,7 +238,10 @@ impl VectorRequestAccess for IndexRequest<'_> {
             .await?;
         let writes = matches!(
             self.request(),
-            Request::CreateIndex(_) | Request::PutVectors(_) | Request::DeleteVectors(_)
+            Request::CreateIndex(_)
+                | Request::PutVectors(_)
+                | Request::DeleteVectors(_)
+                | Request::UpdateMetadataConfiguration(_)
         );
         encryption::preflight(&self.owner.server, &envelope, &definition.effective_encryption, writes).await?;
         let mut operations = std::collections::BTreeSet::from([

@@ -83,7 +83,7 @@ where
     S: CatalogServerContext + ?Sized,
 {
     config.validate()?;
-    if !config.enabled {
+    if !config.enabled && config.text_build_notify.is_none() {
         return Ok(None);
     }
     let interval = config.discovery_interval;
@@ -113,6 +113,8 @@ where
     Box::pin(async move {
         let mut scheduler = scheduler;
         let mut next_discovery = Instant::now() + tick_delay(interval);
+        let text_build_notify = scheduler.text_build_notify();
+        let mut scan_text = text_build_notify.is_some();
         let mut degraded = false;
         loop {
             if scheduler.has_fatal_failure() {
@@ -133,7 +135,8 @@ where
                     }
                 }
                 _ = tokio::time::sleep_until(next_discovery) => {
-                    if server.has_installed_app_context() {
+                    scan_text = text_build_notify.is_some();
+                    if scheduler.periodic_enabled() && server.has_installed_app_context() {
                         let deadline = Instant::now() + pass_budget;
                         let result = finish_owned_catalog_pass(scheduler.run_pass(&cancellation, deadline), &cancellation, deadline, EVENT_VECTOR_SCHEDULER).await;
                         observe_vector_pass(result.map_err(|_| ()), &mut degraded);
@@ -143,6 +146,21 @@ where
                 _ = tokio::time::sleep_until(retry_deadline), if retry_delay.is_some() => {
                     if scheduler.start_ready(&cancellation).await.is_err() {
                         observe_vector_pass(Err(()), &mut degraded);
+                    }
+                }
+                // Finish a bounded scan without consuming new notifications. A commit
+                // behind the cursor will trigger a fresh scan once this one completes.
+                _ = async {
+                    if !scan_text && let Some(notify) = &text_build_notify {
+                        notify.notified().await;
+                    }
+                }, if text_build_notify.is_some() => {
+                    scan_text = false;
+                    if server.has_installed_app_context() {
+                        let deadline = Instant::now() + pass_budget;
+                        let result = finish_owned_catalog_pass(scheduler.run_discovery(&cancellation, deadline, true), &cancellation, deadline, EVENT_VECTOR_SCHEDULER).await;
+                        scan_text = result.as_ref().is_ok_and(|report| report.more_text_pages);
+                        observe_vector_pass(result.map_err(|_| ()), &mut degraded);
                     }
                 }
             }

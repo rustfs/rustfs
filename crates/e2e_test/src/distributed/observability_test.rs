@@ -15,7 +15,7 @@
 use super::harness::{
     DistCluster, DistLayout, TestResult, assert_object_bytes, cluster_admin_ok, unique_bucket, wait_for_ready, wait_until,
 };
-use crate::common::{admin_request, init_logging, local_http_client, signal_process, signed_request};
+use crate::common::{admin_request, init_logging, local_http_client, signed_request};
 use aws_sdk_s3::operation::RequestId;
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
@@ -348,34 +348,6 @@ async fn observed_put(dist: &DistCluster, node: usize, bucket: &str, key: &str) 
     .await?
 }
 
-struct SuspendedPeer<'a> {
-    // Borrowing the owned child keeps its PID from being reaped/reused before cleanup.
-    child: &'a std::process::Child,
-    suspended: bool,
-}
-
-impl<'a> SuspendedPeer<'a> {
-    fn suspend(dist: &'a DistCluster, node: usize) -> TestResult<Self> {
-        let child = dist.cluster.nodes[node].process.as_ref().ok_or("peer process missing")?;
-        signal_process(child.id(), "STOP")?;
-        Ok(Self { child, suspended: true })
-    }
-
-    fn resume(&mut self) -> TestResult {
-        signal_process(self.child.id(), "CONT")?;
-        self.suspended = false;
-        Ok(())
-    }
-}
-
-impl Drop for SuspendedPeer<'_> {
-    fn drop(&mut self) {
-        if self.suspended {
-            let _ = signal_process(self.child.id(), "CONT");
-        }
-    }
-}
-
 async fn verify_write_observations_during_peer_failure(dist: &DistCluster, bucket: &str) -> TestResult {
     let mut baseline = Vec::new();
     for node in 0..dist.cluster.nodes.len() {
@@ -392,7 +364,7 @@ async fn verify_write_observations_during_peer_failure(dist: &DistCluster, bucke
 
     // Refresh provenance immediately before the first failed probe, within the cache age budget.
     node_admin_body(dist, 0, "/rustfs/admin/v3/storageinfo").await?;
-    let mut suspended = [SuspendedPeer::suspend(dist, 2)?, SuspendedPeer::suspend(dist, 3)?];
+    let mut suspended = [dist.cluster.nodes[2].suspend()?, dist.cluster.nodes[3].suspend()?];
     let storage: Value = serde_json::from_str(&node_admin_body(dist, 0, "/rustfs/admin/v3/storageinfo").await?)?;
     let observations = storage["info"]["observations"]
         .as_array()

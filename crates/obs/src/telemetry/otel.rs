@@ -131,6 +131,27 @@ const INTERNODE_DURATION_HISTOGRAM_BUCKETS: &[f64] = &[
     500.0, 1000.0, 2500.0, 5000.0, 10000.0, 30000.0, 60000.0, 120000.0,
 ];
 
+// Powers of four from 256 B to 64 GiB for any `rustfs_*_bytes` histogram, so object,
+// request, and buffer sizes do not all land in the `+Inf` bucket of the SDK default
+// `[0.0, 5.0, ..., 10000.0]` boundaries.
+const BYTE_SIZE_HISTOGRAM_BUCKETS: &[f64] = &[
+    256.0,
+    1_024.0,
+    4_096.0,
+    16_384.0,
+    65_536.0,
+    262_144.0,
+    1_048_576.0,
+    4_194_304.0,
+    16_777_216.0,
+    67_108_864.0,
+    268_435_456.0,
+    1_073_741_824.0,
+    4_294_967_296.0,
+    17_179_869_184.0,
+    68_719_476_736.0,
+];
+
 const DEFAULT_OTLP_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const OTEL_EXPORTER_OTLP_TIMEOUT: &str = "OTEL_EXPORTER_OTLP_TIMEOUT";
 const OTEL_EXPORTER_OTLP_TRACES_TIMEOUT: &str = "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT";
@@ -554,7 +575,7 @@ fn duration_histogram_view(instrument: &Instrument) -> Option<Stream> {
     if !matches!(instrument.kind(), opentelemetry_sdk::metrics::InstrumentKind::Histogram) {
         return None;
     }
-    let boundaries = duration_histogram_buckets(instrument.name())?;
+    let boundaries = duration_histogram_buckets(instrument.name()).or_else(|| byte_size_histogram_buckets(instrument.name()))?;
 
     Stream::builder()
         .with_aggregation(Aggregation::ExplicitBucketHistogram {
@@ -577,6 +598,10 @@ fn duration_histogram_buckets(name: &str) -> Option<&'static [f64]> {
         _ if name.starts_with("rustfs_") && name.ends_with("_seconds") => Some(DEFAULT_RUSTFS_SECONDS_HISTOGRAM_BUCKETS),
         _ => None,
     }
+}
+
+fn byte_size_histogram_buckets(name: &str) -> Option<&'static [f64]> {
+    (name.starts_with("rustfs_") && name.ends_with("_bytes")).then_some(BYTE_SIZE_HISTOGRAM_BUCKETS)
 }
 
 /// Build an optional [`SdkLoggerProvider`] for the given log endpoint.
@@ -1351,6 +1376,91 @@ mod tests {
         }
         assert_eq!(checked, 5, "lock and internode duration histograms were exported");
         provider.shutdown().expect("stop lock histogram test provider");
+    }
+
+    #[test]
+    fn test_byte_size_histogram_metric_match_is_scoped() {
+        assert!(BYTE_SIZE_HISTOGRAM_BUCKETS.windows(2).all(|pair| pair[0] < pair[1]));
+        for name in [
+            "rustfs_s3_put_object_size_bytes",
+            "rustfs_http_server_response_body_chunk_size_bytes",
+            "rustfs_system_network_internode_operation_payload_bytes",
+        ] {
+            assert_eq!(byte_size_histogram_buckets(name), Some(BYTE_SIZE_HISTOGRAM_BUCKETS));
+        }
+        for name in [
+            "rustfs_io_get_object_request_duration_seconds",
+            "rustfs_io_get_object_local_batch_shards",
+            "rustfs_s3_put_object_size_bytes_bucket",
+            "process_resident_memory_bytes",
+        ] {
+            assert!(byte_size_histogram_buckets(name).is_none());
+        }
+    }
+
+    #[test]
+    fn byte_size_histograms_export_kib_to_gib_buckets() {
+        use metrics::Recorder as _;
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter,
+            data::{AggregatedMetrics, MetricData},
+        };
+
+        let exporter = InMemoryMetricExporter::default();
+        let reader = PeriodicReader::builder(exporter.clone())
+            .with_interval(Duration::from_secs(60))
+            .build();
+        let (provider, recorder) = Recorder::builder("byte-size-histogram-test")
+            .with_meter_provider(|builder| builder.with_reader(reader).with_view(duration_histogram_view))
+            .build();
+        let metadata = metrics::Metadata::new(module_path!(), metrics::Level::INFO, None);
+        let names = [
+            "rustfs_s3_put_object_size_bytes",
+            "rustfs_s3_get_object_size_bytes",
+            "rustfs_http_server_request_body_size_bytes",
+        ];
+        for name in names {
+            let histogram = recorder.register_histogram(&metrics::Key::from_name(name), &metadata);
+            for bytes in [512.0, 1_048_576.0, 5.0 * 1_048_576.0] {
+                histogram.record(bytes);
+            }
+        }
+        provider.force_flush().expect("export byte-size observations");
+        let exported = exporter.get_finished_metrics().expect("read exported byte-size histograms");
+        let mut checked = 0;
+        for metric in exported
+            .iter()
+            .flat_map(|resource| resource.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+        {
+            if !names.contains(&metric.name()) {
+                continue;
+            }
+            let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
+                panic!("byte size must export as an f64 histogram");
+            };
+            let points: Vec<_> = histogram.data_points().collect();
+            assert_eq!(points.len(), 1, "one time series for each byte-size instrument");
+            let point = points[0];
+            assert_eq!(point.count(), 3, "all observations reach the exporter");
+            let counts: Vec<_> = point.bucket_counts().collect();
+            assert_eq!(
+                counts.last(),
+                Some(&0),
+                "{}: observations do not fall into the overflow bucket",
+                metric.name()
+            );
+            let occupied: Vec<_> = point.bounds().zip(counts).filter(|(_, count)| *count != 0).collect();
+            assert_eq!(
+                occupied,
+                [(1024.0, 1), (1_048_576.0, 1), (16_777_216.0, 1)],
+                "{}: KiB and MiB sizes remain distinct",
+                metric.name()
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, names.len(), "byte-size histograms were exported");
+        provider.shutdown().expect("stop byte-size histogram test provider");
     }
 
     #[test]

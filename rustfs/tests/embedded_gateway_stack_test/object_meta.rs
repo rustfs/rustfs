@@ -291,8 +291,15 @@ async fn object_metadata_answers_as_stored(server: rustfs::embedded::RustFSServe
         let retention = client.get_object_retention().bucket(&locked).key(key).send().await;
         let hold = client.get_object_legal_hold().bucket(&locked).key(key).send().await;
         let expected = (Some(code.to_owned()), Some(status));
-        assert_eq!(refusal(&retention.expect_err("no retention")), expected, "retention for {key}");
-        assert_eq!(refusal(&hold.expect_err("no legal hold")), expected, "legal hold for {key}");
+        let retention = retention.expect_err("no retention");
+        let hold = hold.expect_err("no legal hold");
+        assert_eq!(refusal(&retention), expected, "retention for {key}");
+        assert_eq!(refusal(&hold), expected, "legal hold for {key}");
+        if code == "NoSuchObjectLockConfiguration" {
+            let message = Some("The specified object does not have an ObjectLock configuration");
+            assert_eq!(retention.message(), message, "retention for {key}");
+            assert_eq!(hold.message(), message, "legal hold for {key}");
+        }
     }
 
     put_object_in_the_store(

@@ -1314,7 +1314,7 @@ async fn list_object_parts_pagination_preserves_sparse_markers_and_terminates() 
         .expect("empty upload should be listable");
     assert!(empty.parts.is_empty());
     assert!(!empty.is_truncated);
-    assert_eq!(empty.next_part_number_marker, None);
+    assert_eq!(empty.next_part_number_marker, Some(0));
     let owner = empty.recorded_owner.expect("the empty page has the recorded owner");
     assert_eq!((owner.bucket.as_str(), owner.object.as_str()), (bucket, object));
 
@@ -1322,17 +1322,17 @@ async fn list_object_parts_pagination_preserves_sparse_markers_and_terminates() 
         put_test_part(&set_disks, bucket, object, &upload.upload_id, part_number, b"part", 4).await;
     }
 
-    for (marker, max_parts, expected_parts, next_marker) in [
-        (None, 0, vec![], None),
-        (None, 1, vec![1], Some(1)),
-        (None, 2, vec![1, 3], Some(3)),
-        (None, 3, vec![1, 3, 10], None),
-        (None, MAX_PARTS_COUNT + 1, vec![1, 3, 10], None),
-        (Some(1), 2, vec![3, 10], None),
-        (Some(2), 1, vec![3], Some(3)),
-        (Some(3), 2, vec![10], None),
-        (Some(10), 2, vec![], None),
-        (Some(11), 2, vec![], None),
+    for (marker, max_parts, expected_parts, expected_truncated) in [
+        (None, 0, vec![], false),
+        (None, 1, vec![1], true),
+        (None, 2, vec![1, 3], true),
+        (None, 3, vec![1, 3, 10], false),
+        (None, MAX_PARTS_COUNT + 1, vec![1, 3, 10], false),
+        (Some(1), 2, vec![3, 10], false),
+        (Some(2), 1, vec![3], true),
+        (Some(3), 2, vec![10], false),
+        (Some(10), 2, vec![], false),
+        (Some(11), 2, vec![], false),
     ] {
         let page = set_disks
             .list_object_parts(bucket, object, &upload.upload_id, marker, max_parts, &opts)
@@ -1341,8 +1341,8 @@ async fn list_object_parts_pagination_preserves_sparse_markers_and_terminates() 
         assert_eq!(page.part_number_marker, marker.unwrap_or_default());
         assert_eq!(page.max_parts, max_parts.min(MAX_PARTS_COUNT));
         assert_eq!(page.parts.iter().map(|part| part.part_num).collect::<Vec<_>>(), expected_parts);
-        assert_eq!(page.is_truncated, next_marker.is_some());
-        assert_eq!(page.next_part_number_marker, next_marker);
+        assert_eq!(page.is_truncated, expected_truncated);
+        assert_eq!(page.next_part_number_marker, Some(expected_parts.last().copied().unwrap_or(0)));
         assert_eq!(page.recorded_owner.as_ref(), Some(&owner));
     }
 }

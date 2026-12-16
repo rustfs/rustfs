@@ -203,6 +203,15 @@ fn signed_query_vectors_text_pages_keep_ranks_scores_and_metadata() {
         assert_eq!(bm25[1]["metadataKey"], "title");
         assert_ne!(bm25[0]["score"], bm25[1]["score"]);
         query["nextToken"] = first["nextToken"].clone();
+        ok(
+            &fixture,
+            "UpdateMetadataConfiguration",
+            json!({"indexArn":index,"delete":{"textSearchConfigurations":[{"metadataKey":"body"}]}}),
+        )
+        .await;
+        let mut fresh = query.clone();
+        fresh.as_object_mut().unwrap().remove("nextToken");
+        assert_eq!(signed_socket(&fixture, "QueryVectors", fresh).await.0, http::StatusCode::BAD_REQUEST);
         ok(&fixture, "DeleteVectors", json!({"indexArn":index,"keys":["row-100"]})).await;
         ok(
             &fixture,
@@ -220,6 +229,16 @@ fn signed_query_vectors_text_pages_keep_ranks_scores_and_metadata() {
             assert_eq!(row["scores"]["vectorDistance"].as_f64(), Some(100.0 + i as f64));
             assert!((row["scores"]["fused"].as_f64().unwrap() - 2.0 / (161.0 + i as f64)).abs() < 1e-7);
         }
+        fixture
+            .set_statements(json!([{"Effect":"Allow","Action":"s3vectors:QueryVectors","Resource":"*"}]))
+            .await;
+        assert_eq!(
+            signed_socket(&fixture, "QueryVectors", query.clone()).await.0,
+            http::StatusCode::FORBIDDEN
+        );
+        fixture
+            .set_statements(json!([{"Effect":"Allow","Action":"s3vectors:*","Resource":"*"}]))
+            .await;
         for (key, changed) in [
             ("queryTexts", json!([{"metadataKey":"title","text":"other"}])),
             ("returnScores", json!(false)),
@@ -265,3 +284,5 @@ fn signed_query_vectors_text_adds_relevance_across_fields() {
         }
     });
 }
+
+mod update;

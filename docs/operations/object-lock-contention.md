@@ -68,7 +68,7 @@ Use `read_repair_data`, `read_repair_commit`, and `heal_object` to distinguish s
 Keep the request ID and both diagnostic headers on each first attempt. An `x-rustfs-503-subcause` of `foreground_write_large_put_wait_timeout` means the large PUT waited for admission at the receiving node. For `x-rustfs-error-cause: namespace_lock_timeout`, match the request ID to a failed acquisition before attributing the delay to quota.
 
 - Protocol v1 uses `quota_ledger_admission`, `quota_ledger_mark_commit_started` and `quota_ledger_settlement` for the bucket ledger. Several local writes can share a single acquisition.
-- Protocol v2 uses `quota_allocator_admission` for a shared allocator read or an exclusive bootstrap or refill, `quota_shard_admission` for the requesting shard and `quota_donor_admission` for donor selection and transfer. Check the lock mode. These events report acquisition only. Use peer release events to establish the ownership interval.
+- Protocol v2 uses `quota_allocator_admission` for a shared allocator read or an exclusive bootstrap or refill, `quota_shard_admission` for the requesting shard and `quota_donor_admission` for donor selection and transfer. For the allocator and requesting shard, the suffix changes to `_mark_commit_started` before publication and `_settlement` on commit or abort. Check the lock mode. These events report acquisition only. Use peer release events to establish the ownership interval.
 
 Compare a single ingress node with a balanced workload at the same total concurrency. Keep the quota in place, reduce concurrency, and check disk write latency and queue depth alongside lock waits. Slow writes can delay the ledger owner even when the objects use different keys.
 

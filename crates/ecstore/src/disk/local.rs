@@ -187,6 +187,28 @@ static FRESH_CAPACITY_PROBE_PERMIT: std::sync::LazyLock<Arc<Semaphore>> =
 
 const DELETED_OBJECTS_CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 5);
 const STALE_TMP_OBJECT_EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
+// Coalesce bursts of retired directories without adding a task or a timer per write.
+// Bound each early pass so one busy disk cannot monopolize the shared GC worker.
+const TRASH_BATCH_DELAY: Duration = Duration::from_millis(250);
+const TRASH_BATCH_LIMIT: usize = 256;
+
+enum DiskCleanup {
+    Periodic,
+    TrashBatch(Arc<Notify>),
+}
+
+impl DiskCleanup {
+    async fn next(interval: &mut tokio::time::Interval, pending: &Arc<Notify>) -> Self {
+        tokio::select! {
+            biased;
+            _ = interval.tick() => Self::Periodic,
+            _ = async {
+                pending.notified().await;
+                tokio::time::sleep(TRASH_BATCH_DELAY).await;
+            } => Self::TrashBatch(pending.clone()),
+        }
+    }
+}
 
 #[cfg(test)]
 tokio::task_local! {
@@ -379,6 +401,82 @@ impl Drop for ListingReadAhead<'_> {
 }
 
 const LISTING_META_INITIAL_READ_BYTES: usize = 4 << 10;
+
+fn read_published_file<T>(root: &os::PublicationRoot, path: &Path, read: impl FnOnce(std::io::Result<std::fs::File>) -> T) -> T {
+    let opened = root.open_readonly(path);
+    #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+    if opened.is_ok() {
+        os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::MetadataReadAfterOpen, path);
+    }
+    let result = read(opened);
+    #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+    os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::MetadataReadAfterRead, path);
+    result
+}
+
+enum LocalVersionRead {
+    Metadata(Vec<u8>),
+    Payload(Box<VersionPayload>),
+}
+
+struct VersionPayload {
+    info: Result<FileInfo>,
+    part: Option<(PathBuf, core::result::Result<Vec<u8>, ReadAllError>)>,
+    decode_timing: Option<(std::time::Instant, Duration)>,
+}
+
+fn decode_local_version(data: Vec<u8>, volume: &str, path: &str, version_id: &str, opts: ReadOptions) -> Result<FileInfo> {
+    let fi = rustfs_filemeta::get_file_info_from_vec(
+        data,
+        volume,
+        path,
+        version_id,
+        FileInfoOpts {
+            data: opts.read_data,
+            include_free_versions: opts.incl_free_versions,
+            include_part_checksums: false,
+        },
+    )?;
+    fi.validate_for_metadata_read()?;
+    Ok(fi)
+}
+
+// Resolve legacy data without changing the persisted inline marker. Old maps can
+// still contain bytes for a version whose authoritative part is on disk.
+fn legacy_prefetch_path(fi: &mut FileInfo, path: &str, resolve: impl Fn(&str) -> Result<PathBuf>) -> Result<Option<PathBuf>> {
+    if fi.is_canonical_delete_marker() {
+        return Ok(None);
+    }
+    let part_path = |number| {
+        resolve(&path_join_buf(&[
+            path,
+            fi.data_dir.map_or_else(String::new, |dir| dir.to_string()).as_str(),
+            format!("part.{number}").as_str(),
+        ]))
+    };
+    if fi.data.as_ref().is_some_and(|data| !data.is_empty()) || fi.size == 0 {
+        if fi.inline_data() {
+            return Ok(None);
+        }
+        if fi.size == 0 || fi.version_id.is_none_or(|v| v.is_nil()) {
+            fi.set_inline_data();
+            return Ok(None);
+        }
+        if let Some(part) = fi.parts.first() {
+            let candidate = part_path(part.number)?;
+            if lstat_std(&candidate).is_err() {
+                fi.set_inline_data();
+                return Ok(None);
+            }
+        }
+        fi.data = None;
+    }
+    // Only single-block, eligible external shards may be prefetched.
+    if !should_read_legacy_inline_part(fi, &runtime_sources::storage_class_config_snapshot()) {
+        return Ok(None);
+    }
+    part_path(fi.parts[0].number).map(Some)
+}
 
 fn read_all_data_std(
     opened: std::io::Result<std::fs::File>,
@@ -3084,12 +3182,48 @@ fn should_populate_mmap_read(length: usize) -> bool {
 cached_read_env! {
     #[cfg(any(unix, test))]
     fn local_read_copy_method() -> LocalReadCopyMethod = {
-        let method = rustfs_utils::get_env_str(ENV_RUSTFS_OBJECT_MMAP_READ_METHOD, RUSTFS_OBJECT_MMAP_READ_METHOD_MMAP_COPY);
+        let method = rustfs_utils::get_env_str(
+            ENV_RUSTFS_OBJECT_MMAP_READ_METHOD,
+            RUSTFS_OBJECT_MMAP_READ_METHOD_DIRECT_READ_COPY,
+        );
         match method.as_str() {
-            RUSTFS_OBJECT_MMAP_READ_METHOD_DIRECT_READ_COPY => LocalReadCopyMethod::DirectReadCopy,
-            _ => LocalReadCopyMethod::MmapCopy,
+            RUSTFS_OBJECT_MMAP_READ_METHOD_MMAP_COPY => LocalReadCopyMethod::MmapCopy,
+            _ => LocalReadCopyMethod::DirectReadCopy,
         }
     };
+}
+
+#[cfg(unix)]
+fn pread_exact_into_vec(file: &std::fs::File, mut offset: u64, length: usize, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    buf.clear();
+    if buf.capacity() < length {
+        buf.reserve_exact(length);
+    }
+    while buf.len() < length {
+        let filled = buf.len();
+        let remaining = length - filled;
+        let spare = &mut buf.spare_capacity_mut()[..remaining];
+        match rustix::io::pread(file, spare, offset) {
+            Ok((init, _)) => {
+                let n = init.len();
+                if n == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+                }
+                offset = offset
+                    .checked_add(n as u64)
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "pread offset overflow"))?;
+                // SAFETY: `rustix::io::pread` initialized the first `n` bytes of `spare`,
+                // which begins at `buf.as_mut_ptr().add(filled)`, and `filled + n <= length <= buf.capacity()`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    buf.set_len(filled + n);
+                }
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(std::io::Error::from(err)),
+        }
+    }
+    Ok(())
 }
 
 /// Runtime state for the true O_DIRECT read path (Linux only).
@@ -6083,6 +6217,21 @@ pub(crate) trait LocalIoBackend: Send + Sync + Debug + 'static {
         metrics: Option<MmapCopyStageMetrics>,
     ) -> Result<Bytes>;
 
+    /// Positioned whole-range read bound to `in_flight_permit` so pooled slab
+    /// capacity is normalized at allocation time before attaching backend guards.
+    async fn pread_bytes_budgeted(
+        &self,
+        volume: &str,
+        path: &str,
+        offset: usize,
+        length: usize,
+        in_flight_permit: crate::set_disk::read_budget::ReadMemoryPermit,
+        metrics: Option<MmapCopyStageMetrics>,
+    ) -> Result<Bytes> {
+        let bytes = self.pread_bytes(volume, path, offset, length, metrics).await?;
+        Ok(in_flight_permit.wrap_bytes(bytes))
+    }
+
     /// Open a bounded streaming reader over `offset..offset+length`
     /// (mirrors `read_file_stream`).
     async fn open_read_stream(&self, volume: &str, path: &str, offset: usize, length: usize) -> Result<FileReader>;
@@ -6321,22 +6470,26 @@ impl StdBackend {
         let f = super::fs::open_file(path.as_ref(), O_RDONLY).await.map_err(to_file_error)?;
         Ok(f)
     }
-}
 
-#[async_trait::async_trait]
-impl LocalIoBackend for StdBackend {
-    /// File read using mmap-then-copy on Unix or efficient read on non-Unix.
+    /// File read using positioned `pread` (default) or mmap-then-copy on Unix,
+    /// normalizing `in_flight_permit` at buffer-checkout time.
     // SAFETY: Unix unsafe calls in this function only query page size and mmap
     // a read-only file region after bounds and alignment are validated.
     #[allow(unsafe_code)]
-    async fn pread_bytes(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper carries optional permit and pool policy"
+    )]
+    async fn pread_bytes_with_permit(
         &self,
         volume: &str,
         path: &str,
         offset: usize,
         length: usize,
+        #[cfg_attr(not(unix), allow(unused_mut))] mut in_flight_permit: Option<crate::set_disk::read_budget::ReadMemoryPermit>,
+        #[cfg_attr(not(unix), allow(unused_variables))] allow_pool: bool,
         metrics: Option<MmapCopyStageMetrics>,
-    ) -> Result<Bytes> {
+    ) -> Result<(Bytes, Option<crate::set_disk::read_budget::ReadMemoryPermit>)> {
         let metrics = metrics.filter(|_| rustfs_io_metrics::get_stage_metrics_enabled());
         let metrics_enabled = metrics.is_some();
 
@@ -6358,6 +6511,7 @@ impl LocalIoBackend for StdBackend {
             #[allow(dead_code, reason = "mmap copy result slot kept beside the mapping it owns (backlog#1823)")]
             struct MmapCopyReadResult {
                 bytes: Bytes,
+                in_flight_permit: Option<crate::set_disk::read_budget::ReadMemoryPermit>,
                 access_check_duration: StdDuration,
                 path_resolve_duration: StdDuration,
                 metadata_lookup_duration: StdDuration,
@@ -6607,21 +6761,46 @@ impl LocalIoBackend for StdBackend {
                             bytes
                         }
                         LocalReadCopyMethod::DirectReadCopy => {
-                            use std::os::unix::fs::FileExt;
-
                             let direct_read_copy_start = metrics_enabled.then(StdInstant::now);
                             let direct_read_copy_faults_before = read_mmap_page_fault_counts(metrics_enabled);
-                            let mut buffer = vec![0; length];
-                            // Positioned read: cache hits share the cached descriptor,
-                            // so concurrent readers must not
-                            // touch the descriptor offset (rustfs/backlog#1801).
-                            file.read_exact_at(&mut buffer, offset_u64).map_err(DiskError::from)?;
+                            let mut use_pool = allow_pool && result_memory.is_none() && length > 0;
+                            let mut buffer = if use_pool {
+                                let candidate = crate::erasure::codec::buffer_pool::checkout_ec_vec(length);
+                                if candidate.capacity() > length
+                                    && let Some(permit) = in_flight_permit.as_mut()
+                                    && !permit.try_grow(candidate.capacity() - length)
+                                {
+                                    // Budget admitted `length` but cannot absorb pooled slack:
+                                    // return the pooled slab immediately and allocate exact
+                                    // capacity before reading so backend reservations stay intact.
+                                    crate::erasure::codec::buffer_pool::return_ec_vec(candidate);
+                                    use_pool = false;
+                                    Vec::with_capacity(length)
+                                } else {
+                                    candidate
+                                }
+                            } else {
+                                Vec::with_capacity(length)
+                            };
+                            // Positioned read into uninitialized spare capacity: cache hits share
+                            // the cached descriptor, so concurrent readers never touch the descriptor
+                            // offset (rustfs/backlog#1801) and skip zero-filling `length` bytes first.
+                            if let Err(err) = pread_exact_into_vec(file, offset_u64, length, &mut buffer) {
+                                if use_pool {
+                                    crate::erasure::codec::buffer_pool::return_ec_vec(buffer);
+                                }
+                                return Err(DiskError::from(err).into());
+                            }
                             let direct_read_copy_faults_after = read_mmap_page_fault_counts(metrics_enabled);
                             direct_read_copy_duration =
                                 direct_read_copy_start.map_or(StdDuration::ZERO, |started_at| started_at.elapsed());
                             direct_read_copy_fault_delta =
                                 mmap_page_fault_delta(direct_read_copy_faults_before, direct_read_copy_faults_after);
-                            Bytes::from(buffer)
+                            if use_pool {
+                                crate::erasure::codec::buffer_pool::into_bytes_from_pooled_vec(buffer)
+                            } else {
+                                Bytes::from(buffer)
+                            }
                         }
                     }
                 };
@@ -6662,6 +6841,7 @@ impl LocalIoBackend for StdBackend {
 
                 Ok::<MmapCopyReadResult, MmapCopyReadError>(MmapCopyReadResult {
                     bytes,
+                    in_flight_permit,
                     access_check_duration,
                     path_resolve_duration,
                     metadata_lookup_duration,
@@ -6792,6 +6972,7 @@ impl LocalIoBackend for StdBackend {
                 cache.insert_if_fresh(key, opened, gen_at_open).await;
             }
             let bytes = read_result.bytes;
+            let in_flight_permit = read_result.in_flight_permit;
 
             // Log successful mmap read metrics
             let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -6807,7 +6988,7 @@ impl LocalIoBackend for StdBackend {
                 "mmap_read_success"
             );
 
-            return Ok(bytes);
+            Ok((bytes, in_flight_permit))
         }
 
         // Non-Unix fallback: efficient read into Bytes
@@ -6879,8 +7060,42 @@ impl LocalIoBackend for StdBackend {
             let mut buffer = vec![0; length];
             f.read_exact(&mut buffer).await?;
 
-            Ok(Bytes::from(buffer))
+            Ok((Bytes::from(buffer), in_flight_permit))
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl LocalIoBackend for StdBackend {
+    async fn pread_bytes(
+        &self,
+        volume: &str,
+        path: &str,
+        offset: usize,
+        length: usize,
+        metrics: Option<MmapCopyStageMetrics>,
+    ) -> Result<Bytes> {
+        self.pread_bytes_with_permit(volume, path, offset, length, None, true, metrics)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
+    async fn pread_bytes_budgeted(
+        &self,
+        volume: &str,
+        path: &str,
+        offset: usize,
+        length: usize,
+        in_flight_permit: crate::set_disk::read_budget::ReadMemoryPermit,
+        metrics: Option<MmapCopyStageMetrics>,
+    ) -> Result<Bytes> {
+        let (bytes, permit) = self
+            .pread_bytes_with_permit(volume, path, offset, length, Some(in_flight_permit), true, metrics)
+            .await?;
+        Ok(match permit {
+            Some(permit) => permit.wrap_bytes(bytes),
+            None => bytes,
+        })
     }
 
     async fn open_read_stream(&self, volume: &str, path: &str, offset: usize, length: usize) -> Result<FileReader> {
@@ -8845,26 +9060,43 @@ impl UringBackend {
     fn wrap_result_bytes(&self, bytes: Bytes, reservation: Option<uring_result_budget::ResultBudgetReservation>) -> Bytes {
         uring_result_budget::BudgetedBytes::wrap(bytes, reservation)
     }
-}
 
-#[cfg(target_os = "linux")]
-#[async_trait::async_trait]
-impl LocalIoBackend for UringBackend {
-    async fn pread_bytes(
+    fn wrap_with_in_flight_permit(
+        bytes: Bytes,
+        in_flight_permit: Option<crate::set_disk::read_budget::ReadMemoryPermit>,
+    ) -> Bytes {
+        match in_flight_permit {
+            Some(permit) => permit.wrap_bytes(bytes),
+            None => bytes,
+        }
+    }
+
+    async fn pread_bytes_inner(
         &self,
         volume: &str,
         path: &str,
         offset: usize,
         length: usize,
+        in_flight_permit: Option<crate::set_disk::read_budget::ReadMemoryPermit>,
         metrics: Option<MmapCopyStageMetrics>,
     ) -> Result<Bytes> {
         let result_reservation = self.reserve_result_bytes(length)?;
+        // When `RUSTFS_IO_URING_READ_RESULT_BUDGET_BYTES` is active, disable pooled
+        // slack on `StdBackend` fallbacks so live storage matches `result_reservation`
+        // byte-for-byte without post-read copying or early reservation drop.
+        let allow_pool = result_reservation.is_none();
         // Latched off (backlog#1101): io_uring proved unusable on this disk, so
         // skip it entirely and read via StdBackend.
         if !self.active.load(Ordering::Relaxed) {
             self.record_uring_fallback();
-            let bytes = self.inner.pread_bytes(volume, path, offset, length, metrics).await?;
-            return Ok(self.wrap_result_bytes(bytes, result_reservation));
+            let (bytes, permit) = self
+                .inner
+                .pread_bytes_with_permit(volume, path, offset, length, in_flight_permit, allow_pool, metrics)
+                .await?;
+            return Ok(Self::wrap_with_in_flight_permit(
+                self.wrap_result_bytes(bytes, result_reservation),
+                permit,
+            ));
         }
 
         // O_DIRECT interop (backlog#1102): pick the read shape by eligibility
@@ -8878,7 +9110,12 @@ impl LocalIoBackend for UringBackend {
                 // for this read; the latching errnos already flipped the
                 // relevant per-disk latch inside `pread_uring_direct`.
                 match self.pread_uring_direct(volume, path, offset, length).await {
-                    Ok(bytes) => return Ok(self.wrap_result_bytes(bytes, result_reservation)),
+                    Ok(bytes) => {
+                        return Ok(Self::wrap_with_in_flight_permit(
+                            self.wrap_result_bytes(bytes, result_reservation),
+                            in_flight_permit,
+                        ));
+                    }
                     Err(DiskError::Io(error)) if super::io_admission::memory::is_memory_pressure(&error) => {
                         return Err(DiskError::Io(error));
                     }
@@ -8892,8 +9129,14 @@ impl LocalIoBackend for UringBackend {
                             );
                         }
                         self.record_uring_fallback();
-                        let bytes = self.inner.pread_bytes(volume, path, offset, length, metrics).await?;
-                        return Ok(self.wrap_result_bytes(bytes, result_reservation));
+                        let (bytes, permit) = self
+                            .inner
+                            .pread_bytes_with_permit(volume, path, offset, length, in_flight_permit, allow_pool, metrics)
+                            .await?;
+                        return Ok(Self::wrap_with_in_flight_permit(
+                            self.wrap_result_bytes(bytes, result_reservation),
+                            permit,
+                        ));
                     }
                 }
             }
@@ -8901,14 +9144,23 @@ impl LocalIoBackend for UringBackend {
             // aligned path, which itself degrades to buffered if the filesystem
             // rejects O_DIRECT. Not an io_uring downgrade — io_uring cannot
             // serve an O_DIRECT read here without polluting the page cache.
-            let bytes = self.inner.pread_bytes(volume, path, offset, length, metrics).await?;
-            return Ok(self.wrap_result_bytes(bytes, result_reservation));
+            let (bytes, permit) = self
+                .inner
+                .pread_bytes_with_permit(volume, path, offset, length, in_flight_permit, allow_pool, metrics)
+                .await?;
+            return Ok(Self::wrap_with_in_flight_permit(
+                self.wrap_result_bytes(bytes, result_reservation),
+                permit,
+            ));
         }
 
         // Non-O_DIRECT read: buffered io_uring, falling back to StdBackend on any
         // per-read error.
         match self.pread_uring(volume, path, offset, length).await {
-            Ok(bytes) => Ok(self.wrap_result_bytes(bytes, result_reservation)),
+            Ok(bytes) => Ok(Self::wrap_with_in_flight_permit(
+                self.wrap_result_bytes(bytes, result_reservation),
+                in_flight_permit,
+            )),
             Err(DiskError::Io(error)) if super::io_admission::memory::is_memory_pressure(&error) => Err(DiskError::Io(error)),
             Err(err) => {
                 if !self.fallback_logged.swap(true, Ordering::Relaxed) {
@@ -8922,10 +9174,44 @@ impl LocalIoBackend for UringBackend {
                     );
                 }
                 self.record_uring_fallback();
-                let bytes = self.inner.pread_bytes(volume, path, offset, length, metrics).await?;
-                Ok(self.wrap_result_bytes(bytes, result_reservation))
+                let (bytes, permit) = self
+                    .inner
+                    .pread_bytes_with_permit(volume, path, offset, length, in_flight_permit, allow_pool, metrics)
+                    .await?;
+                Ok(Self::wrap_with_in_flight_permit(
+                    self.wrap_result_bytes(bytes, result_reservation),
+                    permit,
+                ))
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait::async_trait]
+impl LocalIoBackend for UringBackend {
+    async fn pread_bytes(
+        &self,
+        volume: &str,
+        path: &str,
+        offset: usize,
+        length: usize,
+        metrics: Option<MmapCopyStageMetrics>,
+    ) -> Result<Bytes> {
+        self.pread_bytes_inner(volume, path, offset, length, None, metrics).await
+    }
+
+    async fn pread_bytes_budgeted(
+        &self,
+        volume: &str,
+        path: &str,
+        offset: usize,
+        length: usize,
+        in_flight_permit: crate::set_disk::read_budget::ReadMemoryPermit,
+        metrics: Option<MmapCopyStageMetrics>,
+    ) -> Result<Bytes> {
+        self.pread_bytes_inner(volume, path, offset, length, Some(in_flight_permit), metrics)
+            .await
     }
 
     async fn open_read_stream(&self, volume: &str, path: &str, offset: usize, length: usize) -> Result<FileReader> {
@@ -9048,6 +9334,7 @@ pub struct LocalDisk {
     // pub format_last_check: Mutex<Option<OffsetDateTime>>,
     startup_cleanup_ready: Arc<AtomicU32>,
     startup_cleanup_notify: Arc<Notify>,
+    pending_trash: Arc<Notify>,
     exit_signal: Option<tokio::sync::broadcast::Sender<()>>,
     io_backend: Arc<dyn LocalIoBackend>,
     file_sync_permits: Arc<Semaphore>,
@@ -9959,6 +10246,7 @@ impl LocalDisk {
             current_dir: Arc::new(OnceLock::new()),
             startup_cleanup_ready,
             startup_cleanup_notify,
+            pending_trash: Arc::new(Notify::new()),
             exit_signal: None,
             io_backend: build_local_io_backend(
                 io_root.clone(),
@@ -10022,6 +10310,7 @@ impl LocalDisk {
             #[cfg(target_os = "linux")]
             disk.mount_lease.clone(),
             disk.multipart_index.clone(),
+            disk.pending_trash.clone(),
             exit_rx,
         ));
         debug!(
@@ -10041,6 +10330,7 @@ impl LocalDisk {
         publication_root: os::PublicationRoot,
         #[cfg(target_os = "linux")] mount_lease: Arc<std::fs::File>,
         multipart_index: Arc<multipart_index::IndexOwner>,
+        pending_trash: Arc<Notify>,
         mut exit_rx: tokio::sync::broadcast::Receiver<()>,
     ) {
         // The multipart index bootstrap rides this task instead of its own:
@@ -10058,7 +10348,7 @@ impl LocalDisk {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = interval.tick() => {
+                cleanup = DiskCleanup::next(&mut interval, &pending_trash) => {
                     let root = root.clone();
                     let publication_root = publication_root.clone();
                     #[cfg(target_os = "linux")]
@@ -10068,7 +10358,7 @@ impl LocalDisk {
                         // attached to the original mount after LocalDisk drops.
                         #[cfg(target_os = "linux")]
                         let _mount_lease = mount_lease;
-                        if let Err(err) = Self::cleanup_deleted_objects(root.clone(), &budget).await {
+                        if let Err(err) = Self::cleanup_deleted_objects(root.clone(), &budget, &cleanup).await {
                             error!(
                                 event = EVENT_DISK_LOCAL_BACKGROUND_CLEANUP,
                                 component = LOG_COMPONENT_ECSTORE,
@@ -10078,6 +10368,9 @@ impl LocalDisk {
                                 error = ?err,
                                 "Disk local background cleanup failed"
                             );
+                        }
+                        if matches!(cleanup, DiskCleanup::TrashBatch(_)) {
+                            return Ok(());
                         }
                         if let Err(err) = Self::cleanup_stale_tmp_objects(root.clone(), &publication_root, &budget).await {
                             error!(
@@ -10292,7 +10585,11 @@ impl LocalDisk {
         Ok(())
     }
 
-    async fn cleanup_deleted_objects(root: PathBuf, budget: &super::cleanup_runtime::GcBudget) -> Result<()> {
+    async fn cleanup_deleted_objects(
+        root: PathBuf,
+        budget: &super::cleanup_runtime::GcBudget,
+        cleanup: &DiskCleanup,
+    ) -> Result<()> {
         let trash = Self::meta_path(&root, RUSTFS_META_TMP_DELETED_BUCKET);
         let mut entries = match budget.step(async { Ok(fs::read_dir(&trash).await?) }).await {
             Ok(entries) => entries,
@@ -10304,6 +10601,7 @@ impl LocalDisk {
             }
         };
 
+        let mut processed = 0;
         loop {
             let more = budget
                 .step(async {
@@ -10316,6 +10614,14 @@ impl LocalDisk {
                 .await?;
             if !more {
                 break;
+            }
+            if let DiskCleanup::TrashBatch(pending) = cleanup {
+                processed += 1;
+                if processed == TRASH_BATCH_LIMIT {
+                    // There may be a tail even if the last writer has already stopped.
+                    pending.notify_one();
+                    break;
+                }
             }
         }
 
@@ -10556,6 +10862,18 @@ impl LocalDisk {
 
     pub(crate) fn get_bucket_path_for_io(&self, bucket: &str) -> Result<PathBuf> {
         self.io_get_bucket_path(bucket)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn metadata_path_too_long(&self, bucket: &str, key: &str) -> bool {
+        let root = self.io_root();
+        // Avoid building paths for ordinary PUTs. Near the limit, use the
+        // commit path builder so normalization and separators agree exactly.
+        if root.as_os_str().len() + bucket.len() + key.len() + STORAGE_FORMAT_FILE.len() + 3 <= os::MACOS_PATH_LIMIT {
+            return false;
+        }
+        let (_, path) = build_local_disk_object_path(root, bucket, &format!("{key}/{STORAGE_FORMAT_FILE}"));
+        path.to_string_lossy().len() > os::MACOS_PATH_LIMIT
     }
 
     fn io_get_object_path(&self, bucket: &str, key: &str) -> Result<PathBuf> {
@@ -11896,8 +12214,6 @@ impl LocalDisk {
             return Ok(false);
         }
 
-        // TODO(backlog): make disk space checks and trash cleanup event-driven instead of poll-based
-
         let multipart_check = match prechecked_multipart {
             Some(prechecked) => prechecked,
             None => self.multipart_delete_check(delete_path, true)?,
@@ -12092,6 +12408,11 @@ impl LocalDisk {
             return Err(err);
         }
 
+        if recursive {
+            // Only the detached trash directory is swept. The worker never follows a
+            // source path, which may already belong to a newer generation.
+            self.pending_trash.notify_one();
+        }
         Ok(ancestors_pruned)
     }
 
@@ -12876,6 +13197,15 @@ impl LocalDisk {
         path: PathBuf,
         read_fn: impl FnOnce(std::io::Result<std::fs::File>) -> T + Send + 'static,
     ) -> Result<T> {
+        self.run_metadata_job(io_permit, move |root, _| read_published_file(root, &path, read_fn))
+            .await
+    }
+
+    async fn run_metadata_job<T: Send + 'static>(
+        &self,
+        io_permit: Option<DiskIoPermit>,
+        job: impl FnOnce(&os::PublicationRoot, &dyn Fn() -> bool) -> T + Send + 'static,
+    ) -> Result<T> {
         let root = self.publication_root.clone();
         self.blocking_queue
             .run_metadata_read_cancellable(move |is_cancelled| {
@@ -12883,27 +13213,68 @@ impl LocalDisk {
                     return Err(std::io::Error::other("metadata read worker cancelled"));
                 }
                 let _io_permit = io_permit;
-                #[cfg(all(any(test, feature = "test-util"), not(windows)))]
-                {
-                    let opened = root.open_readonly(&path);
-                    if opened.is_ok() {
-                        os::prepared_publication_test_hooks::run(
-                            os::prepared_publication_test_hooks::Stage::MetadataReadAfterOpen,
-                            &path,
-                        );
-                    }
-                    let result = read_fn(opened);
-                    os::prepared_publication_test_hooks::run(
-                        os::prepared_publication_test_hooks::Stage::MetadataReadAfterRead,
-                        &path,
-                    );
-                    Ok(result)
-                }
-                #[cfg(not(all(any(test, feature = "test-util"), not(windows))))]
-                Ok(read_fn(root.open_readonly(&path)))
+                Ok(job(&root, is_cancelled))
             })
             .await
             .map_err(|err| DiskError::other(err.to_string()))
+    }
+
+    async fn read_version_payload(
+        &self,
+        (volume_dir, file_path): (&Path, &Path),
+        volume: &str,
+        path: &str,
+        version_id: &str,
+        opts: ReadOptions,
+        timed: bool,
+    ) -> Result<LocalVersionRead> {
+        if !opts.read_data {
+            return self
+                .read_raw(volume, volume_dir, file_path, false)
+                .await
+                .map(|(bytes, _)| LocalVersionRead::Metadata(bytes));
+        }
+        if file_path.as_os_str().is_empty() {
+            return Err(DiskError::FileNotFound);
+        }
+        let io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
+        let meta_path = file_path.join(STORAGE_FORMAT_FILE);
+        let bucket = volume.to_owned();
+        let path = path.to_owned();
+        let version_id = version_id.to_owned();
+        let resolve = self.part_path_resolver();
+        let raw = self
+            .run_metadata_job(io_permit, move |root, cancelled| {
+                let (data, _) = read_published_file(root, &meta_path, read_all_data_std)?;
+                if data.is_empty() {
+                    return Err(ReadAllError::Disk(DiskError::FileCorrupt));
+                }
+                let started = get_stage_timer_if_enabled(timed);
+                let decoded = decode_local_version(data, &bucket, &path, &version_id, opts);
+                let decode_timing = started.map(|start| (start, start.elapsed()));
+                // Keep part errors separate. Only an absent xl.meta means a missing version.
+                let mut part = None;
+                let info = decoded.and_then(|mut fi| {
+                    if cancelled() {
+                        return Err(DiskError::other("metadata read worker cancelled".to_owned()));
+                    }
+                    if let Some(file) = legacy_prefetch_path(&mut fi, &path, |part| resolve(&bucket, part))? {
+                        if cancelled() {
+                            return Err(DiskError::other("metadata read worker cancelled".to_owned()));
+                        }
+                        let bytes = read_published_file(root, &file, read_all_data_std).map(|(data, _)| data);
+                        part = Some((file, bytes));
+                    }
+                    Ok(fi)
+                });
+                Ok(LocalVersionRead::Payload(Box::new(VersionPayload {
+                    info,
+                    part,
+                    decode_timing,
+                })))
+            })
+            .await?;
+        self.resolve_read_all_result(volume, volume_dir, raw).await
     }
 
     #[hotpath::measure(impl_type = "LocalDisk")]
@@ -19002,8 +19373,9 @@ impl DiskAPI for LocalDisk {
         let in_flight_permit = crate::set_disk::read_budget::global_in_flight_read_budget()
             .try_reserve(length)
             .ok_or_else(crate::set_disk::read_budget::in_flight_read_budget_exhausted_error)?;
-        let bytes = self.io_backend.pread_bytes(volume, path, offset, length, metrics).await?;
-        Ok(in_flight_permit.wrap_bytes(bytes))
+        self.io_backend
+            .pread_bytes_budgeted(volume, path, offset, length, in_flight_permit, metrics)
+            .await
     }
 
     /// List a single directory. `count < 0` enumerates the *whole* directory in
@@ -19815,13 +20187,35 @@ impl DiskAPI for LocalDisk {
             return Ok(cached_fi);
         }
 
-        let read_data = opts.read_data;
-
         let xlmeta_read_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-        let raw_read_result = self.read_raw(volume, &volume_dir, &file_path, read_data).await;
-        record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READ_VERSION_XLMETA_READ, xlmeta_read_start);
-        let (data, _) = match raw_read_result {
-            Ok(res) => res,
+        let raw = self
+            .read_version_payload((&volume_dir, &file_path), volume, path, version_id, *opts, stage_metrics_enabled)
+            .await;
+        // Report on the caller's recorder. The optional second read is outside both stages.
+        if let (Some(start), Ok(LocalVersionRead::Payload(payload))) = (xlmeta_read_start, &raw)
+            && let Some((decode_start, elapsed)) = payload.decode_timing
+        {
+            rustfs_io_metrics::record_get_object_stage_duration(
+                metrics_path,
+                GET_STAGE_READ_VERSION_XLMETA_READ,
+                decode_start.duration_since(start).as_secs_f64(),
+            );
+            rustfs_io_metrics::record_get_object_stage_duration(
+                metrics_path,
+                GET_STAGE_READ_VERSION_DECODE,
+                elapsed.as_secs_f64(),
+            );
+        } else {
+            record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READ_VERSION_XLMETA_READ, xlmeta_read_start);
+        }
+        let payload = match raw {
+            Ok(LocalVersionRead::Metadata(data)) => {
+                let start = get_stage_timer_if_enabled(stage_metrics_enabled);
+                let info = decode_local_version(data, volume, path, version_id, *opts);
+                record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READ_VERSION_DECODE, start);
+                return info;
+            }
+            Ok(LocalVersionRead::Payload(payload)) => payload,
             Err(e) => {
                 if defer_org_volume_check {
                     self.check_deferred_org_volume(org_volume).await?;
@@ -19833,69 +20227,12 @@ impl DiskAPI for LocalDisk {
                 });
             }
         };
-
-        let decode_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-        let file_info_result: Result<FileInfo> = (|| {
-            let fi = get_file_info(
-                &data,
-                volume,
-                path,
-                version_id,
-                FileInfoOpts {
-                    data: read_data,
-                    include_free_versions: opts.incl_free_versions,
-                    include_part_checksums: false,
-                },
-            )?;
-            fi.validate_for_metadata_read()?;
-            Ok(fi)
-        })();
-        record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READ_VERSION_DECODE, decode_start);
-        let mut fi = file_info_result?;
-        if fi.is_canonical_delete_marker() {
-            return Ok(fi);
-        }
-
-        if opts.read_data {
-            if fi.data.as_ref().is_some_and(|d| !d.is_empty()) || fi.size == 0 {
-                if fi.inline_data() {
-                    return Ok(fi);
-                }
-
-                if fi.size == 0 || fi.version_id.is_none_or(|v| v.is_nil()) {
-                    fi.set_inline_data();
-                    return Ok(fi);
-                };
-                if let Some(part) = fi.parts.first() {
-                    let part_path = format!("part.{}", part.number);
-                    let part_path = path_join_buf(&[
-                        path,
-                        fi.data_dir.map_or_else(|| "".to_string(), |dir| dir.to_string()).as_str(),
-                        part_path.as_str(),
-                    ]);
-                    let part_path = self.io_get_object_path(volume, part_path.as_str())?;
-                    if lstat(&part_path).await.is_err() {
-                        fi.set_inline_data();
-                        return Ok(fi);
-                    }
-                }
-
-                fi.data = None;
-            }
-
-            // Keep legacy external prefetch within one block during metadata
-            // fanout. Persisted inline payloads are loaded by their marker and
-            // can contain several frames without reading external part files.
-            let storage_class_config = runtime_sources::storage_class_config_snapshot();
-            if should_read_legacy_inline_part(&fi, storage_class_config.as_ref()) {
-                let part_path = path_join_buf(&[
-                    path,
-                    fi.data_dir.map_or_else(|| "".to_string(), |dir| dir.to_string()).as_str(),
-                    format!("part.{}", fi.parts[0].number).as_str(),
-                ]);
-                let part_path = self.io_get_object_path(volume, part_path.as_str())?;
-
-                let data = self.read_all_data(volume, volume_dir, part_path.clone()).await.map_err(|e| {
+        let mut fi = payload.info?;
+        if let Some((part_path, read)) = payload.part {
+            let data = self
+                .resolve_read_all_result(volume, &volume_dir, read)
+                .await
+                .inspect_err(|e| {
                     warn!(
                         event = EVENT_DISK_LOCAL_READ_VERSION_FALLBACK,
                         component = LOG_COMPONENT_ECSTORE,
@@ -19905,12 +20242,9 @@ impl DiskAPI for LocalDisk {
                         error = %e,
                         "Disk local read_version fallback failed"
                     );
-                    e
                 })?;
-                fi.data = Some(Bytes::from(data));
-            }
+            fi.data = Some(Bytes::from(data));
         }
-
         Ok(fi)
     }
 

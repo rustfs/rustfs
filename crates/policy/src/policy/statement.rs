@@ -127,7 +127,8 @@ fn requested_vector_resource(
         | ListVectorsAction
         | PutVectorsAction
         | QueryVectorsAction
-        | UpdateIndexModeAction => !bucket.is_empty() && !index.is_empty(),
+        | UpdateIndexModeAction
+        | UpdateMetadataConfigurationAction => !bucket.is_empty() && !index.is_empty(),
     };
     if !target_matches {
         return None;
@@ -981,7 +982,7 @@ mod s3vectors_tests {
     use serde_json::{Value, json};
     use std::collections::HashMap;
 
-    const OPERATIONS: [&str; 21] = [
+    const OPERATIONS: [&str; 22] = [
         "CreateIndex",
         "CreateVectorBucket",
         "DeleteIndex",
@@ -1003,6 +1004,7 @@ mod s3vectors_tests {
         "TagResource",
         "UntagResource",
         "UpdateIndexMode",
+        "UpdateMetadataConfiguration",
     ];
     const BUCKET: &str = "arn:aws:s3vectors:us-east-1::bucket/media";
     const INDEX: &str = "arn:aws:s3vectors:us-east-1::bucket/media/index/embeddings.v1";
@@ -1144,6 +1146,24 @@ mod s3vectors_tests {
         let foreign_region = HashMap::from([("RequestedRegion".to_owned(), vec!["us-west-2".to_owned()])]);
         assert!(!allowed(&policy, "s3vectors:GetVectors", "media", "embeddings.v1", &foreign_region).await);
         assert!(!allowed(&policy, "s3vectors:GetVectors", "media", "embeddings.v1", &HashMap::new()).await);
+    }
+
+    #[tokio::test]
+    async fn s3vectors_metadata_update_requires_the_target_index_and_honors_deny() {
+        let action = "s3vectors:UpdateMetadataConfiguration";
+        let scoped = policy(json!([{"Effect":"Allow","Action":action,"Resource":INDEX}]));
+        let conditions = conditions();
+        assert!(allowed(&scoped, action, "media", "embeddings.v1", &conditions).await);
+        assert!(!allowed(&scoped, action, "media", "other", &conditions).await);
+        assert!(!allowed(&scoped, action, "other", "embeddings.v1", &conditions).await);
+        assert!(!allowed(&scoped, "s3vectors:UpdateIndexMode", "media", "embeddings.v1", &conditions).await);
+        let denied = policy(json!([
+            {"Effect":"Allow","Action":"s3vectors:*","Resource":"*"},
+            {"Effect":"Deny","Action":action,"Resource":INDEX}
+        ]));
+        assert!(!allowed(&denied, action, "media", "embeddings.v1", &conditions).await);
+        assert!(allowed(&denied, action, "media", "other", &conditions).await);
+        assert!(!allowed(&denied, action, "media", "", &conditions).await);
     }
 
     #[tokio::test]

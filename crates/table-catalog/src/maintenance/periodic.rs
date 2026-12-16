@@ -35,6 +35,11 @@ pub enum VectorMaintenancePreparationKind {
 }
 
 pub enum VectorMaintenanceTarget {
+    /// The worker refreshes the data head under the batch lock when this checkpoint still matches.
+    TextBuild {
+        resource: VectorMaintenanceResourceV1,
+        checkpoint: (Uuid, u64),
+    },
     InspectRetirementRecovery {
         resource: VectorMaintenanceResourceV1,
         job_id: Uuid,
@@ -106,6 +111,11 @@ pub struct VectorMaintenanceTargetPage {
 
 #[async_trait::async_trait]
 pub trait VectorMaintenanceSource: Send + Sync {
+    /// Recheck the current descriptor after the worker acquires its batch lock.
+    fn text_build_checkpoint(&self, _head: &VectorMaintenanceHeadV1) -> TableCatalogStoreResult<Option<(Uuid, u64)>> {
+        Ok(None)
+    }
+
     /// Recheck the fixed instance capability and current IAM identity, without rotating it.
     async fn check_admission(&self, identity: &VectorMaintenanceExecutionIdentityV1) -> TableCatalogStoreResult<()>;
     async fn authorize_preparation(
@@ -128,6 +138,7 @@ pub struct VectorMaintenanceQueuedTarget {
 }
 
 enum VectorMaintenanceQueuedAction {
+    TextBuild((Uuid, u64)),
     InspectRetirementRecovery {
         job_id: Uuid,
         expected_revision: Uuid,
@@ -154,6 +165,7 @@ enum VectorMaintenanceQueuedAction {
 impl VectorMaintenanceQueuedTarget {
     fn kind(&self) -> Option<VectorMaintenanceKind> {
         match &self.action {
+            VectorMaintenanceQueuedAction::TextBuild(_) => Some(VectorMaintenanceKind::TextBuild),
             VectorMaintenanceQueuedAction::InspectRetirementRecovery { .. } => Some(VectorMaintenanceKind::DeleteRecovery),
             VectorMaintenanceQueuedAction::Job { kind, .. }
             | VectorMaintenanceQueuedAction::PrepareRecovery { kind, .. }
@@ -164,7 +176,9 @@ impl VectorMaintenanceQueuedTarget {
 
     fn lane(&self) -> VectorMaintenanceLane {
         match self.kind() {
-            Some(VectorMaintenanceKind::AnnBuild | VectorMaintenanceKind::Compaction) => VectorMaintenanceLane::Compute,
+            Some(VectorMaintenanceKind::TextBuild | VectorMaintenanceKind::AnnBuild | VectorMaintenanceKind::Compaction) => {
+                VectorMaintenanceLane::Compute
+            }
             _ => VectorMaintenanceLane::Control,
         }
     }
@@ -193,6 +207,7 @@ impl VectorMaintenanceQueuedTarget {
     fn same_work(&self, other: &Self) -> bool {
         self.resource == other.resource
             && match (&self.action, &other.action) {
+                (VectorMaintenanceQueuedAction::TextBuild(a), VectorMaintenanceQueuedAction::TextBuild(b)) => a == b,
                 (
                     VectorMaintenanceQueuedAction::InspectRetirementRecovery {
                         job_id: a,
@@ -360,10 +375,10 @@ impl VectorMaintenanceQueue {
         let slot = items.remove(index);
         *used -= slot.bytes;
         if lane == VectorMaintenanceLane::Compute {
-            self.next_compute = if slot.target.kind() == Some(VectorMaintenanceKind::AnnBuild) {
-                VectorMaintenanceKind::Compaction
-            } else {
-                VectorMaintenanceKind::AnnBuild
+            self.next_compute = match slot.target.kind() {
+                Some(VectorMaintenanceKind::AnnBuild) => VectorMaintenanceKind::Compaction,
+                Some(VectorMaintenanceKind::Compaction) => VectorMaintenanceKind::TextBuild,
+                _ => VectorMaintenanceKind::AnnBuild,
             };
         }
         Some(slot)
@@ -533,6 +548,7 @@ use tokio::task::JoinHandle;
 #[derive(Default, Debug)]
 pub struct VectorMaintenancePassReport {
     pub discovered: u64,
+    pub(super) more_text_pages: bool,
     pub queued: u64,
     pub skipped: u64,
     pub started: u64,
@@ -560,6 +576,7 @@ pub struct VectorMaintenanceScheduler<B: TableCatalogObjectBackend> {
     budgets: Arc<VectorMaintenanceBudgets>,
     queue: VectorMaintenanceQueue,
     cursor: Option<VectorMaintenanceDiscoveryCursor>,
+    text_cursor: Option<VectorMaintenanceDiscoveryCursor>,
     #[cfg(not(any(test, feature = "test-support")))]
     in_flight: FuturesUnordered<JoinHandle<Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError>>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -583,20 +600,16 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
         node_admission: Option<Arc<rustfs_concurrency::adaptive::NodeAdmission>>,
     ) -> TableCatalogStoreResult<Self> {
         config.validate()?;
-        if !config.enabled || !identity.matches_configured_account(&config.execution_account) {
+        if (!config.enabled && config.text_build_notify.is_none())
+            || !identity.matches_configured_account(&config.execution_account)
+        {
             return Err(TableCatalogStoreError::Invalid(
                 "Vector maintenance requires its configured execution identity".into(),
             ));
         }
         let budgets = VectorMaintenanceBudgets::new(&config, node_admission)?;
         let queue = VectorMaintenanceQueue::new(&config, budgets.clone())?;
-        let policy = VectorMaintenancePolicyV1::try_new(
-            config.lease_duration.as_secs(),
-            config.heartbeat_interval.as_secs(),
-            config.max_attempts.get(),
-            config.retry_initial_backoff.as_secs(),
-            config.retry_max_backoff.as_secs(),
-        )?;
+        let policy = config.job_policy()?;
         let worker =
             VectorMaintenanceWorker::try_new(format!("vector-maintenance-{}", Uuid::new_v4()), Uuid::new_v4(), identity.clone())?;
         Ok(Self {
@@ -610,6 +623,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             budgets,
             queue,
             cursor: None,
+            text_cursor: None,
             in_flight: FuturesUnordered::new(),
             #[cfg(any(test, feature = "test-support"))]
             completion_observer: None,
@@ -633,10 +647,27 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
         Ok(())
     }
 
+    pub(super) fn periodic_enabled(&self) -> bool {
+        self.config.enabled
+    }
+
+    pub(super) fn text_build_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.config.text_build_notify.clone()
+    }
+
     pub fn run_pass<'a>(
         &'a mut self,
         cancellation: &'a CancellationToken,
         deadline: Instant,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<VectorMaintenancePassReport>> {
+        self.run_discovery(cancellation, deadline, !self.config.enabled)
+    }
+
+    pub(super) fn run_discovery<'a>(
+        &'a mut self,
+        cancellation: &'a CancellationToken,
+        deadline: Instant,
+        text_only: bool,
     ) -> BoxFuture<'a, TableCatalogStoreResult<VectorMaintenancePassReport>> {
         Box::pin(async move {
             #[cfg(any(test, feature = "test-support"))]
@@ -645,8 +676,10 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             }
             let mut report = VectorMaintenancePassReport::default();
             self.collect_ready(&mut report);
-            let budget =
+            let mut budget =
                 VectorMaintenanceDiscoveryBudget::new(cancellation.clone(), deadline, self.config.discovery_calls_per_pass);
+            budget.text_build_only = text_only;
+            let cursor = if text_only { &self.text_cursor } else { &self.cursor };
             if budget.stopped() {
                 return Ok(report);
             }
@@ -656,7 +689,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             }
             let page = self
                 .source
-                .next_targets(self.cursor.as_ref(), self.config.resources_per_pass, &budget)
+                .next_targets(cursor.as_ref(), self.config.resources_per_pass, &budget)
                 .await?;
             if page
                 .targets
@@ -684,12 +717,14 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
             let mut complete_page = true;
             let mut visited = Vec::with_capacity(self.config.resources_per_pass.get());
             for target in page.targets {
-                if budget.stopped() {
+                // Text checkpoints are ready to queue even when discovery used its final I/O call.
+                if !admission_open(cancellation, deadline) || (!text_only && budget.stopped()) {
                     complete_page = false;
                     break;
                 }
                 let resource = match &target {
-                    VectorMaintenanceTarget::ExistingJob { resource, .. }
+                    VectorMaintenanceTarget::TextBuild { resource, .. }
+                    | VectorMaintenanceTarget::ExistingJob { resource, .. }
                     | VectorMaintenanceTarget::InspectRetirementRecovery { resource, .. }
                     | VectorMaintenanceTarget::Preparation { resource, .. }
                     | VectorMaintenanceTarget::PrepareRecovery { resource, .. }
@@ -737,7 +772,12 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                         TableCatalogStoreError::Unavailable("Vector maintenance cursor memory is unavailable".into())
                     })?);
                 }
-                self.cursor = next_cursor;
+                if text_only {
+                    self.text_cursor = next_cursor;
+                    report.more_text_pages = self.text_cursor.is_some();
+                } else {
+                    self.cursor = next_cursor;
+                }
             }
             if admission_open(cancellation, deadline) {
                 report.started = self.start_ready(cancellation).await?;
@@ -758,6 +798,13 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
     ) -> BoxFuture<'a, TableCatalogStoreResult<Option<VectorMaintenanceQueuedTarget>>> {
         Box::pin(async move {
             let (resource, job_id, spec) = match target {
+                VectorMaintenanceTarget::TextBuild { resource, checkpoint } => {
+                    resource.validate()?;
+                    return Ok(Some(VectorMaintenanceQueuedTarget {
+                        resource,
+                        action: VectorMaintenanceQueuedAction::TextBuild(checkpoint),
+                    }));
+                }
                 VectorMaintenanceTarget::InspectRetirementRecovery {
                     resource,
                     job_id,
@@ -862,8 +909,9 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                     | VectorMaintenanceJobState::Failed
                     | VectorMaintenanceJobState::ManualReview
                     | VectorMaintenanceJobState::PartialRecovered
-                    | VectorMaintenanceJobState::RecoveryRequired
-            ) {
+            ) || (*snapshot.job().state() == VectorMaintenanceJobState::RecoveryRequired
+                && *snapshot.job().kind() != VectorMaintenanceKind::TextBuild)
+            {
                 return Ok(None);
             }
             let not_before = snapshot
@@ -927,6 +975,12 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                     executor: self.executor.clone(),
                 };
                 let worker = self.worker.clone();
+                let policy = self.policy.clone();
+                let text_notify = self
+                    .config
+                    .text_build_notify
+                    .clone()
+                    .filter(|_| matches!(slot.target.action, VectorMaintenanceQueuedAction::TextBuild(_)));
                 let control = VectorMaintenanceControl::new(
                     cancellation.child_token(),
                     Instant::now() + self.config.execution_admission_budget,
@@ -935,6 +989,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 #[cfg(any(test, feature = "test-support"))]
                 let observation = self.completion_observer.as_ref().map(|observer| {
                     let (job_id, operation) = match &slot.target.action {
+                        VectorMaintenanceQueuedAction::TextBuild(_) => (None, VectorMaintenanceObservedOperation::Job),
                         VectorMaintenanceQueuedAction::Job { job_id, .. } => {
                             (Some(*job_id), VectorMaintenanceObservedOperation::Job)
                         }
@@ -965,6 +1020,10 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                         let store =
                             ObjectTableCatalogStore::for_vector_scope(backend, target.resource.bucket().to_handle()?).await?;
                         match target.action {
+                            VectorMaintenanceQueuedAction::TextBuild(checkpoint) => {
+                                execute_vector_text_build(store, target.resource, checkpoint, policy, worker, context, control)
+                                    .await
+                            }
                             VectorMaintenanceQueuedAction::InspectRetirementRecovery {
                                 job_id,
                                 expected_revision,
@@ -1023,6 +1082,9 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                             | VectorMaintenanceWorkerResult::Prepared)
                     ) {
                         permit.complete();
+                        if let Some(notify) = text_notify {
+                            notify.notify_one();
+                        }
                     }
                     // The descriptor allocation also remains owned while dispatch uses its strings.
                     drop(_memory);

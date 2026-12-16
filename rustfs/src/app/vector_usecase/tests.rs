@@ -122,6 +122,35 @@ impl Fixture {
         self.service.execute_authorized(admitted, request).await
     }
 
+    async fn index_entry(&self, arn: &str) -> (Arc<Catalog>, crate::table_catalog::VectorCatalogEntry) {
+        let request = Request::GetIndex(serde_json::from_value(json!({"indexArn":arn})).unwrap());
+        let authorized = self.service.admit(self.verified(request)).await.expect("authorize GetIndex");
+        let RequestTarget::Index { index, .. } = &authorized.target else {
+            panic!("expected an Index target")
+        };
+        let catalog = authorized.catalog.expect("Index Catalog");
+        let (guard, entry) = catalog
+            .begin_vector_operation(authorized.bucket.as_ref().expect("Index bucket"), &index_namespace().unwrap(), index)
+            .await
+            .expect("read build checkpoint");
+        drop(guard);
+        (catalog, entry)
+    }
+
+    // Each invocation opens the current Catalog record and starts a fresh worker.
+    // Returning after its commit gives the caller a deterministic checkpoint.
+    async fn text_build_batch(&self, arn: &str) {
+        use crate::table_catalog::{VectorMaintenanceJobState, VectorMaintenanceWorkerResult};
+        let (catalog, entry) = self.index_entry(arn).await;
+        let result = maintenance::run_text_build_batch(self.app.clone(), catalog, &entry)
+            .await
+            .expect("run a text build batch");
+        assert!(
+            matches!(result, VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::Succeeded)),
+            "{result:?}"
+        );
+    }
+
     pub(super) async fn set_statements(&self, statements: Value) {
         self.app
             .iam()

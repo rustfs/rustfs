@@ -2951,6 +2951,7 @@ async fn replay_into(
 /// early wakes only. Due work follows the normal retry clock.
 #[derive(Default)]
 struct MrfRecoveryMonitor {
+    probe: tokio::task::JoinSet<(bool, Option<MrfSetReadiness>)>,
     previous: Option<MrfSetReadiness>,
     legacy_counts: HashMap<(u32, u32), usize>,
     pending_global_wake: bool,
@@ -2985,40 +2986,19 @@ impl MrfRecoveryMonitor {
         global
     }
 
-    async fn check(&mut self, manager: &HealManager, runtime: &mut MrfRuntime, peer: bool) {
+    fn start_probe(&mut self, manager: &Arc<HealManager>, runtime: &MrfRuntime, peer: bool) {
+        if !self.probe.is_empty() {
+            return;
+        }
         if runtime.partial_writes.depth() == 0 && runtime.backoff_until.is_none() && self.legacy_counts.is_empty() {
             self.previous = None;
             self.pending_global_wake = false;
             return;
         }
-        if let Some(sample) = manager.mrf_set_readiness().await {
-            if self.observe(sample, peer, &mut runtime.partial_writes, || manager.try_in_flight_durable_mrf_anchors()) {
-                runtime.backoff_until = None;
-            }
-            return;
-        }
-        // Legacy providers have no configured widths. Keep their original
-        // peer and online-count wake behavior.
-        if peer {
-            runtime.backoff_until = None;
-            let in_flight = manager.try_in_flight_durable_mrf_anchors();
-            runtime.partial_writes.wake_all_active_scopes(in_flight.as_ref());
-        } else if runtime.partial_writes.depth() > 0 || !self.legacy_counts.is_empty() {
-            let mut recovered = HashSet::new();
-            for (scope, online) in manager.online_drive_counts_by_set().await {
-                if self
-                    .legacy_counts
-                    .insert(scope, online)
-                    .is_some_and(|previous| online > previous)
-                {
-                    recovered.insert(scope);
-                }
-            }
-            if !recovered.is_empty() {
-                let in_flight = manager.try_in_flight_durable_mrf_anchors();
-                runtime.partial_writes.wake_recovered_scopes(&recovered, in_flight.as_ref());
-            }
-        }
+        // Readiness itself may wait for every drive. Keep that wait off the
+        // consumer so committed writes can still get a durable receipt.
+        let manager = Arc::clone(manager);
+        self.probe.spawn(async move { (peer, manager.mrf_set_readiness().await) });
     }
 }
 
@@ -3092,6 +3072,7 @@ async fn run_mrf_consumer_with_stop(
     let mut peer_probe_since_tick = false;
     let mut held_probe = tokio::task::JoinSet::new();
     let mut retirement_probe = tokio::task::JoinSet::new();
+    let mut online_drive_probe = tokio::task::JoinSet::new();
     let mut next_held_probe = heal_runtime.now_instant();
     let peer_recovery_notify = Arc::new(tokio::sync::Notify::new());
     let durable_discharge_notify = Arc::new(tokio::sync::Notify::new());
@@ -3202,16 +3183,12 @@ async fn run_mrf_consumer_with_stop(
                 };
                 runtime.handle_lifecycle_command(manager.as_ref(), command).await;
             }
-            _ = peer_recovery_notify.notified(), if !peer_probe_since_tick => {
-                // Coalesce connection churn into at most one extra probe per tick.
+            _ = peer_recovery_notify.notified(), if !peer_probe_since_tick && recovery.probe.is_empty() => {
+                // Leave the notification pending during a probe. A sample begun
+                // before peer recovery cannot establish the new readiness.
                 peer_probe_since_tick = true;
                 runtime.discharge_durable_replay_anchors();
-                recovery.check(manager.as_ref(), &mut runtime, true).await;
-                runtime.dispatch(manager.as_ref()).await;
-                if runtime.dirty {
-                    runtime.flush().await;
-                }
-                runtime.publish_metrics();
+                recovery.start_probe(&manager, &runtime, true);
             }
             _ = durable_discharge_notify.notified() => {
                 runtime.discharge_durable_replay_anchors();
@@ -3295,10 +3272,66 @@ async fn run_mrf_consumer_with_stop(
                 };
                 counter!("rustfs_heal_mrf_held_absence_probe_total", "result" => result).increment(1);
             }
+            Some(result) = recovery.probe.join_next(), if !recovery.probe.is_empty() => {
+                let Ok((peer, sample)) = result else {
+                    continue;
+                };
+                let mut dispatch = peer;
+                if let Some(sample) = sample {
+                    // A steady periodic sample must not trigger a second dispatch.
+                    if recovery.observe(sample, peer, &mut runtime.partial_writes, || {
+                        dispatch = true;
+                        manager.try_in_flight_durable_mrf_anchors()
+                    }) {
+                        runtime.backoff_until = None;
+                    }
+                } else if peer {
+                    // Legacy providers have no configured widths. Peer recovery
+                    // still wakes active entries even if a drive count stalls.
+                    runtime.backoff_until = None;
+                    let in_flight = manager.try_in_flight_durable_mrf_anchors();
+                    runtime.partial_writes.wake_all_active_scopes(in_flight.as_ref());
+                } else if online_drive_probe.is_empty()
+                    && (runtime.partial_writes.depth() > 0 || !recovery.legacy_counts.is_empty())
+                {
+                    let manager = manager.clone();
+                    online_drive_probe.spawn(async move { manager.online_drive_counts_by_set().await });
+                }
+                if dispatch {
+                    runtime.dispatch(manager.as_ref()).await;
+                    if peer && runtime.dirty {
+                        runtime.flush().await;
+                    }
+                    runtime.publish_metrics();
+                }
+            }
+            Some(result) = online_drive_probe.join_next(), if !online_drive_probe.is_empty() => {
+                let Ok(counts) = result else {
+                    continue;
+                };
+                let mut recovered_scopes = HashSet::new();
+                for (scope, online_count) in counts {
+                    if let Some(previous) = recovery.legacy_counts.insert(scope, online_count)
+                        && online_count > previous
+                    {
+                        recovered_scopes.insert(scope);
+                    }
+                }
+                if runtime.partial_writes.depth() > 0 && !recovered_scopes.is_empty() {
+                    let in_flight = manager.try_in_flight_durable_mrf_anchors();
+                    runtime
+                        .partial_writes
+                        .wake_recovered_scopes(&recovered_scopes, in_flight.as_ref());
+                    // The inline count used to wake and dispatch in the same tick.
+                    runtime.dispatch(manager.as_ref()).await;
+                }
+            }
             _ = flush_tick.tick() => {
                 peer_probe_since_tick = false;
                 runtime.discharge_durable_replay_anchors();
-                recovery.check(manager.as_ref(), &mut runtime, false).await;
+                if online_drive_probe.is_empty() {
+                    recovery.start_probe(&manager, &runtime, false);
+                }
                 let now = heal_runtime.now_instant();
                 let can_probe = runtime.replay_readable && held_probe.is_empty() && now >= next_held_probe;
                 let (retirement, held) = runtime.partial_writes.plan_maintenance(
@@ -3601,6 +3634,7 @@ mod tests {
     mod flush_metrics_tests;
     mod lifecycle_replay_tests;
     mod lifecycle_v2_reader_tests;
+    mod online_drive_probe_tests;
     mod owned_shutdown_tests;
 
     #[tokio::test(start_paused = true)]

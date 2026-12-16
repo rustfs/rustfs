@@ -18,6 +18,8 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
+/// Maximum number of searchable metadata keys on a single index.
+pub const MAX_TEXT_SEARCH_CONFIGURATIONS: usize = 10;
 pub const MAX_REQUEST_BODY_BYTES: usize = 20 * 1024 * 1024;
 
 static TAG_CHARACTERS: LazyLock<Regex> =
@@ -151,6 +153,25 @@ fn validate_bucket_selector(name: Option<&str>, arn: Option<&str>) -> Result<(),
     ))
 }
 
+fn validate_index_fields(
+    bucket: Option<&str>,
+    name: Option<&str>,
+    arn: Option<&str>,
+    path: &str,
+    region: &str,
+) -> Result<(), ProtocolError> {
+    if let Some(value) = bucket {
+        validate_string("VectorBucketName", value, &child_path(path, "vectorBucketName"), region)?;
+    }
+    if let Some(value) = name {
+        validate_string("IndexName", value, &child_path(path, "indexName"), region)?;
+    }
+    if let Some(value) = arn {
+        validate_string("IndexArn", value, &child_path(path, "indexArn"), region)?;
+    }
+    Ok(())
+}
+
 fn validate_index_selector(bucket: Option<&str>, name: Option<&str>, arn: Option<&str>) -> Result<(), ProtocolError> {
     if matches!((bucket, name, arn), (Some(_), Some(_), None) | (None, None, Some(_))) {
         return Ok(());
@@ -251,18 +272,13 @@ impl Validate for CreateVectorBucketInput {
 
 impl Validate for DeleteIndexInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        if let Some(value) = &self.vector_bucket_name {
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.index_name {
-            let field_path = child_path(path, "indexName");
-            validate_string("IndexName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.index_arn {
-            let field_path = child_path(path, "indexArn");
-            validate_string("IndexArn", value, &field_path, region)?;
-        }
+        validate_index_fields(
+            self.vector_bucket_name.as_deref(),
+            self.index_name.as_deref(),
+            self.index_arn.as_deref(),
+            path,
+            region,
+        )?;
         validate_index_selector(self.vector_bucket_name.as_deref(), self.index_name.as_deref(), self.index_arn.as_deref())?;
         Ok(())
     }
@@ -300,18 +316,13 @@ impl Validate for DeleteVectorBucketPolicyInput {
 
 impl Validate for DeleteVectorsInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        if let Some(value) = &self.vector_bucket_name {
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.index_name {
-            let field_path = child_path(path, "indexName");
-            validate_string("IndexName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.index_arn {
-            let field_path = child_path(path, "indexArn");
-            validate_string("IndexArn", value, &field_path, region)?;
-        }
+        validate_index_fields(
+            self.vector_bucket_name.as_deref(),
+            self.index_name.as_deref(),
+            self.index_arn.as_deref(),
+            path,
+            region,
+        )?;
         {
             let value = &self.keys;
             let field_path = child_path(path, "keys");
@@ -339,18 +350,13 @@ impl Validate for EncryptionConfiguration {
 
 impl Validate for GetIndexInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        if let Some(value) = &self.vector_bucket_name {
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.index_name {
-            let field_path = child_path(path, "indexName");
-            validate_string("IndexName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.index_arn {
-            let field_path = child_path(path, "indexArn");
-            validate_string("IndexArn", value, &field_path, region)?;
-        }
+        validate_index_fields(
+            self.vector_bucket_name.as_deref(),
+            self.index_name.as_deref(),
+            self.index_arn.as_deref(),
+            path,
+            region,
+        )?;
         validate_index_selector(self.vector_bucket_name.as_deref(), self.index_name.as_deref(), self.index_arn.as_deref())?;
         Ok(())
     }
@@ -388,18 +394,13 @@ impl Validate for GetVectorBucketPolicyInput {
 
 impl Validate for GetVectorsInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        if let Some(value) = &self.vector_bucket_name {
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.index_name {
-            let field_path = child_path(path, "indexName");
-            validate_string("IndexName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.index_arn {
-            let field_path = child_path(path, "indexArn");
-            validate_string("IndexArn", value, &field_path, region)?;
-        }
+        validate_index_fields(
+            self.vector_bucket_name.as_deref(),
+            self.index_name.as_deref(),
+            self.index_arn.as_deref(),
+            path,
+            region,
+        )?;
         {
             let value = &self.keys;
             let field_path = child_path(path, "keys");
@@ -472,18 +473,13 @@ impl Validate for ListVectorBucketsInput {
 
 impl Validate for ListVectorsInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        if let Some(value) = &self.vector_bucket_name {
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.index_name {
-            let field_path = child_path(path, "indexName");
-            validate_string("IndexName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.index_arn {
-            let field_path = child_path(path, "indexArn");
-            validate_string("IndexArn", value, &field_path, region)?;
-        }
+        validate_index_fields(
+            self.vector_bucket_name.as_deref(),
+            self.index_name.as_deref(),
+            self.index_arn.as_deref(),
+            path,
+            region,
+        )?;
         if let Some(value) = &self.max_results {
             let field_path = child_path(path, "maxResults");
             validate_range(i64::from(*value), 1, 1000, &field_path)?;
@@ -518,26 +514,46 @@ impl Validate for MetadataConfiguration {
             }
             validate_unique(value, &field_path)?;
         }
-        let fields = &self.text_search_configurations;
-        let path = child_path(path, "textSearchConfigurations");
-        validate_length(fields.len(), 0, 10, &path)?;
-        let mut seen = HashSet::new();
-        for (i, field) in fields.iter().enumerate() {
-            validate_string("MetadataKey", &field.metadata_key, &format!("{path}[{i}].metadataKey"), region)?;
-            if !seen.insert(&field.metadata_key) {
-                return Err(ProtocolError::validation(&path, "Metadata keys must be unique"));
-            }
-            if field.status.is_some() {
-                return Err(ProtocolError::validation(&path, "Analyzer status is assigned by the service"));
-            }
-            if let Some(lang) = field.language.as_deref()
-                && !matches!(lang, "en" | "fr" | "es" | "pt" | "it" | "de" | "nl" | "zh" | "ja" | "ko")
-            {
-                return Err(ProtocolError::validation(&path, "Unsupported analyzer language"));
-            }
-        }
-        Ok(())
+        validate_text_configurations(&self.text_search_configurations, 0, path, region)
     }
+}
+
+fn validate_text_keys<'a>(
+    keys: impl ExactSizeIterator<Item = &'a str>,
+    min: usize,
+    path: &str,
+    region: &str,
+) -> Result<(), ProtocolError> {
+    validate_length(keys.len(), min, MAX_TEXT_SEARCH_CONFIGURATIONS, path)?;
+    let mut seen = HashSet::with_capacity(keys.len());
+    for (i, key) in keys.enumerate() {
+        validate_string("MetadataKey", key, &format!("{path}[{i}].metadataKey"), region)?;
+        if !seen.insert(key) {
+            return Err(ProtocolError::validation(path, "Metadata keys must be unique"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_text_configurations(
+    fields: &[TextSearchConfiguration],
+    min: usize,
+    path: &str,
+    region: &str,
+) -> Result<(), ProtocolError> {
+    let path = child_path(path, "textSearchConfigurations");
+    validate_text_keys(fields.iter().map(|field| field.metadata_key.as_str()), min, &path, region)?;
+    for field in fields {
+        if field.status.is_some() {
+            return Err(ProtocolError::validation(&path, "Analyzer status is assigned by the service"));
+        }
+        if let Some(lang) = field.language.as_deref()
+            && !matches!(lang, "en" | "fr" | "es" | "pt" | "it" | "de" | "nl" | "zh" | "ja" | "ko")
+        {
+            return Err(ProtocolError::validation(&path, "Unsupported analyzer language"));
+        }
+    }
+    Ok(())
 }
 
 impl Validate for PutInputVector {
@@ -597,18 +613,13 @@ impl Validate for PutVectorBucketPolicyInput {
 
 impl Validate for PutVectorsInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        if let Some(value) = &self.vector_bucket_name {
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.index_name {
-            let field_path = child_path(path, "indexName");
-            validate_string("IndexName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.index_arn {
-            let field_path = child_path(path, "indexArn");
-            validate_string("IndexArn", value, &field_path, region)?;
-        }
+        validate_index_fields(
+            self.vector_bucket_name.as_deref(),
+            self.index_name.as_deref(),
+            self.index_arn.as_deref(),
+            path,
+            region,
+        )?;
         {
             let value = &self.vectors;
             let field_path = child_path(path, "vectors");
@@ -625,18 +636,13 @@ impl Validate for PutVectorsInput {
 
 impl Validate for QueryVectorsInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        if let Some(value) = &self.vector_bucket_name {
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.index_name {
-            let field_path = child_path(path, "indexName");
-            validate_string("IndexName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.index_arn {
-            let field_path = child_path(path, "indexArn");
-            validate_string("IndexArn", value, &field_path, region)?;
-        }
+        validate_index_fields(
+            self.vector_bucket_name.as_deref(),
+            self.index_name.as_deref(),
+            self.index_arn.as_deref(),
+            path,
+            region,
+        )?;
         {
             let value = &self.top_k;
             let field_path = child_path(path, "topK");
@@ -715,18 +721,13 @@ impl Validate for UntagResourceInput {
 
 impl Validate for UpdateIndexModeInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
-        if let Some(value) = &self.vector_bucket_name {
-            let field_path = child_path(path, "vectorBucketName");
-            validate_string("VectorBucketName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.index_name {
-            let field_path = child_path(path, "indexName");
-            validate_string("IndexName", value, &field_path, region)?;
-        }
-        if let Some(value) = &self.index_arn {
-            let field_path = child_path(path, "indexArn");
-            validate_string("IndexArn", value, &field_path, region)?;
-        }
+        validate_index_fields(
+            self.vector_bucket_name.as_deref(),
+            self.index_name.as_deref(),
+            self.index_arn.as_deref(),
+            path,
+            region,
+        )?;
         {
             let value = &self.index_mode;
             let field_path = child_path(path, "indexMode");
@@ -734,6 +735,32 @@ impl Validate for UpdateIndexModeInput {
         }
         validate_index_selector(self.vector_bucket_name.as_deref(), self.index_name.as_deref(), self.index_arn.as_deref())?;
         Ok(())
+    }
+}
+
+impl Validate for UpdateMetadataConfigurationInput {
+    fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
+        let bucket = self.vector_bucket_name.as_deref();
+        let name = self.index_name.as_deref();
+        let arn = self.index_arn.as_deref();
+        validate_index_fields(bucket, name, arn, path, region)?;
+        validate_index_selector(bucket, name, arn)?;
+        // RustFS requires a nonempty change even though the model permits an empty add list.
+        match (&self.add, &self.delete) {
+            (Some(add), None) => {
+                validate_text_configurations(&add.text_search_configurations, 1, &child_path(path, "add"), region)
+            }
+            (None, Some(delete)) => validate_text_keys(
+                delete
+                    .text_search_configurations
+                    .iter()
+                    .map(|field| field.metadata_key.as_str()),
+                1,
+                &child_path(path, "delete.textSearchConfigurations"),
+                region,
+            ),
+            _ => Err(ProtocolError::validation("add", "Provide exactly one of add and delete")),
+        }
     }
 }
 

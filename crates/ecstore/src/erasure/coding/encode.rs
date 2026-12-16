@@ -17,6 +17,7 @@ use crate::disk::error::Error;
 use crate::disk::error_reduce::{
     OBJECT_OP_IGNORED_ERRS, WriteQuorumFailureSummary, build_write_quorum_failure_summary, reduce_write_quorum_errs,
 };
+use crate::erasure::codec::buffer_pool::{PooledEncodeBytesMut, checkout_encode_bytes_mut, return_encode_bytes_mut};
 use crate::erasure::coding::BitrotWriterWrapper;
 use crate::erasure::coding::Erasure;
 use crate::erasure::coding::erasure::EncodedBlock;
@@ -383,6 +384,67 @@ async fn ready_producer_state<R>(task: &mut AbortOnDropTask<std::io::Result<(R, 
     }
 }
 
+trait EncodeIngestBuffer {
+    fn is_buf_empty(&self) -> bool;
+    fn buf_len(&self) -> usize;
+    fn as_ingest_buf_mut(&mut self) -> impl bytes::BufMut + '_;
+}
+
+impl EncodeIngestBuffer for BytesMut {
+    #[inline]
+    fn is_buf_empty(&self) -> bool {
+        self.is_empty()
+    }
+
+    #[inline]
+    fn buf_len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn as_ingest_buf_mut(&mut self) -> impl bytes::BufMut + '_ {
+        self
+    }
+}
+
+impl EncodeIngestBuffer for PooledEncodeBytesMut {
+    #[inline]
+    fn is_buf_empty(&self) -> bool {
+        self.is_empty()
+    }
+
+    #[inline]
+    fn buf_len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn as_ingest_buf_mut(&mut self) -> impl bytes::BufMut + '_ {
+        self.as_buf_mut()
+    }
+}
+
+async fn read_all_into_bytes_mut<R, B>(reader: &mut R, buf: &mut B) -> std::io::Result<usize>
+where
+    R: AsyncRead + Unpin,
+    B: EncodeIngestBuffer,
+{
+    use tokio::io::AsyncReadExt;
+
+    loop {
+        let read_res = {
+            let mut target = buf.as_ingest_buf_mut();
+            reader.read_buf(&mut target).await
+        };
+        match read_res {
+            Ok(0) => return Ok(buf.buf_len()),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Read up to `limit` bytes into `buf`'s uninitialized spare capacity, appending after its
 /// current length, and distinguish a clean EOF from a short read.
 ///
@@ -391,19 +453,23 @@ async fn ready_producer_state<R>(task: &mut AbortOnDropTask<std::io::Result<(R, 
 /// `InvalidData` errors (e.g. checksum mismatches) raised after a partial fill, and wraps other
 /// partial-fill errors as `UnexpectedEof`. Unlike `resize` followed by a slice read, the spare
 /// capacity is never zero-filled first, so full-block ingest skips a per-block memset.
-async fn read_full_buf_or_eof<R>(reader: &mut R, buf: &mut BytesMut, limit: usize) -> std::io::Result<Option<usize>>
+async fn read_full_buf_or_eof<R, B>(reader: &mut R, buf: &mut B, limit: usize) -> std::io::Result<Option<usize>>
 where
     R: AsyncRead + Unpin,
+    B: EncodeIngestBuffer,
 {
     use bytes::BufMut as _;
     use tokio::io::AsyncReadExt as _;
 
-    debug_assert!(buf.is_empty(), "block ingest buffer must start empty");
+    debug_assert!(buf.is_buf_empty(), "block ingest buffer must start empty");
     debug_assert!(limit > 0, "limit must be non-zero (block_size is validated upstream)");
     let mut total = 0;
     while total < limit {
-        let mut limited = (&mut *buf).limit(limit - total);
-        let n = match reader.read_buf(&mut limited).await {
+        let read_res = {
+            let mut limited = buf.as_ingest_buf_mut().limit(limit - total);
+            reader.read_buf(&mut limited).await
+        };
+        let n = match read_res {
             Ok(n) => n,
             Err(e) => {
                 if total == 0 {
@@ -1081,9 +1147,13 @@ impl Erasure {
         Ok((res?, returned_buf))
     }
 
-    async fn encode_block_bytes_mut(self: Arc<Self>, encode_buf: BytesMut, len: usize) -> std::io::Result<EncodedBlock> {
+    async fn encode_block_bytes_mut(
+        self: Arc<Self>,
+        encode_buf: PooledEncodeBytesMut,
+        len: usize,
+    ) -> std::io::Result<EncodedBlock> {
         let encode_stage_start = stage_timer_if_enabled();
-        let encode_once = move || self.encode_data_bytes_mut_block(encode_buf, len);
+        let encode_once = move || self.encode_pooled_bytes_mut_block(encode_buf, len);
 
         let res = match tokio::runtime::Handle::current().runtime_flavor() {
             // Same rationale as encode_block: inline the short EC burst on the
@@ -1116,31 +1186,44 @@ impl Erasure {
     {
         use tokio::io::AsyncReadExt;
 
-        let mut buf = Vec::with_capacity(small_ingest_capacity(&self, size_hint));
-        let total = if require_single_block {
-            let read_limit = self
-                .block_size
-                .checked_add(1)
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "erasure block_size is too large"))?;
-            let read_limit = u64::try_from(read_limit)
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "erasure block_size exceeds u64"))?;
-            (&mut reader).take(read_limit).read_to_end(&mut buf).await?
+        // Reserve 1 extra byte beyond the target capacity so the final `read_buf`
+        // EOF check sees spare capacity even on zero-parity (`EC:0`) layouts.
+        let mut buf = checkout_encode_bytes_mut(small_ingest_capacity(&self, size_hint).saturating_add(1).max(32));
+        let read_res = if require_single_block {
+            let read_limit = match self.block_size.checked_add(1).and_then(|n| u64::try_from(n).ok()) {
+                Some(limit) => limit,
+                None => {
+                    return_encode_bytes_mut(buf);
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "erasure block_size is too large"));
+                }
+            };
+            let mut limited = (&mut reader).take(read_limit);
+            read_all_into_bytes_mut(&mut limited, &mut buf).await
         } else {
-            reader.read_to_end(&mut buf).await?
+            read_all_into_bytes_mut(&mut reader, &mut buf).await
+        };
+        let total = match read_res {
+            Ok(total) => total,
+            Err(err) => {
+                return_encode_bytes_mut(buf);
+                return Err(err);
+            }
         };
 
         if total == 0 {
+            return_encode_bytes_mut(buf);
             return Ok((reader, 0));
         }
 
         if require_single_block && total > self.block_size {
+            return_encode_bytes_mut(buf);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "single-block non-inline fast path expects total <= block_size",
             ));
         }
 
-        let block = self.encode_data_owned_block(buf)?;
+        let block = self.encode_pooled_bytes_mut_block(buf, total)?;
         let mut mw = MultiWriter::new(writers, write_policy);
         mw.integrity = integrity;
         mw.write_block(&block).await?;
@@ -1173,25 +1256,22 @@ impl Erasure {
     where
         R: AsyncRead + Send + Sync + Unpin,
     {
-        use tokio::io::AsyncReadExt;
-
-        // Match read_to_end's minimum allocation; a zero-capacity BytesMut
-        // otherwise grows to 64 bytes even when its first read reaches EOF.
-        let mut buf = BytesMut::with_capacity(inline_ingest_capacity(&self, size_hint)?.max(32));
-        loop {
-            match reader.read_buf(&mut buf).await {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
+        // Match read_to_end's minimum allocation and keep 1 extra spare byte so
+        // the EOF `read_buf` check never grows an exact-sized buffer.
+        let mut buf = checkout_encode_bytes_mut(inline_ingest_capacity(&self, size_hint)?.saturating_add(1).max(32));
+        let total = match read_all_into_bytes_mut(&mut reader, &mut buf).await {
+            Ok(total) => total,
+            Err(err) => {
+                return_encode_bytes_mut(buf);
+                return Err(err);
             }
-        }
-        let total = buf.len();
+        };
         if total == 0 {
+            return_encode_bytes_mut(buf);
             return Ok((reader, 0, Vec::new()));
         }
 
-        let block = self.encode_buffer_mut(buf, total)?;
+        let block = self.encode_pooled_buffer_mut(buf, total)?;
         if let Some(integrity) = integrity {
             integrity.push(block.shards()).await?;
         }
@@ -1253,7 +1333,7 @@ impl Erasure {
                 // capacity and never reallocates. Reading into uninitialized spare capacity
                 // (instead of resize + slice read) also skips zero-filling each fresh buffer.
                 let ingest_capacity = expanded_block_bytes.max(block_size);
-                let mut buf = BytesMut::with_capacity(ingest_capacity);
+                let mut buf = checkout_encode_bytes_mut(ingest_capacity);
                 loop {
                     match read_full_buf_or_eof(&mut reader, &mut buf, block_size).await {
                         Ok(Some(n)) => {
@@ -1269,11 +1349,16 @@ impl Erasure {
                                 return Err(std::io::Error::other(format!("Failed to send encoded data : {err}")));
                             }
                             record_internal_stage_if_enabled("erasure_encode_send_wait", send_wait_stage_start);
-                            // Encoded shards own the previous allocation until writing completes.
-                            buf = BytesMut::with_capacity(ingest_capacity);
+                            // Encoded shards recycle the previous allocation via `freeze_pooled_bytes_mut`
+                            // once all shard writers drop their `Bytes` slices.
+                            buf = checkout_encode_bytes_mut(ingest_capacity);
                         }
-                        Ok(None) => break,
+                        Ok(None) => {
+                            return_encode_bytes_mut(buf);
+                            break;
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                            return_encode_bytes_mut(buf);
                             if let Some(inner) = e.get_ref()
                                 && rustfs_rio::is_checksum_mismatch(inner)
                             {
@@ -1281,7 +1366,10 @@ impl Erasure {
                             }
                             return Err(e);
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            return_encode_bytes_mut(buf);
+                            return Err(e);
+                        }
                     }
                 }
             } else {
@@ -1412,7 +1500,7 @@ impl Erasure {
             let block_size = self.block_size;
             let mut total = 0;
             let ingest_capacity = expanded_block_bytes.max(block_size);
-            let mut buf = BytesMut::with_capacity(ingest_capacity);
+            let mut buf = checkout_encode_bytes_mut(ingest_capacity);
             let mut pending_batch = Vec::with_capacity(batch_blocks);
             let mut pending_batch_bytes = 0usize;
             let mut pending_batch_stage = None;
@@ -1422,7 +1510,7 @@ impl Erasure {
                         debug_assert!(n > 0, "non-zero block_size prevents zero-length reads");
                         total += n;
                         let res = self.clone().encode_block_bytes_mut(buf, n).await?;
-                        buf = BytesMut::with_capacity(ingest_capacity);
+                        buf = checkout_encode_bytes_mut(ingest_capacity);
                         let queued_bytes = res.queued_bytes();
                         pending_batch_bytes = pending_batch_bytes.saturating_add(queued_bytes);
                         pending_batch.push(res);
@@ -1432,6 +1520,7 @@ impl Erasure {
                         if pending_batch.len() >= batch_blocks {
                             let send_wait_stage_start = stage_timer_if_enabled();
                             if let Err(err) = send_queued(&tx, pending_batch, pending_batch_bytes).await {
+                                return_encode_bytes_mut(buf);
                                 return Err(std::io::Error::other(format!("Failed to send encoded data : {err}")));
                             }
                             record_internal_stage_if_enabled("erasure_encode_batched_send_wait", send_wait_stage_start);
@@ -1441,9 +1530,11 @@ impl Erasure {
                         }
                     }
                     Ok(None) => {
+                        return_encode_bytes_mut(buf);
                         break;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        return_encode_bytes_mut(buf);
                         if let Some(inner) = e.get_ref()
                             && rustfs_rio::is_checksum_mismatch(inner)
                         {
@@ -1452,6 +1543,7 @@ impl Erasure {
                         return Err(e);
                     }
                     Err(e) => {
+                        return_encode_bytes_mut(buf);
                         return Err(e);
                     }
                 }
@@ -3550,9 +3642,11 @@ mod tests {
     async fn encode_block_bytes_mut_works_on_current_thread_runtime() {
         let erasure = Arc::new(Erasure::new(2, 2, 64));
         let payload = b"bytesmut current-thread payload";
+        let mut encode_buf = checkout_encode_bytes_mut(erasure.encoded_capacity_for_data_len(payload.len()));
+        encode_buf.extend_from_slice(payload);
         let shards = erasure
             .clone()
-            .encode_block_bytes_mut(bytes::BytesMut::from(&payload[..]), payload.len())
+            .encode_block_bytes_mut(encode_buf, payload.len())
             .await
             .expect("bytesmut encode should succeed on current-thread runtime");
 

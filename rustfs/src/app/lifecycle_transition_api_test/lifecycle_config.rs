@@ -467,7 +467,7 @@ async fn put_lifecycle(
         },
         extensions,
     );
-    let prepared = crate::server::prepare_lifecycle_configuration(configuration, None);
+    let prepared = crate::server::prepare_lifecycle_configuration(configuration, None, None);
     DefaultBucketUsecase::from_global()
         .execute_put_bucket_lifecycle_configuration(envelope, bucket, prepared)
         .await

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    collections::BTreeMap,
     num::{NonZeroU8, NonZeroU32, NonZeroUsize},
     sync::Arc,
     time::Duration,
@@ -34,7 +35,7 @@ use super::{
     pagination::{
         self, PaginationError, PaginationSession, ParsedToken, SessionBinding, SessionResults, SessionState, StoredMatch,
     },
-    protocol::{Operation, ProtocolError, Request, Response, dto},
+    protocol::{ErrorCode, MAX_TEXT_SEARCH_CONFIGURATIONS, Operation, ProtocolError, Request, Response, dto},
 };
 
 mod pages;
@@ -208,9 +209,16 @@ impl<B: TableCatalogObjectBackend> PreparedVectorQuery<B> {
 
 struct BoundIndex<B: TableCatalogObjectBackend> {
     entry: VectorCatalogEntry,
+    index: VectorIndexSpec,
     guard: Arc<VectorCatalogOperationGuard>,
     access: ManagedObjectAccess,
     engine: VectorEngine<B>,
+}
+
+enum IndexMutation<'a> {
+    Put(&'a [VectorRecord]),
+    Delete(&'a [String]),
+    UpdateMetadata(&'a dto::UpdateMetadataConfigurationInput),
 }
 
 type BegunVectorIndex = (Arc<VectorCatalogOperationGuard>, VectorCatalogEntry);
@@ -251,7 +259,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                     Response::PutVectors(dto::PutVectorsOutput {})
                 }
                 Request::DeleteVectors(input) => {
-                    self.delete_vectors(context, &input.keys).await?;
+                    self.mutate_index(context, IndexMutation::Delete(&input.keys)).await?;
                     Response::DeleteVectors(dto::DeleteVectorsOutput {})
                 }
                 Request::GetVectors(input) => Response::GetVectors(self.get_vectors(context, input).await?),
@@ -278,6 +286,12 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                     )
                     .await?;
                     Response::UntagResource(dto::UntagResourceOutput {})
+                }
+                Request::UpdateMetadataConfiguration(input) => {
+                    self.mutate_index(context, IndexMutation::UpdateMetadata(input)).await?;
+                    Response::UpdateMetadataConfiguration(dto::UpdateMetadataConfigurationOutput {
+                        index_arn: index_arn(context.bucket(), context.index_name()),
+                    })
                 }
                 Request::UpdateIndexMode(input) => {
                     if input.index_mode != dto::IndexMode::Enhanced {
@@ -345,14 +359,24 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         })
     }
 
+    fn bind_current_index<'a>(
+        &'a self,
+        context: &'a dyn VectorRequestAccess,
+    ) -> BoxFuture<'a, Result<BoundIndex<B>, VectorServiceError>> {
+        Box::pin(async move {
+            let begun = self.begin_index(context, None).await?;
+            let index = index_from_catalog::<B>(&begun.1)?;
+            self.bind_index(context, begun, index).await
+        })
+    }
+
     fn bind_index<'a>(
         &'a self,
         context: &'a dyn VectorRequestAccess,
-        expected_resource: Option<&'a CatalogResourceIdentity>,
+        (guard, entry): BegunVectorIndex,
+        index: VectorIndexSpec,
     ) -> BoxFuture<'a, Result<BoundIndex<B>, VectorServiceError>> {
         Box::pin(async move {
-            let (guard, entry) = self.begin_index(context, expected_resource).await?;
-            let index = index_from_catalog::<B>(&entry)?;
             let managed = context.managed_dataset(guard.clone(), entry.definition()).await?;
             let access = managed.access;
             let engine = VectorEngine::new_guarded(
@@ -364,12 +388,13 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                     definition: entry.definition().clone(),
                 },
                 context.index_name().clone(),
-                index,
+                index.clone(),
                 self.limits,
                 self.numeric_proof_cache.clone(),
             )?;
             Ok(BoundIndex {
                 entry,
+                index,
                 guard,
                 access,
                 engine,
@@ -503,11 +528,18 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                             text_search_configurations: index
                                 .search
                                 .fields
-                                .into_iter()
+                                .iter()
                                 .map(|(metadata_key, language)| dto::TextSearchConfiguration {
-                                    metadata_key,
-                                    language,
-                                    status: Some("ACTIVE".into()),
+                                    metadata_key: metadata_key.clone(),
+                                    language: language.clone(),
+                                    status: Some(
+                                        if index.search.is_building(metadata_key) {
+                                            "BUILDING"
+                                        } else {
+                                            "ACTIVE"
+                                        }
+                                        .into(),
+                                    ),
                                 })
                                 .collect(),
                         }),
@@ -557,40 +589,67 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 })
                 .collect::<Result<Vec<_>, VectorServiceError>>()?;
             validate_record_keys(&records)?;
-            let mut expected_resource = None;
-            for attempt in 0..self.max_write_attempts.get() {
-                let bound = self.bind_index(context, expected_resource.as_ref()).await?;
-                expected_resource.get_or_insert_with(|| bound.guard.resource_identity().clone());
-                let request = mutation_request(&bound, "put-vectors")?;
-                match bound.engine.put_vectors(&bound.access, request, &records).await {
-                    Ok(_) => return Ok(()),
-                    Err(error) if error.is_definite_conflict() && attempt + 1 < self.max_write_attempts.get() => {
-                        tokio::time::sleep(write_retry_backoff(attempt + 1)).await;
-                        continue;
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            Err(VectorServiceError::InvalidContext("write attempt budget must be positive"))
+            self.mutate_index(context, IndexMutation::Put(&records)).await
         })
     }
 
-    fn delete_vectors<'a>(
+    fn mutate_index<'a>(
         &'a self,
         context: &'a dyn VectorRequestAccess,
-        keys: &'a [String],
+        mutation: IndexMutation<'a>,
     ) -> BoxFuture<'a, Result<(), VectorServiceError>> {
         Box::pin(async move {
             let mut expected_resource = None;
             for attempt in 0..self.max_write_attempts.get() {
-                let bound = self.bind_index(context, expected_resource.as_ref()).await?;
-                expected_resource.get_or_insert_with(|| bound.guard.resource_identity().clone());
-                let request = mutation_request(&bound, "delete-vectors")?;
-                match bound.engine.delete_vectors(&bound.access, request, keys).await {
-                    Ok(_) => return Ok(()),
+                let begun = self.begin_index(context, expected_resource.as_ref()).await?;
+                let resource = expected_resource.get_or_insert_with(|| begun.0.resource_identity().clone());
+                let index = index_from_catalog::<B>(&begun.1)?;
+                let result = {
+                    // Batch admission precedes lifecycle and GC locks. Rebind after waiting:
+                    // a worker may have advanced the head or the name may have been reused.
+                    let _text_write;
+                    let (begun, index) = if index.search.build.is_some() && !matches!(mutation, IndexMutation::UpdateMetadata(_))
+                    {
+                        drop(begun);
+                        _text_write = self.catalog.begin_vector_text_write(resource).await?;
+                        let fresh = self.begin_index(context, Some(resource)).await?;
+                        let index = index_from_catalog::<B>(&fresh.1)?;
+                        (fresh, index)
+                    } else {
+                        (begun, index)
+                    };
+                    let bound = self.bind_index(context, begun, index).await?;
+                    match mutation {
+                        IndexMutation::Put(records) => bound
+                            .engine
+                            .put_vectors(&bound.access, mutation_request(&bound, "put-vectors")?, records)
+                            .await
+                            .map(|_| ()),
+                        IndexMutation::Delete(keys) => bound
+                            .engine
+                            .delete_vectors(&bound.access, mutation_request(&bound, "delete-vectors")?, keys)
+                            .await
+                            .map(|_| ()),
+                        IndexMutation::UpdateMetadata(input) => {
+                            let fields = updated_fields(&bound.index.search, input)?;
+                            bound
+                                .engine
+                                .update_metadata_configuration(
+                                    &bound.access,
+                                    mutation_request(&bound, "update-metadata-configuration")?,
+                                    fields,
+                                )
+                                .await
+                        }
+                    }
+                };
+                match result {
+                    Ok(()) => return Ok(()),
                     Err(error) if error.is_definite_conflict() && attempt + 1 < self.max_write_attempts.get() => {
                         tokio::time::sleep(write_retry_backoff(attempt + 1)).await;
-                        continue;
+                    }
+                    Err(error) if matches!(mutation, IndexMutation::UpdateMetadata(_)) && error.is_definite_conflict() => {
+                        return Err(ProtocolError::new(ErrorCode::Conflict, "Vector Index changed").into());
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -606,7 +665,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
     ) -> BoxFuture<'a, Result<dto::ListVectorsOutput, VectorServiceError>> {
         Box::pin(async move {
             let issued_at = context.pagination_now();
-            let bound = self.bind_index(context, None).await?;
+            let bound = self.bind_current_index(context).await?;
             let binding = self.page_binding(context, &bound)?;
             let max_results = usize::try_from(input.max_results.unwrap_or(500))
                 .ok()
@@ -721,7 +780,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         input: &'a dto::GetVectorsInput,
     ) -> BoxFuture<'a, Result<dto::GetVectorsOutput, VectorServiceError>> {
         Box::pin(async move {
-            let bound = self.bind_index(context, None).await?;
+            let bound = self.bind_current_index(context).await?;
             let snapshot = bound.engine.open_catalog_entry(&bound.access, &bound.entry).await?;
             let records = snapshot
                 .get(
@@ -753,7 +812,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
     ) -> BoxFuture<'a, Result<PreparedVectorQuery<B>, VectorServiceError>> {
         Box::pin(async move {
             let issued_at = context.pagination_now();
-            let bound = self.bind_index(context, None).await?;
+            let bound = self.bind_current_index(context).await?;
             let binding = self.page_binding(context, &bound)?;
             // Continuations refer to fields by canonical position so each result stores only its scores.
             let mut fields: Vec<_> = input
@@ -800,10 +859,15 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 };
                 (snapshot, candidates, next)
             } else {
-                let index = index_from_catalog::<B>(&bound.entry)?;
+                let index = &bound.index;
                 if !fields.is_empty() {
                     if index.search.mode != VectorIndexMode::Enhanced {
                         return Err(ProtocolError::validation("queryTexts", "Full-text search requires an ENHANCED index").into());
+                    }
+                    if fields.iter().any(|(key, _)| index.search.is_building(key)) {
+                        return Err(
+                            ProtocolError::validation("queryTexts", "Full-text search is still building for this field").into(),
+                        );
                     }
                     if fields.iter().any(|(key, _)| !index.search.fields.contains_key(*key)) {
                         return Err(ProtocolError::validation(
@@ -915,7 +979,7 @@ fn mutation_request<B: TableCatalogObjectBackend>(
             idempotency_key: None,
             writer: None,
         },
-        index: index_from_catalog::<B>(&bound.entry)?,
+        index: bound.index.clone(),
     })
 }
 
@@ -939,6 +1003,52 @@ fn index_arn(bucket: &BucketHandle, name: &CatalogName) -> String {
     )
 }
 
+fn search_fields(configurations: &[dto::TextSearchConfiguration]) -> BTreeMap<String, Option<String>> {
+    configurations
+        .iter()
+        .map(|field| (field.metadata_key.clone(), field.language.clone()))
+        .collect()
+}
+
+fn updated_fields(
+    current: &SearchConfiguration,
+    input: &dto::UpdateMetadataConfigurationInput,
+) -> Result<BTreeMap<String, Option<String>>, ProtocolError> {
+    if current.mode != VectorIndexMode::Enhanced {
+        return Err(ProtocolError::validation("indexMode", "Full-text search requires an ENHANCED index"));
+    }
+    if current.build.is_some() {
+        return Err(ProtocolError::new(ErrorCode::Conflict, "A text search configuration is still building"));
+    }
+    let mut fields = current.fields.clone();
+    if let Some(add) = &input.add {
+        let additions = search_fields(&add.text_search_configurations);
+        if additions.keys().any(|key| fields.contains_key(key)) {
+            return Err(ProtocolError::validation(
+                "add.textSearchConfigurations",
+                "Metadata key is already configured for full-text search",
+            ));
+        }
+        if fields.len() + additions.len() > MAX_TEXT_SEARCH_CONFIGURATIONS {
+            return Err(ProtocolError::validation(
+                "add.textSearchConfigurations",
+                "An index supports at most 10 full-text search fields",
+            ));
+        }
+        fields.extend(additions);
+    } else if let Some(delete) = &input.delete {
+        for field in &delete.text_search_configurations {
+            if fields.remove(&field.metadata_key).is_none() {
+                return Err(ProtocolError::validation(
+                    "delete.textSearchConfigurations",
+                    "Metadata key is not configured for full-text search",
+                ));
+            }
+        }
+    }
+    Ok(fields)
+}
+
 fn create_index_spec(
     input: &dto::CreateIndexInput,
     encryption: &VectorEffectiveEncryptionV1,
@@ -957,14 +1067,14 @@ fn create_index_spec(
         .unwrap_or_default();
     let fields = input
         .metadata_configuration
-        .iter()
-        .flat_map(|c| &c.text_search_configurations)
-        .map(|f| (f.metadata_key.clone(), f.language.clone()))
-        .collect();
+        .as_ref()
+        .map(|config| search_fields(&config.text_search_configurations))
+        .unwrap_or_default();
     Ok(VectorIndexSpec {
         search: SearchConfiguration {
             mode: VectorIndexMode::Enhanced,
             fields,
+            ..Default::default()
         },
         schema_version: 1,
         dimension,
@@ -1005,6 +1115,25 @@ mod lance_service_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_metadata_requires_the_committed_enhanced_mode() {
+        let input = serde_json::from_value(serde_json::json!({
+            "indexName":"papers","vectorBucketName":"reports","add":{"textSearchConfigurations":[{"metadataKey":"body"}]}
+        }))
+        .expect("valid metadata update");
+        let classic = SearchConfiguration {
+            mode: VectorIndexMode::Classic,
+            ..Default::default()
+        };
+        assert_eq!(updated_fields(&classic, &input).expect_err("CLASSIC").code(), ErrorCode::Validation);
+        assert_eq!(
+            updated_fields(&SearchConfiguration::default(), &input)
+                .expect("ENHANCED")
+                .get("body"),
+            Some(&None)
+        );
+    }
 
     #[test]
     fn write_retry_backoff_stays_within_scaled_bounded_window() {

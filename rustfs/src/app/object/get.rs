@@ -1197,12 +1197,94 @@ impl<R: AsyncRead + Send + 'static> Drop for DiskReadPermitReader<R> {
     }
 }
 
+const GET_STREAM_BUF_MIN_POOL_BYTES: usize = 4 * 1024;
+const GET_STREAM_BUF_MAX_POOL_BYTES: usize = 2 * 1024 * 1024;
+const GET_STREAM_BUF_POOL_MAX_PER_SHARD: usize = 2;
+const GET_STREAM_BUF_POOL_MAX_BYTES_PER_SHARD: usize = 2 * 1024 * 1024;
+
+static GET_STREAM_BUFFER_POOL: std::sync::LazyLock<rustfs_rio::buffer_pool::ShardedBufferPool<BytesMut>> =
+    std::sync::LazyLock::new(|| {
+        rustfs_rio::buffer_pool::ShardedBufferPool::new(
+            GET_STREAM_BUF_MIN_POOL_BYTES,
+            GET_STREAM_BUF_MAX_POOL_BYTES,
+            GET_STREAM_BUF_POOL_MAX_PER_SHARD,
+            GET_STREAM_BUF_POOL_MAX_BYTES_PER_SHARD,
+        )
+    });
+
+struct PooledGetStreamReadBuf {
+    inner: BytesMut,
+    from_pool: bool,
+    pool: &'static rustfs_rio::buffer_pool::ShardedBufferPool<BytesMut>,
+}
+
+impl PooledGetStreamReadBuf {
+    fn new() -> Self {
+        Self::with_pool(&GET_STREAM_BUFFER_POOL)
+    }
+
+    fn with_pool(pool: &'static rustfs_rio::buffer_pool::ShardedBufferPool<BytesMut>) -> Self {
+        Self {
+            inner: BytesMut::new(),
+            from_pool: false,
+            pool,
+        }
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    fn ensure_capacity(&mut self, read_capacity: usize) {
+        if self.inner.is_empty() && self.inner.capacity() < read_capacity {
+            if self.from_pool {
+                self.pool.checkin(std::mem::take(&mut self.inner));
+            }
+            self.from_pool = (self.pool.min_capacity()..=self.pool.max_capacity()).contains(&read_capacity);
+            self.inner = self.pool.checkout(read_capacity);
+        } else if self.inner.capacity() < read_capacity {
+            self.from_pool = false;
+            self.inner.reserve(read_capacity - self.inner.len());
+        }
+    }
+
+    fn clear_and_release(&mut self) {
+        let buf = std::mem::take(&mut self.inner);
+        if std::mem::take(&mut self.from_pool) {
+            self.pool.checkin(buf);
+        }
+    }
+
+    fn take_chunk(&mut self, read_capacity: usize, stream_remaining: usize) -> Bytes {
+        let len = self.inner.len();
+        // Detach and recycle via `into_pooled_bytes` only when this read filled
+        // the requested window (or completed the stream) from a fresh offset-0
+        // pooled buffer; partial reads keep the remaining slab tail so subsequent
+        // reads slice contiguously without extra allocations.
+        if self.from_pool && (len >= read_capacity || len >= stream_remaining) {
+            self.from_pool = false;
+            return self.pool.into_pooled_bytes(std::mem::take(&mut self.inner));
+        }
+        self.from_pool = false;
+        self.inner.split().freeze()
+    }
+}
+
+impl Drop for PooledGetStreamReadBuf {
+    fn drop(&mut self) {
+        if std::mem::take(&mut self.from_pool) {
+            self.pool.checkin(std::mem::take(&mut self.inner));
+        }
+    }
+}
+
 pin_project! {
     struct GetObjectReaderStream<R> {
         #[pin]
         reader: Option<R>,
         primed_byte: Option<u8>,
-        buf: BytesMut,
+        buf: PooledGetStreamReadBuf,
         capacity: usize,
         strategy: &'static str,
         buffer_source: &'static str,
@@ -1268,7 +1350,7 @@ where
         Self {
             reader: Some(reader),
             primed_byte: None,
-            buf: BytesMut::new(),
+            buf: PooledGetStreamReadBuf::new(),
             capacity,
             strategy,
             buffer_source,
@@ -1743,7 +1825,7 @@ where
             *this.remaining -= 1;
             *this.emitted += 1;
             if *this.remaining == 0 {
-                *this.buf = BytesMut::new();
+                this.buf.clear_and_release();
             }
             if attribution_enabled {
                 rustfs_io_metrics::record_get_object_reader_stream_poll(
@@ -1759,19 +1841,17 @@ where
         }
 
         let read_capacity = (*this.capacity).min(*this.remaining);
-        if this.buf.capacity() < read_capacity {
-            this.buf.reserve(read_capacity - this.buf.len());
-        }
-        let mut limited = bytes::BufMut::limit(&mut *this.buf, read_capacity);
+        this.buf.ensure_capacity(read_capacity);
+        let mut limited = bytes::BufMut::limit(&mut this.buf.inner, read_capacity);
         let poll_read = poll_read_buf(reader, cx, &mut limited);
 
         let result: Poll<Option<Self::Item>> = match poll_read {
             Poll::Ready(Ok(bytes_read)) if bytes_read > 0 => {
-                let bytes = this.buf.split().freeze();
+                let bytes = this.buf.take_chunk(read_capacity, *this.remaining);
                 *this.remaining -= bytes.len();
                 *this.emitted += bytes.len();
                 if *this.remaining == 0 {
-                    *this.buf = BytesMut::new();
+                    this.buf.clear_and_release();
                 }
                 #[cfg(feature = "tracing-chunk-debug")]
                 {
@@ -1790,7 +1870,7 @@ where
             }
             Poll::Ready(Ok(_)) => {
                 this.reader.set(None);
-                *this.buf = BytesMut::new();
+                this.buf.clear_and_release();
                 let remaining = i64::try_from(*this.remaining).unwrap_or(i64::MAX);
                 let err = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, rustfs_rio::IncompleteBody { remaining });
                 record_get_object_reader_stream_failure(
@@ -1830,7 +1910,7 @@ where
             }
             Poll::Ready(Err(err)) => {
                 this.reader.set(None);
-                *this.buf = BytesMut::new();
+                this.buf.clear_and_release();
                 let error_class = classify_get_object_stream_read_error(&err);
                 record_get_object_reader_stream_failure(
                     get_object_stream_failure_reason(error_class),

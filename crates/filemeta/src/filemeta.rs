@@ -343,8 +343,43 @@ impl VersionCleanup {
     }
 }
 
-struct FileInfoDecodeOptions {
+// The file body supplies its own timestamp. Only a historical lookup
+// needs the immediately newer version's time, even for a long history.
+enum SuccessorTime {
+    Canonical(i64),
+    Decoded(Option<OffsetDateTime>),
+}
+
+impl SuccessorTime {
+    fn decode(self) -> Result<Option<OffsetDateTime>> {
+        match self {
+            Self::Canonical(nanos) => FileMetaVersionHeader::canonical_mod_time(nanos),
+            Self::Decoded(time) => Ok(time),
+        }
+    }
+}
+
+struct FileInfoSelectionHeader {
+    version_id: Option<Uuid>,
+    free: bool,
+    mod_time: SuccessorTime,
+}
+
+impl From<&FileMetaVersionHeader> for FileInfoSelectionHeader {
+    fn from(header: &FileMetaVersionHeader) -> Self {
+        Self {
+            version_id: header.version_id,
+            free: header.free_version(),
+            mod_time: SuccessorTime::Decoded(header.mod_time),
+        }
+    }
+}
+
+const MAX_RETAINED_INLINE_METADATA: usize = 1024;
+
+struct FileInfoDecodeOptions<'a> {
     read_data: bool,
+    inline_owner: Option<&'a Bytes>,
     include_free_versions: bool,
     all_parts: bool,
     include_part_checksums: bool,
@@ -397,10 +432,6 @@ impl FileMeta {
             data_key_for_version(version_id, &mut buf),
             legacy_data_key_for_version(version_id),
         )
-    }
-
-    fn find_inline_data_in_slice(inline_data: &[u8], version_id: Option<Uuid>) -> Result<Option<Vec<u8>>> {
-        Ok(Self::find_inline_data_slice(inline_data, version_id)?.map(<[u8]>::to_vec))
     }
 
     // Find version
@@ -1222,6 +1253,7 @@ impl FileMeta {
             version_id,
             FileInfoDecodeOptions {
                 read_data,
+                inline_owner: None,
                 include_free_versions,
                 all_parts,
                 include_part_checksums: true,
@@ -1243,6 +1275,7 @@ impl FileMeta {
             version_id,
             FileInfoDecodeOptions {
                 read_data,
+                inline_owner: None,
                 include_free_versions,
                 all_parts: true,
                 include_part_checksums: false,
@@ -1255,11 +1288,13 @@ impl FileMeta {
         volume: &str,
         path: &str,
         version_id: &str,
-        opts: FileInfoDecodeOptions,
+        opts: FileInfoDecodeOptions<'_>,
     ) -> Result<FileInfo> {
         Self::select_and_decode_fileinfo(
             self.versions.len(),
-            self.versions.iter().map(|ver| Ok((ver.header.clone(), ver.meta.as_slice()))),
+            self.versions
+                .iter()
+                .map(|ver| Ok((FileInfoSelectionHeader::from(&ver.header), ver.meta.as_slice()))),
             self.data.as_slice(),
             volume,
             path,
@@ -1281,7 +1316,7 @@ impl FileMeta {
         volume: &str,
         path: &str,
         version_id: &str,
-        opts: FileInfoDecodeOptions,
+        opts: FileInfoDecodeOptions<'_>,
     ) -> Result<FileInfo> {
         let vid = Self::parse_version_selector(version_id)?;
 
@@ -1308,7 +1343,21 @@ impl FileMeta {
         let mut cur = Cursor::new(meta);
         Self::select_and_decode_fileinfo(
             versions_len,
-            (0..versions_len).map(|_| Self::read_next_shallow_slice(meta, &mut cur, header_ver)),
+            (0..versions_len).map(|_| {
+                let (raw, body) = Self::read_next_raw_slices(meta, &mut cur)?;
+                let header = if header_ver == 3
+                    && let Some(fields) = parse_canonical_v3_header_fields(raw)
+                {
+                    FileInfoSelectionHeader {
+                        version_id: Some(Uuid::from_bytes(fields.uuid_bytes)),
+                        free: fields.flags & XL_FLAG_FREE_VERSION != 0,
+                        mod_time: SuccessorTime::Canonical(fields.unix_nanos),
+                    }
+                } else {
+                    FileInfoSelectionHeader::from(&Self::decode_shallow_header(header_ver, raw)?)
+                };
+                Ok((header, body))
+            }),
             inline_buf,
             volume,
             path,
@@ -1324,10 +1373,10 @@ impl FileMeta {
         volume: &str,
         path: &str,
         requested_version: Option<Uuid>,
-        opts: FileInfoDecodeOptions,
+        opts: FileInfoDecodeOptions<'_>,
     ) -> Result<FileInfo>
     where
-        I: IntoIterator<Item = Result<(FileMetaVersionHeader, &'a [u8])>>,
+        I: IntoIterator<Item = Result<(FileInfoSelectionHeader, &'a [u8])>>,
     {
         let vid = requested_version.unwrap_or_default();
         // A nil selector denotes the null version slot, which legacy metadata
@@ -1341,7 +1390,7 @@ impl FileMeta {
         };
 
         let mut is_latest = true;
-        let mut succ_mod_time = None;
+        let mut successor: Option<SuccessorTime> = None;
         let mut non_free_versions = versions_len;
 
         let mut found = false;
@@ -1351,7 +1400,7 @@ impl FileMeta {
         for item in versions {
             let (header, ver_meta) = item?;
 
-            if header.free_version() {
+            if header.free {
                 non_free_versions -= 1;
                 if opts.include_free_versions
                     && found_free_version.is_none()
@@ -1391,23 +1440,33 @@ impl FileMeta {
 
             if requested_version.is_some() && !matches_version(header.version_id) {
                 is_latest = false;
-                succ_mod_time = header.mod_time;
+                successor = Some(header.mod_time);
                 continue;
             }
 
             found = true;
+            let succ_mod_time = match successor.take() {
+                Some(time) => time.decode()?,
+                None => None,
+            };
 
             found_fi = Some(
                 FileMetaVersion::decode_fileinfo_from_slice(ver_meta, volume, path, opts.all_parts, opts.include_part_checksums)
                     .and_then(|mut fi| {
                         fi.is_latest = is_latest;
 
-                        if let Some(_d) = succ_mod_time {
-                            fi.successor_mod_time = succ_mod_time;
+                        if let Some(time) = succ_mod_time {
+                            fi.successor_mod_time = Some(time);
                         }
 
                         if opts.read_data && fi.inline_data() {
-                            fi.data = Self::find_inline_data_in_slice(inline_data, fi.version_id)?.map(bytes::Bytes::from);
+                            fi.data =
+                                Self::find_inline_data_slice(inline_data, fi.version_id)?.map(|shard| match opts.inline_owner {
+                                    Some(file) if file.len() - shard.len() <= MAX_RETAINED_INLINE_METADATA => {
+                                        file.slice_ref(shard)
+                                    }
+                                    _ => Bytes::copy_from_slice(shard),
+                                });
                         }
 
                         Ok(fi)
@@ -3207,6 +3266,108 @@ mod test {
         assert_eq!(selected.version_id, None);
     }
 
+    fn check_version_frames(buf: &[u8], offset: u64) {
+        fn read_one<'a>(cur: &mut Cursor<&'a [u8]>) -> Option<&'a [u8]> {
+            let len = rmp::decode::read_bin_len(cur).ok()? as usize;
+            let start = cur.position() as usize;
+            let bytes = cur.get_ref().get(start..start.checked_add(len)?)?;
+            cur.set_position((start + len) as u64);
+            Some(bytes)
+        }
+
+        let mut cur = Cursor::new(buf);
+        cur.set_position(offset);
+        let mut reference = cur.clone();
+        let expected = read_one(&mut reference).and_then(|h| read_one(&mut reference).map(|b| (h, b)));
+        let actual = FileMeta::read_next_raw_slices(buf, &mut cur).ok();
+        assert_eq!(actual, expected);
+        assert_eq!(cur.position(), reference.position());
+    }
+
+    #[test]
+    fn raw_version_slices_keep_frame_boundaries_and_partial_cursor_positions() {
+        for header in [0, 38, 255, 256] {
+            for body in [0, 1, 255, 256, 513, 65536] {
+                let mut bytes = vec![0xff];
+                rmp::encode::write_bin(&mut bytes, &vec![1; header]).expect("header");
+                let split = bytes.len();
+                rmp::encode::write_bin(&mut bytes, &vec![2; body]).expect("body");
+                let end = bytes.len();
+                bytes.extend_from_slice(&[0xc4, 0, 0xc4, 0]);
+                for len in (1..=split + 2).chain(end - 1..=bytes.len()) {
+                    check_version_frames(&bytes[..len], 1);
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn version_frames_match_the_decoder_with_partial_or_invalid_bodies(
+            header in vec(any::<u8>(), 0..300),
+            body in vec(any::<u8>(), 0..600),
+            cut in 0usize..920,
+            marker in any::<u8>(),
+        ) {
+            let mut buf = vec![0; 3];
+            rmp::encode::write_bin(&mut buf, &header).expect("header");
+            let split = buf.len();
+            rmp::encode::write_bin(&mut buf, &body).expect("body");
+            check_version_frames(&buf[..cut.min(buf.len())], 3);
+            buf[split] = marker;
+            check_version_frames(&buf, 3);
+            buf[3] = marker;
+            check_version_frames(&buf, 3);
+        }
+    }
+
+    #[test]
+    fn fileinfo_selection_keeps_successor_times_and_legacy_headers() {
+        let latest = Uuid::from_u128(11);
+        let older = Uuid::from_u128(12);
+        let now = OffsetDateTime::from_unix_timestamp_nanos(1_700_000_000_123_456_789).expect("test timestamp");
+        let mut fm = FileMeta::new();
+        for (idx, id) in [latest, older, Uuid::nil()].into_iter().enumerate() {
+            fm.add_version_filemata(version_for_ordering(
+                VersionType::Object,
+                id,
+                now - time::Duration::seconds(idx as i64),
+                idx as u8,
+            ))
+            .expect("add object version");
+        }
+
+        let raw = fm.marshal_msg().expect("encode version history");
+        for (bytes, selector) in [
+            (raw.as_slice(), String::new()),
+            (raw.as_slice(), older.to_string()),
+            (raw.as_slice(), Uuid::nil().to_string()),
+            (create_legacy_v1_object_xlmeta().expect("legacy object").as_slice(), String::new()),
+        ] {
+            let direct = get_file_info(
+                bytes,
+                "bucket",
+                "object",
+                &selector,
+                FileInfoOpts {
+                    data: true,
+                    include_free_versions: false,
+                    include_part_checksums: true,
+                },
+            )
+            .expect("direct fileinfo");
+            let loaded = FileMeta::load(bytes)
+                .expect("load metadata")
+                .into_fileinfo("bucket", "object", &selector, true, false, true)
+                .expect("materialized fileinfo");
+            assert_eq!(direct, loaded);
+            if selector == older.to_string() {
+                assert_eq!(direct.successor_mod_time, Some(now));
+                assert_eq!(direct.num_versions, 3);
+            }
+        }
+    }
+
     #[test]
     fn nil_version_selector_matches_only_the_null_slot() {
         let mod_time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid test timestamp");
@@ -3292,6 +3453,74 @@ mod test {
         // Test version merge functionality
         let merged = merge_file_meta_versions(1, false, 0, std::slice::from_ref(&fm.versions));
         assert!(!merged.is_empty(), "Merged output should contain versions");
+    }
+
+    #[test]
+    fn owned_read_reuses_only_a_dominant_inline_shard() -> Result<()> {
+        let options = |data| FileInfoOpts {
+            data,
+            include_free_versions: false,
+            include_part_checksums: false,
+        };
+        for (size, spare, shared) in [(65536, 0, true), (65536, 1, true), (65536, 2, false), (2048, 0, false)] {
+            let mut meta = FileMeta::new();
+            let mut fi = FileInfo::new("key", 2, 1);
+            fi.mod_time = Some(OffsetDateTime::from_unix_timestamp(1_700_000_000)?);
+            fi.set_inline_data();
+            fi.data = Some(Bytes::from(vec![0x52; size]));
+            meta.add_version(fi)?;
+            let mut raw = meta.marshal_msg()?;
+            let expected = get_file_info(&raw, "bucket", "key", "", options(true))?;
+            let mut file = Vec::with_capacity(raw.len() + spare);
+            file.extend_from_slice(&raw);
+            let address = file.as_ptr_range();
+            let actual = get_file_info_from_vec(file, "bucket", "key", "", options(true))?;
+            assert_eq!(actual.data, expected.data);
+            assert_eq!(actual.num_versions, expected.num_versions);
+            let shard = actual.data.expect("inline shard");
+            assert_eq!(address.contains(&shard.as_ptr()), shared, "size {size}, spare {spare}");
+            let header = get_file_info_from_vec(raw.clone(), "bucket", "key", "", options(false))?;
+            assert!(header.data.is_none());
+            raw.pop();
+            assert!(matches!(
+                get_file_info_from_vec(raw, "bucket", "key", "", options(true)),
+                Err(Error::FileCorrupt)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn owned_read_does_not_hold_the_other_inline_versions() -> Result<()> {
+        let mut meta = FileMeta::new();
+        for ordinal in 1..=2 {
+            let mut fi = FileInfo::new("key", 2, 1);
+            fi.mod_time = Some(OffsetDateTime::from_unix_timestamp(ordinal)?);
+            fi.version_id = Some(Uuid::from_u128(ordinal as u128));
+            fi.set_inline_data();
+            fi.data = Some(Bytes::from(vec![ordinal as u8; 32 * 1024]));
+            meta.add_version(fi)?;
+        }
+        for (selector, value) in [(Uuid::from_u128(1).to_string(), 1), (String::new(), 2)] {
+            let raw = meta.marshal_msg()?.into_boxed_slice().into_vec();
+            let address = raw.as_ptr_range();
+            let info = get_file_info_from_vec(
+                raw,
+                "bucket",
+                "key",
+                &selector,
+                FileInfoOpts {
+                    data: true,
+                    include_free_versions: false,
+                    include_part_checksums: true,
+                },
+            )?;
+            let shard = info.data.expect("selected shard");
+            assert_eq!(shard.as_ref(), vec![value; 32 * 1024]);
+            assert!(!address.contains(&shard.as_ptr()));
+            assert_eq!(info.num_versions, 2);
+        }
+        Ok(())
     }
 
     #[test]
@@ -4109,6 +4338,23 @@ mod test {
             ..Default::default()
         })
         .expect("delete marker should be added");
+
+        let raw = fm.marshal_msg().expect("encode free version");
+        let latest = get_file_info(
+            &raw,
+            "bucket",
+            "object",
+            "",
+            FileInfoOpts {
+                data: false,
+                include_free_versions: false,
+                include_part_checksums: false,
+            },
+        )
+        .expect("latest marker");
+        assert_eq!(latest.version_id, Some(delete_marker_id));
+        assert!(latest.deleted);
+        assert_eq!(latest.num_versions, 1);
 
         let versions = fm
             .get_file_info_versions("bucket", "object", false)

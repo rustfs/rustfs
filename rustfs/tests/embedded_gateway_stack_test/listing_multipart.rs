@@ -207,22 +207,33 @@ fn signed_reads_of_the_health_bucket_return_s3_data() {
 /// refuses with the same code and status.
 async fn the_listing_names_every_stored_key(server: RustFSServer) {
     create_bucket_in_the_store(LISTED_BUCKET).await;
+    let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
     let mut keys = Vec::new();
     for key in stored_keys() {
         if cfg!(target_os = "macos") && key.len() == 1024 {
             // macOS limits the complete disk path to 1016 bytes, below this S3 key boundary.
+            let mut data = PutObjReader::from_vec(b"payload".to_vec());
             let error = get_global_app_context()
                 .expect("embedded server context")
                 .object_store()
-                .put_object(
-                    LISTED_BUCKET,
-                    &key,
-                    &mut PutObjReader::from_vec(b"payload".to_vec()),
-                    &ObjectOptions::default(),
-                )
+                .put_object(LISTED_BUCKET, &key, &mut data, &ObjectOptions::default())
                 .await
                 .expect_err("macOS cannot establish the 1024-byte stored-key fixture");
             assert!(matches!(error, rustfs_ecstore::api::error::StorageError::FileNameTooLong), "{error:?}");
+            let rejected = client
+                .put_object()
+                .bucket(LISTED_BUCKET)
+                .key(&key)
+                .body(aws_sdk_s3::primitives::ByteStream::from_static(b"payload"))
+                .send()
+                .await
+                .expect_err("a path that the filesystem cannot store must not appear successful");
+            assert_eq!(refusal(&rejected), (Some("InvalidArgument".to_owned()), Some(400)));
+            let mut remaining = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut data.stream, &mut remaining)
+                .await
+                .expect("read the untouched PUT body");
+            assert_eq!(remaining, b"payload", "a known impossible destination must fail before staging");
             eprintln!("1024-byte stored-key row unavailable on macOS: full disk paths are limited to 1016 bytes");
         } else {
             put_in_the_store(LISTED_BUCKET, &key, None).await;
@@ -230,7 +241,6 @@ async fn the_listing_names_every_stored_key(server: RustFSServer) {
         }
     }
     keys.sort_unstable();
-    let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
 
     for (encoding, expected) in [
         (None, keys.to_vec()),

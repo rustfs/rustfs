@@ -33,6 +33,256 @@ async fn maintenance_fixture() -> (PreparedFixture, VectorMaintenanceJobSpec) {
 }
 
 #[tokio::test]
+async fn text_build_reclaims_an_expired_lease_only_for_the_same_unpublished_v3_head() {
+    recover_interrupted_text_build(None).await;
+}
+
+#[tokio::test]
+async fn text_build_recovers_an_expired_lease_after_publication() {
+    recover_interrupted_text_build(Some(CommitLogStatus::Committed)).await;
+}
+
+#[tokio::test]
+async fn text_build_recovery_finalizes_the_staged_receipt_before_recording_success() {
+    recover_interrupted_text_build(Some(CommitLogStatus::Staged)).await;
+}
+
+async fn recover_interrupted_text_build(publication: Option<CommitLogStatus>) {
+    let fixture = prepared_v3_fixture().await;
+    let entry = VectorCatalogEntry::from_entry(fixture.entry.clone()).expect("current v3 entry");
+    let head = entry.head();
+    let identity = head.resource_identity();
+    let resource = VectorMaintenanceResourceV1::try_new(identity, head.namespace(), head.name()).expect("resource");
+    let account = VectorMaintenanceExecutionIdentityV1::try_new("text-worker".into(), [7; 16]).expect("identity");
+    let semantic = VectorMaintenanceSemanticSpec::try_new(
+        resource,
+        VectorMaintenanceKind::TextBuild,
+        VectorMaintenanceOrigin::MetadataUpdate,
+        VectorMaintenanceInputV1::try_new(Some(VectorMaintenanceHeadV1::from_entry(&entry).expect("head")), None, None)
+            .expect("input"),
+        account.clone(),
+        None,
+        VectorMaintenancePolicyV1::try_new(900, 60, 2, 5, 300).expect("bounded retry policy"),
+    )
+    .expect("text job for a v3 index");
+    let spec = VectorMaintenanceJobSpec::from_semantic(semantic).expect("stable job identity");
+    let store = &fixture.store;
+    let queued = store.create_vector_maintenance_job(spec.clone()).await.expect("queue");
+    let observed = store
+        .read_vector_maintenance_resource(identity, head.namespace(), head.name())
+        .await
+        .expect("observe");
+    let claim = async |snapshot: &VectorMaintenanceJobSnapshot| {
+        store
+            .claim_vector_maintenance_job(
+                identity,
+                spec.job_id,
+                VectorMaintenanceClaimCondition::from_snapshot(snapshot, observed.clone()),
+                VectorMaintenanceWorker::try_new("test-node".into(), Uuid::new_v4(), account.clone()).expect("worker"),
+                Uuid::new_v4(),
+            )
+            .await
+    };
+    let VectorMaintenanceClaimOutcome::Acquired(first) = claim(&queued).await.expect("first claim") else {
+        panic!("expected first claim");
+    };
+    assert!(matches!(
+        claim(first.snapshot()).await.expect("live competitor"),
+        VectorMaintenanceClaimOutcome::NotEligible(VectorMaintenanceNotEligible::Owned)
+    ));
+    let mut expired = first.snapshot().job.clone();
+    let expires_at = OffsetDateTime::now_utc() - Duration::seconds(1);
+    let heartbeat_at =
+        expires_at - Duration::seconds(i64::try_from(expired.policy.lease_timeout_seconds).expect("bounded lease"));
+    let lease = expired.lease.as_mut().expect("claimed lease");
+    lease.claimed_at = maintenance_format_time(heartbeat_at);
+    lease.heartbeat_at = maintenance_format_time(heartbeat_at);
+    lease.expires_at = maintenance_format_time(expires_at);
+    expired.created_at = maintenance_format_time(heartbeat_at);
+    expired.updated_at = maintenance_format_time(heartbeat_at);
+    let revision = expired.revision;
+    maintenance_stamp(
+        &mut expired,
+        "RECOVER",
+        Some(revision),
+        serde_json::json!({"fixture":"expired-text-build"}),
+    )
+    .expect("stamp expiry");
+    let path = store
+        .paths
+        .vector_maintenance_job_path(identity, spec.job_id)
+        .expect("job path");
+    fixture
+        .backend
+        .seed_object(
+            RUSTFS_META_BUCKET,
+            &path,
+            encode_vector_maintenance_record(&expired).expect("expired job"),
+        )
+        .await;
+    let current = store
+        .read_vector_maintenance_job(identity, spec.job_id)
+        .await
+        .expect("reopen")
+        .expect("durable job");
+    if publication.is_some() {
+        let commit_id = vector_maintenance_stage_commit_id(spec.job_id, 1, "text-build").expect("published stage");
+        resolve_text_batch(&fixture, &entry, &current, &account, commit_id.as_str(), publication).await;
+        return;
+    }
+    assert!(matches!(claim(first.snapshot()).await, Err(TableCatalogStoreError::Conflict(_))));
+    let VectorMaintenanceClaimOutcome::Acquired(second) = claim(&current).await.expect("recover expired claim") else {
+        panic!("expected second claim");
+    };
+    assert_eq!(second.lease().attempt(), 2);
+    assert_ne!(first.lease().lease_id(), second.lease().lease_id());
+    assert_ne!(
+        vector_maintenance_stage_commit_id(spec.job_id, 1, "text-build").expect("first stage"),
+        vector_maintenance_stage_commit_id(spec.job_id, 2, "text-build").expect("retry stage")
+    );
+
+    // An unchanged checkpoint must remain recoverable even after exhausting a job.
+    let mut interrupted = second.snapshot().job.clone();
+    interrupted.state = VectorMaintenanceJobState::RecoveryRequired;
+    interrupted.failure = Some(VectorMaintenanceFailureCode::StorageUnavailable);
+    let revision = interrupted.revision;
+    maintenance_stamp(
+        &mut interrupted,
+        "FINISH",
+        Some(revision),
+        serde_json::json!({"fixture":"interrupted-text-build"}),
+    )
+    .expect("stamp interruption");
+    fixture
+        .backend
+        .seed_object(
+            RUSTFS_META_BUCKET,
+            &path,
+            encode_vector_maintenance_record(&interrupted).expect("exhausted job"),
+        )
+        .await;
+    let retry = store
+        .create_vector_text_job(interrupted.semantic_spec())
+        .await
+        .expect("issue a fresh job");
+    assert_ne!(retry.job.job_id, interrupted.job_id);
+    assert_eq!(retry.job.input, interrupted.input);
+    assert_eq!(retry.job.state, VectorMaintenanceJobState::Queued);
+
+    // A foreground write supersedes the interrupted attempt before any stage
+    // log exists. Resolve its record without changing the newer head.
+    let interrupted = store
+        .read_vector_maintenance_job(identity, spec.job_id)
+        .await
+        .expect("reopen")
+        .expect("interrupted job");
+    resolve_text_batch(&fixture, &entry, &interrupted, &account, &Uuid::new_v4().to_string(), None).await;
+}
+
+async fn resolve_text_batch(
+    fixture: &PreparedFixture,
+    entry: &VectorCatalogEntry,
+    previous: &VectorMaintenanceJobSnapshot,
+    account: &VectorMaintenanceExecutionIdentityV1,
+    commit_id: &str,
+    publication: Option<CommitLogStatus>,
+) {
+    let operation = if publication.is_some() { "text-build" } else { "append" };
+    let store = &fixture.store;
+    let head = entry.head();
+    let identity = head.resource_identity();
+    let candidate =
+        crate::tests::prepared_commit::prepared_candidate_for_operation(fixture, commit_id, b"after-interruption", operation)
+            .await;
+    let (guard, _) = store
+        .begin_vector_operation(&fixture.bucket, head.namespace(), head.name())
+        .await
+        .expect("write guard");
+    let committed = store
+        .commit_vector_prepared_with_guard(&guard, candidate, entry.definition())
+        .await
+        .expect("advance head");
+    drop(guard);
+    if publication == Some(CommitLogStatus::Staged) {
+        let mut staged = committed.commit_log.clone();
+        staged.status = CommitLogStatus::Staged;
+        let path = store
+            .paths
+            .commit_log_entry_path(identity.storage_bucket_id(), identity.table_id().as_str(), commit_id);
+        fixture
+            .backend
+            .seed_object(RUSTFS_META_BUCKET, &path, serde_json::to_vec(&staged).expect("staged log"))
+            .await;
+    }
+    let newer = store
+        .read_vector_maintenance_resource(identity, head.namespace(), head.name())
+        .await
+        .expect("newer head");
+    let resolution = store
+        .claim_vector_maintenance_job(
+            identity,
+            previous.job.job_id,
+            VectorMaintenanceClaimCondition::from_snapshot(previous, newer.clone()),
+            VectorMaintenanceWorker::try_new("recovery".into(), Uuid::new_v4(), account.clone()).expect("recovery worker"),
+            Uuid::new_v4(),
+        )
+        .await
+        .expect("resolve superseded job");
+    let VectorMaintenanceClaimOutcome::Replay(finished) = resolution else {
+        panic!("expected a resolved result");
+    };
+    assert_eq!(finished.job.state, VectorMaintenanceJobState::Succeeded);
+    let receipt =
+        CatalogMetadataRef::try_from(finished.job.result_ref.as_ref().expect("result reference")).expect("exact reference");
+    let proof = store.maintenance_read_ref(&receipt).await.expect("verified result");
+    let result = decode_vector_maintenance_record::<VectorMaintenanceResultV1>(&proof.data).expect("result");
+    if operation == "text-build" {
+        assert_eq!(result.effect, VectorMaintenanceResultEffect::Published);
+        assert_eq!(result.stages.len(), 1);
+        assert_eq!(result.stages[0].commit_id, commit_id);
+        assert_eq!(result.stages[0].commit_ref.as_ref(), result.commit_refs.first());
+        let exact = CatalogMetadataRef::try_from(&result.commit_refs[0]).expect("stage receipt");
+        let saved = store.maintenance_read_ref(&exact).await.expect("stable final reference");
+        let log: CommitLogEntry = serde_json::from_slice(&saved.data).expect("stage log");
+        assert_eq!(log.status, CommitLogStatus::Committed);
+        assert_eq!(log, committed.commit_log);
+        let before = fixture.backend.list_call_count().await;
+        store
+            .maintenance_verify_stages(&committed.table, &previous.job, &result.stages)
+            .await
+            .expect("current stage");
+        assert_eq!(fixture.backend.list_call_count().await, before);
+        let mut different = committed.table.clone();
+        different.version_token = Uuid::new_v4().to_string();
+        assert!(
+            store
+                .maintenance_verify_stages(&different, &previous.job, &result.stages)
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.backend.list_call_count().await, before);
+        different.generation += 1;
+        assert!(
+            store
+                .maintenance_verify_stages(&different, &previous.job, &result.stages)
+                .await
+                .is_err()
+        );
+        assert!(fixture.backend.list_call_count().await > before);
+    } else {
+        assert_eq!(result.effect, VectorMaintenanceResultEffect::NoWork);
+        assert_eq!(result.reason, Some(VectorMaintenanceNoWorkReason::Superseded));
+    }
+    assert_eq!(
+        store
+            .read_vector_maintenance_resource(identity, head.namespace(), head.name())
+            .await
+            .expect("read after resolution"),
+        newer
+    );
+}
+
+#[tokio::test]
 async fn object_maintenance_job_replay_preserves_revision_and_single_write() {
     let (fixture, spec) = maintenance_fixture().await;
     let first = fixture.store.create_vector_maintenance_job(spec.clone()).await.unwrap();

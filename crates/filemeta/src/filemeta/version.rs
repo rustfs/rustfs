@@ -759,8 +759,8 @@ impl FileMetaVersion {
                             }
                             b"MTime" => {
                                 let nanos: i64 = rmp::decode::read_int(&mut cur)?;
-                                s.has_mod_time =
-                                    OffsetDateTime::from_unix_timestamp_nanos(nanos as i128)? != OffsetDateTime::UNIX_EPOCH;
+                                // Signed 64-bit nanoseconds span 1677–2262. Only the epoch decodes as absent.
+                                s.has_mod_time = nanos != 0;
                             }
                             b"MetaSys" => {
                                 (
@@ -1715,6 +1715,15 @@ pub(crate) fn parse_canonical_v3_header_fields(buf: &[u8]) -> Option<CanonicalV3
 }
 
 impl FileMetaVersionHeader {
+    pub(super) fn canonical_mod_time(unix_nanos: i64) -> Result<Option<OffsetDateTime>> {
+        if unix_nanos == 0 {
+            return Ok(None);
+        }
+        let secs = unix_nanos.div_euclid(1_000_000_000);
+        let subsec_nanos = u32::try_from(unix_nanos.rem_euclid(1_000_000_000)).unwrap_or(0);
+        Ok(Some(OffsetDateTime::from_unix_timestamp(secs)?.replace_nanosecond(subsec_nanos)?))
+    }
+
     fn reset_for_unmarshal(&mut self) {
         self.version_id = None;
         self.mod_time = None;
@@ -1804,6 +1813,31 @@ impl FileMetaVersionHeader {
         let mut wr = Vec::with_capacity(42);
         self.encode_to(&mut wr)?;
         Ok(wr)
+    }
+
+    pub(super) fn append_bin_to(&self, wr: &mut Vec<u8>) -> Result<()> {
+        let ty = self.version_type.to_u8();
+        if (ty | self.flags | self.ec_n | self.ec_m) < 0x80 {
+            // Bin8 containing the exact 38-byte layout read by parse_canonical_v3_header_fields.
+            let mut bin = [0; 40];
+            bin[..5].copy_from_slice(&[0xc4, 38, 0x97, 0xc4, 16]);
+            bin[5..21].copy_from_slice(self.version_id.unwrap_or_default().as_bytes());
+            bin[21] = 0xd3;
+            let nanos = self.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH).unix_timestamp_nanos() as i64;
+            bin[22..30].copy_from_slice(&nanos.to_be_bytes());
+            bin[30..32].copy_from_slice(&[0xc4, 4]);
+            bin[32..36].copy_from_slice(&self.signature);
+            bin[36..].copy_from_slice(&[ty, self.flags, self.ec_n, self.ec_m]);
+            wr.extend_from_slice(&bin);
+            return Ok(());
+        }
+
+        // Larger values need a uint8 marker, so backfill the variable length.
+        rmp::encode::write_bin_len(wr, 0)?;
+        let start = wr.len();
+        self.encode_to(wr)?;
+        wr[start - 1] = u8::try_from(wr.len() - start).map_err(Error::other)?;
+        Ok(())
     }
 
     pub fn encode_to<W: std::io::Write>(&self, wr: &mut W) -> Result<()> {
@@ -1896,13 +1930,7 @@ impl FileMetaVersionHeader {
 
     pub fn unmarshal_msg(&mut self, buf: &[u8]) -> Result<u64> {
         if let Some(fields) = parse_canonical_v3_header_fields(buf) {
-            let mod_time = if fields.unix_nanos == 0 {
-                None
-            } else {
-                let secs = fields.unix_nanos.div_euclid(1_000_000_000);
-                let subsec_nanos = u32::try_from(fields.unix_nanos.rem_euclid(1_000_000_000)).unwrap_or(0);
-                Some(OffsetDateTime::from_unix_timestamp(secs)?.replace_nanosecond(subsec_nanos)?)
-            };
+            let mod_time = Self::canonical_mod_time(fields.unix_nanos)?;
             self.version_id = Some(Uuid::from_bytes(fields.uuid_bytes));
             self.mod_time = mod_time;
             self.signature = fields.signature;
@@ -4359,19 +4387,32 @@ pub struct FileInfoOpts {
     pub include_part_checksums: bool,
 }
 
+/// Decode a local file and reuse its buffer for a large inline shard. Limit the
+/// retained metadata to 1 KiB and avoid pinning spare capacity on oversized reads.
+pub fn get_file_info_from_vec(buf: Vec<u8>, volume: &str, path: &str, version_id: &str, opts: FileInfoOpts) -> Result<FileInfo> {
+    // A local read reserves one extra byte for EOF. Keep at most one eighth
+    // of the file as metadata, even when the inline shard itself is tiny.
+    if !opts.data || buf.len() < 8 * MAX_RETAINED_INLINE_METADATA || buf.capacity() - buf.len() > 1 {
+        return get_file_info(&buf, volume, path, version_id, opts);
+    }
+    let file = Bytes::from(buf);
+    FileMeta::decode_fileinfo_from_buf(&file, volume, path, version_id, opts.decode_options(Some(&file)))
+}
+
 pub fn get_file_info(buf: &[u8], volume: &str, path: &str, version_id: &str, opts: FileInfoOpts) -> Result<FileInfo> {
-    FileMeta::decode_fileinfo_from_buf(
-        buf,
-        volume,
-        path,
-        version_id,
+    FileMeta::decode_fileinfo_from_buf(buf, volume, path, version_id, opts.decode_options(None))
+}
+
+impl FileInfoOpts {
+    fn decode_options(self, inline_owner: Option<&Bytes>) -> FileInfoDecodeOptions<'_> {
         FileInfoDecodeOptions {
-            read_data: opts.data,
-            include_free_versions: opts.include_free_versions,
+            read_data: self.data,
+            inline_owner,
+            include_free_versions: self.include_free_versions,
             all_parts: true,
-            include_part_checksums: opts.include_part_checksums,
-        },
-    )
+            include_part_checksums: self.include_part_checksums,
+        }
+    }
 }
 
 async fn read_more<R: AsyncRead + Unpin>(
@@ -5183,6 +5224,33 @@ mod tests {
         assert_eq!(decoded.flags, expected.flags);
         assert_eq!(decoded.ec_n, 0);
         assert_eq!(decoded.ec_m, 0);
+    }
+
+    #[test]
+    fn shallow_header_bin_matches_the_messagepack_encoder() -> Result<()> {
+        let check = |header: FileMetaVersionHeader| -> Result<()> {
+            let mut expected = vec![0xaa];
+            rmp::encode::write_bin(&mut expected, &header.marshal_msg()?)?;
+            let mut actual = vec![0xaa];
+            header.append_bin_to(&mut actual)?;
+            assert_eq!(actual, expected, "{header:?}");
+            Ok(())
+        };
+
+        check(FileMetaVersionHeader::default())?;
+        check(sample_header())?;
+        for (flags, ec_n, ec_m) in [(127, 127, 127), (128, 1, 2), (3, 128, 4), (5, 6, 128), (255, 255, 255)] {
+            check(FileMetaVersionHeader {
+                version_id: Some(Uuid::nil()),
+                mod_time: Some(OffsetDateTime::from_unix_timestamp_nanos(-1)?),
+                version_type: VersionType::Delete,
+                flags,
+                ec_n,
+                ec_m,
+                ..sample_header()
+            })?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -6708,6 +6776,27 @@ mod tests {
 
         assert_eq!(decoded, stat);
         assert!(decoded.mod_time.is_none(), "absent mod_time must not become Some(UNIX_EPOCH)");
+    }
+
+    #[test]
+    fn inspect_v2_object_slice_agrees_with_full_decoder_at_mtime_boundaries() {
+        for nanos in [i64::MIN, -1_000_000_001, -1, 0, 1, 999_999_999, i64::MAX] {
+            let mut object = signed_object();
+            object.mod_time = Some(OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos)).expect("i64 nanoseconds fit"));
+            let bytes = FileMetaVersion {
+                version_type: VersionType::Object,
+                object: Some(object),
+                ..Default::default()
+            }
+            .marshal_msg()
+            .expect("encode timestamp");
+            let mut decoded = FileMetaVersion::default();
+            decoded.unmarshal_msg(&bytes).expect("decode timestamp");
+            assert_eq!(FileMetaVersion::try_from(bytes.as_slice()).is_ok(), nanos != 0);
+            let time = decoded.object.expect("versioned object").mod_time;
+            assert_eq!(time.map(|t| t.unix_timestamp_nanos()), (nanos != 0).then_some(i128::from(nanos)));
+            assert_eq!(FileMetaVersion::inspect_v2_object_slice(&bytes).is_ok(), time.is_some(), "nanos={nanos}");
+        }
     }
 
     #[test]

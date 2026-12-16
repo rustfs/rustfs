@@ -1012,6 +1012,30 @@ fn adaptive_duplex_buffer_size(object_size: i64) -> usize {
     target.min(object_cap.max(64 * KB)).min(configured)
 }
 
+fn adaptive_get_duplex_capacity(
+    object_size: i64,
+    class: GetCodecStreamingObjectClass,
+    opts: &ObjectOptions,
+    disks: &[Option<DiskStore>],
+    budget: &read_budget::InFlightReadBudget,
+) -> usize {
+    let capacity = adaptive_duplex_buffer_size(object_size);
+    // The producer has not started yet. Reservations here belong to other
+    // reads. Keep the larger read-ahead window for an isolated request.
+    if (2_097_153..=8_388_608).contains(&object_size)
+        && class == GetCodecStreamingObjectClass::PlainSinglePart
+        && opts.part_number.is_none()
+        && opts.get_object_sink.is_none()
+        && disks.len() >= 4
+        && budget.in_flight_bytes() >= 2 * 1024 * 1024
+        && disks.iter().all(|disk| disk.as_ref().is_some_and(|disk| disk.is_local()))
+    {
+        capacity.min(256 * 1024)
+    } else {
+        capacity
+    }
+}
+
 // ============================================================================
 // GET Optimization Configuration
 //
@@ -5145,6 +5169,9 @@ pub struct SetDisks {
     get_object_metadata_cache: moka::future::Cache<GetObjectMetadataCacheKey, Arc<GetObjectMetadataCacheEntry>>,
     get_object_metadata_cache_hash_builder: std::collections::hash_map::RandomState,
     get_object_metadata_cache_generations: Arc<[AtomicU64]>,
+    /// Advisory only. A cold, stale or colliding hint can change where the
+    /// next shard is placed, never the version selected or committed.
+    versioned_put_history: moka::sync::Cache<u64, usize>,
     /// GET codecs keyed by every persisted layout dimension that affects
     /// decoding. Clones of a set share the memoized shells.
     erasure_cache: Arc<ErasureCache>,
@@ -6334,6 +6361,10 @@ impl SetDisks {
                 .time_to_live(GET_OBJECT_METADATA_CACHE_TTL)
                 .build(),
             get_object_metadata_cache_hash_builder: std::collections::hash_map::RandomState::new(),
+            versioned_put_history: moka::sync::Cache::builder()
+                .max_capacity(4096)
+                .time_to_idle(Duration::from_secs(300))
+                .build(),
             get_object_metadata_cache_generations: Arc::from(
                 (0..usize::from(GET_OBJECT_METADATA_CACHE_FENCE_SHARDS))
                     .map(|_| AtomicU64::new(0))

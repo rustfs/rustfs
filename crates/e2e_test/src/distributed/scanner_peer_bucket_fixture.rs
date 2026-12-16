@@ -554,11 +554,13 @@ impl PeerBucketRun {
         let volumes = (0..4)
             .flat_map(|drive| {
                 let peer_addresses = &peer_addresses;
-                dist.cluster
-                    .nodes
-                    .iter()
-                    .enumerate()
-                    .map(move |(index, node)| format!("http://{}{}", peer_addresses[index], node.data_dirs[drive]))
+                dist.cluster.nodes.iter().enumerate().map(move |(index, node)| {
+                    format!(
+                        "http://{}{}",
+                        peer_addresses[index],
+                        crate::common::volume_url_path(&node.data_dirs[drive])
+                    )
+                })
             })
             .collect::<Vec<_>>()
             .join(" ");
@@ -640,8 +642,9 @@ impl PeerBucketRun {
                 .flat_map(|(node_index, node)| {
                     let peer_addresses = &peer_addresses;
                     node.data_dirs.iter().filter_map(move |path| {
-                        (endpoint.trim_end_matches('/') == format!("http://{}{}", peer_addresses[node_index], path))
-                            .then_some((node_index, path))
+                        (endpoint.trim_end_matches('/')
+                            == format!("http://{}{}", peer_addresses[node_index], crate::common::volume_url_path(path)))
+                        .then_some((node_index, path))
                     })
                 })
                 .collect::<Vec<_>>();
@@ -963,8 +966,8 @@ impl PeerBucketRun {
     }
 
     pub fn kill_at(&mut self, node: usize, gate: &Value) -> TestResult<Value> {
-        if !cfg!(unix) {
-            return Err("scanner crash windows require Unix SIGKILL semantics".into());
+        if !cfg!(any(unix, windows)) {
+            return Err("scanner crash tests require forced process termination".into());
         }
         let pid = self.pid(node)?;
         if gate["armed"] != true || gate["pid"].as_u64() != Some(u64::from(pid)) {
@@ -976,10 +979,20 @@ impl PeerBucketRun {
             .as_mut()
             .ok_or("crash target process disappeared")?;
         if process.try_wait()?.is_some() {
-            return Err("crash target exited before SIGKILL".into());
+            return Err("crash target exited before forced termination".into());
         }
-        process.kill()?;
-        let status = process.wait()?;
+        #[cfg(windows)]
+        let status = {
+            crate::common::control_windows_child(process, "crash")?;
+            process
+                .try_wait()?
+                .ok_or("scanner crash helper returned before process exit")?
+        };
+        #[cfg(not(windows))]
+        let status = {
+            process.kill()?;
+            process.wait()?
+        };
         #[cfg(unix)]
         {
             use std::os::unix::process::ExitStatusExt;
@@ -987,10 +1000,16 @@ impl PeerBucketRun {
                 return Err(format!("scanner crash did not terminate with SIGKILL: {status}").into());
             }
         }
+        #[cfg(windows)]
+        if status.code() != Some(0x5253_4653) {
+            return Err(format!("scanner crash did not terminate with the injected exit code: {status}").into());
+        }
         self.dist.cluster.nodes[node].process = None;
         Ok(
-            json!({"node": node, "pid": pid, "signal": 9, "wait_status": status.to_string(), "gate": gate,
-            "drives": drives, "direct_address": self.dist.cluster.nodes[node].address, "peer_address": self.peer_address(node)}),
+            json!({"node": node, "pid": pid, "signal": cfg!(unix).then_some(9), "exit_code": status.code(),
+            "termination": if cfg!(windows) { "TerminateProcess" } else { "SIGKILL" },
+            "wait_status": status.to_string(), "gate": gate, "drives": drives,
+            "direct_address": self.dist.cluster.nodes[node].address, "peer_address": self.peer_address(node)}),
         )
     }
 

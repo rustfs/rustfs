@@ -211,26 +211,29 @@ impl QuotaLedger {
     }
 
     fn reap_candidates(&self, now: i64) -> (Vec<Uuid>, Option<Uuid>) {
-        let aged = self
-            .reservations
-            .iter()
-            .filter(|(_, reservation)| reservation.is_aged(now))
-            .map(|(operation_id, _)| *operation_id)
-            .collect::<Vec<_>>();
-        let start = self
-            .reap_cursor
-            .and_then(|cursor| aged.iter().position(|operation_id| *operation_id > cursor))
-            .unwrap_or(0);
-        let candidates = aged
-            .iter()
-            .cycle()
-            .skip(start)
-            .take(aged.len().min(MAX_ORPHAN_PROBES_PER_WRITE))
-            .copied()
-            .collect::<Vec<_>>();
-        let next_cursor = candidates.last().copied();
-        (candidates, next_cursor)
+        reap_candidates(&self.reservations, self.reap_cursor, now)
     }
+}
+
+fn reap_candidates(
+    reservations: &BTreeMap<Uuid, PersistedReservation>,
+    cursor: Option<Uuid>,
+    now: i64,
+) -> (Vec<Uuid>, Option<Uuid>) {
+    use std::ops::Bound::{Excluded, Unbounded};
+
+    // Start strictly after the last probe, even if the cursor was reaped.
+    // Wrap once so a short batch never visits a reservation twice.
+    let suffix = reservations.range((cursor.map_or(Unbounded, Excluded), Unbounded));
+    let prefix = cursor.into_iter().flat_map(|id| reservations.range(..=id));
+    let candidates = suffix
+        .chain(prefix)
+        .filter(|(_, reservation)| reservation.is_aged(now))
+        .take(MAX_ORPHAN_PROBES_PER_WRITE)
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
+    let next_cursor = candidates.last().copied();
+    (candidates, next_cursor)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -450,25 +453,7 @@ impl QuotaShardLedger {
     }
 
     fn reap_candidates(&self, now: i64) -> (Vec<Uuid>, Option<Uuid>) {
-        let aged = self
-            .reservations
-            .iter()
-            .filter(|(_, reservation)| reservation.is_aged(now))
-            .map(|(operation_id, _)| *operation_id)
-            .collect::<Vec<_>>();
-        let start = self
-            .reap_cursor
-            .and_then(|cursor| aged.iter().position(|operation_id| *operation_id > cursor))
-            .unwrap_or(0);
-        let candidates = aged
-            .iter()
-            .cycle()
-            .skip(start)
-            .take(aged.len().min(MAX_ORPHAN_PROBES_PER_WRITE))
-            .copied()
-            .collect::<Vec<_>>();
-        let next_cursor = candidates.last().copied();
-        (candidates, next_cursor)
+        reap_candidates(&self.reservations, self.reap_cursor, now)
     }
 }
 
@@ -483,6 +468,7 @@ pub(crate) struct QuotaContext {
     reservation_protocol: Option<u32>,
     snapshot_admission: Option<QuotaAdmission>,
     legacy_data_movement: bool,
+    plain_overwrite: bool,
     metadata_guard: Option<Arc<NamespaceLockGuard>>,
     pool_index: Option<usize>,
     set_index: Option<usize>,
@@ -540,19 +526,13 @@ impl QuotaContext {
                 set_index: self.set_index,
                 commit_started: false,
             };
-            // The commit owner and settlement retries may run in detached tasks.
-            let diagnostic_span = if crate::set_disk::is_object_lock_diag_enabled() {
-                Span::current()
-            } else {
-                Span::none()
-            };
             let data = Arc::new(LedgerReservationData {
                 store,
                 bucket: self.bucket,
                 ledger_object: self.ledger_object,
                 operation_id,
                 reservation,
-                diagnostic_span,
+                diagnostic_span: quota_diagnostic_span(),
                 operation_guard,
             });
             let (reply, receiver) = oneshot::channel();
@@ -571,6 +551,15 @@ impl QuotaContext {
                 .await
                 .map_err(|err| StorageError::other_with_context("quota ledger reservation task failed", err))?
         })
+    }
+}
+
+// Marker and settlement tasks can run outside the original request.
+fn quota_diagnostic_span() -> Span {
+    if crate::set_disk::is_object_lock_diag_enabled() {
+        Span::current()
+    } else {
+        Span::none()
     }
 }
 
@@ -595,7 +584,9 @@ fn reserve_sharded(context: QuotaContext, old_size: u64, new_size: u64) -> BoxFu
             commit_started: false,
         };
         let metadata_guard = context.metadata_guard;
-        let data = ShardedReservationData {
+        let mut data = ShardedReservationData {
+            diagnostic_span: quota_diagnostic_span(),
+            ledger_unchanged: false,
             store: Arc::clone(&store),
             bucket: context.bucket,
             ledger_object: context.ledger_object,
@@ -604,6 +595,7 @@ fn reserve_sharded(context: QuotaContext, old_size: u64, new_size: u64) -> BoxFu
             shard_index,
             bucket_incarnation,
             quota_revision,
+            quota_limit,
             operation_id,
             reservation,
         };
@@ -640,12 +632,15 @@ fn reserve_sharded(context: QuotaContext, old_size: u64, new_size: u64) -> BoxFu
             if exclusive {
                 fence_namespace_mutations(&store, RUSTFS_META_BUCKET, &data.allocator_object, None).await?;
             }
-            let mut allocator = match load_allocator_locked(Arc::clone(&store), &data.allocator_object).await {
-                Ok(allocator) if allocator.matches(bucket_incarnation, quota_revision, quota_limit) => allocator,
-                Ok(allocator) if !allocator.grants.is_empty() => return Err(StorageError::PartMissingOrCorrupt),
-                Ok(_) | Err(StorageError::ConfigNotFound) if exclusive => {
-                    bootstrap_sharded_allocator(&data, growth, quota_limit, &allocator_guard).await?
+            let (mut allocator, missing) = match load_allocator_locked(Arc::clone(&store), &data.allocator_object).await {
+                Ok(allocator) if allocator.matches(bucket_incarnation, quota_revision, quota_limit) => {
+                    (allocator, MissingShard::Recover(&data.bucket))
                 }
+                Ok(allocator) if !allocator.grants.is_empty() => return Err(StorageError::PartMissingOrCorrupt),
+                Ok(_) | Err(StorageError::ConfigNotFound) if exclusive => (
+                    bootstrap_sharded_allocator(&data, growth, &allocator_guard).await?,
+                    MissingShard::FreshBootstrap,
+                ),
                 Ok(_) | Err(StorageError::ConfigNotFound) => {
                     exclusive = true;
                     continue;
@@ -665,7 +660,7 @@ fn reserve_sharded(context: QuotaContext, old_size: u64, new_size: u64) -> BoxFu
                 bucket_incarnation,
                 quota_revision,
                 data.shard_index,
-                true,
+                missing,
                 &allocator,
             )
             .await?;
@@ -738,8 +733,22 @@ fn reserve_sharded(context: QuotaContext, old_size: u64, new_size: u64) -> BoxFu
                 fence_namespace_mutations(&store, RUSTFS_META_BUCKET, &data.shard_object, None).await?;
             }
             check_guards(&shard_guard)?;
-            shard.reserve(data.operation_id, data.reservation.clone())?;
-            save_shard_locked(Arc::clone(&store), &data.shard_object, &shard, &shard_guard, &allocator_guard).await?;
+            // A locked replacement of a live, unversioned key at the same logical
+            // size leaves both its shard and every recount unchanged, even on abort.
+            // Keep the operation and metadata guards and recheck before publication.
+            data.ledger_unchanged = context.plain_overwrite
+                && old_size != 0
+                && old_size == new_size
+                && !exclusive
+                && !shard_created
+                && !shard.admission_revision.is_nil()
+                && !shard.reconcile_required
+                && shard.reservations.is_empty()
+                && shard.accounted_usage >= old_size;
+            if !data.ledger_unchanged {
+                shard.reserve(data.operation_id, data.reservation.clone())?;
+                save_shard_locked(Arc::clone(&store), &data.shard_object, &shard, &shard_guard, &allocator_guard).await?;
+            }
             return Ok(QuotaReservation {
                 ledger: Some(ReservationLedgerData::Sharded(Arc::new(data))),
                 shard_operation_guard: Some(operation_guard),
@@ -766,6 +775,8 @@ enum ReservationLedgerData {
 }
 
 struct ShardedReservationData {
+    diagnostic_span: Span,
+    ledger_unchanged: bool,
     store: Arc<ECStore>,
     bucket: String,
     ledger_object: String,
@@ -774,6 +785,7 @@ struct ShardedReservationData {
     shard_index: u16,
     bucket_incarnation: Uuid,
     quota_revision: OffsetDateTime,
+    quota_limit: u64,
     operation_id: Uuid,
     reservation: PersistedReservation,
 }
@@ -825,9 +837,9 @@ impl QuotaReservation {
         Box::pin(async move {
             match self.ledger.as_ref() {
                 Some(ReservationLedgerData::Single(data)) => {
-                    v1_ledger_update(data, V1LedgerUpdateKind::MarkCommitStarted, self.metadata_guard.as_ref()).await?;
+                    v1_ledger_update(data, LedgerUpdateKind::MarkCommitStarted, self.metadata_guard.as_ref()).await?;
                 }
-                Some(ReservationLedgerData::Sharded(data)) => mark_commit_started_sharded(data).await?,
+                Some(ReservationLedgerData::Sharded(data)) => update_sharded(data, LedgerUpdateKind::MarkCommitStarted).await?,
                 None => {}
             }
             self.state = ReservationState::CommitStarted;
@@ -965,6 +977,7 @@ pub(crate) fn begin<'a>(
                 reservation_protocol: None,
                 snapshot_admission: None,
                 legacy_data_movement: false,
+                plain_overwrite: false,
                 metadata_guard: None,
                 pool_index: None,
                 set_index: None,
@@ -983,6 +996,7 @@ pub(crate) fn begin<'a>(
                 reservation_protocol: None,
                 snapshot_admission: Some(snapshot_admission),
                 legacy_data_movement: false,
+                plain_overwrite: false,
                 metadata_guard: None,
                 pool_index: Some(pool_index),
                 set_index: Some(set_index),
@@ -1001,6 +1015,7 @@ pub(crate) fn begin<'a>(
                 reservation_protocol: None,
                 snapshot_admission: None,
                 legacy_data_movement: false,
+                plain_overwrite: false,
                 metadata_guard: None,
                 pool_index: None,
                 set_index: None,
@@ -1165,6 +1180,12 @@ pub(crate) fn begin<'a>(
             reservation_protocol,
             snapshot_admission,
             legacy_data_movement,
+            plain_overwrite: !data_movement
+                && !opts.replication_request
+                && !opts.versioned
+                && !opts.version_suspended
+                && opts.version_id.is_none()
+                && !opts.delete_marker,
             metadata_guard: Some(metadata_guard),
             pool_index: Some(pool_index),
             set_index: Some(set_index),
@@ -1219,18 +1240,18 @@ fn settle<'a>(
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
         match ledger {
-            ReservationLedgerData::Sharded(data) => settle_sharded(data, committed).await,
+            ReservationLedgerData::Sharded(data) => update_sharded(data, LedgerUpdateKind::Settle { committed }).await,
             ReservationLedgerData::Single(data) => {
                 // Settlement must never revoke the object's tokens: a deferred
                 // retry may run after a later writer has acquired its own tokens.
-                v1_ledger_update(data, V1LedgerUpdateKind::Settle { committed }, metadata_guard).await
+                v1_ledger_update(data, LedgerUpdateKind::Settle { committed }, metadata_guard).await
             }
         }
     })
 }
 
 #[derive(Clone, Copy)]
-enum V1LedgerUpdateKind {
+enum LedgerUpdateKind {
     MarkCommitStarted,
     Settle { committed: bool },
 }
@@ -1243,7 +1264,7 @@ enum V1LedgerCommand {
         reply: oneshot::Sender<Result<QuotaReservation>>,
     },
     Update {
-        kind: V1LedgerUpdateKind,
+        kind: LedgerUpdateKind,
         reply: oneshot::Sender<Result<()>>,
     },
 }
@@ -1253,11 +1274,11 @@ impl V1LedgerCommand {
         match self {
             Self::Admit { .. } => "quota_ledger_admission",
             Self::Update {
-                kind: V1LedgerUpdateKind::MarkCommitStarted,
+                kind: LedgerUpdateKind::MarkCommitStarted,
                 ..
             } => "quota_ledger_mark_commit_started",
             Self::Update {
-                kind: V1LedgerUpdateKind::Settle { .. },
+                kind: LedgerUpdateKind::Settle { .. },
                 ..
             } => "quota_ledger_settlement",
         }
@@ -1344,9 +1365,9 @@ impl V1LedgerRequest {
             V1LedgerCommand::Update { kind, .. } => {
                 let ledger = ledger.as_mut().ok_or(StorageError::ConfigNotFound)?;
                 match kind {
-                    V1LedgerUpdateKind::MarkCommitStarted => ledger.mark_commit_started(data.operation_id, &data.reservation),
-                    V1LedgerUpdateKind::Settle { committed: true } => ledger.commit(data.operation_id, &data.reservation),
-                    V1LedgerUpdateKind::Settle { committed: false } => ledger.abort(data.operation_id, &data.reservation),
+                    LedgerUpdateKind::MarkCommitStarted => ledger.mark_commit_started(data.operation_id, &data.reservation),
+                    LedgerUpdateKind::Settle { committed: true } => ledger.commit(data.operation_id, &data.reservation),
+                    LedgerUpdateKind::Settle { committed: false } => ledger.abort(data.operation_id, &data.reservation),
                 }
             }
         }
@@ -1413,7 +1434,7 @@ impl Drop for V1LedgerLane {
 
 fn v1_ledger_update<'a>(
     data: &'a Arc<LedgerReservationData>,
-    kind: V1LedgerUpdateKind,
+    kind: LedgerUpdateKind,
     metadata_guard: Option<&'a Arc<NamespaceLockGuard>>,
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
@@ -1425,7 +1446,7 @@ fn v1_ledger_update<'a>(
 
 fn enqueue_v1_ledger_update(
     data: &Arc<LedgerReservationData>,
-    kind: V1LedgerUpdateKind,
+    kind: LedgerUpdateKind,
     metadata_guard: Option<&Arc<NamespaceLockGuard>>,
     timeout: Duration,
 ) -> oneshot::Receiver<Result<()>> {
@@ -2031,7 +2052,7 @@ impl ReconcileJob {
                         self.bucket_incarnation,
                         self.quota_revision,
                         index,
-                        true,
+                        MissingShard::Recover(&self.bucket),
                         &allocator,
                     )
                 };
@@ -2365,11 +2386,11 @@ fn shard_may_be_created(allocator: &QuotaAllocatorLedger, shard_index: u16) -> b
 fn bootstrap_sharded_allocator<'a>(
     data: &'a ShardedReservationData,
     growth: u64,
-    quota_limit: u64,
     allocator_guard: &'a Arc<NamespaceLockGuard>,
 ) -> BoxFuture<'a, Result<QuotaAllocatorLedger>> {
     Box::pin(async move {
         let store = &data.store;
+        let quota_limit = data.quota_limit;
         for candidate in 0..SHARDED_LEDGER_COUNT {
             let object = shard_object(&data.ledger_object, candidate, data.bucket_incarnation, data.quota_revision);
             match read_ledger_record(Arc::clone(store), &object).await {
@@ -2458,26 +2479,46 @@ fn load_shard_locked(store: Arc<ECStore>, object: &str) -> BoxFuture<'_, Result<
     })
 }
 
+enum MissingShard<'a> {
+    Reject,
+    FreshBootstrap,
+    Recover(&'a str),
+    Snapshot,
+}
+
 fn load_current_shard_locked<'a>(
     store: Arc<ECStore>,
     object: &'a str,
     bucket_incarnation: Uuid,
     quota_revision: OffsetDateTime,
     shard_index: u16,
-    allow_lazy_create: bool,
+    missing: MissingShard<'a>,
     allocator: &'a QuotaAllocatorLedger,
 ) -> BoxFuture<'a, Result<(QuotaShardLedger, bool)>> {
     Box::pin(async move {
         let (mut shard, created) = match load_shard_locked(Arc::clone(&store), object).await {
             Ok(shard) if shard.matches(bucket_incarnation, quota_revision, shard_index) => (shard, false),
             Ok(_) => return Err(StorageError::PartMissingOrCorrupt),
-            Err(StorageError::ConfigNotFound) if allow_lazy_create && shard_may_be_created(allocator, shard_index) => {
+            Err(StorageError::ConfigNotFound)
+                if !matches!(missing, MissingShard::Reject) && shard_may_be_created(allocator, shard_index) =>
+            {
                 (QuotaShardLedger::new(bucket_incarnation, quota_revision, shard_index), true)
             }
             Err(StorageError::ConfigNotFound) => return Err(StorageError::PartMissingOrCorrupt),
             Err(err) => return Err(err),
         };
         shard.adopt_grants(allocator)?;
+        // A populated requester can have growth bundled into its bootstrap grant.
+        // Only the original bootstrap holds the allocator lock since the usage scan.
+        // On retry, distinguish an interrupted bootstrap from a lost, spent shard.
+        if created && shard.available_credit()? > 0 {
+            match missing {
+                MissingShard::FreshBootstrap => {}
+                MissingShard::Recover(bucket)
+                    if exact_shard_usage(&store, bucket, shard_index).await? <= shard.accounted_usage => {}
+                _ => return Err(StorageError::PartMissingOrCorrupt),
+            }
+        }
         Ok((shard, created))
     })
 }
@@ -2626,7 +2667,7 @@ pub(crate) fn read_durable_accounted_usage<'a>(
                 bucket_incarnation,
                 quota_revision,
                 index,
-                true,
+                MissingShard::Snapshot,
                 &allocator,
             )
             .await
@@ -2855,14 +2896,14 @@ fn refill_sharded_credit<'a>(
             }
             let indices = (0..SHARDED_LEDGER_COUNT).filter(|&index| index != data.shard_index && funded[usize::from(index)]);
             let allocator = &*allocator;
-            let load = async |object: &str, index, allow_create| {
+            let load = async |object: &str, index, missing| {
                 load_current_shard_locked(
                     Arc::clone(store),
                     object,
                     data.bucket_incarnation,
                     data.quota_revision,
                     index,
-                    allow_create,
+                    missing,
                     allocator,
                 )
                 .await
@@ -2877,7 +2918,7 @@ fn refill_sharded_credit<'a>(
                         let object = shard_object(&data.ledger_object, index, data.bucket_incarnation, data.quota_revision);
                         let guard = lock_ledger(store, &object, "quota_donor_admission", LockType::Shared, timeout).await?;
                         check_allocator_lock(allocator_guard, &data.allocator_object)?;
-                        let (shard, created) = load(&object, index, true).await?;
+                        let (shard, created) = load(&object, index, MissingShard::Recover(&data.bucket)).await?;
                         if guard.is_lock_lost() {
                             return Err(StorageError::NamespaceLockQuorumUnavailable {
                                 mode: "quota_shard",
@@ -2938,7 +2979,7 @@ fn refill_sharded_credit<'a>(
                     check_allocator_lock(allocator_guard, &data.allocator_object)?;
                     // Even a writer whose allocator lease expired can have a physical
                     // tail. Reread after the fence before treating any credit as free.
-                    let (mut shard, _) = load(&object, index, false).await?;
+                    let (mut shard, _) = load(&object, index, MissingShard::Reject).await?;
                     accounted_usage = accounted_usage - snapshot_usage + shard.accounted_usage;
                     let (returned, credit) = select_returned_grants(&shard, shortfall - available)?;
                     if credit != 0 {
@@ -3023,7 +3064,7 @@ fn refill_sharded_credit<'a>(
                             check_allocator_lock(allocator_guard, &data.allocator_object)?;
                             fence_namespace_mutations(store, RUSTFS_META_BUCKET, &object, None).await?;
                             check_allocator_lock(allocator_guard, &data.allocator_object)?;
-                            let (mut shard, _) = load(&object, index, false).await?;
+                            let (mut shard, _) = load(&object, index, MissingShard::Reject).await?;
                             accounted_usage = accounted_usage - snapshot_usage + shard.accounted_usage;
                             if max_usage.is_none_or(|limit| accounted_usage > limit) {
                                 break;
@@ -3237,13 +3278,31 @@ fn probe_sharded_orphans(
     })
 }
 
-fn mark_commit_started_sharded(data: &Arc<ShardedReservationData>) -> BoxFuture<'_, Result<()>> {
+fn update_sharded(data: &Arc<ShardedReservationData>, kind: LedgerUpdateKind) -> BoxFuture<'_, Result<()>> {
     Box::pin(async move {
+        if data.ledger_unchanged && matches!(kind, LedgerUpdateKind::Settle { .. }) {
+            return Ok(());
+        }
+        let (allocator_op, shard_op, mode, task_error) = match kind {
+            LedgerUpdateKind::MarkCommitStarted => (
+                "quota_allocator_mark_commit_started",
+                "quota_shard_mark_commit_started",
+                "quota_sharded_commit_marker",
+                "quota sharded commit marker task failed",
+            ),
+            LedgerUpdateKind::Settle { .. } => (
+                "quota_allocator_settlement",
+                "quota_shard_settlement",
+                "quota_sharded_settlement",
+                "quota sharded settlement task failed",
+            ),
+        };
+        let span = data.diagnostic_span.clone();
         let data = Arc::clone(data);
-        tokio::spawn(async move {
+        let update = async move {
             let store = &data.store;
-            let allocator_lock = store.new_ns_lock(RUSTFS_META_BUCKET, &data.allocator_object).await?;
-            let allocator_guard = allocator_lock.get_read_lock(get_lock_acquire_timeout()).await?;
+            let allocator_guard =
+                lock_ledger(store, &data.allocator_object, allocator_op, LockType::Shared, get_lock_acquire_timeout()).await?;
             if allocator_guard.is_lock_lost() {
                 return Err(StorageError::NamespaceLockQuorumUnavailable {
                     mode: "quota_allocator",
@@ -3254,87 +3313,56 @@ fn mark_commit_started_sharded(data: &Arc<ShardedReservationData>) -> BoxFuture<
                 });
             }
             let allocator = load_allocator_locked(Arc::clone(store), &data.allocator_object).await?;
-            let shard_lock = store.new_ns_lock(RUSTFS_META_BUCKET, &data.shard_object).await?;
-            let shard_guard = Arc::new(shard_lock.get_write_lock(get_lock_acquire_timeout()).await?);
+            if !allocator.matches(data.bucket_incarnation, data.quota_revision, data.quota_limit) {
+                return Err(StorageError::PartMissingOrCorrupt);
+            }
+            let shard_guard = Arc::new(
+                lock_ledger(store, &data.shard_object, shard_op, LockType::Exclusive, get_lock_acquire_timeout()).await?,
+            );
             let (mut shard, _) = load_current_shard_locked(
                 Arc::clone(store),
                 &data.shard_object,
                 data.bucket_incarnation,
                 data.quota_revision,
                 data.shard_index,
-                false,
+                MissingShard::Reject,
                 &allocator,
             )
             .await?;
             fence_namespace_mutations(store, RUSTFS_META_BUCKET, &data.shard_object, None).await?;
             if allocator_guard.is_lock_lost() || shard_guard.is_lock_lost() {
                 return Err(StorageError::NamespaceLockQuorumUnavailable {
-                    mode: "quota_sharded_commit_marker",
+                    mode,
                     bucket: data.bucket.clone(),
                     object: data.shard_object.clone(),
                     required: 1,
                     achieved: 0,
                 });
             }
-            shard.mark_commit_started(data.operation_id, &data.reservation)?;
-            save_shard_locked(Arc::clone(store), &data.shard_object, &shard, &shard_guard, &allocator_guard).await
-        })
-        .await
-        .map_err(|err| StorageError::other_with_context("quota sharded commit marker task failed", err))?
-    })
-}
-
-fn settle_sharded(data: &Arc<ShardedReservationData>, committed: bool) -> BoxFuture<'_, Result<()>> {
-    Box::pin(async move {
-        let data = Arc::clone(data);
-        tokio::spawn(async move {
-            let store = &data.store;
-            let allocator_lock = store.new_ns_lock(RUSTFS_META_BUCKET, &data.allocator_object).await?;
-            let allocator_guard = allocator_lock.get_read_lock(get_lock_acquire_timeout()).await?;
-            if allocator_guard.is_lock_lost() {
-                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                    mode: "quota_allocator",
-                    bucket: RUSTFS_META_BUCKET.to_string(),
-                    object: data.allocator_object.clone(),
-                    required: 1,
-                    achieved: 0,
-                });
-            }
-            let allocator = load_allocator_locked(Arc::clone(store), &data.allocator_object).await?;
-            let shard_lock = store.new_ns_lock(RUSTFS_META_BUCKET, &data.shard_object).await?;
-            let shard_guard = Arc::new(shard_lock.get_write_lock(get_lock_acquire_timeout()).await?);
-            let (mut shard, _) = load_current_shard_locked(
-                Arc::clone(store),
-                &data.shard_object,
-                data.bucket_incarnation,
-                data.quota_revision,
-                data.shard_index,
-                false,
-                &allocator,
-            )
-            .await?;
-            fence_namespace_mutations(store, RUSTFS_META_BUCKET, &data.shard_object, None).await?;
-            if allocator_guard.is_lock_lost() || shard_guard.is_lock_lost() {
-                return Err(StorageError::NamespaceLockQuorumUnavailable {
-                    mode: "quota_sharded_settlement",
-                    bucket: data.bucket.clone(),
-                    object: data.shard_object.clone(),
-                    required: 1,
-                    achieved: 0,
-                });
-            }
-            if committed {
-                shard.commit(data.operation_id, &data.reservation)?;
-            } else {
-                shard.abort(data.operation_id, &data.reservation)?;
-            }
-            if shard.reservations.is_empty() && shard.reconcile_required {
-                reconcile_shard_exact(store, &data.bucket, &mut shard).await?;
+            match kind {
+                LedgerUpdateKind::MarkCommitStarted if data.ledger_unchanged => {
+                    if shard.accounted_usage < data.reservation.old_size {
+                        return Err(StorageError::PartMissingOrCorrupt);
+                    }
+                    return Ok(());
+                }
+                LedgerUpdateKind::MarkCommitStarted => shard.mark_commit_started(data.operation_id, &data.reservation)?,
+                LedgerUpdateKind::Settle { committed } => {
+                    if committed {
+                        shard.commit(data.operation_id, &data.reservation)?;
+                    } else {
+                        shard.abort(data.operation_id, &data.reservation)?;
+                    }
+                    if shard.reservations.is_empty() && shard.reconcile_required {
+                        reconcile_shard_exact(store, &data.bucket, &mut shard).await?;
+                    }
+                }
             }
             save_shard_locked(Arc::clone(store), &data.shard_object, &shard, &shard_guard, &allocator_guard).await
-        })
-        .await
-        .map_err(|err| StorageError::other_with_context("quota sharded settlement task failed", err))?
+        };
+        tokio::spawn(update.instrument(span))
+            .await
+            .map_err(|err| StorageError::other_with_context(task_error, err))?
     })
 }
 
@@ -3677,6 +3705,10 @@ mod tests {
     }
 
     async fn reconciliation_fixture(limit: u64) -> (Vec<tempfile::TempDir>, ReconcileJob) {
+        reconciliation_fixture_with_fillers(limit, 0).await
+    }
+
+    async fn reconciliation_fixture_with_fillers(limit: u64, fillers: usize) -> (Vec<tempfile::TempDir>, ReconcileJob) {
         use crate::object_api::PutObjReader;
         use crate::storage_api_contracts::object::ObjectIO;
         let (directories, store) = metadata_sys::test_support::isolated_store_over_temp_disks().await;
@@ -3692,6 +3724,16 @@ mod tests {
             .put_object(&bucket, "seed", &mut seed, &ObjectOptions::default())
             .await
             .expect("existing usage");
+        // Let the initial recount charge the page fillers in one pass.
+        stream::iter(0..fillers)
+            .for_each_concurrent(4, async |index| {
+                let mut data = PutObjReader::from_vec(vec![1]);
+                store
+                    .put_object(&bucket, &format!("a{index:03}"), &mut data, &ObjectOptions::default())
+                    .await
+                    .expect("filler");
+            })
+            .await;
         store
             .update_bucket_metadata_config(
                 &bucket,
@@ -4016,7 +4058,7 @@ mod tests {
             panic!("second v1 reservation");
         };
         let object = ledger_object(&job.bucket);
-        let mark = V1LedgerUpdateKind::MarkCommitStarted;
+        let mark = LedgerUpdateKind::MarkCommitStarted;
         let enqueue = |reservation: &QuotaReservation, data, kind| {
             enqueue_v1_ledger_update(data, kind, reservation.metadata_guard.as_ref(), get_lock_acquire_timeout())
         };
@@ -4067,8 +4109,8 @@ mod tests {
         save_ledger_locked(Arc::clone(&job.store), &object, &mut ledger, &guard)
             .await
             .expect("persist a record that mismatches the first settlement");
-        let invalid = enqueue(&first, first_data, V1LedgerUpdateKind::Settle { committed: false });
-        let valid = enqueue(&second, second_data, V1LedgerUpdateKind::Settle { committed: false });
+        let invalid = enqueue(&first, first_data, LedgerUpdateKind::Settle { committed: false });
+        let valid = enqueue(&second, second_data, LedgerUpdateKind::Settle { committed: false });
         drop(guard);
         assert!(matches!(
             invalid.await.expect("rejected update response"),
@@ -4104,7 +4146,7 @@ mod tests {
             .expect("hold the ledger during cancellation");
         let result = enqueue_v1_ledger_update(
             data,
-            V1LedgerUpdateKind::MarkCommitStarted,
+            LedgerUpdateKind::MarkCommitStarted,
             reservation.metadata_guard.as_ref(),
             get_lock_acquire_timeout(),
         );
@@ -4454,16 +4496,11 @@ mod tests {
             format!("<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>{status}</Status></VersioningConfiguration>")
                 .into_bytes()
         };
-        let (_directories, job) = reconciliation_fixture(1_000_000).await;
-        job.run().await.expect("bootstrap");
-        let plain = ObjectOptions::default();
         // 999 keys list before "k", so a 1,000-entry version page ends after the
         // newest version of "k" and before its null version.
-        for index in 0..999 {
-            put_test_object(&job, &format!("a{index:03}"), 1, &plain)
-                .await
-                .expect("filler");
-        }
+        let (_directories, job) = reconciliation_fixture_with_fillers(1_000_000, 999).await;
+        job.run().await.expect("bootstrap");
+        let plain = ObjectOptions::default();
         put_test_object(&job, "k", 20, &plain).await.expect("null version");
         // Deleted bytes stay charged, so only a published recount drops these 7.
         put_test_object(&job, "z", 7, &plain).await.expect("stale");
@@ -5020,6 +5057,14 @@ mod tests {
 
         let (second, _) = ledger.reap_candidates(1);
         assert_eq!(second.first(), operation_ids.last());
+        assert_eq!(&second[1..], &first[..first.len() - 1]);
+
+        let low = operation_ids[0];
+        let high = *operation_ids.last().expect("last operation");
+        ledger.reservations.retain(|id, _| *id == low || *id == high);
+        assert_eq!(ledger.reap_candidates(1), (vec![high, low], Some(low)));
+        ledger.reap_cursor = Some(high);
+        assert_eq!(ledger.reap_candidates(1), (vec![low, high], Some(high)));
     }
 
     #[test]
@@ -5113,6 +5158,182 @@ mod tests {
             refunded: tokio::sync::watch::channel(()).0,
         });
         (directories, job)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn sharded_bootstrap_growth_is_not_reissued_after_requester_loss() {
+        let (_dirs, job) = sharded_reconciliation_fixture(100).await;
+        let opts = ObjectOptions::default();
+        put_test_object(&job, "seed", 100, &opts).await.expect("fill quota");
+        let index = shard_index("seed");
+        let object = shard_object(&ledger_object(&job.bucket), index, job.bucket_incarnation, job.quota_revision);
+        assert_eq!(
+            load_shard_locked(Arc::clone(&job.store), &object)
+                .await
+                .expect("materialized")
+                .accounted_usage,
+            100
+        );
+        crate::config::com::delete_config(Arc::clone(&job.store), &object)
+            .await
+            .expect("simulate losing the funded shard");
+        let key = (0..1000)
+            .map(|i| format!("other-{i}"))
+            .find(|key| shard_index(key) == index)
+            .expect("same shard");
+        let result = put_test_object(&job, &key, 1, &opts).await;
+        let actual = exact_shard_usage(&job.store, &job.bucket, index).await.expect("usage");
+        assert_eq!(actual, 100, "unexpected write after losing a shard: {result:?}");
+        assert!(matches!(result, Err(StorageError::PartMissingOrCorrupt)));
+        let quota = super::super::BucketQuota::new_sharded(100);
+        assert_eq!(
+            read_durable_accounted_usage(Arc::clone(&job.store), &job.bucket, job.bucket_incarnation, job.quota_revision, &quota)
+                .await,
+            None,
+            "a missing requester cannot establish durable usage"
+        );
+        assert!(matches!(job.run().await, Err(StorageError::PartMissingOrCorrupt)));
+        assert!(matches!(
+            load_shard_locked(Arc::clone(&job.store), &object).await,
+            Err(StorageError::ConfigNotFound)
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn sharded_bootstrap_recovers_unspent_growth_after_interruption() {
+        let (_dirs, job) = sharded_reconciliation_fixture(100).await;
+        let path = allocator_object(&ledger_object(&job.bucket), job.bucket_incarnation, job.quota_revision);
+        let mut allocator = QuotaAllocatorLedger::new(job.bucket_incarnation, job.quota_revision, 100);
+        allocator.generation = SHARDED_BOOTSTRAP_GENERATION;
+        allocator.grants.insert(
+            Uuid::new_v4(),
+            AllocatorGrant {
+                shard_index: shard_index("seed"),
+                amount: 100,
+                initial_usage: 10,
+            },
+        );
+        crate::config::com::save_config(Arc::clone(&job.store), &path, serde_json::to_vec(&allocator).expect("encode allocator"))
+            .await
+            .expect("simulate interruption before the first shard write");
+        put_test_object(&job, "seed", 100, &ObjectOptions::default())
+            .await
+            .expect("retry growth");
+        assert_eq!(
+            exact_shard_usage(&job.store, &job.bucket, shard_index("seed"))
+                .await
+                .expect("usage"),
+            100
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn sharded_same_size_overwrite_keeps_the_funded_ledger_at_capacity() {
+        let (_dirs, job) = sharded_reconciliation_fixture(100).await;
+        let opts = ObjectOptions::default();
+        put_test_object(&job, "candidate", 90, &opts).await.expect("fill quota");
+        let index = shard_index("candidate");
+        let object = shard_object(&ledger_object(&job.bucket), index, job.bucket_incarnation, job.quota_revision);
+        let read = || read_ledger_record(Arc::clone(&job.store), &object);
+        let before = read().await.expect("initial ledger");
+        let mut reservation = quota_reservation(&job, 90, 90).await.expect("replace at capacity");
+        assert!(reservation.metadata_guard.is_some() && reservation.shard_operation_guard.is_some());
+        assert_eq!(
+            read().await.expect("after admission"),
+            before,
+            "unchanged size must not rewrite the shard"
+        );
+        reservation.mark_commit_started().await.expect("check before publication");
+        assert_eq!(read().await.expect("after marker"), before);
+        reservation.abort().await;
+        put_test_object(&job, "candidate", 90, &opts).await.expect("overwrite");
+        assert_eq!(read().await.expect("after settlement"), before);
+        assert!(matches!(
+            put_test_object(&job, "candidate", 91, &opts).await,
+            Err(StorageError::QuotaExceeded { .. })
+        ));
+        put_test_object(&job, "candidate", 89, &opts).await.expect("shrink");
+        assert_ne!(read().await.expect("after shrink"), before);
+        put_test_object(&job, "candidate", 90, &opts).await.expect("grow back");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn sharded_same_size_overwrite_rechecks_the_allocator_before_publication() {
+        let (_dirs, job) = sharded_reconciliation_fixture(100).await;
+        put_test_object(&job, "candidate", 25, &ObjectOptions::default())
+            .await
+            .expect("seed");
+        let mut reservation = quota_reservation(&job, 25, 25).await.expect("overwrite");
+        let path = allocator_object(&ledger_object(&job.bucket), job.bucket_incarnation, job.quota_revision);
+        let original = read_ledger_record(Arc::clone(&job.store), &path).await.expect("allocator");
+        let mut allocator: QuotaAllocatorLedger = serde_json::from_slice(&original).expect("decode allocator");
+        allocator.quota_revision_unix_nanos += 1;
+        crate::config::com::save_config(
+            Arc::clone(&job.store),
+            &path,
+            serde_json::to_vec(&allocator).expect("encode changed revision"),
+        )
+        .await
+        .expect("replace allocator");
+        assert!(matches!(reservation.mark_commit_started().await, Err(StorageError::PartMissingOrCorrupt)));
+        crate::config::com::save_config(Arc::clone(&job.store), &path, original)
+            .await
+            .expect("restore allocator");
+        reservation.abort().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn sharded_updates_reject_an_allocator_from_another_revision() {
+        let (_dirs, job) = sharded_reconciliation_fixture(100).await;
+        let mut reservation = quota_reservation(&job, 0, 1).await.expect("reserve");
+        let Some(ReservationLedgerData::Sharded(data)) = &reservation.ledger else { panic!("v2") };
+        let data = Arc::clone(data);
+        let path = &data.allocator_object;
+        let original = read_ledger_record(Arc::clone(&job.store), path)
+            .await
+            .expect("read allocator");
+        let before = read_ledger_record(Arc::clone(&job.store), &data.shard_object)
+            .await
+            .expect("read reservation");
+        let mut allocator: QuotaAllocatorLedger = serde_json::from_slice(&original).expect("decode allocator");
+        allocator.quota_revision_unix_nanos += 1;
+        crate::config::com::save_config(
+            Arc::clone(&job.store),
+            path,
+            serde_json::to_vec(&allocator).expect("encode changed revision"),
+        )
+        .await
+        .expect("replace allocator");
+        assert!(matches!(reservation.mark_commit_started().await, Err(StorageError::PartMissingOrCorrupt)));
+
+        allocator.quota_revision_unix_nanos -= 1;
+        allocator.quota_limit += 1;
+        crate::config::com::save_config(
+            Arc::clone(&job.store),
+            path,
+            serde_json::to_vec(&allocator).expect("encode changed limit"),
+        )
+        .await
+        .expect("change limit");
+        assert!(matches!(
+            update_sharded(&data, LedgerUpdateKind::Settle { committed: false }).await,
+            Err(StorageError::PartMissingOrCorrupt)
+        ));
+        assert_eq!(
+            read_ledger_record(Arc::clone(&job.store), &data.shard_object)
+                .await
+                .expect("reread reservation"),
+            before
+        );
+        crate::config::com::save_config(Arc::clone(&job.store), path, original)
+            .await
+            .expect("restore allocator");
+        reservation.abort().await;
     }
 
     #[tokio::test]
@@ -5516,15 +5737,44 @@ mod tests {
                     }),
                     "missing allocator timeout"
                 );
-                reserve().await.expect("reserve after release").abort().await;
+                let request = tracing::info_span!("request", request_id = "sharded-write");
+                let mut reservation = reserve().instrument(request).await.expect("reserve after release");
+                let Some(ReservationLedgerData::Sharded(data)) = &reservation.ledger else {
+                    panic!("expected a sharded reservation");
+                };
+                let lock = job
+                    .store
+                    .new_ns_lock(RUSTFS_META_BUCKET, &data.shard_object)
+                    .await
+                    .expect("shard");
+                let held = lock.get_write_lock(get_lock_acquire_timeout()).await.expect("hold shard");
+                let blocked = reservation.mark_commit_started().await;
+                drop(held);
+                assert!(matches!(blocked, Err(StorageError::Lock(rustfs_lock::error::LockError::Timeout { .. }))));
+                reservation.mark_commit_started().await.expect("retry commit marker");
+                reservation.abort().await;
                 let rows = capture.rows();
-                for op in ["quota_allocator_admission", "quota_shard_admission"] {
+                for (op, mode, state) in [
+                    ("quota_allocator_admission", "write", "acquired"),
+                    ("quota_shard_admission", "write", "acquired"),
+                    ("quota_allocator_mark_commit_started", "read", "acquired"),
+                    ("quota_shard_mark_commit_started", "write", "failed"),
+                    ("quota_shard_mark_commit_started", "write", "acquired"),
+                    ("quota_allocator_settlement", "read", "acquired"),
+                    ("quota_shard_settlement", "write", "acquired"),
+                ] {
                     assert!(
                         rows.iter().any(|row| {
                             let f = &row["fields"];
-                            f["op"] == op && f["mode"] == "write" && f["state"] == "acquired"
+                            f["op"] == op
+                                && f["mode"] == mode
+                                && f["state"] == state
+                                && (state != "failed" || f["failure"] == "timeout")
+                                && row["spans"]
+                                    .as_array()
+                                    .is_some_and(|s| s.iter().any(|span| span["request_id"] == "sharded-write"))
                         }),
-                        "missing exclusive acquisition for {op}"
+                        "missing {state} {mode} for {op} in the original request"
                     );
                 }
             },
@@ -5715,6 +5965,8 @@ mod tests {
         let ledger_object = ledger_object(&job.bucket);
         let shard_index = shard_index(&key);
         let data = ShardedReservationData {
+            diagnostic_span: quota_diagnostic_span(),
+            ledger_unchanged: false,
             store: Arc::clone(store),
             bucket: job.bucket.clone(),
             allocator_object: allocator_object(&ledger_object, incarnation, revision),
@@ -5723,6 +5975,7 @@ mod tests {
             shard_index,
             bucket_incarnation: incarnation,
             quota_revision: revision,
+            quota_limit: 1024,
             operation_id: Uuid::new_v4(),
             reservation: PersistedReservation {
                 object: key.clone(),
@@ -5743,7 +5996,7 @@ mod tests {
                 .await
                 .expect("exclusive allocator"),
         );
-        bootstrap_sharded_allocator(&data, 1, 1024, &guard)
+        bootstrap_sharded_allocator(&data, 1, &guard)
             .await
             .expect("persist only the allocator");
         drop(guard);

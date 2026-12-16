@@ -1648,6 +1648,7 @@ pub struct HttpWriter {
     sender: PollSender<Option<Bytes>>,
     handle: Option<tokio::task::JoinHandle<io::Result<()>>>,
     pending_chunk: BytesMut,
+    buffer_size: usize,
     pending_reservation: Option<Arc<HttpWriterMemoryReservation>>,
     memory_reserver: Option<HttpWriterMemoryReserver>,
     finish: bool,
@@ -1657,11 +1658,40 @@ pub struct HttpWriter {
 
 const HTTP_WRITER_CHANNEL_CAPACITY: usize = 8;
 const HTTP_WRITER_BUFFER_SIZE: usize = 1024 * 1024;
+const HTTP_WRITER_MIN_HINT_BUFFER_SIZE: usize = 4 * 1024;
+const HTTP_WRITER_POOL_MAX_PER_SHARD: usize = 2;
+const HTTP_WRITER_POOL_MAX_BYTES_PER_SHARD: usize = 2 * 1024 * 1024;
+
+static HTTP_WRITER_BUFFER_POOL: std::sync::LazyLock<crate::buffer_pool::ShardedBufferPool<BytesMut>> =
+    std::sync::LazyLock::new(|| {
+        crate::buffer_pool::ShardedBufferPool::new(
+            HTTP_WRITER_MIN_HINT_BUFFER_SIZE,
+            HTTP_WRITER_BUFFER_SIZE,
+            HTTP_WRITER_POOL_MAX_PER_SHARD,
+            HTTP_WRITER_POOL_MAX_BYTES_PER_SHARD,
+        )
+    });
+
+#[inline]
+fn freeze_pooled_http_writer_chunk(buf: BytesMut) -> Bytes {
+    HTTP_WRITER_BUFFER_POOL.into_pooled_bytes(buf)
+}
 
 impl HttpWriter {
     /// Create a new HttpWriter for the given URL. The HTTP request is performed in the background.
     pub async fn new(url: String, method: Method, headers: HeaderMap) -> io::Result<Self> {
-        Self::with_memory_reserver(url, method, headers, None).await
+        Self::with_memory_reserver(url, method, headers, None, None).await
+    }
+
+    /// Create a foreground HttpWriter whose chunk buffer is sized to `size_hint`
+    /// (clamped to `4 KiB..=HTTP_WRITER_BUFFER_SIZE`) and backed by the reusable pool.
+    pub async fn new_with_size_hint(
+        url: String,
+        method: Method,
+        headers: HeaderMap,
+        size_hint: Option<usize>,
+    ) -> io::Result<Self> {
+        Self::with_memory_reserver(url, method, headers, None, size_hint).await
     }
 
     /// Keep each pending and queued allocation charged through its last byte slice.
@@ -1671,7 +1701,7 @@ impl HttpWriter {
         headers: HeaderMap,
         memory_reserver: HttpWriterMemoryReserver,
     ) -> io::Result<Self> {
-        Self::with_memory_reserver(url, method, headers, Some(memory_reserver)).await
+        Self::with_memory_reserver(url, method, headers, Some(memory_reserver), None).await
     }
 
     async fn with_memory_reserver(
@@ -1679,14 +1709,26 @@ impl HttpWriter {
         method: Method,
         headers: HeaderMap,
         memory_reserver: Option<HttpWriterMemoryReserver>,
+        size_hint: Option<usize>,
     ) -> io::Result<Self> {
+        let buffer_size = if memory_reserver.is_some() {
+            HTTP_WRITER_BUFFER_SIZE
+        } else {
+            size_hint.map_or(HTTP_WRITER_BUFFER_SIZE, |hint| {
+                hint.clamp(HTTP_WRITER_MIN_HINT_BUFFER_SIZE, HTTP_WRITER_BUFFER_SIZE)
+            })
+        };
         // A rejected reservation must not leave an HTTP task or payload allocation.
         let pending_reservation = memory_reserver
             .as_ref()
             .map(|reserve| reserve(HTTP_WRITER_BUFFER_SIZE))
             .transpose()?
             .map(Arc::new);
-        let pending_chunk = BytesMut::with_capacity(HTTP_WRITER_BUFFER_SIZE);
+        let pending_chunk = if memory_reserver.is_some() {
+            BytesMut::with_capacity(HTTP_WRITER_BUFFER_SIZE)
+        } else {
+            HTTP_WRITER_BUFFER_POOL.checkout(buffer_size)
+        };
         // http_log!("[HttpWriter::new] url: {url}, method: {method:?}, headers: {headers:?}");
         let url_clone = url.clone();
         let method_clone = method.clone();
@@ -1786,6 +1828,7 @@ impl HttpWriter {
             sender: PollSender::new(sender),
             handle: Some(handle),
             pending_chunk,
+            buffer_size,
             pending_reservation,
             memory_reserver,
             finish: false,
@@ -1988,13 +2031,17 @@ impl HttpWriter {
             let reservation = reserve(HTTP_WRITER_BUFFER_SIZE)?;
             self.pending_chunk = BytesMut::with_capacity(HTTP_WRITER_BUFFER_SIZE);
             self.pending_reservation = Some(Arc::new(reservation));
+        } else if self.pending_chunk.is_empty() && self.pending_chunk.capacity() < self.buffer_size {
+            let previous = std::mem::replace(&mut self.pending_chunk, HTTP_WRITER_BUFFER_POOL.checkout(self.buffer_size));
+            HTTP_WRITER_BUFFER_POOL.checkin(previous);
         }
         Ok(())
     }
 
     fn take_pending_chunk(&mut self) -> io::Result<Bytes> {
         if self.memory_reserver.is_none() {
-            return Ok(self.pending_chunk.split().freeze());
+            let chunk = std::mem::take(&mut self.pending_chunk);
+            return Ok(freeze_pooled_http_writer_chunk(chunk));
         }
         let reservation = self
             .pending_reservation
@@ -2014,7 +2061,7 @@ impl HttpWriter {
         if self.memory_reserver.is_some() {
             self.pending_chunk.capacity()
         } else {
-            HTTP_WRITER_BUFFER_SIZE
+            self.buffer_size
         }
     }
 
@@ -2077,7 +2124,7 @@ impl AsyncWrite for HttpWriter {
             }
         }
 
-        if buf.len() >= HTTP_WRITER_BUFFER_SIZE && this.pending_chunk.is_empty() {
+        if buf.len() >= this.buffer_size && this.pending_chunk.is_empty() {
             match this.sender.poll_reserve(cx) {
                 Poll::Ready(Ok(())) => {
                     let (chunk, written) = if this.memory_reserver.is_some() {
@@ -2089,7 +2136,10 @@ impl AsyncWrite for HttpWriter {
                         this.pending_chunk.extend_from_slice(&buf[..written]);
                         (this.take_pending_chunk()?, written)
                     } else {
-                        (Bytes::copy_from_slice(&buf[..HTTP_WRITER_BUFFER_SIZE]), HTTP_WRITER_BUFFER_SIZE)
+                        let written = this.buffer_size;
+                        let mut chunk = HTTP_WRITER_BUFFER_POOL.checkout(written);
+                        chunk.extend_from_slice(&buf[..written]);
+                        (freeze_pooled_http_writer_chunk(chunk), written)
                     };
                     if this.sender.send_item(Some(chunk)).is_err() {
                         return this.poll_upload_after_body_closed(cx);
@@ -2203,6 +2253,9 @@ impl Drop for HttpWriter {
     fn drop(&mut self) {
         if let Some(handle) = &self.handle {
             handle.abort();
+        }
+        if self.memory_reserver.is_none() {
+            HTTP_WRITER_BUFFER_POOL.checkin(std::mem::take(&mut self.pending_chunk));
         }
     }
 }
@@ -3430,6 +3483,7 @@ mod tests {
             sender: PollSender::new(sender),
             handle: Some(tokio::spawn(std::future::pending())),
             pending_chunk: BytesMut::with_capacity(HTTP_WRITER_BUFFER_SIZE),
+            buffer_size: HTTP_WRITER_BUFFER_SIZE,
             pending_reservation,
             memory_reserver,
             finish: false,
@@ -4630,6 +4684,40 @@ mod tests {
         let balanced =
             InternodeHttpClientTuning::from_values(InternodeHttpTuningProfile::Balanced, None, None, None, None, false, None);
         assert!(balanced.h2_tuning_explicit);
+    }
+
+    #[tokio::test]
+    async fn http_writer_size_hint_clamps_buffer_and_streams_complete_payload() {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let received_clone = Arc::clone(&received);
+        let app = Router::new().route(
+            "/upload",
+            axum::routing::put(move |req: Request<Body>| {
+                let sink = Arc::clone(&received_clone);
+                async move {
+                    let bytes = req.into_body().collect().await.expect("collect upload").to_bytes();
+                    sink.lock().await.extend_from_slice(&bytes);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url = format!("http://{addr}/upload");
+        let mut writer = HttpWriter::new_with_size_hint(url, Method::PUT, HeaderMap::new(), Some(8192))
+            .await
+            .expect("writer with hint");
+        assert_eq!(writer.buffer_size, 8192);
+        let payload: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
+        writer.write_all(&payload).await.expect("write payload");
+        writer.shutdown().await.expect("shutdown upload");
+        server.abort();
+
+        assert_eq!(received.lock().await.as_slice(), payload.as_slice());
     }
 }
 

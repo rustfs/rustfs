@@ -27,6 +27,7 @@ pub fn plan_initial_manifest<'a>(
     create_id: &'a CatalogCommitId,
 ) -> BoxFuture<'a, Result<InitialManifestPlan, LanceManifestError>> {
     Box::pin(async move {
+        index.search.validate_initial()?;
         let id = Uuid::parse_str(create_id.as_str()).map_err(|_| LanceManifestError::ReferenceMismatch {
             reason: "initial manifest create ID must be a canonical non-nil UUID",
         })?;
@@ -35,8 +36,7 @@ pub fn plan_initial_manifest<'a>(
                 reason: "initial manifest create ID must be a canonical non-nil UUID",
             });
         }
-        let mut manifest =
-            empty_manifest(index.dimension, !index.search.fields.is_empty(), 1, manifest_metadata(resource, index)?)?;
+        let mut manifest = empty_manifest(index.dimension, 1, manifest_metadata(resource, index)?)?;
         let bytes = encode_manifest(&mut manifest, None, None, write_manifest_file_to_path).await?;
         let key = CatalogObjectKey::try_new(format!("{}_versions/{}/1.manifest", resource.dataset_prefix(), create_id.as_str()))?;
         let reference = CatalogMetadataRef::from_read(
@@ -80,14 +80,9 @@ struct InitializationPayloadV1 {
 }
 
 pub fn encode_initialization_payload(index: &VectorIndexManifestSpec) -> Result<Vec<u8>, LanceManifestError> {
+    index.search.validate_initial()?;
     index.validate()?;
     let keys = index.non_filterable_metadata_keys.iter().cloned().collect::<Vec<_>>();
-    if !keys.is_empty() {
-        crate::model::validate_non_filterable_keys(&keys).map_err(|source| LanceManifestError::Storage {
-            operation: "validate initial non-filterable keys",
-            source: Box::new(source),
-        })?;
-    }
     Ok(serde_json::to_vec(&InitializationPayloadV1 {
         encoding_version: 1,
         data_type: "float32".into(),
@@ -129,6 +124,7 @@ pub fn decode_initialization_payload(
         non_filterable_metadata_keys,
         encryption_descriptor_sha256: encryption.descriptor_sha256()?,
     };
+    index.search.validate_initial()?;
     index.validate()?;
     Ok(index)
 }

@@ -14,7 +14,9 @@
 
 use crate::bucket::metadata::BucketMetadata;
 use crate::bucket::metadata_sys::get_bucket_targets_config;
+use crate::bucket::metadata_sys::get_object_lock_config;
 use crate::bucket::metadata_sys::get_replication_config;
+use crate::bucket::object_lock::ObjectLockApi;
 use crate::bucket::remote_s3_client::{
     PathStyle, REPLICATION_TARGET_RETRY_POLICY, RemoteCredentials, RemoteS3EndpointSpec, RemoteS3RetryPolicy,
     UploadResponseDeadline, build_remote_s3_client,
@@ -25,6 +27,7 @@ use crate::bucket::target::ARN;
 use crate::bucket::target::BucketTargetType;
 use crate::bucket::target::{self, BucketTarget, BucketTargets, Credentials};
 use crate::bucket::versioning_sys::BucketVersioningSys;
+use crate::error::Error as StorageError;
 use crate::runtime::sources as runtime_sources;
 use aws_sdk_s3::config::interceptors::BeforeDeserializationInterceptorContextRef;
 use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
@@ -47,7 +50,7 @@ use aws_sdk_s3::types::{
     ChecksumAlgorithm, ChecksumMode, CompletedMultipartUpload, CompletedPart, ObjectLockLegalHoldStatus, ObjectLockRetentionMode,
     ServerSideEncryption,
 };
-use aws_sdk_s3::types::{ObjectLockLegalHold, ObjectLockRetention};
+use aws_sdk_s3::types::{ObjectLockEnabled, ObjectLockLegalHold, ObjectLockRetention};
 use aws_sdk_s3::{Client as S3Client, operation::head_object::HeadObjectOutput};
 use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
 use futures::future::BoxFuture;
@@ -76,7 +79,11 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
 use std::time::{Duration, Instant, SystemTime};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{
+    OffsetDateTime, UtcOffset,
+    format_description::{FormatItem, well_known::Rfc3339},
+    macros::format_description,
+};
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
 use tracing::error;
@@ -299,6 +306,24 @@ pub static GLOBAL_BUCKET_TARGET_SYS: OnceLock<BucketTargetSys> = OnceLock::new()
 
 fn replication_target_versioning_enabled(versioning: Option<&BucketVersioningStatus>) -> bool {
     matches!(versioning, Some(BucketVersioningStatus::Enabled))
+}
+
+/// Whether the replication source bucket has Object Lock enabled.
+async fn source_object_lock_enabled(bucket: &str) -> Result<bool, BucketTargetError> {
+    match get_object_lock_config(bucket).await {
+        Ok((config, _)) => Ok(config.enabled()),
+        Err(StorageError::ConfigNotFound) => Ok(false),
+        Err(err) => Err(BucketTargetError::Io(std::io::Error::other(err))),
+    }
+}
+
+/// S3 services answer a GetObjectLockConfiguration request for a bucket
+/// created without Object Lock with an error instead of an empty document.
+fn object_lock_configuration_absent(err: &S3ClientError) -> bool {
+    matches!(
+        err.code.as_deref(),
+        Some("ObjectLockConfigurationNotFoundError" | "ObjectLockConfigurationNotFound")
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -1095,6 +1120,36 @@ impl BucketTargetSys {
                         bucket: target.target_bucket.to_string(),
                     });
                 }
+
+                // Retention and legal holds replicate with each version, and a
+                // target bucket without Object Lock refuses them. Only a locked
+                // source asks, so an unlocked one sends nothing new.
+                if source_object_lock_enabled(bucket).await? {
+                    match target_client.object_lock_enabled(&target.target_bucket).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(BucketTargetError::BucketRemoteTargetObjectLockNotEnabled {
+                                bucket: target.target_bucket.clone(),
+                            });
+                        }
+                        // Target credentials scoped to replication may not read
+                        // this configuration, and not every S3 service serves it.
+                        // Only a confirmed absence refuses the target; an
+                        // unanswered probe keeps it. The remote message can echo
+                        // request details, so only its code is logged.
+                        Err(err) => {
+                            warn!(
+                                event = "replication_target_object_lock_unknown",
+                                result = "accepted",
+                                bucket = %bucket,
+                                target_bucket = %target.target_bucket,
+                                endpoint = %target.endpoint,
+                                remote_code = err.code.as_deref().unwrap_or("none"),
+                                "target bucket Object Lock state could not be read; target accepted without the check"
+                            );
+                        }
+                    }
+                }
             }
 
             Ok(())
@@ -1870,6 +1925,11 @@ impl Default for PutObjectOptions {
     }
 }
 
+/// HTTP-date in its preferred IMF-fixdate form, e.g. `Wed, 21 Oct 2037 07:28:00 GMT`.
+/// The zone is literal, so format a UTC clock reading.
+const HTTP_DATE: &[FormatItem<'static>] =
+    format_description!("[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT");
+
 impl PutObjectOptions {
     #[allow(dead_code, reason = "optional If-Match condition for target uploads (backlog#1823)")]
     fn set_match_etag(&mut self, etag: &str) {
@@ -1935,7 +1995,11 @@ impl PutObjectOptions {
         }
 
         if self.expires.unix_timestamp() != 0 {
-            match self.expires.format(&Rfc3339) {
+            // `Expires` is an HTTP-date (RFC 9110 IMF-fixdate), unlike the
+            // RFC 3339 object-lock and replication timestamps below. A RustFS
+            // target rejects any other shape on PutObject, and a MinIO target
+            // stores it but then leaves the header out of its responses.
+            match self.expires.to_offset(UtcOffset::UTC).format(HTTP_DATE) {
                 Ok(expires) => Self::insert_checked(&mut header, "Expires", &expires),
                 Err(err) => warn!("skipping Expires header, format failed: {}", err),
             }
@@ -2417,6 +2481,31 @@ impl TargetClient {
             match self.client.get_bucket_versioning().bucket(bucket).send().await {
                 Ok(res) => Ok(res.status),
                 Err(e) => Err(e.into()),
+            }
+        })
+    }
+
+    /// Whether the target bucket has Object Lock enabled.
+    ///
+    /// # Errors
+    ///
+    /// Any failure other than the target's "no Object Lock configuration"
+    /// answer, which leaves the state unknown.
+    pub fn object_lock_enabled<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<bool, S3ClientError>> {
+        Box::pin(async move {
+            match self.client.get_object_lock_configuration().bucket(bucket).send().await {
+                Ok(res) => Ok(res
+                    .object_lock_configuration()
+                    .and_then(|config| config.object_lock_enabled())
+                    .is_some_and(|state| *state == ObjectLockEnabled::Enabled)),
+                Err(e) => {
+                    let err = S3ClientError::from(e);
+                    if object_lock_configuration_absent(&err) {
+                        Ok(false)
+                    } else {
+                        Err(err)
+                    }
+                }
             }
         })
     }
@@ -3192,6 +3281,15 @@ impl TargetClient {
     ) -> BoxFuture<'a, Result<UploadPartOutput, S3ClientError>> {
         Box::pin(async move {
             let headers = opts.custom_header.clone();
+            // A forwarded part checksum is this part's integrity header; as in
+            // `put_object`, the SDK must not add its own beside it. The target
+            // was told the upload's algorithm and refuses a part that arrives
+            // with a different one.
+            let forwards_source_checksum = headers.keys().any(|name| name.as_str().starts_with("x-amz-checksum-"));
+            let mut config = self.timeouts.upload_override(size)?;
+            if forwards_source_checksum {
+                config = config.request_checksum_calculation(aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired);
+            }
 
             match self
                 .client
@@ -3212,7 +3310,7 @@ impl TargetClient {
                     }
                     Result::<_, aws_smithy_types::error::operation::BuildError>::Ok(req)
                 })
-                .config_override(self.timeouts.upload_override(size)?)
+                .config_override(config)
                 .send()
                 .await
             {
@@ -3525,6 +3623,10 @@ pub enum BucketTargetError {
     BucketRemoteTargetNotVersioned {
         bucket: String,
     },
+    /// The source bucket has Object Lock and the target bucket does not.
+    BucketRemoteTargetObjectLockNotEnabled {
+        bucket: String,
+    },
     BucketRemoteRemoveDisallowed {
         bucket: String,
     },
@@ -3565,6 +3667,9 @@ impl fmt::Display for BucketTargetError {
             }
             BucketTargetError::BucketRemoteTargetNotVersioned { bucket } => {
                 write!(f, "Remote target bucket not versioned: {bucket}")
+            }
+            BucketTargetError::BucketRemoteTargetObjectLockNotEnabled { bucket } => {
+                write!(f, "Remote target bucket does not have Object Lock enabled: {bucket}")
             }
             BucketTargetError::BucketRemoteRemoveDisallowed { bucket } => {
                 write!(f, "Remote target removal disallowed for bucket: {bucket}")
@@ -4155,6 +4260,43 @@ mod tests {
         assert!(
             recorded_header(without_forwarded, "x-amz-trailer").is_some(),
             "streaming mode must still apply to uploads without a forwarded checksum: {without_forwarded:?}"
+        );
+    }
+
+    /// The same rule for a multipart part: the target was told the upload's
+    /// algorithm and refuses a part whose checksum is a different one.
+    #[tokio::test]
+    async fn streaming_put_object_part_with_forwarded_checksum_sends_no_sdk_checksum() {
+        let (client, recorded) =
+            header_recording_target_client_with_checksums(Vec::new(), RequestChecksumCalculation::WhenSupported);
+        let mut forwarded = PutObjectPartOptions::default();
+        forwarded.custom_header.insert(
+            "x-amz-checksum-sha256",
+            HeaderValue::from_static("OoJ3yNhRwv3wwtZoGqEIPrPX9xwTnfLl+ka0wStN1g0="),
+        );
+        for opts in [&forwarded, &PutObjectPartOptions::default()] {
+            client
+                .put_object_part("target-bucket", "object", "upload", 1, 4, streaming_test_body(b"data"), opts)
+                .await
+                .expect("recorded put_object_part should succeed");
+        }
+        let recorded = recorded.lock().expect("recorded header lock should not be poisoned");
+        let with_forwarded = &recorded[0];
+        assert_eq!(
+            recorded_header(with_forwarded, "x-amz-checksum-sha256"),
+            Some("OoJ3yNhRwv3wwtZoGqEIPrPX9xwTnfLl+ka0wStN1g0=")
+        );
+        assert_eq!(
+            recorded_header(with_forwarded, "x-amz-trailer"),
+            None,
+            "the SDK must not add a trailer checksum"
+        );
+        assert_eq!(recorded_header(with_forwarded, "x-amz-sdk-checksum-algorithm"), None);
+        // Control: the same client still streams a trailer when nothing is forwarded.
+        let without_forwarded = &recorded[1];
+        assert!(
+            recorded_header(without_forwarded, "x-amz-trailer").is_some(),
+            "streaming mode must still apply to parts without a forwarded checksum: {without_forwarded:?}"
         );
     }
 
@@ -5555,6 +5697,37 @@ mod tests {
         assert!(
             PutObjectOptions::default().header().get(AMZ_OBJECT_TAGGING_LOWER).is_none(),
             "a tagless source must not send an empty x-amz-tagging header"
+        );
+    }
+
+    #[test]
+    fn put_object_headers_send_expires_as_http_date() {
+        // `Expires` is an HTTP-date on the wire. A RustFS target validates it
+        // on PutObject and answers `InvalidArgument` to an RFC 3339 value, so
+        // the object could never replicate; a MinIO target dropped the header.
+        // Both whole-object PUT and CreateMultipartUpload send this header map.
+        let opts = PutObjectOptions {
+            expires: time::macros::datetime!(2037-10-21 07:28:00 UTC),
+            ..Default::default()
+        };
+        assert_eq!(
+            opts.header().get("Expires").and_then(|value| value.to_str().ok()),
+            Some("Wed, 21 Oct 2037 07:28:00 GMT")
+        );
+
+        // The literal `GMT` zone is only true for a UTC clock reading.
+        let opts = PutObjectOptions {
+            expires: time::macros::datetime!(2037-10-21 15:28:00 +08:00),
+            ..Default::default()
+        };
+        assert_eq!(
+            opts.header().get("Expires").and_then(|value| value.to_str().ok()),
+            Some("Wed, 21 Oct 2037 07:28:00 GMT")
+        );
+
+        assert!(
+            PutObjectOptions::default().header().get("Expires").is_none(),
+            "an object without Expires must not send the header"
         );
     }
 

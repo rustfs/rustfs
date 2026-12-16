@@ -78,6 +78,17 @@ def revision(path):
     return subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()
 
 
+def prepare_ceph(checkout, temp, rev):
+    # Match scripts/s3-tests/run.sh without changing the checkout used by release replay.
+    suite = temp / "ceph-suite"
+    subprocess.run(["git", "clone", "-q", "--no-checkout", "--no-hardlinks", "--", checkout, suite], check=True)
+    git = ["git", "-C", suite]
+    subprocess.run([*git, "checkout", "-q", "--detach", rev], check=True)
+    for patch in sorted(Path(__file__).resolve().parent.glob("s3-tests/patches/*.patch")):
+        subprocess.run([*git, "apply", patch], check=True)
+    return suite
+
+
 def ceph_config(temp, port, secret, host="127.0.0.1"):
     config = Path(".github/s3tests/s3tests.conf").read_text()
     for key, value in {
@@ -144,7 +155,7 @@ def run_ceph(checkout, temp, env, tests, *, virtual_host=False):
     with ceph_server(env["CARGO_BIN_EXE_rustfs"], temp, env, secret) as port:
         conf_file = ceph_config(temp, port, secret, host)
         with (temp / "ceph-tests.log").open("w") as log:
-            # Use upstream's own assertions. Each test owns its bucket in this disposable store.
+            # Each implemented test owns its bucket in this disposable store.
             command = [sys.executable, "-c", """
 import socket
 import sys
@@ -203,6 +214,7 @@ def collect(args, temp):
     ceph_rev = ceph_pin()
     if revision(args.ceph) != ceph_rev:
         raise ValueError("Ceph checkout differs from the test runner pin")
+    ceph = prepare_ceph(args.ceph, temp, ceph_rev)
     e2e_source = f"rustfs-e2e@{revision('.')}"
     ceph_source = f"s3-tests@{ceph_rev}"
     raw = temp / "raw" / "corpus"
@@ -229,12 +241,12 @@ def collect(args, temp):
             raise RuntimeError(f"nextest exited {result.returncode}, failed cases {sorted(failed)}")
     print(f"Recording {len(tests['ceph'])} implemented Ceph tests ({args.suite})", flush=True)
     ceph_env = dict(env, RUSTFS_CORPUS_RECORD_SRC=ceph_source)
-    run_ceph(args.ceph, temp, ceph_env, tests["ceph"])
+    run_ceph(ceph, temp, ceph_env, tests["ceph"])
     styles = ["path"]
     if args.suite == "nightly":
         virtual_raw = raw / "virtual"
         virtual_raw.mkdir(mode=0o700)
-        run_ceph(args.ceph, temp / "ceph-virtual", dict(ceph_env, RUSTFS_CORPUS_DIR=str(virtual_raw)),
+        run_ceph(ceph, temp / "ceph-virtual", dict(ceph_env, RUSTFS_CORPUS_DIR=str(virtual_raw)),
                  tests["ceph"], virtual_host=True)
         check_virtual_capture(virtual_raw)
         styles.append("virtual")

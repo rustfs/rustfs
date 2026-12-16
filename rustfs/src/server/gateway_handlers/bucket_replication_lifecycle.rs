@@ -239,7 +239,11 @@ impl Served for dto::PutBucketLifecycleConfiguration {
                     .ok_or_else(|| rustfs_s3_types::s3_error!(MalformedXML, "PutBucketLifecycleConfiguration requires a body"))?;
                 return super::s3_express::execute_put_bucket_lifecycle(context.as_deref(), &target, cfg).await;
             }
-            let prepared = prepare_lifecycle_configuration(input.lifecycle_configuration, dates.as_deref());
+            let prepared = prepare_lifecycle_configuration(
+                input.lifecycle_configuration,
+                dates.as_deref(),
+                input.transition_default_minimum_object_size.as_ref(),
+            );
             let output = DefaultBucketUsecase::with_context(context)
                 .execute_put_bucket_lifecycle_configuration(envelope, input.bucket.as_str(), prepared)
                 .await?;

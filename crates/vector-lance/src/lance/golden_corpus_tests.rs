@@ -659,6 +659,17 @@ async fn golden_corpus_writer_pinning_contract_preserves_v2_2_and_feature_invari
             "manifest {key} drifted from Lance 2.2 storage format"
         );
         // 2. Zero external base_paths / confused-deputy storage roots, main branch only, no aux section.
+        let terms = manifest
+            .schema
+            .field(super::schema::TEXT_TERMS_COLUMN)
+            .expect("text terms column");
+        assert!(terms.nullable);
+        assert!(
+            manifest
+                .fragments
+                .iter()
+                .all(|fragment| fragment.files.iter().any(|file| file.fields.contains(&terms.id)))
+        );
         assert!(manifest.base_paths.is_empty(), "manifest {key} must have empty base_paths");
         assert!(manifest.branch.is_none(), "manifest {key} must stay on main branch");
         assert_eq!(manifest.version_aux_data, 0, "manifest {key} must not carry version_aux_data");
@@ -699,7 +710,7 @@ async fn golden_corpus_rolling_upgrade_descriptor_tolerates_future_versions_and_
     let resource = golden_resource_identity();
     let index = golden_index_spec();
     let table_metadata = manifest_metadata(&resource, &index).expect("manifest metadata");
-    let mut manifest = empty_manifest(golden_dimension(), false, 1, table_metadata).expect("empty manifest");
+    let mut manifest = empty_manifest(golden_dimension(), 1, table_metadata).expect("empty manifest");
     let bytes = encode_manifest(&mut manifest, None, None, write_manifest_file_to_path)
         .await
         .expect("encode manifest");

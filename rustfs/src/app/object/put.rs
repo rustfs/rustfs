@@ -229,38 +229,34 @@ impl AsyncRead for PooledBufferReader {
 }
 
 struct ChunkedBytesReader {
-    chunks: Vec<Bytes>,
-    chunk_index: usize,
-    chunk_offset: usize,
+    chunks: std::collections::VecDeque<Bytes>,
 }
 
 impl ChunkedBytesReader {
     fn new(chunks: Vec<Bytes>) -> Self {
-        Self {
-            chunks,
-            chunk_index: 0,
-            chunk_offset: 0,
-        }
+        Self { chunks: chunks.into() }
     }
 }
 
 impl AsyncRead for ChunkedBytesReader {
     fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-        while self.chunk_index < self.chunks.len() {
-            let chunk = &self.chunks[self.chunk_index];
-            if self.chunk_offset >= chunk.len() {
-                self.chunk_index += 1;
-                self.chunk_offset = 0;
-                continue;
+        // The full body is already available. Keep reference-count updates
+        // out of the copy loop and release each completed batch together.
+        let mut consumed = 0;
+        for chunk in &mut self.chunks {
+            if buf.remaining() == 0 {
+                break;
             }
-
-            let remaining = &chunk[self.chunk_offset..];
-            let to_read = remaining.len().min(buf.remaining());
-            buf.put_slice(&remaining[..to_read]);
-            self.chunk_offset += to_read;
-            return Poll::Ready(Ok(()));
+            if chunk.len() > buf.remaining() {
+                let take = buf.remaining();
+                buf.put_slice(&chunk[..take]);
+                bytes::Buf::advance(chunk, take);
+                break;
+            }
+            buf.put_slice(chunk);
+            consumed += 1;
         }
-
+        self.chunks.drain(..consumed);
         Poll::Ready(Ok(()))
     }
 }
@@ -1372,7 +1368,7 @@ impl DefaultObjectUsecase {
         self.execute_put_object_inner(envelope, input).boxed().await
     }
 
-    async fn replication_put_may_bypass_governance(envelope: &mut RequestEnvelope) -> S3Result<bool> {
+    pub(super) async fn replication_put_may_bypass_governance(envelope: &mut RequestEnvelope) -> S3Result<bool> {
         let suppress_denial_log = std::mem::replace(&mut req_info_mut(envelope)?.suppress_denial_log, true);
         let auth_res = authorize_request(envelope, Action::S3Action(S3Action::BypassGovernanceRetentionAction)).await;
         req_info_mut(envelope)?.suppress_denial_log = suppress_denial_log;

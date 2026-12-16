@@ -47,7 +47,7 @@ use super::super::{
     ReplicationObjectBridge, Result, SET_DISK_COMMIT_TAIL_WARN_THRESHOLD_MS, SLASH_SEPARATOR, SUFFIX_ACTUAL_SIZE,
     SUFFIX_COMPRESSION, SUFFIX_COMPRESSION_SIZE, SUFFIX_RESTORE_COPYBACK, SUFFIX_RESTORE_OPERATION_ID,
     SUFFIX_RESTORE_WORKER_LOCK, SetDisks, SmallWritePath, StorageError, TRANSITION_COMPLETE, UpdateMetadataOpts, Uuid,
-    WriteLayout, adaptive_duplex_buffer_size, build_get_object_info, build_inline_bitrot_readers_with_frame_size,
+    WriteLayout, adaptive_get_duplex_capacity, build_get_object_info, build_inline_bitrot_readers_with_frame_size,
     check_object_lock_delete, check_object_lock_for_deletion_with_state, check_object_lock_retention_update,
     classify_get_codec_streaming_object_class, classify_put_write_path, classify_storage_error,
     collect_inline_data_shard_fileinfos_by_index, contains_key_str, debug, delete_file_info_version_id, disk,
@@ -2509,6 +2509,18 @@ fn is_restore_control_metadata(key: &str) -> bool {
             .is_some_and(|remainder| remainder.is_empty())
 }
 
+/// How an authorized replication metadata-only self-copy commits onto the
+/// version it rewrites in place.
+enum ReplicationCopyUpdate {
+    /// The version is actively locked and the write passed the replication
+    /// WORM gate: only the LWW-judged categories are committed. Carries the
+    /// version id.
+    Locked(String),
+    /// The version is not locked: the replacement metadata is committed after
+    /// receiver-side LWW against this stored state.
+    Unlocked(Box<ObjectInfo>),
+}
+
 fn copy_overwrite_version_id(opts: &ObjectOptions, source_version: Option<Uuid>) -> Option<String> {
     opts.overwrites_existing_version().then(|| {
         opts.version_id
@@ -3715,7 +3727,13 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
 
         record_get_object_reader_path_observation(GET_OBJECT_PATH_LEGACY_DUPLEX, object_class, size_bucket);
 
-        let duplex_buffer_size = adaptive_duplex_buffer_size(object_info.size);
+        let duplex_buffer_size = adaptive_get_duplex_capacity(
+            object_info.size,
+            object_class,
+            opts,
+            disks,
+            crate::set_disk::read_budget::global_in_flight_read_budget(),
+        );
         let (rd, wd) = tokio::io::duplex(duplex_buffer_size);
         debug!(bucket, object, duplex_buffer_size, "Created duplex pipe for object data transfer");
         // A caller-provided sink replaces the pipe's write end: the producer writes
@@ -5016,10 +5034,21 @@ impl SetDisks {
             Err(err) if is_err_object_not_found(err) || is_err_version_not_found(err) => (None, None),
             Err(err) => return Err(err.clone()),
         };
+        let versions = head.as_ref().map_or(0, |snapshot| snapshot.fi().num_versions);
         if let Some(conditions) = &opts.http_preconditions {
             let info = head.map(|h| h.into_object_info(bucket, object, true));
             if let Some(err) = Self::evaluate_write_precondition(info, conditions, bucket, object, opts) {
                 return Err(err);
+            }
+        }
+        // Estimate the depth after this PUT using the existing locked read.
+        // A failed commit can only affect a later choice of staging layout.
+        if opts.versioned && !opts.version_suspended {
+            let hash = self.get_object_metadata_cache_hash(bucket, object);
+            if versions > 1 {
+                self.versioned_put_history.insert(hash, versions.saturating_add(1));
+            } else {
+                self.versioned_put_history.invalidate(&hash);
             }
         }
         Ok(SinglePoolPutHead {
@@ -5153,6 +5182,19 @@ impl SetDisks {
         self.invalidate_get_object_metadata_cache(bucket, object).await;
 
         let disks = self.get_disks_internal().await;
+
+        // Do not stage a body and schedule rename recovery for a destination
+        // that cannot fit on any disk. Leave mixed or incomplete sets to quorum.
+        #[cfg(target_os = "macos")]
+        if !opts.data_movement
+            && !is_meta_bucketname(bucket)
+            && !disks.is_empty()
+            && disks.iter().all(|disk| {
+                matches!(disk.as_deref(), Some(crate::disk::Disk::Local(local)) if local.metadata_path_too_long(bucket, object))
+            })
+        {
+            return Err(StorageError::FileNameTooLong);
+        }
 
         let mut object_lock_guard = None;
         let mut decommission_object_lock_guard: Vec<crate::store::ObjectLockDiagGuard> = Vec::new();
@@ -5322,7 +5364,7 @@ impl SetDisks {
             // Known unprotected streams may span bounded inline frames. The
             // direct encoder remains single-block, and transformed/protected
             // writes keep their existing admission contract.
-            let is_inline_buffer = should_inline_put(
+            let inline_eligible = should_inline_put(
                 &storage_class_config,
                 &erasure,
                 put_object_size,
@@ -5330,6 +5372,23 @@ impl SetDisks {
                 opts.versioned,
                 protect_write,
             );
+            // Inline versions travel with xl.meta on every later rewrite.
+            // Use the previous count only to select the staging layout. The
+            // locked predecessor read below still decides the commit.
+            let is_inline_buffer = if inline_eligible
+                && opts.versioned
+                && !opts.version_suspended
+                && !protect_write
+                && put_object_size > 0
+                && multipool_store.is_none()
+                && write_context.acquires_namespace()
+                && Self::orders_single_pool_versions(bucket, opts, &write_context)
+            {
+                self.versioned_put_history.get(&self.get_object_metadata_cache_hash(bucket, object))
+                    .is_none_or(|count| storage_class_config.versioned_inline_history_fits(shard_file_size_raw, count))
+            } else {
+                inline_eligible
+            };
             let multi_block_inline =
                 is_inline_buffer && usize::try_from(put_object_size).is_ok_and(|size| size > erasure.block_size);
 
@@ -11739,6 +11798,31 @@ impl SetDisks {
         if self.set_drive_count == 0 || disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
             return None;
         }
+        // Clean-absence requires FileNotFound on every drive in the set. On
+        // distributed sets, probe one local online drive under a short budget
+        // first so existing objects avoid a redundant remote read_version
+        // fanout while a stalled local drive still falls back promptly.
+        if disks.iter().flatten().any(|disk| !disk.is_local()) {
+            const LOCAL_ABSENCE_PRECHECK_TIMEOUT: Duration = Duration::from_millis(50);
+            if let Some(local_disk) = disks.iter().flatten().find(|disk| {
+                disk.is_local() && disk.runtime_state() == crate::disk::health_state::RuntimeDriveHealthState::Online
+            }) {
+                let probe_opts = crate::disk::ReadOptions {
+                    incl_free_versions,
+                    read_data: false,
+                    healing: false,
+                };
+                match tokio::time::timeout(
+                    LOCAL_ABSENCE_PRECHECK_TIMEOUT,
+                    local_disk.read_version("", bucket, object, "", &probe_opts),
+                )
+                .await
+                {
+                    Ok(Err(DiskError::FileNotFound)) | Err(_) => {}
+                    Ok(_) => return None,
+                }
+            }
+        }
         let metadata_read = Self::read_metadata_observed(
             disks,
             "",
@@ -12035,7 +12119,60 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             // Self-copy with a data reader: write tier data back locally (de-tiering).
             // Handles `mc cp --storage-class STANDARD obj obj` on a transitioned object.
             if let Some(mut put_reader) = src_info.put_object_reader.take() {
+                // A rewrite replaces the version's payload and metadata, so it
+                // is never admitted onto an actively locked version, even for
+                // an authorized replication request. The narrow lock-category
+                // update a locked replica may take is the metadata-only path's
+                // to make; a rewrite would re-derive payload-bound metadata
+                // (encryption material, tier state) the locked version keeps.
+                // The slot judged is the one `put_object` replaces.
+                let replaced_version_id = dst_opts.version_id.clone().or_else(|| {
+                    (!dst_opts.versioned
+                        && dst_opts
+                            .object_lock_config_snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| !matches!(snapshot.state(), ObjectLockConfigState::ConfirmedAbsent)))
+                    .then(|| Uuid::nil().to_string())
+                });
+                if let Some(version_id) = replaced_version_id
+                    && !is_meta_bucketname(dst_bucket)
+                {
+                    let object_lock_config = dst_opts
+                        .object_lock_config_snapshot
+                        .as_deref()
+                        .ok_or_else(|| Error::other("destructive copy is missing its Object Lock configuration snapshot"))?;
+                    let current = self
+                        .get_object_info(
+                            dst_bucket,
+                            dst_object,
+                            &ObjectOptions {
+                                version_id: Some(version_id),
+                                no_lock: true,
+                                metadata_cache_safe: false,
+                                versioned: dst_opts.versioned,
+                                version_suspended: dst_opts.version_suspended,
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    match current {
+                        Ok(existing)
+                            if check_object_lock_for_deletion_with_state(object_lock_config.state(), &existing, false)?
+                                .is_some() =>
+                        {
+                            return Err(StorageError::PrefixAccessDenied(dst_bucket.to_string(), dst_object.to_string()));
+                        }
+                        Ok(_) => {}
+                        Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                // The copy assembled the destination metadata on the source:
+                // content headers, tags, lock state, and the encryption
+                // material sealing the rewritten bytes. The destination
+                // options carry none of it.
                 let mut put_opts = dst_opts.clone();
+                put_opts.user_defined = crate::store::materialized_copy_user_defined(&src_info.user_defined);
                 put_opts.inherit_shard_integrity(src_info);
                 return self.put_object(dst_bucket, dst_object, &mut put_reader, &put_opts).await;
             }
@@ -12165,6 +12302,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 .keys()
                 .any(|key| key.eq_ignore_ascii_case(metadata_keys::RESTORE))
             && restore_metadata_update_preserves_protected_metadata(&fi.metadata, src_info.user_defined.as_ref());
+        let mut replication_update = None;
         if let Some(dst_version_id) = copy_overwrite_version_id(dst_opts, src_info.version_id)
             && !is_meta_bucketname(dst_bucket)
             && !restore_metadata_update
@@ -12178,7 +12316,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     dst_bucket,
                     dst_object,
                     &ObjectOptions {
-                        version_id: Some(dst_version_id),
+                        version_id: Some(dst_version_id.clone()),
                         no_lock: true,
                         metadata_cache_safe: false,
                         versioned: dst_opts.versioned,
@@ -12188,12 +12326,32 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 )
                 .await;
             match current {
-                Ok(existing)
-                    if check_object_lock_for_deletion_with_state(object_lock_config.state(), &existing, false)?.is_some() =>
-                {
-                    return Err(StorageError::PrefixAccessDenied(dst_bucket.to_string(), dst_object.to_string()));
+                Ok(existing) => {
+                    // A metadata-only self-copy of one version is how a
+                    // source without the PUT transport delivers a replicated
+                    // tag / retention / legal-hold change. It is judged like
+                    // the replication PUT; every other copy onto a locked
+                    // version stays rejected.
+                    let replication_metadata_update = dst_opts.replication_request
+                        && src_info.metadata_only
+                        && !src_info.version_only
+                        && existing.version_id.unwrap_or_default() == fi.version_id.unwrap_or_default();
+                    if check_object_lock_for_deletion_with_state(object_lock_config.state(), &existing, false)?.is_some() {
+                        if !replication_metadata_update
+                            || !replication_write_may_pass_worm_gate_with_inbound_metadata(
+                                object_lock_config.state(),
+                                &existing,
+                                dst_opts,
+                                src_info.user_defined.as_ref(),
+                            )?
+                        {
+                            return Err(StorageError::PrefixAccessDenied(dst_bucket.to_string(), dst_object.to_string()));
+                        }
+                        replication_update = Some(ReplicationCopyUpdate::Locked(dst_version_id));
+                    } else if replication_metadata_update && replication_lww_applicable(dst_opts) {
+                        replication_update = Some(ReplicationCopyUpdate::Unlocked(Box::new(existing)));
+                    }
                 }
-                Ok(_) => {}
                 Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {}
                 Err(err) => return Err(err),
             }
@@ -12281,6 +12439,13 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     .map_err(Error::other)?,
             );
         }
+        // Receiver-side LWW, as on the replication PUT: a category changed
+        // more recently on this site is kept, and a winning category's
+        // timestamp is pinned to the source-authored time rather than the
+        // receiver clock the copy handler stamped.
+        if let Some(ReplicationCopyUpdate::Unlocked(existing)) = &replication_update {
+            merge_replication_metadata_lww(&mut replacement_metadata, Some(existing.as_ref()), dst_opts);
+        }
         fi.metadata = replacement_metadata.clone();
 
         let mod_time = dst_opts.mod_time.unwrap_or_else(OffsetDateTime::now_utc);
@@ -12305,6 +12470,49 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 required: 1,
                 achieved: 0,
             });
+        }
+
+        if let Some(ReplicationCopyUpdate::Locked(locked_version_id)) = replication_update {
+            // Same commit as the replication PUT onto a locked version: the
+            // stored version keeps its payload, ETag, `mod_time`, and every
+            // metadata key outside the LWW-judged categories.
+            let (mut locked_fi, _, locked_disks) = self
+                .get_object_fileinfo_for_metadata_update(
+                    dst_bucket,
+                    dst_object,
+                    &ObjectOptions {
+                        version_id: Some(locked_version_id),
+                        no_lock: true,
+                        metadata_cache_safe: false,
+                        versioned: dst_opts.versioned,
+                        version_suspended: dst_opts.version_suspended,
+                        include_part_checksums: true,
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .into_owned();
+            if apply_replication_lww_categories_to_locked_metadata(&mut locked_fi.metadata, &replacement_metadata, dst_opts) {
+                self.update_object_meta_with_opts(
+                    dst_bucket,
+                    dst_object,
+                    &locked_fi,
+                    &locked_disks,
+                    &UpdateMetadataOpts {
+                        replace_user_metadata: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|e| to_object_err(e.into(), vec![dst_bucket, dst_object]))?;
+                self.invalidate_get_object_metadata_cache(dst_bucket, dst_object).await;
+            }
+            return Ok(ObjectInfo::from_file_info(
+                &locked_fi,
+                dst_bucket,
+                dst_object,
+                dst_opts.versioned || dst_opts.version_suspended,
+            ));
         }
 
         if src_info.version_only {
@@ -18508,6 +18716,380 @@ mod replication_lww_tests {
             Some("ON")
         );
     }
+
+    /// Options of an inbound replication metadata-only self-copy of
+    /// `version_id` carrying both lock category timestamps.
+    fn replication_copy_opts(version_id: &str, timestamp: &str) -> ObjectOptions {
+        ObjectOptions {
+            replication_request: true,
+            replication_legalhold_timestamp: Some(parse_ts(timestamp)),
+            replication_retention_timestamp: Some(parse_ts(timestamp)),
+            mod_time: Some(parse_ts("2001-01-01T00:00:00Z")),
+            ..versioned_opts(version_id, HashMap::new())
+        }
+    }
+
+    /// The copy source as the S3 handler builds it for a self-copy: the stored
+    /// version's metadata with the request's lock state and one unrelated
+    /// change laid over it.
+    async fn metadata_copy_source(
+        set_disks: &Arc<SetDisks>,
+        bucket: &str,
+        object: &str,
+        version_id: &str,
+        legal_hold: &str,
+        retention: Option<(&str, &str)>,
+    ) -> ObjectInfo {
+        let mut source = version_info(set_disks, bucket, object, version_id).await;
+        source.metadata_only = true;
+        let user_defined = Arc::make_mut(&mut source.user_defined);
+        user_defined.insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(), legal_hold.to_string());
+        user_defined.remove(metadata_keys::OBJECT_LOCK_MODE);
+        user_defined.remove(metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE);
+        if let Some((mode, retain_until)) = retention {
+            user_defined.insert(metadata_keys::OBJECT_LOCK_MODE.to_string(), mode.to_string());
+            user_defined.insert(metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), retain_until.to_string());
+        }
+        user_defined.insert("x-amz-meta-color".to_string(), "blue".to_string());
+        source
+    }
+
+    /// A MinIO source delivers a retention extension or legal-hold release as
+    /// a metadata-only self-copy. On a locked replica it commits exactly what
+    /// the replication PUT commits: the judged lock categories, nothing else.
+    #[tokio::test]
+    async fn replication_metadata_copy_updates_only_lock_categories_on_locked_version() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "lww-copy-locked-update";
+        let object = "object";
+        let version_id = Uuid::new_v4().to_string();
+        make_bucket(&disk_stores, bucket).await;
+        seed_locked_version(&set_disks, bucket, object, &version_id, T_OLD).await;
+        let seeded = version_info(&set_disks, bucket, object, &version_id).await;
+
+        let mut source = metadata_copy_source(
+            &set_disks,
+            bucket,
+            object,
+            &version_id,
+            "OFF",
+            Some(("COMPLIANCE", "2100-01-01T00:00:00Z")),
+        )
+        .await;
+        let src_opts = versioned_opts(&version_id, HashMap::new());
+        set_disks
+            .copy_object(
+                bucket,
+                object,
+                bucket,
+                object,
+                &mut source,
+                &src_opts,
+                &replication_copy_opts(&version_id, T_NEW),
+            )
+            .await
+            .expect("a COMPLIANCE extension with a legal-hold release must reach the locked replica");
+
+        let info = version_info(&set_disks, bucket, object, &version_id).await;
+        assert_eq!(
+            info.user_defined
+                .get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD)
+                .map(String::as_str),
+            Some("OFF")
+        );
+        assert_eq!(
+            info.user_defined
+                .get(metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE)
+                .map(String::as_str),
+            Some("2100-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            info.user_defined.get(metadata_keys::OBJECT_LOCK_MODE).map(String::as_str),
+            Some("COMPLIANCE")
+        );
+        assert_eq!(get_str(&info.user_defined, SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP).as_deref(), Some(T_NEW));
+        assert_eq!(get_str(&info.user_defined, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP).as_deref(), Some(T_NEW));
+        assert_eq!(info.mod_time, seeded.mod_time, "a locked version keeps its mod_time");
+        assert_eq!(info.etag, seeded.etag, "a locked version keeps its ETag");
+        assert_eq!(info.data_dir, seeded.data_dir, "a locked version keeps its payload");
+        assert!(
+            !info.user_defined.contains_key("x-amz-meta-color"),
+            "metadata outside the judged categories must not change on a locked version"
+        );
+    }
+
+    /// Mutation controls for the locked-version copy: each request differs
+    /// from the admitted one in a single respect and must stay rejected.
+    #[tokio::test]
+    async fn replication_metadata_copy_onto_locked_version_stays_rejected_without_a_valid_decision() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "lww-copy-locked-rejected";
+        let object = "object";
+        let version_id = Uuid::new_v4().to_string();
+        make_bucket(&disk_stores, bucket).await;
+        seed_locked_version(&set_disks, bucket, object, &version_id, T_OLD).await;
+        let other_version_id = Uuid::new_v4().to_string();
+        put_version(
+            &set_disks,
+            bucket,
+            object,
+            &other_version_id,
+            &versioned_opts(&other_version_id, HashMap::new()),
+        )
+        .await;
+        let seeded = version_info(&set_disks, bucket, object, &version_id).await;
+        let extension = Some(("COMPLIANCE", "2100-01-01T00:00:00Z"));
+
+        let not_replication = ObjectOptions {
+            replication_request: false,
+            ..replication_copy_opts(&version_id, T_NEW)
+        };
+        let missing_hold_timestamp = ObjectOptions {
+            replication_legalhold_timestamp: None,
+            ..replication_copy_opts(&version_id, T_NEW)
+        };
+        let missing_retention_timestamp = ObjectOptions {
+            replication_retention_timestamp: None,
+            ..replication_copy_opts(&version_id, T_NEW)
+        };
+        let cases = [
+            ("no replication marker", "OFF", extension, not_replication),
+            ("unjudged legal hold", "OFF", extension, missing_hold_timestamp),
+            ("unjudged retention", "OFF", extension, missing_retention_timestamp),
+            (
+                "shortened COMPLIANCE",
+                "ON",
+                Some(("COMPLIANCE", "2098-01-01T00:00:00Z")),
+                replication_copy_opts(&version_id, T_NEW),
+            ),
+            (
+                "COMPLIANCE downgraded to GOVERNANCE",
+                "ON",
+                Some(("GOVERNANCE", "2100-01-01T00:00:00Z")),
+                replication_copy_opts(&version_id, T_NEW),
+            ),
+            ("removed COMPLIANCE", "ON", None, replication_copy_opts(&version_id, T_NEW)),
+        ];
+        let src_opts = versioned_opts(&version_id, HashMap::new());
+        for (case, legal_hold, retention, dst_opts) in cases {
+            let mut source = metadata_copy_source(&set_disks, bucket, object, &version_id, legal_hold, retention).await;
+            let err = set_disks
+                .copy_object(bucket, object, bucket, object, &mut source, &src_opts, &dst_opts)
+                .await
+                .expect_err(case);
+            assert!(matches!(err, StorageError::PrefixAccessDenied(_, _)), "{case}: unexpected error: {err}");
+        }
+
+        // A different version copied onto the locked one would replace what
+        // the lock protects, whatever lock state the request carries.
+        let mut other_source = metadata_copy_source(&set_disks, bucket, object, &other_version_id, "OFF", extension).await;
+        let err = set_disks
+            .copy_object(
+                bucket,
+                object,
+                bucket,
+                object,
+                &mut other_source,
+                &versioned_opts(&other_version_id, HashMap::new()),
+                &replication_copy_opts(&version_id, T_NEW),
+            )
+            .await
+            .expect_err("another version must not be copied onto a locked version");
+        assert!(matches!(err, StorageError::PrefixAccessDenied(_, _)), "unexpected error: {err}");
+
+        let info = version_info(&set_disks, bucket, object, &version_id).await;
+        assert_eq!(
+            info.user_defined, seeded.user_defined,
+            "rejected copies must leave the locked version untouched"
+        );
+        assert_eq!(info.mod_time, seeded.mod_time);
+        assert_eq!(info.etag, seeded.etag);
+    }
+
+    /// A stale replication copy is acknowledged, as the stale replication PUT
+    /// is, without replacing the lock state stored more recently here.
+    #[tokio::test]
+    async fn stale_replication_metadata_copy_keeps_newer_local_lock_state() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "lww-copy-locked-stale";
+        let object = "object";
+        let version_id = Uuid::new_v4().to_string();
+        make_bucket(&disk_stores, bucket).await;
+        let mut local = HashMap::new();
+        local.insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(), "ON".to_string());
+        insert_str(&mut local, SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, T_NEW.to_string());
+        put_version(&set_disks, bucket, object, &version_id, &versioned_opts(&version_id, local)).await;
+
+        let mut source = metadata_copy_source(&set_disks, bucket, object, &version_id, "OFF", None).await;
+        let src_opts = versioned_opts(&version_id, HashMap::new());
+        set_disks
+            .copy_object(
+                bucket,
+                object,
+                bucket,
+                object,
+                &mut source,
+                &src_opts,
+                &replication_copy_opts(&version_id, T_OLD),
+            )
+            .await
+            .expect("a stale replication copy stays idempotent");
+
+        let info = version_info(&set_disks, bucket, object, &version_id).await;
+        assert_eq!(
+            info.user_defined
+                .get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD)
+                .map(String::as_str),
+            Some("ON"),
+            "a hold applied more recently here must survive a stale release"
+        );
+        assert_eq!(get_str(&info.user_defined, SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP).as_deref(), Some(T_NEW));
+    }
+
+    /// The copy handler stamps lock timestamps with the receiver clock. The
+    /// stored timestamp must be the source-authored one, or the next source
+    /// change would be judged against this site's clock.
+    #[tokio::test]
+    async fn replication_metadata_copy_pins_source_timestamps_on_unlocked_version() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "lww-copy-unlocked-pin";
+        let object = "object";
+        let version_id = Uuid::new_v4().to_string();
+        make_bucket(&disk_stores, bucket).await;
+        put_version(&set_disks, bucket, object, &version_id, &versioned_opts(&version_id, HashMap::new())).await;
+
+        let mut source = metadata_copy_source(&set_disks, bucket, object, &version_id, "ON", None).await;
+        insert_str(
+            Arc::make_mut(&mut source.user_defined),
+            SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP,
+            "2031-01-01T00:00:00Z".to_string(),
+        );
+        let src_opts = versioned_opts(&version_id, HashMap::new());
+        set_disks
+            .copy_object(
+                bucket,
+                object,
+                bucket,
+                object,
+                &mut source,
+                &src_opts,
+                &replication_copy_opts(&version_id, T_OLD),
+            )
+            .await
+            .expect("a legal hold placed by the source reaches the unlocked replica");
+
+        let info = version_info(&set_disks, bucket, object, &version_id).await;
+        assert_eq!(
+            info.user_defined
+                .get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD)
+                .map(String::as_str),
+            Some("ON")
+        );
+        assert_eq!(get_str(&info.user_defined, SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP).as_deref(), Some(T_OLD));
+        assert_eq!(
+            info.user_defined.get("x-amz-meta-color").map(String::as_str),
+            Some("blue"),
+            "an unlocked version still takes the whole replacement metadata"
+        );
+    }
+
+    /// The copy source of a same-version self-copy that rewrites the payload
+    /// (an encrypted or tiered source cannot take the metadata-only commit).
+    async fn rewriting_copy_source(set_disks: &Arc<SetDisks>, bucket: &str, object: &str, version_id: &str) -> ObjectInfo {
+        let mut source = version_info(set_disks, bucket, object, version_id).await;
+        source.metadata_only = false;
+        let tags = source.user_tags.to_string();
+        let user_defined = Arc::make_mut(&mut source.user_defined);
+        user_defined.insert("x-amz-meta-color".to_string(), "blue".to_string());
+        // The copy handler carries the effective tags in the metadata map.
+        if !tags.is_empty() {
+            user_defined.insert(AMZ_OBJECT_TAGGING.to_string(), tags);
+        }
+        source.put_object_reader = Some(PutObjReader::from_vec(b"rewritten-body".to_vec()));
+        source
+    }
+
+    /// A rewriting self-copy onto a version locked only by a legal hold must
+    /// not clear the hold. The rewrite replaces the whole version, so it is
+    /// refused on a locked version instead of being judged from metadata it
+    /// may not carry.
+    #[tokio::test]
+    async fn replication_rewriting_copy_onto_legal_hold_version_is_refused() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "lww-copy-rewrite-held";
+        let object = "object";
+        let version_id = Uuid::new_v4().to_string();
+        make_bucket(&disk_stores, bucket).await;
+        let mut held = HashMap::new();
+        held.insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(), "ON".to_string());
+        insert_str(&mut held, SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, T_OLD.to_string());
+        put_version(&set_disks, bucket, object, &version_id, &versioned_opts(&version_id, held)).await;
+        let seeded = version_info(&set_disks, bucket, object, &version_id).await;
+
+        let mut source = rewriting_copy_source(&set_disks, bucket, object, &version_id).await;
+        let err = set_disks
+            .copy_object(
+                bucket,
+                object,
+                bucket,
+                object,
+                &mut source,
+                &versioned_opts(&version_id, HashMap::new()),
+                &replication_copy_opts(&version_id, T_NEW),
+            )
+            .await
+            .expect_err("a rewriting copy must not replace a version under legal hold");
+        assert!(matches!(err, StorageError::PrefixAccessDenied(_, _)), "unexpected error: {err}");
+
+        let info = version_info(&set_disks, bucket, object, &version_id).await;
+        assert_eq!(
+            info.user_defined
+                .get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD)
+                .map(String::as_str),
+            Some("ON"),
+            "the legal hold must survive a refused rewrite"
+        );
+        assert_eq!(info.user_defined, seeded.user_defined);
+        assert_eq!(info.etag, seeded.etag);
+        assert_eq!(info.mod_time, seeded.mod_time);
+    }
+
+    /// A rewriting self-copy onto an unlocked version writes the metadata the
+    /// copy assembled, not the destination options' (empty) metadata map:
+    /// dropping it would lose tags, content headers, lock state, and the
+    /// encryption material sealing the rewritten bytes.
+    #[tokio::test]
+    async fn replication_rewriting_copy_onto_unlocked_version_keeps_copy_metadata() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "lww-copy-rewrite-unlocked";
+        let object = "object";
+        let version_id = Uuid::new_v4().to_string();
+        make_bucket(&disk_stores, bucket).await;
+        let mut seeded = HashMap::new();
+        seeded.insert("content-type".to_string(), "text/plain".to_string());
+        seeded.insert(AMZ_OBJECT_TAGGING.to_string(), "team=storage".to_string());
+        put_version(&set_disks, bucket, object, &version_id, &versioned_opts(&version_id, seeded)).await;
+
+        let mut source = rewriting_copy_source(&set_disks, bucket, object, &version_id).await;
+        set_disks
+            .copy_object(
+                bucket,
+                object,
+                bucket,
+                object,
+                &mut source,
+                &versioned_opts(&version_id, HashMap::new()),
+                &replication_copy_opts(&version_id, T_NEW),
+            )
+            .await
+            .expect("a rewriting copy reaches an unlocked version");
+
+        let info = version_info(&set_disks, bucket, object, &version_id).await;
+        assert_eq!(info.size, b"rewritten-body".len() as i64, "the rewrite replaces the payload");
+        assert_eq!(info.user_defined.get("x-amz-meta-color").map(String::as_str), Some("blue"));
+        assert_eq!(info.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(info.user_tags.as_str(), "team=storage");
+    }
 }
 
 #[cfg(test)]
@@ -19419,6 +20001,100 @@ mod inline_put_commit_path_tests {
             .await
             .expect("inline EC8+4 object should stream");
         assert_eq!(restored, payload);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn versioned_put_limits_repeated_inline_growth_and_keeps_old_versions_readable() {
+        let (_dirs, disks, set) = hermetic_set_disks(4).await;
+        let config = lookup_config_for_pools_without_env(&KVS::new(), &[4]).expect("default storage class");
+        set.set_test_storage_class_config(config);
+        let bucket = "inline-history";
+        let object = "snapshots/head";
+        make_bucket(&disks, bucket).await;
+        let options = ObjectOptions {
+            versioned: true,
+            // The placement checks read each disk directly, including the last rename past quorum.
+            write_completion: WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        let mut versions = Vec::new();
+        for seq in 0..34u8 {
+            let mut reader = PutObjReader::from_vec(vec![seq; 32 * 1024]);
+            let info = set
+                .put_object(bucket, object, &mut reader, &options)
+                .await
+                .expect("write snapshot");
+            versions.push(info.version_id.expect("version identifier").to_string());
+        }
+
+        for disk in &disks {
+            let first = disk
+                .read_version("", bucket, object, &versions[0], &ReadOptions::default())
+                .await
+                .expect("first version");
+            let latest = disk
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("latest version");
+            assert!(first.inline_data());
+            assert_eq!(latest.num_versions, 34);
+            let short = disk
+                .read_version("", bucket, object, &versions[31], &ReadOptions::default())
+                .await
+                .expect("last short-history version");
+            assert!(short.inline_data(), "short histories lost inline placement");
+            let first_external = disk
+                .read_version("", bucket, object, &versions[32], &ReadOptions::default())
+                .await
+                .expect("first version beyond the inline budget");
+            assert!(!first_external.inline_data());
+            assert!(
+                !latest.inline_data(),
+                "the next shard should not keep expanding the shared inline payload"
+            );
+        }
+
+        for (seq, version) in versions.into_iter().enumerate() {
+            let read = ObjectOptions {
+                version_id: Some(version),
+                versioned: true,
+                ..Default::default()
+            };
+            let mut reader = set
+                .get_object_reader(bucket, object, None, HeaderMap::new(), &read)
+                .await
+                .expect("open version");
+            let mut body = Vec::new();
+            reader.stream.read_to_end(&mut body).await.expect("read version");
+            assert_eq!(body, vec![seq as u8; 32 * 1024]);
+        }
+
+        // A different key, a small next shard and an explicit per-shard limit
+        // must all keep their normal placement, even after a deep history.
+        for (key, size) in [("snapshots/new", 32 * 1024), (object, 1024)] {
+            let mut reader = PutObjReader::from_vec(vec![42; size]);
+            set.put_object(bucket, key, &mut reader, &options)
+                .await
+                .expect("small history");
+            let latest = disks[0]
+                .read_version("", bucket, key, "", &ReadOptions::default())
+                .await
+                .expect("latest placement");
+            assert!(latest.inline_data());
+        }
+        let explicit = temp_env::with_var(INLINE_BLOCK_ENV, Some("128KiB"), || lookup_config_for_pools(&KVS::new(), &[4]))
+            .expect("explicit inline budget");
+        set.set_test_storage_class_config(explicit);
+        let mut reader = PutObjReader::from_vec(vec![43; 32 * 1024]);
+        set.put_object(bucket, object, &mut reader, &options)
+            .await
+            .expect("explicit placement");
+        let latest = disks[0]
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("explicit placement");
+        assert!(latest.inline_data());
     }
 
     #[tokio::test]
@@ -32468,6 +33144,55 @@ mod delete_objects_lock_gating_tests {
             );
         }
         drop(outer_guard);
+    }
+
+    #[tokio::test]
+    async fn distributed_clean_not_found_precheck_short_circuits_on_local_hit_without_remote_rpc() {
+        let (_temp_dirs, mut disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "dist-clean-not-found-short-circuit";
+        let present_key = "dist-clean-not-found-short-circuit-present";
+        let absent_key = "dist-clean-not-found-short-circuit-absent";
+        for disk in &disk_stores {
+            disk.make_volume(bucket).await.expect("bucket volume should be created");
+        }
+        put_plain_object(&set_disks, bucket, present_key).await;
+
+        // Replace slot 3 with an unreachable RemoteDisk (`!is_local()`). When slot 0
+        // (local online drive) already has `present_key`, the clean-absence probe must
+        // return `None` without entering full-set `read_metadata_observed` fanout.
+        let unreachable_ep = Endpoint::try_from("http://127.0.0.1:1/nonexistent-drive").expect("valid remote endpoint");
+        let remote_disk = crate::disk::new_disk(&unreachable_ep, &crate::disk::DiskOption::default())
+            .await
+            .expect("construct remote disk client");
+        assert!(!remote_disk.is_local());
+        disk_stores[3] = remote_disk;
+        let mixed_disks: Vec<Option<DiskStore>> = disk_stores.into_iter().map(Some).collect();
+
+        let calls = crate::set_disk::disk_call_counters::observe(present_key);
+        let present = set_disks
+            .read_metadata_all_drives_clean_not_found(&mixed_disks, bucket, present_key, false)
+            .await;
+        assert!(present.is_none(), "present local object must never report clean absence");
+        assert_eq!(
+            calls.for_disk(crate::set_disk::disk_call_counters::KIND_READ_VERSION, 3),
+            0,
+            "local existence hit must not issue a read_version RPC to the remote slot"
+        );
+        assert_eq!(
+            calls.total(crate::set_disk::disk_call_counters::KIND_READ_VERSION),
+            0,
+            "local existence hit must return before entering full-set read_metadata_observed fanout"
+        );
+
+        let absent_calls = crate::set_disk::disk_call_counters::observe(absent_key);
+        let _ = set_disks
+            .read_metadata_all_drives_clean_not_found(&mixed_disks, bucket, absent_key, false)
+            .await;
+        assert_eq!(
+            absent_calls.for_disk(crate::set_disk::disk_call_counters::KIND_READ_VERSION, 3),
+            1,
+            "absent local object must still consult the remote slot via full-set fanout"
+        );
     }
 
     #[cfg(windows)]

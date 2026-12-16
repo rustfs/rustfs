@@ -193,6 +193,43 @@ async fn background_rename_recovery_retains_invalid_intents_and_recovers_other_b
 }
 
 #[tokio::test(start_paused = true)]
+async fn background_rename_recovery_cancels_blocked_discovery_on_shutdown() {
+    let backend = TestCatalogObjectBackend::default();
+    interrupted_rename(&backend, "analytics", TableRenameIntentState::IndexPublished).await;
+    let store = ObjectTableCatalogStore::new(backend.clone());
+    let persisted = backend.state.lock().await.objects.clone();
+    let shutdown = CancellationToken::new();
+    for pause in [
+        backend
+            .pause_next_list_page(CATALOG_META_BUCKET, &store.paths.table_bucket_entries_prefix())
+            .await,
+        backend
+            .pause_next_read(CATALOG_META_BUCKET, &store.paths.table_bucket_entry_path("analytics"))
+            .await,
+    ] {
+        let mut runtime =
+            CatalogBackgroundTask::start(&shutdown, |stop| rustfs_table_catalog::rename_recovery::run(store.clone(), stop));
+        tokio::time::timeout(TABLE_CATALOG_TEST_TIMEOUT, pause.wait_started())
+            .await
+            .expect("worker reached the blocked discovery operation");
+        runtime.request_stop();
+        tokio::time::timeout(StdDuration::from_secs(1), runtime.join_result())
+            .await
+            .expect("shutdown should not wait for a discovery read")
+            .expect("original worker is still owned")
+            .expect("worker exited cleanly");
+        assert_eq!(backend.state.lock().await.objects, persisted);
+    }
+    let mut cursor = None;
+    let entry = store
+        .next_table_bucket_for_rename_recovery(&mut cursor)
+        .await
+        .expect("a new scan should succeed")
+        .expect("the table bucket must still be discoverable");
+    assert!(entry.active_rename_id.is_some(), "the next scan must still see the pending intent");
+}
+
+#[tokio::test(start_paused = true)]
 async fn background_rename_recovery_drains_on_shutdown_and_serializes_competing_workers() {
     let backend = TestCatalogObjectBackend::default();
     let (_, intent_path) = interrupted_rename(&backend, "analytics", TableRenameIntentState::IndexPublished).await;

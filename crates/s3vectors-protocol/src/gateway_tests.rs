@@ -21,9 +21,9 @@ use std::collections::BTreeSet;
 const TAG_PATH: &str = "/tags/arn%3Aaws%3As3vectors%3Aus-east-1%3A%3Abucket%2Fm3-vectors%2Findex%2Findex.one";
 
 #[test]
-fn gateway_dialect_declares_all_21_operations() {
-    let dialect = dialect().expect("all 21 service declarations must assemble");
-    assert_eq!(dialect.operations().len(), 18);
+fn gateway_dialect_declares_all_operations() {
+    let dialect = dialect().expect("all service declarations must assemble");
+    assert_eq!(dialect.operations().len(), 19);
     assert_eq!(dialect.claimed_operations().len(), 3);
     assert_eq!(dialect.operation_names().collect::<BTreeSet<_>>(), NAMES.into_iter().collect());
     assert!(NAMES.into_iter().all(serves));
@@ -415,6 +415,31 @@ async fn authorized_execution_error_remains_a_modeled_failure() {
     assert_protocol_error(service.call(request).await, ErrorCode::ServiceUnavailable).await;
     assert_eq!(calls.authorized.lock().expect("observations").len(), 1);
     assert_eq!(calls.executed.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn ordinary_s3_signatures_cannot_dispatch_metadata_updates() {
+    let (service, calls) = admission_service(true);
+    let fixture = SDK_FIXTURES
+        .iter()
+        .find(|fixture| fixture.operation == Operation::UpdateMetadataConfiguration)
+        .expect("SDK metadata update");
+    for location in [SigLocation::Header, SigLocation::Query] {
+        let request = signed_request(
+            location,
+            Method::POST,
+            fixture.target,
+            "",
+            Bytes::from_static(fixture.body.as_bytes()),
+            ("us-east-1", SigService::S3),
+            TEST_SECRET,
+        );
+        let response = service.call(request).await;
+        assert!(!response.status().is_success());
+        assert!(response.extensions().get::<rustfs_gateway::S3Error>().is_some());
+    }
+    assert!(calls.authorized.lock().expect("observations").is_empty());
+    assert_eq!(calls.executed.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -973,6 +998,23 @@ static SDK_FIXTURES: &[SdkFixture] = &[
             ("host", "gateway-sdk-probe.invalid"),
         ],
     },
+    // Signed by botocore 1.42.63 using service model d28159a14c35553d13ce1009327e382eea981cf2.
+    SdkFixture {
+        operation: Operation::UpdateMetadataConfiguration,
+        method: "POST",
+        target: "/UpdateMetadataConfiguration",
+        body: r#"{"vectorBucketName": "protocol-bucket", "indexName": "index.one", "add": {"textSearchConfigurations": [{"metadataKey": "body"}]}}"#,
+        headers: &[
+            ("content-type", "application/json"),
+            ("x-amz-date", "20260102T030405Z"),
+            (
+                "authorization",
+                "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20260102/us-east-1/s3vectors/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=efb5a47c02829e3ab68bceba1f5ade6edb125e8f543e179be717901fa160ee82",
+            ),
+            ("content-length", "129"),
+            ("host", "gateway-sdk-probe.invalid"),
+        ],
+    },
 ];
 
 fn sdk_request(fixture: &SdkFixture) -> HttpRequest<http_body_util::Full<Bytes>> {
@@ -1056,8 +1098,8 @@ async fn all_sdk_operations_reach_exact_handlers_over_a_real_socket() {
         assert_eq!(observed.raw_query, fixture.target.split_once('?').map_or("", |(_, query)| query));
     }
     server.await.expect("server task completes");
-    assert_eq!(received.load(Ordering::SeqCst), 21);
-    assert_eq!(calls.executed.load(Ordering::SeqCst), 21);
+    assert_eq!(received.load(Ordering::SeqCst), Operation::ALL.len());
+    assert_eq!(calls.executed.load(Ordering::SeqCst), Operation::ALL.len());
 }
 
 struct OrdinaryS3Handler(AtomicUsize);

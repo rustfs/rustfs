@@ -636,6 +636,7 @@ pub enum ReplicationConfigStructureError {
     DuplicateRulePriority,
     RuleIdTooLong,
     AmbiguousRuleFilter,
+    DuplicateFilterTagKey,
     TagFilterWithDeleteMarkerReplication,
 }
 
@@ -648,6 +649,7 @@ impl ReplicationConfigStructureError {
             Self::DuplicateRulePriority => "replication rule Priority must be unique across rules",
             Self::RuleIdTooLong => "replication rule ID cannot be longer than 255 characters",
             Self::AmbiguousRuleFilter => "replication rule Filter must specify only one of Prefix, Tag or And",
+            Self::DuplicateFilterTagKey => "replication rule Filter cannot repeat a Tag key inside And",
             Self::TagFilterWithDeleteMarkerReplication => {
                 "delete marker replication cannot be enabled on a rule with a Tag filter"
             }
@@ -664,7 +666,8 @@ fn filter_and_operator_is_set(and: &PersistedReplicationAnd) -> bool {
 /// one rule, at most [`REPLICATION_CONFIG_MAX_RULES`], non-negative and unique
 /// per-rule priorities (a missing Priority counts as 0, like Go's zero value),
 /// rule IDs within [`REPLICATION_CONFIG_MAX_RULE_ID_LEN`] bytes, a Filter
-/// carrying only one of Prefix/Tag/And, and delete marker replication
+/// carrying only one of Prefix/Tag/And, distinct Tag keys inside `Filter.And`,
+/// and delete marker replication
 /// disabled on rules with a direct `Filter.Tag`. Tags inside `Filter.And` do
 /// NOT trigger the delete-marker check — MinIO only inspects the direct tag,
 /// and `mc replicate add --tags "k1=v1&k2=v2"` (delete-marker replication on
@@ -716,6 +719,20 @@ pub fn validate_replication_config_structure(
                 .is_some_and(|tag| tag.key.as_ref().is_some_and(|key| !key.is_empty()));
             if usize::from(has_and) + usize::from(has_prefix) + usize::from(has_tag) > 1 {
                 return Err(ReplicationConfigStructureError::AmbiguousRuleFilter);
+            }
+
+            // Every And tag has to match, so two tags sharing a key select no
+            // object at all. A tag without a key matches every object and is
+            // not counted.
+            let mut and_tag_keys = HashSet::new();
+            let has_duplicate_and_tag_key = filter
+                .and
+                .iter()
+                .flat_map(|and| and.tags.iter().flatten())
+                .filter_map(|tag| tag.key.as_deref())
+                .any(|key| !key.is_empty() && !and_tag_keys.insert(key));
+            if has_duplicate_and_tag_key {
+                return Err(ReplicationConfigStructureError::DuplicateFilterTagKey);
             }
 
             let delete_marker_replication_enabled = rule
@@ -1223,6 +1240,44 @@ mod tests {
                     PersistedReplicationTag {
                         key: Some("k2".to_string()),
                         value: Some("v2".to_string()),
+                    },
+                ]),
+            }),
+            ..Default::default()
+        });
+
+        assert_eq!(validate_replication_config_structure(&structure_config(vec![rule])), Ok(()));
+    }
+
+    #[test]
+    fn structure_validation_rejects_duplicate_tag_keys_inside_and() {
+        let xml = b"<ReplicationConfiguration><Role></Role><Rule><ID>r1</ID><Status>Enabled</Status><Priority>1</Priority>\
+<DeleteMarkerReplication><Status>Disabled</Status></DeleteMarkerReplication><Filter><And>\
+<Tag><Key>k1</Key><Value>v1</Value></Tag><Tag><Key>k1</Key><Value>v2</Value></Tag></And></Filter>\
+<Destination><Bucket>arn:rustfs:replication:us-east-1:target:bucket</Bucket></Destination></Rule></ReplicationConfiguration>";
+        let config = parse_replication(xml).expect("duplicate-tag config should parse");
+
+        assert_eq!(
+            validate_replication_config_structure(&config),
+            Err(ReplicationConfigStructureError::DuplicateFilterTagKey)
+        );
+    }
+
+    #[test]
+    fn structure_validation_does_not_count_keyless_and_tags_as_duplicates() {
+        let mut rule = replication_rule("rule-1", "arn:target:a");
+        rule.filter = Some(PersistedReplicationFilter {
+            and: Some(PersistedReplicationAnd {
+                prefix: Some("photos/".to_string()),
+                tags: Some(vec![
+                    PersistedReplicationTag { key: None, value: None },
+                    PersistedReplicationTag {
+                        key: Some(String::new()),
+                        value: Some(String::new()),
+                    },
+                    PersistedReplicationTag {
+                        key: Some(String::new()),
+                        value: None,
                     },
                 ]),
             }),
@@ -2118,6 +2173,62 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(filtered.prefix(), "photos/");
+    }
+
+    // `mc replicate add bucket/logs/` always sends the prefix inside `<And>`
+    // next to an empty `<Filter><Prefix>` and an empty `<Tag>`: minio-go
+    // serializes every field of its filter. The empty `Filter.Prefix` must
+    // not hide `And.Prefix`, or the rule replicates the whole bucket.
+    #[test]
+    fn and_prefix_scopes_matching_next_to_an_empty_filter_prefix() {
+        let xml = br#"
+            <ReplicationConfiguration>
+              <Role></Role>
+              <Rule>
+                <ID>mc-prefix</ID>
+                <Status>Enabled</Status>
+                <Priority>1</Priority>
+                <DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication>
+                <DeleteReplication><Status>Enabled</Status></DeleteReplication>
+                <Destination><Bucket>arn:minio:replication::target:bucket</Bucket></Destination>
+                <Filter><Prefix></Prefix><And><Prefix>logs/</Prefix></And><Tag></Tag></Filter>
+                <ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication>
+              </Rule>
+            </ReplicationConfiguration>
+        "#;
+        let config = parse_replication(xml).expect("mc-shaped config should parse");
+        assert_eq!(validate_replication_config_structure(&config), Ok(()));
+        assert_eq!(config.rules[0].prefix(), "logs/");
+
+        let object = |name: &str, op_type| ObjectOpts {
+            name: name.to_string(),
+            op_type,
+            ..Default::default()
+        };
+        for op_type in [ReplicationType::Object, ReplicationType::Delete] {
+            assert!(config.replicate(&object("logs/inside.txt", op_type)), "{op_type:?} inside the prefix");
+            assert!(!config.replicate(&object("data/outside.txt", op_type)), "{op_type:?} outside the prefix");
+        }
+        assert_eq!(
+            config.filter_target_arns(&object("logs/inside.txt", ReplicationType::Object)),
+            vec!["arn:minio:replication::target:bucket".to_string()]
+        );
+        assert!(
+            config
+                .filter_target_arns(&object("data/outside.txt", ReplicationType::Object))
+                .is_empty()
+        );
+        assert!(config.has_active_rules("logs/inside.txt", true));
+        assert_eq!(
+            config.filter_force_delete_target_arns("logs/"),
+            vec!["arn:minio:replication::target:bucket".to_string()]
+        );
+        assert!(config.filter_force_delete_target_arns("data/").is_empty());
+
+        // A non-empty `Filter.Prefix` is still the one that applies.
+        let mut direct = config.rules[0].clone();
+        direct.filter.as_mut().expect("filter").prefix = Some("photos/".to_string());
+        assert_eq!(direct.prefix(), "photos/");
     }
 
     #[test]

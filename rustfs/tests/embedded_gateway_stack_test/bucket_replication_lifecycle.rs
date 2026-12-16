@@ -223,6 +223,18 @@ async fn create_user_scoped_to(buckets: [&str; 2]) {
         .expect("attach scoped policy");
 }
 
+async fn assert_missing_lifecycle(client: &Client, bucket: &str) {
+    let error = client
+        .get_bucket_lifecycle_configuration()
+        .bucket(bucket)
+        .send()
+        .await
+        .expect_err("no lifecycle configuration is stored");
+    assert_eq!(error.raw_response().map(|response| response.status().as_u16()), Some(404));
+    assert_eq!(error.code(), Some("NoSuchLifecycleConfiguration"));
+    assert_eq!(error.message(), Some("The lifecycle configuration does not exist"));
+}
+
 /// The three reads answer what is stored, refuse a missing bucket and a missing configuration
 /// with their own codes, and refuse a caller allowed on other buckets only, for an ordinary and a
 /// reserved-shaped name alike.
@@ -255,6 +267,7 @@ async fn the_configuration_reads_answer_what_is_stored(server: RustFSServer) {
         assert_answers_what_is_stored(&root, bucket).await;
     }
 
+    assert_missing_lifecycle(&root, EMPTY_BUCKETS[0]).await;
     assert_stored_configuration_wire(&server).await;
 
     server.shutdown().await;
@@ -679,6 +692,7 @@ async fn lifecycle_delete_preserves_responses_and_storage(server: RustFSServer) 
         assert_eq!(lifecycle_xml_on_disk(bucket).await, LIFECYCLE, "{label} preserves bytes");
     }
 
+    assert_missing_lifecycle(&root, configured).await;
     let missing = root.delete_bucket_lifecycle().bucket("a3-delete-missing").send().await;
     let error = missing.expect_err("missing bucket is refused");
     assert_eq!(
@@ -709,6 +723,26 @@ fn gateway_lifecycle_put_keeps_transition_fields() {
         let root = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
         assert_eq!(put_lifecycle(&root, WRITER_BUCKET, EVERY_MEMBER).await, Ok(()));
         assert_eq!(stored_lifecycle(WRITER_BUCKET).await, EVERY_MEMBER_STORED);
+        let with_minimum = |value: &'static str, document: &'static str| {
+            root.put_bucket_lifecycle_configuration()
+                .bucket(WRITER_BUCKET)
+                .lifecycle_configuration(lifecycle_document())
+                .customize()
+                .mutate_request(move |request| {
+                    send_document(request, document);
+                    request
+                        .headers_mut()
+                        .insert("x-amz-transition-default-minimum-object-size", value);
+                })
+        };
+        for value in ["varies_by_storage_class", "all_storage_classes_128K"] {
+            assert_eq!(outcome(with_minimum(value, EVERY_MEMBER).send().await), Ok(()), "{value}");
+        }
+        for value in ["all_storage_classes_128k", "varies_by_storage_class_extra", "unknown"] {
+            let put = with_minimum(value, VALID_DAY);
+            assert_eq!(answer(outcome(put.send().await)), refused("InvalidArgument", 400), "{value}");
+            assert_eq!(stored_lifecycle(WRITER_BUCKET).await, EVERY_MEMBER_STORED, "{value}");
+        }
         server.shutdown().await;
     });
 }
@@ -1012,6 +1046,15 @@ async fn put_lock_preserves_responses_and_storage(server: RustFSServer, native: 
     let endpoint = server.endpoint();
     let root = s3_client(&endpoint, server.access_key(), server.secret_key());
     let writer = s3_client(&endpoint, WRITER, USER_SECRET_KEY);
+
+    let unknown = "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><FutureSetting>true</FutureSetting>\
+        <Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Years>2</Years></DefaultRetention></Rule></ObjectLockConfiguration>";
+    let before = lock_bytes(BUCKET).await;
+    let result = put_lock(&root, BUCKET, unknown).send().await;
+    assert_eq!(lock_bytes(BUCKET).await, before, "unknown settings must leave both configurations intact");
+    let refused = result.expect_err("unknown Object Lock setting");
+    assert_eq!(refused.raw_response().map(|response| response.status().as_u16()), Some(400));
+    assert_eq!(refused.as_service_error().expect("service error").code(), Some("MalformedXML"));
 
     let invalid = "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>0</Days></DefaultRetention></Rule></ObjectLockConfiguration>";
     for (client, bucket, document, code, status, message) in [

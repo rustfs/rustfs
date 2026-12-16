@@ -44,9 +44,119 @@ pub enum VectorIndexMode {
 pub struct SearchConfiguration {
     pub mode: VectorIndexMode,
     pub fields: BTreeMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<Box<TextBuild>>,
+}
+
+/// Checkpoint persisted in the same manifest as the rows processed by this build.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TextBuild {
+    #[serde(deserialize_with = "super::manifest::deserialize_uuid")]
+    pub id: uuid::Uuid,
+    pub fields: BTreeSet<String>,
+    pub source_version: u64,
+    pub max_fragment_id: u64,
+    pub completed_batches: u64,
 }
 
 impl SearchConfiguration {
+    /// Whether this version is still indexing the named field.
+    pub fn is_building(&self, key: &str) -> bool {
+        self.build.as_ref().is_some_and(|build| build.fields.contains(key))
+    }
+
+    pub(super) fn validate(&self) -> Result<(), LanceManifestError> {
+        if self.fields.len() > 10
+            || self.fields.iter().any(|(key, lang)| {
+                !(1..=63).contains(&key.chars().count())
+                    || lang
+                        .as_deref()
+                        .is_some_and(|l| !matches!(l, "en" | "fr" | "es" | "pt" | "it" | "de" | "nl" | "zh" | "ja" | "ko"))
+            })
+            || (!self.fields.is_empty() && self.mode != VectorIndexMode::Enhanced)
+            || self.build.as_ref().is_some_and(|build| {
+                build.id.is_nil()
+                    || build.source_version == 0
+                    || build.max_fragment_id > u64::from(u32::MAX)
+                    || build.fields.is_empty()
+                    || !build.fields.iter().all(|key| self.fields.contains_key(key))
+            })
+        {
+            return Err(LanceManifestError::SchemaMismatch {
+                reason: "invalid text search configuration",
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_initial(&self) -> Result<(), LanceManifestError> {
+        if self.build.is_some() {
+            return Err(LanceManifestError::SchemaMismatch {
+                reason: "initial index cannot contain build progress",
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn updated(
+        &self,
+        fields: BTreeMap<String, Option<String>>,
+        id: uuid::Uuid,
+        source: &lance_table::format::Manifest,
+    ) -> Result<Self, LanceManifestError> {
+        let additions: BTreeSet<_> = fields.keys().filter(|key| !self.fields.contains_key(*key)).cloned().collect();
+        if self.mode != VectorIndexMode::Enhanced
+            || self.build.is_some()
+            || fields == self.fields
+            || self.fields.iter().any(|(key, language)| match fields.get(key) {
+                Some(next) => next != language,
+                None => !additions.is_empty(),
+            })
+        {
+            return Err(LanceManifestError::SchemaMismatch {
+                reason: "invalid change to text search configuration",
+            });
+        }
+        let build = if additions.is_empty() || source.fragments.is_empty() {
+            None
+        } else {
+            Some(Box::new(TextBuild {
+                id,
+                fields: additions,
+                source_version: source.version,
+                max_fragment_id: source.max_fragment_id().ok_or(LanceManifestError::CorruptManifest {
+                    reason: "missing text build source fragment range",
+                })?,
+                completed_batches: 0,
+            }))
+        };
+        let next = Self {
+            mode: self.mode,
+            fields,
+            build,
+        };
+        next.validate()?;
+        Ok(next)
+    }
+
+    pub(super) fn after_batch(&self, activate: bool) -> Result<Self, LanceManifestError> {
+        let mut next = self.clone();
+        let build = next.build.as_mut().ok_or(LanceManifestError::ReferenceMismatch {
+            reason: "text build has no matching checkpoint",
+        })?;
+        if activate {
+            next.build = None;
+        } else {
+            build.completed_batches = build
+                .completed_batches
+                .checked_add(1)
+                .ok_or(LanceManifestError::CorruptManifest {
+                    reason: "text build batch count overflow",
+                })?;
+        }
+        Ok(next)
+    }
+
     pub(super) fn is_default(&self) -> bool {
         self == &Self::default()
     }
@@ -69,25 +179,20 @@ impl VectorIndexManifestSpec {
                 reason: "Index schema version must be 1",
             });
         }
-        if self.search.fields.len() > 10
-            || self.search.fields.iter().any(|(key, lang)| {
-                !(1..=63).contains(&key.chars().count())
-                    || lang
-                        .as_deref()
-                        .is_some_and(|l| !matches!(l, "en" | "fr" | "es" | "pt" | "it" | "de" | "nl" | "zh" | "ja" | "ko"))
-            })
-            || (!self.search.fields.is_empty() && self.search.mode != VectorIndexMode::Enhanced)
-        {
-            return Err(LanceManifestError::SchemaMismatch {
-                reason: "invalid text search configuration",
-            });
+        if !self.non_filterable_metadata_keys.is_empty() {
+            let keys = self.non_filterable_metadata_keys.iter().cloned().collect::<Vec<_>>();
+            crate::model::validate_non_filterable_keys(&keys).map_err(|source| LanceManifestError::Storage {
+                operation: "validate non-filterable keys",
+                source: Box::new(source),
+            })?;
         }
-        vector_schema(self.dimension, !self.search.fields.is_empty())?;
+        self.search.validate()?;
+        vector_schema(self.dimension)?;
         Ok(())
     }
 }
 
-pub(super) fn arrow_vector_schema(dimension: NonZeroU32, searchable: bool) -> Result<ArrowSchema, LanceManifestError> {
+pub(super) fn arrow_vector_schema(dimension: NonZeroU32) -> Result<ArrowSchema, LanceManifestError> {
     if dimension.get() > 4096 {
         return Err(LanceManifestError::SchemaMismatch {
             reason: "vector dimension exceeds 4096",
@@ -96,7 +201,7 @@ pub(super) fn arrow_vector_schema(dimension: NonZeroU32, searchable: bool) -> Re
     let dimension = i32::try_from(dimension.get()).map_err(|_| LanceManifestError::SchemaMismatch {
         reason: "vector dimension cannot be represented by Arrow",
     })?;
-    let mut fields = vec![
+    let fields = vec![
         Field::new(KEY_COLUMN, DataType::Utf8, false),
         Field::new(
             VECTOR_COLUMN,
@@ -105,20 +210,18 @@ pub(super) fn arrow_vector_schema(dimension: NonZeroU32, searchable: bool) -> Re
         ),
         Field::new(FILTER_METADATA_COLUMN, DataType::Utf8, true),
         Field::new(PAYLOAD_METADATA_COLUMN, DataType::LargeBinary, true),
+        Field::new(TEXT_TERMS_COLUMN, DataType::Utf8, true),
     ];
-    if searchable {
-        fields.push(Field::new(TEXT_TERMS_COLUMN, DataType::Utf8, true));
-    }
     Ok(ArrowSchema::new(fields))
 }
 
-pub(super) fn vector_schema(dimension: NonZeroU32, searchable: bool) -> Result<Schema, LanceManifestError> {
-    let arrow_schema = arrow_vector_schema(dimension, searchable)?;
+pub(super) fn vector_schema(dimension: NonZeroU32) -> Result<Schema, LanceManifestError> {
+    let arrow_schema = arrow_vector_schema(dimension)?;
     Schema::try_from(&arrow_schema).map_err(|source| LanceManifestError::engine("create schema", source))
 }
 
-pub(super) fn validate_schema(schema: &Schema, dimension: NonZeroU32, searchable: bool) -> Result<(), LanceManifestError> {
-    let expected = vector_schema(dimension, searchable)?;
+pub(super) fn validate_schema(schema: &Schema, dimension: NonZeroU32) -> Result<(), LanceManifestError> {
+    let expected = vector_schema(dimension)?;
     // Primitive fixed-size list item nullability is not preserved by Lance's logical type encoding.
     if schema != &expected {
         return Err(LanceManifestError::SchemaMismatch {
@@ -135,11 +238,35 @@ pub(super) fn validate_schema(schema: &Schema, dimension: NonZeroU32, searchable
 mod tests {
     use super::*;
 
+    proptest::proptest! {
+        #[test]
+        fn checkpoint_requires_valid_identity_field_and_fragment_range(
+            id in 0u128..3,
+            version in 0u64..3,
+            fragment in (u64::from(u32::MAX)-1)..(u64::from(u32::MAX)+3),
+            target in proptest::sample::select(vec!["body", "unknown", ""]),
+            batches in proptest::prelude::any::<u64>(),
+        ) {
+            let json = serde_json::json!({
+                "mode": "ENHANCED", "fields": {"body": "en"},
+                "build": {"id": uuid::Uuid::from_u128(id), "source_version": version,
+                    "max_fragment_id": fragment, "fields": [target], "completed_batches": batches}
+            });
+            let decoded = serde_json::from_value::<SearchConfiguration>(json);
+            proptest::prop_assert_eq!(decoded.is_ok(), id != 0);
+            if let Ok(config) = decoded {
+                proptest::prop_assert_eq!(config.validate().is_ok(),
+                    version != 0 && u32::try_from(fragment).is_ok() && target == "body");
+                proptest::prop_assert!(config.validate_initial().is_err());
+            }
+        }
+    }
+
     #[test]
-    fn four_column_schema_uses_standard_arrow_types_without_jsonb_extension() {
+    fn five_column_schema_uses_standard_arrow_types_without_jsonb_extension() {
         let dim = NonZeroU32::new(1536).unwrap();
-        let arrow = arrow_vector_schema(dim, false).unwrap();
-        assert_eq!(arrow.fields().len(), 4);
+        let arrow = arrow_vector_schema(dim).unwrap();
+        assert_eq!(arrow.fields().len(), 5);
         assert_eq!(arrow.field(0).name(), KEY_COLUMN);
         assert_eq!(arrow.field(0).data_type(), &DataType::Utf8);
         assert!(!arrow.field(0).is_nullable());
@@ -153,10 +280,14 @@ mod tests {
         assert_eq!(arrow.field(3).data_type(), &DataType::LargeBinary);
         assert!(arrow.field(3).is_nullable());
         assert!(arrow.field(3).metadata().is_empty());
+        assert_eq!(arrow.field(4).name(), TEXT_TERMS_COLUMN);
+        assert_eq!(arrow.field(4).data_type(), &DataType::Utf8);
+        assert!(arrow.field(4).is_nullable());
+        assert!(arrow.field(4).metadata().is_empty());
 
-        let lance_schema = vector_schema(dim, false).unwrap();
-        validate_schema(&lance_schema, dim, false).unwrap();
-        assert!(validate_schema(&lance_schema, NonZeroU32::new(768).unwrap(), false).is_err());
-        assert!(vector_schema(NonZeroU32::new(4097).unwrap(), false).is_err());
+        let lance_schema = vector_schema(dim).unwrap();
+        validate_schema(&lance_schema, dim).unwrap();
+        assert!(validate_schema(&lance_schema, NonZeroU32::new(768).unwrap()).is_err());
+        assert!(vector_schema(NonZeroU32::new(4097).unwrap()).is_err());
     }
 }

@@ -1529,6 +1529,139 @@ async fn read_version_delete_marker_never_enters_inline_shard_math() {
 }
 
 #[tokio::test]
+async fn read_version_prefetches_the_selected_external_part_in_one_job() {
+    let store = tempfile::tempdir().expect("test disk");
+    let endpoint = Endpoint::try_from(store.path().to_str().expect("path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let bucket = "bucket";
+    let object = "versioned-object";
+    ensure_test_volume(&disk, bucket).await;
+    let root = store.path().join(bucket).join(object);
+    let version = Uuid::new_v4();
+    let data_dir = Uuid::new_v4();
+    let part = root.join(data_dir.to_string()).join("part.1");
+    fs::create_dir_all(part.parent().expect("part directory"))
+        .await
+        .expect("data dir");
+    let mut meta = FileMeta::default();
+    let mut external = test_file_info(object, version, Some(data_dir), None);
+    external.mod_time = Some(OffsetDateTime::now_utc() - time::Duration::seconds(60));
+    meta.add_version(external).expect("old version");
+    let mut inline = test_file_info(object, Uuid::new_v4(), Some(Uuid::new_v4()), Some(Bytes::from_static(b"current")));
+    inline.set_inline_data();
+    meta.add_version(inline).expect("current version");
+    let xl = root.join(STORAGE_FORMAT_FILE);
+    fs::write(&xl, meta.marshal_msg().expect("xl.meta")).await.expect("metadata");
+    let read = ReadOptions {
+        read_data: true,
+        ..Default::default()
+    };
+    let id = version.to_string();
+    let head = disk
+        .read_version("", bucket, object, &id, &ReadOptions::default())
+        .await
+        .expect("metadata only");
+    assert_eq!(head.version_id, Some(version));
+    assert!(head.data.is_none());
+    let current = disk
+        .read_version("", bucket, object, "", &read)
+        .await
+        .expect("inline version");
+    assert_eq!(current.data.as_deref(), Some(b"current".as_slice()));
+
+    // A missing part is not a missing version, even for an explicit version ID.
+    let missing_part = disk
+        .read_version("", bucket, object, &id, &read)
+        .await
+        .expect_err("missing part");
+    assert_eq!(missing_part, DiskError::FileNotFound);
+    fs::write(&part, b"x").await.expect("old part");
+    let before = disk.blocking_queue.submitted_jobs_for_test();
+    let old = disk
+        .read_version("", bucket, object, &id, &read)
+        .await
+        .expect("external version");
+    assert_eq!(old.version_id, Some(version));
+    assert_eq!(old.data.as_deref(), Some(b"x".as_slice()));
+    assert!(!old.inline_data());
+    assert_eq!(
+        disk.blocking_queue.submitted_jobs_for_test() - before,
+        1,
+        "metadata and eligible part should share one job"
+    );
+
+    fs::remove_file(&xl).await.expect("remove metadata");
+    let missing_meta = disk
+        .read_version("", bucket, object, &id, &read)
+        .await
+        .expect_err("missing metadata");
+    assert_eq!(missing_meta, DiskError::FileVersionNotFound);
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn read_version_cancelled_after_metadata_does_not_open_external_part() {
+    use crate::disk::io_admission::{test_resource_units, with_optional_resource_unit};
+    use os::prepared_publication_test_hooks::{Stage, install_at};
+
+    let store = tempfile::tempdir().expect("test disk");
+    let endpoint = Endpoint::try_from(store.path().to_str().expect("path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let bucket = "bucket";
+    let object = "cancelled-prefetch";
+    ensure_test_volume(&disk, bucket).await;
+    let dir = Uuid::new_v4();
+    let root = disk.io_get_object_path(bucket, object).expect("object");
+    let xl = root.join(STORAGE_FORMAT_FILE);
+    let part = root.join(dir.to_string()).join("part.1");
+    fs::create_dir_all(root.join(dir.to_string())).await.expect("part directory");
+    fs::write(&part, b"x").await.expect("part");
+    fs::write(&xl, test_meta(test_file_info(object, Uuid::new_v4(), Some(dir), None)))
+        .await
+        .expect("metadata");
+    let (started, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let _pause = install_at(Stage::MetadataReadAfterRead, &xl, move || {
+        let _ = started.send(());
+        let _ = resume.blocking_recv();
+    });
+    let (opened, mut observed) = tokio::sync::oneshot::channel();
+    let _probe = install_at(Stage::MetadataReadAfterOpen, &part, move || {
+        let _ = opened.send(());
+    });
+    let (unit, gates) = test_resource_units(1);
+    let opts = ReadOptions {
+        read_data: true,
+        ..Default::default()
+    };
+    with_optional_resource_unit(Some(unit), async {
+        let read = disk.read_version("", bucket, object, "", &opts);
+        tokio::select! {
+            result = read => panic!("read completed before the metadata barrier: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), waiting) => result.expect("metadata barrier").expect("worker"),
+        }
+    })
+    .await;
+    assert_eq!(gates[0].snapshot().active, 1);
+    release.send(()).expect("resume after cancelling the read");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while gates[0].snapshot().active != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker completion");
+    assert_eq!(observed.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+    // Prove the layout and hook would see a normal prefetch.
+    let info = disk
+        .read_version("", bucket, object, "", &opts)
+        .await
+        .expect("uninterrupted read");
+    assert_eq!(info.data.as_deref(), Some(b"x".as_slice()));
+    observed.try_recv().expect("part opened on the second read");
+}
+
+#[tokio::test]
 async fn read_version_purge_pending_payload_still_loads_inline_candidate_data() {
     use tempfile::tempdir;
 
@@ -2398,9 +2531,12 @@ mod windows_trash_cleanup {
             .open(&target)
             .expect("hold the trash file without delete sharing");
 
-        let result =
-            LocalDisk::cleanup_deleted_objects(root.path().to_path_buf(), &crate::disk::cleanup_runtime::GcBudget::default())
-                .await;
+        let result = LocalDisk::cleanup_deleted_objects(
+            root.path().to_path_buf(),
+            &crate::disk::cleanup_runtime::GcBudget::default(),
+            &DiskCleanup::Periodic,
+        )
+        .await;
         // Release the handle before assertions so TempDir can clean up even
         // if a future implementation incorrectly swallows the deletion error.
         drop(guard);
@@ -2441,9 +2577,13 @@ async fn startup_cleanup_barrier_and_tmp_trash_cleanup_cover_noop_and_delete_pat
     )
     .await
     .expect("missing tmp path should be a cleanup no-op");
-    LocalDisk::cleanup_deleted_objects(dir.path().join("missing-root"), &crate::disk::cleanup_runtime::GcBudget::default())
-        .await
-        .expect("missing trash path should be a cleanup no-op");
+    LocalDisk::cleanup_deleted_objects(
+        dir.path().join("missing-root"),
+        &crate::disk::cleanup_runtime::GcBudget::default(),
+        &DiskCleanup::Periodic,
+    )
+    .await
+    .expect("missing trash path should be a cleanup no-op");
 
     let tmp_root = dir.path().join(RUSTFS_META_TMP_BUCKET);
     let stale_dir = tmp_root.join("stale-upload");
@@ -2471,9 +2611,13 @@ async fn startup_cleanup_barrier_and_tmp_trash_cleanup_cover_noop_and_delete_pat
     fs::create_dir_all(trash_root.join("trash-dir"))
         .await
         .expect("trash dir should be created");
-    LocalDisk::cleanup_deleted_objects(dir.path().to_path_buf(), &crate::disk::cleanup_runtime::GcBudget::default())
-        .await
-        .expect("trash cleanup should remove files and directories");
+    LocalDisk::cleanup_deleted_objects(
+        dir.path().to_path_buf(),
+        &crate::disk::cleanup_runtime::GcBudget::default(),
+        &DiskCleanup::Periodic,
+    )
+    .await
+    .expect("trash cleanup should remove files and directories");
     assert!(
         fs::read_dir(&trash_root)
             .await
@@ -12761,6 +12905,7 @@ async fn background_cleanup_keeps_mount_lease_after_disk_drop() {
         disk.publication_root.clone(),
         disk.mount_lease.clone(),
         disk.multipart_index.clone(),
+        disk.pending_trash.clone(),
         exited,
     ));
     tokio::task::yield_now().await;
@@ -12779,6 +12924,52 @@ async fn background_cleanup_keeps_mount_lease_after_disk_drop() {
     assert_eq!(fs::read(&live_file).await.unwrap(), b"live");
     exit.send(()).unwrap();
     timeout(Duration::from_secs(20), cleanup).await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn trash_notifications_coalesce_without_postponing_the_periodic_sweep() {
+    let pending = Arc::new(Notify::new());
+    let start = Instant::now();
+    let mut interval = interval_at(start + DELETED_OBJECTS_CLEANUP_INTERVAL, DELETED_OBJECTS_CLEANUP_INTERVAL);
+    for _ in 0..100 {
+        pending.notify_one();
+    }
+    assert!(matches!(DiskCleanup::next(&mut interval, &pending).await, DiskCleanup::TrashBatch(_)));
+    assert!(start.elapsed() >= TRASH_BATCH_DELAY);
+    assert!(start.elapsed() < DELETED_OBJECTS_CLEANUP_INTERVAL);
+    assert!(
+        timeout(TRASH_BATCH_DELAY * 2, DiskCleanup::next(&mut interval, &pending))
+            .await
+            .is_err()
+    );
+    tokio::time::advance(DELETED_OBJECTS_CLEANUP_INTERVAL - start.elapsed()).await;
+    pending.notify_one();
+    assert!(matches!(DiskCleanup::next(&mut interval, &pending).await, DiskCleanup::Periodic));
+}
+
+#[tokio::test]
+async fn trash_batch_yields_and_reschedules_the_tail_without_a_new_write() {
+    let root = tempfile::tempdir().expect("disk root");
+    let trash = LocalDisk::meta_path(root.path(), RUSTFS_META_TMP_DELETED_BUCKET);
+    std::fs::create_dir_all(&trash).expect("trash root");
+    for i in 0..=TRASH_BATCH_LIMIT {
+        std::fs::write(trash.join(i.to_string()), b"old").expect("trash entry");
+    }
+    let pending = Arc::new(Notify::new());
+    let budget = crate::disk::cleanup_runtime::GcBudget::default();
+    let batch = DiskCleanup::TrashBatch(pending.clone());
+    LocalDisk::cleanup_deleted_objects(root.path().to_path_buf(), &budget, &batch)
+        .await
+        .expect("first batch");
+    assert_eq!(std::fs::read_dir(&trash).expect("trash directory").count(), 1);
+    timeout(Duration::from_secs(1), pending.notified())
+        .await
+        .expect("tail notification");
+    LocalDisk::cleanup_deleted_objects(root.path().to_path_buf(), &budget, &batch)
+        .await
+        .expect("tail");
+    assert_eq!(std::fs::read_dir(&trash).expect("trash directory").count(), 0);
+    assert!(futures::FutureExt::now_or_never(pending.notified()).is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -18807,6 +18998,10 @@ fn should_populate_mmap_read_respects_env() {
 #[test]
 fn local_read_copy_method_respects_env() {
     temp_env::with_var_unset(ENV_RUSTFS_OBJECT_MMAP_READ_METHOD, || {
+        assert_eq!(local_read_copy_method(), LocalReadCopyMethod::DirectReadCopy);
+    });
+
+    temp_env::with_var(ENV_RUSTFS_OBJECT_MMAP_READ_METHOD, Some(RUSTFS_OBJECT_MMAP_READ_METHOD_MMAP_COPY), || {
         assert_eq!(local_read_copy_method(), LocalReadCopyMethod::MmapCopy);
     });
 
@@ -18819,7 +19014,7 @@ fn local_read_copy_method_respects_env() {
     );
 
     temp_env::with_var(ENV_RUSTFS_OBJECT_MMAP_READ_METHOD, Some("unknown"), || {
-        assert_eq!(local_read_copy_method(), LocalReadCopyMethod::MmapCopy);
+        assert_eq!(local_read_copy_method(), LocalReadCopyMethod::DirectReadCopy);
     });
 }
 
@@ -19003,6 +19198,142 @@ async fn read_file_mmap_copy_supports_direct_read_copy_method() {
             assert_eq!(data, Bytes::from_static(b"456789"));
         },
     )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_file_mmap_copy_pooled_direct_read_bounds_subrange_after_larger_buffer_reuse() {
+    use tempfile::tempdir;
+
+    let root_dir = tempdir().expect("tempdir should succeed");
+    let endpoint = Endpoint::try_from(root_dir.path().to_string_lossy().as_ref()).expect("endpoint should parse");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should be created");
+    disk.make_volume("test-volume").await.expect("volume should be created");
+    let full_payload: Vec<u8> = (0..16_384).map(|i| ((i * 31) % 251) as u8).collect();
+    disk.write_all("test-volume", "large.bin", Bytes::from(full_payload.clone()))
+        .await
+        .expect("write should succeed");
+
+    // Seed the pool with a 16 KiB read, drop it, then read an interior 6 KiB window
+    // to ensure `pread_exact_into_vec` never over-reads into larger spare capacity.
+    let first = disk
+        .read_file_mmap_copy("test-volume", "large.bin", 0, 16_384)
+        .await
+        .expect("full read should succeed");
+    assert_eq!(first.as_ref(), full_payload.as_slice());
+    drop(first);
+
+    let subrange = disk
+        .read_file_mmap_copy("test-volume", "large.bin", 4096, 6144)
+        .await
+        .expect("subrange read should succeed");
+    assert_eq!(subrange.as_ref(), &full_payload[4096..10_240]);
+
+    let oob = disk.read_file_mmap_copy("test-volume", "large.bin", 12_288, 8192).await;
+    assert!(matches!(oob, Err(DiskError::FileCorrupt)));
+}
+
+#[cfg(unix)]
+#[test]
+fn pread_exact_into_vec_reuses_capacity_for_subranges_and_errors_on_short_eof() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().expect("tempdir should succeed");
+    let file_path = dir.path().join("shard.bin");
+    let payload: Vec<u8> = (0..12_288).map(|i| ((i * 19 + 7) % 251) as u8).collect();
+    {
+        let mut f = std::fs::File::create(&file_path).expect("create should succeed");
+        f.write_all(&payload).expect("write should succeed");
+        f.sync_all().expect("sync should succeed");
+    }
+    let file = std::fs::File::open(&file_path).expect("open should succeed");
+
+    let mut buf = Vec::with_capacity(16_384);
+    let orig_ptr = buf.as_ptr();
+    super::pread_exact_into_vec(&file, 0, 12_288, &mut buf).expect("full pread should succeed");
+    assert_eq!(buf.as_ptr(), orig_ptr);
+    assert_eq!(buf.as_slice(), payload.as_slice());
+
+    super::pread_exact_into_vec(&file, 2048, 4096, &mut buf).expect("subrange pread should succeed");
+    assert_eq!(buf.as_ptr(), orig_ptr, "subrange pread must reuse existing Vec allocation");
+    assert_eq!(buf.as_slice(), &payload[2048..6144]);
+
+    let short = super::pread_exact_into_vec(&file, 10_240, 4096, &mut buf)
+        .expect_err("pread past physical EOF must return UnexpectedEof");
+    assert_eq!(short.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn read_file_mmap_copy_charges_pooled_backing_capacity_and_respects_tight_budget() {
+    use rustfs_config::ENV_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES;
+
+    let root_dir = tempfile::tempdir().expect("tempdir should succeed");
+    let endpoint = Endpoint::try_from(root_dir.path().to_string_lossy().as_ref()).expect("endpoint should parse");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should be created");
+    disk.make_volume("test-volume").await.expect("volume should be created");
+    let full_payload: Vec<u8> = (0..16_384).map(|i| ((i * 37 + 3) % 251) as u8).collect();
+    disk.write_all("test-volume", "budget.bin", Bytes::from(full_payload.clone()))
+        .await
+        .expect("write should succeed");
+
+    let budget = crate::set_disk::read_budget::global_in_flight_read_budget();
+    let pool = crate::erasure::codec::buffer_pool::ec_vec_pool();
+
+    // Roomy 64 KiB budget: a 6144-byte read either reuses a >= 8192 pooled slab
+    // or allocates a page-aligned 8192-byte slab, so `InFlightReadBudget` must
+    // charge the full >= 8192 backing capacity (strictly > logical 6144) while live.
+    temp_env::async_with_vars([(ENV_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES, Some("65536"))], async {
+        let seed = disk
+            .read_file_mmap_copy("test-volume", "budget.bin", 0, 16_384)
+            .await
+            .expect("seed read should succeed");
+        assert!(budget.in_flight_bytes() >= 16_384);
+        drop(seed);
+        assert_eq!(budget.in_flight_bytes(), 0);
+
+        let reused = disk
+            .read_file_mmap_copy("test-volume", "budget.bin", 2048, 6144)
+            .await
+            .expect("6 KiB read should reuse or allocate page-rounded pooled slab");
+        assert_eq!(reused.as_ref(), &full_payload[2048..8192]);
+        assert!(
+            budget.in_flight_bytes() >= 8192,
+            "pooled read must charge full backing capacity ({}) rather than logical 6144",
+            budget.in_flight_bytes()
+        );
+        drop(reused);
+        assert_eq!(budget.in_flight_bytes(), 0);
+    })
+    .await;
+
+    // Tight 7000-byte budget (< 8192 minimum page-aligned slab for 6144) with a
+    // 16 KiB slab parked in `EC_VEC_POOL`: `try_grow` rejects every pooled slab,
+    // returning the candidate slab to `EC_VEC_POOL` immediately and allocating an
+    // exact 6144-byte `Vec`.
+    crate::erasure::codec::buffer_pool::return_ec_vec(Vec::with_capacity(16_384));
+    let retained_before = pool.retained_bytes();
+    temp_env::async_with_vars([(ENV_OBJECT_MMAP_READ_MAX_INFLIGHT_BYTES, Some("7000"))], async {
+        let exact = disk
+            .read_file_mmap_copy("test-volume", "budget.bin", 4096, 6144)
+            .await
+            .expect("tight-budget read should fall back to exact Vec allocation");
+        assert_eq!(exact.as_ref(), &full_payload[4096..10_240]);
+        assert_eq!(
+            budget.in_flight_bytes(),
+            6144,
+            "tight budget must charge exact logical length without overshoot"
+        );
+        assert_eq!(
+            pool.retained_bytes(),
+            retained_before,
+            "rejected pooled candidate must be returned to EC_VEC_POOL immediately rather than held uncharged"
+        );
+        drop(exact);
+        assert_eq!(budget.in_flight_bytes(), 0);
+    })
     .await;
 }
 
@@ -19589,6 +19920,58 @@ async fn orphan_data_dir_cleanup_propagates_parent_directory_sync_failure() {
         os::fsync_dir_recorder::take_failure(&parent).is_none(),
         "the rmdir must attempt parent synchronization"
     );
+}
+
+#[tokio::test]
+async fn retired_data_wakes_trash_cleanup_but_leaves_tmp_and_leased_data_alone() {
+    let root = tempfile::tempdir().expect("disk root");
+    let endpoint = Endpoint::try_from(root.path().to_string_lossy().as_ref()).expect("local endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk");
+    let volume = "overwrite-test";
+    ensure_test_volume(&disk, volume).await;
+    let tmp = LocalDisk::meta_path(root.path(), RUSTFS_META_TMP_BUCKET).join("stale");
+    fs::create_dir_all(&tmp).await.expect("staging directory");
+    fs::write(tmp.join("part.1"), b"staging").await.expect("staged part");
+    backdate_mtime(&tmp, STALE_TMP_OBJECT_EXPIRY + Duration::from_secs(60));
+
+    let trash = LocalDisk::meta_path(root.path(), RUSTFS_META_TMP_DELETED_BUCKET);
+    let backlog = trash.join(Uuid::new_v4().to_string());
+    fs::create_dir_all(&backlog).await.expect("previously retired shard");
+    fs::write(backlog.join("part.1"), b"old").await.expect("old shard");
+    let leased = format!("object/{}", Uuid::new_v4());
+    let retired = format!("object/{}", Uuid::new_v4());
+    for dir in [&leased, &retired] {
+        disk.write_all(volume, &format!("{dir}/part.1"), Bytes::from_static(b"reader"))
+            .await
+            .expect("write part");
+    }
+    let token = disk.acquire_snapshot_lease(volume, &leased).await.expect("snapshot");
+    let options = DeleteOptions {
+        recursive: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        disk.delete_data_dir(volume, &leased, options.clone()).await.expect("defer"),
+        DataDirDeleteStatus::Deferred
+    );
+    assert_eq!(
+        disk.delete_data_dir(volume, &retired, options).await.expect("retire"),
+        DataDirDeleteStatus::Deleted
+    );
+    timeout(Duration::from_secs(10), async {
+        while std::fs::read_dir(&trash).expect("trash root").next().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("overwritten shards should drain before the five-minute sweep");
+    assert!(!backlog.exists());
+    assert_eq!(fs::read(tmp.join("part.1")).await.expect("scheduled cleanup only"), b"staging");
+    assert_eq!(
+        disk.read_all(volume, &format!("{leased}/part.1")).await.expect("leased part"),
+        b"reader"[..]
+    );
+    disk.release_snapshot_lease(volume, &leased, token).await.expect("release");
 }
 
 #[tokio::test]

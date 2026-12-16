@@ -1844,15 +1844,16 @@ async fn test_new_ns_lock_distributed_read_succeeds_with_two_lockers_one_offline
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[serial]
+// Exercise the quorum result without charging time spent descheduled on a busy runner.
+#[tokio::test(start_paused = true)]
 async fn test_new_ns_lock_distributed_write_fails_with_two_lockers_one_offline() {
-    let _setup_type_guard = SetupTypeGuard::switch_to(SetupType::DistErasure).await;
+    let ctx = Arc::new(InstanceContext::new());
+    ctx.update_erasure_type(SetupType::DistErasure).await;
 
     let manager = Arc::new(rustfs_lock::GlobalLockManager::new());
     let healthy_client: Arc<dyn LockClient> = Arc::new(LocalClient::with_manager(manager));
     let failing_client: Arc<dyn LockClient> = Arc::new(FailingClient);
-    let set_disks = make_test_set_disks(vec![healthy_client, failing_client]).await;
+    let set_disks = make_test_set_disks_with_ctx(vec![healthy_client, failing_client], ctx).await;
 
     let err = set_disks
         .new_ns_lock("bucket", "object")
@@ -1862,10 +1863,15 @@ async fn test_new_ns_lock_distributed_write_fails_with_two_lockers_one_offline()
         .await
         .expect_err("write lock should fail with one healthy locker");
 
-    let err_str = err.to_string().to_lowercase();
     assert!(
-        err_str.contains("quorum") || err_str.contains("not reached"),
-        "expected quorum error, got: {err}"
+        matches!(
+            err,
+            LockError::QuorumNotReached {
+                required: 2,
+                achieved: 1
+            }
+        ),
+        "expected one vote for a two-voter write quorum, got: {err:?}"
     );
 }
 
@@ -10079,4 +10085,39 @@ fn adaptive_duplex_buffer_size_raises_mid_sized_gets_without_penalizing_tiny_obj
     assert_eq!(adaptive_duplex_buffer_size(256 * 1024), 256 * 1024);
     assert_eq!(adaptive_duplex_buffer_size(1024 * 1024), 512 * 1024);
     assert_eq!(adaptive_duplex_buffer_size(2 * 1024 * 1024), 1024 * 1024);
+}
+
+#[tokio::test]
+async fn overlapping_local_gets_bound_only_the_plain_mid_size_pipe() {
+    use GetCodecStreamingObjectClass::{Compressed, Encrypted, Multipart, PlainSinglePart, Range, Remote};
+    const MIB: usize = 1024 * 1024;
+    let (_dir, disk) = make_single_local_disk().await;
+    let disks = vec![Some(disk); 4];
+    let budget = read_budget::InFlightReadBudget::with_limit(8 * MIB);
+    let opts = ObjectOptions::default();
+    let size = |bytes: usize, class, options: &ObjectOptions, drives: &[Option<DiskStore>]| {
+        adaptive_get_duplex_capacity(bytes as i64, class, options, drives, &budget)
+    };
+    let plain = |bytes| size(bytes, PlainSinglePart, &opts, &disks);
+    assert_eq!(plain(4 * MIB), MIB);
+    let other_read = budget.try_reserve(2 * MIB).expect("read reservation");
+    assert_eq!(plain(2 * MIB), MIB);
+    assert_eq!(plain(2 * MIB + 1), MIB / 4);
+    assert_eq!(plain(4 * MIB), MIB / 4);
+    assert_eq!(plain(8 * MIB), MIB / 4);
+    assert_eq!(plain(8 * MIB + 1), MIB);
+    for class in [Range, Encrypted, Compressed, Remote, Multipart] {
+        assert_eq!(size(4 * MIB, class, &opts, &disks), MIB);
+    }
+    let selected_part = ObjectOptions {
+        part_number: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(size(4 * MIB, PlainSinglePart, &selected_part, &disks), MIB);
+    assert_eq!(size(4 * MIB, PlainSinglePart, &opts, &disks[..1]), MIB);
+    let mut degraded = disks.clone();
+    degraded[0] = None;
+    assert_eq!(size(4 * MIB, PlainSinglePart, &opts, &degraded), MIB);
+    drop(other_read);
+    assert_eq!(plain(4 * MIB), MIB);
 }

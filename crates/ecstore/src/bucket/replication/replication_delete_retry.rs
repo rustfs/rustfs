@@ -294,23 +294,36 @@ pub(crate) fn is_live_client_delete(delete: &DeletedObjectReplicationInfo) -> bo
     delete.event_type == REPLICATE_INCOMING_DELETE
 }
 
+/// The source version a live client delete is journaled under, or `None` when
+/// the ordinary worker keeps the delete.
+///
+/// A delete that removes a replicated delete marker by its version is never
+/// journaled. The source drops that marker in the commit that accepts the
+/// delete and keeps no tombstone for it, so a replay finds no source
+/// generation and retires the record without sending the purge. The ordinary
+/// worker sends it from the replication state captured at that commit.
+fn journaled_version(delete: &DeletedObjectReplicationInfo) -> Option<Uuid> {
+    let object = &delete.delete_object;
+    let version = object
+        .version_id
+        .or(object.delete_marker_version_id)
+        .filter(|id| !id.is_nil())?;
+    let purges_delete_marker = !object.delete_marker && object.delete_marker_version_id.is_some();
+    if object.force_delete || object.delete_marker_mtime.is_none() || !is_live_client_delete(delete) || purges_delete_marker {
+        return None;
+    }
+    Some(version)
+}
+
 /// Persist source admission before it is sent to an in-memory worker. Already
 /// committed source metadata remains Pending if the journal itself is unavailable.
 pub(crate) async fn admit<S: ReplicationStorage>(storage: &Arc<S>, delete: &DeletedObjectReplicationInfo) -> Result<bool> {
     let Some(incarnation) = delete.notification_bucket_incarnation.filter(|id| !id.is_nil()) else {
         return Ok(false);
     };
-    let version = delete
-        .delete_object
-        .version_id
-        .or(delete.delete_object.delete_marker_version_id);
-    if version.is_none_or(|id| id.is_nil())
-        || delete.delete_object.force_delete
-        || delete.delete_object.delete_marker_mtime.is_none()
-        || !is_live_client_delete(delete)
-    {
+    let Some(version) = journaled_version(delete) else {
         return Ok(false);
-    }
+    };
     let Some(store) = super::runtime_boundary::object_store_handle() else {
         return Ok(false);
     };
@@ -319,7 +332,7 @@ pub(crate) async fn admit<S: ReplicationStorage>(storage: &Arc<S>, delete: &Dele
     let configured = configured_target_arns(&metadata);
     let mut marker_purge = delete_replication_creates_marker(&delete.delete_object).then(|| ObjectOpts {
         name: delete.delete_object.object_name.clone(),
-        version_id: version,
+        version_id: Some(version),
         delete_marker: true,
         op_type: ReplicationType::Delete,
         ..Default::default()
@@ -669,6 +682,45 @@ mod tests {
             marker,
             retry_record_path(&record(incarnation, Uuid::from_u128(3), true)).expect("other marker path")
         );
+    }
+
+    fn live_delete(version: Uuid, delete_marker: bool, addresses_marker: bool) -> DeletedObjectReplicationInfo {
+        DeletedObjectReplicationInfo {
+            delete_object: ReplicationDeletedObject {
+                object_name: "path/key".to_owned(),
+                version_id: (!addresses_marker).then_some(version),
+                delete_marker_version_id: addresses_marker.then_some(version),
+                delete_marker,
+                delete_marker_mtime: Some(OffsetDateTime::UNIX_EPOCH),
+                ..Default::default()
+            },
+            bucket: "source".to_owned(),
+            event_type: REPLICATE_INCOMING_DELETE.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn delete_marker_version_purge_is_not_journaled() {
+        let version = Uuid::from_u128(7);
+        // A record whose version is gone from the source is retired unsent.
+        let retired = record(Uuid::from_u128(2), version, false);
+        assert!(
+            current_source(&retired, &[])
+                .expect("an absent source version is not an error")
+                .is_none()
+        );
+
+        // The source holds the new marker, and the tombstone of a purged data
+        // version, until every target confirmed: both stay journaled.
+        assert_eq!(journaled_version(&live_delete(version, true, true)), Some(version));
+        assert_eq!(journaled_version(&live_delete(version, false, false)), Some(version));
+
+        // Removing a replicated marker by its version leaves no such evidence.
+        let marker_purge = live_delete(version, false, true);
+        assert!(is_version_delete_replication(&marker_purge.delete_object));
+        assert!(!delete_replication_creates_marker(&marker_purge.delete_object));
+        assert_eq!(journaled_version(&marker_purge), None);
     }
 
     #[test]

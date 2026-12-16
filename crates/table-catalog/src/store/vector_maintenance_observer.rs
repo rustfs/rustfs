@@ -130,11 +130,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Box::pin(async move {
             self.validate_test_observed_job(guard, observed).await?;
             let job = &observed.job;
-            if !matches!(
-                (job.kind, stage),
-                (VectorMaintenanceKind::AnnBuild, "ann-build")
-                    | (VectorMaintenanceKind::Compaction, "reserve-fragments" | "rewrite")
-            ) {
+            if !job.kind.engine_stages().contains(&stage) {
                 return Err(maintenance_error("stage does not belong to observed job kind"));
             }
             let resource = guard.resource_identity();

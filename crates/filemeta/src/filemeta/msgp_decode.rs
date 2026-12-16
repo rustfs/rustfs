@@ -123,7 +123,16 @@ pub(crate) fn read_slice<'a>(cur: &mut std::io::Cursor<&'a [u8]>, len: usize) ->
 
 #[inline]
 pub(crate) fn read_str_bytes_slice<'a>(cur: &mut std::io::Cursor<&'a [u8]>) -> Result<&'a [u8]> {
-    let len = rmp::decode::read_str_len(cur)? as usize;
+    // Most V2 field names use fixstr. Consume its single marker byte, then
+    // use the same bounded payload read as the wider string encodings.
+    let len = if let Ok(pos) = usize::try_from(cur.position())
+        && let Some(marker @ 0xa0..=0xbf) = cur.get_ref().get(pos)
+    {
+        cur.set_position(cur.position() + 1);
+        usize::from(marker & 0x1f)
+    } else {
+        rmp::decode::read_str_len(cur)? as usize
+    };
     read_slice(cur, len)
 }
 
@@ -341,6 +350,45 @@ mod tests {
     use crate::{ChecksumAlgo, ErasureAlgo, MetaDeleteMarker, MetaObject};
     use time::OffsetDateTime;
     use uuid::Uuid;
+
+    fn check_string_slice(buf: &[u8], pos: u64) {
+        let mut cur = std::io::Cursor::new(buf);
+        cur.set_position(pos);
+        let mut reference = cur.clone();
+        let expected = (|| -> Result<_> {
+            let len = rmp::decode::read_str_len(&mut reference)? as usize;
+            read_slice(&mut reference, len)
+        })();
+        let actual = read_str_bytes_slice(&mut cur);
+        assert_eq!(actual.map_err(|e| e.to_string()), expected.map_err(|e| e.to_string()), "{buf:?}");
+        assert_eq!(cur.position(), reference.position(), "{buf:?}");
+    }
+
+    #[test]
+    fn string_slices_match_the_decoder_and_its_cursor_on_short_reads() {
+        let mut buf: [u8; 34] = std::array::from_fn(|i| i as u8);
+        for marker in 0..=u8::MAX {
+            buf[1] = marker;
+            for end in 1..=buf.len() {
+                check_string_slice(&buf[..end], 1);
+            }
+        }
+        check_string_slice(&[0xa0], u64::MAX);
+        check_string_slice(&[0, 0xd9, 1, b'x'], 1);
+        check_string_slice(&[0, 0xda, 0, 1, b'x'], 1);
+        check_string_slice(&[0, 0xdb, 0, 0, 0, 1, b'x'], 1);
+        assert!(read_str_slice(&mut std::io::Cursor::new(&[0xa1, 0xff])).is_err());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn string_slices_match_the_decoder_at_arbitrary_offsets(
+            bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..128),
+            offset in 0_u64..130,
+        ) {
+            check_string_slice(&bytes, offset);
+        }
+    }
 
     #[test]
     fn read_exact_vec_rejects_oversized_length() {

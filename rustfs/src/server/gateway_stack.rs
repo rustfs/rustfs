@@ -369,6 +369,8 @@ impl GatewayStack {
         if self.control_plane {
             control_plane::attach_head(&mut request);
         }
+        // Read after `attach_head`, which leaves a repeated `Authorization` anonymous.
+        let signed_empty_payload = self.control_plane && control_plane::signs_the_empty_payload_without_a_length(&request);
         let extensions = request.extensions_mut();
         extensions.remove::<KeystoneEstablished>();
         extensions.remove::<OwnedKeystoneIdentity>();
@@ -435,7 +437,13 @@ impl GatewayStack {
             // adapter's connection verdict is kept.
             // Enter both task-local scopes before constructing the service future.
             // Synchronous dispatch and subsequent polls must see the same request.
-            let dispatch = async move { service.call(request).await };
+            let dispatch = async move {
+                if signed_empty_payload {
+                    service.call(request.map(control_plane::SignedEmptyBody::new)).await
+                } else {
+                    service.call(request).await
+                }
+            };
             let call = express_listing::DIRECTORY_LISTING.scope(list_directory, dispatch);
             let mut response = crate::app::express_usecase::with_request_read_scope(read_only, call).await;
             if track_plaintext_post_ssec && is_plaintext_ssec_refusal_response(&response) {
