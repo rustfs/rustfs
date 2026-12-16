@@ -744,6 +744,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn force_unlock_notifies_the_revoked_grant_without_invalidating_its_successor() {
+        let manager = FastObjectLockManager::new();
+        let key = ObjectKey::new("bucket", "revoked-grant-signal");
+        let original = manager
+            .acquire_write_lock(key.clone(), "owner")
+            .await
+            .expect("original grant");
+        let signal = original.lock_lost_signal().expect("original signal");
+        assert!(Arc::ptr_eq(&signal, &original.lock_lost_signal().expect("same grant's signal")));
+        assert!(!signal.is_lost());
+        let notified = signal.notified();
+        tokio::pin!(notified);
+        assert!(futures::poll!(notified.as_mut()).is_pending());
+
+        assert_eq!(manager.force_unlock(&key), 1);
+        let mut successor = manager.acquire_write_lock(key, "owner").await.expect("successor grant");
+        let successor_signal = successor.lock_lost_signal().expect("successor signal");
+        assert!(!successor_signal.is_lost());
+        tokio::time::timeout(std::time::Duration::from_secs(1), notified)
+            .await
+            .expect("a registered waiter wakes on force-unlock");
+        assert!(signal.is_lost());
+        assert!(original.lock_lost_signal().expect("late original signal").is_lost());
+        drop(original);
+
+        assert!(!successor_signal.is_lost());
+        assert!(successor.release());
+        assert!(successor_signal.is_lost(), "a forwarded fence is invalid after normal release as well");
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn test_acquire_locks_batch_coalesces_same_owner_duplicate_keys_without_self_deadlock() {
         use std::time::Duration;
         let manager = FastObjectLockManager::new();

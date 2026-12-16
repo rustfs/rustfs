@@ -1082,9 +1082,7 @@ impl PeerRestClient {
         Ok(host)
     }
 
-    fn build_clients_from_slots(
-        slots: Vec<(String, Option<String>, bool)>,
-    ) -> (Vec<Option<Self>>, Vec<Option<Self>>, Vec<String>) {
+    pub(crate) fn build_clients_from_slots(slots: Vec<(String, Option<String>, bool)>) -> PeerRestClientTopologyInit {
         let mut remote = Vec::with_capacity(slots.len().saturating_sub(1));
         let mut all = vec![None; slots.len()];
         let mut remote_topology_hosts = Vec::with_capacity(slots.len().saturating_sub(1));

@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use crate::distributed_lock::LockLostSignal;
 use crate::fast_lock::{
     guard::{FastLockGuard, record_lock_held_acquire, record_lock_held_release},
     metrics::ShardMetrics,
@@ -34,6 +35,7 @@ struct ActiveGuardInfo {
     key: ObjectKey,
     mode: LockMode,
     owner: Arc<str>,
+    loss_signal: Option<Arc<LockLostSignal>>,
 }
 
 impl ActiveGuardInfo {
@@ -568,7 +570,11 @@ impl LockShard {
             {
                 let mut guards = self.active_guards.lock();
                 match guards.get(&guard_id) {
-                    Some(Some(info)) if info.matches(key, mode, owner) => {}
+                    Some(Some(info)) if info.matches(key, mode, owner) => {
+                        if let Some(signal) = &info.loss_signal {
+                            signal.mark_lost();
+                        }
+                    }
                     Some(None) => {
                         drop(guards);
                         drop(objects);
@@ -610,6 +616,7 @@ impl LockShard {
                     key: request.key.clone(),
                     mode: request.mode,
                     owner: request.owner.clone(),
+                    loss_signal: None,
                 }),
             );
             record_lock_held_acquire(request.mode);
@@ -622,6 +629,27 @@ impl LockShard {
             .get(&guard_id)
             .and_then(Option::as_ref)
             .is_some_and(|info| info.matches(key, mode, owner))
+    }
+
+    pub(super) fn guard_loss_signal(
+        &self,
+        guard_id: u64,
+        key: &ObjectKey,
+        mode: LockMode,
+        owner: &Arc<str>,
+    ) -> Arc<LockLostSignal> {
+        // Signal registration and grant revocation share the same mutex. A
+        // subscriber sees either the registered signal or an already lost one.
+        let mut guards = self.active_guards.lock();
+        if let Some(Some(info)) = guards.get_mut(&guard_id)
+            && info.matches(key, mode, owner)
+        {
+            return Arc::clone(info.loss_signal.get_or_insert_with(|| Arc::new(LockLostSignal::default())));
+        }
+        drop(guards);
+        let signal = Arc::new(LockLostSignal::default());
+        signal.mark_lost();
+        signal
     }
 
     /// Unregister a raw shard guard.
@@ -910,6 +938,9 @@ impl LockShard {
                 if let Some(info) = guard
                     && &info.key == key
                 {
+                    if let Some(signal) = &info.loss_signal {
+                        signal.mark_lost();
+                    }
                     record_lock_held_release(info.mode);
                     return false;
                 }

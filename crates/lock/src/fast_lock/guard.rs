@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::distributed_lock::LockLostSignal;
 use crate::fast_lock::{
     shard::LockShard,
     types::{LockMode, ObjectKey},
@@ -171,6 +172,14 @@ impl FastLockGuard {
     /// Check whether the lock was released or its grant was revoked.
     pub fn is_released(&self) -> bool {
         self.released || self.shard.as_ref().is_some_and(|shard| !self.is_held_on(shard))
+    }
+
+    /// Share this grant's loss signal with a caller that must fence a write.
+    /// The signal is permanently lost once the grant is released or revoked.
+    /// A disabled lock has no grant to monitor.
+    pub fn lock_lost_signal(&self) -> Option<Arc<LockLostSignal>> {
+        let shard = self.shard.as_ref()?;
+        Some(shard.guard_loss_signal(self.guard_id, &self.key, self.mode, &self.owner))
     }
 
     /// Check if this guard represents a disabled lock

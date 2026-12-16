@@ -23,22 +23,29 @@ use http::StatusCode;
 use rustfs_s3_client::admin_handler_utils::AdminError;
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep_until};
+use tracing::warn;
 use uuid::Uuid;
 
-use super::tier_mutation_intent::{TierMutationIntent, TierMutationIntentKind};
+use super::tier_mutation_intent::{
+    TierMutationIntent, TierMutationIntentKind, tier_coordinator_mutation_intent_record_object_name,
+};
 use crate::{
-    config::com::{read_config_with_metadata, save_config_with_opts_quiet},
+    config::com::{read_config_preserve_empty_with_metadata_opts, save_config_with_opts_quiet},
     disk::RUSTFS_META_BUCKET,
     error::{Error, Result},
-    object_api::{ObjectOptions, WriteCompletion},
+    object_api::{ObjectInfo, ObjectOptions, WriteCompletion},
     storage_api_contracts::{
-        list::ListOperations,
-        object::{EcstoreObjectIO, HTTPPreconditions, ObjectOperations},
+        list::{ListOperations, StorageListObjectsV2Info},
+        object::{EcstoreObjectIO, EcstoreObjectOperations, HTTPPreconditions},
     },
 };
 
 const CONTROL_PREFIX: &str = "tier/controls/";
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const CONTROL_RETENTION_NANOS: i64 = 20 * 60 * 1_000_000_000;
+const EVENT_TIER_PROOF_STATUS_RETENTION: &str = "tier_proof_status_retention";
+const LOG_COMPONENT_ECSTORE: &str = "ecstore";
+const LOG_SUBSYSTEM_TIER: &str = "tier";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -128,6 +135,8 @@ pub(super) struct ProofControl {
     seq: u64,
     idle_ms: u64,
     finished_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleanup_confirmed_at_unix_nanos: Option<i64>,
 }
 
 impl ProofControl {
@@ -138,6 +147,7 @@ impl ProofControl {
             seq: 0,
             idle_ms: 0,
             finished_at: None,
+            cleanup_confirmed_at_unix_nanos: None,
         }
     }
 
@@ -180,14 +190,24 @@ impl ProofControl {
     }
 
     pub(super) async fn read<S: EcstoreObjectIO>(api: Arc<S>, id: Uuid) -> Result<Option<(Self, String)>> {
-        let (data, info) = match read_config_with_metadata(api, &Self::path(id), &ObjectOptions::default()).await {
-            Ok(current) => current,
-            Err(Error::ConfigNotFound) => return Ok(None),
-            Err(error) => return Err(error),
-        };
+        let (data, info) =
+            match read_config_preserve_empty_with_metadata_opts(api, &Self::path(id), &ObjectOptions::default()).await {
+                Ok(current) => current,
+                Err(Error::ConfigNotFound) => return Ok(None),
+                Err(error) => return Err(error),
+            };
         let record: Self = serde_json::from_slice(&data).map_err(|err| Error::other(err.to_string()))?;
         record.intent.validate().map_err(|err| Error::other(err.to_string()))?;
-        if record.intent.mutation_id != id || record.finished_at.is_some() == record.state.active() {
+        if record.intent.mutation_id != id
+            || record.finished_at.is_some() == record.state.active()
+            || record.cleanup_confirmed_at_unix_nanos.is_some_and(|at| {
+                record.state.active()
+                    || at <= 0
+                    || record
+                        .finished_at
+                        .is_some_and(|finished| at < finished.saturating_mul(1_000_000_000))
+            })
+        {
             return Err(Error::other("invalid tier proof control record"));
         }
         let etag = info
@@ -223,6 +243,49 @@ impl ProofControl {
         .await
     }
 
+    /// Records the start of retention after coordinator cleanup is visible.
+    /// The collector retries the observation if the owner crashes after deleting
+    /// the coordinator or cannot persist the confirmation.
+    pub(super) async fn record_coordinator_cleanup<S>(api: Arc<S>, intent: &TierMutationIntent) -> Result<()>
+    where
+        S: EcstoreObjectIO + EcstoreObjectOperations,
+    {
+        if let Some((record, etag)) = Self::read(api.clone(), intent.mutation_id).await?
+            && record.matches(intent)
+            && !record.state.active()
+            && record.cleanup_confirmed_at_unix_nanos.is_none()
+        {
+            record.confirm_coordinator_cleanup(api, etag, utc_now_unix_nanos).await?;
+        }
+        Ok(())
+    }
+
+    async fn confirm_coordinator_cleanup<S>(mut self, api: Arc<S>, etag: String, clock: impl FnOnce() -> i64 + Send) -> Result<()>
+    where
+        S: EcstoreObjectIO + EcstoreObjectOperations,
+    {
+        let Some(finished_at) = self.finished_at else {
+            return Ok(());
+        };
+        let name = tier_coordinator_mutation_intent_record_object_name(self.intent.mutation_id)
+            .map_err(|err| Error::other(err.to_string()))?;
+        // Stat distinguishes an absent coordinator from an empty or malformed
+        // coordinator payload. A quorum error cannot prove cleanup.
+        match api
+            .get_object_info(RUSTFS_META_BUCKET, &name, &ObjectOptions::default())
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(Error::FileNotFound | Error::ObjectNotFound(_, _)) => {}
+            Err(err) => return Err(err),
+        }
+        self.cleanup_confirmed_at_unix_nanos = Some(clock().max(finished_at.saturating_mul(1_000_000_000)));
+        match self.save(api, Some(etag)).await {
+            Ok(()) | Err(Error::PreconditionFailed) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
     // All three decisions compete on the same record and ETag.
     pub(super) fn change<'a, S: EcstoreObjectIO>(
         api: Arc<S>,
@@ -244,6 +307,7 @@ impl ProofControl {
                     record.idle_ms = idle_ms;
                 }
                 record.finished_at = (!state.active()).then(|| time::OffsetDateTime::now_utc().unix_timestamp());
+                record.cleanup_confirmed_at_unix_nanos = None;
                 match record.save(api.clone(), Some(etag)).await {
                     Ok(()) => return Ok(Some(record)),
                     Err(Error::PreconditionFailed) => continue,
@@ -353,9 +417,25 @@ impl Drop for TierProofProgress {
     }
 }
 
+fn utc_now_unix_nanos() -> i64 {
+    i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos()).unwrap_or(i64::MAX)
+}
+
 pub(super) async fn collect_terminal_proofs(api: Arc<crate::store::ECStore>, marker: Option<String>) -> Result<Option<String>> {
+    collect_terminal_proofs_with_clock(api, marker, utc_now_unix_nanos).await
+}
+
+pub(super) async fn collect_terminal_proofs_with_clock<S>(
+    api: Arc<S>,
+    marker: Option<String>,
+    clock: impl Fn() -> i64 + Copy + Send,
+) -> Result<Option<String>>
+where
+    S: EcstoreObjectIO
+        + EcstoreObjectOperations
+        + ListOperations<Error = Error, ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>>,
+{
     const PAGE_SIZE: i32 = 128;
-    let cutoff = time::OffsetDateTime::now_utc().unix_timestamp().saturating_sub(20 * 60);
     let list = api
         .clone()
         .list_objects_v2(RUSTFS_META_BUCKET, CONTROL_PREFIX, marker, None, PAGE_SIZE, false, None, false)
@@ -369,31 +449,53 @@ pub(super) async fn collect_terminal_proofs(api: Arc<crate::store::ECStore>, mar
         else {
             continue;
         };
-        let Some((record, etag)) = ProofControl::read(api.clone(), id).await? else {
-            continue;
-        };
-        if record.finished_at.is_none_or(|at| at > cutoff) {
-            continue;
-        }
-        let result = api
-            .delete_object(
-                RUSTFS_META_BUCKET,
-                &ProofControl::path(id),
-                ObjectOptions {
-                    http_preconditions: Some(HTTPPreconditions {
-                        if_match: Some(etag),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            )
-            .await;
-        match result {
-            Ok(_) | Err(Error::PreconditionFailed | Error::FileNotFound | Error::ObjectNotFound(_, _)) => {}
-            Err(error) => return Err(error),
+        if collect_terminal_proof(api.clone(), id, clock).await.is_err() {
+            warn!(
+                event = EVENT_TIER_PROOF_STATUS_RETENTION,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_TIER,
+                result = "entry_failed",
+                mutation_id = %id,
+                "Tier proof status collection entry failed"
+            );
         }
     }
     Ok(list.next_continuation_token)
+}
+
+async fn collect_terminal_proof<S>(api: Arc<S>, id: Uuid, clock: impl Fn() -> i64 + Send) -> Result<()>
+where
+    S: EcstoreObjectIO + EcstoreObjectOperations,
+{
+    let Some((record, etag)) = ProofControl::read(api.clone(), id).await? else {
+        return Ok(());
+    };
+    if record.state.active() {
+        return Ok(());
+    }
+    let Some(cleaned_at) = record.cleanup_confirmed_at_unix_nanos else {
+        return record.confirm_coordinator_cleanup(api, etag, clock).await;
+    };
+    if cleaned_at > clock().saturating_sub(CONTROL_RETENTION_NANOS) {
+        return Ok(());
+    }
+    match api
+        .delete_object(
+            RUSTFS_META_BUCKET,
+            &ProofControl::path(id),
+            ObjectOptions {
+                http_preconditions: Some(HTTPPreconditions {
+                    if_match: Some(etag),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(_) | Err(Error::PreconditionFailed | Error::FileNotFound | Error::ObjectNotFound(_, _)) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]

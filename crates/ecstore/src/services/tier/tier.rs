@@ -1103,12 +1103,23 @@ fn tier_backend_identity_admin_error(err: io::Error) -> AdminError {
     admin_err
 }
 
+pub(crate) trait TierMutationTopology: Sync {
+    fn tier_mutation_topology(&self) -> EndpointServerPools;
+}
+
+impl TierMutationTopology for ECStore {
+    fn tier_mutation_topology(&self) -> EndpointServerPools {
+        EndpointServerPools(self.pools.iter().map(|pool| pool.endpoints.clone()).collect())
+    }
+}
+
 #[async_trait::async_trait]
 trait TierReferenceProofStore:
     EcstoreObjectIO
     + EcstoreObjectOperations
     + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>
     + BucketOperations<Error = Error>
+    + TierMutationTopology
     + ListOperations<
         Error = Error,
         ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>,
@@ -2030,22 +2041,13 @@ tokio::task_local! {
     static TIER_MUTATION_TEST_REVALIDATE_AT: i64;
 }
 
-async fn remote_tier_mutation_peers() -> io::Result<Vec<Arc<dyn TierMutationPeer>>> {
+async fn remote_tier_mutation_peers(api: &impl TierMutationTopology) -> io::Result<Vec<Arc<dyn TierMutationPeer>>> {
     #[cfg(test)]
     if let Ok(peers) = TIER_MUTATION_TEST_PEERS.try_with(|peers| peers.clone()) {
         return Ok(peers);
     }
-    if !runtime_sources::setup_is_dist_erasure().await {
-        return Ok(Vec::new());
-    }
-    let Some(endpoints) = runtime_sources::endpoint_pools() else {
-        return Err(tier_mutation_replay_error("cluster endpoint topology is not initialized"));
-    };
-    remote_tier_mutation_peers_from_topology(endpoints).await
-}
-
-async fn remote_tier_mutation_peers_from_topology(endpoints: EndpointServerPools) -> io::Result<Vec<Arc<dyn TierMutationPeer>>> {
-    let (peers, _, remote_topology_hosts) = PeerRestClient::new_clients_with_topology(endpoints).await;
+    let slots = api.tier_mutation_topology().peer_grid_host_slots_sorted();
+    let (peers, _, remote_topology_hosts) = PeerRestClient::build_clients_from_slots(slots);
     let peers = peers
         .into_iter()
         .flatten()
@@ -2089,7 +2091,8 @@ fn tier_mutation_owner_epochs<'a>(
     .boxed()
 }
 
-fn can_commit_expired_tier_proof<'a>(
+fn can_commit_expired_tier_proof<'a, S: TierReferenceProofStore>(
+    api: &'a S,
     ownership: Option<&'a TierMutationOwnership>,
     intent: Option<&'a TierMutationIntent>,
     original_epochs: Option<&'a BTreeMap<String, uuid::Uuid>>,
@@ -2101,11 +2104,11 @@ fn can_commit_expired_tier_proof<'a>(
         if !owner.is_current() {
             return false;
         }
-        let Ok(peers) = remote_tier_mutation_peers().await else {
+        let Ok(peers) = remote_tier_mutation_peers(api).await else {
             return false;
         };
         let topology_unchanged = if epochs.is_empty() {
-            peers.is_empty()
+            !owner.namespace.is_multi_voter_distributed() && peers.is_empty()
         } else {
             owner.namespace.is_multi_voter_distributed()
                 && tier_mutation_owner_epochs(&peers, intent).await.as_ref() == Some(epochs)
@@ -4704,7 +4707,7 @@ impl TierConfigMgr {
         version: Option<&str>,
         candidate_digest: TierMutationDigest,
         coordinator_intent: Option<&TierMutationIntent>,
-        allow_expired: bool,
+        allow_expired: impl Future<Output = bool> + Send,
     ) -> io::Result<()>
     where
         S: TierReferenceProofStore,
@@ -4732,7 +4735,7 @@ impl TierConfigMgr {
         let now = i64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos()).unwrap_or(i64::MAX);
         #[cfg(test)]
         let now = TIER_MUTATION_TEST_REVALIDATE_AT.try_with(|instant| *instant).unwrap_or(now);
-        if persisted.expires_at_unix_nanos <= now && !allow_expired {
+        if persisted.expires_at_unix_nanos <= now && !allow_expired.await {
             return Err(io::Error::other("prepared tier mutation intent expired before config commit"));
         }
         Ok(())
@@ -5284,7 +5287,13 @@ impl TierConfigMgr {
                     }
                     let mut original_epochs = None;
                     let prepared_peers = if let Some(intent) = coordinator_intent.as_ref() {
-                        let peers = match remote_tier_mutation_peers().await {
+                        let resolved = remote_tier_mutation_peers(api.as_ref()).await.and_then(|peers| {
+                            if peers.is_empty() && ownership.as_ref().is_some_and(|owner| owner.namespace.is_multi_voter_distributed()) {
+                                return Err(io::Error::other("distributed tier mutation owner has no Prepare peers"));
+                            }
+                            Ok(peers)
+                        });
+                        let peers = match resolved {
                             Ok(peers) => peers,
                             Err(err) => {
                                 if !abort_prepared_tier_mutation(&handle, api.clone(), coordinator_intent.as_ref(), Vec::new())
@@ -5340,6 +5349,10 @@ impl TierConfigMgr {
                         Vec::new()
                     };
                     let (proof_progress, proof_result) = match (&coordinator_intent, &ownership) {
+                        (_, Some(owner)) if !owner.may_recover() => (
+                            None,
+                            Err(tier_validation_timeout("Lost tier mutation ownership before reference proof")),
+                        ),
                         (Some(intent), Some(owner)) if owner.is_current() && intent.kind != TierMutationIntentKind::Add => {
                             supervise_tier_reference_proof(api.clone(), intent, mutation_force, owner).await
                         }
@@ -5381,11 +5394,11 @@ impl TierConfigMgr {
                         if coordinated_config_update {
                             config_lock = Some(Self::acquire_tier_config_write_lock(api.clone()).await?);
                             update = Some(Self::admin_update_lock(&handle).await);
-                            let allow_expired = can_commit_expired_tier_proof(
-                                ownership.as_ref(), coordinator_intent.as_ref(), original_epochs.as_ref(),
-                            ).await;
                             Self::revalidate_prepared_candidate_before_commit(
-                                api.clone(), version.as_deref(), candidate_digest, coordinator_intent.as_ref(), allow_expired,
+                                api.clone(), version.as_deref(), candidate_digest, coordinator_intent.as_ref(),
+                                can_commit_expired_tier_proof(
+                                    api.as_ref(), ownership.as_ref(), coordinator_intent.as_ref(), original_epochs.as_ref(),
+                                ),
                             ).await.map_err(TierConfigUpdateError::Save)?;
                         }
                         if update.is_none() {
@@ -5406,7 +5419,11 @@ impl TierConfigMgr {
                         }
                         let mut config_options = ObjectOptions::default();
                         for guard in ownership.iter().map(|owner| &owner.guard).chain(config_lock.iter()) {
-                            if let Some(signal) = guard.lock_lost_signal() {
+                            let signal = match guard {
+                                rustfs_lock::NamespaceLockGuard::Fast(guard) => guard.lock_lost_signal(),
+                                rustfs_lock::NamespaceLockGuard::Standard(_) => guard.lock_lost_signal(),
+                            };
+                            if let Some(signal) = signal {
                                 config_options.add_namespace_lock_lost_signal(signal);
                             }
                         }
@@ -5616,6 +5633,7 @@ impl TierConfigMgr {
     where
         S: EcstoreObjectIO
             + EcstoreObjectOperations
+            + TierMutationTopology
             + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>
             + ListOperations<Error = Error, ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>>,
     {
@@ -5629,6 +5647,7 @@ impl TierConfigMgr {
     where
         S: EcstoreObjectIO
             + EcstoreObjectOperations
+            + TierMutationTopology
             + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>
             + ListOperations<Error = Error, ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>>,
     {
@@ -5645,6 +5664,7 @@ impl TierConfigMgr {
     where
         S: EcstoreObjectIO
             + EcstoreObjectOperations
+            + TierMutationTopology
             + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>
             + ListOperations<Error = Error, ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>>,
     {
@@ -5689,7 +5709,7 @@ impl TierConfigMgr {
                     let (candidate, etag) = load_tier_config_for_update(api.clone()).await?;
                     let plan = if ownership.as_ref().is_some_and(TierMutationOwnership::may_recover) {
                         let plan = Self::plan_committed_mutation_recovery(&snapshot, etag.as_deref())?;
-                        Self::replay_recovered_committed_mutation_intents(&snapshot, &plan).await?;
+                        Self::replay_recovered_committed_mutation_intents(api.as_ref(), &snapshot, &plan).await?;
                         Some(plan)
                     } else {
                         None
@@ -5709,7 +5729,7 @@ impl TierConfigMgr {
                     None => {
                         let (candidate, etag) = load_tier_config_for_update(api.clone()).await?;
                         let plan = Self::plan_committed_mutation_recovery(&snapshot, etag.as_deref())?;
-                        Self::replay_recovered_committed_mutation_intents(&snapshot, &plan).await?;
+                        Self::replay_recovered_committed_mutation_intents(api.as_ref(), &snapshot, &plan).await?;
                         (candidate, etag, Some(plan))
                     }
                 };
@@ -5945,23 +5965,34 @@ impl TierConfigMgr {
         if expected.state == TierMutationIntentState::Prepared {
             return Err(io::Error::other("refusing to delete a non-terminal coordinator tier mutation intent"));
         }
-        let (current, etag) =
-            match load_tier_coordinator_mutation_intent_record_with_etag(api.clone(), expected.mutation_id).await {
-                Ok(current) => current,
-                Err(Error::ConfigNotFound) => return Ok(true),
-                Err(err) => return Err(tier_mutation_replay_error(err)),
-            };
-        if current != *expected {
-            return Err(stable_io_error(
-                "coordinator tier mutation intent changed before terminal cleanup",
-                expected.mutation_id.to_string(),
-            ));
+        match load_tier_coordinator_mutation_intent_record_with_etag(api.clone(), expected.mutation_id).await {
+            Ok((current, etag)) => {
+                if current != *expected {
+                    return Err(stable_io_error(
+                        "coordinator tier mutation intent changed before terminal cleanup",
+                        expected.mutation_id.to_string(),
+                    ));
+                }
+                match delete_tier_coordinator_mutation_intent_record_if_current(api.clone(), expected.mutation_id, &etag).await {
+                    Ok(()) | Err(Error::ConfigNotFound) => {}
+                    Err(Error::PreconditionFailed) => return Ok(false),
+                    Err(err) => return Err(tier_mutation_replay_error(err)),
+                }
+            }
+            Err(Error::ConfigNotFound) => {}
+            Err(err) => return Err(tier_mutation_replay_error(err)),
         }
-        match delete_tier_coordinator_mutation_intent_record_if_current(api, expected.mutation_id, &etag).await {
-            Ok(()) | Err(Error::ConfigNotFound) => Ok(true),
-            Err(Error::PreconditionFailed) => Ok(false),
-            Err(err) => Err(tier_mutation_replay_error(err)),
+        if ProofControl::record_coordinator_cleanup(api, expected).await.is_err() {
+            warn!(
+                event = "tier_mutation_cleanup",
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_TIER,
+                result = "proof_retention_deferred",
+                mutation_id = %expected.mutation_id,
+                "tier proof retention marker deferred"
+            );
         }
+        Ok(true)
     }
 
     async fn gc_peer_terminal_mutation_intent<S>(api: Arc<S>, mutation_id: uuid::Uuid, now_unix_nanos: i64) -> io::Result<()>
@@ -5994,7 +6025,7 @@ impl TierConfigMgr {
         snapshot: &mut TierMutationRecoverySnapshot,
     ) -> io::Result<()>
     where
-        S: EcstoreObjectIO + EcstoreObjectOperations,
+        S: EcstoreObjectIO + TierMutationTopology + EcstoreObjectOperations,
     {
         let terminal = snapshot
             .intents
@@ -6040,7 +6071,7 @@ impl TierConfigMgr {
                 let resolved = match &peers {
                     Some(peers) => peers.clone(),
                     None => {
-                        let resolved = remote_tier_mutation_peers().await?;
+                        let resolved = remote_tier_mutation_peers(api.as_ref()).await?;
                         peers = Some(resolved.clone());
                         resolved
                     }
@@ -6273,7 +6304,7 @@ impl TierConfigMgr {
 
     async fn recover_prepared_coordinator_mutation_intents<S>(api: Arc<S>, intents: &mut [TierMutationIntent]) -> io::Result<()>
     where
-        S: EcstoreObjectIO,
+        S: EcstoreObjectIO + TierMutationTopology,
     {
         if !intents.iter().any(|intent| intent.state == TierMutationIntentState::Prepared) {
             return Ok(());
@@ -6364,7 +6395,7 @@ impl TierConfigMgr {
             let peers = match &peers {
                 Some(peers) => peers.clone(),
                 None => {
-                    let resolved = remote_tier_mutation_peers().await?;
+                    let resolved = remote_tier_mutation_peers(api.as_ref()).await?;
                     peers = Some(resolved.clone());
                     resolved
                 }
@@ -6437,6 +6468,7 @@ impl TierConfigMgr {
     }
 
     async fn replay_recovered_committed_mutation_intents(
+        api: &impl TierMutationTopology,
         snapshot: &TierMutationRecoverySnapshot,
         recovery_plan: &CommittedMutationRecoveryPlan,
     ) -> io::Result<()> {
@@ -6451,23 +6483,29 @@ impl TierConfigMgr {
                 .ok_or_else(|| io::Error::other("committed tier mutation replay plan references a missing intent"))?;
             intents.push(&recovered.intent);
         }
-        Self::replay_committed_mutation_intent_refs(&intents).await
+        Self::replay_committed_mutation_intent_refs(api, &intents).await
     }
 
     #[cfg(test)]
-    async fn replay_committed_mutation_intents(intents: &[TierMutationIntent]) -> io::Result<()> {
+    async fn replay_committed_mutation_intents(
+        api: &impl TierMutationTopology,
+        intents: &[TierMutationIntent],
+    ) -> io::Result<()> {
         let intents = intents
             .iter()
             .filter(|intent| intent.state == TierMutationIntentState::Committed)
             .collect::<Vec<_>>();
-        Self::replay_committed_mutation_intent_refs(&intents).await
+        Self::replay_committed_mutation_intent_refs(api, &intents).await
     }
 
-    async fn replay_committed_mutation_intent_refs(intents: &[&TierMutationIntent]) -> io::Result<()> {
+    async fn replay_committed_mutation_intent_refs(
+        api: &impl TierMutationTopology,
+        intents: &[&TierMutationIntent],
+    ) -> io::Result<()> {
         if intents.is_empty() {
             return Ok(());
         }
-        let peers = remote_tier_mutation_peers().await?;
+        let peers = remote_tier_mutation_peers(api).await?;
         if peers.is_empty() {
             return Ok(());
         }
@@ -7726,6 +7764,7 @@ impl TierConfigMgr {
     where
         S: EcstoreObjectIO
             + EcstoreObjectOperations
+            + TierMutationTopology
             + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>
             + ListOperations<Error = Error, ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>>,
     {
@@ -7764,6 +7803,7 @@ impl TierConfigMgr {
     where
         S: EcstoreObjectIO
             + EcstoreObjectOperations
+            + TierMutationTopology
             + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>
             + ListOperations<Error = Error, ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>>,
     {
