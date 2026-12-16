@@ -320,6 +320,37 @@ impl VectorMaintenanceRecord for VectorCatalogRetiredResourceProofV1 {
         ensure(self.proof_page_count > 0 && self.fact_count > 0, "empty Catalog resource proof")
     }
 }
+fn compact_json_len(value: &impl Serialize) -> TableCatalogStoreResult<usize> {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len())
+        .map_err(|e| invalid(format!("encode Catalog retirement: {e}")))
+}
+
+impl VectorBucketCatalogRetirementPlanPageV1 {
+    pub(crate) fn encoded_len(&self) -> TableCatalogStoreResult<usize> {
+        compact_json_len(self)
+    }
+
+    // Both arrays are always present. An append adds only the compact value
+    // and a comma if that particular array already has an element.
+    pub(crate) fn appended_len(
+        &self,
+        current_bytes: usize,
+        target: &VectorCatalogRetirementTargetV1,
+        proof: Option<&VectorCatalogRetiredResourceProofV1>,
+    ) -> TableCatalogStoreResult<usize> {
+        let mut bytes = current_bytes
+            .saturating_add(compact_json_len(target)?)
+            .saturating_add(usize::from(!self.targets.is_empty()));
+        if let Some(proof) = proof {
+            bytes = bytes
+                .saturating_add(compact_json_len(proof)?)
+                .saturating_add(usize::from(!self.resources.is_empty()));
+        }
+        Ok(bytes)
+    }
+}
+
 impl VectorMaintenanceRecord for VectorBucketCatalogRetirementPlanPageV1 {
     fn validate(&self) -> TableCatalogStoreResult<()> {
         version_bucket(self.version, &self.bucket, self.retirement_id)?;
