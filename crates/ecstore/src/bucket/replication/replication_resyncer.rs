@@ -91,8 +91,8 @@ use rmp_serde;
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
 use rustfs_s3_types::EventName;
 use rustfs_utils::http::{
-    AMZ_CHECKSUM_ALGO, AMZ_OBJECT_LOCK_LEGAL_HOLD, AMZ_OBJECT_LOCK_MODE, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE,
-    AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER, SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX,
+    AMZ_CHECKSUM_ALGO, AMZ_CHECKSUM_TYPE, AMZ_CHECKSUM_TYPE_COMPOSITE, AMZ_OBJECT_LOCK_LEGAL_HOLD, AMZ_OBJECT_LOCK_MODE,
+    AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER, SUFFIX_REPLICATION_EXPIRED_RETENTION_ARN_PREFIX,
     SUFFIX_REPLICATION_RESET_ARN_PREFIX, SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX,
     contains_key_str, get_consistent_str, insert_str, replication_target_versions, strip_internal_prefix_preserving_case,
 };
@@ -7039,6 +7039,20 @@ fn replicate_object_with_multipart<'a, S: ReplicationObjectIO>(
         if ctx.obj_opts.raw_data_movement_read || !ctx.object_info.is_compressed() {
             ctx.full_stream = None;
         }
+        // A part of a locked upload needs an integrity header. When the parts
+        // have none of their own (a managed-SSE or compressed source, whose
+        // stored part ETags are not the MD5 of the plaintext sent), announce
+        // CRC32 so the SDK computes one per part (rustfs#10477).
+        let sdk_part_checksums = sdk_part_checksums_available(ctx.object_info, ctx.obj_opts, &ctx.put_opts)
+            && ctx.cli.multipart_parts_need_integrity(ctx.dst_bucket, &ctx.put_opts).await;
+        if sdk_part_checksums {
+            ctx.put_opts
+                .user_metadata
+                .insert(AMZ_CHECKSUM_ALGO.to_string(), rustfs_rio::ChecksumType::CRC32.to_string());
+            ctx.put_opts
+                .user_metadata
+                .insert(AMZ_CHECKSUM_TYPE.to_string(), AMZ_CHECKSUM_TYPE_COMPOSITE.to_string());
+        }
         let mut attempts = 1;
         let upload_id = loop {
             match ctx
@@ -7068,7 +7082,7 @@ fn replicate_object_with_multipart<'a, S: ReplicationObjectIO>(
         let object = ctx.object;
         let arn = ctx.arn;
 
-        let result = replicate_multipart_parts_and_complete(ctx, &upload_id).await;
+        let result = replicate_multipart_parts_and_complete(ctx, &upload_id, sdk_part_checksums).await;
         abort_multipart_on_failure(
             result,
             dst_bucket,
@@ -7299,9 +7313,34 @@ fn part_etag_content_md5(etag: &str) -> Option<String> {
     Some(base64_simd::STANDARD.encode_to_string(digest))
 }
 
+/// A stored part ETag is the MD5 of the bytes sent only when they are the
+/// stored plaintext read part by part; the target can then require it as the
+/// part's Content-MD5 (an Object Lock bucket does).
+fn part_etags_are_wire_md5(object_info: &ObjectInfo, obj_opts: &ObjectOptions) -> bool {
+    !obj_opts.raw_data_movement_read && !object_info.is_encrypted() && !object_info.is_compressed()
+}
+
+/// Whether the parts of a multipart replica could carry an SDK-computed CRC32
+/// in place of an integrity header of their own. Only for parts that have
+/// none: the source announced no checksum to forward, and some stored part
+/// ETag is not the MD5 of the part sent. Never for a raw data-movement read:
+/// its bytes are the stored ones (SSE-C ciphertext), and a checksum of them
+/// would be recorded as the checksum of the replica's plaintext.
+fn sdk_part_checksums_available(object_info: &ObjectInfo, obj_opts: &ObjectOptions, put_opts: &PutObjectOptions) -> bool {
+    if obj_opts.raw_data_movement_read || put_opts.user_metadata.contains_key(AMZ_CHECKSUM_ALGO) {
+        return false;
+    }
+    !(part_etags_are_wire_md5(object_info, obj_opts)
+        && object_info
+            .parts
+            .iter()
+            .all(|part| part_etag_content_md5(&part.etag).is_some()))
+}
+
 fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
     ctx: MultipartReplicationContext<'a, S>,
     upload_id: &'a str,
+    sdk_part_checksums: bool,
 ) -> BoxFuture<'a, std::io::Result<Option<String>>> {
     Box::pin(async move {
         let MultipartReplicationContext {
@@ -7317,18 +7356,13 @@ fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
             full_stream,
         } = ctx;
 
-        // A stored part ETag is the MD5 of the bytes sent only when they are
-        // the stored plaintext read part by part; the target can then require
-        // it as the part's Content-MD5 (an Object Lock bucket does).
-        let part_etags_are_wire_md5 =
-            !obj_opts.raw_data_movement_read && !object_info.is_encrypted() && !object_info.is_compressed();
+        let part_etags_are_wire_md5 = part_etags_are_wire_md5(object_info, obj_opts);
         let full_stream = full_stream.map(|reader| SharedReplicationReader(Arc::new(StdMutex::new(reader))));
         let mut uploaded_parts: Vec<CompletedPart> = Vec::new();
         // Parts carry a checksum exactly when CreateMultipartUpload announced
-        // the algorithm: the target then requires one for every part.
-        let part_checksums = put_opts
-            .user_metadata
-            .contains_key(AMZ_CHECKSUM_ALGO)
+        // the algorithm: the target then requires one for every part. It is
+        // the source's own, or one the SDK computes per part.
+        let part_checksums = (!sdk_part_checksums && put_opts.user_metadata.contains_key(AMZ_CHECKSUM_ALGO))
             .then(|| replication_multipart_checksums(object_info))
             .flatten();
 
@@ -7369,7 +7403,10 @@ fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
 
             // Passthrough parts are the stored bytes; the replica learns each
             // part's plaintext length from this header (backlog#2363).
-            let mut part_options = PutObjectPartOptions::default();
+            let mut part_options = PutObjectPartOptions {
+                sdk_crc32: sdk_part_checksums,
+                ..Default::default()
+            };
             if part_etags_are_wire_md5 && let Some(md5_base64) = part_etag_content_md5(&part_info.etag) {
                 part_options.md5_base64 = md5_base64;
             }
@@ -7406,10 +7443,27 @@ fn replicate_multipart_parts_and_complete<'a, S: ReplicationObjectIO>(
                 .await
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-            let etag = object_part.e_tag.unwrap_or_default();
-
             // S3 wants the checksum of every part listed again when the upload
-            // was created with a checksum algorithm.
+            // was created with a checksum algorithm. An SDK-computed one is
+            // known only from the target's answer.
+            let sdk_part_checksum = if sdk_part_checksums {
+                let checksum = object_part.checksum_crc32.clone().filter(|value| !value.is_empty());
+                Some(checksum.ok_or_else(|| {
+                    std::io::Error::other(format!(
+                        "target returned no CRC32 for part {} of an upload created with CRC32",
+                        part_plan.part_number
+                    ))
+                })?)
+            } else {
+                None
+            };
+            let part_checksum = part_checksum.or_else(|| {
+                sdk_part_checksum
+                    .as_deref()
+                    .map(|value| (rustfs_rio::ChecksumType::CRC32, value))
+            });
+
+            let etag = object_part.e_tag.unwrap_or_default();
             let completed_part = CompletedPart::builder().part_number(part_plan.part_number).e_tag(etag);
             let completed_part = match part_checksum {
                 Some((rustfs_rio::ChecksumType::CRC32, value)) => completed_part.checksum_crc32(value),
@@ -12568,7 +12622,35 @@ mod tests {
             method: http::Method,
             query: HashMap<String, String>,
             headers: HeaderMap,
+            /// The payload, with any aws-chunked framing removed.
             body: Bytes,
+            /// Trailing headers of an aws-chunked body.
+            trailers: HashMap<String, String>,
+        }
+
+        /// Split an aws-chunked body into its payload and trailing headers.
+        fn decode_aws_chunked(framed: &[u8]) -> (Bytes, HashMap<String, String>) {
+            let mut payload = Vec::new();
+            let mut rest = framed;
+            loop {
+                let line_end = rest.windows(2).position(|w| w == b"\r\n").expect("chunk size line");
+                let size_field = std::str::from_utf8(&rest[..line_end]).expect("chunk size text");
+                let size_hex = size_field.split(';').next().expect("chunk size");
+                let size = usize::from_str_radix(size_hex.trim(), 16).expect("hex chunk size");
+                rest = &rest[line_end + 2..];
+                if size == 0 {
+                    break;
+                }
+                payload.extend_from_slice(&rest[..size]);
+                rest = &rest[size + 2..];
+            }
+            let trailers = std::str::from_utf8(rest)
+                .expect("trailer text")
+                .split("\r\n")
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+                .collect();
+            (Bytes::from(payload), trailers)
         }
 
         #[tokio::test]
@@ -12739,6 +12821,178 @@ mod tests {
                     "part {number} checksum missing from {complete_xml}"
                 );
             }
+        }
+
+        /// Replicate a two-part SSE-S3 source (read decrypted, so its stored
+        /// part ETags are not the MD5 of the parts sent) into a target whose
+        /// default-retention probe answered `default_retention`.
+        async fn run_encrypted_multipart_transport(
+            default_retention: bool,
+            echo_part_checksums: bool,
+        ) -> (std::io::Result<Option<String>>, Vec<RequestRecord>, [Vec<u8>; 2]) {
+            let part_bodies = [vec![0x35_u8; 3072], vec![0xa7_u8; 1024]];
+            let body = Bytes::from(part_bodies.concat());
+            let source = Arc::new(Source {
+                info: ObjectInfo {
+                    size: i64::try_from(body.len() + 32).expect("stored size"),
+                    actual_size: i64::try_from(body.len()).expect("plaintext size"),
+                    etag: Some("0123456789abcdef0123456789abcdef-2".to_string()),
+                    version_id: Some(Uuid::new_v4()),
+                    user_defined: Arc::new(HashMap::from([("x-amz-server-side-encryption".to_string(), "AES256".to_string())])),
+                    parts: Arc::new(
+                        part_bodies
+                            .iter()
+                            .enumerate()
+                            .map(|(index, part)| ObjectPartInfo {
+                                number: index + 1,
+                                size: part.len() + 16,
+                                actual_size: i64::try_from(part.len()).expect("part size"),
+                                // An MD5-shaped ETag that is not the MD5 of the plaintext.
+                                etag: "fedcba9876543210fedcba9876543210".to_string(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                    ),
+                    ..Default::default()
+                },
+                body: body.clone(),
+                ranges: StdMutex::new(Vec::new()),
+                full_reads: std::sync::atomic::AtomicUsize::new(0),
+            });
+            assert!(source.info.is_encrypted());
+            let (target, journal, server) = start_transport_target_with(echo_part_checksums).await;
+            target.record_target_default_retention(Some(default_retention));
+            let (put_opts, is_multipart) = replication_put_object_options("STANDARD", &source.info).expect("replication options");
+            assert!(is_multipart, "the fixture replicates over multipart");
+            let opts = ObjectOptions {
+                version_id: source.info.version_id.map(|id| id.to_string()),
+                ..Default::default()
+            };
+            let reader = source
+                .get_object_reader("source", "object", None, HeaderMap::new(), &opts)
+                .await
+                .expect("open replication source");
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                replicate_payload_to_target(
+                    ReplicationPayloadContext {
+                        storage: &source,
+                        tgt_client: &target,
+                        bucket: "source",
+                        object: "object",
+                        object_info: &source.info,
+                        obj_opts: &opts,
+                        arn: &target.arn,
+                        transfer_size: i64::try_from(body.len()).expect("plaintext size"),
+                        is_multipart,
+                        put_opts,
+                    },
+                    reader.stream,
+                ),
+            )
+            .await
+            .expect("replication must finish");
+            server.abort();
+            assert!(server.await.expect_err("fixture server is stopped").is_cancelled());
+            let requests = std::mem::take(&mut *journal.lock().expect("request journal lock"));
+            (result, requests, part_bodies)
+        }
+
+        fn recorded_header(request: &RequestRecord, name: &str) -> Option<String> {
+            request
+                .headers
+                .get(name)
+                .map(|value| value.to_str().expect("header text").to_string())
+        }
+
+        /// rustfs#10477: AWS S3 refuses an UploadPart of a locked upload
+        /// without Content-MD5 or a checksum. A managed-SSE source has no MD5
+        /// of the plaintext parts it sends, so into a bucket whose default
+        /// retention locks every upload, CreateMultipartUpload announces CRC32,
+        /// the SDK computes it per part and CompleteMultipartUpload lists the
+        /// value the target answered each part with.
+        #[tokio::test]
+        async fn multipart_transport_announces_crc32_for_encrypted_parts_under_a_default_retention() {
+            let (result, requests, part_bodies) = run_encrypted_multipart_transport(true, true).await;
+            result.expect("an encrypted multipart object must replicate into a default-retention bucket");
+            assert_eq!(requests.len(), 4, "initiate, two parts and complete without retries");
+            let create = requests
+                .iter()
+                .find(|request| request.method == http::Method::POST && request.query.contains_key("uploads"))
+                .expect("CreateMultipartUpload");
+            assert_eq!(recorded_header(create, "x-amz-checksum-algorithm").as_deref(), Some("CRC32"));
+            assert_eq!(recorded_header(create, "x-amz-checksum-type").as_deref(), Some("COMPOSITE"));
+            let complete = requests
+                .iter()
+                .find(|request| request.method == http::Method::POST && request.query.contains_key("uploadId"))
+                .expect("CompleteMultipartUpload");
+            let complete_xml = std::str::from_utf8(&complete.body).expect("complete XML");
+            for (index, part_body) in part_bodies.iter().enumerate() {
+                let number = index + 1;
+                let part = requests
+                    .iter()
+                    .find(|request| request.query.get("partNumber") == Some(&number.to_string()))
+                    .expect("uploaded source part");
+                assert_eq!(&part.body[..], &part_body[..], "part {number} carries the decrypted plaintext");
+                let expected = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::CRC32, part_body)
+                    .expect("part checksum")
+                    .encoded;
+                assert_eq!(
+                    part.trailers.get("x-amz-checksum-crc32"),
+                    Some(&expected),
+                    "part {number} carries the CRC32 of its plaintext"
+                );
+                assert_eq!(recorded_header(part, "content-md5"), None, "the stored part ETag is not the wire MD5");
+                assert!(
+                    complete_xml.contains(&format!("<ChecksumCRC32>{expected}</ChecksumCRC32>")),
+                    "part {number} checksum missing from {complete_xml}"
+                );
+            }
+        }
+
+        /// Without a default retention the parts keep the plain payload: no
+        /// checksum is announced and nothing is reframed as aws-chunked.
+        #[tokio::test]
+        async fn multipart_transport_keeps_plain_encrypted_parts_without_a_default_retention() {
+            let (result, requests, _) = run_encrypted_multipart_transport(false, true).await;
+            result.expect("an encrypted multipart object must replicate");
+            assert_eq!(requests.len(), 4, "initiate, two parts and complete without retries");
+            for request in &requests {
+                assert_eq!(recorded_header(request, "x-amz-checksum-algorithm"), None);
+                assert_eq!(recorded_header(request, "x-amz-trailer"), None);
+                assert!(request.trailers.is_empty());
+            }
+            let complete = requests
+                .iter()
+                .find(|request| request.method == http::Method::POST && request.query.contains_key("uploadId"))
+                .expect("CompleteMultipartUpload");
+            assert!(
+                !std::str::from_utf8(&complete.body)
+                    .expect("complete XML")
+                    .contains("ChecksumCRC32")
+            );
+        }
+
+        /// The CRC32 a part was stored with is known only from the target's
+        /// answer; a target that withholds it cannot be completed, so the
+        /// upload is aborted rather than completed without its checksums.
+        #[tokio::test]
+        async fn multipart_transport_aborts_when_the_target_withholds_a_part_checksum() {
+            let (result, requests, _) = run_encrypted_multipart_transport(true, false).await;
+            let err = result.expect_err("a part without its CRC32 cannot be listed in CompleteMultipartUpload");
+            assert!(err.to_string().contains("no CRC32 for part 1"), "{err}");
+            assert!(
+                !requests
+                    .iter()
+                    .any(|request| request.method == http::Method::POST && request.query.contains_key("uploadId")),
+                "no CompleteMultipartUpload without the part checksums"
+            );
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request.method == http::Method::DELETE && request.query.contains_key("uploadId")),
+                "the upload is aborted"
+            );
         }
 
         #[derive(Clone, Copy)]
@@ -12912,6 +13166,14 @@ mod tests {
         }
 
         async fn start_transport_target() -> (Arc<TargetClient>, Arc<StdMutex<Vec<RequestRecord>>>, tokio::task::JoinHandle<()>) {
+            start_transport_target_with(true).await
+        }
+
+        /// `echo_part_checksums`: answer an UploadPart that sent a trailer
+        /// checksum with that checksum, as S3 does.
+        async fn start_transport_target_with(
+            echo_part_checksums: bool,
+        ) -> (Arc<TargetClient>, Arc<StdMutex<Vec<RequestRecord>>>, tokio::task::JoinHandle<()>) {
             let journal = Arc::new(StdMutex::new(Vec::<RequestRecord>::new()));
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
@@ -12949,17 +13211,35 @@ mod tests {
  } else {
                                         panic!("unexpected multipart request: {} {}", request.method, request.uri)
                                     };
+                                    let (body, trailers) = if request.headers.contains_key("x-amz-trailer") {
+                                        decode_aws_chunked(&body)
+                                    } else {
+                                        (body, HashMap::new())
+                                    };
+                                    let echoed_checksums: Vec<(String, String)> = if echo_part_checksums {
+                                        trailers
+                                            .iter()
+                                            .filter(|(name, _)| name.starts_with("x-amz-checksum-"))
+                                            .map(|(name, value)| (name.clone(), value.clone()))
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
                                     let response_etag = if request.method == http::Method::PUT && !query.contains_key("partNumber") {
                                         format!("\"{}\"", faster_hex::hex_string(rustfs_utils::hash::HashAlgorithm::Md5.hash_encode(&body).as_ref()))
                                     } else {
                                         "\"uploaded-part\"".to_string()
                                     };
                                     journal.lock().expect("request journal lock").push(RequestRecord {
-                                        method: request.method, query, headers: request.headers, body,
+                                        method: request.method, query, headers: request.headers, body, trailers,
                                     });
-                                    Ok::<_, Infallible>(hyper::Response::builder()
+                                    let mut response_builder = hyper::Response::builder()
                                         .header("content-type", "application/xml")
-                                        .header("etag", response_etag)
+                                        .header("etag", response_etag);
+                                    for (name, value) in echoed_checksums {
+                                        response_builder = response_builder.header(name, value);
+                                    }
+                                    Ok::<_, Infallible>(response_builder
                                         .body(Full::new(Bytes::from_static(response.as_bytes())))
                                         .expect("multipart response"))
                                 }
@@ -13269,5 +13549,61 @@ mod tests {
         assert_eq!(part_etag_content_md5("8d777f385d3dfec8815d20f7496026dc-2"), None);
         assert_eq!(part_etag_content_md5(""), None);
         assert_eq!(part_etag_content_md5("zz777f385d3dfec8815d20f7496026dc"), None);
+    }
+
+    /// An SDK part checksum stands in only for parts with no integrity
+    /// header of their own, and never covers stored (raw) bytes.
+    #[test]
+    fn sdk_part_checksums_cover_only_parts_without_their_own_integrity() {
+        use super::super::replication_filemeta_boundary::ObjectPartInfo;
+        let md5_part = |number| ObjectPartInfo {
+            number,
+            etag: "8d777f385d3dfec8815d20f7496026dc".to_string(),
+            ..Default::default()
+        };
+        let plaintext = ObjectInfo {
+            parts: Arc::new(vec![md5_part(1), md5_part(2)]),
+            ..Default::default()
+        };
+        let encrypted = ObjectInfo {
+            user_defined: Arc::new(HashMap::from([("x-amz-server-side-encryption".to_string(), "AES256".to_string())])),
+            ..plaintext.clone()
+        };
+        let foreign_etag = ObjectInfo {
+            parts: Arc::new(vec![
+                md5_part(1),
+                ObjectPartInfo {
+                    number: 2,
+                    etag: "8d777f385d3dfec8815d20f7496026dc-3".to_string(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let plain_read = ObjectOptions::default();
+        let raw_read = ObjectOptions {
+            raw_data_movement_read: true,
+            ..Default::default()
+        };
+        let no_checksum = PutObjectOptions::default();
+        let forwarded = PutObjectOptions {
+            user_metadata: HashMap::from([(AMZ_CHECKSUM_ALGO.to_string(), "SHA256".to_string())]),
+            ..Default::default()
+        };
+
+        assert!(
+            !sdk_part_checksums_available(&plaintext, &plain_read, &no_checksum),
+            "every part sends Content-MD5"
+        );
+        assert!(sdk_part_checksums_available(&encrypted, &plain_read, &no_checksum));
+        assert!(sdk_part_checksums_available(&foreign_etag, &plain_read, &no_checksum));
+        assert!(
+            !sdk_part_checksums_available(&encrypted, &plain_read, &forwarded),
+            "the source's own checksums are forwarded"
+        );
+        assert!(
+            !sdk_part_checksums_available(&encrypted, &raw_read, &no_checksum),
+            "raw bytes are not the plaintext"
+        );
     }
 }

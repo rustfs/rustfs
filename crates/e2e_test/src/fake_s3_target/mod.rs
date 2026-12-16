@@ -685,6 +685,9 @@ struct MultipartState {
     standard_headers: StandardHeaders,
     replication_sse_headers: Vec<(String, String)>,
     lock: VersionLock,
+    /// The checksum algorithm CreateMultipartUpload announced (`CRC32`, ...);
+    /// every part must then carry a checksum of it.
+    checksum_algorithm: Option<String>,
     parts: BTreeMap<i32, MultipartPart>,
 }
 
@@ -697,6 +700,9 @@ struct MultipartPart {
     /// (`x-rustfs-replication-part-actual-size`); RustFS validates the 5 MiB
     /// minimum against it rather than against the stored bytes.
     actual_size: Option<usize>,
+    /// The part's checksum of the upload's announced algorithm, as returned
+    /// by UploadPart and required again by CompleteMultipartUpload.
+    checksum: Option<String>,
 }
 
 #[derive(Clone)]
@@ -4345,6 +4351,7 @@ mod tests {
                         standard_headers: StandardHeaders::default(),
                         replication_sse_headers: Vec::new(),
                         lock: VersionLock::default(),
+                        checksum_algorithm: None,
                         parts: BTreeMap::new(),
                     },
                 );

@@ -149,10 +149,18 @@ enum ObjectShape {
     SseS3,
     /// Single-part SSE-KMS with an opaque ETag on the source.
     SseKms,
+    /// Two-part SSE-S3 upload: the stored part ETags are not the MD5 of the
+    /// decrypted parts replication sends.
+    SseS3Multipart,
+    /// Two-part SSE-KMS upload, likewise without a wire MD5 per part.
+    SseKmsMultipart,
+    /// Two-part upload the source stores compressed; replication streams the
+    /// decompressed object, so no part ETag is the MD5 of a part sent.
+    CompressedMultipart,
 }
 
 impl ObjectShape {
-    const ALL: [ObjectShape; 10] = [
+    const ALL: [ObjectShape; 13] = [
         ObjectShape::Empty,
         ObjectShape::Plain,
         ObjectShape::Retention,
@@ -163,6 +171,9 @@ impl ObjectShape {
         ObjectShape::Checksummed,
         ObjectShape::SseS3,
         ObjectShape::SseKms,
+        ObjectShape::SseS3Multipart,
+        ObjectShape::SseKmsMultipart,
+        ObjectShape::CompressedMultipart,
     ];
 
     fn key(self) -> &'static str {
@@ -177,7 +188,20 @@ impl ObjectShape {
             ObjectShape::Checksummed => "matrix/checksummed.bin",
             ObjectShape::SseS3 => "matrix/sse-s3.bin",
             ObjectShape::SseKms => "matrix/sse-kms.bin",
+            ObjectShape::SseS3Multipart => "matrix/sse-s3-multipart.bin",
+            ObjectShape::SseKmsMultipart => "matrix/sse-kms-multipart.bin",
+            // Only `.txt` / `text/plain` objects are compressed in this matrix.
+            ObjectShape::CompressedMultipart => "matrix/compressed-multipart.txt",
         }
+    }
+
+    /// Multipart shapes whose parts have no MD5 of the bytes replication
+    /// sends, so a locked upload needs an SDK-computed part checksum.
+    fn parts_lack_wire_md5(self) -> bool {
+        matches!(
+            self,
+            ObjectShape::SseS3Multipart | ObjectShape::SseKmsMultipart | ObjectShape::CompressedMultipart
+        )
     }
 
     /// The `x-amz-checksum-*` header the source stored and every upload of
@@ -245,8 +269,32 @@ impl ObjectShape {
                     .await?;
                 Ok(body)
             }
-            ObjectShape::Multipart => multipart_put(client, bucket, key, 0x44, None).await,
-            ObjectShape::LockedMultipart => multipart_put(client, bucket, key, 0x55, Some(retain_until())).await,
+            ObjectShape::Multipart => multipart_put(client, bucket, key, 0x44, MultipartSource::default()).await,
+            ObjectShape::LockedMultipart => {
+                let source = MultipartSource {
+                    lock_deadline: Some(retain_until()),
+                    ..MultipartSource::default()
+                };
+                multipart_put(client, bucket, key, 0x55, source).await
+            }
+            ObjectShape::SseS3Multipart | ObjectShape::SseKmsMultipart => {
+                let source = MultipartSource {
+                    sse: Some(if self == ObjectShape::SseS3Multipart {
+                        ServerSideEncryption::Aes256
+                    } else {
+                        ServerSideEncryption::AwsKms
+                    }),
+                    ..MultipartSource::default()
+                };
+                multipart_put(client, bucket, key, 0x88, source).await
+            }
+            ObjectShape::CompressedMultipart => {
+                let source = MultipartSource {
+                    content_type: Some("text/plain"),
+                    ..MultipartSource::default()
+                };
+                multipart_put(client, bucket, key, 0x99, source).await
+            }
             ObjectShape::OdmPreservedMd5Multipart => odm_preserved_md5_multipart(env, bucket, key).await,
             ObjectShape::Checksummed => {
                 let body = payload(40 * 1024, 0x66);
@@ -365,7 +413,11 @@ async fn expired_retention_replication_stops_automatic_redrive_after_restart() -
         .send()
         .await?;
     let expired_multipart = "expired-multipart.bin";
-    multipart_put(&client, bucket, expired_multipart, 0x66, Some(deadline)).await?;
+    let locked = MultipartSource {
+        lock_deadline: Some(deadline),
+        ..MultipartSource::default()
+    };
+    multipart_put(&client, bucket, expired_multipart, 0x66, locked).await?;
     sleep(Duration::from_secs(9)).await;
 
     let writes = [
@@ -1633,9 +1685,17 @@ async fn run_row(mode: TargetMode) -> TestResult {
     let mut env_vars = replication_fast_env();
     env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     env_vars.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
+    // Compress `CompressedMultipart` and nothing else: the default lists also
+    // match `.bin` and `binary/octet-stream`, which every other shape uses.
+    env_vars.extend_from_slice(&[
+        ("RUSTFS_COMPRESSION_ENABLED", "true"),
+        ("RUSTFS_COMPRESSION_MULTIPART_ENABLED", "true"),
+        ("RUSTFS_COMPRESSION_EXTENSIONS", ".txt"),
+        ("RUSTFS_COMPRESSION_MIME_TYPES", "text/plain"),
+    ]);
     let env = OdmTestEnv::start_with(OdmEnvOptions {
         env: env_vars,
-        // Both managed-SSE shapes use the local KMS.
+        // The managed-SSE shapes use the local KMS.
         local_kms: true,
         ..OdmEnvOptions::default()
     })
@@ -1786,8 +1846,8 @@ async fn check_completed_cell(
     // Under a default retention a managed-SSE source has no wire MD5, so its
     // integrity header is an SDK trailer checksum; every other upload stays
     // a plain signed payload.
-    let sdk_checksum_allowed =
-        mode == TargetMode::RequireChecksumWithDefaultRetention && matches!(shape, ObjectShape::SseS3 | ObjectShape::SseKms);
+    let sdk_checksum_allowed = mode == TargetMode::RequireChecksumWithDefaultRetention
+        && (matches!(shape, ObjectShape::SseS3 | ObjectShape::SseKms) || shape.parts_lack_wire_md5());
     if !sdk_checksum_allowed && let Some(framed) = uploads.iter().find(|record| record.transport.aws_chunked) {
         return Err(format!("{cell}: an upload went out aws-chunked (rustfs#6853 framing): {framed:?}").into());
     }
@@ -1801,6 +1861,24 @@ async fn check_completed_cell(
         })
     {
         return Err(format!("an upload into a default-retention bucket went out without an integrity header: {bare:?}").into());
+    }
+    // rustfs#10477: those parts have no MD5 to send, so each carries the
+    // CRC32 the upload announced. This also proves the source really stored
+    // the shape transformed: a plaintext part would carry Content-MD5.
+    if mode == TargetMode::RequireChecksumWithDefaultRetention
+        && shape.parts_lack_wire_md5()
+        && let Some(part) = uploads.iter().find(|record| {
+            record.operation == FakeTargetOperation::UploadPart
+                && !(record.transport.aws_chunked
+                    && record.transport.content_md5.is_none()
+                    && record
+                        .transport
+                        .checksum_headers
+                        .iter()
+                        .any(|name| name == "x-amz-sdk-checksum-algorithm"))
+        })
+    {
+        return Err(format!("a part without a wire MD5 went out without an SDK checksum: {part:?}").into());
     }
     let lock_headers_seen = uploads.iter().any(|record| record.transport.object_lock_params);
     if lock_headers_seen != shape.carries_object_lock_params() {
@@ -1953,17 +2031,30 @@ async fn odm_preserved_md5_multipart(env: &OdmTestEnv, bucket: &str, key: &str) 
     Ok(body)
 }
 
+/// How a [`multipart_put`] source upload is created.
+#[derive(Default)]
+struct MultipartSource {
+    lock_deadline: Option<DateTime>,
+    sse: Option<ServerSideEncryption>,
+    content_type: Option<&'static str>,
+}
+
 async fn multipart_put(
     client: &Client,
     bucket: &str,
     key: &str,
     fill: u8,
-    lock_deadline: Option<DateTime>,
+    source: MultipartSource,
 ) -> Result<Bytes, Box<dyn Error + Send + Sync>> {
     let part_one = payload(5 * 1024 * 1024, fill);
     let part_two = payload(256 * 1024, fill.wrapping_add(1));
-    let mut create = client.create_multipart_upload().bucket(bucket).key(key);
-    if let Some(lock_deadline) = lock_deadline {
+    let mut create = client
+        .create_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .set_server_side_encryption(source.sse)
+        .set_content_type(source.content_type.map(str::to_string));
+    if let Some(lock_deadline) = source.lock_deadline {
         create = create
             .object_lock_mode(ObjectLockMode::Governance)
             .object_lock_retain_until_date(lock_deadline);

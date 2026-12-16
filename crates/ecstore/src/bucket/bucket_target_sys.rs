@@ -2195,6 +2195,10 @@ pub struct PutObjectPartOptions {
     pub custom_header: HeaderMap,
     pub trailer: HeaderMap,
     pub disable_content_sha256: bool,
+    /// Have the SDK compute a CRC32 of the part and send it as a trailer.
+    /// Set exactly when the upload was created announcing CRC32, so the
+    /// target expects that checksum on every part.
+    pub sdk_crc32: bool,
 }
 
 #[derive(Debug)]
@@ -2540,6 +2544,17 @@ impl TargetClient {
         default_retention
     }
 
+    /// Whether every UploadPart of a multipart upload created with `opts`
+    /// into `bucket` must carry `Content-MD5` or an `x-amz-checksum-*`
+    /// header: the upload names its own Object Lock parameters, or the bucket
+    /// applies a default retention. An unanswered probe counts as no, as for
+    /// PutObject: announcing a checksum reframes every part as aws-chunked,
+    /// which some targets refuse. A refused part settles the question for the
+    /// retry through [`Self::record_object_lock_integrity_rejection`].
+    pub(crate) async fn multipart_parts_need_integrity(&self, bucket: &str, opts: &PutObjectOptions) -> bool {
+        put_carries_object_lock_params(opts) || self.target_default_retention(bucket).await == Some(true)
+    }
+
     /// The target refused a write for lacking an integrity header, so it
     /// locks uploads whatever the probe said; the next attempt carries one.
     fn record_object_lock_integrity_rejection(&self, code: Option<&str>, message: Option<&str>) {
@@ -2550,7 +2565,7 @@ impl TargetClient {
         }
     }
 
-    fn record_target_default_retention(&self, default_retention: Option<bool>) {
+    pub(crate) fn record_target_default_retention(&self, default_retention: Option<bool>) {
         *self
             .capabilities
             .default_retention
@@ -3509,10 +3524,14 @@ impl TargetClient {
             if forwards_source_checksum {
                 config = config.request_checksum_calculation(aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired);
             }
+            // The upload announced CRC32 and the source has no value to send,
+            // so the SDK computes one while streaming the part.
+            let checksum_algorithm = (opts.sdk_crc32 && !forwards_source_checksum).then_some(ChecksumAlgorithm::Crc32);
 
             match self
                 .client
                 .upload_part()
+                .set_checksum_algorithm(checksum_algorithm)
                 .bucket(bucket)
                 .key(object)
                 .upload_id(upload_id)
