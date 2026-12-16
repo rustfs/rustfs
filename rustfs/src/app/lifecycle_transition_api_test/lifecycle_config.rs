@@ -273,11 +273,7 @@ async fn put_bucket_lifecycle_configuration_rejects_zero_day_expiration() {
         .await
         .expect_err("zero-day expiration must be rejected with InvalidArgument");
     assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
-    let message = err.message().unwrap_or_default();
-    assert!(
-        message.contains("'Days' for Expiration action must be a positive integer"),
-        "unexpected error message: {message}"
-    );
+    assert_eq!(err.message(), Some("Days in the Expiration action must be a positive integer"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

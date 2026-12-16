@@ -633,6 +633,45 @@ async fn lifecycle_xml_on_disk(bucket: &str) -> Vec<u8> {
         .lifecycle_config_xml
 }
 
+#[test]
+fn gateway_lifecycle_put_rejects_invalid_rules_before_replacing_configuration() {
+    const NO_SCOPE: &str = concat!(
+        "<LifecycleConfiguration><Rule><ID>missing</ID><Status>Enabled</Status>",
+        "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+    const MIXED: &str = concat!(
+        "<LifecycleConfiguration><Rule><ID>first</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter>",
+        "<Expiration><Date>2099-01-01T00:00:00+08:00</Date></Expiration></Rule>",
+        "<Rule><ID>second</ID><Status>Disabled</Status>",
+        "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+    const CONFLICT: &str = concat!(
+        "<LifecycleConfiguration><Rule><Status>Enabled</Status><Filter/>",
+        "<Expiration><Days>30</Days><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker>",
+        "</Expiration></Rule></LifecycleConfiguration>"
+    );
+    const EXPLICIT_ALL: &str = concat!(
+        "<LifecycleConfiguration><Rule><ID>current</ID><Status>Enabled</Status><Filter/>",
+        "<Expiration><Days>7</Days></Expiration></Rule><Rule><ID>legacy</ID><Status>Disabled</Status><Prefix/>",
+        "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"
+    );
+
+    with_stack(GATEWAY, |server| async move {
+        create_bucket_in_the_store(WRITER_BUCKET).await;
+        let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        assert_eq!(put_lifecycle(&client, WRITER_BUCKET, VALID_DAY).await, Ok(()));
+        let previous = lifecycle_xml_on_disk(WRITER_BUCKET).await;
+        assert!(!previous.is_empty());
+        for document in [NO_SCOPE, MIXED, CONFLICT] {
+            let result = put_lifecycle(&client, WRITER_BUCKET, document).await;
+            assert_eq!(answer(result), refused("MalformedXML", 400));
+            assert_eq!(lifecycle_xml_on_disk(WRITER_BUCKET).await, previous);
+        }
+        assert_eq!(put_lifecycle(&client, WRITER_BUCKET, EXPLICIT_ALL).await, Ok(()));
+        server.shutdown().await;
+    });
+}
+
 async fn lifecycle_delete_preserves_responses_and_storage(server: RustFSServer) {
     let configured = "a3-delete-configured";
     let unconfigured = "a3-delete-empty";

@@ -52,7 +52,7 @@ pub(crate) enum PreparedLifecycleConfiguration {
     Missing,
     InvalidStatus,
     InvalidTransitionMinimum,
-    Prepared(std::io::Result<PersistedLifecycleConfiguration>),
+    Prepared(std::io::Result<(PersistedLifecycleConfiguration, Result<(), rustfs_gateway::LifecycleRejection>)>),
 }
 
 fn assign_lifecycle_rule_ids(rules: &mut [PersistedLifecycleRule]) {
@@ -257,7 +257,8 @@ impl DefaultBucketUsecase {
     ///
     /// # Errors
     /// Returns the original configuration validation or storage error. Missing configuration or an
-    /// unknown transition minimum is `InvalidArgument`; invalid status is `MalformedXML`; conversion errors are `InternalError`.
+    /// unknown transition minimum is `InvalidArgument`. Invalid status is `MalformedXML`, rule
+    /// errors retain the gateway's S3 code, and conversion errors are `InternalError`.
     #[instrument(level = "debug", skip(self, envelope, bucket, prepared_configuration))]
     pub(crate) async fn execute_put_bucket_lifecycle_configuration(
         &self,
@@ -301,8 +302,12 @@ impl DefaultBucketUsecase {
                             }
                         };
 
-                        // Keep conversion failures behind the request-boundary status and Object Lock checks.
-                        let mut input_cfg = prepared_configuration.map_err(to_internal_error)?;
+                        // Preserve the order of Object Lock, date conversion and rule errors.
+                        let (mut input_cfg, validation) = prepared_configuration.map_err(to_internal_error)?;
+                        validation.map_err(|rejection| {
+                            let Ok(code) = rejection.code().as_str().parse::<S3ErrorCode>();
+                            S3Error::with_message(code, rejection.reason())
+                        })?;
                         assign_lifecycle_rule_ids(&mut input_cfg.rules);
                         if let Err(err) = validate_lifecycle_config(&input_cfg, &rcfg).await {
                             return Err(lifecycle_validation_error(&err));
