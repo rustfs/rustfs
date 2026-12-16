@@ -55,6 +55,7 @@ use crate::store::delete_recovery_runtime::DeleteRecoveryHints;
 use arc_swap::ArcSwapOption;
 use rustfs_lock::{GlobalLockManager, get_global_lock_manager};
 use rustfs_s3_types::Region;
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::{
@@ -317,15 +318,9 @@ pub struct InstanceContext {
     /// so long-lived background tasks (such as the data scanner) wake immediately
     /// and rebind onto the newly published `ECStore` generation.
     topology_generation_tx: tokio::sync::watch::Sender<u64>,
-    /// Weak pointer to the currently active `ECStore` generation for this
-    /// instance context, updated on startup and on every live hot-reload so
-    /// long-lived background subsystems resolve the live generation without
-    /// pinning retired `ECStore` generations in memory.
-    live_store: std::sync::RwLock<std::sync::Weak<crate::store::ECStore>>,
-    /// Weak registry of external `DynamicECStoreHandle` cells eagerly rebound
-    /// to each newly published `ECStore` generation at cutover so retired
-    /// generations are released immediately even when subsystems are idle.
-    rebindable_store_cells: std::sync::Mutex<Vec<std::sync::Weak<std::sync::RwLock<Arc<crate::store::ECStore>>>>>,
+    // Check Send and Sync once at construction. Otherwise each future
+    // holding this context can revisit the entire store through its back references.
+    stores: Box<dyn Borrow<StoreBindings> + Send + Sync>,
     /// Raw pointer address of the currently active `ECStore` generation (0 before
     /// publication), used to reject deferred movement starts on retired generations.
     active_store_ptr: std::sync::atomic::AtomicUsize,
@@ -338,8 +333,6 @@ pub struct InstanceContext {
     /// Set once startup disk format discovery/creation and local disk-ID map
     /// prewarming have completed (before entering `pool_join_standby`).
     startup_formats_ready: AtomicBool,
-    /// Storage owner for authenticated Tier Commit replay before AppContext installation.
-    startup_tier_commit_store: tokio::sync::watch::Sender<std::sync::Weak<crate::store::ECStore>>,
     /// Ensures the distributed `BucketMetadataSys` background refresh loop is
     /// spawned at most once (either at `DistErasure` boot or upon live
     /// `Erasure`/`ErasureSD` -> `DistErasure` hot-reload).
@@ -403,19 +396,6 @@ pub struct InstanceContext {
     /// Cluster-wide immutable erasure stripe width (`W`) and storage-class EC
     /// parities (`STANDARD`, `RRS`), latched at startup and persisted on disk.
     locked_erasure_policy: std::sync::RwLock<Option<crate::config::storageclass::ClusterErasurePolicyLock>>,
-    /// This instance's bucket metadata system (backlog#1052 S3).
-    ///
-    /// Set once when storage startup initializes bucket metadata for this
-    /// instance's store; holds the store handle plus the bucket→metadata
-    /// cache, so it is inherently per-store. Replaces the process-global
-    /// bucket-metadata static (whose double-init panicked process-wide).
-    ///
-    /// Uses `std::sync::Mutex` instead of `OnceLock` so test fixtures that
-    /// share the bootstrap context can reinitialize the metadata system with
-    /// their own `ECStore` without panicking. Production startup still sets
-    /// this exactly once.
-    bucket_metadata_sys: std::sync::Mutex<Option<Arc<RwLock<BucketMetadataSys>>>>,
-    bucket_metadata_store_cell: std::sync::Mutex<Option<Arc<std::sync::RwLock<std::sync::Weak<crate::store::ECStore>>>>>,
     /// This instance's background-services cancellation token (Phase 5 Slice 13,
     /// backlog#939).
     ///
@@ -489,7 +469,38 @@ pub struct InstanceContext {
     pub(crate) v1_quota_settlement_slots: Arc<Semaphore>,
 }
 
+struct StoreBindings {
+    /// Weak pointer to the currently active `ECStore` generation for this
+    /// instance context, updated on startup and on every live hot-reload so
+    /// long-lived background subsystems resolve the live generation without
+    /// pinning retired `ECStore` generations in memory.
+    live_store: std::sync::RwLock<std::sync::Weak<crate::store::ECStore>>,
+    /// Weak registry of external `DynamicECStoreHandle` cells eagerly rebound
+    /// to each newly published `ECStore` generation at cutover so retired
+    /// generations are released immediately even when subsystems are idle.
+    rebindable_store_cells: std::sync::Mutex<Vec<std::sync::Weak<std::sync::RwLock<Arc<crate::store::ECStore>>>>>,
+    /// Storage owner for authenticated Tier Commit replay before AppContext installation.
+    startup_tier_commit_store: tokio::sync::watch::Sender<std::sync::Weak<crate::store::ECStore>>,
+    /// This instance's bucket metadata system (backlog#1052 S3).
+    ///
+    /// Set once when storage startup initializes bucket metadata for this
+    /// instance's store; holds the store handle plus the bucket→metadata
+    /// cache, so it is inherently per-store. Replaces the process-global
+    /// bucket-metadata static (whose double-init panicked process-wide).
+    ///
+    /// Uses `std::sync::Mutex` instead of `OnceLock` so test fixtures that
+    /// share the bootstrap context can reinitialize the metadata system with
+    /// their own `ECStore` without panicking. Production startup still sets
+    /// this exactly once.
+    bucket_metadata_sys: std::sync::Mutex<Option<Arc<RwLock<BucketMetadataSys>>>>,
+    bucket_metadata_store_cell: std::sync::Mutex<Option<Arc<std::sync::RwLock<std::sync::Weak<crate::store::ECStore>>>>>,
+}
+
 impl InstanceContext {
+    fn stores(&self) -> &StoreBindings {
+        self.stores.as_ref().borrow()
+    }
+
     /// Create a fresh instance context in the initial [`SetupType::Unknown`]
     /// state with its own lock manager — byte-for-byte equivalent to the old
     /// all-`false` erasure globals.
@@ -583,13 +594,17 @@ impl InstanceContext {
             endpoints: ArcSwapOption::empty(),
             topology_generation: AtomicU64::new(0),
             topology_generation_tx: tokio::sync::watch::channel(0).0,
-            live_store: std::sync::RwLock::new(std::sync::Weak::new()),
-            rebindable_store_cells: std::sync::Mutex::new(Vec::new()),
+            stores: Box::new(StoreBindings {
+                live_store: std::sync::RwLock::new(std::sync::Weak::new()),
+                rebindable_store_cells: std::sync::Mutex::new(Vec::new()),
+                startup_tier_commit_store: tokio::sync::watch::channel(std::sync::Weak::new()).0,
+                bucket_metadata_sys: std::sync::Mutex::new(None),
+                bucket_metadata_store_cell: std::sync::Mutex::new(None),
+            }),
             active_store_ptr: std::sync::atomic::AtomicUsize::new(0),
             active_generation_cancel: std::sync::Mutex::new(None),
             movement_start_gate: Arc::new(Mutex::new(())),
             startup_formats_ready: AtomicBool::new(false),
-            startup_tier_commit_store: tokio::sync::watch::channel(std::sync::Weak::new()).0,
             bucket_metadata_refresh_started: AtomicBool::new(false),
             pool_join_wakeup: Notify::new(),
             multipart_proof_topology: parking_lot::RwLock::new(None),
@@ -605,8 +620,6 @@ impl InstanceContext {
             local_disk_set_drives: Arc::new(RwLock::new(Vec::new())),
             staged_local_identities: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             locked_erasure_policy: std::sync::RwLock::new(None),
-            bucket_metadata_sys: std::sync::Mutex::new(None),
-            bucket_metadata_store_cell: std::sync::Mutex::new(None),
             background_cancel_token: OnceLock::new(),
             data_movement_operation_gate: Arc::new(RwLock::new(())),
             bucket_topology_gate: Arc::new(RwLock::new(())),
@@ -1195,8 +1208,13 @@ impl InstanceContext {
     pub(crate) fn set_live_store(&self, store: &Arc<crate::store::ECStore>) {
         let new_ptr = Arc::as_ptr(store) as usize;
         self.active_store_ptr.store(new_ptr, Ordering::Release);
-        *self.live_store.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(store);
+        *self
+            .stores()
+            .live_store
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(store);
         let mut cells = self
+            .stores()
             .rebindable_store_cells
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1213,7 +1231,8 @@ impl InstanceContext {
         if let Some(live) = self.live_store() {
             *cell.write().unwrap_or_else(std::sync::PoisonError::into_inner) = live;
         }
-        self.rebindable_store_cells
+        self.stores()
+            .rebindable_store_cells
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(Arc::downgrade(cell));
@@ -1241,7 +1260,8 @@ impl InstanceContext {
     /// Resolve the currently active `ECStore` generation for this instance context,
     /// if still alive.
     pub fn live_store(&self) -> Option<Arc<crate::store::ECStore>> {
-        self.live_store
+        self.stores()
+            .live_store
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .upgrade()
@@ -1265,11 +1285,11 @@ impl InstanceContext {
     }
 
     pub(crate) fn publish_startup_tier_commit_store(&self, store: &Arc<crate::store::ECStore>) {
-        self.startup_tier_commit_store.send_replace(Arc::downgrade(store));
+        self.stores().startup_tier_commit_store.send_replace(Arc::downgrade(store));
     }
 
     pub(crate) async fn wait_for_startup_tier_commit_store(&self) -> Option<Arc<crate::store::ECStore>> {
-        let mut store = self.startup_tier_commit_store.subscribe();
+        let mut store = self.stores().startup_tier_commit_store.subscribe();
         let owner = store.wait_for(|owner| owner.strong_count() != 0).await.ok()?;
         owner.upgrade()
     }
@@ -1570,10 +1590,15 @@ impl InstanceContext {
     /// reinitialize with their own store. Returns `true` if this is the
     /// first initialization (no previous value existed).
     pub fn init_bucket_metadata_sys(&self, sys: Arc<RwLock<BucketMetadataSys>>) -> bool {
-        let mut guard = self.bucket_metadata_sys.lock().expect("bucket_metadata_sys lock poisoned");
+        let mut guard = self
+            .stores()
+            .bucket_metadata_sys
+            .lock()
+            .expect("bucket_metadata_sys lock poisoned");
         let is_first = guard.is_none();
         *guard = Some(sys);
         *self
+            .stores()
             .bucket_metadata_store_cell
             .lock()
             .expect("bucket_metadata_store_cell lock poisoned") = None;
@@ -1585,10 +1610,15 @@ impl InstanceContext {
         sys: Arc<RwLock<BucketMetadataSys>>,
         store_cell: Arc<std::sync::RwLock<std::sync::Weak<crate::store::ECStore>>>,
     ) -> bool {
-        let mut guard = self.bucket_metadata_sys.lock().expect("bucket_metadata_sys lock poisoned");
+        let mut guard = self
+            .stores()
+            .bucket_metadata_sys
+            .lock()
+            .expect("bucket_metadata_sys lock poisoned");
         let is_first = guard.is_none();
         *guard = Some(sys);
         *self
+            .stores()
             .bucket_metadata_store_cell
             .lock()
             .expect("bucket_metadata_store_cell lock poisoned") = Some(store_cell);
@@ -1597,7 +1627,8 @@ impl InstanceContext {
 
     /// This instance's bucket metadata system, if initialized.
     pub fn bucket_metadata_sys(&self) -> Option<Arc<RwLock<BucketMetadataSys>>> {
-        self.bucket_metadata_sys
+        self.stores()
+            .bucket_metadata_sys
             .lock()
             .expect("bucket_metadata_sys lock poisoned")
             .clone()
@@ -1616,6 +1647,7 @@ impl InstanceContext {
     /// `BucketMetadataSys` read/write locks.
     pub fn rebind_bucket_metadata_store_sync(&self, store: &Arc<crate::store::ECStore>) {
         if let Some(cell) = self
+            .stores()
             .bucket_metadata_store_cell
             .lock()
             .expect("bucket_metadata_store_cell lock poisoned")
@@ -1634,6 +1666,7 @@ impl InstanceContext {
     /// Async-compatible wrapper around [`Self::rebind_bucket_metadata_store_sync`].
     pub async fn rebind_bucket_metadata_store(&self, store: Arc<crate::store::ECStore>) {
         if let Some(cell) = self
+            .stores()
             .bucket_metadata_store_cell
             .lock()
             .expect("bucket_metadata_store_cell lock poisoned")
@@ -1649,9 +1682,14 @@ impl InstanceContext {
 
     /// Remove the `BucketMetadataSys` when its backing `ECStore` is gone.
     pub fn clear_bucket_metadata_sys_if_stale(&self) {
-        let mut guard = self.bucket_metadata_sys.lock().expect("bucket_metadata_sys lock poisoned");
+        let mut guard = self
+            .stores()
+            .bucket_metadata_sys
+            .lock()
+            .expect("bucket_metadata_sys lock poisoned");
         if let Some(sys) = guard.as_ref() {
             let cell_opt = self
+                .stores()
                 .bucket_metadata_store_cell
                 .lock()
                 .expect("bucket_metadata_store_cell lock poisoned")
@@ -1670,6 +1708,7 @@ impl InstanceContext {
             if is_stale {
                 *guard = None;
                 *self
+                    .stores()
                     .bucket_metadata_store_cell
                     .lock()
                     .expect("bucket_metadata_store_cell lock poisoned") = None;
@@ -1774,7 +1813,7 @@ impl std::fmt::Debug for InstanceContext {
             .field("bucket_monitor_set", &self.bucket_monitor.load().is_some())
             .field(
                 "bucket_metadata_sys_set",
-                &self.bucket_metadata_sys.lock().map(|g| g.is_some()).unwrap_or(false),
+                &self.stores().bucket_metadata_sys.lock().map(|g| g.is_some()).unwrap_or(false),
             )
             .field("replication_stats_set", &self.replication_stats.get().is_some())
             .field("replication_pool_set", &self.replication_pool.get().is_some())
