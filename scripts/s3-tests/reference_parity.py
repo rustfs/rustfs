@@ -141,7 +141,7 @@ def target_states(directory):
         raise InputError(f"{directory}: report directory is missing")
     nodeids, by_case = read_selected(directory / "selected-nodeids.txt")
     try:
-        first, _ = junit_diff.parse_report(str(directory / "junit.xml"))
+        first, _ = junit_diff.parse_report(str(directory / "junit.xml"), reject_errors=True)
     except junit_diff.InputError as exc:
         raise InputError(str(exc)) from exc
     unexpected = sorted(set(first) - set(by_case))
@@ -152,7 +152,7 @@ def target_states(directory):
     rerun_path = directory / "rerun-junit.xml"
     if rerun_path.exists():
         try:
-            rerun, _ = junit_diff.parse_report(str(rerun_path))
+            rerun, _ = junit_diff.parse_report(str(rerun_path), reject_errors=True)
         except junit_diff.InputError as exc:
             raise InputError(str(exc)) from exc
         for case, state in sorted(rerun.items()):

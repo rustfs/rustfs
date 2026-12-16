@@ -86,16 +86,16 @@ def parse_junit(path: pathlib.Path) -> tuple[dict[str, str], list[str], list[tup
     results: dict[str, str] = {}
     timed_out: list[str] = []
     failures: list[tuple[str, str, str, str]] = []
-    severity = {"skipped": 0, "passed": 1, "failed": 2, "error": 2}
+    severity = {"skipped": 0, "passed": 1, "failed": 2, "error": 3}
     root = ET.parse(path).getroot()
     for case in root.iter("testcase"):
         name = case.get("name", "")
         if not name:
             continue
-        if case.find("failure") is not None:
-            status = "failed"
-        elif case.find("error") is not None:
+        if case.find("error") is not None:
             status = "error"
+        elif case.find("failure") is not None:
+            status = "failed"
         elif case.find("skipped") is not None:
             status = "skipped"
         else:
@@ -333,7 +333,7 @@ def main() -> int:
         if len(failures) > 20:
             print(f"[ERROR] - ... {len(failures) - 20} additional failed testcases omitted")
 
-    if timed_out or missing_results:
+    if timed_out or missing_results or "error" in exact_results.values():
         return 2
     if args.fail_on_regression and regressions:
         return 1

@@ -48,7 +48,7 @@ def case_id(classname, name):
     return f"{classname}::{name}" if classname else name
 
 
-def parse_report(path):
+def parse_report(path, *, reject_errors=False):
     """Return ({case_id: state}, [flaky case ids]) for one JUnit file."""
     try:
         with open(path, "rb") as handle:
@@ -74,6 +74,8 @@ def parse_report(path):
         if cid in states:
             raise InputError(f"{path}: duplicate case {cid}")
         tags = {child.tag for child in case}
+        if reject_errors and "error" in tags:
+            raise InputError(f"{path}: {cid} has a JUnit infrastructure error")
         if tags & {"failure", "error"}:
             state = FAIL
         elif "skipped" in tags:

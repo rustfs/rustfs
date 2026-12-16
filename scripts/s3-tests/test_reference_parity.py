@@ -117,13 +117,26 @@ class CompareTests(unittest.TestCase):
                                                 "reference": "pass", "candidate": "fail", "tolerated": None}])
         self.assertIn("Result: **FAIL**", out)
 
-    def test_error_counts_as_fail(self):
+    def test_error_fails_before_comparing_targets(self):
         lane = Lane(self)
         lane.target("reference", BASE)
         lane.target("candidate-legacy", {**BASE, "test_b": "error"})
-        code, _, _, data = lane.compare()
-        self.assertEqual(code, 1)
-        self.assertEqual(data["differences"][0]["candidate"], "fail")
+        code, _, err, _ = lane.compare()
+        self.assertEqual(code, 2)
+        self.assertIn("test_b has a JUnit infrastructure error", err)
+
+    def test_version_scoped_tolerance_does_not_accept_reference_fixture_errors(self):
+        for first, rerun in (("error", None), ("fail", {"test_a": "error"})):
+            with self.subTest(first=first, rerun=rerun):
+                lane = Lane(self)
+                report = lane.target("reference", {**BASE, "test_a": first}, rerun=rerun)
+                (report / "target.txt").write_text("version=rustfs 1.0.5 build time: example\n")
+                lane.target("candidate-legacy", BASE)
+                lane.tolerated.write_text(f"candidate-legacy | {PREFIX}test_a | {ISSUE} | fixed behavior | 1.0.5\n")
+                code, _, err, report = lane.compare()
+                self.assertEqual(code, 2)
+                self.assertIsNone(report)
+                self.assertIn("test_a has a JUnit infrastructure error", err)
 
     def test_reference_fail_candidate_pass_is_also_a_difference(self):
         lane = Lane(self)
@@ -389,7 +402,7 @@ class TargetTests(unittest.TestCase):
 class FailedTests(unittest.TestCase):
     def test_failed_lists_only_failures_in_test_list_form(self):
         lane = Lane(self)
-        directory = lane.target("reference", {**BASE, "test_a": "fail", "test_d": "error"})
+        directory = lane.target("reference", {**BASE, "test_a": "fail", "test_d": "fail"})
         code, out, _ = run("failed", "--report", str(directory))
         self.assertEqual((code, out), (0, "test_a\ntest_d\n"))
 

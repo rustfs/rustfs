@@ -132,6 +132,25 @@ class ReportCompatTests(unittest.TestCase):
             self.assertIn("[STALE] test_stale", result.stdout)
             self.assertIn("[INVALID] implemented_tests.txt has duplicates: test_stale", result.stdout)
 
+    def test_fixture_error_is_an_infrastructure_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            junit = directory / "junit.xml"
+            junit.write_text(
+                '<testsuite><testcase name="test_setup"><failure message="assertion"/>'
+                '<error message="fixture setup failed"/></testcase></testsuite>'
+            )
+            (directory / "implemented_tests.txt").write_text("test_setup\n")
+            result = subprocess.run(
+                [sys.executable, str(REPORT_PATH), "--junit", str(junit), "--lists-dir", str(directory),
+                 "--fail-on-regression"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("fixture setup failed", result.stdout)
+
     def test_timeout_is_an_infrastructure_failure_regardless_of_classification(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
