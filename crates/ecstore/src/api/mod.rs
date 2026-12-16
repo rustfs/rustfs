@@ -521,7 +521,7 @@ pub mod disk {
     };
     #[cfg(all(feature = "test-util", unix))]
     pub use crate::disk::os::set_local_dir_fsync_failure;
-    #[cfg(all(feature = "test-util", not(windows)))]
+    #[cfg(feature = "test-util")]
     pub use crate::disk::os::{LocalPublicationPause, LocalPublicationStage};
     pub use crate::disk::{
         BATCH_READ_VERSION_MAX_ITEMS, BUCKET_META_PREFIX, BatchReadVersionItem, BatchReadVersionReq, BatchReadVersionResp,

@@ -15,7 +15,7 @@
 //! Invalidation glue for the object data cache adapter.
 
 use crate::app::object_data_cache::ObjectDataCacheAdapter;
-use rustfs_object_data_cache::{ObjectDataCacheIdentity, ObjectDataCacheInvalidationReason, ObjectDataCacheInvalidationResult};
+use rustfs_object_data_cache::{ObjectDataCacheInvalidationReason, ObjectDataCacheInvalidationResult};
 
 /// Invalidates a single object before a mutating operation begins.
 pub(crate) async fn invalidate_object_data_cache_before_mutation(
@@ -106,9 +106,7 @@ pub(crate) async fn invalidate_object_data_cache_object(
     key: &str,
     reason: ObjectDataCacheInvalidationReason,
 ) -> ObjectDataCacheInvalidationResult {
-    adapter
-        .invalidate_object(ObjectDataCacheIdentity::new(bucket, key), reason)
-        .await
+    adapter.invalidate_object(bucket, key, reason).await
 }
 
 /// Invalidates many object identities before a mutating operation begins.

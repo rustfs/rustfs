@@ -2959,6 +2959,21 @@ impl ObjectInfo {
             .unwrap_or_default()
     }
 
+    fn readable_checksum_record(&self) -> Option<&[u8]> {
+        let data = self.checksum.as_deref()?;
+        // Encrypted checksum bytes need decrypt material unless the writer explicitly
+        // marked the record as plaintext. Apply the same rule to listings and reads.
+        if self.is_encrypted() && get_consistent_str(&self.user_defined, SUFFIX_PLAINTEXT_CHECKSUM) != Some("true") {
+            return None;
+        }
+        Some(data)
+    }
+
+    /// Return readable algorithm names and the COMPOSITE flag without encoding digest values.
+    pub fn listed_checksum_algorithms(&self) -> (impl Iterator<Item = &'static str>, bool) {
+        rustfs_rio::read_checksum_algorithms(self.readable_checksum_record().unwrap_or_default())
+    }
+
     pub fn decrypt_checksums(&self, part: usize, _headers: &HeaderMap) -> Result<(HashMap<String, String>, bool)> {
         if part > 0
             && let Some(checksums) = self.parts.iter().find(|p| p.number == part).and_then(|p| p.checksums.clone())
@@ -2966,23 +2981,15 @@ impl ObjectInfo {
             return Ok((checksums, true));
         }
 
-        if let Some(data) = &self.checksum {
-            if self.is_encrypted() && get_consistent_str(&self.user_defined, SUFFIX_PLAINTEXT_CHECKSUM) != Some("true") {
-                // Object-level encrypted checksum bytes require SSE decrypt material,
-                // unless RustFS marked the stored bytes as plaintext. Do not expose
-                // unmarked bytes as checksum headers here. The
-                // `false` multipart flag feeds the response-path COMPOSITE
-                // fallback; callers that need accurate multipart routing must
-                // consult `is_multipart()` instead of this value.
-                return Ok((HashMap::new(), false));
-            }
-
+        if let Some(data) = self.readable_checksum_record() {
             if part == 0 {
-                return Ok(rustfs_rio::read_checksums(data.as_ref(), 0));
+                return Ok(rustfs_rio::read_checksums(data, 0));
             }
-            return Ok(self.part_checksum_from_record(data.as_ref(), part));
+            return Ok(self.part_checksum_from_record(data, part));
         }
 
+        // The response uses false to disable its COMPOSITE fallback. Check
+        // is_multipart() instead for routing when the record is unavailable.
         Ok((HashMap::new(), false))
     }
 
@@ -4094,6 +4101,9 @@ mod tests {
 
         assert!(!is_multipart);
         assert!(checksums.is_empty());
+        let (mut names, composite) = info.listed_checksum_algorithms();
+        assert!(names.next().is_none());
+        assert!(!composite);
     }
 
     #[test]
@@ -4119,6 +4129,9 @@ mod tests {
 
         assert!(!is_multipart);
         assert_eq!(checksums.get(&checksum_key), Some(&expected_checksum));
+        let (names, composite) = info.listed_checksum_algorithms();
+        assert!(names.eq([checksum_key.as_str()]));
+        assert!(!composite);
     }
 
     #[test]

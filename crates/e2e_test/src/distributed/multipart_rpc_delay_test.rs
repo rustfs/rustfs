@@ -1089,7 +1089,7 @@ impl Run {
 impl Drop for Run {
     fn drop(&mut self) {
         self.dist.cluster.stop();
-        if self.passed && !self.keep {
+        if self.passed && !self.keep && self.dist.cluster.all_stopped() {
             let _ = std::fs::remove_dir_all(&self.directory);
         } else {
             eprintln!("multipart RPC evidence: {}", self.directory.display());

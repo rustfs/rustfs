@@ -31,7 +31,7 @@ use crate::server::ADMIN_PREFIX;
 use futures::future::BoxFuture;
 use hyper::{Method, StatusCode};
 use matchit::Params;
-use rustfs_object_data_cache::{ObjectDataCacheIdentity, ObjectDataCacheInvalidationReason, ObjectDataCacheInvalidationResult};
+use rustfs_object_data_cache::{ObjectDataCacheInvalidationReason, ObjectDataCacheInvalidationResult};
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{S3Result, s3_error};
 use serde::Serialize;
@@ -170,12 +170,7 @@ impl Operation for ObjectDataCacheFlushHandler {
         // invalidation; every flush scope reports under it.
         let reason = ObjectDataCacheInvalidationReason::Manual;
         let (scope, result) = match (bucket.as_deref(), object.as_deref()) {
-            (Some(bucket), Some(object)) => (
-                "object",
-                adapter
-                    .invalidate_object(ObjectDataCacheIdentity::new(bucket, object), reason)
-                    .await,
-            ),
+            (Some(bucket), Some(object)) => ("object", adapter.invalidate_object(bucket, object, reason).await),
             (Some(bucket), None) => ("bucket", adapter.invalidate_bucket(bucket, reason).await),
             (None, _) => ("all", adapter.clear(reason).await),
         };

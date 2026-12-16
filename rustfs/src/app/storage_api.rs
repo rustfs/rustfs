@@ -2051,11 +2051,12 @@ pub(crate) mod test {
     pub(crate) use super::access::ReqInfo;
     pub(crate) use super::options::VERSIONING_CONFIG_LOOKUPS;
     #[cfg(not(windows))]
+    pub(crate) use crate::storage::storage_api::all_local_disk_path;
+    #[cfg(not(windows))]
     pub(crate) use crate::storage::storage_api::ecstore_disk::RUSTFS_META_MULTIPART_BUCKET;
     pub(crate) use crate::storage::storage_api::test_consumer::authorize_head_object;
-    #[cfg(not(windows))]
     pub(crate) use crate::storage::storage_api::{
-        LocalPublicationPause, LocalPublicationStage, ReadOptions, StorageDiskRpcExt, all_local_disk_path, find_local_disk_by_ref,
+        LocalPublicationPause, LocalPublicationStage, ReadOptions, StorageDiskRpcExt, find_local_disk_by_ref,
     };
     pub(crate) mod sse {
         pub(crate) use crate::storage::storage_api::ecstore_object::{EncryptionResolutionError, EncryptionResolutionErrorKind};

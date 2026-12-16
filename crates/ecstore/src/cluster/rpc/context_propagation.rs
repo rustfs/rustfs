@@ -12,13 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use http::{HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderValue, header::HeaderName};
 use opentelemetry::{global, propagation::Injector, trace::TraceContextExt};
 pub(crate) use rustfs_utils::http::headers::REQUEST_ID_HEADER;
 use std::future::Future;
 use std::sync::Arc;
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+const REQUEST_ID_HEADER_NAME: HeaderName = HeaderName::from_static(REQUEST_ID_HEADER);
+const TRACEPARENT_HEADER_NAME: HeaderName = HeaderName::from_static("traceparent");
+const TRACESTATE_HEADER_NAME: HeaderName = HeaderName::from_static("tracestate");
 
 tokio::task_local! {
     static PROPAGATED_REQUEST_ID: Option<Arc<str>>;
@@ -46,9 +50,10 @@ where
 }
 
 pub(crate) fn current_request_id_or_fallback(fallback: impl FnOnce() -> String) -> String {
-    current_propagated_request_id()
-        .map(|id| id.to_string())
-        .unwrap_or_else(fallback)
+    if let Ok(Some(id)) = PROPAGATED_REQUEST_ID.try_with(|opt| opt.as_deref().map(str::to_owned)) {
+        return id;
+    }
+    fallback()
 }
 
 struct HttpHeaderInjector<'a> {
@@ -57,8 +62,13 @@ struct HttpHeaderInjector<'a> {
 
 impl Injector for HttpHeaderInjector<'_> {
     fn set(&mut self, key: &str, value: String) {
-        let Ok(name) = http::header::HeaderName::from_bytes(key.as_bytes()) else {
-            return;
+        let name = match key {
+            "traceparent" => TRACEPARENT_HEADER_NAME,
+            "tracestate" => TRACESTATE_HEADER_NAME,
+            _ => match HeaderName::from_bytes(key.as_bytes()) {
+                Ok(name) => name,
+                Err(_) => return,
+            },
         };
         let Ok(val) = HeaderValue::from_str(&value) else {
             return;
@@ -73,8 +83,13 @@ struct MetadataInjector<'a> {
 
 impl Injector for MetadataInjector<'_> {
     fn set(&mut self, key: &str, value: String) {
-        let Ok(meta_key) = tonic::metadata::MetadataKey::from_bytes(key.as_bytes()) else {
-            return;
+        let meta_key = match key {
+            "traceparent" => tonic::metadata::MetadataKey::from_static("traceparent"),
+            "tracestate" => tonic::metadata::MetadataKey::from_static("tracestate"),
+            _ => match tonic::metadata::MetadataKey::from_bytes(key.as_bytes()) {
+                Ok(meta_key) => meta_key,
+                Err(_) => return,
+            },
         };
         let Ok(meta_value) = tonic::metadata::MetadataValue::try_from(value.as_str()) else {
             return;
@@ -83,29 +98,59 @@ impl Injector for MetadataInjector<'_> {
     }
 }
 
-pub(crate) fn current_trace_id() -> Option<String> {
-    let current_context = Span::current().context();
-    let current_span = current_context.span();
-    let span_context = current_span.span_context();
-    if !span_context.is_valid() {
-        return None;
+#[inline]
+fn active_otel_context() -> opentelemetry::Context {
+    let span = Span::current();
+    if span.is_none() {
+        opentelemetry::Context::new()
+    } else {
+        span.context()
     }
-    Some(span_context.trace_id().to_string())
 }
 
-fn fallback_request_id() -> String {
-    format!("req-{}", &uuid::Uuid::new_v4().to_string()[..8])
+fn current_trace_id_bytes() -> Option<[u8; 16]> {
+    let current_context = active_otel_context();
+    let current_span = current_context.span();
+    let span_context = current_span.span_context();
+    span_context.is_valid().then(|| span_context.trace_id().to_bytes())
+}
+
+pub(crate) fn current_trace_id() -> Option<String> {
+    let trace_bytes = current_trace_id_bytes()?;
+    let mut hex_buf = [0u8; 32];
+    let encoded = hex_simd::encode_as_str(&trace_bytes, hex_simd::Out::from_slice(&mut hex_buf), hex_simd::AsciiCase::Lower);
+    Some(encoded.to_owned())
+}
+
+fn with_propagated_request_id<R>(mut f: impl FnMut(&str) -> R) -> R {
+    if let Ok(Some(result)) = PROPAGATED_REQUEST_ID.try_with(|opt| opt.as_deref().map(&mut f)) {
+        return result;
+    }
+    if let Some(trace_bytes) = current_trace_id_bytes() {
+        let mut buf = [0u8; 38];
+        buf[..6].copy_from_slice(b"trace-");
+        let _ = hex_simd::encode(&trace_bytes, hex_simd::Out::from_slice(&mut buf[6..]), hex_simd::AsciiCase::Lower);
+        if let Ok(trace_id) = std::str::from_utf8(&buf) {
+            return f(trace_id);
+        }
+    }
+    let mut buf = [0u8; 12];
+    buf[..4].copy_from_slice(b"req-");
+    let uuid_bytes = uuid::Uuid::new_v4();
+    let _ = hex_simd::encode(
+        &uuid_bytes.as_bytes()[..4],
+        hex_simd::Out::from_slice(&mut buf[4..]),
+        hex_simd::AsciiCase::Lower,
+    );
+    f(std::str::from_utf8(&buf).unwrap_or("req-00000000"))
 }
 
 pub(crate) fn propagated_request_id() -> String {
-    current_propagated_request_id()
-        .map(|id| id.to_string())
-        .or_else(|| current_trace_id().map(|trace_id| format!("trace-{trace_id}")))
-        .unwrap_or_else(fallback_request_id)
+    with_propagated_request_id(str::to_owned)
 }
 
 pub(crate) fn inject_trace_context_into_http_headers(headers: &mut HeaderMap) {
-    let current_context = Span::current().context();
+    let current_context = active_otel_context();
     global::get_text_map_propagator(|propagator| {
         let mut injector = HttpHeaderInjector { headers };
         propagator.inject_context(&current_context, &mut injector);
@@ -113,17 +158,16 @@ pub(crate) fn inject_trace_context_into_http_headers(headers: &mut HeaderMap) {
 }
 
 pub(crate) fn inject_request_id_into_http_headers(headers: &mut HeaderMap) {
-    if headers.contains_key(REQUEST_ID_HEADER) {
+    if headers.contains_key(&REQUEST_ID_HEADER_NAME) {
         return;
     }
-    let request_id = propagated_request_id();
-    if let Ok(value) = HeaderValue::from_str(&request_id) {
-        headers.insert(REQUEST_ID_HEADER, value);
+    if let Ok(value) = with_propagated_request_id(HeaderValue::from_str) {
+        headers.insert(REQUEST_ID_HEADER_NAME, value);
     }
 }
 
 pub(crate) fn inject_trace_context_into_metadata(metadata: &mut tonic::metadata::MetadataMap) {
-    let current_context = Span::current().context();
+    let current_context = active_otel_context();
     global::get_text_map_propagator(|propagator| {
         let mut injector = MetadataInjector { metadata };
         propagator.inject_context(&current_context, &mut injector);
@@ -135,8 +179,7 @@ pub(crate) fn inject_request_id_into_metadata(metadata: &mut tonic::metadata::Me
     if metadata.contains_key(&request_id_key) {
         return;
     }
-    let request_id = propagated_request_id();
-    let Ok(value) = tonic::metadata::MetadataValue::try_from(request_id.as_str()) else {
+    let Ok(value) = with_propagated_request_id(|id| id.parse::<tonic::metadata::MetadataValue<_>>()) else {
         return;
     };
     metadata.insert(request_id_key, value);
@@ -269,5 +312,47 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .expect("request id should be injected");
         assert!(request_id.starts_with("req-"), "expected req- fallback, got: {request_id}");
+    }
+
+    #[test]
+    fn test_trace_context_injectors_handle_active_span_and_ignore_detached_thread_local_context() {
+        use opentelemetry::global;
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+
+        global::set_text_map_propagator(TraceContextPropagator::new());
+        let trace_id_hex = "0123456789abcdef0123456789abcdef";
+
+        // Without an active tracing Span, even a thread-local OTel Context must not leak into outbound headers.
+        let orphan_ctx = opentelemetry::Context::new().with_remote_span_context(SpanContext::new(
+            TraceId::from_hex(trace_id_hex).expect("trace id"),
+            opentelemetry::trace::SpanId::from_hex("0102030405060708").expect("span id"),
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::from_key_value([("vendor", "rustfs")]).expect("tracestate"),
+        ));
+        let _guard = orphan_ctx.attach();
+        let mut empty_headers = HeaderMap::new();
+        inject_trace_context_into_http_headers(&mut empty_headers);
+        assert!(!empty_headers.contains_key(&TRACEPARENT_HEADER_NAME));
+        drop(_guard);
+
+        // With an active tracing Span, both HTTP and gRPC injectors emit traceparent.
+        with_trace_parent(trace_id_hex, || {
+            let mut headers = HeaderMap::new();
+            inject_trace_context_into_http_headers(&mut headers);
+            let tp = headers
+                .get(&TRACEPARENT_HEADER_NAME)
+                .and_then(|v| v.to_str().ok())
+                .expect("http traceparent");
+            assert!(tp.contains(trace_id_hex));
+
+            let mut metadata = tonic::metadata::MetadataMap::new();
+            inject_trace_context_into_metadata(&mut metadata);
+            let meta_tp = metadata
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok())
+                .expect("grpc traceparent");
+            assert!(meta_tp.contains(trace_id_hex));
+        });
     }
 }

@@ -369,13 +369,8 @@ impl DefaultBucketUsecase {
 
             let policy_public = match metadata_sys::get_bucket_policy(bucket).await {
                 Ok((cfg, _)) => bucket_policy_has_unconditional_public_grant(&cfg, bucket),
-                Err(err) => {
-                    if err == StorageError::ConfigNotFound {
-                        false
-                    } else {
-                        return Err(ApiError::from(err).into());
-                    }
-                }
+                Err(StorageError::ConfigNotFound) => return Err(rustfs_s3_types::s3_error!(NoSuchBucketPolicy)),
+                Err(err) => return Err(ApiError::from(err).into()),
             };
 
             Ok(gateway_dto::GetBucketPolicyStatusOutput {

@@ -23,32 +23,41 @@
 #[cfg(test)]
 mod tests {
     use crate::common::{RustFSTestEnvironment, init_logging, rustfs_binary_path};
+    #[cfg(not(windows))]
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
-    /// Force the console back on (extra_env overrides the harness default)
-    /// while :9001 is occupied: the server exits at startup, and the harness
-    /// must surface that promptly rather than waiting out the 60s timeout.
+    /// A console address conflict must surface as a prompt child exit
+    /// instead of making the harness wait out the 60s readiness timeout.
     #[tokio::test]
     async fn test_start_fails_fast_when_server_exits_during_startup() {
         init_logging();
 
         // Occupy :9001 on both stacks; a failed bind means another local
         // process already holds the port, which serves equally well.
+        #[cfg(not(windows))]
         let _guard_v6 = TcpListener::bind(("::", 9001)).ok();
+        #[cfg(not(windows))]
         let _guard_v4 = TcpListener::bind(("0.0.0.0", 9001)).ok();
 
         // Resolve (and possibly build) the binary before starting the timer.
         let _ = rustfs_binary_path();
 
         let mut env = RustFSTestEnvironment::new().await.expect("Failed to create test environment");
+        // An occupied wildcard listener does not reliably prevent a second
+        // Windows bind. Force the console and S3 addresses to overlap instead.
+        #[cfg(windows)]
+        let console_address = env.address.clone();
+        let extra_env = [
+            ("RUSTFS_CONSOLE_ENABLE", "true"),
+            #[cfg(windows)]
+            ("RUSTFS_CONSOLE_ADDRESS", console_address.as_str()),
+        ];
         let started = Instant::now();
-        let result = env
-            .start_rustfs_server_with_env(vec![], &[("RUSTFS_CONSOLE_ENABLE", "true")])
-            .await;
+        let result = env.start_rustfs_server_with_env(vec![], &extra_env).await;
         let elapsed = started.elapsed();
 
-        let err = result.expect_err("server start should fail while :9001 is occupied");
+        let err = result.expect_err("server start should fail on a console address conflict");
         assert!(err.to_string().contains("exited before becoming ready"), "unexpected start error: {err}");
         assert!(
             elapsed < Duration::from_secs(30),

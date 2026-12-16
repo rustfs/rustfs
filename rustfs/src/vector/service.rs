@@ -23,10 +23,11 @@ use crate::{
 
 use super::{
     engine::{
-        self, ManagedVectorObjects, ProjectedVector, QueryMatch, VectorDatasetError, VectorEngine, VectorEngineCache,
-        VectorIndexSpec, VectorIoLimits, VectorManifestError, VectorOperationContext, VectorPrepareRequest, VectorProjection,
-        VectorRecord, VectorSnapshot, VectorSnapshotOps as _, decode_initialization_payload, default_catalog_format,
-        encode_initialization_payload, index_from_catalog, plan_initial_manifest, validate_record_keys,
+        self, ManagedVectorObjects, ProjectedVector, QueryMatch, SearchConfiguration, VectorDatasetError, VectorEngine,
+        VectorEngineCache, VectorIndexMode, VectorIndexSpec, VectorIoLimits, VectorManifestError, VectorOperationContext,
+        VectorPrepareRequest, VectorProjection, VectorRecord, VectorSnapshot, VectorSnapshotOps as _,
+        decode_initialization_payload, default_catalog_format, encode_initialization_payload, index_from_catalog,
+        plan_initial_manifest, validate_record_keys,
     },
     filter::{FilterError, ValidatedFilter},
     model::{VectorDistanceMetric, VectorInputError, validate_non_filterable_keys},
@@ -103,7 +104,7 @@ pub(crate) trait VectorRequestAccess: Send + Sync {
     }
 
     /// Check the main and additional actions against this guarded current definition.
-    /// QueryVectors with a filter or returnMetadata also requires GetVectors.
+    /// QueryVectors with queryTexts, a filter, or returnMetadata also requires GetVectors.
     /// Finish these checks before granting Managed dataset access.
     async fn authorize_index(
         &self,
@@ -152,6 +153,7 @@ pub(crate) struct PreparedVectorQuery<B: TableCatalogObjectBackend> {
     pub candidates: Vec<QueryMatch>,
     pub metadata_rows: Option<Vec<ProjectedVector>>,
     pub return_distance: bool,
+    pub return_scores: bool,
     pub next_token: Option<String>,
 }
 
@@ -174,16 +176,26 @@ impl<B: TableCatalogObjectBackend> PreparedVectorQuery<B> {
         let vectors = self
             .candidates
             .into_iter()
-            .map(|candidate| dto::QueryOutputVector {
-                key: candidate.key,
-                distance: self.return_distance.then(|| {
-                    if candidate.distance_f64 > f64::from(f32::MAX) {
-                        f32::INFINITY
-                    } else {
-                        candidate.distance_f64 as f32
-                    }
-                }),
-                metadata: metadata_rows.next().and_then(|row| row.metadata).map(Value::Object),
+            .map(|candidate| {
+                let distance = candidate
+                    .distance_f64
+                    .map(|d| if d > f64::from(f32::MAX) { f32::INFINITY } else { d as f32 });
+                let scores =
+                    (self.return_scores && (candidate.fused.is_some() || !candidate.bm25.is_empty())).then(|| dto::QueryScores {
+                        bm25_scores: candidate
+                            .bm25
+                            .into_iter()
+                            .map(|(metadata_key, score)| dto::Bm25Score { metadata_key, score })
+                            .collect(),
+                        fused: candidate.fused.map(|n| n as f32),
+                        vector_distance: distance,
+                    });
+                dto::QueryOutputVector {
+                    key: candidate.key,
+                    distance: distance.filter(|_| self.return_distance),
+                    scores,
+                    metadata: metadata_rows.next().and_then(|row| row.metadata).map(Value::Object),
+                }
             })
             .collect();
         Ok(dto::QueryVectorsOutput {
@@ -485,13 +497,25 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                     dimension: i32::try_from(index.dimension.get())
                         .map_err(|_| VectorServiceError::InvalidContext("validated dimension exceeds protocol integer"))?,
                     distance_metric: public_metric(index.distance_metric),
-                    metadata_configuration: (!index.non_filterable_metadata_keys.is_empty()).then(|| {
-                        dto::MetadataConfiguration {
+                    metadata_configuration: (!index.non_filterable_metadata_keys.is_empty() || !index.search.fields.is_empty())
+                        .then(|| dto::MetadataConfiguration {
                             non_filterable_metadata_keys: index.non_filterable_metadata_keys.into_iter().collect(),
-                        }
-                    }),
+                            text_search_configurations: index
+                                .search
+                                .fields
+                                .into_iter()
+                                .map(|(metadata_key, language)| dto::TextSearchConfiguration {
+                                    metadata_key,
+                                    language,
+                                    status: Some("ACTIVE".into()),
+                                })
+                                .collect(),
+                        }),
                     encryption_configuration: public_encryption(&entry.definition().effective_encryption),
-                    index_mode: Some(dto::IndexMode::Enhanced),
+                    index_mode: Some(match index.search.mode {
+                        VectorIndexMode::Classic => dto::IndexMode::Classic,
+                        VectorIndexMode::Enhanced => dto::IndexMode::Enhanced,
+                    }),
                 },
             })
         })
@@ -731,6 +755,14 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             let issued_at = context.pagination_now();
             let bound = self.bind_index(context, None).await?;
             let binding = self.page_binding(context, &bound)?;
+            // Continuations refer to fields by canonical position so each result stores only its scores.
+            let mut fields: Vec<_> = input
+                .query_texts
+                .iter()
+                .flatten()
+                .map(|field| (field.metadata_key.as_str(), field.text.as_str()))
+                .collect();
+            fields.sort_unstable_by_key(|&(key, _)| key);
             let (snapshot, candidates, next_token) = if let Some(token) = &input.next_token {
                 let (session, snapshot, position) = self.resume_page_session(context, &bound, token, &binding).await?;
                 let SessionResults::Query { matches } = &session.state.results else {
@@ -743,12 +775,24 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 let end = start.saturating_add(pagination::QUERY_PAGE_SIZE).min(matches.len());
                 let candidates = matches[start..end]
                     .iter()
-                    .map(|item| QueryMatch {
-                        key: item.key.clone(),
-                        locator: item.locator,
-                        distance_f64: f64::from_bits(item.distance_bits),
+                    .map(|item| {
+                        let bm25 = item
+                            .bm25_bits
+                            .iter()
+                            .map(|(position, bits)| {
+                                let (key, _) = fields.get(*position).ok_or(PaginationError::CorruptSession)?;
+                                Ok(((*key).to_owned(), f32::from_bits(*bits)))
+                            })
+                            .collect::<Result<_, PaginationError>>()?;
+                        Ok(QueryMatch {
+                            key: item.key.clone(),
+                            locator: item.locator,
+                            distance_f64: item.distance_bits.map(f64::from_bits),
+                            fused: item.fused_bits.map(f64::from_bits),
+                            bm25,
+                        })
                     })
-                    .collect();
+                    .collect::<Result<_, PaginationError>>()?;
                 let next = if end < matches.len() {
                     Some(session.token(end as u64)?)
                 } else {
@@ -757,6 +801,18 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 (snapshot, candidates, next)
             } else {
                 let index = index_from_catalog::<B>(&bound.entry)?;
+                if !fields.is_empty() {
+                    if index.search.mode != VectorIndexMode::Enhanced {
+                        return Err(ProtocolError::validation("queryTexts", "Full-text search requires an ENHANCED index").into());
+                    }
+                    if fields.iter().any(|(key, _)| !index.search.fields.contains_key(*key)) {
+                        return Err(ProtocolError::validation(
+                            "queryTexts",
+                            "Metadata key is not configured for full-text search",
+                        )
+                        .into());
+                    }
+                }
                 let filter = input
                     .filter
                     .as_ref()
@@ -773,14 +829,24 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                     .engine
                     .pause_query_snapshot(&snapshot, &bound.entry.head().expected_head())
                     .await;
-                let mut candidates = snapshot.query_matches(&input.query_vector.float32, top_k, filter).await?;
+                let mut candidates = snapshot
+                    .query_matches(input.query_vector.as_ref().map(|v| v.float32.as_slice()), &fields, top_k, filter)
+                    .await?;
                 let next = if candidates.len() > pagination::QUERY_PAGE_SIZE {
                     let matches = candidates
                         .iter()
                         .map(|candidate| StoredMatch {
                             key: candidate.key.clone(),
                             locator: candidate.locator,
-                            distance_bits: candidate.distance_f64.to_bits(),
+                            distance_bits: candidate.distance_f64.map(f64::to_bits),
+                            bm25_bits: fields
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(position, (key, _))| {
+                                    candidate.bm25.get(*key).map(|score| (position, score.to_bits()))
+                                })
+                                .collect(),
+                            fused_bits: candidate.fused.map(f64::to_bits),
                         })
                         .collect();
                     let session = self.new_page_session(binding, &snapshot, issued_at, SessionResults::Query { matches })?;
@@ -817,6 +883,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 candidates,
                 metadata_rows,
                 return_distance: input.return_distance.unwrap_or(false),
+                return_scores: input.return_scores.unwrap_or(false),
                 next_token,
             })
         })
@@ -884,10 +951,21 @@ fn create_index_spec(
     let keys = input
         .metadata_configuration
         .as_ref()
+        .filter(|config| !config.non_filterable_metadata_keys.is_empty())
         .map(|config| validate_non_filterable_keys(&config.non_filterable_metadata_keys))
         .transpose()?
         .unwrap_or_default();
+    let fields = input
+        .metadata_configuration
+        .iter()
+        .flat_map(|c| &c.text_search_configurations)
+        .map(|f| (f.metadata_key.clone(), f.language.clone()))
+        .collect();
     Ok(VectorIndexSpec {
+        search: SearchConfiguration {
+            mode: VectorIndexMode::Enhanced,
+            fields,
+        },
         schema_version: 1,
         dimension,
         distance_metric: match input.distance_metric {

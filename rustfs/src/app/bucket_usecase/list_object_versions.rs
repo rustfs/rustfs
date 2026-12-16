@@ -143,7 +143,7 @@ fn list_object_versions_output(
         } else {
             object.get_actual_size_or_physical()
         };
-        let (checksum_algorithm, checksum_type) = listed_checksums(&object)?;
+        let (checksum_algorithm, checksum_type) = listed_checksums(&object);
         let ObjectInfo {
             name,
             mod_time,

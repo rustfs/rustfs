@@ -206,7 +206,7 @@ fn uses_server_owned_s3_request_id<B>(req: &HttpRequest<B>, console_redirect_ena
                 | MINIO_HEALTH_CLUSTER_PATH
                 | MINIO_HEALTH_CLUSTER_READ_PATH
         )
-        && is_public_health_endpoint_request(method, path);
+        && is_public_health_endpoint_request(method, req.uri(), req.headers());
 
     !(is_control_plane_route(method, req.uri(), req.headers()) || is_public_health_alias_request)
 }
@@ -1136,6 +1136,34 @@ where
     }
 }
 
+/// The S3 API accepts a bucket named `health`, including objects named `live` and `ready`.
+/// Keep plain GET/HEAD probes public, but send signed requests and S3 listings through the S3 stack.
+pub(super) fn is_health_bucket_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+    if !matches!(uri.path(), HEALTH_PREFIX | HEALTH_READY_PATH | HEALTH_COMPAT_LIVE_PATH) {
+        return false;
+    }
+
+    (method != Method::GET && method != Method::HEAD)
+        || crate::auth::has_s3_signature_markers(headers, uri.query())
+        || uri.query().is_some_and(|query| {
+            form_urlencoded::parse(query.as_bytes()).any(|(name, _)| {
+                matches!(
+                    name.as_ref(),
+                    "list-type"
+                        | "prefix"
+                        | "delimiter"
+                        | "marker"
+                        | "max-keys"
+                        | "encoding-type"
+                        | "location"
+                        | "versions"
+                        | "uploads"
+                        | "versionId"
+                )
+            })
+        })
+}
+
 /// The routes the admin router answers that are not S3 operations: the admin and table-catalog
 /// APIs, the console, STS, the public health probes and profiling. The one predicate every place
 /// that tells them from S3 requests reads.
@@ -1143,7 +1171,7 @@ pub(crate) fn is_control_plane_route(method: &Method, uri: &Uri, headers: &Heade
     let path = uri.path();
     is_admin_path(path)
         || is_console_path(path)
-        || ((method == Method::GET || method == Method::HEAD) && matches!(path, HEALTH_PREFIX | HEALTH_READY_PATH))
+        || (matches!(path, HEALTH_PREFIX | HEALTH_READY_PATH) && !is_health_bucket_request(method, uri, headers))
         || (method == Method::GET && matches!(path, PROFILE_CPU_PATH | PROFILE_MEMORY_PATH))
         || is_sts_query_request(method, uri, headers)
 }
@@ -1238,8 +1266,8 @@ fn alias_busy_threshold_exceeded(active_requests: u64) -> bool {
     max_active_requests > 0 && active_requests >= max_active_requests
 }
 
-fn is_public_health_endpoint_request(method: &Method, path: &str) -> bool {
-    resolve_public_health_probe(method, path).is_some()
+fn is_public_health_endpoint_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+    resolve_public_health_probe(method, uri.path()).is_some() && !is_health_bucket_request(method, uri, headers)
 }
 
 async fn health_kms_ready() -> bool {
@@ -1345,7 +1373,7 @@ where
         let method = req.method();
         let path = req.uri().path();
 
-        if is_public_health_endpoint_request(method, path) {
+        if is_public_health_endpoint_request(method, req.uri(), req.headers()) {
             let method = method.clone();
             let path = path.to_owned();
             let object_traffic_health = self
@@ -1596,7 +1624,7 @@ where
         let uri = req.uri().clone();
         let method = req.method().clone();
         let cors_request = cors::CorsRequest::from_headers(req.headers());
-        let is_s3 = ConditionalCorsLayer::is_s3_path(uri.path());
+        let is_s3 = ConditionalCorsLayer::is_s3_path(uri.path()) || is_health_bucket_request(&method, &uri, req.headers());
         // A virtual-hosted-style request carries its bucket in the host, so its
         // path is the object key (or `/` for a bucket-level request).
         let vh_bucket = virtual_host_bucket(&req, &self.vh_domain_hosts).map(str::to_owned);
@@ -2982,6 +3010,14 @@ pub(in crate::server) mod tests {
                 assert!(payload.get("ready").is_none());
                 assert!(payload.get("details").is_none());
                 assert!(payload.get("degradedReasons").is_none());
+
+                let listing = Request::builder()
+                    .uri("/health?list-type=2")
+                    .body(Full::<Bytes>::default())
+                    .expect("listing");
+                assert!(!is_control_plane_route(listing.method(), listing.uri(), listing.headers()));
+                service.call(listing).await.expect("forward listing");
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
             },
         )
         .await;

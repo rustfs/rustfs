@@ -304,6 +304,20 @@ enum ReadAllError {
     Disk(DiskError),
 }
 
+// Only a reachable volume can vote that a part is absent. The quorum
+// reducer recognizes a stable error marker, not localized OS text.
+fn missing_part_data_error(volume: std::io::Result<std::fs::Metadata>) -> DiskError {
+    match volume {
+        Ok(meta) if meta.is_dir() => DiskError::FileNotFound,
+        Ok(_) => DiskError::VolumeNotFound,
+        Err(err) => match err.kind() {
+            ErrorKind::NotFound => DiskError::VolumeNotFound,
+            ErrorKind::PermissionDenied => DiskError::VolumeAccessDenied,
+            _ => DiskError::Unexpected,
+        },
+    }
+}
+
 struct ListingMetadataRead {
     bytes: Vec<u8>,
     #[cfg(test)]
@@ -10533,7 +10547,7 @@ impl LocalDisk {
         local_disk_bucket_path(&self.root, bucket)
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(any(unix, test, feature = "test-util"))]
     pub(crate) fn get_object_path_for_io(&self, bucket: &str, key: &str) -> Result<PathBuf> {
         self.io_get_object_path(bucket, key)
     }
@@ -11422,7 +11436,7 @@ impl LocalDisk {
                     .prepare_delete_recovery(
                         volume,
                         path,
-                        Some(&buf),
+                        Some(buf),
                         std::slice::from_ref(&fi),
                         None,
                         delete_recovery::DeletePreparationContext {
@@ -12433,7 +12447,7 @@ impl LocalDisk {
                 }
                 for files in [parts, markers] {
                     for entry in files {
-                        #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+                        #[cfg(any(all(test, not(windows)), feature = "test-util"))]
                         os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &entry);
                         match std::fs::remove_file(entry) {
                             Ok(()) => {}
@@ -12887,6 +12901,10 @@ impl LocalDisk {
             };
             let data_path = resolve(&volume, &data_key)?;
             if let Err(err) = std::fs::metadata(data_path) {
+                if err.kind() == ErrorKind::NotFound {
+                    let error = missing_part_data_error(std::fs::metadata(resolve(&volume, "")?));
+                    return Ok(Ok(part_error(error.to_string())));
+                }
                 return Ok(Ok(part_error(err.to_string())));
             }
             // Invalid metadata paths remain request errors, but missing data wins
@@ -13309,7 +13327,7 @@ impl LocalDisk {
                     .prepare_delete_recovery(
                         volume,
                         path,
-                        Some(&data),
+                        Some(data),
                         fis,
                         None,
                         delete_recovery::DeletePreparationContext {

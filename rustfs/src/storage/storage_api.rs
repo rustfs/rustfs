@@ -903,7 +903,7 @@ pub(crate) type DynReplicationPool = StorageReplicationPoolHandle;
 pub(crate) type DynReader = ecstore_rio::DynReader;
 pub(crate) type ECStore = ecstore_storage::ECStore;
 pub(crate) type BootstrapLocalTarget = ecstore_storage::BootstrapLocalTarget;
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 pub(crate) use rustfs_ecstore::api::disk::{LocalPublicationPause, LocalPublicationStage};
 pub(crate) type Endpoint = ecstore_disk::endpoint::Endpoint;
 #[cfg(test)]

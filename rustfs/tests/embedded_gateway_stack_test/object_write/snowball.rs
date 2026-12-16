@@ -87,6 +87,9 @@ fn snowball_large_unread_tail_preserves_application_refusals() {
             .set_quota_config(bucket, BucketQuota::new(Some(1024)))
             .await
             .expect("set durable quota before writing");
+        rustfs_ecstore::api::set_disk::test_util::initialize_quota_ledger_for_test(store, bucket)
+            .await
+            .expect("initialize the quota ledger");
         client
             .put_object()
             .bucket(bucket)

@@ -49,10 +49,16 @@ pub struct SessionBinding {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredMatch<L> {
+    // Keep fields in lexical wire-name order for the streaming canonical digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bm25_bits: Vec<(usize, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_bits: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fused_bits: Option<u64>,
     pub key: String,
     #[serde(rename = "row_id")]
     pub locator: L,
-    pub distance_bits: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -147,35 +153,10 @@ pub fn digest_session_state<L: Serialize>(state: &SessionState<L>) -> Result<[u8
     }
 
     #[derive(Serialize)]
-    struct CanonicalStoredMatchRef<'a, L: Serialize> {
-        distance_bits: u64,
-        key: &'a str,
-        #[serde(rename = "row_id")]
-        locator: &'a L,
-    }
-
-    struct CanonicalStoredMatchesRef<'a, L>(&'a [StoredMatch<L>]);
-
-    impl<L: Serialize> Serialize for CanonicalStoredMatchesRef<'_, L> {
-        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            use serde::ser::SerializeSeq;
-            let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-            for item in self.0 {
-                seq.serialize_element(&CanonicalStoredMatchRef {
-                    distance_bits: item.distance_bits,
-                    key: &item.key,
-                    locator: &item.locator,
-                })?;
-            }
-            seq.end()
-        }
-    }
-
-    #[derive(Serialize)]
     #[serde(untagged)]
     enum CanonicalSessionResultsRef<'a, L: Serialize> {
         Query {
-            matches: CanonicalStoredMatchesRef<'a, L>,
+            matches: &'a [StoredMatch<L>],
             operation: &'static str,
         },
         List {
@@ -208,7 +189,7 @@ pub fn digest_session_state<L: Serialize>(state: &SessionState<L>) -> Result<[u8
 
     let results = match &state.results {
         SessionResults::Query { matches } => CanonicalSessionResultsRef::Query {
-            matches: CanonicalStoredMatchesRef(matches),
+            matches,
             operation: "Query",
         },
         SessionResults::List => CanonicalSessionResultsRef::List { operation: "List" },
@@ -261,8 +242,20 @@ impl<L> PaginationSession<L> {
                 || matches.len() > 10_000
                 || matches.iter().any(|item| {
                     item.key.is_empty()
-                        || !f64::from_bits(item.distance_bits).is_finite()
-                        || f64::from_bits(item.distance_bits) < 0.0
+                        || (item.distance_bits.is_none() && item.bm25_bits.is_empty())
+                        || item
+                            .distance_bits
+                            .map(f64::from_bits)
+                            .is_some_and(|n| !n.is_finite() || n < 0.0)
+                        || item
+                            .fused_bits
+                            .map(f64::from_bits)
+                            .is_some_and(|n| !n.is_finite() || n <= 0.0)
+                        || !item.bm25_bits.iter().map(|(position, _)| position).is_sorted_by(|a, b| a < b)
+                        || item.bm25_bits.iter().any(|(position, bits)| {
+                            let score = f32::from_bits(*bits);
+                            *position >= 10 || !score.is_finite() || score <= 0.0
+                        })
                 }))
         {
             return Err(PaginationError::CorruptSession);

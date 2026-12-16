@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Wire types for botocore S3 Vectors model 053554bf4606d7affaad0d40e9f3367b7a7ff771.
+//! S3 Vectors wire types. Query and text search shapes follow botocore model 6fef750439c40925c6eb527933ebfa1def1fbf05.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -397,7 +397,20 @@ json_object! {
 
 json_object! {
     pub struct MetadataConfiguration {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub non_filterable_metadata_keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub text_search_configurations: Vec<TextSearchConfiguration>,
+    }
+}
+
+json_object! {
+    pub struct TextSearchConfiguration {
+        pub metadata_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present")]
+        pub language: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present")]
+        pub status: Option<String>,
     }
 }
 
@@ -455,7 +468,34 @@ json_object! {
 }
 
 json_object! {
+    pub struct QueryText {
+        pub metadata_key: String,
+        pub text: String,
+    }
+}
+
+json_object! {
+    pub struct Bm25Score {
+        pub metadata_key: String,
+        pub score: f32,
+    }
+}
+
+json_object! {
+    pub struct QueryScores {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub bm25_scores: Vec<Bm25Score>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub fused: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "serialize_optional_float")]
+        pub vector_distance: Option<f32>,
+    }
+}
+
+json_object! {
     pub struct QueryOutputVector {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub scores: Option<QueryScores>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -477,7 +517,12 @@ json_object! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub index_arn: Option<String>,
         pub top_k: i32,
-        pub query_vector: VectorData,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present")]
+        pub query_vector: Option<VectorData>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present")]
+        pub query_texts: Option<Vec<QueryText>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present")]
+        pub return_scores: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_document")]
         pub filter: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -587,7 +632,7 @@ where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    // A supplied encryption configuration must never become plaintext by omission.
+    // A modeled member can be optional while still rejecting an explicit JSON null.
     T::deserialize(deserializer).map(Some)
 }
 

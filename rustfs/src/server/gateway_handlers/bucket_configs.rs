@@ -328,10 +328,10 @@ impl Served for dto::GetPublicAccessBlock {
                 .await?;
             Ok(Resp::new(dto::GetPublicAccessBlockOutput {
                 public_access_block_configuration: Some(dto::PublicAccessBlockConfiguration {
-                    block_public_acls: stored.block_public_acls,
-                    ignore_public_acls: stored.ignore_public_acls,
-                    block_public_policy: stored.block_public_policy,
-                    restrict_public_buckets: stored.restrict_public_buckets,
+                    block_public_acls: Some(stored.block_public_acls.unwrap_or(false)),
+                    ignore_public_acls: Some(stored.ignore_public_acls.unwrap_or(false)),
+                    block_public_policy: Some(stored.block_public_policy.unwrap_or(false)),
+                    restrict_public_buckets: Some(stored.restrict_public_buckets.unwrap_or(false)),
                 }),
             }))
         })

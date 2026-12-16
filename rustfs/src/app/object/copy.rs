@@ -364,10 +364,6 @@ impl DefaultObjectUsecase {
         reject_non_wildcard_write_if_none_match(input.specific_if_none_match, envelope.headers())?;
         reject_copy_object_range(envelope.headers())?;
         apply_hoisted_copy_headers(&mut input, envelope.headers())?;
-        if let Some(context) = &self.context {
-            let _ = context.object_store();
-        }
-
         let mut helper =
             OperationHelper::from_view(&envelope.audit_view(), EventName::ObjectCreatedCopy, S3Operation::CopyObject);
         let CopyObjectWriteInput {

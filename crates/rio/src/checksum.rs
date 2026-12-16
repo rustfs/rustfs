@@ -313,24 +313,28 @@ impl ChecksumType {
             Self::INVALID
         }
     }
+
+    fn name(self) -> &'static str {
+        match self.base() {
+            Self::CRC32 => "CRC32",
+            Self::CRC32C => "CRC32C",
+            Self::SHA1 => "SHA1",
+            Self::SHA256 => "SHA256",
+            Self::CRC64_NVME => "CRC64NVME",
+            Self::XXHASH3 => "XXHASH3",
+            Self::XXHASH64 => "XXHASH64",
+            Self::XXHASH128 => "XXHASH128",
+            Self::SHA512 => "SHA512",
+            Self::MD5 => "MD5",
+            Self::NONE => "",
+            _ => "invalid",
+        }
+    }
 }
 
 impl std::fmt::Display for ChecksumType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.base() {
-            Self::CRC32 => write!(f, "CRC32"),
-            Self::CRC32C => write!(f, "CRC32C"),
-            Self::SHA1 => write!(f, "SHA1"),
-            Self::SHA256 => write!(f, "SHA256"),
-            Self::CRC64_NVME => write!(f, "CRC64NVME"),
-            Self::XXHASH3 => write!(f, "XXHASH3"),
-            Self::XXHASH64 => write!(f, "XXHASH64"),
-            Self::XXHASH128 => write!(f, "XXHASH128"),
-            Self::SHA512 => write!(f, "SHA512"),
-            Self::MD5 => write!(f, "MD5"),
-            Self::NONE => write!(f, ""),
-            _ => write!(f, "invalid"),
-        }
+        f.write_str(self.name())
     }
 }
 
@@ -1224,13 +1228,16 @@ fn checked_parts_byte_len(
     Ok((parts_count_usize, want_len))
 }
 
-fn read_checksums_inner(
+// Publish a value or update the multipart flags only after the whole entry
+// has been validated. A lenient read keeps the prefix before a bad entry.
+fn visit_checksums(
     mut buf: &[u8],
     part: i32,
     strict: bool,
-) -> Result<(HashMap<String, String>, bool), crate::errors::ChecksumError> {
-    let mut result = HashMap::new();
+    mut visit: impl FnMut(ChecksumType, &[u8], Option<u64>),
+) -> Result<(bool, bool), crate::errors::ChecksumError> {
     let mut is_multipart = false;
+    let mut full_object = false;
 
     while !buf.is_empty() {
         let (checksum_type, length) = match decode_checksum_entry_header(&mut buf) {
@@ -1251,12 +1258,10 @@ fn read_checksums_inner(
 
         let (checksum_bytes, rest) = buf.split_at(length);
         buf = rest;
-        let mut checksum_str = base64_simd::STANDARD.encode_to_string(checksum_bytes);
-        let mut entry_is_multipart = false;
-        let mut insert_full_object_header = false;
+        let mut selected = Some(checksum_bytes);
+        let mut composite_parts = None;
 
         if checksum_type.is(ChecksumType::MULTIPART) {
-            entry_is_multipart = true;
             let (parts_count, n) = match decode_varint(buf) {
                 Some((val, n)) => (val, n),
                 None => {
@@ -1268,14 +1273,10 @@ fn read_checksums_inner(
             };
             buf = &buf[n..];
 
-            if !checksum_type.full_object_requested() {
-                checksum_str = format!("{checksum_str}-{parts_count}");
-            } else if part <= 0 {
-                insert_full_object_header = true;
-            }
-
             if part > 0 {
-                checksum_str.clear();
+                selected = None;
+            } else if !checksum_type.full_object_requested() {
+                composite_parts = Some(parts_count);
             }
 
             if checksum_type.is(ChecksumType::INCLUDES_MULTIPART) {
@@ -1297,28 +1298,56 @@ fn read_checksums_inner(
                         let offset = part_idx
                             .checked_mul(length)
                             .ok_or(crate::errors::ChecksumError::LengthOverflow)?;
-                        let part_checksum = &parts_buf[offset..offset + length];
-                        checksum_str = base64_simd::STANDARD.encode_to_string(part_checksum);
+                        selected = Some(&parts_buf[offset..offset + length]);
                     }
                 }
             }
+            is_multipart = true;
+            full_object |= checksum_type.full_object_requested();
         } else if part > 1 {
-            // For non-multipart, checksum is part 1
-            checksum_str.clear();
+            selected = None;
         }
 
-        if entry_is_multipart {
-            is_multipart = true;
-        }
-        if insert_full_object_header {
-            result.insert("x-amz-checksum-type".to_string(), "FULL_OBJECT".to_string());
-        }
-        if !checksum_str.is_empty() {
-            result.insert(checksum_type.to_string(), checksum_str);
+        if let Some(bytes) = selected {
+            visit(checksum_type, bytes, composite_parts);
         }
     }
 
-    Ok((result, is_multipart))
+    Ok((is_multipart, full_object))
+}
+
+fn read_checksums_inner(
+    buf: &[u8],
+    part: i32,
+    strict: bool,
+) -> Result<(HashMap<String, String>, bool), crate::errors::ChecksumError> {
+    let mut result = HashMap::new();
+    let (multipart, full_object) = visit_checksums(buf, part, strict, |kind, bytes, parts| {
+        let mut value = base64_simd::STANDARD.encode_to_string(bytes);
+        if let Some(count) = parts {
+            value = format!("{value}-{count}");
+        }
+        result.insert(kind.to_string(), value);
+    })?;
+    if part <= 0 && full_object {
+        result.insert("x-amz-checksum-type".to_string(), "FULL_OBJECT".to_string());
+    }
+    Ok((result, multipart))
+}
+
+/// Return distinct algorithm names and whether to list the checksum as COMPOSITE.
+/// As in [`read_checksums`], a complete FULL_OBJECT entry takes precedence.
+pub fn read_checksum_algorithms(buf: &[u8]) -> (impl Iterator<Item = &'static str>, bool) {
+    let mut seen = ChecksumType::NONE;
+    let (multipart, full_object) = visit_checksums(buf, 0, false, |kind, _, _| {
+        seen.merge(kind.base());
+    })
+    .unwrap_or_default();
+    let names = BASE_CHECKSUM_TYPES
+        .iter()
+        .filter(move |&&kind| seen.is(kind))
+        .map(|kind| kind.name());
+    (names, multipart && !full_object)
 }
 
 fn read_part_checksums_inner(mut buf: &[u8], strict: bool) -> Result<Vec<HashMap<String, String>>, crate::errors::ChecksumError> {
@@ -1769,6 +1798,41 @@ mod tests {
         assert!(map.is_empty(), "unknown type must yield no checksum, got {map:?}");
         assert!(!is_multipart);
         assert!(read_part_checksums(&buf).is_empty());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn listing_matches_the_decoded_checksum_headers(
+            entries in proptest::collection::vec((0..super::BASE_CHECKSUM_TYPES.len(), proptest::bool::ANY, proptest::bool::ANY), 0..8),
+            tail in proptest::collection::vec(0u8..=255, 0..128),
+        ) {
+            let mut buf = Vec::new();
+            for (index, multipart, full) in entries {
+                let mut kind = super::BASE_CHECKSUM_TYPES[index];
+                if multipart {
+                    kind.merge(ChecksumType::MULTIPART);
+                }
+                if full {
+                    kind.merge(ChecksumType::FULL_OBJECT);
+                }
+                super::encode_varint(&mut buf, u64::from(kind.0));
+                buf.resize(buf.len() + kind.raw_byte_len(), 0);
+                if multipart {
+                    super::encode_varint(&mut buf, 2);
+                }
+            }
+            buf.extend(tail);
+
+            let (mut headers, multipart) = super::read_checksums(&buf, 0);
+            let full = headers.remove("x-amz-checksum-type").is_some();
+            let mut expected = headers.into_keys().collect::<Vec<_>>();
+            expected.sort_unstable();
+            let (names, composite) = super::read_checksum_algorithms(&buf);
+            let mut names = names.collect::<Vec<_>>();
+            names.sort_unstable();
+            proptest::prop_assert_eq!(names, expected);
+            proptest::prop_assert_eq!(composite, multipart && !full);
+        }
     }
 
     #[test]

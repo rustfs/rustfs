@@ -2307,6 +2307,17 @@ mod tests {
         assert_eq!(page.next_upload_id_marker.as_deref(), Some("u1"));
     }
 
+    #[test]
+    fn merge_multipart_upload_pages_zero_is_empty_and_complete() {
+        let page = merge_multipart_upload_pages(vec![mp("a", "u1")], Vec::new(), 0, true);
+
+        assert!(page.uploads.is_empty());
+        assert!(page.common_prefixes.is_empty());
+        assert!(!page.is_truncated, "a zero page size is complete by definition");
+        assert!(page.next_key_marker.is_none());
+        assert!(page.next_upload_id_marker.is_none());
+    }
+
     async fn new_multipart_lock_test_store() -> ECStore {
         let format = FormatV3::new(1, 2);
         let endpoints = vec![

@@ -127,7 +127,9 @@ pub(crate) fn paginate_multipart_listing(
             && left.upload_id() == right.upload_id()
     });
 
-    let is_truncated = source_truncated || entries.len() > max_uploads;
+    // A zero-size page is empty and complete by definition: AWS answers max-uploads=0 with
+    // IsTruncated=false and no next markers even when uploads exist.
+    let is_truncated = max_uploads > 0 && (source_truncated || entries.len() > max_uploads);
     entries.truncate(max_uploads);
 
     let (next_key_marker, next_upload_id_marker) = if is_truncated {

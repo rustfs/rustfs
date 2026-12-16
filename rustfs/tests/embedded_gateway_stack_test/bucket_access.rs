@@ -249,13 +249,15 @@ async fn bucket_policy_reads_follow_the_stored_document(server: RustFSServer) {
         .await
         .expect_err("no bucket");
     assert_eq!(refusal(&missing), (Some("NoSuchBucket".to_owned()), Some(404)), "{missing:?}");
-    let status = client
-        .get_bucket_policy_status()
-        .bucket("a2-public")
-        .send()
-        .await
-        .expect("status");
-    assert_eq!(status.policy_status().and_then(|status| status.is_public()), Some(false));
+    for (bucket, code) in [("a2-no-such-bucket", "NoSuchBucket"), ("a2-public", "NoSuchBucketPolicy")] {
+        let error = client
+            .get_bucket_policy_status()
+            .bucket(bucket)
+            .send()
+            .await
+            .expect_err(bucket);
+        assert_eq!(refusal(&error), (Some(code.to_owned()), Some(404)), "{bucket}");
+    }
 
     store_bucket_config("a2-policy", "policy.json", DENY_ALL).await;
     let owner = client
@@ -265,6 +267,13 @@ async fn bucket_policy_reads_follow_the_stored_document(server: RustFSServer) {
         .await
         .expect("the owner bypasses the Deny");
     assert_eq!(owner.policy(), Some(DENY_ALL));
+    let status = client
+        .get_bucket_policy_status()
+        .bucket("a2-policy")
+        .send()
+        .await
+        .expect("private policy");
+    assert_eq!(status.policy_status().and_then(|status| status.is_public()), Some(false));
 
     store_bucket_config("a2-public", "policy.json", PUBLIC_LIST).await;
     let status = client
@@ -274,6 +283,20 @@ async fn bucket_policy_reads_follow_the_stored_document(server: RustFSServer) {
         .await
         .expect("status");
     assert_eq!(status.policy_status().and_then(|status| status.is_public()), Some(true));
+
+    client
+        .delete_bucket_policy()
+        .bucket("a2-public")
+        .send()
+        .await
+        .expect("delete policy");
+    let deleted = client
+        .get_bucket_policy_status()
+        .bucket("a2-public")
+        .send()
+        .await
+        .expect_err("deleted policy");
+    assert_eq!(refusal(&deleted), (Some("NoSuchBucketPolicy".to_owned()), Some(404)));
     server.shutdown().await;
 }
 

@@ -56,6 +56,8 @@ jobs:
     if: inputs.jobs != 'mcdc'
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      KANI_VERSION: "0.68.0"
     steps:
       - name: Reclaim hosted runner disk space
         run: |
@@ -79,9 +81,39 @@ jobs:
       - name: Install pinned Kani verifier
         run: |
           set -euo pipefail
-          cargo install --locked kani-verifier --version 0.68.0
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
           cargo kani setup
           cargo kani --version
+
+      - name: Install the pinned solver for shard arithmetic
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o cvc5.zip https://github.com/cvc5/cvc5/releases/download/cvc5-1.5.0/cvc5-Linux-x86_64-static.zip
+          echo '1627d6a1debbb64d1f7ae3659233d8e14e1ac53db22c1f4e5663da8972ddd6a6  cvc5.zip' | sha256sum -c -
+          mkdir -p kani-solver
+          unzip -p cvc5.zip cvc5-Linux-x86_64-static/bin/cvc5 > kani-solver/cvc5-bin
+          # Use integer arithmetic for symbolic division without changing bit-vector semantics.
+          cat > kani-solver/cvc5 <<'EOF'
+          #!/bin/bash
+          case " $* " in *" --version "*|*" --help "*) exec "${0%/*}/cvc5-bin" "$@" ;; esac
+          set -euo pipefail
+          if [[ ${KANI_ERASURE:-} != 1 ]]; then
+            exec "${0%/*}/cvc5-bin" --solve-bv-as-int=sum "$@"
+          fi
+          # Division and alignment benefit from different reductions. Retry only an
+          # inconclusive query, preserving both counterexamples and solver errors.
+          out=$(mktemp)
+          trap 'rm -f "$out"' EXIT
+          for strategy in '--arith-rewrite-equalities --ite-simp --simp-with-care' '--ext-rew-prep=agg --repeat-simp' '' '--ite-simp --simp-with-care' '--decision=internal'; do
+            read -ra flags <<< "--solve-bv-as-int=sum $strategy"
+            "${0%/*}/cvc5-bin" --tlimit-per=12000 "${flags[@]}" "$@" > "$out"
+            head -n 1 "$out" | grep -qx unknown || break
+          done
+          cat "$out"
+          EOF
+          chmod +x kani-solver/cvc5{,-bin}
+          echo "$RUNNER_TEMP/kani-solver" >> "$GITHUB_PATH"
 
       - name: Run Kani proof harnesses
         run: |
@@ -93,12 +125,44 @@ jobs:
             shift
             local log="artifacts/kani/${pkg}.log"
             echo "=== Kani verification: ${pkg} ==="
-            cargo kani -p "${pkg}" "$@" --lib 2>&1 | tee "${log}"
+            cargo kani -p "${pkg}" --lib "$@" 2>&1 | tee "${log}"
           }
 
-          run_kani_pkg rustfs-utils --no-default-features --features path
+          # A single bound on nested std::path loops makes even an eight-byte path
+          # exceed the job timeout. Resolve the loop IDs from this build and keep
+          # unwinding assertions enabled so an insufficient bound fails verification.
+          (
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/kani-path"
+            path_args=(--no-default-features --features path -Z unstable-options)
+            cargo kani -p rustfs-utils --lib "${path_args[@]}" --only-codegen
+            model=("$CARGO_TARGET_DIR"/kani/*/debug/build/rustfs-utils/*/out/*_segment_boundary.out)
+            [[ ${#model[@]} == 1 && -s "${model[0]}" ]]
+            cbmc="$HOME/.kani/kani-$KANI_VERSION/bin/cbmc"
+            limits=$("$cbmc" --show-loops "${model[0]}" | awk '
+              /^Loop / { id = $2; sub(/:$/, "", id) }
+              /function <std::path::Components.* as std::iter::Iterator>::next$/ { step = id; steps++ }
+              /function std::path::iter_after::.*Components/ { after = id; iters++ }
+              /function .*position::.*Components.*::parse_next_component/ { parse = id; parts++ }
+              END {
+                if (steps != 1 || iters != 1 || parts != 1 || !step || !after || !parse) exit 1
+                printf "%s:3,%s:6,%s:10", step, after, parse
+              }')
+            : > artifacts/kani/rustfs-utils.log
+            echo "=== Kani verification: rustfs-utils ==="
+            for harness in \
+              verify_unix_path_has_dotdot_segment_matches_reference \
+              verify_unix_is_canonical_ascii_path_forbids_traversal_and_empty_segments \
+              verify_validate_extract_relative_path_blocks_traversal_and_root; do
+              cargo kani -p rustfs-utils --lib "${path_args[@]}" --harness "${harness}" \
+                2>&1 | tee -a artifacts/kani/rustfs-utils.log
+            done
+            cargo kani -p rustfs-utils --lib "${path_args[@]}" \
+              --harness verify_unix_normalized_path_starts_with_enforces_segment_boundary \
+              --cbmc-args --symex-cache-dereferences --reachability-slice-fb --unwindset "$limits" \
+              2>&1 | tee -a artifacts/kani/rustfs-utils.log
+          )
           run_kani_pkg rustfs-filemeta
-          run_kani_pkg rustfs-ecstore
+          KANI_ERASURE=1 run_kani_pkg rustfs-ecstore -Z unstable-options --cbmc-args --symex-cache-dereferences --reachability-slice-fb
 
       - name: Verify non-empty Kani execution and write summary
         run: |
@@ -111,7 +175,7 @@ jobs:
           expected_packages = [
               ("rustfs-utils", 4),
               ("rustfs-filemeta", 6),
-              ("rustfs-ecstore", 2),
+              ("rustfs-ecstore", 9),
           ]
           pattern = re.compile(
               r"Complete - (\d+) successfully verified harnesses, (\d+) failures, (\d+) total\."
@@ -133,7 +197,9 @@ jobs:
               if not matches:
                   errors.append(f"{pkg}: zero Kani harnesses executed (missing completion summary)")
                   continue
-              verified, failures, total = (int(v) for v in matches[-1])
+              verified = sum(int(v) for v, _, _ in matches)
+              failures = sum(int(f) for _, f, _ in matches)
+              total = sum(int(t) for _, _, t in matches)
               print(f"| `{pkg}` | {verified} | {failures} | {total} |")
               grand_total += total
               if total == 0 or total < min_harnesses:

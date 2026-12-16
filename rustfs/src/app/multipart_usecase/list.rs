@@ -289,7 +289,7 @@ fn list_multipart_uploads_output(
         upload_id_marker: result.upload_id_marker,
         next_key_marker: result.next_key_marker,
         next_upload_id_marker: result.next_upload_id_marker,
-        // A page holds at most 1000 uploads, which `parse_list_multipart_uploads_params` enforces.
+        // The parser clamps max-uploads to 1000 before the store sees it, so the echo and page agree.
         max_uploads: i32::try_from(result.max_uploads).unwrap_or(i32::MAX),
         is_truncated: result.is_truncated,
         uploads,
@@ -347,10 +347,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_list_multipart_uploads_rejects_invalid_max_uploads_before_store_lookup() {
-        let err = list_uploads(uploads_input(None, None, Some(0))).await;
+    async fn execute_list_multipart_uploads_rejects_negative_max_uploads_before_store_lookup() {
+        let err = list_uploads(uploads_input(None, None, Some(-1))).await;
         assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
-        assert_eq!(err.message(), Some("max-uploads must be between 1 and 1000"));
+        assert_eq!(err.message(), Some("Argument max-uploads must be an integer between 0 and 2147483647"));
     }
 
     /// The answer carries stored values raw; `encoding-type=url` is the writing edge's.

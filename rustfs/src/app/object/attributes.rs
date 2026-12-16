@@ -70,10 +70,6 @@ impl DefaultObjectUsecase {
         envelope: RequestEnvelope,
         input: GetObjectAttributesFields,
     ) -> S3Result<Answered<GetObjectAttributesOutputFacts>> {
-        if let Some(context) = &self.context {
-            let _ = context.object_store();
-        }
-
         RequestEnvelope::audit_only_operation(envelope, S3Operation::GetObjectAttributes, StatusCode::OK, |envelope| {
             self.get_object_attributes_inner(envelope, input)
         })
