@@ -11125,6 +11125,39 @@ impl LocalDisk {
         errors
     }
 
+    // A null version identifies a slot, not a particular PUT. Without a
+    // predecessor backup, an undo may only remove the exact slot it installed.
+    // Check the stored version directly. The public read projection filters
+    // some metadata, and a suspended bucket can have a different latest UUID.
+    fn check_fresh_null_undo(meta: &FileMeta, fi: &FileInfo) -> Result<()> {
+        if fi.mod_time.is_none() || fi.mark_deleted {
+            return Err(DiskError::DiskOngoingReq);
+        }
+        let mut slots = meta
+            .versions
+            .iter()
+            .filter(|v| v.header.version_id.is_none_or(|id| id.is_nil()));
+        let Some(slot) = slots.next() else {
+            return Err(DiskError::FileVersionNotFound);
+        };
+        if slots.next().is_some() {
+            return Err(DiskError::FileCorrupt);
+        }
+        let mut intent = fi.clone();
+        intent.version_id = Some(Uuid::nil());
+        rustfs_utils::http::metadata_compat::remove_str(&mut intent.metadata, super::QUOTA_MUTATION_FENCE_METADATA_SUFFIX);
+        rustfs_utils::http::remove_str(&mut intent.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID);
+        if slot.meta != rustfs_filemeta::FileMetaVersion::from(intent).marshal_msg()? {
+            return Err(DiskError::DiskOngoingReq);
+        }
+        let current = meta.data.find(rustfs_filemeta::NULL_VERSION_ID)?;
+        let legacy = meta.data.find(&Uuid::nil().to_string())?;
+        if (current.is_some() && legacy.is_some()) || current.or(legacy).as_deref() != fi.data.as_deref() {
+            return Err(DiskError::DiskOngoingReq);
+        }
+        Ok(())
+    }
+
     async fn delete_version_inner(
         &self,
         volume: &str,
@@ -11146,7 +11179,8 @@ impl LocalDisk {
         if (opts.original_overwrite.is_some() || opts.expected_overwrite.is_some())
             && (!opts.undo_write
                 || opts.undo_delete
-                || opts.old_data_dir.is_none()
+                || (opts.old_data_dir.is_none()
+                    && opts.original_overwrite != Some(super::OriginalOverwriteUndo::CheckGeneration))
                 || opts.recursive
                 || opts.immediate
                 || opts.recoverable_delete
@@ -11414,6 +11448,18 @@ impl LocalDisk {
         };
 
         let mut meta = FileMeta::load(&buf)?;
+        // Also protect legacy undo requests. Keep the metadata lease through
+        // comparison and mutation, using the same snapshot for both.
+        if opts.undo_write
+            && !opts.undo_delete
+            && rollback_dir.is_none()
+            && !force_del_marker
+            && !fi.deleted
+            && fi.version_id.is_none_or(|id| id.is_nil())
+            && !crate::bucket::utils::is_meta_bucketname(volume)
+        {
+            Self::check_fresh_null_undo(&meta, &fi)?;
+        }
         if let Some(expected) = opts.expected_delete_marker.as_ref() {
             let Some(version) = meta
                 .versions

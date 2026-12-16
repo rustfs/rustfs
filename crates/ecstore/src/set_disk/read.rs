@@ -376,6 +376,8 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for GetObjectDownstreamWriter<W> {
 #[derive(Clone, Copy)]
 enum MetadataReadPurpose<'a> {
     FullLayout,
+    /// Full layout with definite missing votes for unversioned If-None-Match: *.
+    CreateOnly,
     GetObjectReader,
     DeleteSource(&'a DeleteSourceRepair),
 }
@@ -1016,6 +1018,41 @@ impl SetDisks {
         .map_err(|err| to_object_err(err, vec![bucket, object]))
     }
 
+    // Preserve the full object-info lookup and proven dangling verdict. Only
+    // ordinary disk misses need extra evidence before a create can proceed.
+    #[tracing::instrument(level = "trace", skip(self))]
+    pub(in crate::set_disk) async fn get_object_info_for_create_only(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+    ) -> Result<ObjectInfo> {
+        crate::hp_guard!("SetDisks::get_object_info");
+        debug_assert!(opts.no_lock && !opts.metadata_cache_safe);
+        let read = self.get_object_fileinfo_gated_inner(
+            bucket,
+            object,
+            opts,
+            true,
+            false,
+            MetadataReadPurpose::CreateOnly,
+            DanglingRead::ReportNotFound,
+        );
+        #[cfg(feature = "diagnostic-read-version-caller")]
+        let read = crate::cluster::rpc::runtime_sources::with_read_version_entry(
+            rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::ObjectInfoRead,
+            async {
+                crate::cluster::rpc::runtime_sources::observe_read_version_context_boundary(
+                    rustfs_io_metrics::internode_metrics::ReadVersionContextBoundary::ObjectInfoRead,
+                );
+                read.await
+            },
+        );
+        read.await
+            .map(|snapshot| snapshot.into_object_info(bucket, object, false))
+            .map_err(|err| to_object_err(err, vec![bucket, object]))
+    }
+
     pub(crate) fn get_object_info_for_replication_proxy<'a>(
         &'a self,
         bucket: &'a str,
@@ -1339,11 +1376,11 @@ impl SetDisks {
         #[cfg(not(feature = "diagnostic-read-version-caller"))]
         let metadata_read_result = metadata_read.await;
         let check_absence = |error: DiskError, complete_errors: Option<&[Option<DiskError>]>| {
-            if matches!(dangling_read, DanglingRead::RequireAbsenceQuorum | DanglingRead::VersionedPut)
-                && matches!(
-                    error,
-                    DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound
-                )
+            if matches!(
+                error,
+                DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound
+            ) && (matches!(purpose, MetadataReadPurpose::CreateOnly)
+                || matches!(dangling_read, DanglingRead::RequireAbsenceQuorum | DanglingRead::VersionedPut))
                 && !complete_errors.is_some_and(|errors| has_metadata_absence_quorum(errors, self.default_read_quorum()))
             {
                 DiskError::ErasureReadQuorum
@@ -1388,10 +1425,16 @@ impl SetDisks {
         let check_local_absence = |error| check_absence(error, metadata_fanout_complete.then_some(errs.as_slice()));
 
         // Like MinIO, check for a dangling object after either metadata quorum
-        // reduction fails; only a read-quorum failure is reclassified.
+        // reduction fails. A create-only miss can also need a dangling proof.
         let dangling_not_found = |err: &DiskError| {
+            // A majority of missing replies can win the vote directly even
+            // with a few surviving copies. Require the same full proof as
+            // for a dangling generation that lost the read quorum.
+            let mixed_create_miss = matches!(purpose, MetadataReadPurpose::CreateOnly)
+                && matches!(err, DiskError::FileNotFound | DiskError::FileVersionNotFound)
+                && errs.iter().any(Option::is_none);
             if (dangling_read == DanglingRead::ReportNotFound || (dangling_read == DanglingRead::VersionedPut && !vid.is_empty()))
-                && *err == DiskError::ErasureReadQuorum
+                && (*err == DiskError::ErasureReadQuorum || mixed_create_miss)
             {
                 dangling_read_not_found(bucket, vid, &parts_metadata, &errs, metadata_fanout_complete)
             } else {
@@ -1440,6 +1483,9 @@ impl SetDisks {
                     && dangling_read.skips_dangling_versions()
                     && metadata_fanout_complete
                     && !is_meta_bucket
+                    // A sub-quorum miss has no version to walk. Do not turn
+                    // it into an extra raw scan under the writer's lock.
+                    && !(matches!(purpose, MetadataReadPurpose::CreateOnly) && Self::all_not_found_metadata(&errs))
                     && let Some(snapshot) = self
                         .read_latest_past_dangling_versions(bucket, object, opts, read_data, (purpose, dangling_read), &disks)
                         .await
@@ -13015,6 +13061,53 @@ mod dangling_read_tests {
     }
 
     #[tokio::test]
+    async fn unversioned_create_only_preserves_proven_dangling_absence() {
+        use crate::storage_api_contracts::object::HTTPPreconditions;
+
+        let bucket = "create-only-dangling";
+        let object = "torn/object";
+        let (dirs, set) = dangling_test_set(bucket).await;
+        put(&set, bucket, object, b"torn write payload", false).await;
+        remove_object_from(&dirs, bucket, object, &[3, 4, 5]).await;
+        let opts = ObjectOptions {
+            http_preconditions: Some(HTTPPreconditions {
+                if_none_match: Some("*".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // A tied vote can produce a quorum error. A majority of misses can
+        // win outright. Both cases have a single proven dangling generation.
+        for surviving in (1..=3).rev() {
+            if surviving < 3 {
+                remove_object_from(&dirs, bucket, object, &[surviving]).await;
+            }
+            let err = head(&set, bucket, object, None).await.expect_err("dangling HEAD");
+            assert!(matches!(&err, StorageError::ObjectNotFound(b, o) if b == bucket && o == object));
+            let _guard = set
+                .acquire_write_lock_diag("put_object", bucket, object)
+                .await
+                .expect("lock key");
+            assert_eq!(set.check_write_precondition(bucket, object, &opts).await, None);
+            for disk in 0..surviving {
+                assert!(object_dir(&dirs, disk, bucket, object).join(STORAGE_FORMAT_FILE).exists());
+            }
+            if surviving == 3 {
+                // The same three misses, now with one unavailable copy, no
+                // longer prove a dangling object or establish absence.
+                let offline = set.disks.write().await[0].take().expect("first drive online");
+                let err = set
+                    .check_write_precondition(bucket, object, &opts)
+                    .await
+                    .expect("partial evidence cannot authorize creation");
+                assert!(is_read_quorum_error(&err), "expected uncertain head, got {err:?}");
+                set.disks.write().await[0] = Some(offline);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn dangling_object_reads_as_not_found_on_get_and_head() {
         let bucket = "dangling-read-unversioned";
         let object = "torn/object";
@@ -13438,6 +13531,60 @@ mod dangling_read_tests {
             .expect("versioned PUT should assign a version id");
         drop_version_from(set, bucket, object, v2, 3..DRIVES).await;
         (v1, v2)
+    }
+
+    #[tokio::test]
+    async fn unversioned_create_only_requires_a_quorum_of_definite_misses() {
+        use crate::storage_api_contracts::object::HTTPPreconditions;
+
+        let bucket = "create-only-absence";
+        let object = "ordinary/key";
+        let (dirs, set) = dangling_test_set(bucket).await;
+        let opts = ObjectOptions {
+            http_preconditions: Some(HTTPPreconditions {
+                if_none_match: Some("*".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // The caller owns the namespace lock. Test admission directly because a
+        // subsequent write-quorum failure could hide an incorrect admission.
+        let guard = set
+            .acquire_write_lock_diag("put_object", bucket, object)
+            .await
+            .expect("lock key");
+        assert_eq!(set.check_write_precondition(bucket, object, &opts).await, None);
+        let disks = set.disks.read().await.clone();
+        set.disks.write().await[set.default_read_quorum()..].fill(None);
+        assert_eq!(set.check_write_precondition(bucket, object, &opts).await, None);
+        *set.disks.write().await = disks;
+        drop(guard);
+
+        put(&set, bucket, object, b"committed", false).await;
+        let _guard = set
+            .acquire_write_lock_diag("put_object", bucket, object)
+            .await
+            .expect("lock key");
+        assert_eq!(
+            set.check_write_precondition(bucket, object, &opts).await,
+            Some(StorageError::PreconditionFailed)
+        );
+
+        // The only reachable drive missed the write. The other five still
+        // carry a committed object and must not be counted as missing votes.
+        remove_object_from(&dirs, bucket, object, &[0]).await;
+        let first = set.disks.read().await[0].clone().expect("first drive online");
+        assert!(matches!(
+            first.read_version("", bucket, object, "", &ReadOptions::default()).await,
+            Err(DiskError::FileNotFound)
+        ));
+        set.disks.write().await[1..].fill(None);
+        let err = set
+            .check_write_precondition(bucket, object, &opts)
+            .await
+            .expect("one definite miss cannot authorize If-None-Match: *");
+        assert!(is_read_quorum_error(&err), "expected uncertain head, got {err:?}");
     }
 
     #[tokio::test]
