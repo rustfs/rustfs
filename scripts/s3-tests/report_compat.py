@@ -33,6 +33,7 @@ from collections import Counter
 import pathlib
 import re
 import sys
+import traceback
 import xml.etree.ElementTree as ET
 
 LIST_FILES = {
@@ -344,4 +345,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        # Exit 1 is reserved for reported test and classification failures.
+        traceback.print_exc()
+        sys.exit(2)
