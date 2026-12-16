@@ -1190,7 +1190,8 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 self.in_flight.push(task);
                 started = started.saturating_add(1);
             }
-            if !unavailable.is_empty() && !self.has_in_flight() {
+            // Other schedulers can release node capacity without waking this one.
+            if !unavailable.is_empty() {
                 self.admission_retry_at = Some(Instant::now() + self.config.retry_initial_backoff);
             }
             Ok(started)
@@ -2708,6 +2709,81 @@ mod vector_queue_tests {
             .expect("the original build should be ready immediately");
         assert_eq!(waiting.target.resource, first);
         assert_eq!(scheduler.queue.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vector_text_build_retries_node_admission_while_control_work_is_running() {
+        use rustfs_concurrency::adaptive::{FeedbackController, FeedbackObservation, NodeAdmission, ResourcePressure};
+        use std::num::NonZeroU16;
+
+        // Let the shared node admit two tasks under steady load.
+        let node = NodeAdmission::new(NonZeroU16::new(2).expect("two node slots"));
+        let mut controller = FeedbackController::new();
+        let sample = Some(FeedbackObservation {
+            generation: 1,
+            max_concurrency: 2,
+            pressure: ResourcePressure::Stable,
+            completed_units: None,
+        });
+        for _ in 0..12 {
+            if node.update(&mut controller, sample).limit == 2 {
+                break;
+            }
+            node.try_acquire().expect("admit background work").complete();
+            tokio::time::advance(StdDuration::from_secs(1)).await;
+        }
+        assert_eq!(node.snapshot().limit, 2);
+
+        let fixture = crate::tests::prepared_commit::prepared_v3_fixture().await;
+        let entry = VectorCatalogEntry::from_entry(fixture.entry).expect("load active Vector index");
+        let requests = Arc::new(VectorTextBuildRequests::default());
+        let mut scheduler = VectorMaintenanceScheduler::new(
+            VectorMaintenanceRuntimeConfig {
+                text_build_requests: Some(requests.clone()),
+                ..enabled_config()
+            },
+            fixture.backend,
+            Arc::new(ControlledSource),
+            Arc::new(NoExecution),
+            execution_identity(),
+            Some(node.clone()),
+        )
+        .expect("create shared-node scheduler");
+        let other = resource(Uuid::from_u128(1)).identity().expect("unrelated index");
+        let control = scheduler
+            .budgets
+            .try_admit(&other, VectorMaintenanceLane::Control)
+            .expect("admit control work");
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            wait.await.expect("release control work");
+            control.complete();
+            Ok(VectorMaintenanceWorkerResult::Prepared)
+        });
+        scheduler.in_flight.push(task.into());
+        let external = node.try_acquire().expect("occupy the second node slot");
+
+        let token = CancellationToken::new();
+        requests.submit(&entry, (Uuid::from_u128(2), 0));
+        assert!(requests.ready.notified().now_or_never().is_some());
+        assert_eq!(scheduler.start_ready(&token).await.expect("try while node is full"), 0);
+        assert_eq!(scheduler.queue.len(), 1);
+        let backoff = scheduler.config.retry_initial_backoff;
+        assert_eq!(scheduler.next_retry_delay(), Some(backoff));
+
+        // External completion releases capacity without waking the Vector scheduler.
+        external.complete();
+        for _ in 0..backoff.as_secs() {
+            tokio::time::advance(StdDuration::from_secs(1)).await;
+            node.update(&mut controller, sample);
+        }
+        assert_eq!(scheduler.next_retry_delay(), Some(StdDuration::ZERO));
+        assert!(scheduler.has_in_flight());
+        assert_eq!(scheduler.start_ready(&token).await.expect("retry queued build"), 1);
+        assert_eq!(scheduler.next_retry_delay(), None);
+        assert_eq!(scheduler.queue.len(), 0);
+        release.send(()).expect("finish control work");
+        assert_eq!(scheduler.drain().await.failed, 0);
     }
 
     #[test]
