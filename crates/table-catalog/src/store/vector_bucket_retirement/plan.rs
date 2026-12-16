@@ -78,11 +78,12 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 resources: Vec::new(),
                 targets: Vec::new(),
             };
+            let mut page_bytes = page.encoded_len()?;
             let mut page_count = 0_u32;
             let mut target_count = 0_u64;
             let mut resource_count = 0_u64;
-            for target in index.targets_in_order.iter().cloned() {
-                self.validate_bucket_retirement_target_path(&binding, &target)?;
+            for target in &index.targets_in_order {
+                self.validate_bucket_retirement_target_path(&binding, target)?;
                 let proof = if target.kind == VectorCatalogRetirementTargetKind::DeleteIntent {
                     let resource = target
                         .resource
@@ -97,33 +98,13 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 };
                 // An immutable chain is assembled backward; logical hashing has its
                 // own global ordering and does not depend on this page layout.
-                if page.targets.len() == VECTOR_RETIREMENT_MAX_TARGETS {
-                    let previous = self.flush_bucket_retirement_plan_page(bucket, &page, fence).await?;
-                    page_count = page_count
-                        .checked_add(1)
-                        .ok_or_else(|| maintenance_error("Catalog plan page count overflow"))?;
-                    page = VectorBucketCatalogRetirementPlanPageV1 {
-                        version: 1,
-                        bucket: binding.clone(),
-                        retirement_id,
-                        page_id: Uuid::new_v4(),
-                        next_page: Some((&previous).into()),
-                        resources: Vec::new(),
-                        targets: Vec::new(),
-                    };
-                }
-                page.targets.push(target.clone());
-                if let Some(proof) = &proof {
-                    page.resources.push(proof.clone());
-                }
-                if let Err(error) = encode_vector_bucket_retirement_record(&page) {
-                    page.targets.pop();
-                    if proof.is_some() {
-                        page.resources.pop();
-                    }
-                    if page.targets.is_empty() {
-                        return Err(error);
-                    }
+                // Size just the new rows. The flush still validates and strictly
+                // round-trips the complete record before publishing it.
+                let appended = page.appended_len(page_bytes, target, proof.as_ref())?;
+                if !page.targets.is_empty()
+                    && (page.targets.len() == VECTOR_RETIREMENT_MAX_TARGETS
+                        || appended > VectorBucketCatalogRetirementPlanPageV1::MAX_BYTES)
+                {
                     let previous = self.flush_bucket_retirement_plan_page(bucket, &page, fence).await?;
                     page_count = page_count
                         .checked_add(1)
@@ -135,18 +116,21 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         page_id: Uuid::new_v4(),
                         next_page: Some((&previous).into()),
                         resources: proof.into_iter().collect(),
-                        targets: vec![target],
+                        targets: vec![target.clone()],
                     };
-                    encode_vector_bucket_retirement_record(&page)?;
+                    page_bytes = page.encoded_len()?;
+                } else {
+                    page.targets.push(target.clone());
+                    page.resources.extend(proof);
+                    page_bytes = appended;
+                }
+                if page_bytes > VectorBucketCatalogRetirementPlanPageV1::MAX_BYTES {
+                    return Err(maintenance_error("Catalog retirement record exceeds byte limit"));
                 }
                 target_count = target_count
                     .checked_add(1)
                     .ok_or_else(|| maintenance_error("Catalog target count overflow"))?;
-                if page
-                    .targets
-                    .last()
-                    .is_some_and(|target| target.kind == VectorCatalogRetirementTargetKind::DeleteIntent)
-                {
+                if target.kind == VectorCatalogRetirementTargetKind::DeleteIntent {
                     resource_count = resource_count
                         .checked_add(1)
                         .ok_or_else(|| maintenance_error("Catalog resource count overflow"))?;
