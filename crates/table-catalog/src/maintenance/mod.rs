@@ -23,7 +23,7 @@ pub use config::*;
 pub use periodic::{
     VectorMaintenanceActiveBucketCursor, VectorMaintenanceDiscoveryCursor, VectorMaintenanceDiscoveryFailure,
     VectorMaintenancePreparationKind, VectorMaintenanceResourceStage, VectorMaintenanceSource, VectorMaintenanceTarget,
-    VectorMaintenanceTargetPage,
+    VectorMaintenanceTargetPage, VectorTextBuildRequests,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use periodic::{VectorMaintenancePassReport, VectorMaintenanceQueuedTarget, VectorMaintenanceScheduler};

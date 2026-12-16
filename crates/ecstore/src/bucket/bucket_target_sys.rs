@@ -86,6 +86,7 @@ use time::{
 };
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::error;
 use tracing::warn;
 use url::Url;
@@ -96,6 +97,13 @@ pub type PutObjectRetentionSdkError = Box<SdkError<PutObjectRetentionError>>;
 pub type PutObjectLegalHoldSdkError = Box<SdkError<PutObjectLegalHoldError>>;
 
 const MAX_CONCURRENT_TARGET_HEALTH_CHECKS: usize = 16;
+const ENV_REPLICATION_MAX_UPLOADS_PER_ENDPOINT: &str = "RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT";
+
+/// `RUSTFS_REPLICATION_MAX_UPLOADS_PER_ENDPOINT`; 0 (no cap) when unset or
+/// not a non-negative integer.
+fn replication_upload_slot_limit() -> usize {
+    rustfs_utils::get_env_usize(ENV_REPLICATION_MAX_UPLOADS_PER_ENDPOINT, 0)
+}
 const REDACTED_CREDENTIAL: &str = "<redacted>";
 
 fn remote_credentials(credentials: &Credentials, account_id: &str) -> RemoteCredentials {
@@ -624,6 +632,9 @@ pub struct BucketTargetSys {
     pub hc_client: Arc<HttpClient>,
     arn_errs_map: Arc<RwLock<BucketArnMap<ArnErrs>>>,
     target_update_mutexes: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
+    /// Upload slots per remote endpoint URL, shared by every client of that
+    /// endpoint so rebuilt clients and other buckets draw from the same cap.
+    endpoint_upload_slots: Arc<Mutex<HashMap<String, Weak<Semaphore>>>>,
     #[cfg(test)]
     target_client_build_probe: Arc<Mutex<Option<TargetClientBuildProbe>>>,
     heartbeat_started: OnceLock<()>,
@@ -666,6 +677,7 @@ impl BucketTargetSys {
             hc_client: Arc::new(build_health_check_client()),
             arn_errs_map: Arc::new(RwLock::new(HashMap::new())),
             target_update_mutexes: Arc::new(Mutex::new(HashMap::new())),
+            endpoint_upload_slots: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             target_client_build_probe: Arc::new(Mutex::new(None)),
             heartbeat_started: OnceLock::new(),
@@ -692,6 +704,26 @@ impl BucketTargetSys {
             let mutex = Arc::new(Mutex::new(()));
             mutexes.insert(bucket.to_string(), Arc::downgrade(&mutex));
             mutex
+        })
+    }
+
+    /// The upload cap shared by every client of `endpoint` on this node, or
+    /// `None` when `limit` is 0. Endpoints that differ only in host case, a
+    /// default port, or a path share one cap, as they share one health entry.
+    fn endpoint_upload_slots<'a>(&'a self, endpoint: &'a Url, limit: usize) -> BoxFuture<'a, Option<Arc<Semaphore>>> {
+        Box::pin(async move {
+            if limit == 0 {
+                return None;
+            }
+            let key = format!("{}://{}", endpoint.scheme(), endpoint_health_key(endpoint));
+            let mut slots = self.endpoint_upload_slots.lock().await;
+            slots.retain(|_, slot| slot.strong_count() > 0);
+            if let Some(slot) = slots.get(&key).and_then(Weak::upgrade) {
+                return Some(slot);
+            }
+            let slot = Arc::new(Semaphore::new(limit.min(Semaphore::MAX_PERMITS)));
+            slots.insert(key, Arc::downgrade(&slot));
+            Some(slot)
         })
     }
 
@@ -802,6 +834,22 @@ impl BucketTargetSys {
                 .entry(target.arn.clone())
                 .or_insert_with(|| target_health(target));
             update_endpoint_health(health, false, Duration::from_secs(0), OffsetDateTime::now_utc());
+        })
+    }
+
+    /// Mark `target` offline only if a health probe confirms it is unreachable.
+    ///
+    /// A failed replication request alone does not prove the target is down: over
+    /// a saturated link an upload can outlive its deadline, or the SDK can abandon
+    /// a body the connection stopped draining (`ThroughputBelowMinimum`), while the
+    /// target still answers. Marking it offline on that evidence skips every queued
+    /// version until the next heartbeat. The probe is the heartbeat's own check, so
+    /// a request failure only brings an offline verdict forward.
+    pub(crate) fn mark_target_offline_if_unreachable<'a>(&'a self, target: &'a Arc<TargetClient>) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if !Self::check_endpoint_health(target).await {
+                self.mark_target_offline(target).await;
+            }
         })
     }
 
@@ -1414,11 +1462,18 @@ impl BucketTargetSys {
                     access_key: credentials.access_key.clone(),
                     error: err.to_string(),
                 })?;
+            let endpoint = spec.endpoint_url();
+            // The client build above already rejected an endpoint that does not parse.
+            let upload_slots = match Url::parse(&endpoint) {
+                Ok(url) => self.endpoint_upload_slots(&url, replication_upload_slot_limit()).await,
+                Err(_) => None,
+            };
 
             Ok(TargetClient {
                 source_bucket: String::new(),
                 capabilities: Default::default(),
-                endpoint: spec.endpoint_url(),
+                upload_slots,
+                endpoint,
                 credentials: target.credentials.clone(),
                 bucket: target.target_bucket.clone(),
                 storage_class: target.storage_class.clone(),
@@ -2289,6 +2344,9 @@ impl TargetRequestTimeouts {
 pub struct TargetClient {
     pub(crate) source_bucket: String,
     pub(crate) capabilities: TargetCapabilities,
+    /// Caps concurrent object uploads to this client's endpoint; `None` leaves
+    /// them bounded only by the replication worker pools.
+    pub(crate) upload_slots: Option<Arc<Semaphore>>,
     pub endpoint: String,
     pub credentials: Option<Credentials>,
     pub bucket: String,
@@ -2307,6 +2365,15 @@ pub struct TargetClient {
 }
 
 impl TargetClient {
+    /// Wait for a slot to upload one object version (all of its parts) to this
+    /// client's endpoint. Hold it until the upload is finished; take it before
+    /// any request is sent, so time spent queued is not charged to a request's
+    /// operation deadline.
+    pub(crate) async fn acquire_upload_slot(&self) -> Option<OwnedSemaphorePermit> {
+        // Acquiring fails only on a closed semaphore, and these are never closed.
+        Arc::clone(self.upload_slots.as_ref()?).acquire_owned().await.ok()
+    }
+
     pub(crate) async fn head_replica_checksum(
         &self,
         object: &str,
@@ -3881,6 +3948,7 @@ mod tests {
             TargetClient {
                 source_bucket: "bucket".to_owned(),
                 capabilities: Default::default(),
+                upload_slots: None,
                 endpoint: "https://localhost:443".to_string(),
                 credentials: None,
                 bucket: "target-bucket".to_string(),
@@ -4464,6 +4532,7 @@ mod tests {
             TargetClient {
                 source_bucket: "bucket".to_owned(),
                 capabilities: Default::default(),
+                upload_slots: None,
                 endpoint: "https://localhost:443".to_string(),
                 credentials: None,
                 bucket: "target-bucket".to_string(),
@@ -4782,6 +4851,7 @@ mod tests {
         Arc::new(TargetClient {
             source_bucket: "bucket".to_owned(),
             capabilities: Default::default(),
+            upload_slots: None,
             endpoint,
             credentials: None,
             bucket: "target-bucket".to_string(),
@@ -5809,6 +5879,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upload_slots_are_shared_by_every_client_of_one_endpoint() {
+        let target = |endpoint: &str, bucket: &str| BucketTarget {
+            endpoint: endpoint.to_string(),
+            secure: true,
+            skip_tls_verify: true,
+            target_bucket: bucket.to_string(),
+            region: "us-east-1".to_string(),
+            credentials: Some(Credentials {
+                access_key: "access".to_string(),
+                secret_key: "secret".to_string(),
+                session_token: None,
+                expiration: None,
+            }),
+            ..Default::default()
+        };
+        let sys = BucketTargetSys::default();
+        temp_env::async_with_vars([(ENV_REPLICATION_MAX_UPLOADS_PER_ENDPOINT, Some("2"))], async {
+            let first = sys
+                .get_remote_target_client_internal(&target("192.168.1.10:9000", "a"))
+                .await
+                .expect("first client");
+            let second = sys
+                .get_remote_target_client_internal(&target("192.168.1.10:9000", "b"))
+                .await
+                .expect("second client");
+            let elsewhere = sys
+                .get_remote_target_client_internal(&target("192.168.1.11:9000", "a"))
+                .await
+                .expect("client of another endpoint");
+            let slots = Arc::clone(first.upload_slots.as_ref().expect("uploads are capped"));
+            assert_eq!(slots.available_permits(), 2);
+            assert!(Arc::ptr_eq(&slots, second.upload_slots.as_ref().expect("capped")));
+            assert!(!Arc::ptr_eq(&slots, elsewhere.upload_slots.as_ref().expect("capped")));
+
+            drop(first);
+            let rebuilt = sys
+                .get_remote_target_client_internal(&target("192.168.1.10:9000", "a"))
+                .await
+                .expect("rebuilt client");
+            assert!(
+                Arc::ptr_eq(&slots, rebuilt.upload_slots.as_ref().expect("capped")),
+                "a rebuilt client keeps drawing from its endpoint's cap"
+            );
+        })
+        .await;
+
+        for value in [None, Some("0"), Some("abc"), Some("-1")] {
+            temp_env::async_with_vars([(ENV_REPLICATION_MAX_UPLOADS_PER_ENDPOINT, value)], async {
+                let client = sys
+                    .get_remote_target_client_internal(&target("192.168.1.10:9000", "a"))
+                    .await
+                    .expect("client");
+                assert!(client.upload_slots.is_none(), "{value:?} leaves uploads uncapped");
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_slot_key_ignores_host_case_default_port_and_path() {
+        let sys = BucketTargetSys::default();
+        let url = |endpoint: &str| Url::parse(endpoint).expect("test endpoint parses");
+        let base = sys
+            .endpoint_upload_slots(&url("https://s3.example.com"), 2)
+            .await
+            .expect("uploads are capped");
+        let same = sys
+            .endpoint_upload_slots(&url("https://S3.example.com:443/"), 2)
+            .await
+            .expect("uploads are capped");
+        let other_port = sys
+            .endpoint_upload_slots(&url("https://s3.example.com:9000"), 2)
+            .await
+            .expect("uploads are capped");
+        let other_scheme = sys
+            .endpoint_upload_slots(&url("http://s3.example.com"), 2)
+            .await
+            .expect("uploads are capped");
+        assert!(Arc::ptr_eq(&base, &same));
+        assert!(!Arc::ptr_eq(&base, &other_port));
+        assert!(!Arc::ptr_eq(&base, &other_scheme));
+        assert!(sys.endpoint_upload_slots(&url("https://s3.example.com"), 0).await.is_none());
+    }
+
+    #[tokio::test]
     async fn get_remote_target_client_internal_rejects_loopback_endpoint() {
         let sys = BucketTargetSys::default();
         let err = sys
@@ -6659,6 +6814,7 @@ mod tests {
         TargetClient {
             source_bucket: "bucket".to_owned(),
             capabilities: Default::default(),
+            upload_slots: None,
             endpoint: "https://localhost:443".to_string(),
             credentials: None,
             bucket: "target-bucket".to_string(),
