@@ -132,6 +132,15 @@ impl Served for dto::PutObjectAcl {
     }
 }
 
+// The Gateway retention and legal-hold fixtures share this exact 404 body text.
+// Keep the legacy message table and any explicit storage error intact.
+fn object_lock_read_error(mut error: S3Error) -> S3Error {
+    if error.code() == &S3ErrorCode::NoSuchObjectLockConfiguration && error.message().is_none() {
+        error.set_message("The specified object does not have an ObjectLock configuration");
+    }
+    error
+}
+
 impl Served for dto::GetObjectLegalHold {
     const METRIC: S3Operation = S3Operation::GetObjectLegalHold;
 
@@ -154,6 +163,7 @@ impl Served for dto::GetObjectLegalHold {
                 .execute_get_object_legal_hold(envelope, request.into_input())
                 .await
                 .map(Resp::new)
+                .map_err(object_lock_read_error)
         })
     }
 }
@@ -180,6 +190,7 @@ impl Served for dto::GetObjectRetention {
                 .execute_get_object_retention(envelope, request.into_input())
                 .await
                 .map(Resp::new)
+                .map_err(object_lock_read_error)
         })
     }
 }
