@@ -2571,11 +2571,12 @@ fn check_allocator_lock(guard: &NamespaceLockGuard, object: &str) -> Result<()> 
 fn select_returned_grants(shard: &QuotaShardLedger, needed: u64) -> Result<(Vec<Uuid>, u64)> {
     let mut spare = shard.available_credit()?;
     let eligible = shard.grants.iter().filter(|&(_, amount)| *amount <= spare);
-    // A single fitting grant avoids sorting and minimizes the amount moved.
+    // Match the descending order used for multiple returns. Keeping the small
+    // grants lets a final partial replacement fit the remaining swap budget.
     if let Some((&id, &amount)) = eligible
         .clone()
         .filter(|&(_, amount)| *amount >= needed)
-        .min_by_key(|(_, amount)| *amount)
+        .max_by_key(|(_, amount)| *amount)
     {
         return Ok((vec![id], amount));
     }
@@ -5352,6 +5353,33 @@ mod tests {
     #[serial]
     async fn sharded_quota_returns_sub_write_credit_for_mixed_sizes() {
         fill_sharded_quota(&[8192, 4096].repeat(22)).await;
+    }
+
+    #[test]
+    fn sharded_headroom_can_still_fund_a_partial_swap_after_small_returns() {
+        let mut donor = QuotaShardLedger::new(Uuid::new_v4(), OffsetDateTime::UNIX_EPOCH, 0);
+        let quantum = 16_384;
+        let issued = split_issued_grant_amounts(4096, quantum);
+        donor.grants = issued.iter().map(|&amount| (Uuid::new_v4(), amount)).collect();
+        donor.accounted_usage = 5120;
+        for expected in [6144, 4096] {
+            let (ids, credit) = select_returned_grants(&donor, 1024).expect("select");
+            assert_eq!(credit, expected);
+            for id in ids {
+                donor.grants.remove(&id);
+            }
+        }
+        let swap = plan_donor_grant_swap(&donor).expect("swap plan").expect("partial credit");
+        assert_eq!(swap.freed, 1024);
+        assert!(swap.keep_amount <= quantum / 8, "the final grant has to fit inside the swap budget");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn sharded_quota_keeps_the_last_small_write_after_alternating_uploads() {
+        let mut sizes = [4096, 8192].repeat(16);
+        sizes.push(4096);
+        fill_sharded_quota(&sizes).await;
     }
 
     #[tokio::test]
